@@ -33,6 +33,18 @@ impl<T> Outcome<T> {
             Self::NotApplicable => Outcome::NotApplicable,
         }
     }
+
+    /// The outcome of the last route: a call no route serves is refused.
+    pub(crate) fn unwrap_or_refuse(
+        self,
+        refusal: impl FnOnce() -> anyhow::Error,
+    ) -> anyhow::Result<T> {
+        match self {
+            Self::Done(value) => Ok(value),
+            Self::Refused(error) => Err(error),
+            Self::NotApplicable => Err(refusal()),
+        }
+    }
 }
 
 impl<T> From<anyhow::Result<T>> for Outcome<T> {
@@ -45,19 +57,27 @@ impl<T> From<anyhow::Result<T>> for Outcome<T> {
 }
 
 /// Run `routes` in order through `run` until one is done or refuses.
+pub(crate) fn try_routes<'a, R: Copy + 'a, T>(
+    routes: impl IntoIterator<Item = &'a R>,
+    mut run: impl FnMut(R) -> Outcome<T>,
+) -> Outcome<T> {
+    for &route in routes {
+        match run(route) {
+            Outcome::NotApplicable => {}
+            answered => return answered,
+        }
+    }
+    Outcome::NotApplicable
+}
+
+/// [`try_routes`] for a call some route has to serve.
 pub(crate) fn first_route<'a, R: Copy + 'a, T>(
     capability: &str,
     routes: impl IntoIterator<Item = &'a R>,
-    mut run: impl FnMut(R) -> Outcome<T>,
+    run: impl FnMut(R) -> Outcome<T>,
 ) -> anyhow::Result<T> {
-    for &route in routes {
-        match run(route) {
-            Outcome::Done(value) => return Ok(value),
-            Outcome::Refused(error) => return Err(error),
-            Outcome::NotApplicable => {}
-        }
-    }
-    anyhow::bail!("no Linux {capability} route applies to this desktop")
+    try_routes(routes, run)
+        .unwrap_or_refuse(|| anyhow::anyhow!("no Linux {capability} route applies to this desktop"))
 }
 
 /// What a cursor readout found.
@@ -93,26 +113,73 @@ pub(crate) enum Backend {
     X11,
 }
 
-/// A keyboard route. The bodies are in `wayland/mod.rs`.
+/// The compositors whose own IPC names windows and lays out the desktop. At
+/// most one serves a session, and its answer is final. A niri session can
+/// inherit a Hyprland environment, so niri is asked first.
+pub(crate) const SESSION_OWNERS: [Backend; 3] =
+    [Backend::Niri, Backend::Hyprland, Backend::Umbriel];
+
+/// Window enumeration on native Wayland. Sway's container ids take
+/// precedence over connection-local foreign-toplevel handles.
+pub(crate) const LISTING_ROUTES: [Backend; 8] = {
+    use Backend::*;
+    [Niri, Hyprland, Umbriel, Gnome, KWin, Sway, Ext, Wlr]
+};
+
+/// Activation before focus-bound input. A KWin handle is recognised by the
+/// handle itself. The Shell helper is last: it may hold ids that a wlroots
+/// session's title match also reaches.
+pub(crate) const ACTIVATION_ROUTES: [Backend; 7] = {
+    use Backend::*;
+    [KWin, Niri, Hyprland, Umbriel, Injected, Wlr, Gnome]
+};
+
+/// Foreground transactions with a confirmed target. Hyprland and the nested
+/// compositor have none; they are asked so that the generic protocol never
+/// acts in their session.
+pub(crate) const FOREGROUND_ROUTES: [Backend; 7] = {
+    use Backend::*;
+    [Niri, Sway, Umbriel, KWin, Gnome, Hyprland, Injected]
+};
+
+/// The owning process of a window, and of the keyboard, without AT-SPI.
+pub(crate) const WINDOW_PID_ROUTES: [Backend; 6] = {
+    use Backend::*;
+    [Niri, Hyprland, Umbriel, Sway, Gnome, KWin]
+};
+
+/// Compositors that scale a window's pixels down themselves.
+pub(crate) const PREVIEW_ROUTES: [Backend; 1] = [Backend::Gnome];
+
+/// Compositors that bind input to one window with an armed gate.
+pub(crate) const INPUT_GATES: [Backend; 1] = [Backend::KWin];
+
+/// Whether the generic foreign-toplevel protocol may run a foreground
+/// transaction: on native Wayland, when no dedicated adapter runs the
+/// session and could name the target itself.
+pub(crate) fn allow_generic_foreground(wayland: bool, dedicated: bool) -> bool {
+    wayland && !dedicated
+}
+
+/// A keyboard route. The bodies are in `wayland/keyboard_route.rs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeyboardRoute {
-    /// The nested cua-compositor's control socket, for keys and chords sent
-    /// to its verified foreground target. Applies only without a window and
-    /// while `CUA_INJECT_SOCKET` is set; then terminal.
-    Injected,
-    /// niri's own keymap. Applies once niri is attested; then terminal.
-    Niri,
+    /// The compositor's own route. The nested cua-compositor's control
+    /// socket takes keys for its verified foreground target, so only without
+    /// a window; niri types with its own keymap once attested. Terminal once
+    /// it applies.
+    Compositor(Backend),
     /// In-process zwp_virtual_keyboard_v1, chords only. A failure passes on.
     VirtualKeyboard,
     /// `wtype`, then libei on a portal-input build. Terminal.
     Wtype,
 }
 
-/// A cursor readout route. The bodies are in `wayland/mod.rs`.
+/// A cursor readout route. The bodies are in `wayland/pointer.rs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CursorReadoutRoute {
-    /// Hyprland's pointer over IPC, in the desktop frame. Terminal.
-    Hyprland,
+    /// The compositor's own pointer, in the desktop frame. Terminal.
+    Compositor(Backend),
     /// [`CursorReadout::Unsupported`]: the last synthesized position.
     /// Terminal.
     LastSynthetic,
@@ -143,22 +210,32 @@ pub(crate) fn window_routes(desktop: Desktop) -> &'static [Backend] {
         Desktop::X11 | Desktop::XWayland(_) => &[X11],
         Desktop::Wayland(Compositor::Hyprland) => &[KWin, Hyprland],
         Desktop::Wayland(Compositor::Injected) => &[KWin, Injected],
-        Desktop::Wayland(Compositor::Niri | Compositor::Other) => &[KWin, Niri, Gnome, Ext, Wlr],
+        Desktop::Wayland(Compositor::Niri | Compositor::Other) => {
+            &[KWin, Niri, Gnome, Ext, Umbriel, Wlr]
+        }
     }
 }
 
 /// The keyboard routes for `desktop`, in the order they are tried.
 pub(crate) fn keyboard_routes(desktop: Desktop) -> &'static [KeyboardRoute] {
-    use KeyboardRoute::*;
+    use KeyboardRoute::{VirtualKeyboard, Wtype};
     match desktop {
         // `CUA_INJECT_SOCKET` classifies as `Injected` only beside a
         // `WAYLAND_DISPLAY`, so X11 keeps the route, which reads the variable
         // itself.
         Desktop::X11
         | Desktop::XWayland(Compositor::Injected)
-        | Desktop::Wayland(Compositor::Injected) => &[Injected, VirtualKeyboard, Wtype],
+        | Desktop::Wayland(Compositor::Injected) => &[
+            KeyboardRoute::Compositor(Backend::Injected),
+            VirtualKeyboard,
+            Wtype,
+        ],
         Desktop::XWayland(_) => &[VirtualKeyboard, Wtype],
-        Desktop::Wayland(_) => &[Niri, VirtualKeyboard, Wtype],
+        Desktop::Wayland(_) => &[
+            KeyboardRoute::Compositor(Backend::Niri),
+            VirtualKeyboard,
+            Wtype,
+        ],
     }
 }
 
@@ -174,7 +251,7 @@ pub(crate) struct DesktopDrag<'a> {
     pub modifiers: &'a [&'a str],
 }
 
-/// A desktop pointer route. The bodies are in `wayland/mod.rs`.
+/// A desktop pointer route. The bodies are in `wayland/pointer.rs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DesktopPointerRoute {
     /// The nested cua-compositor's control socket, while `CUA_INJECT_SOCKET`
@@ -210,7 +287,7 @@ fn cursor_readout_route(desktop: Desktop) -> CursorReadoutRoute {
     use CursorReadoutRoute::*;
     match desktop {
         Desktop::X11 | Desktop::XWayland(_) => X11,
-        Desktop::Wayland(Compositor::Hyprland) => Hyprland,
+        Desktop::Wayland(crate::desktop::Compositor::Hyprland) => Compositor(Backend::Hyprland),
         Desktop::Wayland(_) => LastSynthetic,
     }
 }
@@ -364,10 +441,30 @@ mod tests {
         for compositor in [Compositor::Niri, Compositor::Other] {
             assert_eq!(
                 window_routes(Desktop::Wayland(compositor)),
-                [KWin, Niri, Gnome, Ext, Wlr],
+                [KWin, Niri, Gnome, Ext, Umbriel, Wlr],
                 "{compositor:?}"
             );
         }
+    }
+
+    #[test]
+    fn session_tables_ask_every_dedicated_adapter_before_the_generic_protocol() {
+        use Backend::*;
+        assert_eq!(SESSION_OWNERS, [Niri, Hyprland, Umbriel]);
+        assert_eq!(
+            LISTING_ROUTES,
+            [Niri, Hyprland, Umbriel, Gnome, KWin, Sway, Ext, Wlr]
+        );
+        assert_eq!(
+            ACTIVATION_ROUTES,
+            [KWin, Niri, Hyprland, Umbriel, Injected, Wlr, Gnome]
+        );
+        // The generic protocol runs a foreground transaction only once none
+        // of these runs the session, so it is no entry of its own.
+        for dedicated in [Niri, Sway, Umbriel, KWin, Gnome, Hyprland, Injected] {
+            assert!(FOREGROUND_ROUTES.contains(&dedicated), "{dedicated:?}");
+        }
+        assert!(!FOREGROUND_ROUTES.contains(&Wlr));
     }
 
     #[test]
@@ -403,12 +500,14 @@ mod tests {
 
     #[test]
     fn keyboard_routes_end_in_wtype_on_every_desktop() {
-        use KeyboardRoute::*;
+        use KeyboardRoute::{VirtualKeyboard, Wtype};
+        const INJECTED: KeyboardRoute = KeyboardRoute::Compositor(Backend::Injected);
+        const NIRI: KeyboardRoute = KeyboardRoute::Compositor(Backend::Niri);
         let table: [(Desktop, &[KeyboardRoute]); 9] = [
-            (Desktop::X11, &[Injected, VirtualKeyboard, Wtype]),
+            (Desktop::X11, &[INJECTED, VirtualKeyboard, Wtype]),
             (
                 Desktop::XWayland(Compositor::Injected),
-                &[Injected, VirtualKeyboard, Wtype],
+                &[INJECTED, VirtualKeyboard, Wtype],
             ),
             (
                 Desktop::XWayland(Compositor::Hyprland),
@@ -424,19 +523,19 @@ mod tests {
             ),
             (
                 Desktop::Wayland(Compositor::Injected),
-                &[Injected, VirtualKeyboard, Wtype],
+                &[INJECTED, VirtualKeyboard, Wtype],
             ),
             (
                 Desktop::Wayland(Compositor::Hyprland),
-                &[Niri, VirtualKeyboard, Wtype],
+                &[NIRI, VirtualKeyboard, Wtype],
             ),
             (
                 Desktop::Wayland(Compositor::Niri),
-                &[Niri, VirtualKeyboard, Wtype],
+                &[NIRI, VirtualKeyboard, Wtype],
             ),
             (
                 Desktop::Wayland(Compositor::Other),
-                &[Niri, VirtualKeyboard, Wtype],
+                &[NIRI, VirtualKeyboard, Wtype],
             ),
         ];
         for (desktop, routes) in table {
@@ -453,7 +552,7 @@ mod tests {
 
     #[test]
     fn only_hyprland_reads_the_real_wayland_pointer() {
-        use CursorReadoutRoute::*;
+        use CursorReadoutRoute::{LastSynthetic, X11};
         let mut x11 = vec![Desktop::X11];
         x11.extend(COMPOSITORS.map(Desktop::XWayland));
         for desktop in x11 {
@@ -461,7 +560,7 @@ mod tests {
         }
         assert_eq!(
             cursor_readout_route(Desktop::Wayland(Compositor::Hyprland)),
-            Hyprland
+            CursorReadoutRoute::Compositor(Backend::Hyprland)
         );
         for compositor in [Compositor::Injected, Compositor::Niri, Compositor::Other] {
             assert_eq!(

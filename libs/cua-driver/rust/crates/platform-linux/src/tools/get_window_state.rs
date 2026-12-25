@@ -52,14 +52,15 @@ fn megapixel_long_edge_cap(w: u32, h: u32, max_pixels: u64) -> Option<u32> {
     Some(edge)
 }
 
-/// The pid's topmost window when the KWin adapter listed it. Other compositors,
-/// and a KWin that doesn't let this executable enumerate, keep the existing choice.
-fn kwin_topmost_window(pid: u32) -> Option<u64> {
-    if !crate::wayland::is_wayland() || !crate::wayland::kwin_capture::may_be_session() {
+/// The pid's topmost window when a compositor that binds input to its windows
+/// listed it. Other compositors, and one that doesn't let this executable
+/// enumerate, keep the existing choice.
+fn listed_topmost_window(pid: u32) -> Option<u64> {
+    if !crate::wayland::gate::possible() {
         return None;
     }
     super::impl_::pid_fallback_window_resolver()(i64::from(pid))
-        .filter(|window| crate::wayland::kwin_capture::knows_window(*window))
+        .filter(|window| crate::wayland::gate::required(*window))
 }
 
 /// The window a pid-only read means when the input resolver chose none.
@@ -669,7 +670,7 @@ impl super::backend::Native {
             None => {
                 let chosen = tokio::task::spawn_blocking(move || {
                     // A KWin handle first: X11's popup and focus reads can't choose among them.
-                    if let Some(window) = kwin_topmost_window(pid) {
+                    if let Some(window) = listed_topmost_window(pid) {
                         return PidRead::Window(window);
                     }
                     if let Some(popup) = X11::open().ok().and_then(|x| {
@@ -863,10 +864,10 @@ impl super::backend::Native {
             .map(|((w, h), scale)| WindowGeometry::new((f64::from(w), f64::from(h)), scale));
             let screenshot = if should_capture {
                 // A screenshot-only read with a size cap (a live preview) asks
-                // a GNOME helper with API 10 to downscale in the compositor,
-                // and keeps the window's full size for frame_scale.
+                // the compositor to downscale where it can, and keeps the
+                // window's full size for frame_scale.
                 let preview = if !want_tree && max_dim > 0 && crate::wayland::is_wayland() {
-                    crate::wayland::shell_helper::screenshot_window_preview(xid, pid, max_dim)
+                    crate::wayland::preview_window(xid, pid, max_dim)
                 } else {
                     None
                 };
@@ -952,7 +953,7 @@ impl super::backend::Native {
                     }
                     Err(error)
                         if crate::wayland::is_surface_identity_unproven(&error)
-                            || error.is::<crate::wayland::kwin_capture::WindowMinimized>()
+                            || error.is::<crate::wayland::WindowMinimized>()
                             || cua_driver_core::screen_lock::is_screen_locked_error(&error) =>
                     {
                         screenshot_error = Some(error);
@@ -1375,7 +1376,7 @@ fn window_capture_error(xid: u64, error: &anyhow::Error) -> Value {
     if cua_driver_core::screen_lock::is_screen_locked_error(error) {
         return cua_driver_core::screen_lock::window_screenshot_error_payload(xid, error);
     }
-    if error.is::<crate::wayland::kwin_capture::WindowMinimized>() {
+    if error.is::<crate::wayland::WindowMinimized>() {
         return json!({
             "code": "window_minimized",
             "window_id": xid,
@@ -1634,7 +1635,7 @@ mod window_capture_dimension_tests {
             .as_str()
             .is_some_and(|r| r.contains("org.gnome.ScreenSaver")));
 
-        let minimized = anyhow::Error::new(crate::wayland::kwin_capture::WindowMinimized);
+        let minimized = anyhow::Error::new(crate::wayland::WindowMinimized);
         assert_eq!(
             super::window_capture_error(99, &minimized)["code"],
             "window_minimized"

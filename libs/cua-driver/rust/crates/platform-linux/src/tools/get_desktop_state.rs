@@ -64,12 +64,7 @@ fn capture_display(max_image_dimension: Option<u32>) -> anyhow::Result<DesktopIm
     let mut extra = json!({"windows": windows.iter().map(window_record_json).collect::<Vec<_>>()});
     let mut note = String::new();
     if let Some(distorted) = layout.and_then(|plan| plan.distorted) {
-        note.push_str(&format!(
-            "; KWin {} captures rotated output {} distorted: this screenshot does \
-                     not match the screen there, and desktop input there is refused",
-            distorted.kwin_version,
-            distorted.outputs.join(", ")
-        ));
+        note.push_str(&distorted.note());
         extra["distorted_outputs"] = json!(distorted.outputs);
     }
     report_coverage(coverage, &mut note, &mut extra);

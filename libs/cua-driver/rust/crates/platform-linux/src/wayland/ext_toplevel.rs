@@ -8,7 +8,10 @@
 //! so [`super::ext_screencopy::screenshot_toplevel`] can copy that exact
 //! toplevel on a connection of its own.
 
-use super::identity::{windows as ids, Source};
+use super::capture::{exact_toplevel, oriented_output};
+use super::compositor::{Listing, WaylandCompositor};
+use super::identity::{listed_pid_ownership, windows as ids, Source};
+use super::windows::foreign_windows;
 use std::collections::{HashMap, HashSet};
 
 use wayland_client::{
@@ -21,7 +24,9 @@ use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
     },
 };
 
+use crate::routes::{Backend, Outcome};
 use crate::x11::WindowInfo;
+use cua_driver_core::image_utils::CapturedImage;
 
 /// Globals a per-toplevel copy needs besides the list itself.
 const TOPLEVEL_CAPTURE_GLOBALS: [&str; 2] = [
@@ -443,7 +448,7 @@ fn enumerate_records(require_capture: bool) -> anyhow::Result<Option<RawRecords>
     let mut state = State::default();
     queue.roundtrip(&mut state)?;
     if state.manager.is_none() {
-        return Err(super::ProtocolUnsupported("ext_foreign_toplevel_list_v1").into());
+        return Err(super::connection::ProtocolUnsupported("ext_foreign_toplevel_list_v1").into());
     }
     if require_capture && !state.capture_globals.iter().all(|advertised| *advertised) {
         return Ok(None);
@@ -575,9 +580,72 @@ fn apply_matches(
     out
 }
 
+/// The ext-foreign-toplevel-list protocols as a [`WaylandCompositor`]: a
+/// toplevel the compositor lists can also be copied by its identifier.
+pub(super) struct Adapter;
+
+impl WaylandCompositor for Adapter {
+    fn detect(&self) -> bool {
+        super::is_wayland()
+    }
+
+    fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
+        capture_listing().map_or(Outcome::NotApplicable, |windows| {
+            Outcome::Done((foreign_windows(windows, pid, Backend::Ext), None))
+        })
+    }
+
+    /// Copy the toplevel window `id` was listed as. When `pid` is given,
+    /// fail closed unless it is the live, verified owner of the window.
+    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
+        let Some(identifier) = identifier_for(id) else {
+            return Outcome::NotApplicable;
+        };
+        let owned = pid.map_or(Ok(()), |pid| {
+            crate::foreign_toplevel_pid::verify_capture_ownership(
+                pid,
+                id,
+                listed_pid_ownership(pid, id),
+            )
+        });
+        exact_toplevel(
+            id,
+            owned.and_then(|()| super::ext_screencopy::screenshot_toplevel(&identifier)),
+        )
+    }
+
+    fn capture_display(&self) -> Outcome<CapturedImage> {
+        oriented_output(super::ext_screencopy::capture_output().map(CapturedImage::Rgba))
+    }
+}
+
+/// Windows listed through ext-foreign-toplevel-list when the compositor can
+/// also copy each one by its handle. Sway and Umbriel, which keep their IPC
+/// ids, are asked before; the nested compositor keeps its own targets.
+pub(super) fn capture_listing() -> Option<Vec<WindowInfo>> {
+    if super::is_inject_mode() {
+        return None;
+    }
+    let windows = match list_capturable_windows() {
+        Ok(windows) => windows?,
+        Err(error) => {
+            tracing::debug!("ext toplevel capture listing unavailable: {error:#}");
+            return None;
+        }
+    };
+    // wlroots activation still resolves a window by title and app_id.
+    for window in &windows {
+        ids().name(window.xid, &window.title, &window.app_name);
+    }
+    (!windows.is_empty()).then_some(windows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wayland::capture::is_surface_identity_unproven;
+    use crate::wayland::identity::{remember_listed_windows, EXT};
+    use cua_driver_core::image_utils::RgbaFrame;
 
     fn record(identifier: &str, title: &str, app_id: &str) -> ToplevelRecord {
         ToplevelRecord {
@@ -601,8 +669,6 @@ mod tests {
             height: 600,
         }
     }
-
-    use crate::wayland::identity::EXT;
 
     #[test]
     fn merge_recovers_metadata_and_preserves_unmatched_records() {
@@ -731,5 +797,80 @@ mod tests {
         assert_eq!(out[0].pid, Some(500));
         assert_eq!(out[1].xid, 12);
         assert_eq!(out[1].pid, Some(600));
+    }
+
+    #[test]
+    fn ext_toplevel_window_capture_returns_the_toplevel_copy_without_a_crop() {
+        let frame = RgbaFrame {
+            width: 1,
+            height: 1,
+            rgba: vec![7; 4],
+        };
+        let Outcome::Done(CapturedImage::Rgba(copy)) =
+            exact_toplevel(0xF000_0000, Ok(frame.clone()))
+        else {
+            panic!("an ext-listed window should capture through its toplevel source");
+        };
+        assert_eq!(copy, frame);
+        assert!(
+            matches!(Adapter.capture_window(0x2962, None), Outcome::NotApplicable),
+            "a window not listed through ext-foreign-toplevel-list takes the next route"
+        );
+    }
+
+    #[test]
+    fn refused_ext_toplevel_copy_fails_closed_naming_the_cause() {
+        let Outcome::Refused(error) = exact_toplevel(
+            0xF000_0000,
+            Err(anyhow::anyhow!(
+                "compositor does not expose \
+                 ext_foreign_toplevel_image_capture_source_manager_v1"
+            )),
+        ) else {
+            panic!("a refused toplevel copy must not fall back to a crop");
+        };
+
+        assert!(is_surface_identity_unproven(&error));
+        assert_eq!(
+            error.to_string(),
+            "surface_identity_unproven: Wayland capture cannot prove pixels belong to window \
+             4026531840: ext toplevel capture: compositor does not expose \
+             ext_foreign_toplevel_image_capture_source_manager_v1"
+        );
+    }
+
+    #[test]
+    fn ext_toplevel_capture_refuses_unproven_and_mismatched_pid() {
+        let id = test_register_identifier("opaque-9668-ownership");
+        let self_pid = std::process::id();
+
+        // Unattributed toplevel: requesting capture with any explicit PID fails closed.
+        let Outcome::Refused(unknown) = Adapter.capture_window(id, Some(self_pid)) else {
+            panic!("unattributed ext toplevel capture must fail closed");
+        };
+        assert!(is_surface_identity_unproven(&unknown), "{unknown}");
+        assert!(unknown.to_string().contains("cannot verify"), "{unknown}");
+
+        // Record self_pid as the live owner; a different PID must still be refused.
+        remember_listed_windows(
+            &[WindowInfo {
+                xid: id,
+                pid: Some(self_pid),
+                app_name: "com.system76.CosmicTerm".into(),
+                title: "Terminal".into(),
+                is_on_screen: true,
+                z_index: None,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            }],
+            None,
+        );
+        let Outcome::Refused(wrong) = Adapter.capture_window(id, Some(u32::MAX - 3)) else {
+            panic!("mismatched PID ext toplevel capture must fail closed");
+        };
+        assert!(is_surface_identity_unproven(&wrong), "{wrong}");
+        assert!(wrong.to_string().contains("belongs to pid"), "{wrong}");
     }
 }

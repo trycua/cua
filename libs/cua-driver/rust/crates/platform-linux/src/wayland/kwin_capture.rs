@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use super::capture::WindowMinimized;
+use super::compositor_peer::session;
 use super::identity::{windows as ids, PopupRecord, Source};
-use super::session;
-use super::RgbaFrame;
+use cua_driver_core::image_utils::RgbaFrame;
 use std::collections::HashMap;
 use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
@@ -159,9 +160,13 @@ impl Plasma {
         connection.display().sync(&queue.handle(), ());
         let mut state = Windows::default();
         let deadline = Instant::now() + TIMEOUT;
-        super::dispatch_until(&mut queue, &mut state, deadline, "KWin registry", |state| {
-            state.roundtrips == 1
-        })?;
+        super::connection::dispatch_until(
+            &mut queue,
+            &mut state,
+            deadline,
+            "KWin registry",
+            |state| state.roundtrips == 1,
+        )?;
         let manager = state.manager.clone().ok_or(ProtocolUnavailable)?;
         Ok(Self {
             connection,
@@ -176,7 +181,7 @@ impl Plasma {
     fn roundtrip(&mut self, what: &str, done: impl Fn(&Windows) -> bool) -> anyhow::Result<()> {
         self.connection.display().sync(&self.queue.handle(), ());
         let target = self.state.roundtrips + 1;
-        super::dispatch_until(
+        super::connection::dispatch_until(
             &mut self.queue,
             &mut self.state,
             self.deadline,
@@ -291,14 +296,6 @@ pub(crate) fn popup_owner(window_id: u64) -> Option<String> {
 /// [`knows_window`] before querying or acting on KWin state.
 pub(crate) fn is_native_wayland(window_id: u64) -> bool {
     matches!(ids().kwin(window_id), Some((_, Source::KwinNative)))
-}
-
-/// `windows` without KWin popups: a menu or tooltip belongs to a window and is
-/// never the one a caller means by naming only its application.
-pub(crate) fn without_popups(mut windows: Vec<WindowInfo>) -> Vec<WindowInfo> {
-    let ids = ids();
-    windows.retain(|w| !matches!(ids.kwin(w.xid), Some((_, Source::KwinPopup(_)))));
-    windows
 }
 
 #[cfg(test)]
@@ -567,10 +564,6 @@ fn minimized(properties: &Properties) -> anyhow::Result<bool> {
     )?)
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("The KWin window is minimized and its last image may be stale.")]
-pub(crate) struct WindowMinimized;
-
 fn require_unminimized(properties: &Properties) -> anyhow::Result<()> {
     ensure!(!minimized(properties)?, WindowMinimized);
     Ok(())
@@ -755,7 +748,7 @@ fn request_active(mut plasma: Plasma, uuid: String) -> anyhow::Result<()> {
     window.set_state(active, active);
     plasma.connection.display().sync(&plasma.queue.handle(), ());
     let after_request = plasma.state.roundtrips + 1;
-    let confirmed = super::dispatch_until(
+    let confirmed = super::connection::dispatch_until(
         &mut plasma.queue,
         &mut plasma.state,
         Instant::now() + Duration::from_secs(1),
@@ -848,7 +841,7 @@ pub(super) fn capture(window_id: u64, pid: Option<u32>) -> anyhow::Result<RgbaFr
                 coordinate(&after, "height")?.round() as u32,
             ),
         )?;
-        super::fit_window(
+        super::geometry::fit_window(
             pixels,
             (width, height),
             image::imageops::FilterType::Lanczos3,
@@ -1033,7 +1026,7 @@ mod tests {
             rgba: vec![127; 1000 * 900 * 4],
         };
         let fit = |frame, size| {
-            super::super::fit_window(frame, size, image::imageops::FilterType::Lanczos3)
+            super::super::geometry::fit_window(frame, size, image::imageops::FilterType::Lanczos3)
         };
         let scaled = fit(frame.clone(), (800, 720)).unwrap();
         assert_eq!((scaled.width, scaled.height), (800, 720));

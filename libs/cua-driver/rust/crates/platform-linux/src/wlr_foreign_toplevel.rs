@@ -9,34 +9,6 @@
 //! Kept outside `#[cfg(target_os = "linux")]` so its unit tests compile and
 //! run on every host.
 
-/// Presence of dedicated compositor adapters in the current session.
-/// Generic `zwlr_foreign_toplevel_manager_v1` foreground activation is only
-/// permitted on native Wayland when none of these adapters owns the session.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DedicatedAdapters {
-    pub wayland: bool,
-    pub niri: bool,
-    pub sway: bool,
-    pub umbriel: bool,
-    pub hyprland: bool,
-    pub kwin: bool,
-    pub gnome_shell: bool,
-    pub injected: bool,
-}
-
-/// Whether generic wlroots `zwlr_foreign_toplevel_manager_v1` foreground
-/// transactions may run for this session.
-pub(crate) fn allow_generic_wlroots(adapters: DedicatedAdapters) -> bool {
-    adapters.wayland
-        && !(adapters.niri
-            || adapters.sway
-            || adapters.umbriel
-            || adapters.hyprland
-            || adapters.kwin
-            || adapters.gnome_shell
-            || adapters.injected)
-}
-
 /// Result of checking whether `window_id` is currently owned by a live `pid`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PidOwnership {
@@ -356,6 +328,7 @@ pub(crate) fn active_summary(toplevels: &[LiveToplevel]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routes::allow_generic_foreground;
 
     fn tl(id: u32, title: &str, app_id: &str, activated: bool) -> LiveToplevel {
         LiveToplevel {
@@ -383,51 +356,12 @@ mod tests {
         }
     }
 
-    fn generic_wayland() -> DedicatedAdapters {
-        DedicatedAdapters {
-            wayland: true,
-            ..DedicatedAdapters::default()
-        }
-    }
-
     #[test]
     fn allow_generic_wlroots_requires_wayland_and_no_dedicated_adapter() {
-        assert!(allow_generic_wlroots(generic_wayland()));
-        assert!(!allow_generic_wlroots(DedicatedAdapters::default()));
-
-        let blocked = [
-            DedicatedAdapters {
-                niri: true,
-                ..generic_wayland()
-            },
-            DedicatedAdapters {
-                sway: true,
-                ..generic_wayland()
-            },
-            DedicatedAdapters {
-                umbriel: true,
-                ..generic_wayland()
-            },
-            DedicatedAdapters {
-                hyprland: true,
-                ..generic_wayland()
-            },
-            DedicatedAdapters {
-                kwin: true,
-                ..generic_wayland()
-            },
-            DedicatedAdapters {
-                gnome_shell: true,
-                ..generic_wayland()
-            },
-            DedicatedAdapters {
-                injected: true,
-                ..generic_wayland()
-            },
-        ];
-        for adapters in blocked {
-            assert!(!allow_generic_wlroots(adapters), "{adapters:?}");
-        }
+        assert!(allow_generic_foreground(true, false));
+        assert!(!allow_generic_foreground(false, false));
+        assert!(!allow_generic_foreground(true, true));
+        assert!(!allow_generic_foreground(false, true));
     }
 
     #[test]
@@ -799,7 +733,7 @@ mod tests {
     }
 
     struct SimulatedScenario<'a> {
-        adapters: DedicatedAdapters,
+        dedicated: bool,
         pid: u32,
         window_id: u64,
         ownership: PidOwnership,
@@ -817,7 +751,7 @@ mod tests {
         body: impl FnOnce() -> anyhow::Result<T>,
     ) -> anyhow::Result<(T, Vec<u32>)> {
         let SimulatedScenario {
-            adapters,
+            dedicated,
             pid,
             window_id,
             ownership,
@@ -827,7 +761,7 @@ mod tests {
             after_body,
         } = scenario;
         anyhow::ensure!(
-            allow_generic_wlroots(adapters),
+            allow_generic_foreground(true, dedicated),
             "foreground_unavailable: no trusted Wayland compositor adapter can confirm exact \
              target window {window_id} for pid {pid}; no global keyboard input was sent"
         );
@@ -877,7 +811,7 @@ mod tests {
         let mut typed = Vec::new();
         let (_, seq) = run_simulated_foreground(
             SimulatedScenario {
-                adapters: generic_wayland(),
+                dedicated: false,
                 pid: 707,
                 window_id: u64::from(browser),
                 ownership: PidOwnership::Verified,
@@ -899,7 +833,7 @@ mod tests {
         let mut pressed = Vec::new();
         let (_, seq) = run_simulated_foreground(
             SimulatedScenario {
-                adapters: generic_wayland(),
+                dedicated: false,
                 pid: 707,
                 window_id: u64::from(browser),
                 ownership: PidOwnership::Verified,
@@ -922,7 +856,7 @@ mod tests {
         let mut pressed_unfocused = false;
         let (_, seq) = run_simulated_foreground(
             SimulatedScenario {
-                adapters: generic_wayland(),
+                dedicated: false,
                 pid: 707,
                 window_id: u64::from(browser),
                 ownership: PidOwnership::Verified,
@@ -955,7 +889,7 @@ mod tests {
         let mut sent = false;
         let err = run_simulated_foreground(
             SimulatedScenario {
-                adapters: generic_wayland(),
+                dedicated: false,
                 pid: 707,
                 window_id: u64::from(browser),
                 ownership: PidOwnership::Verified,
@@ -984,7 +918,7 @@ mod tests {
         let after_close = [closed_browser, tl(term, "foot", "foot", true)];
         let err = run_simulated_foreground(
             SimulatedScenario {
-                adapters: generic_wayland(),
+                dedicated: false,
                 pid: 707,
                 window_id: u64::from(browser),
                 ownership: PidOwnership::Verified,
@@ -1007,7 +941,7 @@ mod tests {
         // Wrong PID -> must NOT activate or type.
         let err = run_simulated_foreground(
             SimulatedScenario {
-                adapters: generic_wayland(),
+                dedicated: false,
                 pid: 800,
                 window_id: u64::from(browser),
                 ownership: PidOwnership::Mismatch {
@@ -1031,10 +965,7 @@ mod tests {
         // Dedicated adapter active (e.g. Sway) -> must NOT fall back to generic wlr.
         let err = run_simulated_foreground(
             SimulatedScenario {
-                adapters: DedicatedAdapters {
-                    sway: true,
-                    ..generic_wayland()
-                },
+                dedicated: true,
                 pid: 707,
                 window_id: u64::from(browser),
                 ownership: PidOwnership::Verified,

@@ -4,16 +4,18 @@
 use cua_driver_core::protocol::ToolResult;
 
 use super::impl_::{
-    background_key_route, focus_by_pixel, focus_hyprland_foreground, focus_nested_inject_target,
-    foreground_budget, foreground_hyprland_action, foreground_hyprland_key,
-    foreground_hyprland_refusal, hyprland_foreground, inject_terminal_input, input_error_result,
-    isolated_hyprland_action, isolated_hyprland_background, isolated_hyprland_refusal,
-    key_route_result, keys_refused_for_focused_app_while_action_runs,
-    position_named_session_keyboard_cursor, prove_token_element, resolve_cursor_key,
-    spawn_blocking_bounded, split_key_combo, stale_observed_element,
-    unavailable_chromium_background, unavailable_gtk_keyboard_background,
+    background_key_route, focus_by_pixel, focus_nested_inject_target, foreground_budget,
+    inject_terminal_input, input_error_result, key_route_result,
+    keys_refused_for_focused_app_while_action_runs, position_named_session_keyboard_cursor,
+    prove_token_element, resolve_cursor_key, spawn_blocking_bounded, split_key_combo,
+    stale_observed_element, unavailable_chromium_background, unavailable_gtk_keyboard_background,
     unavailable_qt_shortcut_background, unavailable_wayland_focused_input_background,
     unavailable_webkit_keyboard_background, wm_chord_background, KeyRoute,
+};
+use super::seat_input;
+use crate::wayland::agent_seat::{
+    Action,
+    DeliveryRoute::{Background, Foreground},
 };
 
 /// True when `key` names the Enter key in the shared X keysym vocabulary
@@ -140,29 +142,27 @@ impl super::backend::Native {
         // background path (the focus-click already handled fronting when fg). Pass x,y
         // (no element_token) for Chromium/Electron surfaces the AX path can't focus.
 
-        if isolated_hyprland_background(delivery) {
+        let seat = seat_input::route(delivery);
+        if seat == Some(Background) {
             if xid_opt.is_none() {
-                return isolated_hyprland_refusal(
+                return seat_input::refusal(
+                    Background,
                     "an exact window_id is required for isolated keys",
                 );
             }
             if resolved_element_index.is_some() || point.is_some() {
-                return isolated_hyprland_refusal(
+                return seat_input::refusal(
+                    Background,
                     "isolated keys address the exact top-level; first click the child explicitly",
                 );
             }
             position_named_session_keyboard_cursor(&self.state, &call, pid, xid, None, None, false)
                 .await;
-            return isolated_hyprland_action(
-                &call,
-                pid,
-                xid,
-                crate::wayland::hyprland_input::Action::Key {
-                    key,
-                    modifiers: mods,
-                },
-            )
-            .await;
+            let action = Action::Key {
+                key,
+                modifiers: mods,
+            };
+            return seat_input::send_action(&call, pid, xid, Background, action).await;
         }
         if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
             return refusal;
@@ -184,16 +184,16 @@ impl super::backend::Native {
             return refusal;
         }
 
-        if hyprland_foreground(delivery) {
+        if seat == Some(Foreground) {
             if xid_opt.is_none() {
-                return foreground_hyprland_refusal("an exact window_id is required");
+                return seat_input::refusal(Foreground, "an exact window_id is required");
             }
-            let action = match foreground_hyprland_key(key, mods) {
+            let action = match seat_input::chord(key, mods) {
                 Ok(action) => action,
                 Err(error) => return error,
             };
             if let Err(error) =
-                focus_hyprland_foreground(&self.state, &call, pid, xid, token.clone(), point).await
+                seat_input::focus(&self.state, &call, pid, xid, token.clone(), point).await
             {
                 return error;
             }
@@ -209,7 +209,7 @@ impl super::backend::Native {
                 )
                 .await;
             }
-            return foreground_hyprland_action(&call, pid, xid, action).await;
+            return seat_input::send_action(&call, pid, xid, Foreground, action).await;
         }
 
         position_named_session_keyboard_cursor(

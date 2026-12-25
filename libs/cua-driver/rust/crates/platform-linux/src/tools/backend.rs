@@ -126,6 +126,6 @@ impl OsBackend for Native {
     fn independent_drag(&self) -> bool {
         // The native synthetic seat refuses if unavailable. It cannot fall
         // back to primary-seat input after admission.
-        crate::wayland::is_wayland() && crate::wayland::hyprland::is_session()
+        crate::wayland::agent_seat::serves_session()
     }
 }

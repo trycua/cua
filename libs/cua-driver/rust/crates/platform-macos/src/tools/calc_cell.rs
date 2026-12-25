@@ -10,9 +10,11 @@
 //! the Name Box), Return goes to the cell, then the value is typed and
 //! committed with Return. Each step is read back before the next one.
 
-use crate::ax::bindings::{copy_element_attr, copy_string_attr, AXUIElementRef};
-use core_foundation::base::{CFRelease, CFTypeRef};
-use std::time::{Duration, Instant};
+use crate::ax::bindings::{
+    ancestry, copy_element_attr, copy_string_attr, focused_element_of_pid, AXUIElementRef, Ax,
+};
+use cua_driver_core::pacing::poll_until;
+use std::time::Duration;
 
 /// The Name Box's accessibility identifier.
 const NAME_BOX_ID: &str = "pos_window";
@@ -78,11 +80,8 @@ pub(super) unsafe fn target_of(pid: i32, element: AXUIElementRef) -> Option<Calc
     if role != "AXTextField" && role != "AXComboBox" {
         return None;
     }
-    let parent_role = copy_element_attr(element, "AXParent").and_then(|parent| {
-        let role = copy_string_attr(parent, "AXRole");
-        CFRelease(parent as CFTypeRef);
-        role
-    });
+    let parent_role = copy_element_attr(element, "AXParent")
+        .and_then(|parent| copy_string_attr(*parent, "AXRole"));
     let identifier = copy_string_attr(element, "AXIdentifier");
     let title = copy_string_attr(element, "AXTitle");
     let description = copy_string_attr(element, "AXDescription");
@@ -99,37 +98,16 @@ pub(super) unsafe fn target_of(pid: i32, element: AXUIElementRef) -> Option<Calc
 
 /// Poll `check` until it holds or [`STEP_WAIT`] runs out.
 fn wait_for(mut check: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + STEP_WAIT;
-    loop {
-        if check() {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(POLL);
-    }
+    poll_until(STEP_WAIT, POLL, || check().then_some(())).is_some()
 }
 
-/// The Name Box when it has keyboard focus (retained; the caller releases
-/// it). Focus sits on the combo box itself or on its text area.
-fn focused_name_box(pid: i32) -> Option<AXUIElementRef> {
+/// The Name Box when it has keyboard focus. Focus sits on the combo box
+/// itself or on its text area.
+fn focused_name_box(pid: i32) -> Option<Ax> {
+    let focused = focused_element_of_pid(pid)?;
     unsafe {
-        let is_name_box =
-            |e: AXUIElementRef| copy_string_attr(e, "AXIdentifier").as_deref() == Some(NAME_BOX_ID);
-        let focused = crate::ax::bindings::focused_element_of_pid(pid)?;
-        if is_name_box(focused) {
-            return Some(focused);
-        }
-        let parent = copy_element_attr(focused, "AXParent");
-        CFRelease(focused as CFTypeRef);
-        let parent = parent?;
-        if is_name_box(parent) {
-            Some(parent)
-        } else {
-            CFRelease(parent as CFTypeRef);
-            None
-        }
+        ancestry(*focused, 2)
+            .find(|e| copy_string_attr(**e, "AXIdentifier").as_deref() == Some(NAME_BOX_ID))
     }
 }
 
@@ -137,46 +115,35 @@ fn focused_name_box(pid: i32) -> Option<AXUIElementRef> {
 /// commit it with Return when given. Keys go to `pid`; the caller holds the
 /// window as the app's key window. Errors name the step that did not take.
 pub(super) fn go_to_and_type(pid: i32, address: &str, text: Option<&str>) -> anyhow::Result<()> {
-    use crate::input::keyboard::{hotkey, press_key, type_text_batched};
-    hotkey(pid, "f5", &["cmd", "shift"])?;
-    let mut name_box = None;
-    if !wait_for(|| {
-        name_box = focused_name_box(pid);
-        name_box.is_some()
-    }) {
+    use crate::input::keyboard::{press_key, type_text_with_delay};
+    press_key(pid, "f5", &["cmd", "shift"])?;
+    let Some(name_box) = poll_until(STEP_WAIT, POLL, || focused_name_box(pid)) else {
         anyhow::bail!("the Name Box did not take focus after Cmd+Shift+F5");
+    };
+    press_key(pid, "a", &["cmd"])?;
+    for ch in address.chars() {
+        press_key(pid, &ch.to_ascii_lowercase().to_string(), &[])?;
     }
-    let name_box = name_box.expect("set when wait_for returned true");
-    let result = (|| {
-        hotkey(pid, "a", &["cmd"])?;
-        for ch in address.chars() {
-            press_key(pid, &ch.to_ascii_lowercase().to_string(), &[])?;
+    press_key(pid, "return", &[])?;
+    let shown = || unsafe { copy_string_attr(*name_box, "AXValue") };
+    let arrived = wait_for(|| {
+        focused_name_box(pid).is_none()
+            && shown().is_some_and(|shown| shown.eq_ignore_ascii_case(address))
+    });
+    if !arrived {
+        let shown = shown().unwrap_or_default();
+        anyhow::bail!("the Name Box shows {shown:?} instead of {address} after Return");
+    }
+    match text {
+        // Forward Delete clears the cell's contents without a dialog.
+        Some("") => press_key(pid, "forward_delete", &[])?,
+        Some(text) => {
+            type_text_with_delay(pid, text, 0)?;
+            press_key(pid, "return", &[])?;
         }
-        press_key(pid, "return", &[])?;
-        let arrived = wait_for(|| {
-            focused_name_box(pid).is_none_or(|focused| {
-                unsafe { CFRelease(focused as CFTypeRef) };
-                false
-            }) && unsafe { copy_string_attr(name_box, "AXValue") }
-                .is_some_and(|shown| shown.eq_ignore_ascii_case(address))
-        });
-        if !arrived {
-            let shown = unsafe { copy_string_attr(name_box, "AXValue") }.unwrap_or_default();
-            anyhow::bail!("the Name Box shows {shown:?} instead of {address} after Return");
-        }
-        match text {
-            // Forward Delete clears the cell's contents without a dialog.
-            Some("") => press_key(pid, "forward_delete", &[])?,
-            Some(text) => {
-                type_text_batched(pid, text)?;
-                press_key(pid, "return", &[])?;
-            }
-            None => {}
-        }
-        Ok(())
-    })();
-    unsafe { CFRelease(name_box as CFTypeRef) };
-    result
+        None => {}
+    }
+    Ok(())
 }
 
 /// Wait for `element`'s value to read `expected`; returns the last value read,

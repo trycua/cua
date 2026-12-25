@@ -140,6 +140,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.scope.outputs.matrix) }}
+    permissions:
+      contents: read
+      actions: read
+    concurrency:
+      # The first hosted job builds. Keep both consumers queued off-runner.
+      group: >-
+        ${{ matrix.library == 'cua-driver' && matrix.platform == 'windows' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id
+            && format('windows-fast-driver-{0}-{1}', github.event.pull_request.number, github.sha)
+            || format('docs-{0}-{1}-{2}', github.run_id, matrix.library, matrix.platform) }}
+      queue: max
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -175,8 +185,11 @@ jobs:
       # Match the toolchain and profile of MCP discovery on main.
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         if: matrix.library == 'cua-driver'
+      - uses: ./.github/actions/windows-fast-driver
+        if: matrix.library == 'cua-driver' && matrix.platform == 'windows'
+        id: windows-driver
       - uses: ./.github/actions/rust-cache
-        if: matrix.library == 'cua-driver'
+        if: matrix.library == 'cua-driver' && matrix.platform != 'windows'
         with:
           workspaces: "libs/cua-driver/rust -> target"
           shared-key: cua-driver-fast
@@ -227,6 +240,8 @@ jobs:
         if: matrix.platform != 'windows'
         run: node docs/node_modules/tsx/dist/cli.mjs scripts/docs-generators/runner.ts --library ${{ matrix.library }} --check
       - name: Check generated reference in PowerShell
+        env:
+          CUA_DRIVER_BINARY: ${{ steps.windows-driver.outputs.binary }}
         if: matrix.platform == 'windows'
         shell: pwsh
         run: node docs/node_modules/tsx/dist/cli.mjs scripts/docs-generators/runner.ts --library cua-driver --check
@@ -236,6 +251,8 @@ jobs:
       # from here: download cua-driver-mcp-snapshot-<platform>, copy it over
       # scripts/docs-generators/cli-specs/, then regenerate the pages.
       - name: Regenerate from the native dump (for the artifact)
+        env:
+          CUA_DRIVER_BINARY: ${{ steps.windows-driver.outputs.binary }}
         id: native-dump
         if: always() && matrix.library == 'cua-driver'
         run: node docs/node_modules/tsx/dist/cli.mjs scripts/docs-generators/runner.ts --library cua-driver

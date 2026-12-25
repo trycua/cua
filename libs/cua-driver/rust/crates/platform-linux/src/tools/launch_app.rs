@@ -1,21 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-};
+use cua_driver_core::protocol::ToolResult;
+#[cfg(test)]
+use cua_driver_core::tool::Tool;
 use serde_json::{json, Value};
 
 use super::impl_::{
     attach_focus_guard, chromium_family_program, exec_basename, window_record_json,
 };
-
-// ── launch_app ───────────────────────────────────────────────────────────────
-
-pub struct LaunchAppTool;
-static LAUNCH_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 /// Spawn a launcher command line (an executable plus arguments, e.g. an XDG
 /// `Exec=` value with field codes stripped) in the background and return the
@@ -255,249 +248,255 @@ mod launch_app_tests {
         assert!(match_installed_app(&apps, "gnome-calculator").is_none());
         assert!(match_installed_app(&apps, "").is_none());
     }
+
+    // bundle_id stays an accepted input, but on Linux it cannot launch an app
+    // by itself, so the catalog must not rank it in the resolution precedence.
+    #[tokio::test]
+    async fn bundle_id_alone_is_accepted_but_launches_nothing() {
+        use cua_driver_core::os_backend::{Launch, Operation};
+        let def = Operation::Launch.definition(cua_driver_contract::Platform::Linux);
+        assert!(def.input_schema["properties"]["bundle_id"].is_object());
+        assert!(def
+            .description
+            .contains("Resolution precedence: urls > launch_path > name."));
+        assert!(def.description.contains("cannot launch an app by itself"));
+
+        let result = launch(Launch {
+            launch_path: None,
+            path: None,
+            name: None,
+            bundle_id: Some("org.gnome.Calculator".into()),
+            aumid: None,
+            urls: Vec::new(),
+            additional_arguments: Vec::new(),
+            start_minimized: false,
+            creates_new_instance: false,
+            webkit_inspector_port: None,
+        })
+        .await;
+        assert_eq!(result.is_error, Some(true));
+        let text = serde_json::to_value(&result.content).unwrap()[0]["text"].clone();
+        assert_eq!(text, "Provide at least one of: launch_path, name, or urls.");
+    }
 }
 
-#[async_trait]
-impl Tool for LaunchAppTool {
-    fn def(&self) -> &ToolDef {
-        LAUNCH_DEF.get_or_init(|| ToolDef {
-            name: "launch_app".into(),
-            description: "Launch a Linux app in the background. Provide launch_path (preferred — \
-                round-trip the value from list_apps), name (tried as a direct command, then \
-                matched against installed .desktop applications, then handed to xdg-open if it \
-                is a URL or existing file path), bundle_id (ignored on Linux), or urls (list of \
-                URLs to open). Resolution precedence: launch_path > name > bundle_id. Errors \
-                when the name resolves to nothing launchable.".into(),
-            input_schema: json!({"type":"object","properties":{
-                "launch_path":{"type":"string","description":"Round-trip the `launch_path` returned by `list_apps` — the Exec= command from the .desktop file with XDG field codes already stripped. Highest precedence on Linux; spawned directly via the system shell."},
-                "name":{"type":"string","description":"App name or command to launch. Tried as a direct command first, then matched against installed .desktop applications (exact display name, desktop-file id, or Exec basename; else an unambiguous display-name substring)."},
-                "bundle_id":{"type":"string","description":"Ignored on Linux (macOS/Windows concept)."},
-                "urls":{"type":"array","items":{"type":"string"},"description":"URLs to open via xdg-open."},
-                "additional_arguments":{"type":"array","items":{"type":"string"},"description":"Extra command-line arguments passed to the launched process."}
-            },"additionalProperties":false}),
-            read_only: false, destructive: false, idempotent: false, open_world: true,
-        })
+pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolResult {
+    let cua_driver_core::os_backend::Launch {
+        launch_path: launch_path_opt,
+        name: name_opt,
+        urls,
+        additional_arguments,
+        ..
+    } = launch;
+    if launch_path_opt.is_none() && name_opt.is_none() && urls.is_empty() {
+        return ToolResult::error("Provide at least one of: launch_path, name, or urls.");
     }
 
-    async fn invoke(&self, args: Value) -> ToolResult {
-        use cua_driver_core::tool_args::ArgsExt;
-        let launch_path_opt = args.opt_str("launch_path");
-        let name_opt = args.opt_str("name");
-        let urls: Vec<String> = args.str_array("urls");
-        let additional_arguments: Vec<String> = args.str_array("additional_arguments");
-        if launch_path_opt
-            .as_deref()
-            .into_iter()
-            .chain(name_opt.as_deref())
-            .chain(additional_arguments.iter().map(String::as_str))
-            .any(cua_driver_core::launch_guard::contains_remote_debugging_flag)
-        {
-            return ToolResult::error(
-                cua_driver_core::launch_guard::REMOTE_DEBUGGING_LAUNCH_REFUSAL,
-            );
-        }
-
-        if launch_path_opt.is_none() && name_opt.is_none() && urls.is_empty() {
-            return ToolResult::error("Provide at least one of: launch_path, name, or urls.");
-        }
-
-        // X11 window managers activate a newly mapped window, which takes the
-        // user's focus. Record it before spawning so it can be put back, as the
-        // other background tools do.
-        let focus = if crate::wayland::is_wayland() {
-            None
-        } else {
-            tokio::task::spawn_blocking(crate::input::focus_guard::FocusSnapshot::capture)
-                .await
-                .ok()
-                .flatten()
-        };
-        // Snapshot the top-levels before spawning so a window created by an
-        // already-running service (D-Bus activation) can be told apart.
-        let windows_before: std::collections::HashSet<u64> =
-            tokio::task::spawn_blocking(|| crate::wayland::list_windows_dispatch(None))
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|w| w.xid)
-                .collect();
-        let spawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let spawned_flag = std::sync::Arc::clone(&spawned);
-        let result = tokio::task::spawn_blocking(
-            move || -> anyhow::Result<(String, Option<u32>, String)> {
-                // Open URLs via xdg-open.
-                if !urls.is_empty() {
-                    let mut children = Vec::new();
-                    for url in &urls {
-                        let child = std::process::Command::new("xdg-open").arg(url).spawn()?;
-                        spawned_flag.store(true, std::sync::atomic::Ordering::Release);
-                        children.push((url.clone(), child));
-                    }
-                    for (url, child) in children {
-                        if let Some(reason) = xdg_open_failure(child) {
-                            anyhow::bail!("could not open '{url}': {reason}");
-                        }
-                    }
-                    return Ok((
-                        format!("Opened {} URL(s) via xdg-open.", urls.len()),
-                        None,
-                        "xdg-open".to_owned(),
-                    ));
+    // X11 window managers activate a newly mapped window, which takes the
+    // user's focus. Record it before spawning so it can be put back, as the
+    // other background tools do.
+    let focus = if cua_driver_core::desktop_state::DesktopMode::foreground()
+        || crate::wayland::is_wayland()
+    {
+        None
+    } else {
+        cua_driver_core::desktop_state::spawn_blocking(
+            crate::input::focus_guard::FocusSnapshot::capture,
+        )
+        .await
+        .ok()
+        .flatten()
+    };
+    // Snapshot the top-levels before spawning so a window created by an
+    // already-running service (D-Bus activation) can be told apart.
+    let windows_before: std::collections::HashSet<u64> = if urls.is_empty() {
+        cua_driver_core::desktop_state::spawn_blocking(|| {
+            crate::wayland::list_windows_dispatch(None)
+        })
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|w| w.xid)
+        .collect()
+    } else {
+        Default::default()
+    };
+    let spawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spawned_flag = std::sync::Arc::clone(&spawned);
+    let result = cua_driver_core::desktop_state::spawn_blocking(
+        move || -> anyhow::Result<(String, Option<u32>, String)> {
+            // Open URLs via xdg-open.
+            if !urls.is_empty() {
+                let mut children = Vec::new();
+                for url in &urls {
+                    let child = std::process::Command::new("xdg-open").arg(url).spawn()?;
+                    spawned_flag.store(true, std::sync::atomic::Ordering::Release);
+                    children.push((url.clone(), child));
                 }
-                // launch_path > name. Both go through the same direct-exec path
-                // (so XDG `Exec=` commands round-trip), but launch_path is the
-                // canonical form preferred by list_apps callers.
-                let command = launch_path_opt.as_deref().or(name_opt.as_deref());
-                if let Some(cmd) = command {
-                    match spawn_launch_command(cmd, &additional_arguments) {
-                        Ok(pid) => {
+                for (url, child) in children {
+                    if let Some(reason) = xdg_open_failure(child) {
+                        anyhow::bail!("could not open '{url}': {reason}");
+                    }
+                }
+                return Ok((
+                    format!("Opened {} URL(s) via xdg-open.", urls.len()),
+                    None,
+                    "xdg-open".to_owned(),
+                ));
+            }
+            // launch_path > name. Both go through the same direct-exec path
+            // (so XDG `Exec=` commands round-trip), but launch_path is the
+            // canonical form preferred by list_apps callers.
+            let command = launch_path_opt.as_deref().or(name_opt.as_deref());
+            if let Some(cmd) = command {
+                match spawn_launch_command(cmd, &additional_arguments) {
+                    Ok(pid) => {
+                        spawned_flag.store(true, std::sync::atomic::Ordering::Release);
+                        return Ok((
+                            format!("✅ Launched {cmd} (pid {pid}) in background."),
+                            Some(pid),
+                            cmd.to_owned(),
+                        ));
+                    }
+                    Err(_) => {
+                        // Not an executable on PATH. Resolve the name against
+                        // installed XDG .desktop applications — the same
+                        // source list_apps reads — and run the match's Exec=.
+                        let installed = crate::installed_apps::list_installed_apps();
+                        if let Some(app) = match_installed_app(&installed, cmd) {
+                            let pid = spawn_launch_command(&app.launch_path, &additional_arguments)
+                                .map_err(|e| {
+                                    anyhow::anyhow!(
+                                        "'{cmd}' matched installed app '{}' but its launcher \
+                                         `{}` failed to start: {e}",
+                                        app.name,
+                                        app.launch_path
+                                    )
+                                })?;
                             spawned_flag.store(true, std::sync::atomic::Ordering::Release);
                             return Ok((
-                                format!("✅ Launched {cmd} (pid {pid}) in background."),
+                                format!(
+                                    "✅ Launched {} (`{}`, pid {pid}) in background — \
+                                         resolved '{cmd}' via its desktop entry.",
+                                    app.name, app.launch_path
+                                ),
                                 Some(pid),
-                                cmd.to_owned(),
+                                format!("{}\u{0}{cmd}\u{0}{}", app.name, app.launch_path),
                             ));
                         }
-                        Err(_) => {
-                            // Not an executable on PATH. Resolve the name against
-                            // installed XDG .desktop applications — the same
-                            // source list_apps reads — and run the match's Exec=.
-                            let installed = crate::installed_apps::list_installed_apps();
-                            if let Some(app) = match_installed_app(&installed, cmd) {
-                                let pid =
-                                    spawn_launch_command(&app.launch_path, &additional_arguments)
-                                        .map_err(|e| {
-                                        anyhow::anyhow!(
-                                            "'{cmd}' matched installed app '{}' but its launcher \
-                                         `{}` failed to start: {e}",
-                                            app.name,
-                                            app.launch_path
-                                        )
-                                    })?;
-                                spawned_flag.store(true, std::sync::atomic::Ordering::Release);
-                                return Ok((
-                                    format!(
-                                        "✅ Launched {} (`{}`, pid {pid}) in background — \
-                                         resolved '{cmd}' via its desktop entry.",
-                                        app.name, app.launch_path
-                                    ),
-                                    Some(pid),
-                                    format!("{}\u{0}{cmd}\u{0}{}", app.name, app.launch_path),
-                                ));
-                            }
-                            // xdg-open handles URLs and file paths, not app
-                            // names — only fall through for something it can
-                            // plausibly open, and surface its fast non-zero
-                            // exit instead of reporting a launch that never
-                            // happened.
-                            if !cmd.contains("://") && !std::path::Path::new(cmd).exists() {
-                                anyhow::bail!(
-                                    "'{cmd}' is not an executable on PATH and matches no \
+                        // xdg-open handles URLs and file paths, not app
+                        // names — only fall through for something it can
+                        // plausibly open, and surface its fast non-zero
+                        // exit instead of reporting a launch that never
+                        // happened.
+                        if !cmd.contains("://") && !std::path::Path::new(cmd).exists() {
+                            anyhow::bail!(
+                                "'{cmd}' is not an executable on PATH and matches no \
                                      installed .desktop application. Call list_apps and \
                                      round-trip its launch_path."
-                                );
-                            }
-                            let child = std::process::Command::new("xdg-open").arg(cmd).spawn()?;
-                            spawned_flag.store(true, std::sync::atomic::Ordering::Release);
-                            if let Some(reason) = xdg_open_failure(child) {
-                                anyhow::bail!("could not open '{cmd}': {reason}");
-                            }
-                            // xdg-open may spawn a helper and exit, so do not
-                            // claim its pid is the app pid.
-                            return Ok((
-                                format!("Opened '{cmd}' via xdg-open."),
-                                None,
-                                cmd.to_owned(),
-                            ));
+                            );
                         }
+                        let child = std::process::Command::new("xdg-open").arg(cmd).spawn()?;
+                        spawned_flag.store(true, std::sync::atomic::Ordering::Release);
+                        if let Some(reason) = xdg_open_failure(child) {
+                            anyhow::bail!("could not open '{cmd}': {reason}");
+                        }
+                        // xdg-open may spawn a helper and exit, so do not
+                        // claim its pid is the app pid.
+                        return Ok((
+                            format!("Opened '{cmd}' via xdg-open."),
+                            None,
+                            cmd.to_owned(),
+                        ));
                     }
                 }
-                unreachable!()
-            },
-        )
-        .await;
-
-        let child_spawned = spawned.load(std::sync::atomic::Ordering::Acquire);
-        let (outcome, focus_wait) = match result {
-            Ok(Ok((message, Some(launcher_pid), name))) => {
-                // `name` may carry NUL-separated match keys (display name,
-                // query, Exec=) for a desktop-entry launch.
-                let query = name.clone();
-                let name = name.split('\u{0}').next().unwrap_or("").to_owned();
-                let resolved = tokio::task::spawn_blocking(move || {
-                    resolve_launched_windows(launcher_pid, &query, &windows_before)
-                })
-                .await
-                .unwrap_or_else(|_| LaunchedWindows::default());
-                let has_windows = !resolved.windows.is_empty();
-                let windows: Vec<Value> = resolved.windows.iter().map(window_record_json).collect();
-                let mut text = message;
-                let mut structured = json!({
-                    "pid": resolved.pid,
-                    "bundle_id": Value::Null,
-                    "name": name,
-                    "running": resolved.pid.is_some(),
-                    "active": false,
-                    "windows": windows,
-                    "launcher_pid": launcher_pid,
-                });
-                let outcome = if resolved.handed_off {
-                    match resolved.pid {
-                        Some(pid) => {
-                            structured["handoff"] = json!("dbus_activation");
-                            text.push_str(&format!(
-                                " The launcher handed the request to another process \
-                                 (a wrapper or D-Bus activation); the window belongs to pid {pid}."
-                            ));
-                            ToolResult::text(text).with_structured(structured)
-                        }
-                        None => {
-                            // The launcher exited (D-Bus activation or a failed
-                            // start) and the hand-off budget in
-                            // `resolve_launched_windows` passed with no new
-                            // window ever appearing. This is not a success: we
-                            // have no pid, no window, and no way to know the app
-                            // actually started. Report a typed refusal instead
-                            // of a `pid: null` shape that reads as success.
-                            launch_handoff_timeout_result(
-                                &name,
-                                launcher_pid,
-                                LAUNCH_HANDOFF_BUDGET.as_secs(),
-                            )
-                        }
-                    }
-                } else {
-                    ToolResult::text(text).with_structured(structured)
-                };
-                let wait = launch_focus_wait(true, outcome.is_error == Some(true), has_windows);
-                (outcome, wait)
             }
-            Ok(Ok((message, None, name))) => (
-                ToolResult::text(message).with_structured(json!({
-                    "pid": Value::Null,
-                    "bundle_id": Value::Null,
-                    "name": name,
-                    "running": Value::Null,
-                    "active": false,
-                    "windows": [],
-                })),
-                launch_focus_wait(true, false, false),
-            ),
-            Ok(Err(e)) => (
-                ToolResult::error(format!("Failed to launch: {e}")),
-                launch_focus_wait(child_spawned, true, false),
-            ),
-            Err(e) => (
-                ToolResult::error(format!("Task error: {e}")),
-                launch_focus_wait(child_spawned, true, false),
-            ),
-        };
-        let Some(focus_wait) = focus_wait else {
-            return outcome;
-        };
-        let focus_guard = restore_launch_focus(focus, focus_wait).await;
-        attach_launch_focus_guard(outcome, focus_guard.as_ref())
-    }
+            unreachable!()
+        },
+    )
+    .await;
+
+    let child_spawned = spawned.load(std::sync::atomic::Ordering::Acquire);
+    let (outcome, focus_wait) = match result {
+        Ok(Ok((message, Some(launcher_pid), name))) => {
+            // `name` may carry NUL-separated match keys (display name,
+            // query, Exec=) for a desktop-entry launch.
+            let query = name.clone();
+            let name = name.split('\u{0}').next().unwrap_or("").to_owned();
+            let resolved = cua_driver_core::desktop_state::spawn_blocking(move || {
+                resolve_launched_windows(launcher_pid, &query, &windows_before)
+            })
+            .await
+            .unwrap_or_else(|_| LaunchedWindows::default());
+            let has_windows = !resolved.windows.is_empty();
+            let windows: Vec<Value> = resolved.windows.iter().map(window_record_json).collect();
+            let mut text = message;
+            let mut structured = json!({
+                "pid": resolved.pid,
+                "bundle_id": Value::Null,
+                "name": name,
+                "running": resolved.pid.is_some(),
+                "active": false,
+                "windows": windows,
+                "launcher_pid": launcher_pid,
+            });
+            let outcome = if resolved.handed_off {
+                match resolved.pid {
+                    Some(pid) => {
+                        structured["handoff"] = json!("dbus_activation");
+                        text.push_str(&format!(
+                            " The launcher handed the request to another process \
+                                 (a wrapper or D-Bus activation); the window belongs to pid {pid}."
+                        ));
+                        ToolResult::text(text).with_structured(structured)
+                    }
+                    None => {
+                        // The launcher exited (D-Bus activation or a failed
+                        // start) and the hand-off budget in
+                        // `resolve_launched_windows` passed with no new
+                        // window ever appearing. This is not a success: we
+                        // have no pid, no window, and no way to know the app
+                        // actually started. Report a typed refusal instead
+                        // of a `pid: null` shape that reads as success.
+                        launch_handoff_timeout_result(
+                            &name,
+                            launcher_pid,
+                            LAUNCH_HANDOFF_BUDGET.as_secs(),
+                        )
+                    }
+                }
+            } else {
+                ToolResult::text(text).with_structured(structured)
+            };
+            let wait = launch_focus_wait(true, outcome.is_error == Some(true), has_windows);
+            (outcome, wait)
+        }
+        Ok(Ok((message, None, name))) => (
+            ToolResult::text(message).with_structured(json!({
+                "pid": Value::Null,
+                "bundle_id": Value::Null,
+                "name": name,
+                "running": Value::Null,
+                "active": false,
+                "windows": [],
+            })),
+            launch_focus_wait(true, false, false),
+        ),
+        Ok(Err(e)) => (
+            ToolResult::error(format!("Failed to launch: {e}")),
+            launch_focus_wait(child_spawned, true, false),
+        ),
+        Err(e) => (
+            ToolResult::error(format!("Task error: {e}")),
+            launch_focus_wait(child_spawned, true, false),
+        ),
+    };
+    let Some(focus_wait) = focus_wait else {
+        return outcome;
+    };
+    let until = (!focus_wait.is_zero()).then(|| crate::interaction::operation_deadline(focus_wait));
+    let focus_guard = restore_launch_focus(focus, until).await;
+    attach_launch_focus_guard(outcome, focus_guard.as_ref())
 }
 
 /// How long to wait for a newly mapped window or focus shift after an async
@@ -528,14 +527,9 @@ fn launch_focus_wait(
 
 async fn restore_launch_focus(
     focus: Option<crate::input::FocusSnapshot>,
-    wait: std::time::Duration,
+    wait_until: Option<std::time::Instant>,
 ) -> Option<crate::input::FocusGuardReport> {
     let snapshot = focus?;
-    // `operation_deadline` reads task-local `Dispatch` and thread-local `Action`
-    // state, so resolve the wait deadline and capture both bindings before
-    // crossing into `spawn_blocking` (also keeping `MAPPING_GUARD` bounded).
-    let wait_until = (!wait.is_zero()).then(|| crate::interaction::operation_deadline(wait));
-    let action = crate::input::action::current();
     // Pass `None` as `target_pid` on every launch: `launch_app` is always a
     // background operation, so even a second window of an already-focused
     // single-instance app (same pid) must not be treated as `SameAppDialog`
@@ -546,7 +540,6 @@ async fn restore_launch_focus(
     // `restored`. `user_switched`, `PriorClosed`, and `ModalOfPrior` do not
     // depend on `target_pid`.
     cua_driver_core::desktop_state::spawn_blocking(move || {
-        let _bound = action.map(crate::input::action::bind);
         snapshot.restore_if_changed_until(None, wait_until)
     })
     .await
@@ -1014,13 +1007,13 @@ mod launch_focus_tests {
 
     #[tokio::test]
     async fn restore_launch_focus_without_snapshot_returns_none() {
-        assert!(restore_launch_focus(None, std::time::Duration::ZERO)
-            .await
-            .is_none());
+        assert!(restore_launch_focus(None, None).await.is_none());
         let started = std::time::Instant::now();
-        assert!(restore_launch_focus(None, XDG_OPEN_FOCUS_WAIT)
-            .await
-            .is_none());
+        assert!(
+            restore_launch_focus(None, Some(std::time::Instant::now() + XDG_OPEN_FOCUS_WAIT))
+                .await
+                .is_none()
+        );
         assert!(started.elapsed() < std::time::Duration::from_millis(200));
     }
 
@@ -1057,7 +1050,8 @@ mod launch_focus_tests {
 
     #[tokio::test]
     async fn immediate_spawn_error_leaves_structured_content_none() {
-        let result = LaunchAppTool
+        let result = crate::tools::impl_::ToolState::new()
+            .tool(cua_driver_core::os_backend::Operation::Launch)
             .invoke(json!({ "name": "cua-driver-nonexistent-binary-9950" }))
             .await;
         assert_eq!(result.is_error, Some(true));
@@ -1443,7 +1437,7 @@ mod launch_focus_tests {
             .check()?;
         assert_eq!(conn.get_input_focus()?.reply()?.focus, second);
 
-        let report = restore_launch_focus(Some(snapshot), std::time::Duration::ZERO)
+        let report = restore_launch_focus(Some(snapshot), None)
             .await
             .expect("focus guard report");
         let restored_focus = conn.get_input_focus()?.reply()?.focus;
@@ -1489,9 +1483,12 @@ mod launch_focus_tests {
         });
 
         let started = std::time::Instant::now();
-        let report = restore_launch_focus(Some(snapshot), XDG_OPEN_FOCUS_WAIT)
-            .await
-            .expect("focus guard report");
+        let report = restore_launch_focus(
+            Some(snapshot),
+            Some(std::time::Instant::now() + XDG_OPEN_FOCUS_WAIT),
+        )
+        .await
+        .expect("focus guard report");
         let elapsed = started.elapsed();
         stealer.join().expect("stealer thread")?;
 
@@ -1607,9 +1604,12 @@ mod launch_focus_tests {
         });
 
         let started = std::time::Instant::now();
-        let report = restore_launch_focus(Some(snapshot), XDG_OPEN_FOCUS_WAIT)
-            .await
-            .expect("focus guard report");
+        let report = restore_launch_focus(
+            Some(snapshot),
+            Some(std::time::Instant::now() + XDG_OPEN_FOCUS_WAIT),
+        )
+        .await
+        .expect("focus guard report");
         let elapsed = started.elapsed();
         stealer.join().expect("stealer thread")?;
 
@@ -1720,9 +1720,12 @@ mod launch_focus_tests {
         conn.set_input_focus(InputFocus::PARENT, browser, x11rb::CURRENT_TIME)?
             .check()?;
 
-        let report = restore_launch_focus(Some(snapshot), XDG_OPEN_FOCUS_WAIT)
-            .await
-            .expect("focus guard report");
+        let report = restore_launch_focus(
+            Some(snapshot),
+            Some(std::time::Instant::now() + XDG_OPEN_FOCUS_WAIT),
+        )
+        .await
+        .expect("focus guard report");
         let restored_focus = conn.get_input_focus()?.reply()?.focus;
         let restored_active = read_window_prop32(&conn, root, active_atom);
         drop(_wm);
@@ -1764,8 +1767,9 @@ mod launch_focus_tests {
         let action = crate::input::action::Action::new(std::time::Duration::from_millis(80));
         let started = std::time::Instant::now();
         let report = {
-            let _bound = crate::input::action::bind(action);
-            restore_launch_focus(Some(snapshot), std::time::Duration::from_secs(5))
+            let until =
+                crate::input::Request::new(&action).deadline(std::time::Duration::from_secs(5));
+            restore_launch_focus(Some(snapshot), Some(until))
                 .await
                 .expect("focus guard report")
         };

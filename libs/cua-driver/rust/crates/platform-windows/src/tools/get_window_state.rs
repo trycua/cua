@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-};
-use serde_json::{json, Value};
-use std::sync::Arc;
+use cua_driver_contract::Platform;
+use cua_driver_core::accessibility::Projection;
+use cua_driver_core::os_backend::WindowImage;
+use cua_driver_core::snapshot_store::SnapshotFrameInput;
 
-use super::impl_::{is_chromium_browser_target, ToolState};
+use cua_driver_core::protocol::ToolResult;
+use serde_json::json;
+
+use super::impl_::is_chromium_browser_target;
+#[cfg(test)]
+use super::impl_::ToolState;
 
 #[cfg(test)]
 mod get_window_state_actions_tests {
@@ -49,9 +51,9 @@ mod get_window_state_actions_tests {
         let mut blank = node(Vec::new());
         blank.element_index = None;
         blank.name = None;
-        let nodes = vec![node(vec!["invoke".to_owned()]), text, blank];
-        assert!(build_element_entry(&nodes[1], None).is_none());
-        let observations = build_observations(&nodes);
+        let nodes = [node(vec!["invoke".to_owned()]), text, blank];
+        assert!(nodes[1].row().element(None).is_none());
+        let observations: Vec<_> = nodes.iter().filter_map(|n| n.row().observation()).collect();
         assert_eq!(observations.len(), 1);
         assert_eq!(
             serde_json::to_value(&observations[0]).unwrap(),
@@ -74,14 +76,19 @@ mod get_window_state_actions_tests {
         caption.automation_id = Some(String::new());
 
         assert_eq!(
-            build_element_entry(&field, Some(7)).unwrap()["automation_id"],
+            field.row().element(Some(7)).unwrap()["automation_id"],
             json!("dtReturn")
         );
-        assert!(build_element_entry(&node(Vec::new()), None)
+        assert!(node(Vec::new())
+            .row()
+            .element(None)
             .unwrap()
             .get("automation_id")
             .is_none());
-        let observations = build_observations(&[field, caption, agent]);
+        let observations: Vec<_> = [field, caption, agent]
+            .iter()
+            .filter_map(|n| n.row().observation())
+            .collect();
         assert_eq!(
             observations[0].automation_id, None,
             "an empty AutomationId is absent"
@@ -138,122 +145,6 @@ mod get_window_state_actions_tests {
     }
 }
 
-// ── get_window_state ─────────────────────────────────────────────────────────
-
-/// Build a single structured element entry for `get_window_state`.
-/// Returns `None` when the node has no `element_index` (non-actionable rows).
-fn build_element_entry(
-    n: &crate::uia::UiaNode,
-    snapshot_id: Option<u32>,
-) -> Option<serde_json::Value> {
-    let idx = n.element_index?;
-    // `label`: name → value → automation_id → help_text.
-    let label = n
-        .name
-        .clone()
-        .or_else(|| n.value.clone())
-        .or_else(|| n.automation_id.clone())
-        .or_else(|| n.help_text.clone());
-    let mut entry = json!({
-        "element_index": idx,
-        "role": n.control_type,
-        "depth": n.depth,
-    });
-    if let Some(snapshot_id) = snapshot_id {
-        entry["element_token"] = json!(cua_driver_core::element_token::token_for(snapshot_id, idx));
-    }
-    if let Some(id) = automation_id(n) {
-        entry["automation_id"] = json!(id);
-    }
-    if n.in_web_content {
-        entry["in_web_content"] = json!(true);
-    }
-    if let Some(label) = label {
-        entry["label"] = json!(label);
-    }
-    // Surface the element's value separately from `label` (which collapses
-    // name→value→automation_id→help): a control with both a name AND text
-    // (a ValuePattern edit holding typed content) would otherwise hide the
-    // text from a caller reading the structured side. See the macOS
-    // get_window_state builder for the rationale.
-    if let Some(value) = n.value.clone().filter(|v| !v.is_empty()) {
-        entry["value"] = json!(value);
-    }
-    if let Some(enabled) = n.enabled {
-        entry["enabled"] = json!(enabled);
-    }
-    if let Some(selected) = n.selected {
-        entry["selected"] = json!(selected);
-    }
-    if let Some(is_password) = n.is_password {
-        entry["is_password"] = json!(is_password);
-    }
-    if !n.actions.is_empty() {
-        entry["actions"] = json!(n.actions);
-    }
-    if let Some(parent) = n.parent_element_index {
-        entry["parent_index"] = json!(parent);
-    }
-    if let Some((l, t, r, b)) = n.rect {
-        entry["frame"] = json!({
-            "x": l,
-            "y": t,
-            "w": (r - l).max(0),
-            "h": (b - t).max(0),
-        });
-    }
-    Some(entry)
-}
-
-/// UIA `AutomationId`, which a provider may report as an empty string.
-fn automation_id(n: &crate::uia::UiaNode) -> Option<String> {
-    n.automation_id.clone().filter(|id| !id.is_empty())
-}
-
-/// The walk's display-only rows (static text, read-only values) as
-/// `observations`. They carry no `element_index` or `element_token` because
-/// no action can target them (#2958).
-fn build_observations(
-    nodes: &[crate::uia::UiaNode],
-) -> Vec<cua_driver_contract::WindowObservation> {
-    nodes
-        .iter()
-        .filter(|n| n.element_index.is_none())
-        .filter_map(|n| {
-            let value = n.value.clone().filter(|v| !v.is_empty());
-            let label = n
-                .name
-                .clone()
-                .or_else(|| n.value.clone())
-                .or_else(|| n.automation_id.clone())
-                .or_else(|| n.help_text.clone());
-            (label.is_some() || value.is_some()).then(|| cua_driver_contract::WindowObservation {
-                role: n.control_type.clone(),
-                depth: n.depth as u32,
-                automation_id: automation_id(n),
-                label,
-                value,
-                frame: n
-                    .rect
-                    .map(|(l, t, r, b)| cua_driver_contract::ElementFrame {
-                        x: f64::from(l),
-                        y: f64::from(t),
-                        w: f64::from((r - l).max(0)),
-                        h: f64::from((b - t).max(0)),
-                    }),
-                parent_index: n.parent_element_index.map(|i| i as u64),
-                in_web_content: n.in_web_content.then_some(true),
-            })
-        })
-        .collect()
-}
-
-pub struct GetWindowStateTool {
-    pub(crate) state: Arc<ToolState>,
-}
-
-static GWS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
 /// The UIA walker's own caps, which bound the saved walk defaults.
 pub(crate) const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits =
     cua_driver_core::walk_defaults::WalkLimits {
@@ -298,70 +189,47 @@ async fn read_window<T, I>(
     Ok((tree?, image))
 }
 
-#[async_trait]
-impl Tool for GetWindowStateTool {
-    fn def(&self) -> &ToolDef {
-        GWS_DEF.get_or_init(|| ToolDef {
-            name: "get_window_state".into(),
-            // Description ported from Swift `GetWindowStateTool.swift` with
-            // Windows-specific adaptations (UIA instead of AX; no SkyLight
-            // Space validation; no per-call `javascript` field — that's a
-            // macOS AppleScript hook).
-            description: "Read the UIA tree and screenshot of one HWND. window_id must belong to pid. No other \
-                window is substituted. Read before element actions and use `<snapshot_id>:N` as the \
-                element_token for row [N]. A new tree replaces this session's tokens for that window. Use \
-                `since:\"latest\"` for changes or `query` to narrow a large tree. Truncated results are \
-                partial. UIA may supply automation_id and flag password fields with is_password.\n\
-                \n\
-                Cross-check the image. Click in delivered screenshot pixels (centre of screenshot_frame). \
-                `frame` uses desktop coordinates and frame_scale reports resizing. Browser permission \
-                bubbles can lie outside the window. Check capture_coverage. For page dialogs use \
-                browser_cdp with Page.handleJavaScriptDialog. After an ineffective action, use a fresh get_desktop_state only if \
-                authorized for desktop input, then verify with another desktop snapshot.".into(),
-            input_schema: cua_driver_core::window_state_view::extend_input_schema(json!({"type":"object","required":["pid","window_id"],"properties":{
-                "session": cua_driver_core::tool_schema::session_schema(),
-                "pid":{"type":"integer","description":"Process ID from `list_apps`."},
-                "window_id":{"type":"integer","description":"HWND of the target window. Must belong to `pid`. Enumerate via `list_windows` or read from `launch_app`'s `windows` array."},
-                "include_accessibility_tree":{"type":"boolean","description":"Default true. False returns only the screenshot and window metadata, preserving existing tokens. At least one of tree or screenshot is required."},
-                "include_screenshot":{"type":"boolean","description":"Default true. False returns the tree only."},
-                "screenshot_out_file":{"type":"string","description":"When set, write the PNG to this file path instead of embedding base64 in the response. The structured output will contain `screenshot_file_path` instead."},
-                "query":{"type":"string","description":"Case-insensitive substring (a|b for either). Returns matching rows and ancestors with original indices. Compare returned_element_count and total_element_count."},
-                "max_elements":{"type":"integer","minimum":1,"description":"Walk limit (default 250 or saved setting, 5000 with full_output). With query, limits matching rows instead (default 5000). timeout_ms bounds the search."},
-                "max_depth":{"type":"integer","minimum":1,"description":"UIA depth excluding anonymous Group/Pane/Custom wrappers. Raw depth capped at 25. Saved default applies without query or full_output."},
-                "timeout_ms": cua_driver_core::tool_schema::timeout_ms_schema(),
-                "max_image_dimension":{"type":"integer","minimum":0,"description":"Override the screenshot long-edge limit in pixels. 0 gives native resolution."}
-            },"additionalProperties":false})),
-            // Swift annotation: idempotent: false (each call is a fresh snapshot).
-            read_only: true, destructive: false, idempotent: false, open_world: false,
-        })
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let display_only = match cua_driver_core::window_state_view::display_only(&args) {
-            Ok(display_only) => display_only,
-            Err(refusal) => return refusal,
-        };
-        // Swift error wording 1:1.
-        let pid = match args.get("pid").and_then(|v| v.as_i64()) {
-            Some(v) => v as u32,
-            None => return ToolResult::error("Missing required integer field pid."),
-        };
-        let hwnd =
-            match args.get("window_id").and_then(|v| v.as_u64()) {
-                Some(v) => v,
-                None => return ToolResult::error(
-                    "Missing required integer field window_id. Use `list_windows` to enumerate \
-                 the target app's windows, or read `launch_app`'s `windows` array.",
-                ),
-            };
+impl super::backend::Native {
+    pub(super) async fn observe_window(
+        &self,
+        request: cua_driver_core::os_backend::WindowRead,
+    ) -> ToolResult {
+        let cua_driver_core::os_backend::WindowRead {
+            args,
+            pid,
+            window_id,
+            session_id,
+            screenshot_out_file,
+            should_capture,
+            max_image_dimension,
+            encoding: _,
+            defaults: walk_defaults,
+            view,
+        } = request;
+        let max_elements = view.key.max_elements;
+        let observation_only = view.observation_only;
+        let want_tree = view.options.tree_read;
+        let hwnd = window_id.expect("Windows window id checked at ingress");
+        let max_depth = view.key.max_depth.unwrap_or(crate::uia::DEFAULT_MAX_DEPTH);
+        let max_dim = max_image_dimension
+            .unwrap_or_else(|| self.state.config.read().unwrap().max_image_dimension);
+        let timeout_ms = walk_defaults.resolve_timeout(args.get("timeout_ms"), None);
         // Validate window belongs to pid — Swift's hard error. The exact HWND is
         // probed through Win32 first; the desktop-wide UIA union (2 s deadline)
         // is consulted only on a miss (#4416).
         use crate::win32::PidWindowLookup;
-        let lookup =
-            tokio::task::spawn_blocking(move || crate::win32::lookup_window_for_pid(pid, hwnd))
-                .await
-                .unwrap_or(PidWindowLookup::Missing);
+        let (lookup, app_name) = tokio::task::spawn_blocking(move || {
+            let lookup = crate::win32::lookup_window_for_pid(pid, hwnd);
+            let name = match &lookup {
+                PidWindowLookup::Found(_) => {
+                    crate::win32::apps::process_name_and_path(pid).map(|(name, _)| name)
+                }
+                _ => None,
+            };
+            (lookup, name)
+        })
+        .await
+        .unwrap_or((PidWindowLookup::Missing, None));
         let window = match lookup {
             PidWindowLookup::Found(window) => window,
             PidWindowLookup::OtherPid(owner) => {
@@ -388,88 +256,17 @@ impl Tool for GetWindowStateTool {
             window.width,
             window.height,
         ));
-        let app_name = tokio::task::spawn_blocking(move || {
-            crate::win32::list_processes()
-                .into_iter()
-                .find(|p| p.pid == pid)
-                .map(|p| p.name)
-        })
-        .await
-        .ok()
-        .flatten();
-        use cua_driver_core::tool_args::ArgsExt;
-        // The per-call value overrides configured limits, including `0`
-        // for native resolution.
-        let max_image_dimension = match args.get("max_image_dimension") {
-            Some(value) => match value.as_u64().and_then(|v| u32::try_from(v).ok()) {
-                Some(value) => Some(value),
-                None => {
-                    return ToolResult::error(
-                        "max_image_dimension must be an integer between 0 and 4294967295.",
-                    )
-                }
-            },
-            None => None,
-        };
-        let max_dim = max_image_dimension
-            .unwrap_or_else(|| self.state.config.read().unwrap().max_image_dimension);
-        let view = match cua_driver_core::window_state_view::ViewOptions::from_args(&args) {
-            Ok(view) => view,
-            Err(refusal) => return refusal,
-        };
-        let query = args.opt_str("query");
-        let session_id = args.opt_str("_session_id");
-        let screenshot_out_file = args.opt_str("screenshot_out_file");
-        // `display_only` is the public form of the internal observation-only
-        // read: pixels for a preview, with no snapshot or capture change.
-        let observation_only = display_only
-            || args
-                .get("_observation_only")
-                .and_then(|value| value.as_bool())
-                == Some(true);
-        // Optional caps — when omitted, fall back to the saved defaults or
-        // the walker's built-in ones (#22865).
-        let walk_defaults = cua_driver_core::walk_defaults::active();
-        let max_elements = view.max_elements(&args, WALK_LIMITS, walk_defaults, observation_only);
-        let max_depth = view
-            .max_depth(&args, WALK_LIMITS, walk_defaults, observation_only)
-            .unwrap_or(crate::uia::DEFAULT_MAX_DEPTH);
-        let timeout_ms = walk_defaults.resolve_timeout(args.get("timeout_ms"), None);
-
-        // Always walk the UIA tree. The screenshot is returned by DEFAULT — the
-        // grounding frame the agent cross-checks the (sometimes-lying) tree
-        // against — but `include_screenshot:false` opts out of the grab entirely
-        // (tree only: the cheap path for re-indexing before an element ax action).
-        // `screenshot_out_file` still forces a capture to disk regardless. With
-        // `screenshot_out_file` the bytes go to disk and the path is surfaced
-        // instead of embedding base64; otherwise the base64 PNG is embedded.
-        let include_screenshot = args.get("include_screenshot").and_then(|v| v.as_bool());
-        // `include_accessibility_tree` (default true) mirrors include_screenshot:
-        // set false to SKIP the UIA walk and return just the screenshot + window
-        // metadata (the capture-only / preview path).
-        let do_tree = args
-            .get("include_accessibility_tree")
-            .and_then(|v| v.as_bool())
-            != Some(false);
-        let do_shot = include_screenshot != Some(false) || screenshot_out_file.is_some();
-        if !do_tree && !do_shot {
-            return ToolResult::error(
-                "Nothing to return: both include_accessibility_tree:false and \
-                 include_screenshot:false. Set at least one to true, or pass \
-                 screenshot_out_file to force a capture.",
-            );
-        }
-
         let state = self.state.clone();
-        let q = query.clone();
+        let q = view.key.query.clone();
         let out_file = screenshot_out_file.clone();
-        // The tree walk runs under `timeout_ms`. UIA's bulk BuildUpdatedCache
-        // cannot be interrupted (Chrome's provider can block indefinitely on
-        // property reads), so when the walk task itself outlives the budget
+        // The tree walk runs under `timeout_ms`, checked before each element. A
+        // single UIA call cannot be interrupted (Chrome's provider can block
+        // indefinitely on property reads), so when the walk task itself outlives
+        // the budget
         // the response carries an empty tree flagged `truncated` instead of an
         // error, and the screenshot below still comes back.
         let walk = async move {
-            if !do_tree {
+            if !want_tree {
                 return Ok(None);
             }
             let started = std::time::Instant::now();
@@ -528,7 +325,7 @@ impl Tool for GetWindowStateTool {
             // The previous `Err(_) => None` silently dropped the error and
             // upstream agents saw an empty response with no signal.
             let mut frame = None;
-            let (screenshot, screenshot_err, composited) = if do_shot {
+            let (screenshot, screenshot_err, composited) = if should_capture {
                 match crate::capture::screenshot_window_image_with_source(hwnd) {
                     Ok((raw, source, geometry)) => {
                         let (native_w, native_h) = raw.dimensions()?;
@@ -544,24 +341,14 @@ impl Tool for GetWindowStateTool {
                             max_dim,
                             cua_driver_core::image_utils::ScreenshotEncoding::Png,
                         )?;
-                        // `screenshot_out_file` set (any mode) → write to disk and
-                        // surface the path, never embed bytes. Otherwise (vision,
-                        // no out_file) → embed base64.
-                        if let Some(ref path) = out_file {
-                            std::fs::write(path, &png)?;
-                            (
-                                Some((None, Some(path.clone()), w, h, native_w, native_h, png)),
-                                None,
-                                source.composited(),
-                            )
-                        } else {
-                            use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-                            (
-                                Some((Some(B64.encode(&png)), None, w, h, native_w, native_h, png)),
-                                None,
-                                source.composited(),
-                            )
-                        }
+                        let image = WindowImage::encode(
+                            &png,
+                            (w, h),
+                            (native_w, native_h),
+                            cua_driver_core::image_utils::ScreenshotEncoding::Png,
+                            out_file,
+                        )?;
+                        (Some((image, png)), None, source.composited())
                     }
                     Err(e) => (None, Some(format!("{e}")), false),
                 }
@@ -572,7 +359,8 @@ impl Tool for GetWindowStateTool {
         };
         let capture = async move {
             match bounded_read(UIA_SCREENSHOT_TIMEOUT, read_pixels).await {
-                Ok(Some(result)) => result,
+                Ok(Some(result)) => result
+                    .map(|(shot, err, composited, frame)| (shot, err, false, composited, frame)),
                 Err(e) => Err(anyhow::anyhow!("task panic: {e}")),
                 Ok(None) => Ok((
                     None,
@@ -580,6 +368,7 @@ impl Tool for GetWindowStateTool {
                         "window capture did not finish within {}s",
                         UIA_SCREENSHOT_TIMEOUT.as_secs()
                     )),
+                    true,
                     false,
                     None,
                 )),
@@ -592,28 +381,41 @@ impl Tool for GetWindowStateTool {
             };
 
         match result {
-            Ok((screenshot_opt, screenshot_err, composited, frame)) => {
+            Ok((screenshot_opt, screenshot_err, screenshot_timed_out, composited, frame)) => {
                 let mut content = Vec::new();
                 let mut structured = json!({ "window_id": hwnd, "pid": pid });
-                let screenshot_scale =
-                    screenshot_opt
-                        .as_ref()
-                        .map(|(_, _, w, h, native_w, native_h, _)| {
-                            cua_driver_core::element_frame::capture_scale(
-                                (*w, *h),
-                                (*native_w, *native_h),
-                            )
-                        });
-                let mut published_snapshot = false;
-                let mut invalidated = Vec::new();
-
-                if let Some((tr, payload, walk, chromium_occluded)) = tree_result {
+                let frame_input = if let Some((image, _)) = screenshot_opt.as_ref() {
+                    SnapshotFrameInput::Captured {
+                        scale: image.capture_scale(),
+                        window_size: None,
+                    }
+                } else if screenshot_err.is_some() {
+                    SnapshotFrameInput::Failed {
+                        code: "px_capture_unavailable".to_owned(),
+                        timed_out: screenshot_timed_out,
+                    }
+                } else {
+                    SnapshotFrameInput::Omitted { window_size: None }
+                };
+                let (walked, payload) = tree_result
+                    .map(|(tr, payload, walk, occluded)| ((tr, walk, occluded), payload))
+                    .unzip();
+                let update = view.snapshot(
+                    &state.snapshots,
+                    (pid as i32, hwnd),
+                    session_id.as_deref(),
+                    payload,
+                    frame_input,
+                );
+                if let Some((tr, walk, chromium_occluded)) = walked {
                     let is_msaa = tr.nodes.iter().any(|node| node.msaa_role.is_some());
-                    let count = tr
-                        .nodes
-                        .iter()
-                        .filter(|n| n.element_index.is_some())
-                        .count();
+                    let mut tree = Projection::new(
+                        tr.nodes.iter().map(crate::uia::UiaNode::row),
+                        update.id,
+                        view.key.query.as_deref(),
+                        &tr.tree_markdown,
+                    );
+                    let count = tree.total;
                     let mut header = format!("window_id={hwnd} pid={pid} elements={count}\n");
                     if let Some(note) = walk.note() {
                         header.push_str(&note);
@@ -629,80 +431,19 @@ impl Tool for GetWindowStateTool {
                     content.push(cua_driver_core::protocol::Content::text(
                         header + &tr.tree_markdown,
                     ));
-                    structured["element_count"] = json!(count);
-                    // Verification consumes only structured rows, which still
-                    // omit non-actionable UIA nodes on Windows. A complete
-                    // native walk cannot prove absence in that projection.
-                    structured["elements_complete"] =
-                        json!(tr.elements_complete && !observation_only);
-                    structured["tree_markdown"] = json!(tr.tree_markdown);
                     walk.apply(&mut structured);
-
-                    let (snapshot_id, replaced) = (!observation_only)
-                        .then(|| {
-                            state.snapshots.publish_for_session(
-                                pid as i32,
-                                hwnd,
-                                payload,
-                                session_id.as_deref(),
-                                screenshot_scale,
-                            )
-                        })
-                        .flatten()
-                        .unzip();
-                    published_snapshot = snapshot_id.is_some();
-                    invalidated.extend(replaced.into_iter().flatten());
-
-                    // Structured `elements` array — preferred consumption
-                    // path. Shape matches the cross-platform spec:
-                    // `{element_index, element_token, role, label, depth,
-                    // actions?, parent_index?, frame?: {x,y,w,h}}`. Frame is
-                    // included when UIA reported a usable BoundingRectangle.
-                    let elements: Vec<serde_json::Value> = tr
-                        .nodes
-                        .iter()
-                        .filter_map(|n| build_element_entry(n, snapshot_id))
-                        .collect();
-                    let elements = cua_driver_core::element_query::project_elements_for_query(
-                        elements,
-                        query.as_deref(),
-                        &tr.tree_markdown,
-                    );
-                    // Screenshot pixels: the capture's top-left is the DWM
-                    // bitmap origin (the inverse of the pixel tools'
-                    // `bitmap_to_screen`), downsized by delivered/native.
-                    let elements = match (screenshot_opt.as_ref(), frame) {
-                        (Some((_, _, w, h, native_w, native_h, _)), Some(crop)) => {
-                            cua_driver_core::element_frame::with_screenshot_frames(
-                                elements,
-                                (f64::from(crop.left), f64::from(crop.top)),
-                                cua_driver_core::element_frame::delivered_scale(
-                                    (*w, *h),
-                                    (*native_w, *native_h),
-                                ),
-                            )
-                        }
-                        _ => elements,
-                    };
-                    structured["total_element_count"] = json!(count);
-                    structured["returned_element_count"] = json!(elements.len());
-                    structured["elements"] = json!(elements);
-                    cua_driver_core::element_query::publish_observations(
-                        &mut structured,
-                        build_observations(&tr.nodes),
-                        query.as_deref(),
-                    );
-                    // Surface 6: snapshot id mirror for debug correlation.
-                    if let Some(snapshot_id) = snapshot_id {
-                        structured["snapshot_id"] = json!(
-                            cua_driver_core::element_token::format_snapshot_id(snapshot_id)
+                    if let (Some((image, _)), Some(crop)) = (screenshot_opt.as_ref(), frame) {
+                        tree.elements = cua_driver_core::element_frame::with_screenshot_frames(
+                            tree.elements,
+                            (f64::from(crop.left), f64::from(crop.top)),
+                            image.delivered_scale(),
                         );
                     }
-                    structured["_note"] = json!(
-                        "Prefer `elements` — `tree_markdown` will continue to work \
-                         but new fields will only be added to the structured side. \
-                         Issue #22865: use `max_elements` / `max_depth` to bound the \
-                         UIA walk on apps with very large trees."
+                    tree.publish(
+                        &mut structured,
+                        Platform::Windows,
+                        tr.tree_markdown,
+                        tr.elements_complete && !observation_only,
                     );
                     // Best-effort-background ladder: a UIA walk that ran but found
                     // zero actionable elements is NOT a clean snapshot — the window
@@ -749,59 +490,10 @@ impl Tool for GetWindowStateTool {
                     }
                 }
 
-                // A screenshot-only read adds an image but no element rows: it
-                // refreshes the current snapshot's pixel frame in place and
-                // keeps its tokens valid. Only a window with no element
-                // snapshot yet gets a new, empty one.
-                let mut refreshed = None;
-                if let (false, false, Some(scale)) =
-                    (observation_only, published_snapshot, screenshot_scale)
-                {
-                    refreshed = state.snapshots.refresh_screenshot_for_session(
-                        pid as i32,
-                        hwnd,
-                        session_id.as_deref(),
-                        scale,
-                        None,
-                    );
-                    if refreshed.is_none() {
-                        let payload = crate::uia::snapshot::UiaSnapshot::from_nodes(
-                            &mut [],
-                            crate::uia::snapshot::SnapshotKind::Uia,
-                        );
-                        if let Some((_, replaced)) = state.snapshots.publish_for_session(
-                            pid as i32,
-                            hwnd,
-                            payload,
-                            session_id.as_deref(),
-                            screenshot_scale,
-                        ) {
-                            invalidated.extend(replaced);
-                        }
-                    }
-                }
-                if let Some(id) = refreshed {
-                    let sid = cua_driver_core::element_token::format_snapshot_id(id);
-                    content.push(cua_driver_core::protocol::Content::text(format!(
-                        "Screenshot only: snapshot {sid} keeps its rows, and its element_tokens \
-                         ({sid}:N) stay valid."
-                    )));
-                    structured["snapshot_id"] = json!(sid);
-                    structured["screenshot_refreshed_snapshot"] = json!(true);
-                }
-                if !invalidated.is_empty() {
-                    let ids: Vec<String> = invalidated
-                        .into_iter()
-                        .map(cua_driver_core::element_token::format_snapshot_id)
-                        .collect();
-                    content.push(cua_driver_core::protocol::Content::text(format!(
-                        "Invalidated snapshots {}: their element_tokens are stale.",
-                        ids.join(", ")
-                    )));
-                    structured["invalidated_snapshot_ids"] = json!(ids);
-                }
-
-                if let Some((b64_opt, file_path, w, h, native_w, native_h, png)) = screenshot_opt {
+                update.append(&mut content, &mut structured);
+                if let Some((mut image, png)) = screenshot_opt {
+                    let (w, h) = image.size;
+                    let (native_w, native_h) = image.original;
                     let capture_id = if !observation_only {
                         if let Some(bridge) = &state.capture_bridge {
                             let geometry = match crate::capture_admission::CaptureGeometry::new(
@@ -836,43 +528,8 @@ impl Tool for GetWindowStateTool {
                     } else {
                         None
                     };
-                    // base64 is embedded only when no out_file was given (vision
-                    // path). With `screenshot_out_file` the bytes went to disk and
-                    // we surface the path instead — never both. Keep a text content
-                    // part when the image went to disk so the response is never
-                    // empty on the capture-only path (which has no tree markdown).
-                    if let Some(b64) = b64_opt {
-                        content.push(cua_driver_core::protocol::Content::image_png(b64));
-                    } else if let Some(fp) = &file_path {
-                        content.push(cua_driver_core::protocol::Content::text(format!(
-                            "window_id={hwnd} pid={pid} size={w}x{h} screenshot written to {fp}"
-                        )));
-                    }
-                    structured["screenshot_width"] = json!(w);
-                    structured["screenshot_height"] = json!(h);
-                    structured["screenshot_frame_valid"] = json!(frame.is_some());
-                    cua_driver_core::element_frame::publish_frame_dimensions(
-                        &mut structured,
-                        (w, h),
-                        (native_w, native_h),
-                    );
-                    if !observation_only {
-                        cua_driver_core::element_frame::publish_coordinate_space(
-                            &mut structured,
-                            w,
-                            h,
-                        );
-                    }
-                    // Surface 7: mirror the MCP image part's `mimeType` onto
-                    // the structured payload so consumers don't have to sniff
-                    // magic bytes off the base64 to know the format.
-                    structured["screenshot_mime_type"] = json!("image/png");
-                    if let Some(capture_id) = capture_id {
-                        structured["capture_id"] = json!(capture_id);
-                    }
-                    if let Some(fp) = file_path {
-                        structured["screenshot_file_path"] = json!(fp);
-                    }
+                    image.append(&mut content, pid, hwnd);
+                    image.publish(&mut structured, &view, frame.is_some(), capture_id);
                 } else if let Some(err) = screenshot_err {
                     // Capture failed (most commonly because the target is
                     // minimized — see #1973). Surface the reason in BOTH the
@@ -920,7 +577,7 @@ impl Tool for GetWindowStateTool {
                         json!(unsafe { IsWindowEnabled(HWND(hwnd as *mut _)) }.as_bool());
                     structured["owned_windows"] = json!(owned);
                 }
-                cua_driver_core::element_frame::publish_window_coordinate_frame(&mut structured);
+
                 if composited {
                     structured["screenshot_composited"] = json!(true);
                 }
@@ -932,49 +589,8 @@ impl Tool for GetWindowStateTool {
                     ),
                 );
 
-                // Preserve this marker even on an empty preview. The live reader
-                // checks it before retrying a missing display-only capture.
-                if display_only {
-                    cua_driver_core::window_state_view::mark_display_only(&mut structured);
-                }
-
-                // The capture-only path (include_accessibility_tree:false) leaves
-                // `content` empty if the screenshot was also unavailable. Return a
-                // structured error rather than a "successful" response with no
-                // content parts (consistent with the tree+screenshot path, which
-                // always carries at least the tree markdown).
-                if content.is_empty() {
-                    return ToolResult::error(format!(
-                        "No content produced for window_id {hwnd}: the accessibility tree was \
-                         skipped (include_accessibility_tree:false) and no screenshot was returned."
-                    ))
-                    .with_structured(structured);
-                }
-
-                if !observation_only {
-                    cua_driver_core::window_state_view::apply(
-                        &view,
-                        &cua_driver_core::window_state_view::ViewContext {
-                            pid: i64::from(pid),
-                            window_id: hwnd,
-                            key: cua_driver_core::window_state_view::ViewKey {
-                                query: query.clone(),
-                                max_elements,
-                                max_depth: Some(max_depth),
-                            },
-                            focus_probe: None,
-                        },
-                        &mut content,
-                        &mut structured,
-                    );
-                }
-
-                ToolResult {
-                    content,
-                    is_error: None,
-                    structured_content: Some(structured),
-                    action_record: None,
-                }
+                let missing=content.is_empty().then(||format!("No content produced for window_id {hwnd}: the accessibility tree was skipped (include_accessibility_tree:false) and no screenshot was returned."));
+                view.finish(i64::from(pid), hwnd, content, structured, None, missing)
             }
             Err(e) => ToolResult::error(format!("Error: {e}")),
         }
@@ -983,7 +599,7 @@ impl Tool for GetWindowStateTool {
 
 #[cfg(test)]
 mod display_only_tests {
-    use super::{GetWindowStateTool, ToolState};
+    use super::ToolState;
     use cua_driver_core::tool::Tool;
 
     #[test]
@@ -1057,9 +673,7 @@ mod display_only_tests {
     // T3 Code feature-detects the preview mode from this schema property.
     #[test]
     fn display_only_is_advertised() {
-        let tool = GetWindowStateTool {
-            state: ToolState::new(None),
-        };
+        let tool = ToolState::new(None).tool(cua_driver_core::os_backend::Operation::Window);
         assert_eq!(
             tool.def().input_schema["properties"]["display_only"]["type"],
             "boolean"
@@ -1068,9 +682,7 @@ mod display_only_tests {
 
     #[tokio::test]
     async fn display_only_refuses_accessibility_snapshot_requests() {
-        let tool = GetWindowStateTool {
-            state: ToolState::new(None),
-        };
+        let tool = ToolState::new(None).tool(cua_driver_core::os_backend::Operation::Window);
         for tree in [None, Some(true)] {
             let mut args = serde_json::json!({"pid": 42, "window_id": 7, "display_only": true});
             if let Some(tree) = tree {

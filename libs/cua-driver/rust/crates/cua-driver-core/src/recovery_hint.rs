@@ -994,15 +994,15 @@ fn effect_hint(c: &Ctx, effect: &str) -> Option<RecoveryHint> {
     }
     let noop = effect == "suspected_noop";
     let text = match (c.tool, noop) {
-        ("click" | "double_click" | "right_click", false) => {
+        ("click", false) => {
             "The click was sent but nothing confirmed it. Read what changed before clicking again; a \
              repeat can toggle or double-fire."
         }
-        ("click" | "double_click" | "right_click", true) => {
+        ("click", true) => {
             "The click probably did nothing. Read the window, then aim again from the fresh screenshot or \
              use the element's own action (element_token)."
         }
-        ("drag" | "mouse_drag" | "parallel_mouse_drag", _) => {
+        ("drag" | "parallel_mouse_drag", _) => {
             "The drag was posted but no drop was confirmed. Read what changed before repeating. If nothing \
              moved, start the press inside the item (pixels of the latest screenshot) or use a Move \
              control or menu instead."
@@ -1015,7 +1015,7 @@ fn effect_hint(c: &Ctx, effect: &str) -> Option<RecoveryHint> {
             "The text probably did not land. Read the field before retrying, or it may be \
              duplicated."
         }
-        ("press_key" | "hotkey", _) => {
+        ("press_key", _) => {
             "The key was sent but its effect is not confirmed. Read what changed before sending it again."
         }
         ("scroll", _) => {

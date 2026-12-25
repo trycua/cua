@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use indexmap::IndexMap;
 use uuid::Uuid;
 
-use super::refusal::{BrowserRefusal, BrowserRefusalCode};
+use super::refusal::BrowserRefusal;
 use super::types::{
     BindingQuality, EndpointAccessClass, EndpointTransport, ProcessFingerprint, Rect,
 };
@@ -115,8 +115,7 @@ impl BrowserStore {
                     && old.generation == fresh.generation
             })
             .ok_or_else(|| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserBindingStale,
+                BrowserRefusal::binding_stale(
                     "the original browser binding changed; bind the window again",
                 )
             })?;
@@ -159,13 +158,10 @@ impl BrowserStore {
             .and_then(|s| s.targets.get(target_id))
             .cloned()
             .ok_or_else(|| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserBindingStale,
-                    format!(
-                        "target {target_id} is not a live binding in this session — \
+                BrowserRefusal::binding_stale(format!(
+                    "target {target_id} is not a live binding in this session — \
                          re-run get_browser_state with pid + window_id"
-                    ),
-                )
+                ))
             })
     }
     /// Drop the whole namespace for an ended session. Wired to
@@ -207,6 +203,7 @@ impl Default for BrowserStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browser::refusal::BrowserRefusalCode;
     use crate::browser::types::BindingQuality;
 
     fn record() -> TargetRecord {

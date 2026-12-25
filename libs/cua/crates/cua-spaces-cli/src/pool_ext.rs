@@ -6,9 +6,7 @@
 //! account's machines with nothing to set up. This module is the glue to
 //! the daemon: the signed-in account and its relay, the account's machines
 //! that provide Spaces and how to reach them, this machine's own job
-//! runner, and Modal when it is connected here. It also lends the pool keys
-//! to the cloud tokens sealed to the account's devices
-//! ([`crate::cloud_tokens`]).
+//! runner, and Modal when it is connected here.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -23,7 +21,7 @@ use cua_spaces_cluster::coordinator::durable::{
     DurableConnection, SetupHook, SetupOutcome, SpaceSetup,
 };
 use cua_spaces_cluster::coordinator::store::NodeRow;
-use cua_spaces_cluster::pool::keys::{DeviceSigner, PoolKeys};
+use cua_spaces_cluster::pool::keys::DeviceSigner;
 use cua_spaces_cluster::pool::relay::{PoolAuth, RelayPool};
 use cua_spaces_cluster::pool::seal::PoolSecret;
 use cua_spaces_cluster::pool::{AgentConfig, Host, PoolAgent, PoolMachine};
@@ -71,15 +69,6 @@ impl DaemonExtension for PoolExtension {
         let agent = Arc::new(tokio::sync::OnceCell::new());
         // Durable Spaces are kept by whichever machine coordinates.
         spaces.set_pool(Some(Arc::new(DurableRequests(agent.clone()))));
-        // Hetzner and Modal tokens are sealed with the pool keys, in this
-        // process too (no daemon needed).
-        cua_byoc::sealed::set_pool_sealer(Some(Arc::new(
-            crate::cloud_tokens::PoolKeysSealer::new(pool_keys_fn(DaemonHost::new(
-                spaces.clone(),
-                cx.home.to_path_buf(),
-                None,
-            ))),
-        )));
         Some(Arc::new(Attached {
             spaces: spaces.clone(),
             home: cx.home.to_path_buf(),
@@ -264,43 +253,6 @@ type CachedSigner = (
 /// The name of this device's pool key in the credential store (the OS
 /// vault for Cua-signed builds, else a 0600 file), next to its device key.
 const POOL_KEY_SECRET: &str = "pool-key";
-
-/// This device's pool keys on the account it is signed in to now (the
-/// same keys the pool agent keeps, made once per relay account).
-fn pool_keys_fn(host: Arc<DaemonHost>) -> crate::cloud_tokens::KeysFn {
-    use cua_byoc::sealed::SealerError;
-    // The keys made last, by the relay pool they are for.
-    type Made = Option<(String, Arc<PoolKeys>)>;
-    let cache: Arc<tokio::sync::Mutex<Made>> = Arc::default();
-    Arc::new(move || {
-        let (host, cache) = (host.clone(), cache.clone());
-        Box::pin(async move {
-            let relay = host.relay().await.ok_or_else(|| {
-                SealerError::Unavailable(
-                    "this device is not signed in to Cua (run `cua auth login`)".into(),
-                )
-            })?;
-            let signer = host.device_signer(&relay).await.ok_or_else(|| {
-                SealerError::Unavailable(
-                    "this device has no device key yet (run `cua auth login`)".into(),
-                )
-            })?;
-            let pool = relay.key();
-            let mut c = cache.lock().await;
-            if let Some((k, keys)) = c.as_ref()
-                && *k == pool
-                && keys.device() == signer.device()
-            {
-                return Ok(keys.clone());
-            }
-            let secret = host.pool_secret().map_err(SealerError::Unavailable)?;
-            let account = pool.rsplit_once('#').map(|(_, a)| a).unwrap_or_default();
-            let keys = PoolKeys::new(account, signer, secret, Arc::new(relay.clone()));
-            *c = Some((pool, keys.clone()));
-            Ok(keys)
-        })
-    })
-}
 
 impl DaemonHost {
     fn new(

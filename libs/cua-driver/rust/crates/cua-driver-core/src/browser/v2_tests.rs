@@ -313,6 +313,8 @@ struct FixturePlatform {
 /// and which restores core asked for.
 #[derive(Default)]
 struct FixtureFocus {
+    product: Option<BrowserProduct>,
+    endpoint_ready: bool,
     accept_consent: bool,
     consent_response_ready: Option<Arc<tokio::sync::Notify>>,
     consent_attempts: StdMutex<Vec<u8>>,
@@ -433,7 +435,7 @@ impl BrowserPlatform for FixturePlatform {
         Ok(BrowserClassification {
             is_browser: true,
             engine: BrowserEngineFamily::Chromium,
-            product_kind: BrowserProduct::GoogleChrome,
+            product_kind: self.focus.product.unwrap_or(BrowserProduct::GoogleChrome),
             product: Some("MockChrome".into()),
             channel: Some("stable".into()),
             // The mock endpoint is an explicit in-process harness, not a
@@ -499,12 +501,14 @@ impl BrowserPlatform for FixturePlatform {
         if !self.managed_endpoint_visible {
             return Ok(None);
         }
-        self.discover_existing_profile_endpoint(pid).await
+        self.discover_existing_profile_endpoint(pid, BrowserProduct::GoogleChrome)
+            .await
     }
 
     async fn discover_existing_profile_endpoint(
         &self,
         pid: i64,
+        _product: BrowserProduct,
     ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
         if !self.existing_endpoint_visible.load(Ordering::SeqCst) {
             return Ok(None);
@@ -525,6 +529,7 @@ impl BrowserPlatform for FixturePlatform {
     async fn reprove_existing_profile_endpoint(
         &self,
         pid: i64,
+        _product: BrowserProduct,
         expected_ws_url: &str,
     ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
         if expected_ws_url != self.ws_url {
@@ -562,7 +567,7 @@ impl BrowserPlatform for FixturePlatform {
     async fn setup_existing_profile_endpoint(
         &self,
         request: ExistingProfileSetupRequest,
-    ) -> Result<ExistingProfileSetupOutcome, BrowserRefusal> {
+    ) -> Result<super::setup::PendingSetup, BrowserRefusal> {
         self.setup_invoked.store(true, Ordering::SeqCst);
         // With `attach_activates_browser`, the browser brings itself to the
         // front during setup, the way Chrome does to show its consent prompt.
@@ -592,42 +597,39 @@ impl BrowserPlatform for FixturePlatform {
                 }
             }
         }
-        Ok(ExistingProfileSetupOutcome {
-            opened_setup_page: true,
-            closed_setup_page: false,
-            enabled_remote_debugging: true,
-            used_bounded_pixel_fallback: false,
-            focused_setup_address_field: true,
-            foregrounded_window: false,
-            injected_global_input: false,
-            endpoint: Some(OwnedEndpoint {
-                ws_url: self.ws_url.clone(),
-                http_port: None,
-                transport: EndpointTransport::DevToolsActivePort,
-                ownership: EndpointOwnershipProof {
-                    method: EndpointOwnershipMethod::ListeningSocketPid,
-                    owner_pid: 1,
-                    listener_pid: None,
-                    detail: Some("fixture exact setup transition".to_owned()),
-                },
-            }),
-        })
-    }
-
-    async fn commit_existing_profile_setup(
-        &self,
-        _request: ExistingProfileSetupRequest,
-    ) -> Result<bool, BrowserRefusal> {
-        Ok(true)
-    }
-
-    async fn abort_existing_profile_setup(
-        &self,
-        _request: ExistingProfileSetupRequest,
-        error: BrowserRefusal,
-    ) -> BrowserRefusal {
-        self.setup_aborted.store(true, Ordering::SeqCst);
-        error
+        struct FixtureSetup(Arc<AtomicBool>);
+        impl super::setup::SetupUi for FixtureSetup {
+            fn commit(self: Box<Self>) -> Result<Option<bool>, BrowserRefusal> {
+                Ok(Some(true))
+            }
+            fn rollback(self: Box<Self>, error: BrowserRefusal, _: bool) -> BrowserRefusal {
+                self.0.store(true, Ordering::SeqCst);
+                error
+            }
+        }
+        Ok(super::setup::PendingSetup::new(
+            ExistingProfileSetupOutcome {
+                opened_setup_page: true,
+                closed_setup_page: false,
+                enabled_remote_debugging: true,
+                used_bounded_pixel_fallback: false,
+                focused_setup_address_field: true,
+                foregrounded_window: false,
+                injected_global_input: false,
+                endpoint: Some(OwnedEndpoint {
+                    ws_url: self.ws_url.clone(),
+                    http_port: None,
+                    transport: EndpointTransport::DevToolsActivePort,
+                    ownership: EndpointOwnershipProof {
+                        method: EndpointOwnershipMethod::ListeningSocketPid,
+                        owner_pid: 1,
+                        listener_pid: None,
+                        detail: Some("fixture exact setup transition".to_owned()),
+                    },
+                }),
+            },
+            FixtureSetup(self.setup_aborted.clone()),
+        ))
     }
 
     async fn handle_existing_profile_consent(
@@ -873,7 +875,7 @@ async fn attach_fixture(
             managed_endpoint_visible: false,
             process_role: BrowserProcessRole::StandaloneConsumer,
             managed_discovery_invoked: Arc::new(AtomicBool::new(false)),
-            existing_endpoint_visible: Arc::new(AtomicBool::new(false)),
+            existing_endpoint_visible: Arc::new(AtomicBool::new(focus.endpoint_ready)),
             setup_invoked: setup_invoked.clone(),
             setup_aborted: Arc::new(AtomicBool::new(false)),
             stall_consent: false,
@@ -1485,6 +1487,48 @@ async fn approved_existing_profile_setup_reports_exact_side_effects() {
         }))
         .await;
     assert_eq!(structured(&state)["status"], "ok", "{}", structured(&state));
+}
+
+#[tokio::test]
+async fn manual_setup_precedes_foreground_advice_and_never_opens_setup_ui() {
+    for (endpoint_ready, frontmost, expected) in [
+        (false, 99, "browser_requires_setup"),
+        (false, 1, "browser_requires_setup"),
+        (true, 99, "background_unavailable"),
+        (true, 1, "attached_existing_profile"),
+    ] {
+        let (f, _, provider) = attach_fixture(FixtureFocus {
+            product: Some(BrowserProduct::Helium),
+            endpoint_ready,
+            attach_activates_browser: true,
+            frontmost: StdMutex::new(Some(frontmost)),
+            ..FixtureFocus::default()
+        })
+        .await;
+        let result = BrowserPrepareTool::new(f.engine.clone())
+            .invoke(json!({
+                "pid":1, "window_id":7, "session":SESSION,
+                "strategy":{"kind":"existing_profile"}
+            }))
+            .await;
+        let data = structured(&result);
+        assert!(!f.setup_invoked.load(Ordering::SeqCst));
+        if expected == "attached_existing_profile" {
+            assert_eq!(data["action"], expected, "{data}");
+        } else {
+            assert_eq!(data["refusal"]["code"], expected, "{data}");
+            assert!(!provider.consent_seen.load(Ordering::SeqCst));
+            assert!(f.state.lock().unwrap().calls.is_empty());
+        }
+        if !endpoint_ready {
+            let message = data["refusal"]["message"].as_str().unwrap();
+            assert!(
+                message.contains("helium://inspect/#remote-debugging"),
+                "{message}"
+            );
+            assert!(!message.contains("foreground"));
+        }
+    }
 }
 
 #[tokio::test]
@@ -2126,10 +2170,7 @@ async fn owned_endpoint_transitions_refuse_before_dispatch() {
                     "browser_endpoint_owner_mismatch",
                 ),
                 _ => (
-                    Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRouteUnavailable,
-                        "unreadable profile",
-                    )),
+                    Err(BrowserRefusal::route_unavailable("unreadable profile")),
                     "browser_route_unavailable",
                 ),
             };

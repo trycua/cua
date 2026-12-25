@@ -150,9 +150,17 @@ impl ServeGate {
                 }
             },
         );
-        crate::serve::settle_permission_gate(driver, gate_result.is_ok(), move || {
-            gate::wait_for_grants(&slow_opts)
+        let gate_passed = gate_result.is_ok();
+        crate::serve::settle_permission_gate(driver, gate_passed, move || {
+            let result = gate::wait_for_grants(&slow_opts);
+            if result.is_ok() {
+                platform_macos::capture::start_capture_warmup();
+            }
+            result
         });
+        if gate_passed {
+            platform_macos::capture::start_capture_warmup();
+        }
         let gate_context = gate::telemetry_context();
         if gate_context.engaged {
             telemetry::capture_permissions_gate_completed(

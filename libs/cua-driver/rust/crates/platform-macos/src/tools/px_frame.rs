@@ -2,8 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! The one place that turns window-local screenshot pixels into screen
-//! coordinates for the pixel rungs (`click`, `double_click`, `right_click`,
-//! `drag`, `scroll`).
+//! coordinates for the pixel rungs (`click`, `drag`, `scroll`).
 //!
 //! Issue #2237: each of those tools carried a byte-identical copy of this
 //! translation, and every copy silently reinterpreted window-local pixels as
@@ -24,18 +23,35 @@ pub struct WindowPxFrame {
     pub bounds: WindowBounds,
     /// Physical capture pixels per logical point (1.0 non-Retina, 2.0 Retina).
     pub scale: f64,
+    pub native_size: (u32, u32),
 }
 
 impl WindowPxFrame {
-    /// Window-local capture pixels → `(screen_x, screen_y, local_pt_x,
-    /// local_pt_y)`. Routed clicks post the screen pair as the event location
-    /// and stamp the local pair as its window location, as a real click carries
-    /// them.
-    pub fn to_screen(&self, cx: f64, cy: f64) -> (f64, f64, f64, f64) {
-        let lx = cx / self.scale;
-        let ly = cy / self.scale;
-        (self.bounds.x + lx, self.bounds.y + ly, lx, ly)
+    /// The screen point and the window-local point of a window-local capture
+    /// pixel. Routed clicks post the first as the event location and stamp the
+    /// second as its window location, as a real click carries them.
+    pub fn to_screen(&self, cx: f64, cy: f64) -> ((f64, f64), (f64, f64)) {
+        let (lx, ly) = (cx / self.scale, cy / self.scale);
+        ((self.bounds.x + lx, self.bounds.y + ly), (lx, ly))
     }
+}
+
+/// Refuse a window-local point outside the window at `bounds`.
+pub fn refuse_outside(
+    tool: &str,
+    wid: u32,
+    (lx, ly): (f64, f64),
+    bounds: &WindowBounds,
+) -> Result<(), ToolResult> {
+    if lx >= 0.0 && ly >= 0.0 && lx <= bounds.width && ly <= bounds.height {
+        return Ok(());
+    }
+    Err(ToolResult::error(format!(
+        "{tool}: window-local point ({lx:.1}, {ly:.1}) pt lies outside window {wid}'s \
+         {:.0}×{:.0} pt frame; background delivery refused. Re-read coordinates from a fresh \
+         get_window_state screenshot.",
+        bounds.width, bounds.height
+    )))
 }
 
 /// Why a window-local pixel action cannot be translated.
@@ -106,27 +122,38 @@ pub fn validate_capture_frame(
     }
 }
 
-/// Resolve `window_id`'s screen origin and capture scale. Blocking: enumerates
-/// CGWindowList and takes one window capture to measure the scale.
+/// Resolve the live origin and scale on a blocking worker.
 pub fn resolve_window_px_frame(window_id: u32) -> Result<WindowPxFrame, PxFrameError> {
-    let bounds = crate::windows::window_bounds_by_id(window_id)
-        .filter(|b| b.width > 0.0 && b.height > 0.0)
+    resolve(None, window_id)
+}
+
+fn resolve(pid: Option<i32>, window_id: u32) -> Result<WindowPxFrame, PxFrameError> {
+    let info = crate::windows::describe_window(window_id)
+        .filter(|w| {
+            pid.is_none_or(|pid| w.pid == pid) && w.bounds.width > 0. && w.bounds.height > 0.
+        })
         .ok_or(PxFrameError::WindowNotFound { window_id })?;
-    // A window-local point is meaningful only when the current capture proves
-    // the same frame and scale. Never guess 1× on capture failure.
-    let png = crate::capture::screenshot_window_bytes(window_id).map_err(|e| {
-        PxFrameError::CaptureUnavailable {
-            window_id,
-            reason: e.to_string(),
-        }
-    })?;
-    let (pw, ph) =
-        crate::capture::png_dimensions(&png).map_err(|e| PxFrameError::CaptureUnavailable {
-            window_id,
-            reason: e.to_string(),
-        })?;
-    let scale = validate_capture_frame(window_id, &bounds, pw, ph)?;
-    Ok(WindowPxFrame { bounds, scale })
+    let cached = cua_driver_core::desktop_state::DesktopMode::foreground()
+        .then(|| crate::capture::cached_window_dimensions(&info))
+        .flatten();
+    // Keep raw pixels on a miss. Encoding a PNG to immediately decode its
+    // dimensions used to dominate this branch.
+    let native_size = match cached {
+        Some(size) => size,
+        None => crate::capture::screenshot_window_image(window_id)
+            .and_then(|raw| raw.dimensions())
+            .map_err(|e| PxFrameError::CaptureUnavailable {
+                window_id,
+                reason: e.to_string(),
+            })?,
+    };
+    let bounds = info.bounds;
+    let scale = validate_capture_frame(window_id, &bounds, native_size.0, native_size.1)?;
+    Ok(WindowPxFrame {
+        bounds,
+        scale,
+        native_size,
+    })
 }
 
 /// The shared refusal for a pixel action whose window cannot be framed.
@@ -209,8 +236,10 @@ pub fn error_structured(error: &PxFrameError) -> serde_json::Value {
 
 /// Resolve the frame off the async path, mapping both the task error and the
 /// refusal onto a `ToolResult` the caller can return directly.
-pub async fn resolve_or_refuse(window_id: u32) -> Result<WindowPxFrame, ToolResult> {
-    match tokio::task::spawn_blocking(move || resolve_window_px_frame(window_id)).await {
+pub async fn resolve_or_refuse(pid: i32, window_id: u32) -> Result<WindowPxFrame, ToolResult> {
+    match cua_driver_core::desktop_state::spawn_blocking(move || resolve(Some(pid), window_id))
+        .await
+    {
         Ok(Ok(frame)) => Ok(frame),
         Ok(Err(e)) => Err(refusal(&e)),
         Err(e) => Err(ToolResult::error(format!(
@@ -232,22 +261,16 @@ mod tests {
                 height: 500.0,
             },
             scale,
+            native_size: ((500. * scale) as u32, (500. * scale) as u32),
         }
     }
 
     #[test]
-    fn resolves_1x_window_local_to_screen() {
-        let (sx, sy, lx, ly) = frame(1.0).to_screen(30.0, 40.0);
-        assert_eq!((sx, sy), (130.0, 620.0));
-        assert_eq!((lx, ly), (30.0, 40.0));
-    }
-
-    #[test]
-    fn resolves_2x_retina_scale() {
+    fn resolves_window_local_pixels_to_screen_at_each_scale() {
+        let expected = ((130.0, 620.0), (30.0, 40.0));
+        assert_eq!(frame(1.0).to_screen(30.0, 40.0), expected);
         // A point 60 capture px in is 30 pt in.
-        let (sx, sy, lx, ly) = frame(2.0).to_screen(60.0, 80.0);
-        assert_eq!((sx, sy), (130.0, 620.0));
-        assert_eq!((lx, ly), (30.0, 40.0));
+        assert_eq!(frame(2.0).to_screen(60.0, 80.0), expected);
     }
 
     #[test]

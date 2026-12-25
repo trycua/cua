@@ -315,7 +315,7 @@ pub fn point_ownership(
 }
 
 /// Whether `ancestor` is on `node`'s parent chain (bounded).
-async fn is_ancestor_of(
+pub(super) async fn is_ancestor_of(
     conn: &AccessibilityConnection,
     ancestor: &RawObjectRef,
     node: &RawObjectRef,

@@ -100,6 +100,10 @@ windows = { version = "0.61", features = [
 ] }
 base64 = { workspace = true }
 
+# The synthetic UIA provider: `#[implement]` expands to `::windows_core` paths.
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows-core = "0.61"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 uuid = { workspace = true }

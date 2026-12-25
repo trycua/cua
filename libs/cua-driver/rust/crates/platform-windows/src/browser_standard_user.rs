@@ -25,7 +25,7 @@ use std::path::Path;
 use std::process::{Command, ExitStatus};
 use std::sync::{Arc, Mutex};
 
-use cua_driver_core::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
+use cua_driver_core::browser::refusal::BrowserRefusal;
 use cua_driver_core::browser::IsolatedBrowserProcess;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -127,7 +127,7 @@ impl BrowserLaunchContext {
 static STANDARD_USER_TOKEN: Mutex<Option<Arc<OwnedHandle>>> = Mutex::new(None);
 
 fn refusal(message: impl Into<String>) -> BrowserRefusal {
-    BrowserRefusal::new(BrowserRefusalCode::BrowserRouteUnavailable, message)
+    BrowserRefusal::route_unavailable(message)
 }
 
 /// Decide which token runs the isolated browser and, for an elevated Driver,

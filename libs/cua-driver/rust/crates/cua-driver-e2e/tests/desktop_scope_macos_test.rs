@@ -185,6 +185,41 @@ fn counter(snap: &serde_json::Value) -> Option<u64> {
     digits.parse().ok()
 }
 
+fn capture_desktop_point(
+    driver: &mut McpDriver,
+    session: &str,
+    x_pt: i64,
+    y_pt: i64,
+) -> (f64, f64) {
+    let shot = driver.call(
+        "get_desktop_state",
+        serde_json::json!({ "session": session }),
+    );
+    assert!(
+        !shot.is_error(),
+        "get_desktop_state failed: {}",
+        shot.text()
+    );
+    let structured = shot.structured();
+    let shot_w = structured["screenshot_width"]
+        .as_f64()
+        .expect("get_desktop_state missing screenshot_width");
+    let shot_h = structured["screenshot_height"]
+        .as_f64()
+        .expect("get_desktop_state missing screenshot_height");
+    let screen_w = structured["screen_width"]
+        .as_f64()
+        .expect("get_desktop_state missing screen_width");
+    let screen_h = structured["screen_height"]
+        .as_f64()
+        .expect("get_desktop_state missing screen_height");
+    assert!(screen_w > 0.0 && screen_h > 0.0, "invalid screen size");
+    (
+        x_pt as f64 * (shot_w / screen_w),
+        y_pt as f64 * (shot_h / screen_h),
+    )
+}
+
 fn start_session(driver: &mut McpDriver, session: &str) {
     let started = driver.call("start_session", serde_json::json!({"session": session}));
     assert!(
@@ -332,6 +367,7 @@ fn desktop_scope_windowless_scroll_lands_on_control() {
         let before = marker_value(&snap, "scroll_offset=").unwrap_or(0);
 
         activate_pid(pid);
+        let (x, y) = capture_desktop_point(&mut driver, &desktop_session, x, y);
         driver.start_behavior_recording();
         let response = driver.call(
             "scroll",
@@ -412,10 +448,10 @@ fn desktop_scope_hotkey_releases_modifiers() {
         activate_pid(pid);
         driver.start_behavior_recording();
         let hotkey = driver.call(
-            "hotkey",
+            "press_key",
             serde_json::json!({
                 "session": desktop_session, "scope": "desktop",
-                "keys": ["ctrl", "shift", "k"]
+                "key": "k", "modifiers": ["ctrl", "shift"]
             }),
         );
         assert!(

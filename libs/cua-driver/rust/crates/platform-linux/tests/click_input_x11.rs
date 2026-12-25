@@ -87,7 +87,14 @@ fn desktop_clicks_deliver_a_hold_and_release_modifiers() -> Result<()> {
 
     for count in [1, 2, 3] {
         for modifiers in [vec![], vec!["ctrl"]] {
-            send_click_xtest_desktop_with_modifiers(50, 50, 1, count, &modifiers)?;
+            send_click_xtest_desktop_with_modifiers(
+                Default::default(),
+                50,
+                50,
+                1,
+                count,
+                &modifiers,
+            )?;
             let events = button_events(&conn, count * 2)?;
             for pair in events.chunks_exact(2) {
                 assert_pair(pair, target, !modifiers.is_empty());
@@ -125,8 +132,17 @@ fn background_clicks_deliver_spaced_pairs_without_changing_focus() -> Result<()>
         // XSendEvent preserves the supplied timestamp (CURRENT_TIME), so observe
         // arrivals concurrently rather than claiming those zero timestamps prove timing.
         let events = std::thread::scope(|scope| -> Result<_> {
-            let sender = scope
-                .spawn(|| send_click_with_modifiers(u64::from(target), 50, 50, 5, 1, &modifiers));
+            let sender = scope.spawn(|| {
+                send_click_with_modifiers(
+                    Default::default(),
+                    u64::from(target),
+                    50,
+                    50,
+                    5,
+                    1,
+                    &modifiers,
+                )
+            });
             let events = button_events(&conn, 10);
             sender.join().expect("click sender panicked")?;
             events
@@ -162,8 +178,8 @@ fn separate_background_button_calls_deliver_ordered_pairs() -> Result<()> {
         .check()?;
 
     for _ in 0..10 {
-        send_button_down(u64::from(target), 50, 50, 1)?;
-        send_button_up(u64::from(target), 50, 50, 1)?;
+        send_button_down(Default::default(), u64::from(target), 50, 50, 1)?;
+        send_button_up(Default::default(), u64::from(target), 50, 50, 1)?;
         let events = button_events(&conn, 2)?;
         assert_pair(&events, target, false);
         assert_eq!(conn.get_input_focus()?.reply()?.focus, sentinel);
@@ -182,7 +198,10 @@ fn rejected_desktop_button_releases_preceding_modifiers() -> Result<()> {
 
     // A real server rejection occurs after Ctrl-down has already been queued.
     // This exercises partial acquisition without a production injection seam.
-    assert!(send_click_xtest_desktop_with_modifiers(50, 50, 0, 1, &["ctrl"]).is_err());
+    assert!(
+        send_click_xtest_desktop_with_modifiers(Default::default(), 50, 50, 0, 1, &["ctrl"])
+            .is_err()
+    );
     let pointer = conn.query_pointer(root)?.reply()?;
     assert!(!pointer
         .mask

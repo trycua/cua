@@ -2,24 +2,14 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Persistent session-bus transport for synchronous compositor helpers.
-//! A separate runtime also serves callers already inside Tokio without nested block_on.
-use std::sync::{mpsc, OnceLock};
+//! The shared Linux bus worker keeps the connection live across host calls.
+use crate::session_bus::runtime;
+use std::sync::mpsc;
 use std::time::Instant;
 use tokio::sync::Mutex;
 use zbus::{Connection, Message};
 
 static CONNECTION: Mutex<Option<Connection>> = Mutex::const_new(None);
-
-fn runtime() -> &'static tokio::runtime::Runtime {
-    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("compositor D-Bus runtime")
-    })
-}
 
 pub(super) fn call(
     destination: &str,
@@ -63,9 +53,11 @@ pub(super) fn call(
         }
         let _ = tx.send(result.ok());
     });
-    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()
-        .flatten()
+    cua_driver_core::blocking::run_blocking_section(|| {
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    })
+    .ok()
+    .flatten()
 }
 
 #[derive(Debug, PartialEq, Eq)]

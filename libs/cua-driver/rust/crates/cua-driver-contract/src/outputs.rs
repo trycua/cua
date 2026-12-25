@@ -336,37 +336,22 @@ pub struct CursorPointOutput {
     pub y: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
-pub struct SetAgentCursorEnabledOutput {
-    pub session: String,
-    pub enabled: bool,
-}
-
-impl ToolOutput for SetAgentCursorEnabledOutput {}
-
+/// The settings applied by this update. Read the live overlay separately
+/// with `get_agent_cursor_state` after it processes the commands.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
-pub struct SetAgentCursorMotionOutput {
+pub struct SetAgentCursorOutput {
     pub session: String,
-    pub motion: CursorMotionOutput,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motion: Option<CursorMotionOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme: Option<CursorThemeOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub badge: Option<CursorBadgeOutput>,
 }
 
-impl ToolOutput for SetAgentCursorMotionOutput {}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
-pub struct SetAgentCursorThemeOutput {
-    pub session: String,
-    pub theme: CursorThemeOutput,
-}
-
-impl ToolOutput for SetAgentCursorThemeOutput {}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
-pub struct SetAgentCursorBadgeOutput {
-    pub session: String,
-    pub badge: CursorBadgeOutput,
-}
-
-impl ToolOutput for SetAgentCursorBadgeOutput {}
+impl ToolOutput for SetAgentCursorOutput {}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 pub struct GetAgentCursorStateOutput {
@@ -536,7 +521,43 @@ pub struct CursorPositionOutput {
     pub extensions: BTreeMap<String, Value>,
 }
 
-impl ToolOutput for CursorPositionOutput {}
+impl ToolOutput for CursorPositionOutput {
+    fn validate(&self) -> Result<(), String> {
+        if self.x.zip(self.y).is_some() || self.available == Some(false) {
+            return Ok(());
+        }
+        Err("pointer metadata requires x and y or available=false".into())
+    }
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum DesktopObservation {
+    Capture(DesktopStateOutput),
+    Display(ScreenSizeOutput),
+    Pointer(CursorPositionOutput),
+}
+
+impl ToolOutput for DesktopObservation {
+    fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Capture(capture) => capture.validate(),
+            Self::Display(display) => display.validate(),
+            Self::Pointer(pointer) => pointer.validate(),
+        }
+    }
+
+    fn output_schema() -> Value {
+        let mut pointer = CursorPositionOutput::output_schema();
+        pointer["anyOf"] = serde_json::json!([
+            {"required":["x","y"]},
+            {"required":["available"],"properties":{"available":{"const":false}}}
+        ]);
+        serde_json::json!({"type":"object","anyOf":[
+            DesktopStateOutput::output_schema(), ScreenSizeOutput::output_schema(), pointer
+        ]})
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
 pub struct ClipboardReadOutput {

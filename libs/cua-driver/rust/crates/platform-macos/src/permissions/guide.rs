@@ -100,7 +100,6 @@ pub const TILE_NAME: &str = "Cua Driver";
 pub const TILE_DRAG_LABEL: &str = "Drag";
 pub const TILE_TOOLTIP: &str = "Drag Cua Driver into the list in System Settings.";
 pub const WAITING_LINE: &str = "Waiting for the switch to turn on…";
-pub const TURNED_ON_LINE: &str = "Turned on.";
 
 pub fn for_app(text: &str, app: &str) -> String {
     text.replace(APP_NAME, app)
@@ -651,7 +650,6 @@ mod tests {
             TILE_NAME,
             TILE_TOOLTIP,
             WAITING_LINE,
-            TURNED_ON_LINE,
         ];
         for step in steps {
             let c = step.copy();

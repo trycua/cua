@@ -108,6 +108,57 @@ pub enum BrowserProcessRole {
     #[default]
     Unknown,
 }
+impl BrowserProduct {
+    pub fn process_role(self, helper: bool) -> BrowserProcessRole {
+        use BrowserProcessRole::*;
+        if helper {
+            return Helper;
+        }
+        match self {
+            Self::Electron => EmbeddedApplication,
+            Self::GoogleChrome
+            | Self::Chromium
+            | Self::MicrosoftEdge
+            | Self::Brave
+            | Self::Vivaldi
+            | Self::Opera
+            | Self::Arc
+            | Self::Dia
+            | Self::Helium => StandaloneConsumer,
+            Self::Other | Self::Firefox | Self::Safari => Unknown,
+        }
+    }
+}
+
+impl BrowserClassification {
+    /// Build capability and role from the native process identity alone. An
+    /// endpoint or profile grant is separate evidence, never inferred here.
+    pub fn from_process(
+        name: &str,
+        product_kind: BrowserProduct,
+        process_role: BrowserProcessRole,
+        chromium: bool,
+        fallback: BrowserEngineFamily,
+        channel: impl FnOnce() -> Option<String>,
+    ) -> Self {
+        let engine = if chromium {
+            BrowserEngineFamily::Chromium
+        } else {
+            fallback
+        };
+        Self {
+            is_browser: engine != BrowserEngineFamily::Unknown,
+            engine,
+            product_kind,
+            product: (!name.is_empty()).then(|| name.to_owned()),
+            channel: (process_role == BrowserProcessRole::StandaloneConsumer)
+                .then(channel)
+                .flatten(),
+            process_role,
+            supports_cdp: chromium,
+        }
+    }
+}
 
 /// How a platform adapter proved that a native window belongs to a pid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

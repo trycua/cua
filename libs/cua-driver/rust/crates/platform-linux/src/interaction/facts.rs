@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 use crate::screen_lock::{
-    candidate_services, classify_lock, classify_service_error, env_var_from_environ,
-    owner_matches_caller, select_logind_locked, CallerIdentity, LockState, LogindSession,
-    OwnerIdentity, OwnerMatch, ScreenSaverService, ServiceProbe, SessionBusStatus,
+    candidate_services, classify_lock, classify_owner_lookup_error, classify_service_error,
+    env_var_from_environ, owner_matches_caller, select_logind_locked, CallerIdentity, LockState,
+    LogindSession, OwnerIdentity, OwnerMatch, ScreenSaverService, ServiceProbe, SessionBusStatus,
 };
 
 /// A fact an adapter observed, or why it could not.
@@ -91,32 +91,17 @@ pub fn locked() -> LockState {
         return LockState::Unavailable("no D-Bus session or system bus is available".into());
     }
 
-    let wait = super::operation_deadline(LOCK_PROBE_CAP).saturating_duration_since(Instant::now());
+    let deadline = super::operation_deadline(LOCK_PROBE_CAP);
+    let wait = deadline.saturating_duration_since(Instant::now());
     if wait.is_zero() {
         return LockState::Unknown("lock probe deadline elapsed".into());
     }
-
-    let probe = std::thread::spawn(move || -> LockState {
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(error) => return LockState::Unknown(format!("lock probe runtime failed: {error}")),
-        };
-        runtime.block_on(async {
-            match tokio::time::timeout(wait, probe_lock(target, caller, candidates)).await {
-                Ok(state) => state,
-                Err(_) => {
-                    LockState::Unknown(format!("screen-lock probe did not answer within {wait:?}"))
-                }
-            }
-        })
-    });
-    match probe.join() {
-        Ok(state) => state,
-        Err(_) => LockState::Unknown("screen-lock probe panicked".into()),
-    }
+    crate::session_bus::run(async {
+        tokio::time::timeout_at(deadline.into(), probe_lock(target, caller, candidates))
+            .await
+            .map_err(|_| anyhow::anyhow!("screen-lock probe did not answer within {wait:?}"))
+    })
+    .unwrap_or_else(|error| LockState::Unknown(error.to_string()))
 }
 
 fn env_var_nonempty(name: &str) -> Option<String> {
@@ -223,7 +208,7 @@ async fn probe_service(
     let owner =
         match dbus_daemon_call::<_, String>(session, "GetNameOwner", &(candidate.service,)).await {
             Ok(owner) => owner,
-            Err(error) => return classify_dbus_error(&error),
+            Err(error) => return classify_owner_error(&error),
         };
     let owner_uid = match dbus_daemon_call::<_, u32>(
         session,
@@ -233,14 +218,14 @@ async fn probe_service(
     .await
     {
         Ok(uid) => uid,
-        Err(error) => return classify_dbus_error(&error),
+        Err(error) => return classify_owner_error(&error),
     };
     let owner_pid =
         match dbus_daemon_call::<_, u32>(session, "GetConnectionUnixProcessID", &(owner.as_str(),))
             .await
         {
             Ok(pid) => pid,
-            Err(error) => return classify_dbus_error(&error),
+            Err(error) => return classify_owner_error(&error),
         };
 
     let same_process = owner_pid == std::process::id();
@@ -336,13 +321,20 @@ async fn query_get_active(
     }
 }
 
-fn classify_dbus_error(error: &zbus::Error) -> ServiceProbe {
-    let name = match error {
+fn dbus_error_name(error: &zbus::Error) -> Option<String> {
+    match error {
         zbus::Error::MethodError(name, _, _) => Some(name.to_string()),
         zbus::Error::FDO(error) => Some(zbus::DBusError::name(&**error).to_string()),
         _ => None,
-    };
-    classify_service_error(name.as_deref(), format!("{error:#}"))
+    }
+}
+
+fn classify_owner_error(error: &zbus::Error) -> ServiceProbe {
+    classify_owner_lookup_error(dbus_error_name(error).as_deref(), format!("{error:#}"))
+}
+
+fn classify_dbus_error(error: &zbus::Error) -> ServiceProbe {
+    classify_service_error(dbus_error_name(error).as_deref(), format!("{error:#}"))
 }
 
 #[derive(Default)]
@@ -503,4 +495,66 @@ async fn list_user_logind_sessions(system: &zbus::Connection, uid: u32) -> Vec<L
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn method_error(name: &str, detail: &str) -> zbus::Error {
+        let call = zbus::message::Message::method_call("/org/freedesktop/ScreenSaver", "GetActive")
+            .expect("method call builder")
+            .destination("org.freedesktop.ScreenSaver")
+            .expect("destination")
+            .interface("org.freedesktop.ScreenSaver")
+            .expect("interface")
+            .build(&())
+            .expect("method call message");
+        let reply = zbus::message::Message::error(&call.header(), name)
+            .expect("error builder")
+            .build(&(detail,))
+            .expect("error message");
+        zbus::Error::from(reply)
+    }
+
+    #[test]
+    fn classify_dbus_and_owner_errors_handle_not_supported_and_fdo() {
+        let method_not_supported = method_error(
+            "org.freedesktop.DBus.Error.NotSupported",
+            "This method is not part of the idle inhibition specification",
+        );
+        assert_eq!(
+            classify_dbus_error(&method_not_supported),
+            ServiceProbe::Unsupported
+        );
+        assert!(matches!(
+            classify_owner_error(&method_not_supported),
+            ServiceProbe::Failed(_)
+        ));
+
+        let fdo_not_supported =
+            zbus::Error::FDO(Box::new(zbus::fdo::Error::NotSupported("no".into())));
+        assert_eq!(
+            classify_dbus_error(&fdo_not_supported),
+            ServiceProbe::Unsupported
+        );
+        assert!(matches!(
+            classify_owner_error(&fdo_not_supported),
+            ServiceProbe::Failed(_)
+        ));
+
+        let vanished = zbus::Error::FDO(Box::new(zbus::fdo::Error::NameHasNoOwner("gone".into())));
+        assert_eq!(classify_dbus_error(&vanished), ServiceProbe::Unsupported);
+        assert_eq!(classify_owner_error(&vanished), ServiceProbe::Unsupported);
+
+        let denied = zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied("denied".into())));
+        assert!(matches!(
+            classify_dbus_error(&denied),
+            ServiceProbe::Failed(_)
+        ));
+        assert!(matches!(
+            classify_owner_error(&denied),
+            ServiceProbe::Failed(_)
+        ));
+    }
 }

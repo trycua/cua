@@ -3,10 +3,6 @@
 
 //! Background keyboard synthesis via SLEventPostToPid (SkyLight SPI),
 //! with fallback to the public CGEvent::post_to_pid.
-//!
-//! For keyboard events, `post_to_pid` attaches an `SLSEventAuthenticationMessage`
-//! so Chromium-based apps accept synthetic keystrokes as trusted live input
-//! (required on macOS 14+ for VS Code, Chrome, Electron apps).
 
 use core_graphics::{
     event::{CGEvent, CGEventFlags},
@@ -26,11 +22,9 @@ const SHIFT_KEY_CODE: u16 = 56;
 pub(crate) const DEFAULT_KEY_GAP: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// Key down→up gap and inter-key pacing: `DEFAULT_KEY_GAP`, or the
-/// host's `CUA_DRIVER_KEY_GAP_MS` clamped by `cua_driver_core::key_pacing`.
-/// Read once: pacing is a launch-time knob, not a per-call one.
+/// host's `CUA_DRIVER_KEY_GAP_MS` clamped by `cua_driver_core::pacing`.
 fn key_gap() -> std::time::Duration {
-    static GAP: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
-    *GAP.get_or_init(|| cua_driver_core::key_pacing::key_gap_from_env(DEFAULT_KEY_GAP))
+    cua_driver_core::pacing::key_gap_from_env(DEFAULT_KEY_GAP)
 }
 
 fn key_gap_sleep() {
@@ -75,9 +69,9 @@ pub fn press_key(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> 
     press_key_while(pid, key, modifiers, || true).map(|_| ())
 }
 
-/// [`press_key`], with `may_send` checked once the key code is resolved and
-/// key-down is built and prepared for posting, immediately before it goes out. `Ok(false)` when it refused and nothing was
-/// sent; once key-down is out, key-up always follows.
+/// [`press_key`], with `may_send` checked once both events are built,
+/// immediately before key-down goes out. `Ok(false)` when it refused and
+/// nothing was sent; once key-down is out, key-up always follows.
 pub fn press_key_while(
     pid: i32,
     key: &str,
@@ -106,14 +100,23 @@ pub fn press_key_while(
         key_event(down.0, down.1, down.2)?,
         key_event(up.0, up.1, up.2)?,
     );
-    let submit_down = prepare_keyboard_event(pid, &down);
+    send_press(pid, &down, &up, may_send)
+}
+
+/// Post one key press to `pid`, unless `may_send` refuses it.
+fn send_press(
+    pid: i32,
+    down: &CGEvent,
+    up: &CGEvent,
+    may_send: impl FnOnce() -> bool,
+) -> anyhow::Result<bool> {
     if !may_send() {
         return Ok(false);
     }
     Dispatch::current().admit()?;
-    submit_down();
+    post_keyboard_event(pid, down);
     key_gap_sleep();
-    post_keyboard_event(pid, &up);
+    post_keyboard_event(pid, up);
     Ok(true)
 }
 
@@ -205,13 +208,6 @@ pub fn plan_chunks(text: &str) -> Vec<TypingChunk<'_>> {
     chunks
 }
 
-/// Type `text` to `pid` in batches: one key-down/key-up pair per
-/// [`TypingChunk`] instead of per character, with no inter-character sleep.
-/// A 100-character string costs about 7 pairs rather than 100.
-pub fn type_text_batched(pid: i32, text: &str) -> anyhow::Result<()> {
-    type_text_while(pid, text, 0, || true).map(drop)
-}
-
 /// The down and up events of a background PID-routed key press, with their
 /// flags.
 ///
@@ -250,14 +246,9 @@ pub fn type_text_while_chars(
     let mut sent = 0;
     for ch in text.chars() {
         let (down, up) = char_key_events(&source, ch)?;
-        let submit_down = prepare_keyboard_event(pid, &down);
-        if !may_send() {
+        if !send_press(pid, &down, &up, &mut may_send)? {
             return Ok(sent);
         }
-        Dispatch::current().admit()?;
-        submit_down();
-        key_gap_sleep();
-        post_keyboard_event(pid, &up);
         if inter_char_delay_ms == 0 {
             key_gap_sleep();
         } else {
@@ -271,32 +262,17 @@ pub fn type_text_while_chars(
 
 /// Type a string character-by-character to `pid`.
 pub fn type_text(pid: i32, text: &str) -> anyhow::Result<()> {
-    let source = agent_event_source()?;
-
-    for ch in text.chars() {
-        let (down, up) = char_key_events(&source, ch)?;
-        Dispatch::current().admit()?;
-        post_keyboard_event(pid, &down);
-        key_gap_sleep();
-        post_keyboard_event(pid, &up);
-        key_gap_sleep();
-    }
-    Ok(())
+    type_text_while_chars(pid, text, 0, || true).map(drop)
 }
 
-/// Type a string character-by-character with an extra `inter_char_delay_ms`
-/// pause after each character (on top of the internal down/up key gap).
-///
-/// `inter_char_delay_ms == 0` selects [`type_text_batched`]: a caller that asks
-/// for no pacing gets the fast path; any positive delay keeps one event pair
-/// per character so debounce-sensitive fields see each key.
+/// Type a string to `pid`, `inter_char_delay_ms` apart, or in the batches of
+/// [`plan_chunks`] when that is zero.
 pub fn type_text_with_delay(pid: i32, text: &str, inter_char_delay_ms: u64) -> anyhow::Result<()> {
     type_text_while(pid, text, inter_char_delay_ms, || true).map(drop)
 }
 
 /// [`type_text_with_delay`] that asks `may_send` before every key press (each
-/// batched chunk, or each paced character), once its key-down is built and
-/// prepared for posting, and stops at the first `false`.
+/// batched chunk, or each paced character), and stops at the first `false`.
 /// Returns how many characters were sent.
 pub fn type_text_while(
     pid: i32,
@@ -320,40 +296,13 @@ pub fn type_text_while(
                 (down, up, 1)
             }
         };
-        let submit_down = prepare_keyboard_event(pid, &down);
-        if !may_send() {
+        if !send_press(pid, &down, &up, &mut may_send)? {
             return Ok(sent);
         }
-        Dispatch::current().admit()?;
-        submit_down();
-        key_gap_sleep();
-        post_keyboard_event(pid, &up);
         key_gap_sleep();
         sent += chars;
     }
     Ok(sent)
-}
-
-/// Send a key combination (hotkey) to `pid`.
-pub fn hotkey(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
-    press_key(pid, key, modifiers)
-}
-
-/// Press and release a key or chord to `pid` WITHOUT the auth-message envelope.
-///
-/// Without the envelope SLEventPostToPid goes through IOHIDPostEvent, so
-/// NSApplication.sendEvent: dispatches NSMenu key equivalents; with it the
-/// events take a direct-mach path that NSMenu never sees.
-///
-/// The events are PID-routed like the background path, so the key-up drops
-/// Command the same way: see [`pid_key_press`].
-pub fn press_key_no_auth(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
-    let key_code = target_key_code(pid, key, modifiers)?;
-    let [down, up] = pid_key_press(key_code, modifier_flags(modifiers));
-    post_key_no_auth(pid, down.0, down.1, down.2)?;
-    key_gap_sleep();
-    post_key_no_auth(pid, up.0, up.1, up.2)?;
-    Ok(())
 }
 
 /// Press and release one key on the global HID queue.
@@ -367,78 +316,58 @@ pub fn press_key_global(prompt: PromptInput, key: &str, modifiers: &[&str]) -> a
 
     // The HID queue reaches the frontmost app, which may be Screen Sharing.
     let key_code = target_key_code(crate::apps::frontmost_pid(), key, modifiers)?;
-    let source = agent_event_source()?;
-    let mut active_flags = CGEventFlags::CGEventFlagNull;
-    let mut pressed_modifiers: Vec<(u16, CGEventFlags)> = Vec::new();
-
-    // A flag-only base-key event can leave the HID modifier state latched on
-    // macOS. Model a physical chord instead: modifier downs in caller order,
-    // base down/up, then modifier ups in reverse order. This also matches the
-    // Windows SendInput and Linux XTest implementations.
-    for modifier in modifiers {
-        let Some((modifier_code, modifier_flag)) = modifier_key_code_and_flag(modifier) else {
-            continue;
-        };
-        if pressed_modifiers
-            .iter()
-            .any(|(pressed_code, _)| *pressed_code == modifier_code)
-        {
-            continue;
-        }
-        active_flags |= modifier_flag;
-        if let Err(error) = post_global_key(&source, modifier_code, true, active_flags) {
-            release_global_modifiers(&source, &pressed_modifiers, active_flags);
-            return Err(error);
-        }
-        pressed_modifiers.push((modifier_code, modifier_flag));
+    with_global_modifier_keys(modifiers, |flags| {
+        post_global_key(key_code, true, flags)?;
         key_gap_sleep();
-    }
-
-    let result = (|| {
-        post_global_key(&source, key_code, true, active_flags)?;
-        key_gap_sleep();
-        post_global_key(&source, key_code, false, active_flags)
-    })();
-
-    release_global_modifiers(&source, &pressed_modifiers, active_flags);
-    result
+        post_global_key(key_code, false, flags)
+    })
 }
 
-/// Hold physical modifier keys on the global HID queue around one pointer
-/// gesture, then release them in reverse order even when the gesture fails.
+/// The distinct modifier keys among `modifiers`, in caller order.
+fn modifier_keys(modifiers: &[&str]) -> Vec<(u16, CGEventFlags)> {
+    let mut keys = Vec::new();
+    for key in modifiers
+        .iter()
+        .filter_map(|m| modifier_key_code_and_flag(m))
+    {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// Hold physical modifier keys around one gesture, then release them in
+/// reverse order even when the gesture fails.
 ///
-/// This is only safe inside an exact-window foreground activation guard. The
-/// caller receives the live modifier flags so every mouse event in the gesture
-/// carries the same state as the physical key transitions.
+/// A flag-only event can leave the HID modifier state latched on macOS, and
+/// mouse-event flag bits alone are not a sufficient physical-modifier model for
+/// every AppKit host (Finder's collection views are a notable example), so each
+/// modifier is a real key transition carrying the flags held so far. The gesture
+/// receives the flags its own events must carry.
+///
+/// The keys go to the global HID queue, so this is only safe inside an
+/// exact-window foreground activation guard.
 pub(super) fn with_global_modifier_keys<T>(
     modifiers: &[&str],
     gesture: impl FnOnce(CGEventFlags) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let source = agent_event_source()?;
-    let mut active_flags = CGEventFlags::CGEventFlagNull;
-    let mut pressed = Vec::new();
-
-    for modifier in modifiers {
-        let Some((key_code, flag)) = modifier_key_code_and_flag(modifier) else {
-            continue;
-        };
-        if pressed
-            .iter()
-            .any(|(pressed_code, _)| *pressed_code == key_code)
-        {
-            continue;
-        }
-        active_flags |= flag;
-        if let Err(error) = post_global_key(&source, key_code, true, active_flags) {
-            release_global_modifiers(&source, &pressed, active_flags);
-            return Err(error);
-        }
-        pressed.push((key_code, flag));
+    let keys = modifier_keys(modifiers);
+    let mut flags = CGEventFlags::CGEventFlagNull;
+    let mut held = 0;
+    let pressed = keys.iter().try_for_each(|&(code, flag)| {
+        post_global_key(code, true, flags | flag)?;
+        flags |= flag;
+        held += 1;
+        key_gap_sleep();
+        Ok(())
+    });
+    let result = pressed.and_then(|()| gesture(flags));
+    for &(code, flag) in keys[..held].iter().rev() {
+        flags.remove(flag);
+        let _ = post_global_key(code, false, flags);
         key_gap_sleep();
     }
-
-    let result = gesture(active_flags);
-    release_global_modifiers(&source, &pressed, active_flags);
     result
 }
 
@@ -491,35 +420,12 @@ pub(crate) mod hid_sink {
     }
 }
 
-fn post_global_key(
-    source: &CGEventSource,
-    key_code: u16,
-    key_down: bool,
-    flags: CGEventFlags,
-) -> anyhow::Result<()> {
+fn post_global_key(key_code: u16, key_down: bool, flags: CGEventFlags) -> anyhow::Result<()> {
     if key_down {
         Dispatch::current().admit()?;
     }
-    let event = CGEvent::new_keyboard_event(source.clone(), key_code, key_down)
-        .map_err(|_| anyhow::anyhow!("CGEvent keyboard event creation failed"))?;
-    event.set_flags(flags);
-    post_hid_key(&event);
+    post_hid_key(&key_event(key_code, key_down, flags)?);
     Ok(())
-}
-
-fn release_global_modifiers(
-    source: &CGEventSource,
-    pressed: &[(u16, CGEventFlags)],
-    mut active_flags: CGEventFlags,
-) {
-    for &(key_code, flag) in pressed.iter().rev() {
-        active_flags.remove(flag);
-        if let Ok(event) = CGEvent::new_keyboard_event(source.clone(), key_code, false) {
-            event.set_flags(active_flags);
-            post_hid_key(&event);
-        }
-        key_gap_sleep();
-    }
 }
 
 fn modifier_key_code_and_flag(modifier: &str) -> Option<(u16, CGEventFlags)> {
@@ -532,57 +438,6 @@ fn modifier_key_code_and_flag(modifier: &str) -> Option<(u16, CGEventFlags)> {
         "ctrl" | "control" => Some((59, CGEventFlags::CGEventFlagControl)),
         "fn" => Some((63, CGEventFlags::CGEventFlagSecondaryFn)),
         _ => None,
-    }
-}
-
-/// Hold PID-routed modifier keys around one pointer gesture and release them in
-/// reverse order even when the gesture fails.
-///
-/// Mouse-event flag bits alone are not a sufficient physical-modifier model for
-/// every AppKit host (Finder's collection views are a notable example). Pairing
-/// the flagged mouse events with real modifier down/up transitions gives the
-/// target the same ordered state it receives for a keyboard chord without
-/// putting those transitions on the global HID queue.
-pub(super) fn with_pid_modifier_keys<T>(
-    pid: i32,
-    modifiers: &[&str],
-    gesture: impl FnOnce() -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    let mut active_flags = CGEventFlags::CGEventFlagNull;
-    let mut pressed = Vec::new();
-    for modifier in modifiers {
-        let Some((key_code, flag)) = modifier_key_code_and_flag(modifier) else {
-            continue;
-        };
-        if pressed
-            .iter()
-            .any(|(pressed_code, _)| *pressed_code == key_code)
-        {
-            continue;
-        }
-        active_flags |= flag;
-        if let Err(error) = post_key(pid, key_code, true, active_flags) {
-            release_pid_modifiers(pid, &pressed, active_flags);
-            return Err(error);
-        }
-        pressed.push((key_code, flag));
-        key_gap_sleep();
-    }
-
-    let result = gesture();
-    release_pid_modifiers(pid, &pressed, active_flags);
-    result
-}
-
-fn release_pid_modifiers(
-    pid: i32,
-    pressed: &[(u16, CGEventFlags)],
-    mut active_flags: CGEventFlags,
-) {
-    for &(key_code, flag) in pressed.iter().rev() {
-        active_flags.remove(flag);
-        let _ = post_key(pid, key_code, false, active_flags);
-        key_gap_sleep();
     }
 }
 
@@ -663,17 +518,7 @@ pub fn press_key_bare_global(
     crate::security_prompt::refuse_frontmost_keys(prompt)?;
 
     let key_code = target_key_code(pid, key, modifiers)?;
-    let mut modifier_keys = Vec::new();
-    for modifier in modifiers {
-        let Some((modifier_code, flag)) = modifier_key_code_and_flag(modifier) else {
-            continue;
-        };
-        if !modifier_keys.iter().any(|&(code, _)| code == modifier_code) {
-            modifier_keys.push((modifier_code, flag));
-        }
-    }
-
-    let events = bare_chord_transitions(key_code, &modifier_keys)
+    let events = bare_chord_transitions(key_code, &modifier_keys(modifiers))
         .into_iter()
         .map(|(code, down, flags)| {
             let event = create_bare_keyboard_event(code, down)?;
@@ -874,41 +719,19 @@ fn physical_key_for_char(ch: char) -> Option<(u16, bool)> {
     key_name_to_code(base).ok().map(|code| (code, shift))
 }
 
-/// Post a keyboard event to `pid` via SLEventPostToPid (with auth message for
-/// Chromium/Electron support) or fall back to CGEvent::post_to_pid.
+/// Post a keyboard event to `pid` via SLEventPostToPid or fall back to
+/// CGEvent::post_to_pid.
 pub(super) fn post_keyboard_event(pid: i32, event: &CGEvent) {
-    prepare_keyboard_event(pid, event)();
-}
-
-/// [`post_keyboard_event`] split in two: the transport is prepared now, and
-/// the returned closure only submits, so a check made just before calling it
-/// is the last thing before the post.
-fn prepare_keyboard_event(pid: i32, event: &CGEvent) -> impl FnOnce() + '_ {
     #[cfg(test)]
-    let captured = pid_sink::active();
-    #[cfg(not(test))]
-    let captured = false;
-    let event_ptr = event.as_ptr() as *mut std::ffi::c_void;
-    // attachAuthMessage = true: required for Chromium keyboard on macOS 14+.
-    let post = if captured {
-        None
-    } else {
-        crate::input::skylight::prepare_post_to_pid(pid as libc::pid_t, event_ptr, true)
-    };
-    move || {
-        #[cfg(test)]
-        if captured {
-            pid_sink::record(pid, event);
-            return;
-        }
-        match post {
-            Some(post) => unsafe { post(pid as libc::pid_t, event_ptr) },
-            None => event.post_to_pid(pid as libc::pid_t),
-        }
+    if pid_sink::active() {
+        return pid_sink::record(pid, event);
+    }
+    if !crate::input::skylight::post_to_pid(pid, event.as_ptr().cast()) {
+        event.post_to_pid(pid);
     }
 }
 
-/// Test seam for [`prepare_keyboard_event`]: while a [`pid_sink::Capture`] is
+/// Test seam for [`post_keyboard_event`]: while a [`pid_sink::Capture`] is
 /// live on this thread, PID-routed keyboard events are recorded instead of
 /// invoking SkyLight or CoreGraphics posting.
 #[cfg(test)]
@@ -1012,14 +835,6 @@ mod pid_sink {
     }
 }
 
-fn post_key(pid: i32, key_code: u16, key_down: bool, flags: CGEventFlags) -> anyhow::Result<()> {
-    if key_down {
-        Dispatch::current().admit()?;
-    }
-    post_keyboard_event(pid, &key_event(key_code, key_down, flags)?);
-    Ok(())
-}
-
 fn key_event(key_code: u16, key_down: bool, flags: CGEventFlags) -> anyhow::Result<CGEvent> {
     let source = agent_event_source()?;
     let event = CGEvent::new_keyboard_event(source, key_code, key_down)
@@ -1031,42 +846,13 @@ fn key_event(key_code: u16, key_down: bool, flags: CGEventFlags) -> anyhow::Resu
     Ok(event)
 }
 
-fn post_key_no_auth(
-    pid: i32,
-    key_code: u16,
-    key_down: bool,
-    flags: CGEventFlags,
-) -> anyhow::Result<()> {
-    if key_down {
-        Dispatch::current().admit()?;
-    }
-    let source = agent_event_source()?;
-    let event = CGEvent::new_keyboard_event(source, key_code, key_down)
-        .map_err(|_| anyhow::anyhow!("CGEvent::new_keyboard_event failed"))?;
-    event.set_flags(flags);
-    let event_ptr = event.as_ptr() as *mut std::ffi::c_void;
-    // attach_auth_message = false → IOHIDPostEvent path → NSMenu fires
-    if !crate::input::skylight::post_to_pid(pid as libc::pid_t, event_ptr, false) {
-        event.post_to_pid(pid as libc::pid_t);
-    }
-    Ok(())
-}
-
-fn modifier_flags(modifiers: &[&str]) -> CGEventFlags {
-    let mut flags = CGEventFlags::CGEventFlagNull;
-    for m in modifiers {
-        match m.to_lowercase().as_str() {
-            "cmd" | "command" | "super" | "meta" | "win" => {
-                flags |= CGEventFlags::CGEventFlagCommand
-            }
-            "shift" => flags |= CGEventFlags::CGEventFlagShift,
-            "option" | "alt" => flags |= CGEventFlags::CGEventFlagAlternate,
-            "ctrl" | "control" => flags |= CGEventFlags::CGEventFlagControl,
-            "fn" => flags |= CGEventFlags::CGEventFlagSecondaryFn,
-            _ => {}
-        }
-    }
-    flags
+pub(super) fn modifier_flags(modifiers: &[&str]) -> CGEventFlags {
+    modifiers
+        .iter()
+        .filter_map(|modifier| modifier_key_code_and_flag(modifier))
+        .fold(CGEventFlags::CGEventFlagNull, |flags, (_, flag)| {
+            flags | flag
+        })
 }
 
 /// Whether pressing `key` with `modifiers` on a focused, closed AppKit popup
@@ -1308,7 +1094,7 @@ fn target_key_code(
 }
 
 /// The virtual key `key` with `modifiers` presses on the current keyboard
-/// layout, as `press_key` and `hotkey` resolve it for a local app.
+/// layout, as `press_key` resolves it for a local app.
 pub fn layout_key_code(key: &str, modifiers: &[&str]) -> anyhow::Result<u16> {
     target_key_code(None, key, modifiers)
 }
@@ -1331,8 +1117,7 @@ const TYPING_KEY_CODES: std::ops::RangeInclusive<u16> = 0..=50;
 fn current_layout() -> Option<Arc<KeyLayout>> {
     static CACHE: Mutex<Option<(u64, Option<Arc<KeyLayout>>)>> = Mutex::new(None);
 
-    let generation = input_source::generation();
-    if input_source::can_cache() {
+    if let Some(generation) = input_source::generation() {
         if let Some((cached, layout)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             if *cached == generation {
                 return layout.clone();
@@ -1340,8 +1125,9 @@ fn current_layout() -> Option<Arc<KeyLayout>> {
         }
     }
     input_source::run(move || {
+        let generation = input_source::generation();
         let layout = read_current_layout().map(Arc::new);
-        if input_source::can_cache() {
+        if let Some(generation) = generation {
             *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, layout.clone()));
         }
         layout
@@ -1663,7 +1449,7 @@ mod tests {
         let shift_down = create_bare_keyboard_event(SHIFT_KEY_CODE, true).unwrap();
         assert_eq!(
             shift_down.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA),
-            crate::input::AGENT_EVENT_SOURCE_USER_DATA
+            crate::input::source::AGENT_EVENT_SOURCE_USER_DATA
         );
         assert_eq!(
             shift_down.get_type() as u32,
@@ -2083,7 +1869,7 @@ mod unicode_typing_tests {
                 );
                 assert_eq!(
                     event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA),
-                    crate::input::AGENT_EVENT_SOURCE_USER_DATA,
+                    crate::input::source::AGENT_EVENT_SOURCE_USER_DATA,
                     "{ch:?}"
                 );
                 let utf16 = pid_sink::event_utf16(event);
@@ -2132,7 +1918,10 @@ mod unicode_typing_tests {
                     "must not emit bare key code for {expected:?}"
                 );
                 assert_eq!(event.flags, CGEventFlags::CGEventFlagNull);
-                assert_eq!(event.user_data, crate::input::AGENT_EVENT_SOURCE_USER_DATA);
+                assert_eq!(
+                    event.user_data,
+                    crate::input::source::AGENT_EVENT_SOURCE_USER_DATA
+                );
                 assert_eq!(
                     event.utf16.len(),
                     1,

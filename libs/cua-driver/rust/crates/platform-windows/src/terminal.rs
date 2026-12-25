@@ -129,26 +129,6 @@ fn native_consolehost_type_text_error_for_class(
     }))
 }
 
-/// Returns `true` if the HWND at `hwnd` belongs to a known terminal
-/// host. Uses the existing `input::delivery::read_class_name` helper
-/// (cheap: one `GetClassNameW` call into a 256-WCHAR buffer).
-#[cfg(target_os = "windows")]
-pub fn is_terminal_hwnd(hwnd: u64) -> bool {
-    if hwnd == 0 {
-        return false;
-    }
-    let class = crate::input::delivery::read_class_name(hwnd);
-    class_matches_terminal(&class)
-}
-
-/// Non-Windows build: there are no HWNDs, so the detector is a
-/// constant `false`. Lets cross-target unit tests for
-/// [`class_matches_terminal`] live in the same module.
-#[cfg(not(target_os = "windows"))]
-pub fn is_terminal_hwnd(_hwnd: u64) -> bool {
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

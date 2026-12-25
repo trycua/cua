@@ -107,7 +107,7 @@ fn focus_window<C: FnMut(Instant) -> Result<UnixStream>>(
     confirm: Duration,
 ) -> Result<()> {
     ipc.action(focus_window_action(id))?;
-    confirm_focus(ipc, id, pid, interaction::operation_deadline(confirm))
+    confirm_focus(ipc, id, pid, ipc.request().deadline(confirm))
 }
 
 pub(super) fn confirm_focus<C: FnMut(Instant) -> Result<UnixStream>>(
@@ -167,8 +167,9 @@ fn timed_out(error: &anyhow::Error) -> bool {
 }
 
 /// Focus an exact niri window for input, confirmed by read-back.
-pub fn activate(id: u64, pid: Option<u32>) -> Result<()> {
-    activate_in(&mut ipc(), id, pid, FOCUS_CONFIRM_TIMEOUT).map_err(input_unavailable)
+pub fn activate(req: crate::input::Request<'_>, id: u64, pid: Option<u32>) -> Result<()> {
+    activate_in(&mut ipc().for_input(req), id, pid, FOCUS_CONFIRM_TIMEOUT)
+        .map_err(input_unavailable)
 }
 
 /// The window niri sends keyboard input to, or `None` when no window has it.
@@ -383,11 +384,19 @@ mod tests {
         confirm: Duration,
         body: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
+        let action = ipc.action.clone();
         interaction::transaction(
+            crate::input::Request {
+                action: action.as_ref(),
+                ..Default::default()
+            },
             ipc,
             |ipc| save_focus(ipc, pid, id),
-            |ipc, saved| focus_saved(ipc, saved, confirm),
-            body,
+            |ipc, saved| match saved {
+                Some(saved) => focus_saved(ipc, saved, confirm),
+                None => activate_in(ipc, id, Some(pid), confirm),
+            },
+            |_| body(),
             restore_saved,
         )
     }
@@ -534,10 +543,9 @@ mod tests {
         let fake = focus_fixture();
         let action = crate::input::action::Action::new(Duration::from_secs(60));
         action.abandon();
-        let _bound = crate::input::action::bind(action);
         let mut ran = false;
         let error = with_focused_window_in(
-            &mut fake_ipc(&fake),
+            &mut fake_ipc(&fake).for_input(crate::input::Request::new(&action)),
             107,
             7,
             Duration::from_millis(50),
@@ -574,9 +582,8 @@ mod tests {
         };
         let fake = focus_fixture();
         let action = crate::input::action::Action::new(Duration::from_secs(60));
-        let _bound = crate::input::action::bind(action.clone());
         let error = with_focused_window_in(
-            &mut fake_ipc(&fake),
+            &mut fake_ipc(&fake).for_input(crate::input::Request::new(&action)),
             107,
             7,
             Duration::from_millis(100),

@@ -19,7 +19,7 @@
 //! must answer Expose, and a slow client can leave our last frame in the
 //! framebuffer. Those pixels are still exactly what the overlay uploaded, so
 //! they are found by comparison and replaced with the desktop the overlay
-//! recorded under them ([`scrub_residual_overlay`]) — the same save-under rule
+//! recorded under them ([`scrub_residual_overlay_region`]) — the same save-under rule
 //! the overlay's own compositing uses.
 //!
 //! Wayland overlays (layer-shell surface, GNOME Shell helper) are drawn by the
@@ -195,8 +195,8 @@ impl Default for CaptureHold {
 /// The process-wide hold shared by desktop and X11 window captures and the X11 overlay owner.
 pub static CAPTURE_HOLD: CaptureHold = CaptureHold::new();
 
-/// Replace overlay pixels still present in `rgba` (row-major RGBA of the whole
-/// root, `width * height * 4`) with the desktop recorded under them.
+/// Replace overlay pixels in a desktop or window capture with the recorded
+/// backdrop. The region starts at `(origin_x, origin_y)` in root coordinates.
 ///
 /// A patch only speaks for pixels it actually painted (`uploaded != under`).
 /// The newest paint must match the capture exactly. A match can still be
@@ -205,18 +205,6 @@ pub static CAPTURE_HOLD: CaptureHold = CaptureHold::new();
 /// at that position corroborates it. Unpainted pixels fall through.
 ///
 /// Returns how many pixels were replaced.
-pub fn scrub_residual_overlay(
-    rgba: &mut [u8],
-    width: usize,
-    height: usize,
-    patches: &[ResidualPatch],
-) -> usize {
-    scrub_residual_overlay_region(rgba, 0, 0, width, height, patches)
-}
-
-/// Like [`scrub_residual_overlay`], for a sub-rectangle whose top-left corner
-/// is `(origin_x, origin_y)` in root-window coordinates (such as a window or
-/// root-region screenshot).
 pub fn scrub_residual_overlay_region(
     rgba: &mut [u8],
     origin_x: i32,
@@ -417,57 +405,6 @@ pub fn publish_window_overlay_report(
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-/// Inspect a PNG captured while the overlay was hidden, scrubbing any pixels
-/// the overlay's last frame left behind. Returns the (possibly re-encoded) PNG
-/// and the verdict.
-#[cfg(target_os = "linux")]
-pub fn verify_hidden_capture(
-    png: Vec<u8>,
-    hidden: Option<&HiddenOverlay>,
-) -> (Vec<u8>, ResidualCheck) {
-    let Some(hidden) = hidden.filter(|hidden| !hidden.residual.is_empty()) else {
-        return (png, ResidualCheck::Clean);
-    };
-    let decoded = match image::load_from_memory(&png) {
-        Ok(decoded) => decoded.to_rgba8(),
-        Err(error) => {
-            return (
-                png,
-                ResidualCheck::Residual {
-                    reason: format!(
-                        "the desktop capture could not be checked for leftover overlay pixels: \
-                         {error}"
-                    ),
-                },
-            )
-        }
-    };
-    let (width, height) = decoded.dimensions();
-    let mut rgba = decoded.into_raw();
-    let replaced =
-        scrub_residual_overlay(&mut rgba, width as usize, height as usize, &hidden.residual);
-    if replaced == 0 {
-        return (png, ResidualCheck::Clean);
-    }
-    match cua_driver_core::image_utils::encode_rgba_to_png(&rgba, width, height) {
-        Ok(repaired) => (
-            repaired,
-            ResidualCheck::Repaired {
-                method: X11_SAVE_UNDER_REPAIR,
-            },
-        ),
-        Err(error) => (
-            png,
-            ResidualCheck::Residual {
-                reason: format!(
-                    "{replaced} leftover overlay pixels were found but the repaired capture \
-                     could not be encoded: {error}"
-                ),
-            },
-        ),
-    }
-}
-
 /// Scrub leftover non-composited overlay pixels from a captured RGBA buffer
 /// whose top-left corner sits at `(origin_x, origin_y)` on root, returning the
 /// honest [`ResidualCheck`] verdict.
@@ -618,12 +555,7 @@ pub fn verify_hidden_image_region(
             let decoded = image::load_from_memory(png)
                 .map_err(|error| error.to_string())?
                 .to_rgba8();
-            let (width, height) = decoded.dimensions();
-            Ok(RgbaFrame {
-                width,
-                height,
-                rgba: decoded.into_raw(),
-            })
+            Ok(crate::capture::rgba_frame(decoded))
         },
         |rgba, width, height| {
             cua_driver_core::image_utils::encode_rgba_to_png(rgba, width, height)
@@ -666,7 +598,10 @@ mod tests {
             under: bgrx(&[DESK, DESK, DESK]),
             uploaded: bgrx(&[DESK, CURSOR, DESK]),
         };
-        assert_eq!(scrub_residual_overlay(&mut capture, 3, 1, &[patch]), 1);
+        assert_eq!(
+            scrub_residual_overlay_region(&mut capture, 0, 0, 3, 1, &[patch]),
+            1
+        );
         assert_eq!(capture, rgba(&[DESK, DESK, DESK]));
     }
 
@@ -681,7 +616,10 @@ mod tests {
             under: bgrx(&[DESK]),
             uploaded: bgrx(&[CURSOR]),
         };
-        assert_eq!(scrub_residual_overlay(&mut capture, 1, 1, &[patch]), 0);
+        assert_eq!(
+            scrub_residual_overlay_region(&mut capture, 0, 0, 1, 1, &[patch]),
+            0
+        );
         assert_eq!(capture, rgba(&[REPAINTED]));
     }
 
@@ -709,7 +647,7 @@ mod tests {
         // painted over: after the hide the window must have repainted it.
         let mut capture = rgba(&[REPAINTED, CURSOR]);
         assert_eq!(
-            scrub_residual_overlay(&mut capture, 2, 1, &[newest, older]),
+            scrub_residual_overlay_region(&mut capture, 0, 0, 2, 1, &[newest, older]),
             1
         );
         assert_eq!(capture, rgba(&[REPAINTED, DESK]));
@@ -754,7 +692,10 @@ mod tests {
             under: bgrx(&[DESK, DESK, DESK, DESK]),
             uploaded: bgrx(&[CURSOR, CURSOR, CURSOR, CURSOR]),
         };
-        assert_eq!(scrub_residual_overlay(&mut capture, 2, 1, &[patch]), 1);
+        assert_eq!(
+            scrub_residual_overlay_region(&mut capture, 0, 0, 2, 1, &[patch]),
+            1
+        );
         assert_eq!(capture, rgba(&[DESK, DESK]));
     }
 
@@ -769,8 +710,14 @@ mod tests {
             under: vec![0; 3],
             uploaded: bgrx(&[CURSOR]),
         };
-        assert_eq!(scrub_residual_overlay(&mut capture, 1, 1, &[short]), 0);
-        assert_eq!(scrub_residual_overlay(&mut capture, 2, 2, &[]), 0);
+        assert_eq!(
+            scrub_residual_overlay_region(&mut capture, 0, 0, 1, 1, &[short]),
+            0
+        );
+        assert_eq!(
+            scrub_residual_overlay_region(&mut capture, 0, 0, 2, 2, &[]),
+            0
+        );
         assert_eq!(capture, rgba(&[CURSOR]));
     }
 

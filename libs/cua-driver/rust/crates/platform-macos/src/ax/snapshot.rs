@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use super::bindings::AXUIElementRef;
+use super::batch::{NodeAttr, NodeAttributes};
+use super::bindings::{copy_action_names_checked, AXUIElementRef, Ax};
 use super::tree::{AXNode, AX_MESSAGING_TIMEOUT_SECONDS};
-use core_foundation::base::{CFRelease, CFRetain, CFTypeRef};
 use cua_driver_core::snapshot_store::{SnapshotPayload, SnapshotStore};
 
 /// What a snapshot showed the caller about one element: the attributes that
 /// say which control it is, read and normalised the way the tree prints them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObservedIdentity {
-    role: String,
-    title: Option<String>,
-    description: Option<String>,
-    identifier: Option<String>,
+    pub(crate) role: String,
+    pub(crate) title: Option<String>,
+    pub(crate) description: Option<String>,
+    pub(crate) identifier: Option<String>,
 }
 
 impl ObservedIdentity {
@@ -26,24 +26,24 @@ impl ObservedIdentity {
         }
     }
 
-    unsafe fn read(ptr: usize) -> Self {
-        let [role, title, description, identifier] = super::batch::copy_string_attrs(
-            ptr as AXUIElementRef,
-            ["AXRole", "AXTitle", "AXDescription", "AXIdentifier"],
-        );
+    unsafe fn read(attrs: &NodeAttributes) -> Option<Self> {
+        let role = attrs.string(NodeAttr::Role)?;
+        let title = attrs.string(NodeAttr::Title);
+        let description = attrs.string(NodeAttr::Description);
+        let identifier = attrs.string(NodeAttr::Identifier);
         let title =
             super::tree::title_or_title_element(title.as_deref(), description.as_deref(), || {
-                super::tree::copy_title_element_text(
-                    ptr as AXUIElementRef,
+                super::tree::title_element_text(
+                    attrs.title_element()?,
                     AX_MESSAGING_TIMEOUT_SECONDS,
                 )
             });
-        Self {
-            role: role.unwrap_or_else(|| "AXUnknown".into()),
+        (!attrs.timed_out()).then(|| Self {
+            role,
             title: normalized_label(title),
             description: normalized_label(description),
             identifier,
-        }
+        })
     }
 }
 
@@ -51,20 +51,58 @@ fn normalized_label(value: Option<String>) -> Option<String> {
     value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
-pub struct RetainedElement(usize, Option<ObservedIdentity>);
+#[derive(Clone, Debug)]
+pub struct RetainedElement(Option<Ax>, Option<ObservedIdentity>);
+
+/// A live read for one admission. Re-read after activation or a structural
+/// notification. Neither the frame nor advertised actions identify a token.
+pub(crate) struct ClickTarget<'a> {
+    pub identity: &'a ObservedIdentity,
+    pub frame: Option<[f64; 4]>,
+    pub actions: Vec<String>,
+    /// Whether `actions` came from a confirmed action-names read (including an
+    /// empty or unsupported action list), rather than an IPC failure such as a
+    /// timeout or stale handle.
+    pub actions_confirmed: bool,
+    pub epoch: u64,
+}
 
 impl RetainedElement {
     pub fn as_ptr(&self) -> usize {
-        self.0
+        self.0.as_ref().map_or(0, |ax| **ax as usize)
+    }
+
+    pub(crate) fn ax(&self) -> Option<&Ax> {
+        self.0.as_ref()
     }
 
     /// Recheck the identity that the caller observed, without treating mutable
     /// control values or layout as identity. The retained AX object alone does
     /// not prove that a button still represents the observed action.
     pub fn observed_identity_is_current(&self) -> bool {
-        self.1.as_ref().is_some_and(|expected| {
-            self.0 != 0 && unsafe { ObservedIdentity::read(self.0) } == *expected
+        self.checked_attributes().is_some()
+    }
+
+    pub(crate) fn click_target(&self) -> Option<ClickTarget<'_>> {
+        let epoch = cua_driver_core::desktop_state::desktop().snapshot().epoch;
+        let attrs = self.checked_attributes()?;
+        let raw_actions = unsafe { copy_action_names_checked(**self.0.as_ref()?) };
+        let actions_confirmed =
+            super::actions::read_is_confirmed(raw_actions.as_deref().map_err(|&error| error));
+        Some(ClickTarget {
+            identity: self.1.as_ref()?,
+            frame: unsafe { attrs.screen_rect() },
+            actions: raw_actions.unwrap_or_default(),
+            actions_confirmed,
+            epoch,
         })
+    }
+
+    fn checked_attributes(&self) -> Option<NodeAttributes> {
+        let expected = self.1.as_ref()?;
+        let attrs = unsafe { NodeAttributes::for_click(**self.0.as_ref()?) };
+        let live = unsafe { ObservedIdentity::read(&attrs)? };
+        (live == *expected).then_some(attrs)
     }
 
     /// Take a +1 reference on an AX element pointer (0 is kept as null).
@@ -73,74 +111,40 @@ impl RetainedElement {
     ///
     /// A nonzero `ptr` must be a live `AXUIElementRef`.
     pub unsafe fn retain(ptr: usize) -> Self {
-        if ptr != 0 {
-            unsafe { CFRetain(ptr as AXUIElementRef as CFTypeRef) };
-        }
-        Self(ptr, None)
+        Self(unsafe { Ax::retain(ptr as AXUIElementRef) }, None)
     }
 }
 
-impl Clone for RetainedElement {
-    fn clone(&self) -> Self {
-        let mut retained = unsafe { Self::retain(self.0) };
-        retained.1 = self.1.clone();
-        retained
-    }
-}
-
-impl Drop for RetainedElement {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            unsafe { CFRelease(self.0 as AXUIElementRef as CFTypeRef) };
-        }
-    }
-}
-
-pub struct AxSnapshot {
-    pub elements: Vec<usize>,
-    /// One per entry of `elements`. An element without one never passes
-    /// [`RetainedElement::observed_identity_is_current`].
-    pub identities: Vec<ObservedIdentity>,
-}
+/// The indexed elements of one read, in token index order. An element without
+/// an observed identity never passes
+/// [`RetainedElement::observed_identity_is_current`].
+#[derive(Default)]
+pub struct AxSnapshot(pub Vec<RetainedElement>);
 
 impl AxSnapshot {
     pub fn from_nodes(nodes: &[AXNode]) -> Self {
-        Self {
-            elements: nodes
+        Self(
+            nodes
                 .iter()
                 .filter(|node| node.element_index.is_some())
-                .map(|node| node.element_ptr)
+                .map(|node| {
+                    RetainedElement(
+                        node.element.clone(),
+                        Some(ObservedIdentity::from_node(node)),
+                    )
+                })
                 .collect(),
-            identities: nodes
-                .iter()
-                .filter(|node| node.element_index.is_some())
-                .map(ObservedIdentity::from_node)
-                .collect(),
-        }
+        )
     }
 }
 
 impl SnapshotPayload for AxSnapshot {
     type Element = RetainedElement;
     fn len(&self) -> usize {
-        self.elements.len()
+        self.0.len()
     }
     fn retain(&self, index: usize) -> Option<RetainedElement> {
-        self.elements.get(index).map(|ptr| {
-            let mut element = unsafe { RetainedElement::retain(*ptr) };
-            element.1 = self.identities.get(index).cloned();
-            element
-        })
-    }
-}
-
-impl Drop for AxSnapshot {
-    fn drop(&mut self) {
-        for ptr in &self.elements {
-            if *ptr != 0 {
-                unsafe { CFRelease(*ptr as AXUIElementRef as CFTypeRef) };
-            }
-        }
+        self.0.get(index).cloned()
     }
 }
 
@@ -149,7 +153,7 @@ pub type Snapshots = SnapshotStore<AxSnapshot>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_foundation::base::{CFGetRetainCount, TCFType};
+    use core_foundation::base::{CFGetRetainCount, CFTypeRef, TCFType};
     use core_foundation::string::CFString;
     use cua_driver_core::element_token::{token_for, ResolvedElement};
 
@@ -167,11 +171,7 @@ mod tests {
     }
 
     fn payload(ptr: usize) -> AxSnapshot {
-        unsafe { CFRetain(ptr as CFTypeRef) };
-        AxSnapshot {
-            elements: vec![ptr],
-            identities: vec![],
-        }
+        AxSnapshot(vec![unsafe { RetainedElement::retain(ptr) }])
     }
 
     #[test]

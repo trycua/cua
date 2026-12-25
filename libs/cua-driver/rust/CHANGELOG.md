@@ -1,5 +1,121 @@
 # Changelog
 
+## [0.86.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.85.1...cua-driver-rs-v0.86.0) (2026-12-24)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** Use browser CDP for pages, click and press_key for gestures, get_desktop_state for display and pointer metadata, and set_agent_cursor for live cursor updates. Migrate Spaces, generated SDK bindings, CLI documentation, and test clients together.
+
+### Features
+
+* **cua-driver:** add MCP browser targeting, focus policy and image defaults ([#10260](https://github.com/trycua/cua/issues/10260)) ([a01e6af](https://github.com/trycua/cua/commit/a01e6afd585107094433a5e19eac483d1bcbe04e))
+* **cua-driver:** retire the page stack and consolidate desktop tools ([#10280](https://github.com/trycua/cua/issues/10280)) ([d283957](https://github.com/trycua/cua/commit/d2839575820c9eb8339412f42b1a704d81ee2919))
+
+
+### Bug Fixes
+
+* **cua-driver:** bound and park macOS custom cursor theme repaints ([#10270](https://github.com/trycua/cua/issues/10270)) ([3333f37](https://github.com/trycua/cua/commit/3333f3756612aa2b9cd40cefc9afc6bf4bba5b10)), closes [#8345](https://github.com/trycua/cua/issues/8345)
+* **cua-driver:** bound macOS window capture deadline, pre-warm SCK, and emit stage timings ([#10316](https://github.com/trycua/cua/issues/10316)) ([0c90e01](https://github.com/trycua/cua/commit/0c90e01d6fb749c95daae79a2f1177619713239b))
+* **cua-driver:** correlate generic Wayland foreign toplevels to PIDs fail-closed ([#10254](https://github.com/trycua/cua/issues/10254)) ([8bfc6b3](https://github.com/trycua/cua/commit/8bfc6b311cf403fdc93af1467055a99d1f542f6d)), closes [#9668](https://github.com/trycua/cua/issues/9668)
+* **cua-driver:** describe Windows scroll element_token and Linux launch_app bundle_id accurately ([#9575](https://github.com/trycua/cua/issues/9575)) ([b133d0e](https://github.com/trycua/cua/commit/b133d0e64b4d89477175807fc2a5e64ff5fe8325))
+* **cua-driver:** explain per-app control permissions on macOS 27.3 ([#10307](https://github.com/trycua/cua/issues/10307)) ([8b98edb](https://github.com/trycua/cua/commit/8b98edbdab96fcfd22fa6dbac536953dff02525a))
+* **cua-driver:** filter transient Windows MSAA menu events and wait for live caret blinks ([#10324](https://github.com/trycua/cua/issues/10324)) ([452b42d](https://github.com/trycua/cua/commit/452b42d6db5238f5598835c783610eec68efbb1e))
+* **cua-driver:** give each connection its own live session labels ([#10294](https://github.com/trycua/cua/issues/10294)) ([ddb518b](https://github.com/trycua/cua/commit/ddb518b1b04ddf32ef08bd76f70c5fc9e5b1eaa3))
+* **cua-driver:** index and click actionless macOS AXLink nodes ([#10277](https://github.com/trycua/cua/issues/10277)) ([be69a6f](https://github.com/trycua/cua/commit/be69a6faf0dee20491c30544bc90f36e6be56024)), closes [#9254](https://github.com/trycua/cua/issues/9254)
+* **cua-driver:** make macOS AX reveal scroll symmetric across clipped and long containers ([#10262](https://github.com/trycua/cua/issues/10262)) ([8bebb22](https://github.com/trycua/cua/commit/8bebb2273cf7df2986d5391889f88ca14e6bb1e8)), closes [#9387](https://github.com/trycua/cua/issues/9387)
+* **cua-driver:** report browser access and keep native input on target ([#10257](https://github.com/trycua/cua/issues/10257)) ([2316fd0](https://github.com/trycua/cua/commit/2316fd012b2e42c8d58df9a17c67915c29bf92a2))
+* **cua-driver:** report honest overlay availability for agent cursor tools ([#10274](https://github.com/trycua/cua/issues/10274)) ([12a2a30](https://github.com/trycua/cua/commit/12a2a305da71c42cf49c61e7b3fac557daba4c86)), closes [#8031](https://github.com/trycua/cua/issues/8031)
+* **cua-driver:** treat ScreenSaver.GetActive NotSupported as unsupported ([#10299](https://github.com/trycua/cua/issues/10299)) ([77757a6](https://github.com/trycua/cua/commit/77757a6f3962cbbe50284bfba3312dab7781f71a)), closes [#10296](https://github.com/trycua/cua/issues/10296)
+* **cua-driver:** unblock release gate Windows hotkey, apt local .deb, and large diffs ([#10321](https://github.com/trycua/cua/issues/10321)) ([37de77d](https://github.com/trycua/cua/commit/37de77d1a3ab4a9dd51c423fd812f60c1487a4db))
+* **cua-driver:** use Cargo's emitted SDK library for bindings ([#10301](https://github.com/trycua/cua/issues/10301)) ([4c20f12](https://github.com/trycua/cua/commit/4c20f12150eacae8b73e24f90ec133148c0167f2))
+* **cua-driver:** wait for macOS popup menu dismissal after set_value selection (CUA-5356) ([#10275](https://github.com/trycua/cua/issues/10275)) ([6c67bb0](https://github.com/trycua/cua/commit/6c67bb0bd8f63edc1dfef36d470bec1e339e86fc)), closes [#10211](https://github.com/trycua/cua/issues/10211)
+* **hyprland-plugin:** avoid mixed enum/int ternary in bind_seat capabilities ([#10255](https://github.com/trycua/cua/issues/10255)) ([43285cf](https://github.com/trycua/cua/commit/43285cfb613e240a9e3bc167256142edef98685b))
+
+
+### Performance Improvements
+
+* **cua-driver:** share bounded accessibility reads and browser setup ([#10320](https://github.com/trycua/cua/issues/10320)) ([a3795cf](https://github.com/trycua/cua/commit/a3795cfeeab9771626acf9c75577480485b0e8f0))
+* **cua-driver:** share desktop dispatch and fast foreground input ([#10302](https://github.com/trycua/cua/issues/10302)) ([a5dca5b](https://github.com/trycua/cua/commit/a5dca5bafa34a24070a01af8ffdf8d08e340feec))
+* **cua-driver:** trim macOS action, window read and CLI startup latency ([#10263](https://github.com/trycua/cua/issues/10263)) ([7b34f85](https://github.com/trycua/cua/commit/7b34f85f82fc060773d036cebfbf6b8b3366f422))
+
+## [0.85.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.85.0...cua-driver-rs-v0.85.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cua-driver:** align Windows session badge hover with rendered bounds ([#10251](https://github.com/trycua/cua/issues/10251)) ([3b38ff5](https://github.com/trycua/cua/commit/3b38ff5f84962de342774ad11fa151b734632ab6))
+* **cua-driver:** confirm KWin Wayland focus readiness, gate counts, and read-back on foreground type_text ([#10238](https://github.com/trycua/cua/issues/10238)) ([4eeb48a](https://github.com/trycua/cua/commit/4eeb48ae6c61d60761dafea6b2681c53da70dbe9)), closes [#9638](https://github.com/trycua/cua/issues/9638)
+* **cua-driver:** read the Windows UIA tree one element per call ([#10239](https://github.com/trycua/cua/issues/10239)) ([9b22d35](https://github.com/trycua/cua/commit/9b22d35dcdf0ae0ed874312eb4ce2353b79a3f42))
+* **cua-driver:** require get_desktop_state before macOS desktop scroll ([#10227](https://github.com/trycua/cua/issues/10227)) ([5431661](https://github.com/trycua/cua/commit/543166103984975c20001e3c532f529178a1e99c)), closes [#9795](https://github.com/trycua/cua/issues/9795)
+* **cua-driver:** scale Windows agent cursor and session badge with display DPI ([#10231](https://github.com/trycua/cua/issues/10231)) ([2e7105c](https://github.com/trycua/cua/commit/2e7105cdf3de99384f85ee4e5cdc73b1c7a51d70)), closes [#10223](https://github.com/trycua/cua/issues/10223)
+* **cua-driver:** send single-character Unicode events to background Chromium on macOS ([#10232](https://github.com/trycua/cua/issues/10232)) ([41bc938](https://github.com/trycua/cua/commit/41bc9386952c1448935ba4aef02fc4df16a125a8)), closes [#10212](https://github.com/trycua/cua/issues/10212)
+
+## [0.85.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.84.1...cua-driver-rs-v0.85.0) (2026-12-23)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** event-driven BrowserState + raw CDP browser tool, remove legacy browser engine ([#9974](https://github.com/trycua/cua/issues/9974))
+
+### Features
+
+* **cua-driver:** event-driven BrowserState + raw CDP browser tool, remove legacy browser engine ([#9974](https://github.com/trycua/cua/issues/9974)) ([f1a0978](https://github.com/trycua/cua/commit/f1a09780fea94d093874b042f4d350a4b752a1d8))
+* **cua-driver:** route Windows background hotkeys through classic menu shortcuts ([#10082](https://github.com/trycua/cua/issues/10082)) ([dbbf5c7](https://github.com/trycua/cua/commit/dbbf5c769f5103dcdf5b4622a2d573ac9e3e2fa8))
+
+
+### Bug Fixes
+
+* **cua-driver:** attribute answering process in Windows check_permissions ([#10213](https://github.com/trycua/cua/issues/10213)) ([e2ec383](https://github.com/trycua/cua/commit/e2ec383a845356b917822d766c54675a2a894db4)), closes [#5899](https://github.com/trycua/cua/issues/5899)
+* **cua-driver:** classify Windows hybrid Chromium hotkeys by target focus ([#10204](https://github.com/trycua/cua/issues/10204)) ([b7b6d8e](https://github.com/trycua/cua/commit/b7b6d8ef5c6cf7d553f2be5da421b402ad9eab40)), closes [#9183](https://github.com/trycua/cua/issues/9183)
+* **cua-driver:** clean up cancelled Windows browser CIM query child ([#10102](https://github.com/trycua/cua/issues/10102)) ([61cef62](https://github.com/trycua/cua/commit/61cef62da4ea348e23a704ce94708c4b1db75f04))
+* **cua-driver:** clean up desktop capture scale on session end and align macOS docs ([#10080](https://github.com/trycua/cua/issues/10080)) ([20a5b65](https://github.com/trycua/cua/commit/20a5b65235aa3b592f7725014c950f1b76458bd8))
+* **cua-driver:** diagnose KWin desktop-entry binary-path mismatches ([#10088](https://github.com/trycua/cua/issues/10088)) ([392046c](https://github.com/trycua/cua/commit/392046cd418f0422dc2369f93c23a18289de05f0))
+* **cua-driver:** document which window a macOS menu command takes under a sheet ([#10065](https://github.com/trycua/cua/issues/10065)) ([5db8e94](https://github.com/trycua/cua/commit/5db8e94f8a1e8b2553474b320e0224bae7eb7b31))
+* **cua-driver:** export Linux AT-SPI checked and expanded element states ([#10164](https://github.com/trycua/cua/issues/10164)) ([177cff4](https://github.com/trycua/cua/commit/177cff466d74a7f033b28fa9c7e940d345204671))
+* **cua-driver:** extend Linux cold-start Chromium/Electron walk budget and report cold-start timeouts ([#10185](https://github.com/trycua/cua/issues/10185)) ([925c2e0](https://github.com/trycua/cua/commit/925c2e021c0d2857d78e72dd0d55ace4e000d3d8)), closes [#4356](https://github.com/trycua/cua/issues/4356)
+* **cua-driver:** finish Windows packaged launch_app wait as soon as a window appears ([#10195](https://github.com/trycua/cua/issues/10195)) ([953b4ed](https://github.com/trycua/cua/commit/953b4ededb964732d85f1518d81aed744eb5d5df)), closes [#9740](https://github.com/trycua/cua/issues/9740)
+* **cua-driver:** guard Windows point typing when the target control changes ([#10198](https://github.com/trycua/cua/issues/10198)) ([0a54919](https://github.com/trycua/cua/commit/0a5491975efcd3ecda5ad1d95c9e57983b2ab644))
+* **cua-driver:** harden isolated browser teardown, CDP eviction, and idle cleanup ([#10123](https://github.com/trycua/cua/issues/10123)) ([26ec4a9](https://github.com/trycua/cua/commit/26ec4a9100a8b55f37b2f016596697fcf1b5347a)), closes [#8397](https://github.com/trycua/cua/issues/8397)
+* **cua-driver:** harden macOS background z-order and overlay guard ([#10152](https://github.com/trycua/cua/issues/10152)) ([33b594e](https://github.com/trycua/cua/commit/33b594e2f2e43f8e2f5953c5af259e661d3d1913)), closes [#8116](https://github.com/trycua/cua/issues/8116)
+* **cua-driver:** keep Linux X11 fallback metadata discovery-only ([#10112](https://github.com/trycua/cua/issues/10112)) ([64326ea](https://github.com/trycua/cua/commit/64326ea90887314c67553e06449a7f14cbbe91d3))
+* **cua-driver:** keep the current wl_output mode for Wayland virtual pointers ([#10104](https://github.com/trycua/cua/issues/10104)) ([2e00507](https://github.com/trycua/cua/commit/2e00507cdc891124294ed44541682240366ae9ac)), closes [#8859](https://github.com/trycua/cua/issues/8859)
+* **cua-driver:** pin Node runtime Cargo dependencies with a lockfile ([#10165](https://github.com/trycua/cua/issues/10165)) ([01b0997](https://github.com/trycua/cua/commit/01b099701cb626cf8bb9cbcf58f5ada1e432b6f0)), closes [#5941](https://github.com/trycua/cua/issues/5941)
+* **cua-driver:** place web content of XWayland windows on KWin ([#10183](https://github.com/trycua/cua/issues/10183)) ([0834099](https://github.com/trycua/cua/commit/083409983e0f9beea767234012385cc0d4251ac7))
+* **cua-driver:** preserve element identity when focusing macOS web hotkeys ([#10115](https://github.com/trycua/cua/issues/10115)) ([8525fef](https://github.com/trycua/cua/commit/8525fef93c51162a3f326f18d66561f9871c028c)), closes [#9747](https://github.com/trycua/cua/issues/9747)
+* **cua-driver:** preserve pixel focus refusal details ([#10084](https://github.com/trycua/cua/issues/10084)) ([6e7d168](https://github.com/trycua/cua/commit/6e7d168d54413cd88dc575b16c7aa46bde9f486c))
+* **cua-driver:** probe cached UIA desktop root without enumerating children ([#10220](https://github.com/trycua/cua/issues/10220)) ([c3b3808](https://github.com/trycua/cua/commit/c3b3808a3e63d6956898286a4b7e631f0ce34924)), closes [#3895](https://github.com/trycua/cua/issues/3895)
+* **cua-driver:** publish window coordinate_space and rescale host-resized coordinates ([#10216](https://github.com/trycua/cua/issues/10216)) ([99626b7](https://github.com/trycua/cua/commit/99626b76458de7acd0aaf6158031d3e7413a429c)), closes [#6138](https://github.com/trycua/cua/issues/6138)
+* **cua-driver:** recover collapsed X11 AT-SPI screen bounds for element clicks ([#10190](https://github.com/trycua/cua/issues/10190)) ([710c586](https://github.com/trycua/cua/commit/710c5861e54843e3f013e6c8395054928ff99962)), closes [#9658](https://github.com/trycua/cua/issues/9658)
+* **cua-driver:** recover Hyprland IPC after a compositor restart ([#10135](https://github.com/trycua/cua/issues/10135)) ([02a8979](https://github.com/trycua/cua/commit/02a89795a4937caf404b43176ffc2a71715a0b3a))
+* **cua-driver:** refuse Linux input while the session screen is locked ([#10107](https://github.com/trycua/cua/issues/10107)) ([14cbde0](https://github.com/trycua/cua/commit/14cbde0157f529a660deda6ef305d22e8bc77a08)), closes [#8297](https://github.com/trycua/cua/issues/8297)
+* **cua-driver:** refuse stale Linux X11 captures while screen is locked ([#10178](https://github.com/trycua/cua/issues/10178)) ([86a6995](https://github.com/trycua/cua/commit/86a6995eed1aeb93665e36c52983c56171364187))
+* **cua-driver:** refuse untargeted Windows background type_text when unfocused without a sole editor ([#10143](https://github.com/trycua/cua/issues/10143)) ([23ebf22](https://github.com/trycua/cua/commit/23ebf22a817c26b0c789860b8ff132b2acc9c8d7)), closes [#9224](https://github.com/trycua/cua/issues/9224)
+* **cua-driver:** reopen macOS regular apps that cold-launch windowless ([#10117](https://github.com/trycua/cua/issues/10117)) ([b15a057](https://github.com/trycua/cua/commit/b15a057df1541ae1befc7074be2c192a9edeb0da)), closes [#9957](https://github.com/trycua/cua/issues/9957)
+* **cua-driver:** report and verify Linux X11 overlay exclusion in get_window_state ([#10170](https://github.com/trycua/cua/issues/10170)) ([5318831](https://github.com/trycua/cua/commit/53188310dd3baff4d25b2c4b185644c795a6de77)), closes [#5945](https://github.com/trycua/cua/issues/5945)
+* **cua-driver:** report missing or invalid WAYLAND_DISPLAY in Linux list_windows ([#10100](https://github.com/trycua/cua/issues/10100)) ([59f1528](https://github.com/trycua/cua/commit/59f15287c779cf62ea818407bad7d389c47fb9c5)), closes [#8729](https://github.com/trycua/cua/issues/8729)
+* **cua-driver:** restore and report foreground changes on isolated browser launch ([#10097](https://github.com/trycua/cua/issues/10097)) ([733a7a8](https://github.com/trycua/cua/commit/733a7a807373378092fd030753d2bdfd7b8db475)), closes [#9222](https://github.com/trycua/cua/issues/9222)
+* **cua-driver:** reuse pooled Linux X11 uinput slaves across sessions ([#10151](https://github.com/trycua/cua/issues/10151)) ([dfc6802](https://github.com/trycua/cua/commit/dfc6802e0e42743f88a7bbb98f501886b715fed1)), closes [#8451](https://github.com/trycua/cua/issues/8451)
+* **cua-driver:** reuse running packaged Windows app on launch_app ([#10203](https://github.com/trycua/cua/issues/10203)) ([c13729b](https://github.com/trycua/cua/commit/c13729b60e8dedc8d949d3f1c21db325fc164f37)), closes [#9430](https://github.com/trycua/cua/issues/9430)
+* **cua-driver:** revert macOS foreground HID pixel wheel scroll ([#10217](https://github.com/trycua/cua/issues/10217)) ([#10230](https://github.com/trycua/cua/issues/10230)) ([05b9a72](https://github.com/trycua/cua/commit/05b9a72413797f25b7a11525e86375bba4276b0d))
+* **cua-driver:** route macOS foreground window scroll through HID pixel wheel ([#10217](https://github.com/trycua/cua/issues/10217)) ([f15987f](https://github.com/trycua/cua/commit/f15987f5e014ac09f3daca794d42a09d1905b9ee)), closes [#9778](https://github.com/trycua/cua/issues/9778)
+* **cua-driver:** scope macOS background scroll keystrokes to the target window ([#10106](https://github.com/trycua/cua/issues/10106)) ([3202208](https://github.com/trycua/cua/commit/3202208783c150640df50fe95021ac1a7a6508e9))
+* **cua-driver:** set CREATE_NO_WINDOW for Windows private worker ([#10191](https://github.com/trycua/cua/issues/10191)) ([15d99e1](https://github.com/trycua/cua/commit/15d99e17c24ad96edd8db00cc7d53ed0aedca7ae)), closes [#8192](https://github.com/trycua/cua/issues/8192)
+* **cua-driver:** skip X11 focus guard on Wayland element clicks and preserve dispatch deadline ([#10069](https://github.com/trycua/cua/issues/10069)) ([7848049](https://github.com/trycua/cua/commit/7848049eb09b3ae142dbf20c399b5724b82b93ad)), closes [#10004](https://github.com/trycua/cua/issues/10004)
+* **cua-driver:** stabilize Linux X11 non-ASCII typing order and keymap remaps ([#10120](https://github.com/trycua/cua/issues/10120)) ([d0ab3e6](https://github.com/trycua/cua/commit/d0ab3e60d290bec4af220397250584b0a2b2e792)), closes [#8295](https://github.com/trycua/cua/issues/8295)
+* **cua-driver:** support generic Wayland foreign-toplevel browser cardinality ([#10162](https://github.com/trycua/cua/issues/10162)) ([0a2bf41](https://github.com/trycua/cua/commit/0a2bf41aa677de01e2137e3bb9a2d89a44a72b7d)), closes [#6712](https://github.com/trycua/cua/issues/6712)
+* **cua-driver:** support generic wlroots foreign-toplevel foreground transactions ([#10163](https://github.com/trycua/cua/issues/10163)) ([1827b93](https://github.com/trycua/cua/commit/1827b9377e6caa10b14eb13aa90ac6184e368aaa))
+* **cua-driver:** support rotated outputs in Hyprland multi-monitor layouts ([#10089](https://github.com/trycua/cua/issues/10089)) ([2181eff](https://github.com/trycua/cua/commit/2181effe34254cd75172d6b63e2a0f0ec93e1c33)), closes [#8731](https://github.com/trycua/cua/issues/8731)
+* **cua-driver:** verify Linux AT-SPI type_text via read-back ([#10124](https://github.com/trycua/cua/issues/10124)) ([d61d848](https://github.com/trycua/cua/commit/d61d848b3d639d01a8bd784ba300ac299d184f39)), closes [#8296](https://github.com/trycua/cua/issues/8296)
+* **cua-driver:** wait for Linux X11 client focus readiness before keyboard input ([#10125](https://github.com/trycua/cua/issues/10125)) ([9194f1d](https://github.com/trycua/cua/commit/9194f1debef7d457767d73f98d2dcdc7e8e474b0)), closes [#8294](https://github.com/trycua/cua/issues/8294)
+* **hyprland-plugin:** allow foreground keys when target owns pointer constraint ([#10074](https://github.com/trycua/cua/issues/10074)) ([58dd648](https://github.com/trycua/cua/commit/58dd648227854db2053b035e2f1b855470b2082e))
+* **hyprland-plugin:** keep agent wl_seat bindings inert for XWayland ([#10079](https://github.com/trycua/cua/issues/10079)) ([ee78c6a](https://github.com/trycua/cua/commit/ee78c6a96968b7eca6c5803b396b6a12220df84f)), closes [#10071](https://github.com/trycua/cua/issues/10071)
+
+
+### Performance Improvements
+
+* **cua-driver:** downscale Windows frames from raw pixels with faster Lanczos3 ([#10101](https://github.com/trycua/cua/issues/10101)) ([a409ee0](https://github.com/trycua/cua/commit/a409ee06f0caffe33fde93357f8f9ec0b34c1c29)), closes [#9897](https://github.com/trycua/cua/issues/9897)
+
 ## [0.84.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.84.0...cua-driver-rs-v0.84.1) (2026-12-22)
 
 

@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.23.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.6...cua-spacesd-v0.23.0) (2026-12-24)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** Use browser CDP for pages, click and press_key for gestures, get_desktop_state for display and pointer metadata, and set_agent_cursor for live cursor updates. Migrate Spaces, generated SDK bindings, CLI documentation, and test clients together.
+
+### Features
+
+* **cua-driver:** retire the page stack and consolidate desktop tools ([#10280](https://github.com/trycua/cua/issues/10280)) ([d283957](https://github.com/trycua/cua/commit/d2839575820c9eb8339412f42b1a704d81ee2919))
+
+## [0.22.6](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.5...cua-spacesd-v0.22.6) (2026-12-23)
+
+
+### Bug Fixes
+
+* **relay,mesh:** eliminate mesh netmap recomputation stalls and delivery gaps ([#10240](https://github.com/trycua/cua/issues/10240)) ([af4ccfb](https://github.com/trycua/cua/commit/af4ccfb9309918c896e761d7e67f69b453fcda02)), closes [#6041](https://github.com/trycua/cua/issues/6041)
+
 ## [0.22.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.4...cua-spacesd-v0.22.5) (2026-12-23)
 
 

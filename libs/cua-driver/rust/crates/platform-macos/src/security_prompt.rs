@@ -201,46 +201,27 @@ fn is_consent_window(pid: i32, window_id: u32) -> bool {
 /// `None` when any part of the window cannot be read: a timed-out or failed
 /// read must not make a consent alert look like one without consent buttons.
 fn alert_content(pid: i32, window_id: u32) -> Option<AlertContent> {
-    use crate::ax::bindings::{
-        ax_get_window_id, copy_ax_windows_or_error, AXUIElementCreateApplication,
-        AXUIElementSetMessagingTimeout,
-    };
-    use core_foundation::base::{CFRelease, CFTypeRef};
+    use crate::ax::bindings::{ax_get_window_id, copy_ax_windows_or_error, Ax};
 
     const READ_TIMEOUT_SECONDS: f32 = 0.25;
     const MAX_ELEMENTS: usize = 200;
     unsafe {
-        let app = AXUIElementCreateApplication(pid);
-        if app.is_null() {
-            return None;
-        }
-        AXUIElementSetMessagingTimeout(app, READ_TIMEOUT_SECONDS);
-        let windows = copy_ax_windows_or_error(app);
-        CFRelease(app as CFTypeRef);
-        let mut window = None;
-        for candidate in windows.ok()? {
-            if window.is_none() && ax_get_window_id(candidate) == Some(window_id) {
-                window = Some(candidate);
-            } else {
-                CFRelease(candidate as CFTypeRef);
-            }
-        }
-        let mut pending = vec![window?];
-        let mut content = Some(AlertContent::default());
+        let app = Ax::app_within(pid, READ_TIMEOUT_SECONDS)?;
+        let window = copy_ax_windows_or_error(*app)
+            .ok()?
+            .into_iter()
+            .find(|window| ax_get_window_id(**window) == Some(window_id))?;
+        let mut pending = vec![window];
+        let mut content = AlertContent::default();
         let mut visited = 0;
         while let Some(element) = pending.pop() {
             visited += 1;
-            if let Some(found) = content.as_mut().filter(|_| visited <= MAX_ELEMENTS) {
-                match read_alert_element(element, found) {
-                    Some(children) => pending.extend(children),
-                    None => content = None,
-                }
-            } else {
-                content = None;
+            if visited > MAX_ELEMENTS {
+                return None;
             }
-            CFRelease(element as CFTypeRef);
+            pending.extend(read_alert_element(*element, &mut content)?);
         }
-        content
+        Some(content)
     }
 }
 
@@ -249,11 +230,12 @@ fn alert_content(pid: i32, window_id: u32) -> Option<AlertContent> {
 ///
 /// # Safety
 ///
-/// `element` must be valid; the caller must release every returned child.
+/// `element` must be valid.
 unsafe fn read_alert_element(
     element: crate::ax::bindings::AXUIElementRef,
     content: &mut AlertContent,
-) -> Option<Vec<crate::ax::bindings::AXUIElementRef>> {
+) -> Option<Vec<crate::ax::bindings::Ax>> {
+    use crate::ax::bindings::{elements_of, read_optional_attr};
     match read_string(element, "AXRole")?.as_deref() {
         Some("AXButton") => {
             // A button names itself by its title, else by its description
@@ -272,7 +254,10 @@ unsafe fn read_alert_element(
         }
         _ => {}
     }
-    read_children(element)
+    match read_optional_attr(element, "AXChildren").ok()? {
+        Some(children) => elements_of(&children),
+        None => Some(Vec::new()),
+    }
 }
 
 /// A string attribute: `Some(None)` when the element has no such value,
@@ -281,73 +266,9 @@ unsafe fn read_string(
     element: crate::ax::bindings::AXUIElementRef,
     attribute: &str,
 ) -> Option<Option<String>> {
-    use crate::ax::bindings::{kAXErrorSuccess, AXUIElementCopyAttributeValue};
-    use core_foundation::{
-        base::{CFGetTypeID, CFRelease, CFTypeRef, TCFType},
-        string::CFString,
-    };
-    let name = CFString::new(attribute);
-    let mut value: CFTypeRef = std::ptr::null();
-    let error = AXUIElementCopyAttributeValue(element, name.as_concrete_TypeRef(), &mut value);
-    if error != kAXErrorSuccess {
-        return absent_value(error).then_some(None);
-    }
-    if value.is_null() {
-        return Some(None);
-    }
-    if CFGetTypeID(value) != CFString::type_id() {
-        CFRelease(value);
-        return Some(None);
-    }
-    Some(Some(
-        CFString::wrap_under_create_rule(value as _).to_string(),
-    ))
-}
-
-/// An element's children, or `None` when the read failed.
-unsafe fn read_children(
-    element: crate::ax::bindings::AXUIElementRef,
-) -> Option<Vec<crate::ax::bindings::AXUIElementRef>> {
-    use crate::ax::bindings::{
-        kAXErrorSuccess, AXUIElementCopyAttributeValue, AXUIElementGetTypeID,
-    };
-    use core_foundation::{
-        array::CFArray,
-        base::{CFGetTypeID, CFRelease, CFRetain, CFTypeRef, TCFType},
-        string::CFString,
-    };
-    let name = CFString::new("AXChildren");
-    let mut value: CFTypeRef = std::ptr::null();
-    let error = AXUIElementCopyAttributeValue(element, name.as_concrete_TypeRef(), &mut value);
-    if error != kAXErrorSuccess {
-        return absent_value(error).then(Vec::new);
-    }
-    if value.is_null() {
-        return Some(Vec::new());
-    }
-    if CFGetTypeID(value) != CFArray::<CFTypeRef>::type_id() {
-        CFRelease(value);
-        return None;
-    }
-    let array = CFArray::<CFTypeRef>::wrap_under_create_rule(value as _);
-    let element_type = AXUIElementGetTypeID();
-    let mut children = Vec::with_capacity(array.len() as usize);
-    for index in 0..array.len() {
-        let child = *array.get(index)?;
-        if CFGetTypeID(child) != element_type {
-            continue;
-        }
-        CFRetain(child);
-        children.push(child as crate::ax::bindings::AXUIElementRef);
-    }
-    Some(children)
-}
-
-/// Whether an AX error means the attribute simply has no value here, as
-/// opposed to a read that failed (a timeout, an invalid element, no access).
-fn absent_value(error: crate::ax::bindings::AXError) -> bool {
-    use crate::ax::bindings::{kAXErrorAttributeUnsupported, kAXErrorNoValue};
-    error == kAXErrorNoValue || error == kAXErrorAttributeUnsupported
+    use crate::ax::bindings::{read_optional_attr, string_of};
+    let value = read_optional_attr(element, attribute).ok()?;
+    Some(value.as_ref().and_then(string_of))
 }
 
 /// The button labels the system's consent prompts use, in every language it

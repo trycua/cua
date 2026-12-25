@@ -511,6 +511,9 @@ pub(super) fn deliver_action(
         .map_err(crate::driver_input::targeted_error)
     };
     let report = match action {
+        "click" if str_arg(arguments, "button") == Some("none") => {
+            pointer("x", "y", PointerOp::Move)?
+        }
         "click" => pointer(
             "x",
             "y",
@@ -521,24 +524,6 @@ pub(super) fn deliver_action(
                     .and_then(Value::as_u64)
                     .unwrap_or(1)
                     .clamp(1, 10) as u32,
-                modifiers,
-            },
-        )?,
-        "double_click" => pointer(
-            "x",
-            "y",
-            PointerOp::Click {
-                button: TargetedButton::Left,
-                count: 2,
-                modifiers,
-            },
-        )?,
-        "right_click" => pointer(
-            "x",
-            "y",
-            PointerOp::Click {
-                button: TargetedButton::Right,
-                count: 1,
                 modifiers,
             },
         )?,
@@ -587,7 +572,7 @@ pub(super) fn deliver_action(
             })
             .map_err(crate::driver_input::targeted_error)?
         }
-        "press_key" | "hotkey" => {
+        "press_key" => {
             let key = str_arg(arguments, "key").ok_or_else(|| {
                 ProviderError::new(
                     ProviderErrorCode::DeliveryFailed,

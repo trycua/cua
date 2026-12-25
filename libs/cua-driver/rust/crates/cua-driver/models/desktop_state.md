@@ -28,10 +28,44 @@ within a phase, including a worker draining after cancellation. Only the
 terminal state has an explicit self-loop. A timeout releases the lane with
 an unconfirmed outcome.
 
+## Choosing a desktop mode
+
+The host selects a desktop policy for the request. On an isolated desktop,
+foreground delivery borrows focus and hands it back. On a foreground desktop,
+an action explicitly requesting background delivery still takes the guarded
+route. Dispatch drains an earlier loan before direct input, even for the same
+target. The first direct action retires earlier activation watches and
+detached suppression. Later direct calls leave the machine idle. Cursor
+visualization on that route requires an explicit session opt-in.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Idle
+  Idle --> Idle: direct OS call
+  Idle --> Isolated: protect a background action
+  Isolated --> Isolated: reuse a guard or drain before changing targets
+  Isolated --> Idle: drain, retire watches, then dispatch directly
+```
+
+The shared event stream can serve read-only subscribers in either state.
+Only the background machine owns the focus loan, activation generation,
+suppression leases and order watchers. The request’s cancellation signal
+and the physical input lane apply in both states.
+
+The `desktop_mode` model covers two actions on one target, either host policy,
+three delivery choices, cursor opt-in, cancellation, user intervention and
+a delayed compensation decision. It abstracts a native restore to admission
+of the request, with no guarantee that the window manager will honor it.
+The models below cover native loan lifecycle, events and timeouts separately.
+
+EveryState reached 206 distinct states with no deadlocks. Seven
+negative controls cover a wire override of host policy, skipping handback,
+arming a foreground loan, drawing an unsolicited cursor, accepting a stale
+watch, ignoring a user switch and sending after cancellation.
+
 ## Verification history
 
-Both EveryState 0.3.1 and Java TLC 2.19 (tla2tools 1.7.4) ran with
-deadlock detection enabled. The first run preceded the Rust implementation.
+EveryState 0.3.1 ran with deadlock detection enabled. The first run preceded the Rust implementation.
 The second added passive background ownership. The third separates an
 in-flight programmatic redirect from a user's switch and models the Stop
 acknowledgement separately from revocation. The fourth focus model splits
@@ -49,7 +83,9 @@ events carrying only the target window id. These exercise existing states
 through additional transitions. A cleared selection invalidates a proof.
 A menu or modal on the guarded window latches an interruption.
 The idle clock revision pauses idle time while a worker is busy and
-restarts it when the worker ends. Only TLC checked that revision.
+restarts it when the worker ends. The [observation checks](observation.md#verification)
+re-ran the current focus, subscription and handback models and all 58
+controls, including the idle clock revision.
 
 | Model | Generated | Distinct | Depth | Invariants | Mutations |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -66,7 +102,7 @@ restarts it when the worker ends. Only TLC checked that revision.
 | [Subscription and frame ownership](desktop_watch.tla) | 173,075 | 77,598 | 14 | 6 | 10 |
 | [Late dialog and a cleared selection](desktop_handback.tla) | 1,861 | 719 | 10 | 11 | 15 |
 
-Each checker that ran finished each positive graph with an empty queue,
+EveryState finished each positive graph with an empty queue,
 no deadlocks and no violations. Each mutation failed with exit 12 and the
 named invariant. The first nine rows record development runs. The last
 three are the current models, with 36 invariants and 58 controls in total.
@@ -175,35 +211,11 @@ that the platform exposes every transient or identifies input correctly.
 
 ## Reproduction
 
-From the repository root, with EveryState on PATH, run the following.
-The repository runner checks the TLC jar hash and the expected verdict in
-each manifest row.
+From the repository root, check each desktop model and all its controls
+against the expected EveryState verdicts in the manifest.
 
 ```bash
-set -eu
-skill=.cursor/skills/formally-verify-cua-driver
-"$skill/scripts/check-models.sh" desktop_state
-"$skill/scripts/check-models.sh" desktop_watch
-"$skill/scripts/check-models.sh" desktop_handback
-while IFS=$'\t' read -r spec cfg expected; do
-    case "$spec" in
-        cua-driver/desktop_state.tla|cua-driver/desktop_watch.tla|cua-driver/desktop_handback.tla) ;;
-        *) continue ;;
-    esac
-    log=$(mktemp)
-    rc=0
-    (cd libs/cua-driver/rust/crates/cua-driver/models &&
-        everystate -workers 1 -config "$cfg" "$(basename "$spec")") >"$log" 2>&1 || rc=$?
-    if [ "$expected" = pass ]; then
-        test "$rc" = 0
-        grep -F 'Model checking completed. No error has been found.' "$log"
-        grep -F '0 states left on queue' "$log"
-    else
-        test "$rc" = 12
-        grep -F "Error: Invariant $expected is violated." "$log"
-    fi
-    rm "$log"
-done < "$skill/models.tsv"
+.cursor/skills/formally-verify-cua-driver/scripts/check-models.sh desktop_
 ```
 
 ## Boundary of the result

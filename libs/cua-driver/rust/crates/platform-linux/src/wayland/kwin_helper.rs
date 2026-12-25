@@ -74,8 +74,6 @@ pub fn active_layout() -> Option<u32> {
     parse_first_u32(&reply)
 }
 
-static HELPER_RECOGNIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-
 fn window_infos_from_kwin(windows: Vec<KwinWindow>) -> Vec<WindowInfo> {
     windows
         .into_iter()
@@ -101,12 +99,12 @@ fn window_infos_from_kwin(windows: Vec<KwinWindow>) -> Vec<WindowInfo> {
 /// when a previously verified helper becomes unreachable.
 pub fn list_window_infos_checked() -> anyhow::Result<Option<Vec<WindowInfo>>> {
     let Some(owner) = helper_owner() else {
-        if HELPER_RECOGNIZED.get().is_some() {
+        if super::session().kwin_helper {
             anyhow::bail!("KWin helper became unavailable");
         }
         return Ok(None);
     };
-    let _ = HELPER_RECOGNIZED.set(());
+    super::session().kwin_helper = true;
     let windows = snapshot_for_owner(&owner)
         .ok_or_else(|| anyhow::anyhow!("KWin helper GetWindows call failed"))?;
     Ok(Some(window_infos_from_kwin(windows)))
@@ -189,7 +187,7 @@ pub(crate) fn turn_on() {
         effects_call("loadEffect");
         let deadline = std::time::Instant::now() + START_TIMEOUT;
         while loaded().is_none() && std::time::Instant::now() < deadline {
-            crate::interaction::pause(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 }
@@ -219,34 +217,24 @@ fn clear_autostart() {
 /// [`turn_off`] for a helper with the input gate. `CloseInput` holds new gates
 /// off on this connection until the unload, and lifts when it closes.
 fn unload_closed(owner: String) -> anyhow::Result<()> {
-    std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async move {
-                let unload = async {
-                    let connection = zbus::Connection::session().await?;
-                    let helper = zbus::Proxy::new(&connection, owner.as_str(), PATH, IFACE).await?;
-                    let raw: String = helper.call("CloseInput", &()).await?;
-                    parse_close(&raw)?;
-                    clear_autostart();
-                    // The helper shares KWin's bus connection, so its owner is
-                    // the KWin that granted the close, not a replacement.
-                    let effects =
-                        zbus::Proxy::new(&connection, owner.as_str(), EFFECTS_PATH, EFFECTS_IFACE)
-                            .await?;
-                    effects.call::<_, _, ()>("unloadEffect", &(EFFECT,)).await?;
-                    anyhow::Ok(())
-                };
-                tokio::time::timeout(CALL_TIMEOUT * 2, unload)
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!("KWin did not answer while unloading the helper")
-                    })?
-            })
+    crate::session_bus::run(async {
+        let unload = async {
+            let connection = zbus::Connection::session().await?;
+            let helper = zbus::Proxy::new(&connection, owner.as_str(), PATH, IFACE).await?;
+            let raw: String = helper.call("CloseInput", &()).await?;
+            parse_close(&raw)?;
+            clear_autostart();
+            // The helper shares KWin's bus connection, so its owner is
+            // the KWin that granted the close, not a replacement.
+            let effects =
+                zbus::Proxy::new(&connection, owner.as_str(), EFFECTS_PATH, EFFECTS_IFACE).await?;
+            effects.call::<_, _, ()>("unloadEffect", &(EFFECT,)).await?;
+            anyhow::Ok(())
+        };
+        tokio::time::timeout(CALL_TIMEOUT * 2, unload)
+            .await
+            .map_err(|_| anyhow::anyhow!("KWin did not answer while unloading the helper"))?
     })
-    .join()
-    .map_err(|_| anyhow::anyhow!("KWin helper unload thread panicked"))?
 }
 
 /// The helper's line in `cua-driver kwin-capture status`, or `None` when KWin
@@ -352,54 +340,31 @@ fn autostart_set(kwinrc: &str) -> bool {
 }
 
 fn snapshot_for_owner(owner: &str) -> Option<Vec<KwinWindow>> {
-    // Keep this synchronous API safe to call from either sync or async driver
-    // code by running the zbus/Tokio client on its own OS thread. In
-    // particular, do not use zbus's blocking wrapper directly from a Tokio
-    // task: that would create an async-sandwich nested-runtime hazard.
-    let owner = owner.to_owned();
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .ok()?;
-
-        runtime.block_on(async move {
-            let connection = tokio::time::timeout(CALL_TIMEOUT, zbus::Connection::session())
-                .await
-                .ok()?
-                .ok()?;
-            let proxy = tokio::time::timeout(
-                CALL_TIMEOUT,
-                zbus::Proxy::new(&connection, owner.as_str(), PATH, IFACE),
-            )
-            .await
-            .ok()?
-            .ok()?;
-
-            for attempt in 0..3 {
-                let raw = tokio::time::timeout(
-                    CALL_TIMEOUT,
-                    proxy.call::<_, _, String>("GetWindows", &()),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok);
-                if let Some(snapshot) = raw.as_deref().and_then(parse_snapshot) {
-                    return Some(snapshot);
-                }
-                if attempt < 2 {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+    crate::session_bus::run(async {
+        let connection = tokio::time::timeout(CALL_TIMEOUT, zbus::Connection::session()).await??;
+        let proxy = tokio::time::timeout(
+            CALL_TIMEOUT,
+            zbus::Proxy::new(&connection, owner, PATH, IFACE),
+        )
+        .await??;
+        for attempt in 0..3 {
+            if let Ok(Ok(raw)) =
+                tokio::time::timeout(CALL_TIMEOUT, proxy.call::<_, _, String>("GetWindows", &()))
+                    .await
+            {
+                if let Some(snapshot) = parse_snapshot(&raw) {
+                    return Ok(snapshot);
                 }
             }
-            None
-        })
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        anyhow::bail!("KWin helper GetWindows call failed")
     })
-    .join()
     .ok()
-    .flatten()
 }
 
-/// Where input would go right now, relative to one window.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
 pub(crate) struct Focus {
     /// KWin still has the window.
@@ -408,18 +373,40 @@ pub(crate) struct Focus {
     pub keyboard: bool,
     /// The pointer focus is the window or one of its transients.
     pub pointer: bool,
+    /// Whether KWin currently marks the window itself active, when reported
+    /// (earlier compiled protocol-2 helpers omit `"active"`).
+    #[serde(default)]
+    pub active: Option<bool>,
 }
 
-/// [`Focus`] for the window with KWin internal id `uuid`.
-pub(crate) fn focus(owner: &str, uuid: &str) -> anyhow::Result<Focus> {
-    let raw = call_once(owner, "GetFocus", (uuid.to_owned(),))?;
-    serde_json::from_str(&raw).map_err(|error| anyhow::anyhow!("KWin helper focus reply: {error}"))
+impl Focus {
+    pub(crate) fn into_compositor_focus(self) -> crate::kwin_input_ready::CompositorFocus {
+        crate::kwin_input_ready::CompositorFocus {
+            known: self.known,
+            keyboard: self.keyboard,
+            active: self.active,
+        }
+    }
+}
+
+fn parse_focus(raw: &str) -> anyhow::Result<Focus> {
+    serde_json::from_str(raw).map_err(|error| anyhow::anyhow!("KWin helper focus reply: {error}"))
 }
 
 /// The KWin internal id of the active window, if any.
 pub(crate) fn active_uuid(owner: &str) -> anyhow::Result<Option<String>> {
-    let raw = call_once(owner, "GetWindows", ())?;
-    Ok(parse_active_uuid(&raw))
+    crate::session_bus::run(async {
+        let request = async {
+            let connection = zbus::Connection::session().await?;
+            let proxy = zbus::Proxy::new(&connection, owner, PATH, IFACE).await?;
+            let raw: String = proxy.call("GetWindows", &()).await?;
+            anyhow::Ok(parse_active_uuid(&raw))
+        };
+        tokio::time::timeout(CALL_TIMEOUT, request)
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out after {CALL_TIMEOUT:?}"))?
+    })
+    .map_err(|error| anyhow::anyhow!("KWin helper GetWindows: {error:#}"))
 }
 
 fn parse_active_uuid(raw: &str) -> Option<String> {
@@ -432,27 +419,6 @@ fn parse_active_uuid(raw: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// One helper call returning its string reply, on its own connection.
-fn call_once<B>(owner: &str, method: &'static str, body: B) -> anyhow::Result<String>
-where
-    B: serde::Serialize + zbus::zvariant::DynamicType + Send + 'static,
-{
-    let owner = owner.to_owned();
-    std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async move {
-                let connection = zbus::Connection::session().await?;
-                let proxy = zbus::Proxy::new(&connection, owner.as_str(), PATH, IFACE).await?;
-                anyhow::Ok(proxy.call::<_, _, String>(method, &body).await?)
-            })
-    })
-    .join()
-    .map_err(|_| anyhow::anyhow!("KWin helper call thread panicked"))?
-    .map_err(|error| anyhow::anyhow!("KWin helper {method}: {error:#}"))
-}
-
 /// How many of the driver's events an armed gate let through and held back.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
 pub(crate) struct GateCounts {
@@ -460,11 +426,118 @@ pub(crate) struct GateCounts {
     pub dropped: u64,
 }
 
+enum GateCommand {
+    Focus {
+        uuid: String,
+        timeout: Duration,
+        reply: std::sync::mpsc::Sender<anyhow::Result<Focus>>,
+    },
+    Counts {
+        timeout: Duration,
+        reply: std::sync::mpsc::Sender<anyhow::Result<GateCounts>>,
+    },
+    Disarm {
+        expected: u64,
+        drain_budget: Duration,
+    },
+}
+
+/// Reusable handle that runs `GetFocus` and `GetInputGate` over an armed
+/// [`InputGate`]'s existing D-Bus connection without spawning a thread per
+/// poll.
+#[derive(Clone)]
+pub(crate) struct GateHandle {
+    commands: tokio::sync::mpsc::UnboundedSender<GateCommand>,
+}
+
+impl GateHandle {
+    pub(crate) fn focus(&self, uuid: &str, timeout: Duration) -> anyhow::Result<Focus> {
+        let timeout = timeout.min(CALL_TIMEOUT);
+        if timeout.is_zero() {
+            anyhow::bail!("the KWin helper did not answer GetFocus");
+        }
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.commands
+            .send(GateCommand::Focus {
+                uuid: uuid.to_owned(),
+                timeout,
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("the KWin input gate worker exited"))?;
+        reply_rx
+            .recv_timeout(timeout.saturating_add(CALL_TIMEOUT))
+            .map_err(|_| anyhow::anyhow!("the KWin helper did not answer GetFocus"))?
+    }
+
+    pub(crate) fn counts(&self, timeout: Duration) -> anyhow::Result<GateCounts> {
+        let timeout = timeout.min(CALL_TIMEOUT);
+        if timeout.is_zero() {
+            anyhow::bail!("the KWin helper did not answer GetInputGate");
+        }
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.commands
+            .send(GateCommand::Counts {
+                timeout,
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("the KWin input gate worker exited"))?;
+        reply_rx
+            .recv_timeout(timeout.saturating_add(CALL_TIMEOUT))
+            .map_err(|_| anyhow::anyhow!("the KWin helper did not answer GetInputGate"))?
+    }
+}
+
+async fn query_counts(
+    proxy: &zbus::Proxy<'_>,
+    id: u64,
+    timeout: Duration,
+) -> anyhow::Result<GateCounts> {
+    let call = async {
+        let raw: String = proxy.call("GetInputGate", &(id,)).await?;
+        parse_counts(&raw)
+    };
+    tokio::time::timeout(timeout.min(CALL_TIMEOUT), call)
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "the KWin helper did not answer GetInputGate"
+            ))
+        })
+}
+
+async fn drain_counts(proxy: &zbus::Proxy<'_>, id: u64, expected: u64, budget: Duration) {
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match query_counts(proxy, id, remaining).await {
+            Ok(counts)
+                if crate::kwin_input_ready::gate_settled(
+                    counts.passed,
+                    counts.dropped,
+                    expected,
+                ) =>
+            {
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        tokio::time::sleep(crate::kwin_input_ready::FOCUS_POLL_INTERVAL.min(deadline - now)).await;
+    }
+}
+
 /// An armed KWin input gate. KWin keeps it armed until [`InputGate::disarm`]
 /// or until this connection closes, so a driver that dies mid-action leaves
 /// nothing armed.
 pub(crate) struct InputGate {
-    done: Option<tokio::sync::oneshot::Sender<()>>,
+    commands: Option<tokio::sync::mpsc::UnboundedSender<GateCommand>>,
     report: std::sync::mpsc::Receiver<anyhow::Result<GateCounts>>,
 }
 
@@ -474,81 +547,116 @@ impl InputGate {
     pub(crate) fn arm(owner: &str, uuid: &str, client: &str) -> anyhow::Result<Self> {
         let (armed_tx, armed_rx) = std::sync::mpsc::channel();
         let (report_tx, report) = std::sync::mpsc::channel();
-        let (done, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (commands, mut command_rx) = tokio::sync::mpsc::unbounded_channel::<GateCommand>();
         let (owner, uuid, client) = (owner.to_owned(), uuid.to_owned(), client.to_owned());
-        std::thread::Builder::new()
-            .name("cua-kwin-gate".into())
-            .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(runtime) => runtime,
-                    Err(error) => {
-                        let _ = armed_tx.send(Err(error.into()));
-                        return;
-                    }
-                };
-                runtime.block_on(async move {
-                    let armed = async {
-                        let connection = zbus::Connection::session().await?;
-                        let proxy =
-                            zbus::Proxy::new(&connection, owner.as_str(), PATH, IFACE).await?;
-                        let raw: String = proxy.call("ArmInput", &(uuid, client)).await?;
-                        let id = parse_arm(&raw)?;
-                        anyhow::Ok((connection, proxy, id))
-                    };
-                    let (connection, proxy, id) =
-                        match tokio::time::timeout(CALL_TIMEOUT, armed).await {
-                            Ok(Ok(armed)) => armed,
-                            Ok(Err(error)) => {
-                                let _ = armed_tx.send(Err(error));
-                                return;
-                            }
-                            Err(_) => {
-                                let _ = armed_tx.send(Err(anyhow::anyhow!(
-                                    "the KWin helper did not answer ArmInput"
-                                )));
-                                return;
-                            }
+        crate::session_bus::runtime().spawn(async move {
+            let armed = async {
+                let connection = zbus::Connection::session().await?;
+                let proxy = zbus::Proxy::new(&connection, owner.as_str(), PATH, IFACE).await?;
+                let raw: String = proxy.call("ArmInput", &(uuid, client)).await?;
+                let id = parse_arm(&raw)?;
+                anyhow::Ok((connection, proxy, id))
+            };
+            let (connection, proxy, id) = match tokio::time::timeout(CALL_TIMEOUT, armed).await {
+                Ok(Ok(armed)) => armed,
+                Ok(Err(error)) => {
+                    let _ = armed_tx.send(Err(error));
+                    return;
+                }
+                Err(_) => {
+                    let _ = armed_tx.send(Err(anyhow::anyhow!(
+                        "the KWin helper did not answer ArmInput"
+                    )));
+                    return;
+                }
+            };
+            if armed_tx.send(Ok(())).is_err() {
+                // The caller gave up waiting: closing the connection
+                // disarms the gate.
+                return;
+            }
+            while let Some(command) = command_rx.recv().await {
+                match command {
+                    GateCommand::Focus {
+                        uuid,
+                        timeout,
+                        reply,
+                    } => {
+                        let call = async {
+                            let raw: String = proxy.call("GetFocus", &(uuid,)).await?;
+                            parse_focus(&raw)
                         };
-                    if armed_tx.send(Ok(())).is_err() {
-                        // The caller gave up waiting: closing the connection
-                        // disarms the gate.
-                        return;
+                        let result =
+                            tokio::time::timeout(timeout, call)
+                                .await
+                                .unwrap_or_else(|_| {
+                                    Err(anyhow::anyhow!("the KWin helper did not answer GetFocus"))
+                                });
+                        let _ = reply.send(result);
                     }
-                    let _ = done_rx.await;
-                    let disarmed = async {
-                        let raw: String = proxy.call("DisarmInput", &(id,)).await?;
-                        parse_counts(&raw)
-                    };
-                    let counts = tokio::time::timeout(CALL_TIMEOUT, disarmed)
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(anyhow::anyhow!(
-                                "the KWin helper did not answer DisarmInput"
-                            ))
-                        });
-                    let _ = report_tx.send(counts);
-                    drop(connection);
+                    GateCommand::Counts { timeout, reply } => {
+                        let _ = reply.send(query_counts(&proxy, id, timeout).await);
+                    }
+                    GateCommand::Disarm {
+                        expected,
+                        drain_budget,
+                    } => {
+                        if expected > 0 && !drain_budget.is_zero() {
+                            drain_counts(&proxy, id, expected, drain_budget).await;
+                        }
+                        break;
+                    }
+                }
+            }
+            let disarmed = async {
+                let raw: String = proxy.call("DisarmInput", &(id,)).await?;
+                parse_counts(&raw)
+            };
+            let counts = tokio::time::timeout(CALL_TIMEOUT, disarmed)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(anyhow::anyhow!(
+                        "the KWin helper did not answer DisarmInput"
+                    ))
                 });
-            })?;
+            let _ = report_tx.send(counts);
+            drop(connection);
+        });
         armed_rx
             .recv_timeout(CALL_TIMEOUT * 2)
             .map_err(|_| anyhow::anyhow!("the KWin helper did not answer ArmInput"))??;
         Ok(Self {
-            done: Some(done),
+            commands: Some(commands),
             report,
         })
     }
 
-    /// Stop gating and report what the gate did.
-    pub(crate) fn disarm(mut self) -> anyhow::Result<GateCounts> {
-        if let Some(done) = self.done.take() {
-            let _ = done.send(());
+    pub(crate) fn handle(&self) -> Option<GateHandle> {
+        self.commands
+            .clone()
+            .map(|commands| GateHandle { commands })
+    }
+
+    /// Stop gating immediately and report what the gate did.
+    pub(crate) fn disarm(self) -> anyhow::Result<GateCounts> {
+        self.disarm_after(0, Duration::ZERO)
+    }
+
+    /// Optionally wait up to `drain_budget` for `GetInputGate` to observe
+    /// `expected` events (or a drop), then stop gating and report counts.
+    pub(crate) fn disarm_after(
+        mut self,
+        expected: u64,
+        drain_budget: Duration,
+    ) -> anyhow::Result<GateCounts> {
+        if let Some(commands) = self.commands.take() {
+            let _ = commands.send(GateCommand::Disarm {
+                expected,
+                drain_budget,
+            });
         }
         self.report
-            .recv_timeout(CALL_TIMEOUT * 2)
+            .recv_timeout(drain_budget.saturating_add(CALL_TIMEOUT * 2))
             .map_err(|_| anyhow::anyhow!("the KWin helper did not answer DisarmInput"))?
     }
 }
@@ -556,8 +664,11 @@ impl InputGate {
 impl Drop for InputGate {
     fn drop(&mut self) {
         // Unwinding past an armed gate still disarms it.
-        if let Some(done) = self.done.take() {
-            let _ = done.send(());
+        if let Some(commands) = self.commands.take() {
+            let _ = commands.send(GateCommand::Disarm {
+                expected: 0,
+                drain_budget: Duration::ZERO,
+            });
         }
     }
 }
@@ -719,7 +830,10 @@ fn wait_timeout(mut child: std::process::Child, timeout: Duration) -> Option<Str
                 let _ = reader.join();
                 return None;
             }
-            Ok(None) => crate::interaction::pause(Duration::from_millis(10)),
+            Ok(None) => std::thread::sleep(
+                Duration::from_millis(10)
+                    .min(deadline.saturating_duration_since(std::time::Instant::now())),
+            ),
         }
     }
 }
@@ -834,6 +948,39 @@ mod tests {
                 .starts_with("the KWin helper stays loaded: an input gate is armed"),
             "{refused}"
         );
+    }
+
+    #[test]
+    fn focus_reply_reads_active_flag_and_defaults_none_when_omitted() {
+        let active =
+            parse_focus(r#"{"known":true,"keyboard":true,"pointer":false,"active":true}"#).unwrap();
+        assert_eq!(active.active, Some(true));
+        assert!(active.into_compositor_focus().holds_keyboard());
+
+        let inactive =
+            parse_focus(r#"{"known":true,"keyboard":true,"pointer":false,"active":false}"#)
+                .unwrap();
+        assert_eq!(inactive.active, Some(false));
+        assert!(!inactive.into_compositor_focus().holds_keyboard());
+
+        let missing_active =
+            parse_focus(r#"{"known":true,"keyboard":true,"pointer":false}"#).unwrap();
+        assert_eq!(missing_active.active, None);
+        assert!(missing_active.into_compositor_focus().holds_keyboard());
+
+        let missing_active_unfocused =
+            parse_focus(r#"{"known":true,"keyboard":false,"pointer":false}"#).unwrap();
+        assert_eq!(missing_active_unfocused.active, None);
+        assert!(!missing_active_unfocused
+            .into_compositor_focus()
+            .holds_keyboard());
+
+        let missing_active_unknown =
+            parse_focus(r#"{"known":false,"keyboard":true,"pointer":false}"#).unwrap();
+        assert_eq!(missing_active_unknown.active, None);
+        assert!(!missing_active_unknown
+            .into_compositor_focus()
+            .holds_keyboard());
     }
 
     #[test]

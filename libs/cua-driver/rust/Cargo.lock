@@ -987,7 +987,7 @@ dependencies = [
  "bitflags 2.11.1",
  "core-foundation",
  "core-graphics-types",
- "foreign-types 0.5.0",
+ "foreign-types",
  "libc",
 ]
 
@@ -1077,7 +1077,7 @@ dependencies = [
 
 [[package]]
 name = "cua-agent-setup"
-version = "0.34.6"
+version = "0.35.0"
 dependencies = [
  "base64",
  "chrono",
@@ -1095,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "cua-cursor-motion"
-version = "0.84.1"
+version = "0.86.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1103,7 +1103,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver"
-version = "0.84.1"
+version = "0.86.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -1156,7 +1156,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-bindgen"
-version = "0.84.1"
+version = "0.86.0"
 dependencies = [
  "cbindgen",
  "uniffi",
@@ -1164,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-contract"
-version = "0.84.1"
+version = "0.86.0"
 dependencies = [
  "schemars",
  "serde",
@@ -1174,7 +1174,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-core"
-version = "0.84.1"
+version = "0.86.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1210,7 +1210,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-e2e"
-version = "0.84.1"
+version = "0.86.0"
 dependencies = [
  "base64",
  "core-foundation",
@@ -1239,7 +1239,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-sdk"
-version = "0.84.1"
+version = "0.86.0"
 dependencies = [
  "async-trait",
  "core-foundation",
@@ -1264,7 +1264,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-testkit"
-version = "0.84.1"
+version = "0.86.0"
 dependencies = [
  "arbitrary",
  "async-trait",
@@ -1285,7 +1285,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-uia"
-version = "0.84.1"
+version = "0.86.0"
 dependencies = [
  "anyhow",
  "cua-driver-core",
@@ -1300,7 +1300,7 @@ dependencies = [
 
 [[package]]
 name = "cua-home"
-version = "0.34.6"
+version = "0.35.0"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -1323,7 +1323,7 @@ dependencies = [
 
 [[package]]
 name = "cua-telemetry"
-version = "0.34.6"
+version = "0.35.0"
 dependencies = [
  "hex",
  "rand 0.9.5",
@@ -1335,7 +1335,7 @@ dependencies = [
 
 [[package]]
 name = "cursor-overlay"
-version = "0.84.1"
+version = "0.86.0"
 dependencies = [
  "anyhow",
  "cua-cursor-motion",
@@ -1349,13 +1349,14 @@ dependencies = [
  "serde_json",
  "sha2",
  "tiny-skia",
+ "tokio",
  "tracing",
  "zstd",
 ]
 
 [[package]]
 name = "cursor-theme-cli"
-version = "0.84.1"
+version = "0.86.0"
 dependencies = [
  "anyhow",
  "cursor-overlay",
@@ -1711,21 +1712,12 @@ dependencies = [
 
 [[package]]
 name = "foreign-types"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6f339eb8adc052cd2ca78910fda869aefa38d22d5cb648e6485e4d3fc06f3b1"
-dependencies = [
- "foreign-types-shared 0.1.1",
-]
-
-[[package]]
-name = "foreign-types"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d737d9aa519fb7b749cbc3b962edcf310a8dd1f4b67c91c4f83975dbdd17d965"
 dependencies = [
  "foreign-types-macros",
- "foreign-types-shared 0.3.1",
+ "foreign-types-shared",
 ]
 
 [[package]]
@@ -1738,12 +1730,6 @@ dependencies = [
  "quote",
  "syn",
 ]
-
-[[package]]
-name = "foreign-types-shared"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 
 [[package]]
 name = "foreign-types-shared"
@@ -2621,23 +2607,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "native-tls"
-version = "0.2.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "465500e14ea162429d264d44189adc38b199b62b1c21eea9f69e4b73cb03bbf2"
-dependencies = [
- "libc",
- "log",
- "openssl",
- "openssl-probe",
- "openssl-sys",
- "schannel",
- "security-framework",
- "security-framework-sys",
- "tempfile",
-]
-
-[[package]]
 name = "ndarray"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3147,49 +3116,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "openssl"
-version = "0.10.80"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a45fa2aa886c42762255da344f0a0d313e254066c46aad76f300c3d3da62d967"
-dependencies = [
- "bitflags 2.11.1",
- "cfg-if",
- "foreign-types 0.3.2",
- "libc",
- "openssl-macros",
- "openssl-sys",
-]
-
-[[package]]
-name = "openssl-macros"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a948666b637a0f465e8564c73e89d4dde00d72d4d473cc972f390fc3dcee7d9c"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
-]
-
-[[package]]
-name = "openssl-probe"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
-
-[[package]]
-name = "openssl-sys"
-version = "0.9.117"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b47e7e6bb2c38cd930d25a23b40fa52e068c10e85f3e03a7f5ba5aaca5713695"
-dependencies = [
- "cc",
- "libc",
- "pkg-config",
- "vcpkg",
-]
-
-[[package]]
 name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3359,7 +3285,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "platform-linux"
-version = "0.84.1"
+version = "0.86.0"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -3411,7 +3337,7 @@ dependencies = [
 
 [[package]]
 name = "platform-macos"
-version = "0.84.1"
+version = "0.86.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3424,8 +3350,7 @@ dependencies = [
  "cua-driver-contract",
  "cua-driver-core",
  "cursor-overlay",
- "foreign-types 0.5.0",
- "futures-util",
+ "foreign-types",
  "image",
  "libc",
  "objc2 0.5.2",
@@ -3441,14 +3366,13 @@ dependencies = [
  "time",
  "tiny-skia",
  "tokio",
- "tokio-tungstenite",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "platform-windows"
-version = "0.84.1"
+version = "0.86.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3467,6 +3391,7 @@ dependencies = [
  "tracing",
  "uuid",
  "windows 0.61.3",
+ "windows-core 0.61.2",
 ]
 
 [[package]]
@@ -3975,15 +3900,6 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
-
-[[package]]
-name = "schannel"
-version = "0.1.29"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91c1b7e4904c873ef0710c1f407dde2e6287de2bebc1bbbf7d430bb7cbffd939"
-dependencies = [
- "windows-sys 0.61.2",
-]
 
 [[package]]
 name = "schemars"
@@ -4574,16 +4490,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tokio-native-tls"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbae76ab933c85776efabc971569dd6119c580d8f5d448769dec1764bf796ef2"
-dependencies = [
- "native-tls",
- "tokio",
-]
-
-[[package]]
 name = "tokio-tungstenite"
 version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4591,9 +4497,7 @@ checksum = "edc5f74e248dc973e0dbb7b74c7e0d6fcc301c694ff50049504004ef4d0cdcd9"
 dependencies = [
  "futures-util",
  "log",
- "native-tls",
  "tokio",
- "tokio-native-tls",
  "tungstenite",
 ]
 
@@ -4805,7 +4709,6 @@ dependencies = [
  "http",
  "httparse",
  "log",
- "native-tls",
  "rand 0.8.6",
  "sha1",
  "thiserror 1.0.69",
@@ -5089,12 +4992,6 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
-
-[[package]]
-name = "vcpkg"
-version = "0.2.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version-compare"

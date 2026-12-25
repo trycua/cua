@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.35.0](https://github.com/trycua/cua/compare/cua-sdk-v0.34.10...cua-sdk-v0.35.0) (2026-12-24)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** Use browser CDP for pages, click and press_key for gestures, get_desktop_state for display and pointer metadata, and set_agent_cursor for live cursor updates. Migrate Spaces, generated SDK bindings, CLI documentation, and test clients together.
+
+### Features
+
+* **cua-driver:** retire the page stack and consolidate desktop tools ([#10280](https://github.com/trycua/cua/issues/10280)) ([d283957](https://github.com/trycua/cua/commit/d2839575820c9eb8339412f42b1a704d81ee2919))
+
+## [0.34.10](https://github.com/trycua/cua/compare/cua-sdk-v0.34.9...cua-sdk-v0.34.10) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cua-cli:** clarify which AWS resources receive --tag (CUA-5356) ([#10267](https://github.com/trycua/cua/issues/10267)) ([4b8c778](https://github.com/trycua/cua/commit/4b8c77837acc4cf1922890d20fbbd46e7814ee68)), closes [#8808](https://github.com/trycua/cua/issues/8808)
+
+## [0.34.9](https://github.com/trycua/cua/compare/cua-sdk-v0.34.8...cua-sdk-v0.34.9) (2026-12-23)
+
+
+### Bug Fixes
+
+* **keyvault:** verify Linux AppImage peers via FUSE mount and bundle pin (CUA-5356) ([#10259](https://github.com/trycua/cua/issues/10259)) ([4cf5e5d](https://github.com/trycua/cua/commit/4cf5e5d46ad7956aba10407a97cf8f5b27dd437f)), closes [#9231](https://github.com/trycua/cua/issues/9231)
+
+## [0.34.8](https://github.com/trycua/cua/compare/cua-sdk-v0.34.7...cua-sdk-v0.34.8) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cua-vmm:** track, stop, and reap orphaned pasta helpers ([#10237](https://github.com/trycua/cua/issues/10237)) ([c81f596](https://github.com/trycua/cua/commit/c81f5964a2d1607f2ac29edba30c44fc98ffd28c)), closes [#9320](https://github.com/trycua/cua/issues/9320)
+* **relay,mesh:** eliminate mesh netmap recomputation stalls and delivery gaps ([#10240](https://github.com/trycua/cua/issues/10240)) ([af4ccfb](https://github.com/trycua/cua/commit/af4ccfb9309918c896e761d7e67f69b453fcda02)), closes [#6041](https://github.com/trycua/cua/issues/6041)
+
+## [0.34.7](https://github.com/trycua/cua/compare/cua-sdk-v0.34.6...cua-sdk-v0.34.7) (2026-12-23)
+
+
+### Bug Fixes
+
+* **spaces:** list persisted local sandboxes not yet in spaces.json ([#10235](https://github.com/trycua/cua/issues/10235)) ([d3dbcaa](https://github.com/trycua/cua/commit/d3dbcaab0ad56bbd686fcb347a9d84d7c2766888)), closes [#4819](https://github.com/trycua/cua/issues/4819)
+
 ## [0.34.6](https://github.com/trycua/cua/compare/cua-sdk-v0.34.5...cua-sdk-v0.34.6) (2026-12-23)
 
 

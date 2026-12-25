@@ -38,10 +38,23 @@ pub(crate) fn start() -> Result<()> {
     Ok(())
 }
 
+struct Client {
+    window: Window,
+    damage: Option<u32>,
+    modal: bool,
+}
+
+impl Client {
+    fn modal_changed(&mut self, modal: bool) -> Option<Event> {
+        // Activation can rewrite _NET_WM_STATE just to add FOCUSED.
+        let was_modal = std::mem::replace(&mut self.modal, modal);
+        (modal && !was_modal).then_some(Event::Modal(self.window))
+    }
+}
+
 struct Source {
     x: X,
-    clients: HashMap<u32, (Window, Option<u32>)>,
-    list: u32,
+    clients: HashMap<u32, Client>,
     wm_state: u32,
     modal: u32,
     damage: bool,
@@ -65,7 +78,6 @@ impl Source {
         }
         let atom = |name: &[u8]| -> Result<u32> { Ok(c.intern_atom(false, name)?.reply()?.atom) };
         let mut source = Self {
-            list: atom(b"_NET_CLIENT_LIST")?,
             wm_state: atom(b"_NET_WM_STATE")?,
             modal: atom(b"_NET_WM_STATE_MODAL")?,
             damage: c
@@ -74,7 +86,7 @@ impl Source {
             x,
             clients: HashMap::new(),
         };
-        source.refresh()?;
+        source.refresh(true)?;
         source.focus();
         Ok(source)
     }
@@ -82,7 +94,7 @@ impl Source {
     fn window(&self, id: u32) -> Window {
         self.clients
             .get(&id)
-            .map(|c| c.0)
+            .map(|c| c.window)
             .unwrap_or_else(|| Window {
                 id: id.into(),
                 pid: self.x.window_pid(id).unwrap_or_default(),
@@ -94,20 +106,20 @@ impl Source {
         desktop().publish(Event::Focus(focus.unwrap_or_default()));
     }
 
-    fn refresh(&mut self) -> Result<()> {
+    fn refresh(&mut self, initial: bool) -> Result<()> {
         let x = &self.x;
         let current: HashSet<_> = x
-            .window_property(x.root, self.list, u32::MAX)
+            .window_property(x.root, x.atoms.net_client_list, u32::MAX)
             .into_iter()
             .collect();
-        self.clients.retain(|id, (window, damage)| {
+        self.clients.retain(|id, client| {
             if current.contains(id) {
                 return true;
             }
-            if let Some(damage) = damage {
-                let _ = x.conn.damage_destroy(*damage);
+            if let Some(damage) = client.damage {
+                let _ = x.conn.damage_destroy(damage);
             }
-            desktop().publish(Event::Close(*window));
+            desktop().publish(Event::Close(client.window));
             false
         });
         for id in current {
@@ -134,8 +146,18 @@ impl Source {
                 None
             };
             let window = self.window(id);
-            self.clients.insert(id, (window, damage));
-            desktop().publish(if self.is_modal(id) {
+            // Seed the subscription from the initial list. Only later additions
+            // are newly opened dialogs.
+            let modal = self.is_modal(id);
+            self.clients.insert(
+                id,
+                Client {
+                    window,
+                    damage,
+                    modal,
+                },
+            );
+            desktop().publish(if modal && !initial {
                 Event::Modal(window)
             } else {
                 Event::Open(window)
@@ -166,8 +188,8 @@ impl Source {
         loop {
             let event = match self.x.conn.wait_for_event()? {
                 XEvent::PropertyNotify(e) if e.window == self.x.root => {
-                    if e.atom == self.list {
-                        self.refresh()?;
+                    if e.atom == self.x.atoms.net_client_list {
+                        self.refresh(false)?;
                         desktop().publish(Event::WindowList);
                     } else if e.atom == self.x.atoms.net_active_window {
                         self.focus();
@@ -181,11 +203,19 @@ impl Source {
                 {
                     Event::Focus(self.window(e.event))
                 }
-                XEvent::PropertyNotify(e) if e.atom == self.wm_state && self.is_modal(e.window) => {
-                    Event::Modal(self.window(e.window))
+                XEvent::PropertyNotify(e) if e.atom == self.wm_state => {
+                    let modal = self.is_modal(e.window);
+                    let Some(event) = self
+                        .clients
+                        .get_mut(&e.window)
+                        .and_then(|client| client.modal_changed(modal))
+                    else {
+                        continue;
+                    };
+                    event
                 }
                 XEvent::PropertyNotify(e) if e.atom == self.x.atoms.net_wm_pid => {
-                    if let Some((w, _)) = self.clients.get_mut(&e.window) {
+                    if let Some(Client { window: w, .. }) = self.clients.get_mut(&e.window) {
                         let pid = self.x.window_pid(e.window).unwrap_or_default();
                         if w.pid != pid {
                             desktop().publish(Event::Close(*w));
@@ -247,7 +277,22 @@ fn is_tiny_or_offscreen_geometry(x: i16, y: i16, width: u16, height: u16) -> boo
 
 #[cfg(test)]
 mod tests {
-    use super::is_tiny_or_offscreen_geometry;
+    use super::*;
+
+    #[test]
+    fn modal_rewrites_are_quiet_until_the_next_rising_edge() {
+        let window = Window { id: 17, pid: 42 };
+        let mut client = Client {
+            window,
+            damage: None,
+            modal: true,
+        };
+        assert!(client.modal_changed(true).is_none());
+        assert!(client.modal_changed(false).is_none());
+        assert!(client.modal_changed(false).is_none());
+        assert_eq!(client.modal_changed(true), Some(Event::Modal(window)));
+        assert!(client.modal_changed(true).is_none());
+    }
 
     #[test]
     fn filters_gtk_xdnd_tiny_and_offscreen_helpers() {

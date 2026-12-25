@@ -400,11 +400,40 @@ pub enum LockScope {
     Capture,
 }
 
-/// Classify a D-Bus method error from querying a screensaver service.
-/// Missing-name and missing-method/object/interface errors are treated as
-/// [`ServiceProbe::Unsupported`] (for example, when a service only implements
-/// `Inhibit` or exited concurrently); all other errors become
-/// [`ServiceProbe::Failed`].
+impl LockScope {
+    /// Only the host can opt into direct desktop input. A delivery mode
+    /// supplied by a tool cannot relax this rule or authorize a capture.
+    pub(crate) fn needs_probe(self) -> bool {
+        self == Self::Capture || !cua_driver_core::desktop_state::DesktopMode::foreground()
+    }
+}
+
+/// Classify a D-Bus daemon error while resolving a screensaver service's owner
+/// (`GetNameOwner`, `GetConnectionUnixUser`, `GetConnectionUnixProcessID`).
+/// Only missing-name errors mean the owner disappeared concurrently and become
+/// [`ServiceProbe::Unsupported`]; `NotSupported`, `Unknown*`, and all other
+/// daemon errors fail closed as [`ServiceProbe::Failed`] so an owned
+/// screensaver cannot be skipped when a bus daemon or proxy cannot report its
+/// owner.
+pub(crate) fn classify_owner_lookup_error(
+    error_name: Option<&str>,
+    detail: String,
+) -> ServiceProbe {
+    match error_name {
+        Some(
+            "org.freedesktop.DBus.Error.NameHasNoOwner"
+            | "org.freedesktop.DBus.Error.ServiceUnknown",
+        ) => ServiceProbe::Unsupported,
+        _ => ServiceProbe::Failed(detail),
+    }
+}
+
+/// Classify a D-Bus method error from calling `GetActive` on a screensaver
+/// service. Missing-name, missing-method/object/interface, and `NotSupported`
+/// errors are treated as [`ServiceProbe::Unsupported`] (for example, when a
+/// service exited concurrently or only implements the freedesktop idle-inhibit
+/// `Inhibit`/`UnInhibit` methods, as GNOME's `org.freedesktop.ScreenSaver`
+/// endpoint does); all other errors become [`ServiceProbe::Failed`].
 pub(crate) fn classify_service_error(error_name: Option<&str>, detail: String) -> ServiceProbe {
     match error_name {
         Some(
@@ -412,7 +441,8 @@ pub(crate) fn classify_service_error(error_name: Option<&str>, detail: String) -
             | "org.freedesktop.DBus.Error.ServiceUnknown"
             | "org.freedesktop.DBus.Error.UnknownMethod"
             | "org.freedesktop.DBus.Error.UnknownObject"
-            | "org.freedesktop.DBus.Error.UnknownInterface",
+            | "org.freedesktop.DBus.Error.UnknownInterface"
+            | "org.freedesktop.DBus.Error.NotSupported",
         ) => ServiceProbe::Unsupported,
         _ => ServiceProbe::Failed(detail),
     }
@@ -589,24 +619,6 @@ pub(crate) fn window_screenshot_error_payload(window_id: u64, error: &anyhow::Er
     })
 }
 
-/// Convert a `screen_locked` capture error into a structured [`ToolResult`] for
-/// capture-only tools such as `zoom`, or return `None` for other errors.
-pub(crate) fn capture_refusal_from_error(error: &anyhow::Error) -> Option<ToolResult> {
-    if !is_screen_locked_error(error) {
-        return None;
-    }
-    let message = error.to_string();
-    let hint = "The Linux session screen is locked or its screensaver is active, so no screenshot \
-                was captured. Unlock the session and retry.";
-    Some(ToolResult::error(message.clone()).with_structured(json!({
-        "code": SCREEN_LOCKED_CODE,
-        "effect": "refused",
-        "reason": message,
-        "detail": message,
-        "hint": hint,
-    })))
-}
-
 /// Outcome of publishing a captured window screenshot while checking for a
 /// concurrent screen lock.
 #[derive(Debug)]
@@ -663,10 +675,7 @@ fn check_admission(
     Some(refusal_from_error(&error).unwrap_or_else(|| ToolResult::error(error.to_string())))
 }
 
-/// Tool wrapper that enforces the Linux session screen-lock check before every
-/// registered input tool call (both background/default and foreground routes,
-/// including calls dispatched through `run_steps` / `run_script` and in
-/// unrestricted prompt mode).
+/// Guard isolated input at tool entry, including nested script calls.
 pub(crate) struct ScreenLockGuardTool<T: Tool> {
     inner: T,
 }
@@ -682,9 +691,10 @@ impl<T: Tool> ScreenLockGuardTool<T> {
         Fut: Future<Output = LockState> + Send,
     {
         let scope = scope_for_args(&args);
-        let state = probe().await;
-        if let Some(refusal) = check_admission(scope, &state, None) {
-            return refusal;
+        if scope.needs_probe() {
+            if let Some(refusal) = check_admission(scope, &probe().await, None) {
+                return refusal;
+            }
         }
         self.inner.invoke(args).await
     }
@@ -1068,6 +1078,7 @@ mod tests {
             "org.freedesktop.DBus.Error.UnknownMethod",
             "org.freedesktop.DBus.Error.UnknownObject",
             "org.freedesktop.DBus.Error.UnknownInterface",
+            "org.freedesktop.DBus.Error.NotSupported",
         ] {
             assert_eq!(
                 classify_service_error(Some(name), "err".into()),
@@ -1076,11 +1087,67 @@ mod tests {
             );
         }
         assert_eq!(
-            classify_service_error(Some("org.freedesktop.DBus.Error.NoReply"), "timeout".into()),
-            ServiceProbe::Failed("timeout".into())
+            classify_service_error(
+                Some("org.freedesktop.DBus.Error.NotSupported"),
+                "This method is not part of the idle inhibition specification: \
+                 https://specifications.freedesktop.org/idle-inhibit-spec/latest/"
+                    .into(),
+            ),
+            ServiceProbe::Unsupported
         );
+        for name in [
+            "org.freedesktop.DBus.Error.NoReply",
+            "org.freedesktop.DBus.Error.Timeout",
+            "org.freedesktop.DBus.Error.TimedOut",
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "org.freedesktop.DBus.Error.AuthFailed",
+            "org.freedesktop.DBus.Error.Disconnected",
+            "org.freedesktop.DBus.Error.IOError",
+            "org.freedesktop.DBus.Error.NoServer",
+            "org.freedesktop.DBus.Error.Failed",
+            "org.freedesktop.DBus.Error.InvalidArgs",
+        ] {
+            assert_eq!(
+                classify_service_error(Some(name), "err".into()),
+                ServiceProbe::Failed("err".into()),
+                "{name}"
+            );
+        }
         assert_eq!(
             classify_service_error(None, "io".into()),
+            ServiceProbe::Failed("io".into())
+        );
+    }
+
+    #[test]
+    fn classify_owner_lookup_error_only_ignores_vanished_names() {
+        for name in [
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+        ] {
+            assert_eq!(
+                classify_owner_lookup_error(Some(name), "gone".into()),
+                ServiceProbe::Unsupported,
+                "{name}"
+            );
+        }
+        for name in [
+            "org.freedesktop.DBus.Error.NotSupported",
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "org.freedesktop.DBus.Error.UnknownObject",
+            "org.freedesktop.DBus.Error.UnknownInterface",
+            "org.freedesktop.DBus.Error.UnixProcessIdUnknown",
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "org.freedesktop.DBus.Error.NoReply",
+        ] {
+            assert_eq!(
+                classify_owner_lookup_error(Some(name), "err".into()),
+                ServiceProbe::Failed("err".into()),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            classify_owner_lookup_error(None, "io".into()),
             ServiceProbe::Failed("io".into())
         );
     }
@@ -1163,6 +1230,229 @@ mod tests {
             classify_lock(&[], Some(false), &absent),
             LockState::Unlocked
         );
+    }
+
+    #[test]
+    fn classify_lock_falls_through_freedesktop_not_supported_and_preserves_fail_closed() {
+        let connected = SessionBusStatus::Connected;
+        let not_supported = || {
+            classify_service_error(
+                Some("org.freedesktop.DBus.Error.NotSupported"),
+                "This method is not part of the idle inhibition specification: \
+                 https://specifications.freedesktop.org/idle-inhibit-spec/latest/"
+                    .into(),
+            )
+        };
+
+        // Ubuntu GNOME exposes org.freedesktop.ScreenSaver for idle-inhibit only
+        // (GetActive -> NotSupported) alongside org.gnome.ScreenSaver.
+        let ubuntu_gnome =
+            candidate_services(&[Some("ubuntu:GNOME"), Some("ubuntu"), Some("ubuntu")]);
+        assert_eq!(ubuntu_gnome[0], GNOME);
+        assert!(ubuntu_gnome.contains(&FREEDESKTOP));
+
+        // Unlocked regardless of probe order (GNOME-first or freedesktop-first).
+        assert_eq!(
+            classify_lock(
+                &[
+                    (FREEDESKTOP.service, not_supported()),
+                    (GNOME.service, ServiceProbe::Active(false)),
+                ],
+                None,
+                &connected
+            ),
+            LockState::Unlocked
+        );
+        assert_eq!(
+            classify_lock(
+                &[
+                    (GNOME.service, ServiceProbe::Active(false)),
+                    (FREEDESKTOP.service, not_supported()),
+                ],
+                Some(false),
+                &connected
+            ),
+            LockState::Unlocked
+        );
+
+        // Sibling desktop screensavers also resolve when freedesktop is NotSupported.
+        for sibling in [CINNAMON, MATE, XFCE] {
+            assert_eq!(
+                classify_lock(
+                    &[
+                        (FREEDESKTOP.service, not_supported()),
+                        (sibling.service, ServiceProbe::Active(false)),
+                    ],
+                    None,
+                    &connected
+                ),
+                LockState::Unlocked,
+                "{}",
+                sibling.service
+            );
+            assert!(
+                matches!(
+                    classify_lock(
+                        &[
+                            (FREEDESKTOP.service, not_supported()),
+                            (sibling.service, ServiceProbe::Active(true)),
+                        ],
+                        Some(false),
+                        &connected
+                    ),
+                    LockState::Locked(_)
+                ),
+                "{}",
+                sibling.service
+            );
+        }
+
+        // NotSupported on freedesktop + Locked on GNOME stays Locked.
+        assert!(matches!(
+            classify_lock(
+                &[
+                    (FREEDESKTOP.service, not_supported()),
+                    (GNOME.service, ServiceProbe::Active(true)),
+                ],
+                Some(false),
+                &connected
+            ),
+            LockState::Locked(_)
+        ));
+        // Locked on freedesktop is never overridden by an unlocked fallback.
+        assert!(matches!(
+            classify_lock(
+                &[
+                    (FREEDESKTOP.service, ServiceProbe::Active(true)),
+                    (GNOME.service, ServiceProbe::Active(false)),
+                ],
+                Some(false),
+                &connected
+            ),
+            LockState::Locked(_)
+        ));
+        // logind LockedHint=true still locks when freedesktop is NotSupported and GNOME is absent.
+        assert!(matches!(
+            classify_lock(
+                &[
+                    (FREEDESKTOP.service, not_supported()),
+                    (
+                        GNOME.service,
+                        classify_service_error(
+                            Some("org.freedesktop.DBus.Error.ServiceUnknown"),
+                            "not owned".into(),
+                        ),
+                    ),
+                ],
+                Some(true),
+                &connected
+            ),
+            LockState::Locked(_)
+        ));
+
+        // NotSupported + absent/vanished GNOME without logind matches the existing
+        // Unavailable contract (never Unlocked; WindowInput without focus refuses).
+        for missing_err in [
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+        ] {
+            let state = classify_lock(
+                &[
+                    (FREEDESKTOP.service, not_supported()),
+                    (
+                        GNOME.service,
+                        classify_service_error(Some(missing_err), "missing".into()),
+                    ),
+                ],
+                None,
+                &connected,
+            );
+            assert!(matches!(state, LockState::Unavailable(_)), "{missing_err}");
+            assert!(admit(LockScope::WindowInput, &state, None).is_err());
+            assert!(admit(LockScope::WindowInput, &state, Some(false)).is_err());
+        }
+
+        // UnknownMethod / UnknownInterface / UnknownObject fall through cleanly to GNOME.
+        for unsupported_err in [
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "org.freedesktop.DBus.Error.UnknownInterface",
+            "org.freedesktop.DBus.Error.UnknownObject",
+        ] {
+            let probe = classify_service_error(Some(unsupported_err), "unsupported".into());
+            assert_eq!(
+                classify_lock(
+                    &[
+                        (FREEDESKTOP.service, probe.clone()),
+                        (GNOME.service, ServiceProbe::Active(false)),
+                    ],
+                    None,
+                    &connected
+                ),
+                LockState::Unlocked,
+                "{unsupported_err}"
+            );
+            assert!(
+                matches!(
+                    classify_lock(
+                        &[
+                            (FREEDESKTOP.service, probe),
+                            (GNOME.service, ServiceProbe::Active(true)),
+                        ],
+                        None,
+                        &connected
+                    ),
+                    LockState::Locked(_)
+                ),
+                "{unsupported_err}"
+            );
+        }
+
+        // Transport, timeout, and access-denied errors fail closed as Unknown even
+        // when another candidate or logind reports unlocked, and refuse all input scopes.
+        for hard_err in [
+            Some("org.freedesktop.DBus.Error.NoReply"),
+            Some("org.freedesktop.DBus.Error.AccessDenied"),
+            Some("org.freedesktop.DBus.Error.AuthFailed"),
+            None,
+        ] {
+            let state = classify_lock(
+                &[
+                    (GNOME.service, ServiceProbe::Active(false)),
+                    (
+                        FREEDESKTOP.service,
+                        classify_service_error(hard_err, "probe failed".into()),
+                    ),
+                ],
+                Some(false),
+                &connected,
+            );
+            assert!(matches!(state, LockState::Unknown(_)), "{hard_err:?}");
+            for scope in [
+                LockScope::WindowInput,
+                LockScope::TargetBoundInput,
+                LockScope::DesktopInput,
+            ] {
+                assert!(
+                    admit(scope, &state, Some(true)).is_err(),
+                    "{hard_err:?} {scope:?}"
+                );
+            }
+            let gnome_failed = classify_lock(
+                &[
+                    (FREEDESKTOP.service, not_supported()),
+                    (
+                        GNOME.service,
+                        classify_service_error(hard_err, "probe failed".into()),
+                    ),
+                ],
+                None,
+                &connected,
+            );
+            assert!(
+                matches!(gnome_failed, LockState::Unknown(_)),
+                "{hard_err:?}"
+            );
+        }
     }
 
     #[test]
@@ -1278,6 +1568,37 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             ToolResult::text("sent")
         }
+    }
+
+    #[tokio::test]
+    async fn only_direct_host_input_skips_the_lock_probe() {
+        use cua_driver_core::desktop_state::DesktopMode;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let guard = ScreenLockGuardTool::new(CountingTool {
+            calls: calls.clone(),
+        });
+        let request = json!({"delivery_mode": "foreground", "window_id": 2});
+        let refused = guard
+            .invoke_with_check(request.clone(), || async {
+                LockState::Locked("locked".into())
+            })
+            .await;
+        assert_eq!(refused.structured_content.unwrap()["code"], "screen_locked");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        DesktopMode::Foreground
+            .scope(async {
+                for args in [request, json!({"scope": "desktop"})] {
+                    guard
+                        .invoke_with_check(args, || async { panic!("direct input probed lock") })
+                        .await;
+                }
+                assert!(!LockScope::WindowInput.needs_probe());
+                assert!(LockScope::Capture.needs_probe());
+            })
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(LockScope::WindowInput.needs_probe());
     }
 
     #[tokio::test]
@@ -1527,18 +1848,6 @@ mod tests {
         assert!(parsed.screenshot_file_path.is_none());
         assert_eq!(parsed.element_count, Some(1));
         assert_eq!(structured["elements"][0]["label"], "Count: 505");
-
-        // Capture-only tools (such as zoom) turn the same error into a
-        // structured screen_locked refusal, and leave non-lock errors alone.
-        let refusal = capture_refusal_from_error(&withheld).unwrap();
-        assert_eq!(refusal.is_error, Some(true));
-        let refusal_json = refusal.structured_content.unwrap();
-        assert_eq!(refusal_json["code"], "screen_locked");
-        assert_eq!(refusal_json["effect"], "refused");
-        assert!(refusal_json["hint"]
-            .as_str()
-            .is_some_and(|h| h.contains("no screenshot was captured")));
-        assert!(capture_refusal_from_error(&anyhow::anyhow!("BadWindow")).is_none());
 
         // Ordinary publish failures propagate as Err instead of being withheld.
         let other = publish_or_withhold_locked_screenshot(|| {

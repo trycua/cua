@@ -41,7 +41,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::api::{CloudApi, Result, Secret, SecretSource, Target, Tested, cloud_err};
 use crate::model::{
-    self, Billing, Capabilities, Connection, HostType, ProvisionSpec, Resource, Supplies, Tier,
+    self, Auth, Billing, Capabilities, Connection, HostType, ProvisionSpec, Resource, Supplies,
+    Tier,
 };
 
 /// The helper's file name.
@@ -240,9 +241,12 @@ impl ModalApi {
     /// The token a call signs in with: the one a connect checks, else the
     /// sealed one when the connection is sealed (`None`: the CLI's own
     /// sign-in).
-    async fn token(&self) -> Result<Option<ModalToken>> {
+    async fn token(&self, conn: &Connection) -> Result<Option<ModalToken>> {
         if let Some(t) = self.staged.lock().unwrap().clone() {
             return Ok(Some(t));
+        }
+        if !matches!(conn.auth, Auth::Sealed { .. }) {
+            return Ok(None);
         }
         let Some(src) = self.sealed_source() else {
             return Ok(None);
@@ -268,7 +272,7 @@ impl ModalApi {
 
     async fn call(&self, conn: &Connection, req: Request<'_>) -> Result<Reply> {
         let op = req.op;
-        let token = self.token().await?;
+        let token = self.token(conn).await?;
         let deadline = Duration::from_secs(req.deadline_secs + 30);
         let req = Request {
             profile: &conn.profile,
@@ -835,7 +839,9 @@ impl CloudApi for ModalApi {
     async fn test(&self, conn: &Connection) -> Tested {
         let mut t = Tested::default();
         let staged = self.staged.lock().unwrap().is_some();
-        let sealed = !staged && self.sealed_source().is_some_and(|s| s.sealed("modal"));
+        let sealed = !staged
+            && matches!(conn.auth, Auth::Sealed { .. })
+            && self.sealed_source().is_some_and(|s| s.sealed("modal"));
         let who = if staged {
             "the token you gave".to_string()
         } else if sealed {

@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! The native walk owns handles. This borrowed view never touches the provider,
+//! changes the index space, or needs a second walk for a filtered response.
+
+mod markdown;
+pub mod walk;
+
+use crate::{element_query, element_token};
+use cua_driver_contract::{
+    CheckedState, ElementCustomAction, ElementFrame, Platform, WindowObservation,
+};
+use serde_json::{json, Value};
+
+pub enum Frame {
+    Pixels(i32, i32, u32, u32),
+    Points([f64; 4]),
+}
+
+impl Frame {
+    fn coordinates(&self) -> Option<ElementFrame> {
+        let [x, y, w, h] = match *self {
+            Self::Pixels(x, y, w, h) => [x.into(), y.into(), w.into(), h.into()],
+            Self::Points(rect) if rect.iter().all(|v| v.is_finite()) => rect,
+            _ => return None,
+        };
+        Some(ElementFrame { x, y, w, h })
+    }
+
+    fn json(&self) -> Option<Value> {
+        // Keep integral screen coordinates integral on the wire.
+        match *self {
+            Self::Pixels(x, y, w, h) => Some(json!({"x":x,"y":y,"w":w,"h":h})),
+            Self::Points(_) => Some(json!(self.coordinates()?)),
+        }
+    }
+}
+
+/// A row in native DFS order. An unindexed row is display-only. An indexed
+/// row without proven snapshot membership is discoverable, but has no token.
+#[derive(Default)]
+pub struct Node<'a> {
+    pub index: Option<usize>,
+    pub discovery_only: bool,
+    pub role: &'a str,
+    pub depth: usize,
+    pub parent: Option<usize>,
+    pub in_web_content: bool,
+    pub label: Option<&'a str>,
+    pub unlabelled: bool,
+    pub automation_id: Option<&'a str>,
+    pub value: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub title: Option<&'a str>,
+    pub placeholder: Option<&'a str>,
+    pub subrole: Option<&'a str>,
+    pub value_description: Option<&'a str>,
+    pub range: Option<(f64, f64)>,
+    pub url: Option<&'a str>,
+    pub enabled: Option<bool>,
+    pub selected: Option<bool>,
+    pub is_password: Option<bool>,
+    pub checked: Option<CheckedState>,
+    pub expanded: Option<bool>,
+    pub actions: &'a [String],
+    pub custom_actions: &'a [ElementCustomAction],
+    pub frame: Option<Frame>,
+}
+
+impl Node<'_> {
+    fn value(&self) -> Option<&str> {
+        self.value.filter(|s| !s.is_empty())
+    }
+
+    fn id(&self) -> Option<&str> {
+        self.automation_id.filter(|s| !s.is_empty())
+    }
+
+    pub fn observation(&self) -> Option<WindowObservation> {
+        if self.index.is_some() || (self.label.is_none() && self.value().is_none()) {
+            return None;
+        }
+        Some(WindowObservation {
+            role: self.role.to_owned(),
+            depth: self.depth as u32,
+            automation_id: self.id().map(str::to_owned),
+            label: self.label.map(str::to_owned),
+            value: self.value().map(str::to_owned),
+            frame: self.frame.as_ref().and_then(Frame::coordinates),
+            parent_index: self.parent.map(|i| i as u64),
+            in_web_content: self.in_web_content.then_some(true),
+        })
+    }
+
+    pub fn element(&self, snapshot: Option<u32>) -> Option<Value> {
+        let index = self.index?;
+        let mut entry = json!({"element_index": index, "role": self.role, "depth": self.depth});
+        if let Some(id) = snapshot.filter(|_| !self.discovery_only) {
+            entry["element_token"] = element_token::token_for(id, index).into();
+        }
+        for (key, value) in [
+            ("automation_id", self.id()),
+            ("label", self.label),
+            ("value", self.value()),
+            ("title", self.title),
+            ("description", self.description),
+            ("placeholder", self.placeholder),
+            ("subrole", self.subrole),
+            ("value_description", self.value_description),
+            ("url", self.url),
+        ] {
+            if let Some(value) = value {
+                entry[key] = value.into();
+            }
+        }
+        for (key, value) in [
+            ("in_web_content", self.in_web_content.then_some(true)),
+            ("unlabelled", self.unlabelled.then_some(true)),
+            ("enabled", self.enabled),
+            ("selected", self.selected),
+            ("expanded", self.expanded),
+            ("is_password", self.is_password),
+        ] {
+            if let Some(value) = value {
+                entry[key] = value.into();
+            }
+        }
+        if let Some(checked) = self.checked {
+            entry["checked"] = json!(checked);
+        }
+        if let Some((min, max)) = self
+            .range
+            .filter(|(min, max)| min.is_finite() && max.is_finite() && max > min)
+        {
+            entry["min"] = min.into();
+            entry["max"] = max.into();
+        }
+        if !self.actions.is_empty() {
+            let actions: Vec<_> = self
+                .actions
+                .iter()
+                .filter(|a| !a.trim().is_empty())
+                .map(|a| Value::String(a.clone()))
+                .collect();
+            if !actions.is_empty() {
+                entry["actions"] = Value::Array(actions);
+            }
+        }
+        if !self.custom_actions.is_empty() {
+            entry["custom_actions"] = json!(self.custom_actions);
+        }
+        if let Some(parent) = self.parent {
+            entry["parent_index"] = parent.into();
+        }
+        if let Some(frame) = self.frame.as_ref().and_then(Frame::json) {
+            entry["frame"] = frame;
+        }
+        Some(entry)
+    }
+}
+
+/// Native scope and coordinate conversions run on this projection before it is
+/// published. They cannot renumber the original rows or change token ownership.
+pub struct Projection<'q> {
+    snapshot: Option<u32>,
+    query: Option<&'q str>,
+    pub total: usize,
+    pub elements: Vec<Value>,
+    pub observations: Option<Vec<WindowObservation>>,
+}
+
+impl<'q> Projection<'q> {
+    pub fn new<'a>(
+        nodes: impl IntoIterator<Item = Node<'a>>,
+        snapshot: Option<u32>,
+        query: Option<&'q str>,
+        markdown: &str,
+    ) -> Self {
+        let visible = query.map(|_| element_query::visible_indices(markdown));
+        let mut total = 0;
+        let mut elements = Vec::new();
+        let mut observations = Vec::new();
+        for node in nodes {
+            if let Some(index) = node.index {
+                total += 1;
+                if visible
+                    .as_ref()
+                    .is_none_or(|indices| indices.contains(&index))
+                {
+                    elements.extend(node.element(snapshot));
+                }
+            } else {
+                observations.extend(node.observation());
+            }
+        }
+        Self {
+            snapshot,
+            query,
+            total,
+            elements,
+            observations: Some(observations),
+        }
+    }
+
+    pub fn publish(self, out: &mut Value, platform: Platform, markdown: String, complete: bool) {
+        out["element_count"] = self.total.into();
+        out["total_element_count"] = self.total.into();
+        out["returned_element_count"] = self.elements.len().into();
+        out["elements_complete"] = complete.into();
+        out["tree_markdown"] = markdown.into();
+        if platform == Platform::Macos && self.query.is_some() {
+            out["filtered_element_count"] = self.elements.len().into();
+        }
+        out["elements"] = Value::Array(self.elements);
+        if let Some(rows) = self.observations {
+            element_query::publish_observations(out, rows, self.query);
+        }
+        if let Some(id) = self.snapshot {
+            out["snapshot_id"] = element_token::format_snapshot_id(id).into();
+        }
+        let (instruction, backend) = match platform {
+            Platform::Macos => ("Use", "AX"),
+            Platform::Linux => ("Use", "AT-SPI"),
+            Platform::Windows => ("Issue #22865: use", "UIA"),
+        };
+        out["_note"] = format!(
+            "Prefer `elements` — `tree_markdown` will continue to work \
+             but new fields will only be added to the structured side. \
+             {instruction} `max_elements` / `max_depth` to bound the \
+             {backend} walk on apps with very large trees."
+        )
+        .into();
+    }
+}
+
+/// Resolve a menu target in one pre-order pass. Each entry supplies its
+/// parent's row position, its menu label (other roles are transparent), and
+/// its enabled state. Return every match so native invocation can refuse
+/// ambiguity. A repeated container label contributes only one path segment.
+pub fn menu_matches<'a>(
+    path: &[String],
+    rows: impl IntoIterator<Item = (Option<usize>, Option<&'a str>, Option<bool>)>,
+) -> Vec<usize> {
+    let mut prefixes: Vec<Option<usize>> = Vec::new();
+    let mut matches = Vec::new();
+    for (parent, label, enabled) in rows {
+        let prefix = parent.map_or(Some(0), |p| prefixes.get(p).copied().flatten());
+        let label = label.map(str::trim).filter(|s| !s.is_empty());
+        let prefix = prefix.and_then(|len| match label {
+            None => Some(len),
+            Some(name) if len > 0 && path[len - 1] == name => Some(len),
+            Some(name) if path.get(len).is_some_and(|next| next == name) => Some(len + 1),
+            _ => None,
+        });
+        if label.is_some() && prefix == Some(path.len()) && enabled != Some(false) {
+            matches.push(prefixes.len());
+        }
+        prefixes.push(prefix);
+    }
+    matches
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_paths_ignore_wrappers_preserve_ambiguity_and_exclude_other_branches() {
+        let rows = [
+            (None, Some("File"), None),
+            (Some(0), Some(" File "), Some(true)),
+            (Some(1), None, None),
+            (Some(2), Some("Open"), Some(false)),
+            (Some(2), Some("Open"), Some(true)),
+            (None, Some("Edit"), None),
+            (Some(5), Some("Open"), None),
+            (Some(0), Some("Open"), None),
+        ];
+        assert_eq!(menu_matches(&["File".into(), "Open".into()], rows), [4, 7]);
+        assert_eq!(menu_matches(&["Edit".into(), "Open".into()], rows), [6]);
+        assert!(menu_matches(&["Open".into()], rows).is_empty());
+    }
+}

@@ -75,7 +75,7 @@
 //! in the account's audit log (bounded per account, appended to its own
 //! file next to the devices file; see [`AuditLog`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -1411,6 +1411,33 @@ impl DeviceStore {
     /// Whether the migration grace period is still running.
     pub fn in_grace(&self, now: u64) -> bool {
         now < self.enforce_after()
+    }
+
+    /// Enrolled device ids at `now` and whether the migration grace period is
+    /// still running (one lock, no full record clones).
+    pub(crate) fn enrolled_snapshot(&self, now: u64) -> (HashSet<String>, bool) {
+        let state = self.state.lock().expect("devices");
+        let in_grace = now
+            < state
+                .grace_started_at
+                .saturating_add(self.policy.grace_secs);
+        let enrolled = state
+            .devices
+            .iter()
+            .filter(|(_, r)| r.state(now) == DeviceState::Enrolled)
+            .map(|(id, _)| id.clone())
+            .collect();
+        (enrolled, in_grace)
+    }
+
+    /// Inserts a device record directly (tests).
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&self, record: DeviceRecord) {
+        self.state
+            .lock()
+            .expect("devices")
+            .devices
+            .insert(record.id.clone(), record);
     }
 
     /// Queues the devices file's new content (compact JSON, streamed by the

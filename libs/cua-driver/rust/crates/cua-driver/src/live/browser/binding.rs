@@ -6,6 +6,9 @@
 
 use super::*;
 use crate::live::target::Target;
+use cua_driver_core::browser::access::{
+    needs_profile_setup, needs_prompt_focus, packed_advice, profile_args,
+};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -140,8 +143,11 @@ fn accepted(reply: &ToolResult, data: &Value) -> Result<()> {
         || matches!(data["status"].as_str(), Some("refused" | "partial"))
         || !data["refusal"].is_null()
     {
-        let reason = data["refusal"]["message"].as_str().unwrap_or(&reply.text);
-        let code = data["refusal"]["code"]
+        let refusal = &data["refusal"];
+        let reason = packed_advice(refusal)
+            .or_else(|| refusal["message"].as_str())
+            .unwrap_or(&reply.text);
+        let code = refusal["code"]
             .as_str()
             .or_else(|| data["code"].as_str())
             .unwrap_or("command_failed");
@@ -192,23 +198,39 @@ impl Host<'_> {
         Ok((data, reply))
     }
 
-    // This is the only automatic retry. It runs before any step is dispatched,
-    // never in response to failure or uncertain delivery of an input command.
-    pub(super) async fn attach(&mut self) -> Result<()> {
-        let window = match self.live.browser_window().await {
+    // Resolve a single window for the entire batch before dispatching steps.
+    pub(super) async fn attach(&mut self, selector: Option<&request::Selector>) -> Result<()> {
+        let window = match self.live.browser_window(selector).await {
             Ok(window) => window,
             Err(error) => {
-                self.live.browser.detach();
+                if selector.is_none() {
+                    self.live.browser.detach();
+                }
                 return Err(error);
             }
         };
+        let explicit = selector.is_some();
+        if explicit {
+            self.live.bind(window.pid).await?;
+        }
+        // A selector must not activate an app that lacks a grant or an
+        // endpoint. Only a verified DevTools prompt can need focus earlier.
+        let focused_for_prompt = self.attach_window(window, explicit).await?;
+        if explicit && !focused_for_prompt && self.live.driver.check_focus(self.desktop).is_ok() {
+            self.live.driver.focus_window(window.id).await?;
+        }
+        Ok(())
+    }
+
+    // Returns whether setup already activated the requested window.
+    async fn attach_window(&mut self, window: discovery::Window, explicit: bool) -> Result<bool> {
         if self.live.browser.attached().is_some_and(|b| {
             b.driver.target.pid == window.pid
                 && b.window_id == window.id
                 && b.driver.target.verify().is_ok()
         }) {
             match self.refresh_tabs().await {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(false),
                 Err(e)
                     if matches!(
                         error_code(&e),
@@ -227,21 +249,31 @@ impl Host<'_> {
         }
         self.live.browser.detach();
         let mut driver = self.live.driver.clone();
-        if self.live.selected() != Some(window.pid) {
+        if !explicit && self.live.selected() != Some(window.pid) {
             driver.target = Arc::new(Target::select(window.pid)?);
         }
         let anchor = json!({"pid":window.pid,"window_id":window.id});
         let (mut data, mut reply) = self
             .send(&driver, "get_browser_state", anchor.clone())
             .await?;
-        if matches!(
-            data["refusal"]["code"].as_str(),
-            Some("browser_requires_setup" | "browser_consent_required")
-        ) {
-            let mut setup = anchor.clone();
-            setup["strategy"] = json!({"kind":"existing_profile"});
-            setup["delivery_mode"] = json!(self.delivery());
-            let (prep, receipt) = self.send(&driver, "browser_prepare", setup).await?;
+        let mut focused_for_prompt = false;
+        if needs_profile_setup(&data) {
+            let setup = profile_args(anchor.clone(), driver.foreground);
+            let (mut prep, mut receipt) = self.send(&driver, "browser_prepare", setup).await?;
+            if !driver.foreground && needs_prompt_focus(&prep, window.pid) {
+                driver.check_focus(self.desktop).map_err(|reason| Refusal {
+                    code: "background_unavailable".into(),
+                    message: format!(
+                        "The DevTools approval prompt needs this browser in front. {reason} Use computer, or ask the user to bring the browser forward."
+                    ),
+                })?;
+                driver.focus_window(window.id).await?;
+                focused_for_prompt = true;
+                // Only setup may use foreground delivery under --allow-foreground.
+                // Page actions keep the connection's original delivery mode.
+                let setup = profile_args(anchor.clone(), true);
+                (prep, receipt) = self.send(&driver, "browser_prepare", setup).await?;
+            }
             accepted(&receipt, &prep)?;
             ensure!(
                 prep["prepared"] == true,
@@ -271,7 +303,7 @@ impl Host<'_> {
             pinned,
             last_view: None,
         }));
-        Ok(())
+        Ok(focused_for_prompt)
     }
 
     pub(super) async fn refresh_tabs(&mut self) -> Result<()> {

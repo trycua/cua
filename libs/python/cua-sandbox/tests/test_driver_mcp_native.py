@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from ._driver_env_support import McpTransport
+from ._driver_env_support import McpTransport, display_input
 from ._driver_env_support import records as _records_fixture
 from ._driver_env_support import sandbox
 from .test_typed_driver_native import sdk as _sdk_fixture
@@ -24,12 +24,12 @@ async def test_actual_generated_driver_and_typed_records_over_mcp(sdk, records, 
     try:
         async with sb.driver.connect() as driver:
             assert type(driver) is sdk.CuaDriver
-            result = await driver.get_screen_size(sdk.GetScreenSizeInput(session=None))
+            result = await driver.get_desktop_state(display_input(sdk))
             assert result.text == "typed-mcp-fixture"
             request = transport.events[-1][3]
             assert request["method"] == "cua/driver/v1/exchange"
-            assert request["params"]["envelope"]["name"] == "get_screen_size"
-            assert request["params"]["envelope"]["arguments"] == {}
+            assert request["params"]["envelope"]["name"] == "get_desktop_state"
+            assert request["params"]["envelope"]["arguments"] == {"metadata_only": "display"}
             session = sb.driver.session_name(driver)
             await driver.get_agent_cursor_state(sdk.GetAgentCursorStateInput(session=session))
             assert transport.events[-1][3]["params"]["envelope"]["arguments"] == {
@@ -37,12 +37,12 @@ async def test_actual_generated_driver_and_typed_records_over_mcp(sdk, records, 
             }
             before = len(transport.events)
             with pytest.raises(TypeError):
-                await driver.get_screen_size(sdk.GetScreenSizeInput(session=123))
+                await driver.get_desktop_state(display_input(sdk, session=123))
             assert len(transport.events) == before
         assert not transport.sessions
         before = len(transport.events)
         with pytest.raises(sdk.DriverError.Remote, match="closed"):
-            await driver.get_screen_size(sdk.GetScreenSizeInput(session=None))
+            await driver.get_desktop_state(display_input(sdk))
         assert len(transport.events) == before
     finally:
         await sb.disconnect()
@@ -88,7 +88,7 @@ async def test_actual_native_future_cancellation_reaches_mcp_receiver(sdk, recor
     sb = await sandbox(transport)
     try:
         async with sb.driver.connect() as driver:
-            task = asyncio.create_task(driver.get_screen_size(sdk.GetScreenSizeInput(session=None)))
+            task = asyncio.create_task(driver.get_desktop_state(display_input(sdk)))
             await asyncio.wait_for(transport.exchange_started.wait(), 2)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -130,7 +130,7 @@ async def test_shared_native_teardown_drains_pending_response_before_session_clo
     sb = await sandbox(transport)
     try:
         async with sb.driver.connect() as driver:
-            task = asyncio.create_task(driver.get_screen_size(sdk.GetScreenSizeInput(session=None)))
+            task = asyncio.create_task(driver.get_desktop_state(display_input(sdk)))
             await asyncio.wait_for(transport.exchange_started.wait(), 2)
             if finish == "cancel":
                 task.cancel()
@@ -187,7 +187,7 @@ async def test_shared_native_drain_timeout_is_bounded_and_does_not_abort(sdk, re
     sb = await sandbox(transport)
     try:
         async with sb.driver.connect() as driver:
-            task = asyncio.create_task(driver.get_screen_size(sdk.GetScreenSizeInput(session=None)))
+            task = asyncio.create_task(driver.get_desktop_state(display_input(sdk)))
             await asyncio.wait_for(transport.exchange_started.wait(), 2)
             await asyncio.wait_for(sb.driver.close(), 5)
             assert not transport.exchange_aborted

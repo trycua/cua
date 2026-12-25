@@ -9,19 +9,28 @@
 //! capture). On Linux and Windows, omitting `max_image_dimension` or passing
 //! `0` returns the full-size capture. When a cap downsizes the PNG, the
 //! response reports the uncapped size as `screenshot_original_width/height`,
-//! and this module remembers the ratio for the calling session. A later
+//! and this module remembers the ratio for the calling session; an uncapped
+//! capture records `(1.0, 1.0)` so callers that require a prior desktop
+//! screenshot (via [`require_desktop_state`]) can distinguish a full-size
+//! capture from a session that has never called `get_desktop_state`. A later
 //! desktop-scope action (`scope:"desktop"` or `coordinate_frame:"desktop"`)
 //! from the same session has its `x`/`y` (and drag endpoints) scaled back to
 //! the uncapped image before the platform tool interprets them, exactly as if
-//! the caller had read them off the full-size capture. `capture_id` actions
-//! are left alone: their capture binding already maps the exact published
-//! image.
+//! the caller had read them off the full-size capture. Non-null `capture_id`
+//! actions and trusted in-process native-pixel calls
+//! ([`NATIVE_WINDOW_PIXELS_ARG`]) are left alone: their capture binding or
+//! host already supplies the exact target frame.
 
-use serde_json::Value;
+use crate::element_token::SESSION_SCOPED_SNAPSHOTS;
+use crate::protocol::ToolResult;
+use crate::snapshot_store::NATIVE_WINDOW_PIXELS_ARG;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-/// Per-session `(x, y)` factors from capped-image pixels to uncapped pixels.
+/// Per-session `(x, y)` factors from delivered-image pixels to uncapped pixels.
+/// Presence indicates a valid `get_desktop_state` screenshot is recorded for
+/// the session; `(1.0, 1.0)` represents an uncapped (full-size) capture.
 fn scales() -> &'static Mutex<HashMap<String, (f64, f64)>> {
     static SCALES: OnceLock<Mutex<HashMap<String, (f64, f64)>>> = OnceLock::new();
     SCALES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -32,25 +41,70 @@ fn session_key(args: &Value) -> Option<&str> {
     args.get("_session_id").and_then(Value::as_str)
 }
 
-/// Record (or clear) the calling session's cap after a successful
+fn positive_f64(value: Option<&Value>) -> Option<f64> {
+    value
+        .and_then(Value::as_f64)
+        .filter(|&v| v.is_finite() && v > 0.0)
+}
+
+fn is_desktop_args(args: &Value) -> bool {
+    args.get("scope").and_then(Value::as_str) == Some("desktop")
+        || args.get("coordinate_frame").and_then(Value::as_str) == Some("desktop")
+}
+
+fn has_capture_id(args: &Value) -> bool {
+    args.get("capture_id").is_some_and(|v| !v.is_null())
+}
+
+fn is_native_pixels(args: &Value) -> bool {
+    args.get(NATIVE_WINDOW_PIXELS_ARG) == Some(&Value::Bool(true))
+}
+
+fn has_desktop_coords(args: &Value) -> bool {
+    X_KEYS
+        .iter()
+        .chain(Y_KEYS.iter())
+        .any(|key| args.get(*key).is_some_and(Value::is_number))
+}
+
+fn is_observation_only(args: &Value, structured: Option<&Value>) -> bool {
+    let flag = |value: &Value, key: &str| value.get(key).and_then(Value::as_bool) == Some(true);
+    flag(args, "display_only")
+        || flag(args, "_observation_only")
+        || structured.is_some_and(|s| flag(s, "display_only") || flag(s, "_observation_only"))
+}
+
+/// Record (or clear) the calling session's capture scale after a successful
 /// `get_desktop_state`: the latest capture defines the frame of the pixels
-/// the caller reads next.
+/// the caller reads next. An uncapped capture with positive screenshot
+/// dimensions records `(1.0, 1.0)`; missing or malformed dimensions clear any
+/// previous record. Preview/observation-only reads (`display_only` or
+/// `_observation_only` set to `true` in `args` or `structured`) are ignored so
+/// they neither establish desktop context nor overwrite an existing scale.
 pub fn record_desktop_state(args: &Value, structured: Option<&Value>) {
+    if is_observation_only(args, structured) {
+        return;
+    }
     let Some(key) = session_key(args) else {
         return;
     };
     let factor = structured.and_then(|s| {
-        let axis = |delivered: &str, original: &str| {
-            let delivered = s.get(delivered)?.as_f64()?;
-            let original = s.get(original)?.as_f64()?;
-            (delivered > 0.0 && original > 0.0).then_some(original / delivered)
-        };
-        Some((
-            axis("screenshot_width", "screenshot_original_width")?,
-            axis("screenshot_height", "screenshot_original_height")?,
-        ))
+        let delivered_w = positive_f64(s.get("screenshot_width"))?;
+        let delivered_h = positive_f64(s.get("screenshot_height"))?;
+        let original_w = s.get("screenshot_original_width").filter(|v| !v.is_null());
+        let original_h = s.get("screenshot_original_height").filter(|v| !v.is_null());
+        match (original_w, original_h) {
+            (None, None) => Some((1.0, 1.0)),
+            (Some(original_w), Some(original_h)) => {
+                let fx = positive_f64(Some(original_w))? / delivered_w;
+                let fy = positive_f64(Some(original_h))? / delivered_h;
+                (fx.is_finite() && fy.is_finite()).then_some((fx, fy))
+            }
+            // Only one original axis present: do not silently treat as uncapped.
+            _ => None,
+        }
     });
-    let mut scales = scales().lock().unwrap();
+    let mut scales = scales().lock().unwrap_or_else(|e| e.into_inner());
     // Write-boundary resurrection guard — checked inside the lock so the
     // ended test is atomic with the map write below. Session teardown marks the
     // episode ended before running hooks that call `forget_session`, so either
@@ -61,52 +115,174 @@ pub fn record_desktop_state(args: &Value, structured: Option<&Value>) {
         return;
     }
     match factor {
-        Some(factor) if factor != (1.0, 1.0) => {
+        Some(factor) => {
             scales.insert(key.to_owned(), factor);
         }
-        _ => {
+        None => {
             scales.remove(key);
         }
     }
 }
 
-/// Forget a session's cap (the session ended).
+/// Forget a session's recorded desktop capture (the session ended).
 pub fn forget_session(session: &str) {
-    scales().lock().unwrap().remove(session);
+    scales()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(session);
 }
 
 const X_KEYS: [&str; 3] = ["x", "from_x", "to_x"];
 const Y_KEYS: [&str; 3] = ["y", "from_y", "to_y"];
 
+/// Reserved dispatch argument capturing the exact lookup outcome observed by
+/// [`map_desktop_args_for_dispatch`], closing any TOCTOU window where a
+/// concurrent `get_desktop_state` finishes between dispatch mapping and tool
+/// invocation. Stripped from all caller input by `sanitize_reserved_args` and
+/// overwritten at dispatch.
+const DESKTOP_CONTEXT_ARG: &str = "_desktop_capture_state";
+const DESKTOP_CONTEXT_MAPPED: &str = "mapped";
+const DESKTOP_CONTEXT_SESSION_MISSING: &str = "session_missing";
+const DESKTOP_CONTEXT_NEVER_READ: &str = "desktop_never_read";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DesktopMapResult {
+    NotApplicable,
+    Mapped,
+    SessionMissing,
+    DesktopNeverRead,
+}
+
 /// Scale a desktop-scope action's coordinates from the session's capped
 /// desktop image back to the uncapped one. No-op without a recorded cap, for
-/// window-scoped pixels, and for `capture_id` actions.
-pub fn map_desktop_args(args: &mut Value) {
-    let desktop = args.get("scope").and_then(Value::as_str) == Some("desktop")
-        || args.get("coordinate_frame").and_then(Value::as_str) == Some("desktop");
-    if !desktop || args.get("capture_id").is_some() {
-        return;
+/// window-scoped pixels, for non-null `capture_id` actions, and for trusted
+/// in-process native-pixel calls.
+pub(crate) fn map_desktop_args(args: &mut Value) -> DesktopMapResult {
+    if !is_desktop_args(args)
+        || has_capture_id(args)
+        || is_native_pixels(args)
+        || !has_desktop_coords(args)
+    {
+        return DesktopMapResult::NotApplicable;
     }
     let Some(key) = session_key(args) else {
-        return;
+        return DesktopMapResult::SessionMissing;
     };
-    let Some((fx, fy)) = scales().lock().unwrap().get(key).copied() else {
-        return;
+    let Some((fx, fy)) = scales()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .copied()
+    else {
+        return DesktopMapResult::DesktopNeverRead;
     };
-    for (keys, factor) in [(X_KEYS, fx), (Y_KEYS, fy)] {
-        for key in keys {
-            if let Some(value) = args.get(key).and_then(Value::as_f64) {
-                args[key] = serde_json::json!(value * factor);
+    if (fx, fy) != (1.0, 1.0) {
+        for (keys, factor) in [(X_KEYS, fx), (Y_KEYS, fy)] {
+            for coord_key in keys {
+                if let Some(value) = args.get(coord_key).and_then(Value::as_f64) {
+                    args[coord_key] = json!(value * factor);
+                }
             }
         }
     }
+    DesktopMapResult::Mapped
+}
+
+/// Dispatch-boundary wrapper around [`map_desktop_args`] that also
+/// stamps the reserved [`DESKTOP_CONTEXT_ARG`] attestation so downstream
+/// [`require_desktop_state`] calls observe the exact same snapshot state that
+/// was used to scale `args`.
+pub(crate) fn map_desktop_args_for_dispatch(args: &mut Value) {
+    if let Some(object) = args.as_object_mut() {
+        object.remove(DESKTOP_CONTEXT_ARG);
+    }
+    let marker = match map_desktop_args(args) {
+        DesktopMapResult::NotApplicable => return,
+        DesktopMapResult::Mapped => DESKTOP_CONTEXT_MAPPED,
+        DesktopMapResult::SessionMissing => DESKTOP_CONTEXT_SESSION_MISSING,
+        DesktopMapResult::DesktopNeverRead => DESKTOP_CONTEXT_NEVER_READ,
+    };
+    if let Some(object) = args.as_object_mut() {
+        object.insert(
+            DESKTOP_CONTEXT_ARG.to_owned(),
+            Value::String(marker.to_owned()),
+        );
+    }
+}
+
+/// Require that `args` was accompanied by a `get_desktop_state` screenshot in
+/// the calling session, unless the call is not desktop-scoped or is bypassed
+/// by a non-null `capture_id` or trusted in-process native pixels
+/// ([`NATIVE_WINDOW_PIXELS_ARG`]).
+///
+/// Matches the `screenshot_context_missing` refusal contract used by
+/// `SnapshotStore` and `coordinate_space` (`reason`: `"desktop_never_read"` or
+/// `"session_missing"`). When invoked through [`crate::tool::ToolRegistry`],
+/// this reads the dispatch-time attestation stamped atomically with
+/// coordinate scaling by [`map_desktop_args_for_dispatch`]; direct calls
+/// inspect the session store.
+pub fn require_desktop_state(tool: &str, args: &Value) -> Result<(), ToolResult> {
+    if !is_desktop_args(args) || has_capture_id(args) || is_native_pixels(args) {
+        return Ok(());
+    }
+    match args.get(DESKTOP_CONTEXT_ARG).and_then(Value::as_str) {
+        Some(DESKTOP_CONTEXT_MAPPED) => return Ok(()),
+        Some(DESKTOP_CONTEXT_SESSION_MISSING) => {
+            return Err(missing_desktop_state_refusal(tool, true));
+        }
+        Some(DESKTOP_CONTEXT_NEVER_READ) => {
+            return Err(missing_desktop_state_refusal(tool, false));
+        }
+        _ => {}
+    }
+    let Some(key) = session_key(args) else {
+        return Err(missing_desktop_state_refusal(tool, true));
+    };
+    if scales()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(key)
+    {
+        Ok(())
+    } else {
+        Err(missing_desktop_state_refusal(tool, false))
+    }
+}
+
+fn missing_desktop_state_refusal(tool: &str, session_missing: bool) -> ToolResult {
+    let (reason, message) = if session_missing {
+        (
+            "session_missing",
+            format!(
+                "{tool}: desktop-scope coordinates require a get_desktop_state screenshot in a \
+                 session. Call get_desktop_state first and take x,y from the returned image. \
+                 {SESSION_SCOPED_SNAPSHOTS}"
+            ),
+        )
+    } else {
+        (
+            "desktop_never_read",
+            format!(
+                "No get_desktop_state screenshot in this session: {tool} with scope:\"desktop\" \
+                 takes coordinates from get_desktop_state (pass max_image_dimension:0 for \
+                 full-size native pixels). Call get_desktop_state first with the same session \
+                 and take x,y from that image. {SESSION_SCOPED_SNAPSHOTS}"
+            ),
+        )
+    };
+    ToolResult::error(message).with_structured(json!({
+        "code": "screenshot_context_missing",
+        "reason": reason,
+        "pid": Value::Null,
+        "window_id": Value::Null,
+        "hint": SESSION_SCOPED_SNAPSHOTS,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::authorization::PermissionMode;
-    use crate::protocol::ToolResult;
     use crate::session::{
         end_sessions_for_owner, evict_idle_with_prefix, fire_session_end,
         forget_ended_sessions_with_prefix, SessionEndReason,
@@ -116,7 +292,6 @@ mod tests {
     };
     use crate::tool::{Tool, ToolDef, ToolRegistry, TrustedInvocationEvidence};
     use async_trait::async_trait;
-    use serde_json::json;
     use std::sync::{Arc, Barrier, Mutex as StdMutex};
     use std::time::Duration;
     use tokio::sync::Notify;
@@ -137,6 +312,14 @@ mod tests {
     }
 
     fn has_scale(session: &str) -> bool {
+        scales()
+            .lock()
+            .unwrap()
+            .get(session)
+            .is_some_and(|&factor| factor != (1.0, 1.0))
+    }
+
+    fn has_capture(session: &str) -> bool {
         scales().lock().unwrap().contains_key(session)
     }
 
@@ -314,7 +497,7 @@ mod tests {
         let session = json!({"_session_id": "cap-test-a"});
         record_desktop_state(&session, Some(&capped_structured()));
         let mut click = json!({"_session_id": "cap-test-a", "scope": "desktop", "x": 100, "y": 50});
-        map_desktop_args(&mut click);
+        let _ = map_desktop_args(&mut click);
         assert_eq!(
             (click["x"].as_f64(), click["y"].as_f64()),
             (Some(200.0), Some(100.0))
@@ -322,19 +505,19 @@ mod tests {
 
         let mut drag = json!({"_session_id": "cap-test-a", "coordinate_frame": "desktop",
             "from_x": 10, "from_y": 20, "to_x": 30, "to_y": 40});
-        map_desktop_args(&mut drag);
+        let _ = map_desktop_args(&mut drag);
         assert_eq!(drag["to_y"].as_f64(), Some(80.0));
 
         // Window pixels, capture-bound pixels, and other sessions are untouched.
         let mut window = json!({"_session_id": "cap-test-a", "x": 100, "y": 50});
-        map_desktop_args(&mut window);
+        let _ = map_desktop_args(&mut window);
         assert_eq!(window["x"], 100);
         let mut bound =
             json!({"_session_id": "cap-test-a", "scope": "desktop", "capture_id": "c", "x": 100});
-        map_desktop_args(&mut bound);
+        let _ = map_desktop_args(&mut bound);
         assert_eq!(bound["x"], 100);
         let mut other = json!({"_session_id": "cap-test-b", "scope": "desktop", "x": 100});
-        map_desktop_args(&mut other);
+        let _ = map_desktop_args(&mut other);
         assert_eq!(other["x"], 100);
         forget_session("cap-test-a");
     }
@@ -348,9 +531,18 @@ mod tests {
             Some(&json!({"screenshot_width": 1920, "screenshot_height": 1080})),
         );
         let mut click = json!({"_session_id": "cap-test-c", "scope": "desktop", "x": 100, "y": 50});
-        map_desktop_args(&mut click);
+        let _ = map_desktop_args(&mut click);
         assert_eq!(click["x"], 100);
         assert!(!has_scale("cap-test-c"));
+        assert!(has_capture("cap-test-c"));
+        assert!(require_desktop_state("scroll", &click).is_ok());
+
+        forget_session("cap-test-c");
+        assert!(!has_capture("cap-test-c"));
+        let err = require_desktop_state("scroll", &click).unwrap_err();
+        let structured = err.structured_content.unwrap();
+        assert_eq!(structured["code"], "screenshot_context_missing");
+        assert_eq!(structured["reason"], "desktop_never_read");
     }
 
     #[tokio::test]
@@ -682,7 +874,7 @@ mod tests {
         record_desktop_state(&json!({ "_session_id": sid }), Some(&capped_structured()));
         assert!(!has_scale(&sid));
         let mut click = json!({ "_session_id": sid, "scope": "desktop", "x": 100, "y": 50 });
-        map_desktop_args(&mut click);
+        let _ = map_desktop_args(&mut click);
         assert_eq!(click["x"], 100);
 
         // Even if an entry was somehow left behind without a registry hook,
@@ -719,10 +911,406 @@ mod tests {
             recorder.join().unwrap();
             ender.join().unwrap();
             assert!(
-                !has_scale(&sid),
+                !has_capture(&sid),
                 "iteration {i}: stale scale left behind after concurrent session end"
             );
         }
         forget_ended_sessions_with_prefix(&prefix);
+    }
+
+    #[test]
+    fn require_desktop_state_handles_missing_uncapped_capped_malformed_and_bypasses() {
+        let prefix = format!("desktop-req-{}-", std::process::id());
+        let sid_a = format!("{prefix}a");
+        let sid_b = format!("{prefix}b");
+
+        // Missing _session_id reports session_missing.
+        let no_session = json!({"scope": "desktop", "x": 100, "y": 50});
+        let err = require_desktop_state("scroll", &no_session).unwrap_err();
+        let body = err.structured_content.unwrap();
+        assert_eq!(body["code"], "screenshot_context_missing");
+        assert_eq!(body["reason"], "session_missing");
+        assert_eq!(body["pid"], Value::Null);
+        assert_eq!(body["window_id"], Value::Null);
+        assert_eq!(body["hint"], SESSION_SCOPED_SNAPSHOTS);
+
+        // Fresh session reports desktop_never_read.
+        let scroll_a = json!({"_session_id": sid_a, "scope": "desktop", "x": 100, "y": 50});
+        let err = require_desktop_state("scroll", &scroll_a).unwrap_err();
+        let body = err.structured_content.unwrap();
+        assert_eq!(body["code"], "screenshot_context_missing");
+        assert_eq!(body["reason"], "desktop_never_read");
+        assert_eq!(body["hint"], SESSION_SCOPED_SNAPSHOTS);
+
+        // Window-scoped, non-null capture_id, and trusted native pixels bypass.
+        let window_call = json!({"_session_id": sid_a, "scope": "window", "x": 100, "y": 50});
+        assert!(require_desktop_state("scroll", &window_call).is_ok());
+
+        let mut bound = json!({
+            "_session_id": sid_a,
+            "scope": "desktop",
+            "capture_id": "cap-1",
+            "x": 100,
+            "y": 50
+        });
+        assert_eq!(
+            map_desktop_args(&mut bound),
+            DesktopMapResult::NotApplicable
+        );
+        assert!(require_desktop_state("scroll", &bound).is_ok());
+
+        let mut native = json!({
+            "_session_id": sid_a,
+            "scope": "desktop",
+            NATIVE_WINDOW_PIXELS_ARG: true,
+            "x": 100,
+            "y": 50
+        });
+        assert_eq!(
+            map_desktop_args(&mut native),
+            DesktopMapResult::NotApplicable
+        );
+        assert!(require_desktop_state("scroll", &native).is_ok());
+
+        // Null capture_id is treated as absent (refused before capture, scaled after).
+        let mut null_cap = json!({
+            "_session_id": sid_a,
+            "scope": "desktop",
+            "capture_id": null,
+            "x": 100,
+            "y": 50
+        });
+        assert_eq!(
+            map_desktop_args(&mut null_cap),
+            DesktopMapResult::DesktopNeverRead
+        );
+        assert_eq!(
+            require_desktop_state("scroll", &null_cap)
+                .unwrap_err()
+                .structured_content
+                .unwrap()["reason"],
+            "desktop_never_read"
+        );
+
+        // Keystroke-only desktop calls have no coordinates and are not applicable.
+        let mut key_only = json!({"_session_id": sid_a, "scope": "desktop", "keys": ["f5"]});
+        map_desktop_args_for_dispatch(&mut key_only);
+        assert!(key_only.get(DESKTOP_CONTEXT_ARG).is_none());
+
+        // Capped capture enables sid_a, scales null capture_id, skips native pixels,
+        // and does not leak into sid_b.
+        record_desktop_state(&json!({"_session_id": sid_a}), Some(&capped_structured()));
+        assert!(has_scale(&sid_a));
+        assert!(has_capture(&sid_a));
+        assert!(require_desktop_state("scroll", &scroll_a).is_ok());
+        assert_eq!(map_desktop_args(&mut null_cap), DesktopMapResult::Mapped);
+        assert_eq!(null_cap["x"].as_f64(), Some(200.0));
+        assert_eq!(null_cap["y"].as_f64(), Some(100.0));
+
+        assert_eq!(
+            map_desktop_args(&mut native),
+            DesktopMapResult::NotApplicable
+        );
+        assert_eq!(native["x"], 100);
+        assert_eq!(native["y"], 50);
+
+        let scroll_b = json!({"_session_id": sid_b, "scope": "desktop", "x": 100, "y": 50});
+        assert_eq!(
+            require_desktop_state("scroll", &scroll_b)
+                .unwrap_err()
+                .structured_content
+                .unwrap()["reason"],
+            "desktop_never_read"
+        );
+
+        // Uncapped capture (including explicit null screenshot_original_*) keeps capture present.
+        let uncapped = json!({
+            "screenshot_width": 3024,
+            "screenshot_height": 1964,
+            "screenshot_original_width": null,
+            "screenshot_original_height": null,
+        });
+        record_desktop_state(&json!({"_session_id": sid_a}), Some(&uncapped));
+        assert!(!has_scale(&sid_a));
+        assert!(has_capture(&sid_a));
+        assert!(require_desktop_state("scroll", &scroll_a).is_ok());
+
+        // Malformed or partial dimensions clear the prior capture instead of keeping it.
+        for bad in [
+            None,
+            Some(json!({})),
+            Some(json!({"screenshot_width": 0, "screenshot_height": 1080})),
+            Some(json!({"screenshot_width": 1920, "screenshot_height": -1})),
+            Some(json!({
+                "screenshot_width": 1280,
+                "screenshot_height": 831,
+                "screenshot_original_width": 3024
+            })),
+            Some(json!({
+                "screenshot_width": 1280,
+                "screenshot_height": 831,
+                "screenshot_original_width": 3024,
+                "screenshot_original_height": 0
+            })),
+        ] {
+            record_desktop_state(&json!({"_session_id": sid_a}), Some(&capped_structured()));
+            assert!(has_capture(&sid_a));
+            record_desktop_state(&json!({"_session_id": sid_a}), bad.as_ref());
+            assert!(!has_capture(&sid_a), "{bad:?}");
+            assert!(require_desktop_state("scroll", &scroll_a).is_err());
+        }
+
+        forget_session(&sid_a);
+        forget_session(&sid_b);
+    }
+
+    #[tokio::test]
+    async fn uncapped_capture_clears_on_session_end_and_dispatch_attestation_closes_toctou() {
+        let prefix = format!("desktop-toctou-{}-", std::process::id());
+        let sid = format!("{prefix}race");
+
+        // TOCTOU: map runs before any capture, then a capped capture completes
+        // before require_desktop_state runs. Unscaled coordinates must still refuse.
+        let mut args = json!({"_session_id": sid, "scope": "desktop", "x": 100, "y": 50});
+        map_desktop_args_for_dispatch(&mut args);
+        assert_eq!(args["x"], 100);
+        assert_eq!(args[DESKTOP_CONTEXT_ARG], DESKTOP_CONTEXT_NEVER_READ);
+
+        record_desktop_state(&json!({"_session_id": sid}), Some(&capped_structured()));
+        let err = require_desktop_state("scroll", &args).unwrap_err();
+        assert_eq!(
+            err.structured_content.unwrap()["reason"],
+            "desktop_never_read"
+        );
+
+        // Conversely, once dispatch scaled the coordinates under a recorded capture,
+        // a later forget_session does not flip the already-mapped call to a refusal.
+        let mut mapped = json!({"_session_id": sid, "scope": "desktop", "x": 100, "y": 50});
+        map_desktop_args_for_dispatch(&mut mapped);
+        assert_eq!(mapped["x"].as_f64(), Some(200.0));
+        assert_eq!(mapped[DESKTOP_CONTEXT_ARG], DESKTOP_CONTEXT_MAPPED);
+        forget_session(&sid);
+        assert!(require_desktop_state("scroll", &mapped).is_ok());
+
+        // A late uncapped capture for an ended session is not stored.
+        let ended = format!("{prefix}ended");
+        assert!(fire_session_end(&ended));
+        record_desktop_state(
+            &json!({"_session_id": ended}),
+            Some(&json!({"screenshot_width": 3024, "screenshot_height": 1964})),
+        );
+        assert!(!has_capture(&ended));
+        forget_ended_sessions_with_prefix(&prefix);
+
+        // Forged _desktop_capture_state is stripped and overwritten at registry dispatch,
+        // and uncapped captures are cleared by explicit end_session and idle eviction.
+        let last_action = Arc::new(StdMutex::new(None));
+        let mut registry = ToolRegistry::new();
+        struct UncappedDesktop(ToolDef);
+        #[async_trait]
+        impl Tool for UncappedDesktop {
+            fn def(&self) -> &ToolDef {
+                &self.0
+            }
+            async fn invoke(&self, _args: Value) -> ToolResult {
+                ToolResult::text("ok").with_structured(json!({
+                    "platform": "macos",
+                    "display": "primary",
+                    "screenshot_width": 3024,
+                    "screenshot_height": 1964,
+                    "screen_width": 1512,
+                    "screen_height": 982,
+                    "scale_factor": 2.0,
+                    "screenshot_mime_type": "image/png",
+                }))
+            }
+        }
+        registry.register(Box::new(UncappedDesktop(ToolDef {
+            name: "get_desktop_state".into(),
+            description: "uncapped".into(),
+            input_schema: json!({"type": "object", "properties": {"session": {"type": "string"}}}),
+            read_only: true,
+            destructive: false,
+            idempotent: false,
+            open_world: false,
+        })));
+        registry.register(Box::new(StubDesktopAction::new(last_action.clone())));
+        registry.register_session_tools();
+
+        let context = unrestricted_context();
+        let rt_prefix = runtime_prefix(&context);
+        let runtime_id = context.runtime_session_key("uncapped-label");
+
+        let _ = call_with_transport(
+            &registry,
+            &context,
+            "t-uncap",
+            "probe",
+            json!({
+                "session": "uncapped-label",
+                "scope": "desktop",
+                "x": 100,
+                "y": 50,
+                DESKTOP_CONTEXT_ARG: DESKTOP_CONTEXT_MAPPED,
+                NATIVE_WINDOW_PIXELS_ARG: true,
+            }),
+        )
+        .await;
+        let seen = last_action.lock().unwrap().take().unwrap();
+        assert_eq!(seen[DESKTOP_CONTEXT_ARG], DESKTOP_CONTEXT_NEVER_READ);
+        assert!(seen.get(NATIVE_WINDOW_PIXELS_ARG).is_none());
+        assert_eq!(
+            require_desktop_state("scroll", &seen)
+                .unwrap_err()
+                .structured_content
+                .unwrap()["reason"],
+            "desktop_never_read"
+        );
+
+        let shot = call_with_transport(
+            &registry,
+            &context,
+            "t-uncap",
+            "get_desktop_state",
+            json!({"session": "uncapped-label"}),
+        )
+        .await;
+        assert_ne!(shot.is_error, Some(true), "{shot:?}");
+        assert!(has_capture(&runtime_id));
+        assert!(!has_scale(&runtime_id));
+
+        let _ = call_with_transport(
+            &registry,
+            &context,
+            "t-uncap",
+            "probe",
+            json!({"session": "uncapped-label", "scope": "desktop", "x": 100, "y": 50}),
+        )
+        .await;
+        let seen = last_action.lock().unwrap().take().unwrap();
+        assert_eq!(seen[DESKTOP_CONTEXT_ARG], DESKTOP_CONTEXT_MAPPED);
+        assert!(require_desktop_state("scroll", &seen).is_ok());
+
+        let ended = call_with_transport(
+            &registry,
+            &context,
+            "t-uncap",
+            "end_session",
+            json!({"session": "uncapped-label"}),
+        )
+        .await;
+        assert_ne!(ended.is_error, Some(true), "{ended:?}");
+        assert!(!has_capture(&runtime_id));
+
+        let _ = call_with_transport(
+            &registry,
+            &context,
+            "t-uncap",
+            "start_session",
+            json!({"session": "uncapped-label"}),
+        )
+        .await;
+        let _ = call_with_transport(
+            &registry,
+            &context,
+            "t-uncap",
+            "probe",
+            json!({"session": "uncapped-label", "scope": "desktop", "x": 100, "y": 50}),
+        )
+        .await;
+        let seen = last_action.lock().unwrap().take().unwrap();
+        assert_eq!(seen[DESKTOP_CONTEXT_ARG], DESKTOP_CONTEXT_NEVER_READ);
+
+        let _ = call_with_transport(
+            &registry,
+            &context,
+            "t-uncap",
+            "get_desktop_state",
+            json!({"session": "uncapped-label"}),
+        )
+        .await;
+        assert!(has_capture(&runtime_id));
+        let evicted = evict_idle_with_prefix(Duration::ZERO, &rt_prefix);
+        assert!(evicted.contains(&runtime_id), "{evicted:?}");
+        assert!(!has_capture(&runtime_id));
+
+        let _ = end_sessions_for_owner(
+            &context.runtime_session_key("t-uncap"),
+            SessionEndReason::ProcessExit,
+        );
+        forget_ended_sessions_with_prefix(&rt_prefix);
+    }
+
+    #[test]
+    fn display_only_and_observation_only_captures_do_not_record_or_overwrite_scale() {
+        let sid = format!("desktop-preview-only-{}", std::process::id());
+        let scroll = json!({"_session_id": sid, "scope": "desktop", "x": 100, "y": 50});
+        let preview_variants = |base: Option<Value>| -> Vec<(Value, Option<Value>)> {
+            let with_flag = |key: &str| {
+                base.as_ref().map(|v| {
+                    let mut out = v.clone();
+                    out[key] = json!(true);
+                    out
+                })
+            };
+            vec![
+                (
+                    json!({"_session_id": sid, "display_only": true}),
+                    base.clone(),
+                ),
+                (
+                    json!({"_session_id": sid, "_observation_only": true}),
+                    base.clone(),
+                ),
+                (json!({"_session_id": sid}), with_flag("display_only")),
+                (json!({"_session_id": sid}), with_flag("_observation_only")),
+            ]
+        };
+
+        // Preview-only captures on a fresh session do not enable desktop scroll.
+        for (args, structured) in preview_variants(Some(capped_structured())) {
+            record_desktop_state(&args, structured.as_ref());
+            assert!(!has_capture(&sid), "args={args}, structured={structured:?}");
+            assert_eq!(
+                require_desktop_state("scroll", &scroll)
+                    .unwrap_err()
+                    .structured_content
+                    .unwrap()["reason"],
+                "desktop_never_read"
+            );
+        }
+
+        // Establish a 2x capped scale, then ensure preview-only captures cannot
+        // overwrite it (with another scale or an uncapped capture) or clear it.
+        record_desktop_state(&json!({"_session_id": sid}), Some(&capped_structured()));
+        let other_capped = json!({
+            "screenshot_width": 480,
+            "screenshot_height": 270,
+            "screenshot_original_width": 1920,
+            "screenshot_original_height": 1080,
+        });
+        let uncapped = json!({
+            "screenshot_width": 1920,
+            "screenshot_height": 1080,
+        });
+        for payload in [Some(other_capped), Some(uncapped)] {
+            for (args, structured) in preview_variants(payload) {
+                record_desktop_state(&args, structured.as_ref());
+                assert!(has_scale(&sid), "args={args}, structured={structured:?}");
+                let mut click = scroll.clone();
+                let _ = map_desktop_args(&mut click);
+                assert_eq!(
+                    (click["x"].as_f64(), click["y"].as_f64()),
+                    (Some(200.0), Some(100.0)),
+                    "args={args}, structured={structured:?}"
+                );
+            }
+        }
+        for flag in ["display_only", "_observation_only"] {
+            record_desktop_state(&json!({"_session_id": sid, flag: true}), None);
+            assert!(has_scale(&sid), "flag={flag} cleared existing scale");
+        }
+
+        forget_session(&sid);
     }
 }

@@ -28,14 +28,6 @@ pub fn config_schema() -> Value {
     })
 }
 
-/// Add the `fast_path` property to a `set_config` schema.
-pub fn with_config_property(mut schema: Value) -> Value {
-    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-        props.insert(CONFIG_KEY.into(), config_schema());
-    }
-    schema
-}
-
 /// Apply `fast_path` from `set_config` args. `Ok(None)` when absent.
 pub fn apply_config_args(args: &Value) -> Result<Option<FastPathMode>, String> {
     let Some(raw) = args.get(CONFIG_KEY) else {
@@ -189,15 +181,7 @@ pub fn skip_reread_screenshot(
 pub fn returns_delta(tool: &str) -> bool {
     matches!(
         tool,
-        "click"
-            | "double_click"
-            | "right_click"
-            | "type_text"
-            | "press_key"
-            | "hotkey"
-            | "set_value"
-            | "scroll"
-            | "drag"
+        "click" | "type_text" | "press_key" | "set_value" | "scroll" | "drag"
     )
 }
 

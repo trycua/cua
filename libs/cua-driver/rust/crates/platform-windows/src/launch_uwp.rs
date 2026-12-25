@@ -120,23 +120,17 @@ pub fn launch_uwp(aumid: &str, args: &str) -> windows::core::Result<u32> {
     let aumid_h = HSTRING::from(aumid);
     let args_h = HSTRING::from(args);
 
-    // Snapshot prior foreground BEFORE activation — that's our restore
-    // target. Captured even if null; the restore step is a no-op then.
-    let prior_foreground = unsafe { GetForegroundWindow() };
+    let prior = cua_driver_core::desktop_state::DesktopMode::prior(|| {
+        Some(unsafe { GetForegroundWindow() })
+    });
 
     let pid = unsafe {
         manager.ActivateApplication(PCWSTR(aumid_h.as_ptr()), PCWSTR(args_h.as_ptr()), AO_NONE)?
     };
 
-    // Restore the prior foreground window. AppX activation has already
-    // run by this point and may have stolen focus; flip it back so the
-    // human's typing context is preserved. The restore is best-effort —
-    // failures (null prior, target window destroyed, target hung) are
-    // logged at debug level and otherwise swallowed because the launch
-    // itself succeeded and we don't want to fail the tool call on a
-    // focus-restore corner case.
-    restore_foreground_best_effort(prior_foreground);
-
+    if let Some(window) = prior {
+        restore_foreground_best_effort(window);
+    }
     Ok(pid)
 }
 

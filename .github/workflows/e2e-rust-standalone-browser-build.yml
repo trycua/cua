@@ -52,8 +52,10 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua-driver/rust
-          shared-key: ${{ runner.os == 'Linux' && 'cua-driver-e2e-browser' || '' }}
-          save-if: ${{ github.event_name != 'pull_request' && steps.source.outputs.commit == github.sha }}
+          # This build includes the shipping driver and release-mode tests.
+          # A CD bundle without the driver must not win the daily key.
+          shared-key: cua-driver-e2e-browser
+          save-if: ${{ !inputs.driver_from_cd && github.event_name != 'pull_request' && steps.source.outputs.commit == github.sha }}
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         uses: ./.github/actions/apt-install

@@ -9,37 +9,17 @@ undo an input the OS already accepted.
 
 ## Reproduce
 
-From the repository root, run the manifest checker with the pinned
-`tla2tools.jar` v1.7.4 (TLC 2.19).
+From the repository root, run the EveryState manifest checks with
+deadlock detection enabled.
 
 ```sh
-bash .cursor/skills/formally-verify-cua-driver/scripts/check-models.sh daemon_lanes
-```
-
-With EveryState 0.4.12 on PATH, run the same manifest rows. Check the
-specific verdict as well as the exit status. Both tools check deadlocks by
-default.
-
-```sh
-set -eu
-registry=.cursor/skills/formally-verify-cua-driver/models.tsv
-while read -r spec cfg expected; do
-  [ "$spec" = cua-driver/daemon_lanes.tla ] || continue
-  status=0
-  log=$(cd libs/cua-driver/rust/crates/cua-driver/models &&
-        everystate -config "$cfg" daemon_lanes.tla 2>&1) || status=$?
-  case "$expected" in
-    pass) test "$status" = 0 && echo "$log" | grep -F 'No error has been found' ;;
-    Progress) test "$status" = 13 && echo "$log" | grep -F 'Temporal property Progress was violated' ;;
-    *) test "$status" = 12 && echo "$log" | grep -F "Invariant $expected is violated" ;;
-  esac || { echo "$log"; exit 1; }
-done < "$registry"
+.cursor/skills/formally-verify-cua-driver/scripts/check-models.sh daemon_lanes
 ```
 
 ## Scope and results
 
-Both checkers explored 8,481 distinct states to depth 25, with no deadlock,
-safety violation or liveness violation on the unmutated protocol. Both
+EveryState explored 8,481 distinct states to depth 25, with no deadlock,
+safety violation or liveness violation on the unmutated protocol. It
 found each of the following counterexamples.
 
 | Mutation | Property | Failure |

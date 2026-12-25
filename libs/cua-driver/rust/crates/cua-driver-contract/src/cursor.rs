@@ -160,7 +160,9 @@ pub enum CursorReducedMotion {
 #[derive(
     Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq, uniffi::Record,
 )]
+#[serde(deny_unknown_fields)]
 pub struct CursorThemeSelection {
+    #[schemars(schema_with = "crate::inputs::cursor_theme_id_schema")]
     pub theme_id: String,
     #[serde(default)]
     pub reduced_motion: CursorReducedMotion,
@@ -456,20 +458,14 @@ impl CursorSemantics {
 /// rather than inventing a misleading cue.
 pub fn classify_cursor_semantics(name: &str, args: &Value) -> Option<CursorSemantics> {
     let action = match name {
-        "get_desktop_state"
-        | "get_window_state"
-        | "get_ax_tree"
-        | "get_screen_size"
-        | "get_cursor_position"
-        | "screenshot"
-        | "zoom"
+        "get_desktop_state" | "get_window_state" | "get_ax_tree" | "screenshot"
         | "get_browser_state" => CursorAction::Observe,
-        "click" | "double_click" | "right_click" => CursorAction::Click,
+        "click" if args["button"] == "none" => CursorAction::Navigate,
+        "click" => CursorAction::Click,
         "drag" => CursorAction::Drag,
         "scroll" => CursorAction::Scroll,
         "type_text" | "set_value" => CursorAction::Text,
-        "press_key" | "hotkey" => CursorAction::Key,
-        "move_cursor" => CursorAction::Navigate,
+        "press_key" => CursorAction::Key,
         "browser_cdp" => match args["method"].as_str()? {
             "Page.navigate" | "Page.reload" | "Page.navigateToHistoryEntry" => {
                 CursorAction::Navigate
@@ -498,11 +494,7 @@ pub fn classify_cursor_semantics(name: &str, args: &Value) -> Option<CursorSeman
             CursorAction::System
         }
 
-        "set_agent_cursor_enabled"
-        | "set_agent_cursor_motion"
-        | "set_agent_cursor_theme"
-        | "set_agent_cursor_badge"
-        | "get_agent_cursor_state" => return None,
+        "set_agent_cursor" | "get_agent_cursor_state" => return None,
         _ => return None,
     };
 
@@ -616,7 +608,7 @@ mod tests {
     #[test]
     fn cursor_configuration_does_not_animate_itself() {
         assert_eq!(
-            classify_cursor_semantics("set_agent_cursor_theme", &json!({})),
+            classify_cursor_semantics("set_agent_cursor", &json!({})),
             None
         );
     }

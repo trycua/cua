@@ -13,7 +13,7 @@
 //! the system input queue, not posted messages. This module exposes
 //! [`is_xaml_host_hwnd`] so callers (e.g. the `type_text` tool) can route
 //! around the PostMessage path for those targets — see CUA-543 and
-//! `tools::type_text::TypeTextTool` for the routing logic. The actual UIA
+//! `tools::type_text` for the routing logic. The actual UIA
 //! `ValuePattern.SetValue` injection lives in the tools layer alongside
 //! the existing `set_value` tool; this module deliberately stays
 //! Win32-only so the unit tests don't depend on UIA initialisation.
@@ -41,7 +41,7 @@ use crate::typing_turn::{restores_previous, ForegroundNotRestored, TypingTurn};
 use crate::unfocused_text::UnfocusedTextProbe;
 use crate::win32::edit::{is_edit_class, ES_READONLY};
 use crate::win32::{foreground_matches_target_or_owned_window, windows::ForegroundTarget};
-use cua_driver_core::type_pacing;
+use cua_driver_core::pacing;
 
 // ── XAML / UWP host detection ────────────────────────────────────────────────
 //
@@ -508,22 +508,6 @@ pub(crate) fn probe_hybrid_focus(hwnd: u64) -> crate::hybrid_chromium::HybridFoc
     )
 }
 
-/// The one text control untargeted text can only be meant for, in a window
-/// where nothing has keyboard focus.
-///
-/// A window shown without activation has no focus HWND, so there is no focused
-/// descendant to retarget to and the top-level frame drops the text. Any focus
-/// on the window's UI threads, the frame's own included, says where the app
-/// wants its keys, and a focus that cannot be read may do so too; neither is
-/// overridden. With several usable controls the choice would be a guess, so
-/// there is none.
-pub fn unfocused_text_control(hwnd: u64, pid: u32) -> Option<u64> {
-    match probe_unfocused_text_target(hwnd, pid) {
-        UnfocusedTextProbe::SoleControl(control) => Some(control),
-        _ => None,
-    }
-}
-
 /// Whether the user could type into `control`, a descendant of `frame` (or
 /// `frame` itself).
 fn is_usable_text_control(control: HWND, frame: HWND, pid: u32) -> bool {
@@ -657,12 +641,12 @@ pub fn post_type_text_to_hwnd_with_delay(hwnd: u64, text: &str, inter_char_ms: u
 
 fn post_text_messages(h: HWND, text: &str, inter_char_ms: u64) -> Result<()> {
     let units = text_units(text);
-    let batched = type_pacing::is_batched(inter_char_ms);
+    let batched = pacing::is_batched(inter_char_ms);
     // Batched: up to BATCH_UNITS posts, then one pump barrier, so the target
     // never holds more than a batch and the call returns with a settled field.
     // Paced: one unit per range, each followed by its pause.
     let ranges = if batched {
-        type_pacing::plan_chunks(&unit_kinds(&units), type_pacing::BATCH_UNITS)
+        pacing::plan_chunks(&unit_kinds(&units), pacing::BATCH_UNITS)
     } else {
         (0..units.len()).map(|i| i..i + 1).collect()
     };
@@ -973,11 +957,11 @@ pub fn send_text_synthesized_after_focus(
     text: &str,
     focus: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    send_text_synthesized_paced_after_focus(hwnd, text, type_pacing::DEFAULT_DELAY_MS, focus)
+    send_text_synthesized_paced_after_focus(hwnd, text, pacing::DEFAULT_DELAY_MS, focus)
 }
 
 /// [`send_text_synthesized_after_focus`] with the `delay_ms` contract: 0 sends
-/// batches of up to [`type_pacing::BATCH_UNITS`] units per SendInput (each
+/// batches of up to [`pacing::BATCH_UNITS`] units per SendInput (each
 /// batch read-confirmed through the drain sentinel), a positive value sends
 /// one unit at a time and pauses `delay_ms` after each.
 pub fn send_text_synthesized_paced_after_focus(
@@ -1007,8 +991,8 @@ pub fn send_text_synthesized_paced_after_focus(
 
     with_confirmed_foreground(target, "text delivery", focus, |att, ft, turn| unsafe {
         if let Some(att) = att {
-            let ranges = if type_pacing::is_batched(delay_ms) {
-                type_pacing::plan_chunks(&unit_kinds(&units), type_pacing::BATCH_UNITS)
+            let ranges = if pacing::is_batched(delay_ms) {
+                pacing::plan_chunks(&unit_kinds(&units), pacing::BATCH_UNITS)
             } else {
                 (0..n).map(|i| i..i + 1).collect()
             };
@@ -1261,6 +1245,12 @@ fn with_confirmed_foreground<T>(
         attachment = InputQueueAttachment::attach(actual);
         body(attachment.as_ref(), foreground_target, &mut turn)
     })();
+
+    if cua_driver_core::desktop_state::DesktopMode::foreground() {
+        // No pending handback can redirect a queued event. Text still
+        // verifies each paced unit and retains its own partial-send error.
+        return result;
+    }
 
     // Keep the target foreground until its thread has read every inserted
     // event; restoring earlier hands the unread tail to another window (#4477).
@@ -1681,8 +1671,8 @@ enum TextUnit {
 
 /// The planner's view of `units`: a high surrogate stays with its low one,
 /// and Return and Tab are batch boundaries.
-fn unit_kinds(units: &[TextUnit]) -> Vec<type_pacing::UnitKind> {
-    use type_pacing::UnitKind;
+fn unit_kinds(units: &[TextUnit]) -> Vec<pacing::UnitKind> {
+    use pacing::UnitKind;
     units
         .iter()
         .map(|unit| match unit {
@@ -2115,11 +2105,11 @@ mod text_unit_tests {
         let units = text_units(&text);
         let kinds = unit_kinds(&units);
         let mut next = 0;
-        for range in type_pacing::plan_chunks(&kinds, type_pacing::BATCH_UNITS) {
+        for range in pacing::plan_chunks(&kinds, pacing::BATCH_UNITS) {
             assert_eq!(range.start, next);
             next = range.end;
             let batch = &units[range];
-            assert!(batch.len() <= type_pacing::BATCH_UNITS);
+            assert!(batch.len() <= pacing::BATCH_UNITS);
             // A batch holds either one key or only packets, and ends on a
             // pair boundary.
             let keys = batch
@@ -3046,7 +3036,10 @@ mod unfocused_text_control_tests {
         }
 
         fn inferred(&self) -> Option<u64> {
-            unfocused_text_control(self.hwnd, std::process::id())
+            match self.probe() {
+                UnfocusedTextProbe::SoleControl(control) => Some(control),
+                _ => None,
+            }
         }
 
         fn probe(&self) -> UnfocusedTextProbe {
@@ -3089,10 +3082,9 @@ mod unfocused_text_control_tests {
     fn a_window_of_another_process_is_not_inferred() {
         let frame = Frame::show(|f| vec![child(f, w!("EDIT"), USABLE)]);
         assert_eq!(
-            unfocused_text_control(frame.hwnd, std::process::id().wrapping_add(1)),
-            None
+            probe_unfocused_text_target(frame.hwnd, std::process::id().wrapping_add(1)),
+            UnfocusedTextProbe::NoControl
         );
-        assert_eq!(unfocused_text_control(0, std::process::id()), None);
     }
 
     #[test]
@@ -3242,7 +3234,6 @@ mod unfocused_text_control_tests {
             probe_unfocused_text_target(writable, pid),
             UnfocusedTextProbe::FrameIsTextControl
         );
-        assert_eq!(unfocused_text_control(writable, pid), None);
         assert_eq!(
             probe_unfocused_text_target(read_only, pid),
             UnfocusedTextProbe::NoControl

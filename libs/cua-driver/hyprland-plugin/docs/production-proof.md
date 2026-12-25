@@ -141,13 +141,13 @@ Review a JSON plan before execution. The plan has:
   The independent observer uses `unrestricted` with explicit bypass acknowledgement;
   the agent under test retains its reviewed profile and manifest ceiling.
 - `phases`: sequential `{agent,tool,arguments}` objects, or `parallel` arrays
-  with at most one call per runtime. Tools are click, press_key, hotkey, scroll,
+  with at most one call per runtime. Tools are click, press_key, scroll,
   and drag. Reserved ownership/delivery arguments cannot override the plan.
 - Optional per-step `smoke_stage` reuses the bounded keyboard smoke's semantic
   grounding. Calc accepts `insert` (`press_key`, `{"key":"a"}`), `commit`
-  (`press_key`, `{"key":"Return"}`), and `save` (`hotkey`, `{"keys":["ctrl","s"]}`).
-  Inkscape accepts `select` (`hotkey`, `{"keys":["ctrl","a"]}`), `move`
-  (`press_key`, `{"key":"Right"}`), and `save` (`hotkey`, `{"keys":["ctrl","s"]}`).
+  (`press_key`, `{"key":"Return"}`), and `save` (`press_key`, `{"key":"s","modifiers":["ctrl"]}`).
+  Inkscape accepts `select` (`press_key`, `{"key":"a","modifiers":["ctrl"]}`), `move`
+  (`press_key`, `{"key":"Right"}`), and `save` (`press_key`, `{"key":"s","modifiers":["ctrl"]}`).
   These steps use fresh default-depth snapshots and verify the exact sole app
   window before and after input. Missing semantic grounding or an unexpected
   dialog stops the run without recovery keys or replay. Unmarked reviewed

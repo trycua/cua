@@ -28,6 +28,7 @@ DESKTOP_ACTIONS = (
     ".github/actions/download-fresh-artifact/",
     ".github/actions/rust-cache/",
     ".github/actions/rust-cache-save/",
+    ".github/actions/windows-fast-driver/",
 )
 MAX_AGE = dt.timedelta(days=14)  # lifetime of the hosted desktop evidence
 STABLE = re.compile(r"refs/tags/cua-driver-rs-v([0-9]+\.[0-9]+\.[0-9]+)")
@@ -71,36 +72,88 @@ def pinned_parent(api: Api, repo: str, head: str, target: str) -> str:
     return parent
 
 
-def compare_inputs(api: Api, repo: str, tested: str, base: str, *, for_push: bool = False) -> str:
+def _local_compare_paths(tested: str, base: str) -> tuple[str, list[str]]:
+    """Read the complete forward diff from the local checkout, avoiding API caps."""
+    commit_sha(tested)
+    commit_sha(base)
+
+    def run_git(*args: str) -> subprocess.CompletedProcess[bytes]:
+        try:
+            return subprocess.run(["git", *args], capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise Refuse(f"local git comparison failed: {exc}") from exc
+
+    for sha in (tested, base):
+        if run_git("cat-file", "-e", f"{sha}^{{commit}}").returncode != 0:
+            raise Refuse("unverified main history")
+
+    tested_anc = run_git("merge-base", "--is-ancestor", tested, base).returncode
+    base_anc = run_git("merge-base", "--is-ancestor", base, tested).returncode
+    if tested_anc not in (0, 1) or base_anc not in (0, 1):
+        raise Refuse("unverified main history")
+    if base_anc == 0 and tested_anc == 1:
+        return "newer", []
+    if not (tested_anc == 0 and base_anc == 1):
+        raise Refuse("unverified main history")
+
+    res = run_git("diff", "--no-renames", "--name-only", "-z", f"{tested}..{base}", "--")
+    if res.returncode != 0:
+        raise Refuse("incomplete main comparison")
+    if not res.stdout:
+        tested_tree = run_git("rev-parse", f"{tested}^{{tree}}")
+        base_tree = run_git("rev-parse", f"{base}^{{tree}}")
+        tested_tree_sha = tested_tree.stdout.strip()
+        if (tested_tree.returncode != 0 or base_tree.returncode != 0
+                or not tested_tree_sha or tested_tree_sha != base_tree.stdout.strip()):
+            raise Refuse("incomplete main comparison")
+        return "ahead", []
+    if not res.stdout.endswith(b"\0"):
+        raise Refuse("incomplete main comparison")
+    try:
+        paths = [entry.decode("utf-8") for entry in res.stdout[:-1].split(b"\0")]
+    except UnicodeDecodeError as exc:
+        raise Refuse("unverified file change on main") from exc
+    if not all(paths):
+        raise Refuse("missing filename in main comparison")
+    return "ahead", paths
+
+
+def compare_inputs(api: Api, repo: str, tested: str, base: str, *,
+                   for_push: bool = False, checkout: bool = False) -> str:
     """Check a complete forward diff for push selection or conflicting gate evidence."""
     if tested == base:
         return "same"
-    diff = api(f"repos/{repo}/compare/{tested}...{base}")
-    if (diff["status"] == "behind" and diff["merge_base_commit"]["sha"] == base
-            and diff["base_commit"]["sha"] == tested and diff["behind_by"] > 0 and diff["ahead_by"] == 0):
-        return "newer"
-    if (diff["status"] != "ahead" or diff["base_commit"]["sha"] != tested
-            or diff["merge_base_commit"]["sha"] != tested
-            or not diff["commits"] or diff["commits"][-1]["sha"] != base or diff["behind_by"] != 0
-            or type(diff["total_commits"]) is not int or diff["total_commits"] != len(diff["commits"])
-            or diff["ahead_by"] != diff["total_commits"]):
-        raise Refuse("unverified main history")
-    files = diff["files"]
-    if not isinstance(files, list) or not 0 < len(files) < release.MAX_FILES:
-        raise Refuse("incomplete main comparison")
-    paths = []
-    for entry in files:
-        # An unreadable diff cannot establish that a newer failure was
-        # unrelated. A rename outside the inputs leaves them identical.
-        if entry.get("status") == "renamed":
-            if for_push:
-                return "changed"  # keep the existing conservative push selection
-            paths.append(entry.get("previous_filename"))
-        elif entry.get("status") not in ("added", "modified", "removed") or entry.get("previous_filename"):
-            raise Refuse("unverified file change on main")
-        paths.append(entry.get("filename"))
-    if not all(isinstance(path, str) and path for path in paths):
-        raise Refuse("missing filename in main comparison")
+    if checkout:
+        relation, paths = _local_compare_paths(tested, base)
+        if relation == "newer":
+            return "newer"
+    else:
+        diff = api(f"repos/{repo}/compare/{tested}...{base}")
+        if (diff["status"] == "behind" and diff["merge_base_commit"]["sha"] == base
+                and diff["base_commit"]["sha"] == tested and diff["behind_by"] > 0 and diff["ahead_by"] == 0):
+            return "newer"
+        if (diff["status"] != "ahead" or diff["base_commit"]["sha"] != tested
+                or diff["merge_base_commit"]["sha"] != tested
+                or not diff["commits"] or diff["commits"][-1]["sha"] != base or diff["behind_by"] != 0
+                or type(diff["total_commits"]) is not int or diff["total_commits"] != len(diff["commits"])
+                or diff["ahead_by"] != diff["total_commits"]):
+            raise Refuse("unverified main history")
+        files = diff["files"]
+        if not isinstance(files, list) or not 0 < len(files) < release.MAX_FILES:
+            raise Refuse("incomplete main comparison")
+        paths = []
+        for entry in files:
+            # An unreadable diff cannot establish that a newer failure was
+            # unrelated. A rename outside the inputs leaves them identical.
+            if entry.get("status") == "renamed":
+                if for_push:
+                    return "changed"  # keep the existing conservative push selection
+                paths.append(entry.get("previous_filename"))
+            elif entry.get("status") not in ("added", "modified", "removed") or entry.get("previous_filename"):
+                raise Refuse("unverified file change on main")
+            paths.append(entry.get("filename"))
+        if not all(isinstance(path, str) and path for path in paths):
+            raise Refuse("missing filename in main comparison")
     for path in paths:
         # Never ignore an arbitrary Cargo.lock or Cargo.toml change on main.
         # RELEASE_FILES is an exception only for the verified release delta.
@@ -223,25 +276,25 @@ def pending_or_cancelled(run: dict) -> bool:
     return run["status"] in ("requested", "queued", "pending", "waiting", "in_progress") and run["conclusion"] is None
 
 
-def same_inputs(api: Api, repo: str, base: str, tested: str) -> bool:
+def same_inputs(api: Api, repo: str, base: str, tested: str, *, checkout: bool = False) -> bool:
     # A failed run can be on either side of the pin (e.g. a manual rerun).
     # GitHub only returns the file delta for the forward comparison.
-    inputs = compare_inputs(api, repo, base, tested)
+    inputs = compare_inputs(api, repo, base, tested, checkout=checkout)
     if inputs == "newer":
-        inputs = compare_inputs(api, repo, tested, base)
+        inputs = compare_inputs(api, repo, tested, base, checkout=checkout)
         if inputs == "newer":
             raise Refuse("inconsistent gate history")
     return inputs == "same"
 
 
 def certified_run(api: Api, repo: str, now: dt.datetime, *, pin: str | None = None,
-                  eligible: Callable[[str], bool] | None = None) -> dict | None:
+                  eligible: Callable[[str], bool] | None = None, checkout: bool = False) -> dict | None:
     """Select a full pass on the exact pin, or the newest usable pin for a new PR."""
     newer = []
     for run in main_runs(api, repo, now):
         tested = run["head_sha"]
         if run["status"] != "completed" or run["conclusion"] != "success":
-            if pin is None or same_inputs(api, repo, pin, tested):
+            if pin is None or same_inputs(api, repo, pin, tested, checkout=checkout):
                 if pin is not None and not pending_or_cancelled(run):
                     raise Refuse(f"full gate {run['conclusion'] or run['status']} at {run['html_url']}")
                 newer.append(run)
@@ -252,7 +305,10 @@ def certified_run(api: Api, repo: str, now: dt.datetime, *, pin: str | None = No
             continue
         # Only a failure on identical inputs invalidates this pass. A later
         # driver change stays on main for the next release, even if it is red.
-        relevant = [r for r in newer if pin is not None or same_inputs(api, repo, tested, r["head_sha"])]
+        relevant = [
+            r for r in newer
+            if pin is not None or same_inputs(api, repo, tested, r["head_sha"], checkout=checkout)
+        ]
         if any(not pending_or_cancelled(r) for r in relevant):
             continue
         for pending in relevant:
@@ -280,7 +336,7 @@ def newest_certified(api: Api, repo: str, target: str, now: dt.datetime, *, chec
             ("diff", "--quiet", sha, target, "--", release.VERSION_FILE),
         ))
 
-    run = certified_run(api, repo, now, eligible=eligible)
+    run = certified_run(api, repo, now, eligible=eligible, checkout=checkout)
     return run["head_sha"] if run else None
 
 

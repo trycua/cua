@@ -23,7 +23,7 @@
 //!   including resting motion.
 //!
 //! Adapters keep only what their windowing system needs: geometry in
-//! [`RenderMap::platform`], arrival waiters, and render-loop scheduling.
+//! [`RenderMap::platform`] and render-loop scheduling.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -60,9 +60,9 @@ pub trait RenderEntry {
     fn core_mut(&mut self) -> &mut RenderStateCore;
     /// Apply one render command. Returns whether pixels may have changed.
     fn apply_command(&mut self, cmd: OverlayCommand) -> bool;
-    /// Advance by `dt` seconds. Returns true on the tick a planned path ends.
-    fn tick(&mut self, dt: f64) -> bool {
-        self.core_mut().tick_motion(dt)
+    /// Advance by `dt` seconds.
+    fn tick(&mut self, dt: f64) {
+        self.core_mut().tick_motion(dt);
     }
     /// Whether the render loop must run at frame cadence for this cursor.
     /// Overrides must include the shared core predicate.
@@ -97,7 +97,7 @@ pub enum MsgOutcome {
     /// The command was dropped because `key`'s session already ended.
     Dropped(CursorKey),
     /// `key` was removed and tombstoned. `existed` reports whether a cursor
-    /// was actually removed. Adapters release that key's arrival waiter.
+    /// was actually removed.
     Removed { key: CursorKey, existed: bool },
     /// `key`'s tombstone was cleared; the cursor is recreated lazily.
     Revived(CursorKey),
@@ -375,16 +375,12 @@ impl<S: RenderEntry, P> RenderMap<S, P> {
         true
     }
 
-    /// Advance every cursor; returns the keys whose planned path just ended.
-    pub fn tick_all(&mut self, dt: f64) -> Vec<CursorKey> {
+    /// Advance every cursor.
+    pub fn tick_all(&mut self, dt: f64) {
         update_peer_presence(self.cursors.values_mut().map(S::core_mut));
-        let mut arrived = Vec::new();
-        for (key, cursor) in self.cursors.iter_mut() {
-            if cursor.tick(dt) {
-                arrived.push(key.clone());
-            }
+        for cursor in self.cursors.values_mut() {
+            cursor.tick(dt);
         }
-        arrived
     }
 
     /// Whether any cursor needs frame-cadence ticks.
@@ -894,18 +890,6 @@ mod tests {
         }
         assert_eq!(map.cursors[DEFAULT_CURSOR_KEY].idle_alpha, 0.0);
         assert!(!map.needs_frame_tick(), "a fully faded cursor must park");
-    }
-
-    #[test]
-    fn tick_all_reports_each_arrival_once() {
-        let mut map = map();
-        placed(&mut map, "sessA");
-        map.apply_msg(move_msg("sessA", 120.0, 120.0));
-        let mut arrivals = Vec::new();
-        for _ in 0..600 {
-            arrivals.extend(map.tick_all(1.0 / 60.0));
-        }
-        assert_eq!(arrivals, ["sessA"]);
     }
 
     #[test]

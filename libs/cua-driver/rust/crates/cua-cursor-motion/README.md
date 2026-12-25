@@ -128,7 +128,7 @@ let trajectory = plan_spec(&spec, &MoveRequest::new(Pt::new(100.0, 500.0), Pt::n
 | `heading` | `Tangent` (the tip leads), `Fixed` (rest pose) |
 
 Custom specs run in your own renderer. Cua Driver itself takes one of the six
-styles plus the knobs of `set_agent_cursor_motion`.
+styles plus the knobs of `set_agent_cursor.motion`.
 
 ## Tests
 

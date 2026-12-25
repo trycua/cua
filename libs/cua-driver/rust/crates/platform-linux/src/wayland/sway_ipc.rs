@@ -11,28 +11,18 @@
 //! that check, return no data.
 
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-use super::compositor_peer::{peer_pid, wayland_socket_with_timeout};
+use crate::wayland_display::WaylandCompositor::Sway;
 
 const MAGIC: &[u8; 6] = b"i3-ipc";
 const RUN_COMMAND: u32 = 0;
 const GET_TREE: u32 = 4;
 const QUERY_CAP: Duration = Duration::from_secs(1);
 const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
-
-fn remaining(deadline: Instant) -> Result<Duration> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        bail!("Sway IPC timed out");
-    }
-    Ok(left)
-}
 
 fn frame(kind: u32, payload: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(14 + payload.len());
@@ -69,16 +59,11 @@ fn read_reply(stream: &mut impl Read, kind: u32) -> Result<Vec<u8>> {
 /// read its reply by `deadline`.
 fn request(kind: u32, payload: &[u8], deadline: Instant) -> Result<Vec<u8>> {
     let path = std::env::var_os("SWAYSOCK").context("missing SWAYSOCK")?;
-    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-    socket.connect_timeout(&socket2::SockAddr::unix(path)?, remaining(deadline)?)?;
-    let mut stream: UnixStream = socket.into();
-    let wayland = wayland_socket_with_timeout(remaining(deadline)?)?;
-    if peer_pid(stream.as_raw_fd())? != peer_pid(wayland.as_raw_fd())? {
-        bail!("SWAYSOCK and WAYLAND_DISPLAY name different compositor processes");
-    }
-    stream.set_write_timeout(Some(remaining(deadline)?))?;
+    let ipc = Sway.connect(std::path::Path::new(&path), deadline);
+    let mut stream = Sway.checked(ipc, is_sway_desktop(), deadline)?;
+    stream.set_write_timeout(Some(Sway.remaining(deadline)?))?;
     stream.write_all(&frame(kind, payload))?;
-    stream.set_read_timeout(Some(remaining(deadline)?))?;
+    stream.set_read_timeout(Some(Sway.remaining(deadline)?))?;
     read_reply(&mut stream, kind)
 }
 
@@ -146,22 +131,7 @@ fn default_visible() -> bool {
     true
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Window {
-    pub id: u64,
-    pub pid: u32,
-    pub title: String,
-    pub app_id: String,
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-    pub content_x: i32,
-    pub content_y: i32,
-    pub focused: bool,
-    pub visible: bool,
-    pub fullscreen: bool,
-}
+use super::window_tree::{Surface, Window};
 
 fn collect(node: &Node, windows: &mut Vec<Window>) {
     if let Some(pid) = node.pid {
@@ -195,8 +165,9 @@ fn collect(node: &Node, windows: &mut Vec<Window>) {
                 y: node.rect.y,
                 width: node.rect.width.max(0) as u32,
                 height: node.rect.height.max(0) as u32,
-                content_x: node.window_rect.x,
-                content_y,
+                surface: Surface::Sway {
+                    content: (node.window_rect.x, content_y),
+                },
                 focused: node.focused,
                 visible: node.visible,
                 fullscreen: node.fullscreen_mode != 0,
@@ -215,9 +186,6 @@ fn parse_tree(bytes: &[u8]) -> Option<Vec<Window>> {
     Some(windows)
 }
 
-static RECOGNIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-static UNRELATED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-
 fn is_sway_desktop() -> bool {
     std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktops| {
         desktops
@@ -234,81 +202,24 @@ fn is_sway_desktop() -> bool {
 /// Returns `Err` when an active, declared (`XDG_CURRENT_DESKTOP=sway`), or
 /// previously recognized Sway IPC query fails.
 pub fn list_windows_checked() -> Result<Option<Vec<Window>>> {
-    if UNRELATED.get().is_some() && RECOGNIZED.get().is_none() {
+    if Sway.known() == Some(false) {
         return Ok(None);
     }
     if std::env::var_os("SWAYSOCK").is_none_or(|s| s.is_empty()) {
-        if RECOGNIZED.get().is_some() {
-            bail!("Sway IPC socket unavailable after session recognition");
-        }
+        anyhow::ensure!(
+            Sway.known() != Some(true),
+            "Sway IPC socket unavailable after session recognition"
+        );
         return Ok(None);
     }
     match tree(crate::interaction::operation_deadline(QUERY_CAP)) {
-        Ok(windows) => {
-            let _ = RECOGNIZED.set(());
-            Ok(Some(windows))
-        }
-        Err(err) => {
-            let unrelated = RECOGNIZED.get().is_none()
-                && !is_sway_desktop()
-                && (err.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                    matches!(
-                        e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                    )
-                }) || err.to_string().contains("different compositor"));
-            if unrelated {
-                let _ = UNRELATED.set(());
-                Ok(None)
-            } else {
-                Err(err)
-            }
-        }
+        Err(_) if Sway.known() == Some(false) => Ok(None),
+        result => result.map(Some),
     }
 }
 
 pub fn list_windows() -> Option<Vec<Window>> {
     list_windows_checked().ok().flatten()
-}
-
-pub fn window_for_id(id: u64) -> Option<Window> {
-    list_windows()?.into_iter().find(|window| window.id == id)
-}
-
-pub fn window_for_pid(pid: u32) -> Option<Window> {
-    list_windows()?
-        .into_iter()
-        .filter(|window| window.pid == pid && window.width > 0 && window.height > 0)
-        .max_by_key(|window| {
-            (
-                window.focused,
-                window.visible,
-                u64::from(window.width) * u64::from(window.height),
-            )
-        })
-}
-
-pub fn window_for_title(title: &str) -> Option<Window> {
-    list_windows()?
-        .into_iter()
-        .filter(|window| {
-            window.width > 0
-                && window.height > 0
-                && (window.title == title
-                    || (!window.title.is_empty() && title.starts_with(&window.title))
-                    || (!title.is_empty() && window.title.starts_with(title)))
-        })
-        .max_by_key(|window| (window.focused, window.visible))
-}
-
-pub fn window_for_app_id(app_id: &str) -> Option<Window> {
-    if app_id.is_empty() {
-        return None;
-    }
-    list_windows()?
-        .into_iter()
-        .filter(|window| window.width > 0 && window.height > 0 && window.app_id == app_id)
-        .max_by_key(|window| (window.focused, window.visible))
 }
 
 /// The focused container's PID and id by `deadline`, `None` when no window
@@ -327,27 +238,10 @@ pub fn focus(pid: u32, id: u64, deadline: Instant) -> Result<()> {
     request(RUN_COMMAND, command.as_bytes(), deadline)
         .and_then(|reply| command_outcome(&command, &reply))
         .with_context(|| format!("Sway refused to focus exact container {id}"))?;
-    let confirmed = crate::interaction::confirm(deadline, |deadline| {
-        let observed = match focused(deadline) {
-            Ok(focused) => crate::interaction::facts::Fact::Known(focused),
-            Err(error) => crate::interaction::facts::Fact::Unknown(error.to_string()),
-        };
-        Ok::<_, ()>(crate::interaction::policy::focused(&(pid, id), &observed))
-    })
-    .unwrap_or(false);
-    if !confirmed {
+    if !crate::interaction::confirm_focus(deadline, (pid, id), focused) {
         bail!("Sway did not confirm focus on exact container {id}");
     }
     Ok(())
-}
-
-pub fn window_origin_for_pid(pid: u32) -> Option<(i32, i32)> {
-    window_for_pid(pid).map(|window| (window.x, window.y))
-}
-
-pub fn window_origin_for_title(title: &str) -> Option<(i32, i32)> {
-    let window = window_for_title(title)?;
-    Some((window.x, window.y))
 }
 
 #[cfg(test)]
@@ -411,7 +305,7 @@ mod tests {
         assert_eq!(windows.len(), 2);
         assert_eq!(windows[0].pid, 123);
         assert_eq!((windows[0].x, windows[0].y), (20, 30));
-        assert_eq!((windows[0].content_x, windows[0].content_y), (0, 47));
+        assert_eq!(windows[0].surface, Surface::Sway { content: (0, 47) });
         assert!(windows[0].focused);
         assert!(windows[0].fullscreen);
         assert_eq!(windows[1].title, "Dialog");
@@ -432,7 +326,7 @@ mod tests {
           }]
         }"#;
         let windows = parse_tree(tree).expect("parse decorated Sway tree");
-        assert_eq!((windows[0].content_x, windows[0].content_y), (0, 47));
+        assert_eq!(windows[0].surface, Surface::Sway { content: (0, 47) });
     }
 
     #[test]
@@ -450,6 +344,6 @@ mod tests {
           }]
         }"#;
         let windows = parse_tree(tree).expect("parse Sway tree with implicit decoration");
-        assert_eq!((windows[0].content_x, windows[0].content_y), (0, 47));
+        assert_eq!(windows[0].surface, Surface::Sway { content: (0, 47) });
     }
 }

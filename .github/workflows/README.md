@@ -65,6 +65,12 @@ workflow.
   additional family with `preload: "true"` before starting sccache. They
   must leave the combined directory read-only in Actions. The post-merge
   E2E gate and Swift linker probe still link the shipping profile.
+* On Windows, `windows-unit` covers ordinary debug tests including contract
+  parity. Desktop tests with debug info disabled seed `cua-driver-e2e-shared`.
+  Only standalone browser builds that include the shipping driver seed
+  `cua-driver-e2e-browser`. These replace the mixed workspace key. Hosted PR
+  jobs also share the [fast Windows executable](../../scripts/ci/README.md#cua-driver-desktop-e2e)
+  for one day as a workflow artifact outside the sccache budget.
 * The cache key is `sccache-v2-<OS>-<arch>-<family>_<UTC date>`. The `_` cannot
   occur in a family, so a family is never a prefix of another (`libs-cua` used
   to restore `libs-cua-build-fixtures`' entry). Bump `v2` to start every

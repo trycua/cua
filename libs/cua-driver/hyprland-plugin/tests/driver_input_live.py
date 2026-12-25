@@ -156,7 +156,7 @@ def run(args):
         actions = [
             ("click", {"x": 200, "y": 300}),
             ("press_key", {"key": "a"}),
-            ("hotkey", {"keys": ["shift", "b"]}),
+            ("press_key", {"key": "b", "modifiers": ["shift"]}),
             ("scroll", {"x": 200, "y": 300, "direction": "down", "amount": 3}),
             ("drag", {"from_x": 200, "from_y": 300, "to_x": 350, "to_y": 320, "duration_ms": 500}),
         ]

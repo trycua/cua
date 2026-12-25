@@ -1,22 +1,38 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-pub mod ax_page_reader;
-pub mod browser_js;
-pub mod cdp_client;
 mod consent_ui;
-pub mod electron_js;
+mod electron;
 mod managed_policy;
 pub mod platform;
 mod setup_ui;
-pub mod wk_web_view;
 
-pub use ax_page_reader::AXPageReader;
-pub use browser_js::BrowserJs;
-pub use cdp_client::{CdpClient, CdpSessionCache};
-pub use electron_js::ElectronJs;
+pub(crate) use electron::execute_main;
+pub use electron::is_electron;
 pub use platform::MacOsBrowserPlatform;
-pub use wk_web_view::is_wk_web_view_app;
+
+use crate::ax::bindings::{kAXErrorSuccess, perform_action, Ax};
+use crate::ax::tree::AXNode;
+
+/// What an accessibility row says: its title, value, description and help.
+fn texts(node: &AXNode) -> [Option<&str>; 4] {
+    [&node.title, &node.value, &node.description, &node.help].map(|text| text.as_deref())
+}
+
+/// The row at `index` and everything below it.
+fn subtree(nodes: &[AXNode], index: usize) -> &[AXNode] {
+    let below = &nodes[index + 1..];
+    let end = below
+        .iter()
+        .position(|node| node.depth <= nodes[index].depth)
+        .unwrap_or(below.len());
+    &nodes[index..=index + end]
+}
+
+/// Press `element`; false when it became stale or refused.
+fn press(element: &Ax) -> bool {
+    unsafe { perform_action(**element, "AXPress") == kAXErrorSuccess }
+}
 
 const MACOS_LSOF_PATH: &str = "/usr/sbin/lsof";
 

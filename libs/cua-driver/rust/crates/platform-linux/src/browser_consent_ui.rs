@@ -3,15 +3,21 @@
 
 //! Exact Linux AT-SPI handling for Chromium's browser-owned debugging consent.
 
-use std::time::{Duration, Instant};
-
+use cua_driver_contract::Platform;
+use cua_driver_core::browser::consent::{self, Actions as ConsentActions, Button, NativeTree};
 use cua_driver_core::browser::platform::BrowserConsentAction;
 use cua_driver_core::browser::{
     BrowserConsentOutcome, BrowserConsentRequest, BrowserRefusal, BrowserRefusalCode,
 };
+use std::time::{Duration, Instant};
 
 use crate::atspi::AtspiNode;
 use crate::interaction::{session_policy, with_target_foreground};
+
+type PromptTree<'a> = NativeTree<'a, AtspiNode>;
+fn prompt_tree(nodes: &[AtspiNode]) -> PromptTree<'_> {
+    NativeTree::new(nodes, |node| node.row(None))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ConsentButtonCandidate {
@@ -20,39 +26,6 @@ struct ConsentButtonCandidate {
     rect: (i32, i32, i32, i32),
     focused: bool,
     depth: usize,
-}
-
-fn role_is(node: &AtspiNode, accepted: &[&str]) -> bool {
-    let role = node.role.trim().to_ascii_lowercase();
-    accepted.iter().any(|candidate| role == *candidate)
-}
-
-fn is_in_web_content(nodes: &[AtspiNode], node: &AtspiNode) -> bool {
-    let mut parent = node.parent_element_index;
-    for _ in 0..nodes.len() {
-        let Some(parent_index) = parent else {
-            return false;
-        };
-        let Some(parent_node) = nodes
-            .iter()
-            .find(|candidate| candidate.element_index == Some(parent_index))
-        else {
-            return false;
-        };
-        if role_is(parent_node, &["document web", "document frame", "document"]) {
-            return true;
-        }
-        parent = parent_node.parent_element_index;
-    }
-    true
-}
-
-fn trusted_prompt_nodes(nodes: &[AtspiNode]) -> impl DoubleEndedIterator<Item = &AtspiNode> {
-    nodes.iter().filter(|node| {
-        !node.in_web_content
-            && !role_is(node, &["document web", "document frame", "document"])
-            && !is_in_web_content(nodes, node)
-    })
 }
 
 fn has_nonempty_accessible_text(node: &AtspiNode) -> bool {
@@ -66,51 +39,31 @@ fn has_nonempty_accessible_text(node: &AtspiNode) -> bool {
     .any(|value| !value.trim().is_empty())
 }
 
-fn is_descendant_of(nodes: &[AtspiNode], node: &AtspiNode, ancestor_index: usize) -> bool {
-    let mut parent = node.parent_element_index;
-    for _ in 0..nodes.len() {
-        let Some(parent_index) = parent else {
-            return false;
-        };
-        if parent_index == ancestor_index {
-            return true;
-        }
-        let Some(parent_node) = nodes
-            .iter()
-            .find(|candidate| candidate.element_index == Some(parent_index))
-        else {
-            return false;
-        };
-        parent = parent_node.parent_element_index;
-    }
-    false
-}
-
-fn exact_native_prompt_root(nodes: &[AtspiNode]) -> Result<Option<usize>, BrowserRefusal> {
-    let roots = trusted_prompt_nodes(nodes)
+fn exact_native_prompt_root(tree: &PromptTree) -> Result<Option<usize>, BrowserRefusal> {
+    let roots = tree
+        .rows()
         .filter(|node| {
-            role_is(node, &["alert"])
+            node.role_is(&["alert"])
                 && node.element_index.is_some()
                 && has_nonempty_accessible_text(node)
                 && node.parent_element_index.is_some_and(|parent_index| {
-                    nodes
-                        .iter()
-                        .find(|candidate| candidate.element_index == Some(parent_index))
-                        .is_some_and(|parent| role_is(parent, &["frame", "window"]))
+                    tree.indexed(parent_index)
+                        .is_some_and(|parent| parent.role_is(&["frame", "window"]))
                 })
         })
         .filter_map(|root| {
             let root_index = root.element_index?;
-            let heading_count = trusted_prompt_nodes(nodes)
+            let heading_count = tree
+                .rows()
                 .filter(|node| {
-                    is_descendant_of(nodes, node, root_index)
-                        && role_is(node, &["heading"])
+                    tree.descends_from(node.parent_element_index, root_index)
+                        && node.role_is(&["heading"])
                         && has_nonempty_accessible_text(node)
                 })
                 .count();
-            let explanatory_surface_present = trusted_prompt_nodes(nodes).any(|node| {
-                is_descendant_of(nodes, node, root_index)
-                    && !role_is(node, &["heading", "push button", "button"])
+            let explanatory_surface_present = tree.rows().any(|node| {
+                tree.descends_from(node.parent_element_index, root_index)
+                    && !node.role_is(&["heading", "push button", "button"])
                     && has_nonempty_accessible_text(node)
             });
             (heading_count == 1 && explanatory_surface_present).then_some(root_index)
@@ -119,23 +72,18 @@ fn exact_native_prompt_root(nodes: &[AtspiNode]) -> Result<Option<usize>, Browse
     match roots.as_slice() {
         [] => Ok(None),
         [root] => Ok(Some(*root)),
-        _ => Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
+        _ => Err(BrowserRefusal::wrong_target(
             "the approved Chromium window exposed multiple native consent alerts",
         )),
     }
 }
 
-fn native_prompt_surface_present(nodes: &[AtspiNode]) -> bool {
-    exact_native_prompt_root(nodes).ok().flatten().is_some()
-}
-
 fn redacted_native_prompt_snapshot(
-    nodes: &[AtspiNode],
+    tree: &PromptTree,
     bounds: &[(usize, i32, i32, u32, u32)],
 ) -> serde_json::Value {
     serde_json::Value::Array(
-        trusted_prompt_nodes(nodes)
+        tree.rows()
             .filter(|node| {
                 has_nonempty_accessible_text(node)
                     || !node.actions.is_empty()
@@ -150,9 +98,7 @@ fn redacted_native_prompt_snapshot(
             .take(64)
             .map(|node| {
                 let parent_role = node.parent_element_index.and_then(|parent_index| {
-                    nodes
-                        .iter()
-                        .find(|candidate| candidate.element_index == Some(parent_index))
+                    tree.indexed(parent_index)
                         .map(|parent| parent.role.as_str())
                 });
                 let node_bounds = node.element_index.and_then(|element_index| {
@@ -185,30 +131,8 @@ fn redacted_native_prompt_snapshot(
     )
 }
 
-fn edge_gap(first: (i32, i32, i32, i32), second: (i32, i32, i32, i32)) -> Option<i64> {
-    let (first_left, first_top, first_right, first_bottom) = first;
-    let (second_left, second_top, second_right, second_bottom) = second;
-    if first_top != second_top || first_bottom != second_bottom {
-        return None;
-    }
-    if first_right <= second_left {
-        Some(i64::from(second_left) - i64::from(first_right))
-    } else if second_right <= first_left {
-        Some(i64::from(first_left) - i64::from(second_right))
-    } else {
-        None
-    }
-}
-
-/// The prompt's allow and cancel controls, each an `element_index`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ConsentActions {
-    allow: usize,
-    cancel: usize,
-}
-
 fn select_language_independent_actions(
-    candidates: &[ConsentButtonCandidate],
+    candidates: &mut [ConsentButtonCandidate],
 ) -> Result<ConsentActions, BrowserRefusal> {
     // Chromium's dialog row on Linux is the extra action ("Turn off in
     // settings"), then Cancel, then Allow, in that child order in every
@@ -217,66 +141,35 @@ fn select_language_independent_actions(
     // between the other two. Names are localized and never read. Focus is
     // contradiction evidence only: Chromium focuses Cancel, an inactive
     // browser focuses nothing.
-    let mut ordered = candidates.to_vec();
-    ordered.sort_by_key(|candidate| candidate.element_index);
-    let [extra, cancel, allow] = ordered.as_slice() else {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            "the native Chromium consent prompt did not expose exactly three distinct dialog buttons",
+    candidates.sort_unstable_by_key(|candidate| candidate.element_index);
+    let [extra, cancel, allow] = &*candidates else {
+        return Err(BrowserRefusal::wrong_target("the native Chromium consent prompt did not expose exactly three distinct dialog buttons",
         ));
     };
     if [cancel, allow]
         .iter()
         .any(|candidate| candidate.parent_element_index != extra.parent_element_index)
     {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
+        return Err(BrowserRefusal::wrong_target(
             "the native Chromium consent buttons did not share one exact action container",
         ));
     }
-    let center = |candidate: &ConsentButtonCandidate| {
-        i64::from(candidate.rect.0) + i64::from(candidate.rect.2)
-    };
-    let one_row = edge_gap(extra.rect, cancel.rect).is_some()
-        && edge_gap(cancel.rect, allow.rect).is_some()
-        && edge_gap(extra.rect, allow.rect).is_some();
-    let cancel_between = (center(extra) < center(cancel) && center(cancel) < center(allow))
-        || (center(allow) < center(cancel) && center(cancel) < center(extra));
-    if !one_row || !cancel_between {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            "the native Chromium consent buttons did not form one row with cancel between its neighbours",
-        ));
-    }
-    let focused = ordered
-        .iter()
-        .filter(|candidate| candidate.focused)
-        .collect::<Vec<_>>();
-    match focused.as_slice() {
-        [] => {}
-        [focused] if focused.element_index == cancel.element_index => {}
-        _ => return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            "the native Chromium consent prompt focus contradicted its structural cancel button",
-        )),
-    }
-    Ok(ConsentActions {
-        allow: allow.element_index,
-        cancel: cancel.element_index,
-    })
+    let buttons =
+        [extra, cancel, allow].map(|c| Button::pixels(c.element_index, c.rect, c.focused));
+    consent::actions(&buttons, Platform::Linux)
 }
 
 fn exact_consent_actions(
-    nodes: &[AtspiNode],
+    tree: &PromptTree,
     bounds: &[(usize, i32, i32, u32, u32)],
 ) -> Result<Option<ConsentActions>, BrowserRefusal> {
-    let Some(prompt_root) = exact_native_prompt_root(nodes)? else {
+    let Some(prompt_root) = exact_native_prompt_root(tree)? else {
         return Ok(None);
     };
     let mut candidates = Vec::new();
-    for node in trusted_prompt_nodes(nodes).filter(|node| {
-        is_descendant_of(nodes, node, prompt_root)
-            && role_is(node, &["push button", "button"])
+    for node in tree.rows().filter(|node| {
+        tree.descends_from(node.parent_element_index, prompt_root)
+            && node.role_is(&["push button", "button"])
             && !node.actions.is_empty()
             && node.enabled != Some(false)
             && node.element_index.is_some()
@@ -321,21 +214,7 @@ fn exact_consent_actions(
             candidates.push(candidate);
         }
     }
-    select_language_independent_actions(&candidates).map(Some)
-}
-
-fn exact_allow_button(
-    nodes: &[AtspiNode],
-    bounds: &[(usize, i32, i32, u32, u32)],
-) -> Result<Option<usize>, BrowserRefusal> {
-    Ok(exact_consent_actions(nodes, bounds)?.map(|actions| actions.allow))
-}
-
-fn exact_cancel_button(
-    nodes: &[AtspiNode],
-    bounds: &[(usize, i32, i32, u32, u32)],
-) -> Result<Option<usize>, BrowserRefusal> {
-    Ok(exact_consent_actions(nodes, bounds)?.map(|actions| actions.cancel))
+    select_language_independent_actions(&mut candidates).map(Some)
 }
 
 fn prove_window_owner(pid: u32, window_id: u64) -> Result<(), BrowserRefusal> {
@@ -343,8 +222,7 @@ fn prove_window_owner(pid: u32, window_id: u64) -> Result<(), BrowserRefusal> {
         .into_iter()
         .any(|window| window.xid == window_id);
     if !owned {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserBindingStale,
+        return Err(BrowserRefusal::binding_stale(
             "the approved browser window changed ownership before consent",
         ));
     }
@@ -368,10 +246,15 @@ fn exact_button_center(
     Ok((center_x, center_y))
 }
 
-fn trusted_allow_click(pid: u32, window_id: u64) -> anyhow::Result<()> {
-    with_target_foreground(pid, window_id, session_policy().setup, || {
+fn trusted_allow_click(
+    req: crate::input::Request<'_>,
+    pid: u32,
+    window_id: u64,
+) -> anyhow::Result<()> {
+    with_target_foreground(req, pid, window_id, session_policy().setup, |req| {
         let tree = crate::atspi::walk_tree(pid, window_id, None);
-        let index = exact_allow_button(&tree.nodes, &tree.bounds)
+        let index = exact_consent_actions(&prompt_tree(&tree.nodes), &tree.bounds)
+            .map(|actions| actions.map(|a| a.allow))
             .map_err(|error| anyhow::anyhow!(error.message))?
             .ok_or_else(|| {
                 anyhow::anyhow!("the exact Chromium remote-debugging consent action became stale")
@@ -379,26 +262,19 @@ fn trusted_allow_click(pid: u32, window_id: u64) -> anyhow::Result<()> {
         let (center_x, center_y) = exact_button_center(&tree.bounds, index)?;
         crate::security_prompt::refuse_active_prompt()?;
         if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
-            crate::wayland::click_focused((center_x, center_y).into(), 1, 1)
+            crate::wayland::click_focused(req, (center_x, center_y).into(), 1, 1)
         } else {
-            crate::input::send_click_xtest_desktop(center_x, center_y, 1, 1)
+            crate::input::send_click_xtest_desktop(req, center_x, center_y, 1, 1)
         }
     })
 }
 
 /// The node at element `index` of a walk of the consent window, which an
 /// exact action addresses through its own object.
-fn walked_node(nodes: &[AtspiNode], index: usize) -> Result<AtspiNode, BrowserRefusal> {
-    nodes
-        .iter()
-        .find(|node| node.element_index == Some(index))
-        .cloned()
-        .ok_or_else(|| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                "the exact browser consent control left its walk",
-            )
-        })
+fn walked_node(tree: &PromptTree, index: usize) -> Result<AtspiNode, BrowserRefusal> {
+    tree.indexed(index).cloned().ok_or_else(|| {
+        BrowserRefusal::wrong_target("the exact browser consent control left its walk")
+    })
 }
 
 pub fn dismiss(pid: u32, window_id: u64) -> Result<bool, BrowserRefusal> {
@@ -409,35 +285,31 @@ pub fn dismiss(pid: u32, window_id: u64) -> Result<bool, BrowserRefusal> {
         prove_window_owner(pid, window_id)?;
         let tree = crate::atspi::walk_tree(pid, window_id, None);
         if let Some(reason) = tree.withheld() {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not inspect the browser consent UI: {reason}"),
-            ));
+            return Err(BrowserRefusal::route_unavailable(format!(
+                "could not inspect the browser consent UI: {reason}"
+            )));
         }
-        let prompt_present = native_prompt_surface_present(&tree.nodes);
-        if !prompt_present {
+        let native = prompt_tree(&tree.nodes);
+        let Some(actions) = exact_consent_actions(&native, &tree.bounds)? else {
             return Ok(dismissed);
-        }
-        let index = exact_cancel_button(&tree.nodes, &tree.bounds)?.ok_or_else(|| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                "the exact remote-debugging consent prompt exposed no semantic cancel action",
-            )
-        })?;
-        let node = walked_node(&tree.nodes, index)?;
+        };
+        let node = walked_node(&native, actions.cancel)?;
         // A cancel that failed after it was sent may have dismissed the
         // prompt: the next pass reads that back instead of refusing.
-        crate::atspi::action_sent(crate::atspi::perform_action_walked(pid, window_id, &node))
-            .map_err(|error| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                    format!("the exact browser consent cancel action failed: {error}"),
-                )
-            })?;
+        crate::atspi::action_sent(crate::atspi::perform_action_walked(
+            crate::input::Request::default(),
+            pid,
+            window_id,
+            &node,
+        ))
+        .map_err(|error| {
+            BrowserRefusal::wrong_target(format!(
+                "the exact browser consent cancel action failed: {error}"
+            ))
+        })?;
         dismissed = true;
         if Instant::now() >= deadline {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
+            return Err(BrowserRefusal::wrong_target(
                 "the remote-debugging consent prompt remained after its exact cancel action",
             ));
         }
@@ -447,8 +319,7 @@ pub fn dismiss(pid: u32, window_id: u64) -> Result<bool, BrowserRefusal> {
 
 fn check_deadline(deadline: Instant) -> Result<(), BrowserRefusal> {
     if Instant::now() >= deadline {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
+        return Err(BrowserRefusal::wrong_target(
             "Chromium remote-debugging consent did not settle within its bounded attempt",
         ));
     }
@@ -458,33 +329,26 @@ fn check_deadline(deadline: Instant) -> Result<(), BrowserRefusal> {
 async fn consent_action<T: Send + 'static>(
     action: &BrowserConsentAction,
     deadline: Instant,
-    operation: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+    operation: impl FnOnce(crate::input::Request<'_>) -> anyhow::Result<T> + Send + 'static,
 ) -> Result<T, BrowserRefusal> {
     check_deadline(deadline)?;
     // Commit before scheduling: dropping a running blocking task cannot cancel it.
     let worker = action.perform(|| {
-        // The worker waits on the one foreground transaction and runs under
-        // no action of its own, so it binds this one: every wait it makes,
-        // that one included, ends at the consent deadline instead of
-        // outliving the attempt it serves.
         let bound =
             crate::input::action::Action::new(deadline.saturating_duration_since(Instant::now()));
-        tokio::task::spawn_blocking(move || {
-            let _bound = crate::input::action::bind(bound);
+        cua_driver_core::desktop_state::spawn_blocking(move || {
             check_deadline(deadline)?;
-            operation().map_err(|error| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                    format!("the exact browser consent action failed: {error}"),
-                )
+            operation(crate::input::Request::new(&bound)).map_err(|error| {
+                BrowserRefusal::wrong_target(format!(
+                    "the exact browser consent action failed: {error}"
+                ))
             })
         })
     });
     let result = worker.await.map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("could not dispatch the exact browser consent action: {error}"),
-        )
+        BrowserRefusal::route_unavailable(format!(
+            "could not dispatch the exact browser consent action: {error}"
+        ))
     })??;
     // The native helper may outlast our deadline. Join it, then refuse without fallback.
     check_deadline(deadline)?;
@@ -495,8 +359,7 @@ pub async fn handle(
     request: BrowserConsentRequest,
 ) -> Result<BrowserConsentOutcome, BrowserRefusal> {
     let pid = u32::try_from(request.pid).map_err(|_| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
+        BrowserRefusal::wrong_target(
             "the approved browser pid is outside the Linux process-id range",
         )
     })?;
@@ -520,12 +383,12 @@ pub async fn handle(
             tokio::task::spawn_blocking(move || crate::atspi::walk_tree(pid, window_id, None))
                 .await
                 .map_err(|error| {
-                    BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRouteUnavailable,
-                        format!("could not inspect the browser consent UI: {error}"),
-                    )
+                    BrowserRefusal::route_unavailable(format!(
+                        "could not inspect the browser consent UI: {error}"
+                    ))
                 })?;
-        last_snapshot = redacted_native_prompt_snapshot(&tree.nodes, &tree.bounds);
+        let native = prompt_tree(&tree.nodes);
+        last_snapshot = redacted_native_prompt_snapshot(&native, &tree.bounds);
         if let Err(refusal) = check_deadline(deadline) {
             return Err(refusal.with_detail(serde_json::json!({
                 "redacted_native_nodes": last_snapshot,
@@ -536,16 +399,16 @@ pub async fn handle(
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         }
-        let prompt_present = native_prompt_surface_present(&tree.nodes);
-        saw_prompt |= prompt_present;
-        match exact_allow_button(&tree.nodes, &tree.bounds)? {
+        let actions = exact_consent_actions(&native, &tree.bounds)?;
+        saw_prompt |= actions.is_some();
+        match actions.map(|a| a.allow) {
             Some(index) if accessibility_action_at.is_none() => {
-                let node = walked_node(&tree.nodes, index)?;
+                let node = walked_node(&native, index)?;
                 // Like an accepted action, one that failed after it was sent
                 // is read back from the prompt below.
-                consent_action(&request.action, deadline, move || {
+                consent_action(&request.action, deadline, move |req| {
                     crate::atspi::action_sent(crate::atspi::perform_action_walked(
-                        pid, window_id, &node,
+                        req, pid, window_id, &node,
                     ))
                 })
                 .await?;
@@ -558,13 +421,13 @@ pub async fn handle(
                     }) =>
             {
                 let window_id = request.window_id;
-                consent_action(&request.action, deadline, move || {
-                    trusted_allow_click(pid, window_id)
+                consent_action(&request.action, deadline, move |req| {
+                    trusted_allow_click(req, pid, window_id)
                 })
                 .await?;
                 trusted_click_attempted = true;
             }
-            None if saw_prompt && !prompt_present => {
+            None if saw_prompt => {
                 if accessibility_action_at.is_some() {
                     return Ok(BrowserConsentOutcome::Accepted);
                 }
@@ -585,7 +448,7 @@ mod tests {
 
     #[tokio::test]
     async fn expired_action_never_enters_native_helper() {
-        let result = consent_action(&BrowserConsentAction::default(), Instant::now(), || {
+        let result = consent_action(&BrowserConsentAction::default(), Instant::now(), |_| {
             panic!("expired action entered the native helper");
             #[allow(unreachable_code)]
             Ok(())
@@ -616,7 +479,7 @@ mod tests {
         runtime.block_on(async {
             let action = BrowserConsentAction::default();
             let deadline = Instant::now() + Duration::from_millis(100);
-            let mut consent = Box::pin(consent_action(&action, deadline, || {
+            let mut consent = Box::pin(consent_action(&action, deadline, |_| {
                 panic!("expired queued action entered the native helper");
                 #[allow(unreachable_code)]
                 Ok(())
@@ -645,7 +508,7 @@ mod tests {
         let completed = Arc::new(AtomicBool::new(false));
         let worker_completed = completed.clone();
         let deadline = Instant::now() + Duration::from_millis(100);
-        let result = consent_action(&BrowserConsentAction::default(), deadline, move || {
+        let result = consent_action(&BrowserConsentAction::default(), deadline, move |_| {
             std::thread::sleep(Duration::from_millis(120));
             worker_completed.store(true, Ordering::SeqCst);
             Ok(())
@@ -786,15 +649,9 @@ mod tests {
         nodes: &[AtspiNode],
         bounds: &[(usize, i32, i32, u32, u32)],
     ) -> Result<Option<(usize, usize)>, BrowserRefusalCode> {
-        Ok((
-            exact_allow_button(nodes, bounds).map_err(|error| error.code)?,
-            exact_cancel_button(nodes, bounds).map_err(|error| error.code)?,
-        ))
-        .map(|pair| match pair {
-            (Some(allow), Some(cancel)) => Some((allow, cancel)),
-            (None, None) => None,
-            other => panic!("allow and cancel disagreed on the prompt: {other:?}"),
-        })
+        exact_consent_actions(&prompt_tree(nodes), bounds)
+            .map(|r| r.map(|a| (a.allow, a.cancel)))
+            .map_err(|e| e.code)
     }
 
     #[test]

@@ -1172,8 +1172,7 @@ mod tests {
         fn isolated_browser_executable(&self) -> Result<String, BrowserRefusal> {
             match self.devtools {
                 Some(_) => Ok("sleep".into()),
-                None => Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
+                None => Err(BrowserRefusal::route_unavailable(
                     "mock has no isolated browser executable",
                 )),
             }

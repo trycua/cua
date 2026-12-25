@@ -126,7 +126,7 @@ unsafe fn process_integrity_rid(process: HANDLE) -> Option<u32> {
 /// `PostMessage` call still returns `TRUE` — the message is queued but the
 /// elevated target's message pump filters it out before delivery. The lower-
 /// integrity sender has no way to detect this from the return value, so
-/// without an explicit check upstream, `type_text` / `hotkey` / `click`
+/// without an explicit check upstream, `type_text` / `press_key` / `click`
 /// silently no-op against elevated apps.
 ///
 /// Returning a diagnostic string before the `PostMessage` call is the

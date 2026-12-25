@@ -60,7 +60,7 @@ fn finite_command_stops_cleanly_when_its_reader_closes() {
 }
 
 #[test]
-fn telemetry_wrapper_reports_the_broken_pipe_status_like_a_shell() {
+fn observed_command_reports_the_broken_pipe_status_like_a_shell() {
     let (status, stderr) = run_with_closed_stdout(false);
     assert_quiet(&stderr);
     assert_eq!(status.code(), Some(BROKEN_PIPE_EXIT_CODE), "{status:?}");

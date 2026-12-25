@@ -91,16 +91,28 @@ impl Buffer {
         })
     }
 
-    pub(super) fn paint(&self, rgba: &mut [u8]) -> Result<()> {
+    /// Write a `width` pixel wide block at `(x, y)`. A fresh memfd reads as
+    /// zeros, so every pixel outside the block stays transparent.
+    pub(super) fn paint_tile(&self, rgba: &mut [u8], x: u32, y: u32, width: u32) -> Result<()> {
+        let row = width as usize * 4;
         ensure!(
             self.format == Format::Argb8888
-                && rgba.len() == self.stride as usize * self.height as usize,
+                && row > 0
+                && rgba.len() % row == 0
+                && x + width <= self.width
+                && y as usize + rgba.len() / row <= self.height as usize,
             "overlay pixel format or dimensions changed"
         );
         for pixel in rgba.chunks_exact_mut(4) {
             pixel.swap(0, 2);
         }
-        self.file.write_all_at(rgba, 0)?;
+        let start = u64::from(y) * u64::from(self.stride) + u64::from(x) * 4;
+        for (line, at) in rgba
+            .chunks_exact(row)
+            .zip((start..).step_by(self.stride as usize))
+        {
+            self.file.write_all_at(line, at)?;
+        }
         Ok(())
     }
 }

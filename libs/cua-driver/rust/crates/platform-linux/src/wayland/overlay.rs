@@ -437,6 +437,17 @@ struct OutputLayout {
     height: u32,
 }
 
+impl OutputLayout {
+    fn frame(&self) -> ScreenFrame {
+        ScreenFrame::new(
+            f64::from(self.origin_x),
+            f64::from(self.origin_y),
+            f64::from(self.width),
+            f64::from(self.height),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SelectedOutput {
     id: u32,
@@ -477,16 +488,12 @@ impl OverlayState {
 }
 
 fn output_frame(state: &OverlayState) -> Option<ScreenFrame> {
-    ScreenFrame::union(state.outputs.iter().filter_map(|(&id, output)| {
-        output.layout(id).map(|layout| {
-            ScreenFrame::new(
-                f64::from(layout.origin_x),
-                f64::from(layout.origin_y),
-                f64::from(layout.width),
-                f64::from(layout.height),
-            )
-        })
-    }))
+    ScreenFrame::union(
+        state
+            .outputs
+            .iter()
+            .filter_map(|(&id, output)| output.layout(id).map(|layout| layout.frame())),
+    )
 }
 
 fn dbg(msg: &str) {
@@ -942,60 +949,18 @@ fn redraw(
     Ok(())
 }
 
-fn union_tile(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
-    [
-        a[0].min(b[0]),
-        a[1].min(b[1]),
-        a[2].max(b[2]),
-        a[3].max(b[3]),
-    ]
-}
-
-/// Output-local `[left, top, right, bottom]` holding every pixel `core` paints.
-fn cursor_tile(core: &RenderStateCore, layout: &OutputLayout) -> Option<[u32; 4]> {
-    const MARGIN: f64 = 64.0;
-    let (x, y) = core.pos;
-    if !core.is_revealed() || core.pinned_target_off_workspace || !x.is_finite() || !y.is_finite() {
-        return None;
-    }
-    let (ox, oy) = (f64::from(layout.origin_x), f64::from(layout.origin_y));
-    let (w, h) = (f64::from(layout.width), f64::from(layout.height));
-    let pad = f64::from(cursor_overlay::session_badge_extents().above);
-    let badge = cursor_overlay::session_badge_layout(core.session_badge_input(
-        ((x - ox) as f32, (y - oy) as f32),
-        1.0,
-        Some((w as f32, h as f32)),
-    ))
-    .map(|badge| {
-        let rect = badge.rect;
-        [
-            ox + f64::from(rect.left()) - pad,
-            oy + f64::from(rect.top()) - pad,
-            f64::from(rect.width()) + 2.0 * pad,
-            f64::from(rect.height()) + 2.0 * pad,
-        ]
-    });
-    let around = [x - MARGIN, y - MARGIN, 2.0 * MARGIN, 2.0 * MARGIN];
-    let [left, top, right, bottom] = [
-        Some(around),
-        badge,
-        core.theme_bounds(),
-        core.effect_bounds(),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|rect| rect.iter().all(|v| v.is_finite()))
-    .fold(
-        [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
-        |b, [x, y, w, h]| [b[0].min(x), b[1].min(y), b[2].max(x + w), b[3].max(y + h)],
-    );
-    let tile = [
-        (left - ox).floor().clamp(0.0, w) as u32,
-        (top - oy).floor().clamp(0.0, h) as u32,
-        (right - ox).ceil().clamp(0.0, w) as u32,
-        (bottom - oy).ceil().clamp(0.0, h) as u32,
-    ];
-    (tile[2] > tile[0] && tile[3] > tile[1]).then_some(tile)
+/// Global whole-pixel frame holding everything `cores` paint on `layout`.
+fn cursors_tile(
+    cores: &[(&CursorKey, &RenderStateCore)],
+    layout: &OutputLayout,
+) -> Option<ScreenFrame> {
+    let frame = layout.frame();
+    ScreenFrame::union(
+        cores
+            .iter()
+            .filter_map(|(_, core)| core.paint_bounds(frame, 1.0, true)),
+    )?
+    .round_out_within(frame)
 }
 
 fn redraw_output(
@@ -1023,23 +988,14 @@ fn redraw_output(
     // HashMap iteration is intentionally normalized by key so overlapping
     // named cursors composite deterministically from frame to frame.
     let cores = visible_cores_for_output(&render.cursors, layouts, target.id);
-    let tile = cores
-        .iter()
-        .filter_map(|(_, core)| cursor_tile(core, &layout))
-        .reduce(union_tile);
-    if let Some([left, top, right, bottom]) = tile {
-        let (tw, th) = (right - left, bottom - top);
+    if let Some(tile) = cursors_tile(&cores, &layout) {
+        let left = (tile.x - f64::from(layout.origin_x)) as u32;
+        let top = (tile.y - f64::from(layout.origin_y)) as u32;
+        let (tw, th) = (tile.width as u32, tile.height as u32);
         let mut pm = tiny_skia::Pixmap::new(tw, th)
             .ok_or_else(|| anyhow::anyhow!("cannot allocate {tw}x{th} overlay pixmap"))?;
         for (_, core) in cores {
-            cursor_overlay::paint_cursor(
-                &mut pm,
-                core,
-                f64::from(layout.origin_x) + f64::from(left),
-                f64::from(layout.origin_y) + f64::from(top),
-                None,
-                1.0,
-            );
+            cursor_overlay::paint_cursor(&mut pm, core, tile.x, tile.y, None, 1.0);
             painted_positions.push(core.pos);
         }
 
@@ -1477,33 +1433,138 @@ mod tests {
     }
 
     #[test]
-    fn a_cursor_tile_is_small_and_holds_every_painted_pixel() {
-        let layout = OutputLayout {
-            id: 3,
-            origin_x: -1920,
-            origin_y: 0,
-            width: 1920,
-            height: 1080,
+    fn a_cursor_tile_is_much_smaller_than_the_output() {
+        let layout = three_monitor_layout()[0];
+        let core = positioned_core();
+        let key = "session".to_owned();
+        let tile = cursors_tile(&[(&key, &core)], &layout).unwrap();
+        assert!(tile.width * tile.height < 1920.0 * 1080.0 / 10.0);
+    }
+
+    /// Painting at the tile's origin rounds sub-pixel coordinates apart from
+    /// the full-output paint, which moves an antialiased edge by at most one
+    /// of its 16 coverage samples.
+    const COVERAGE_SAMPLE: u8 = 17;
+
+    fn assert_tile_matches_full_output(
+        cores: &[(&CursorKey, &RenderStateCore)],
+        layout: &OutputLayout,
+    ) {
+        let paint = |frame: ScreenFrame| {
+            let mut pm = tiny_skia::Pixmap::new(frame.width as u32, frame.height as u32).unwrap();
+            for (_, core) in cores {
+                cursor_overlay::paint_cursor(&mut pm, core, frame.x, frame.y, None, 1.0);
+            }
+            pm
         };
-        for pos in [(-1000.0, 500.0), (-1919.0, 1.0), (-2.0, 1078.0)] {
-            let mut core = positioned_core();
-            core.pos = pos;
-            let [left, top, right, bottom] = cursor_tile(&core, &layout).unwrap();
-            assert!((right - left) * (bottom - top) < 1920 * 1080 / 10);
-            let mut screen = tiny_skia::Pixmap::new(1920, 1080).unwrap();
-            cursor_overlay::paint_cursor(&mut screen, &core, -1920.0, 0.0, None, 1.0);
-            let painted: Vec<(u32, u32)> = (0..1080)
-                .flat_map(|y| (0..1920).map(move |x| (x, y)))
-                .filter(|&(x, y)| screen.pixel(x, y).unwrap().alpha() > 0)
-                .collect();
-            assert!(!painted.is_empty(), "{pos:?}");
-            assert!(
-                painted
-                    .iter()
-                    .all(|(x, y)| (left..right).contains(x) && (top..bottom).contains(y)),
-                "{pos:?}"
-            );
+        let output = layout.frame();
+        let full = paint(output);
+        let tile = cursors_tile(cores, layout).map(|frame| {
+            let left = (frame.x - output.x) as u32;
+            let top = (frame.y - output.y) as u32;
+            (left, top, paint(frame))
+        });
+        let channels =
+            |p: tiny_skia::PremultipliedColorU8| [p.red(), p.green(), p.blue(), p.alpha()];
+        for (i, &pixel) in full.pixels().iter().enumerate() {
+            let (x, y) = (i as u32 % layout.width, i as u32 / layout.width);
+            let in_tile = tile.as_ref().and_then(|(left, top, pm)| {
+                let (x, y) = (x.checked_sub(*left)?, y.checked_sub(*top)?);
+                (x < pm.width()).then(|| pm.pixel(x, y))?
+            });
+            match in_tile {
+                Some(tile_pixel) => assert!(
+                    channels(tile_pixel)
+                        .into_iter()
+                        .zip(channels(pixel))
+                        .all(|(a, b)| a.abs_diff(b) <= COVERAGE_SAMPLE),
+                    "pixel ({x}, {y}): {tile_pixel:?} vs {pixel:?}"
+                ),
+                None => assert_eq!(pixel.alpha(), 0, "pixel ({x}, {y}) outside the tile"),
+            }
         }
+    }
+
+    #[test]
+    fn a_cursor_tile_holds_every_pixel_of_the_full_output_paint() {
+        let layouts = [(1, -400), (2, 0)].map(|(id, origin_x)| OutputLayout {
+            id,
+            origin_x,
+            origin_y: -100,
+            width: 400,
+            height: 300,
+        });
+        type Move = ((f64, f64), (f64, f64));
+        let scenes: [&[Move]; 5] = [
+            &[((-200.0, 50.0), (-397.0, 196.0))],
+            &[((-397.0, -97.0), (-3.0, 196.0))],
+            &[((200.0, 50.0), (6.0, 50.0))],
+            &[((-200.0, 50.0), (-6.0, -96.0))],
+            &[
+                ((-370.0, -70.0), (-220.0, 30.0)),
+                ((-30.0, 170.0), (-180.0, 60.0)),
+            ],
+        ];
+        let (mut badges, mut effects, mut magnets, mut spills, mut pairs) = (0, 0, 0, 0, 0);
+        for moves in scenes {
+            let mut cores = CursorMap::default();
+            for (i, &(from, (x, y))) in moves.iter().enumerate() {
+                let mut core = positioned_core();
+                core.pos = from;
+                core.options_override = Some(cursor_overlay::CursorOptions::ALL_ON);
+                core.badge_mode_override = Some(cursor_overlay::BadgeMode::Verbose);
+                core.motion.style = cursor_overlay::MotionStyle::Magnetic;
+                core.motion.effects = cursor_overlay::MotionEffects {
+                    trail: Some(true),
+                    glow: Some(true),
+                    magnet: Some(true),
+                    ripple: Some(true),
+                    squish: Some(true),
+                };
+                for cmd in [
+                    OverlayCommand::SetSessionLabel("a session with a long name".to_owned()),
+                    OverlayCommand::MoveTo {
+                        x,
+                        y,
+                        end_heading_radians: 0.0,
+                        target: Some([x - 20.0, y - 10.0, 40.0, 20.0]),
+                    },
+                ] {
+                    core.apply_command_base(cmd, false, false);
+                }
+                cores.insert(format!("session-{i}"), core);
+            }
+            for step in 0..80 {
+                for (core, &(_, (x, y))) in cores.values_mut().zip(moves) {
+                    if step == 50 {
+                        core.apply_command_base(OverlayCommand::ClickPulse { x, y }, false, false);
+                    }
+                    core.tick_motion(1.0 / 60.0);
+                }
+                if step % 5 != 1 {
+                    continue;
+                }
+                for layout in &layouts {
+                    let visible = visible_cores_for_output(&cores, &layouts, layout.id);
+                    pairs += usize::from(visible.len() == 2);
+                    for (_, core) in &visible {
+                        badges += usize::from(core.session_badge_is_visible());
+                        effects += usize::from(core.effect_bounds().is_some());
+                        magnets += usize::from(core.trajectory.as_ref().is_some_and(|traj| {
+                            traj.snap_t
+                                .is_some_and(|snap| (0.0..0.7).contains(&(core.motion_t - snap)))
+                        }));
+                        spills += usize::from(!output_contains(layout, core.pos.0, core.pos.1));
+                    }
+                    assert_tile_matches_full_output(&visible, layout);
+                }
+            }
+        }
+        assert!(badges > 0, "no frame showed the session badge");
+        assert!(effects > 0, "no frame played a motion effect");
+        assert!(magnets > 0, "no frame played the magnet effect");
+        assert!(spills > 0, "no effect spilled onto the neighbouring output");
+        assert!(pairs > 0, "no tile held two cursors");
     }
 
     #[test]

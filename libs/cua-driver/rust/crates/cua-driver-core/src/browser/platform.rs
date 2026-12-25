@@ -144,7 +144,7 @@ pub enum BrowserEngineFamily {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserProduct {
     GoogleChrome,
@@ -160,6 +160,57 @@ pub enum BrowserProduct {
     Firefox,
     Safari,
     Other,
+}
+
+impl BrowserProduct {
+    const GRANTABLE_CLI_LIST: &'static str =
+        "chrome, chromium, edge, brave, arc, helium, vivaldi, opera, dia";
+
+    /// Parse a CLI browser name for scoped existing-profile grants.
+    /// Accepts the 9 standalone Chromium products and rejects unknown or
+    /// non-Chromium products (such as Firefox, Safari, and Electron).
+    pub fn from_cli_name(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("browser name cannot be empty".to_owned());
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "chrome" | "google_chrome" | "google-chrome" => Ok(Self::GoogleChrome),
+            "chromium" => Ok(Self::Chromium),
+            "edge" | "microsoft_edge" | "microsoft-edge" => Ok(Self::MicrosoftEdge),
+            "brave" => Ok(Self::Brave),
+            "arc" => Ok(Self::Arc),
+            "helium" => Ok(Self::Helium),
+            "vivaldi" => Ok(Self::Vivaldi),
+            "opera" => Ok(Self::Opera),
+            "dia" => Ok(Self::Dia),
+            "firefox" | "safari" | "electron" => Err(format!(
+                "browser '{trimmed}' does not support existing-profile grants; supported browsers: {}",
+                Self::GRANTABLE_CLI_LIST
+            )),
+            _ => Err(format!(
+                "unknown browser '{trimmed}'; expected one of: {}",
+                Self::GRANTABLE_CLI_LIST
+            )),
+        }
+    }
+
+    /// Canonical CLI name for the 9 standalone Chromium products that support
+    /// scoped existing-profile grants, or `None` for non-grantable products.
+    pub const fn cli_name(&self) -> Option<&'static str> {
+        match self {
+            Self::GoogleChrome => Some("chrome"),
+            Self::Chromium => Some("chromium"),
+            Self::MicrosoftEdge => Some("edge"),
+            Self::Brave => Some("brave"),
+            Self::Arc => Some("arc"),
+            Self::Helium => Some("helium"),
+            Self::Vivaldi => Some("vivaldi"),
+            Self::Opera => Some("opera"),
+            Self::Dia => Some("dia"),
+            Self::Electron | Self::Firefox | Self::Safari | Self::Other => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,5 +415,39 @@ mod tests {
         assert!(!known.matches(&process(Some(2), "/opt/chrome")));
         assert!(!known.matches(&process(None, "/opt/chrome")));
         assert!(!known.matches(&process(Some(1), "/opt/other")));
+    }
+
+    #[test]
+    fn browser_product_cli_names_cover_standalone_chromium_only() {
+        use BrowserProduct::*;
+        for (raw, expected, canonical) in [
+            ("chrome", GoogleChrome, "chrome"),
+            ("google_chrome", GoogleChrome, "chrome"),
+            ("Google-Chrome", GoogleChrome, "chrome"),
+            ("chromium", Chromium, "chromium"),
+            ("edge", MicrosoftEdge, "edge"),
+            ("microsoft_edge", MicrosoftEdge, "edge"),
+            ("microsoft-edge", MicrosoftEdge, "edge"),
+            ("brave", Brave, "brave"),
+            ("arc", Arc, "arc"),
+            ("helium", Helium, "helium"),
+            ("vivaldi", Vivaldi, "vivaldi"),
+            ("opera", Opera, "opera"),
+            ("dia", Dia, "dia"),
+        ] {
+            let parsed = BrowserProduct::from_cli_name(raw).expect(raw);
+            assert_eq!(parsed, expected, "{raw}");
+            assert_eq!(parsed.cli_name(), Some(canonical), "{raw}");
+            assert_eq!(BrowserProduct::from_cli_name(canonical), Ok(expected));
+        }
+        for rejected in ["", "   ", "firefox", "safari", "electron", "unknown", "all"] {
+            assert!(
+                BrowserProduct::from_cli_name(rejected).is_err(),
+                "{rejected}"
+            );
+        }
+        for non_grantable in [Electron, Firefox, Safari, Other] {
+            assert_eq!(non_grantable.cli_name(), None);
+        }
     }
 }

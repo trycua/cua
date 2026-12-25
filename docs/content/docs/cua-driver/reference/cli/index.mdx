@@ -36,7 +36,11 @@ Serve MCP and call tools from the shell; run the daemon; grant permissions and d
 | <span id="cua-driver-status"></span>[`cua-driver status`](/cua-driver/reference/cli/serve-and-configure#cua-driver-status) | Report whether a Cua Driver daemon is running. |
 | <span id="cua-driver-sessions"></span>[`cua-driver sessions`](/cua-driver/reference/cli/serve-and-configure#cua-driver-sessions) | List content-free lifecycle summaries for sessions owned by the daemon runtime. |
 | <span id="cua-driver-sessions-list"></span>[`cua-driver sessions list`](/cua-driver/reference/cli/serve-and-configure#cua-driver-sessions-list) | List live sessions. |
-| <span id="cua-driver-revoke"></span>[`cua-driver revoke`](/cua-driver/reference/cli/serve-and-configure#cua-driver-revoke) | Revoke one or all live authorization/session scopes. |
+| <span id="cua-driver-grant"></span>[`cua-driver grant`](/cua-driver/reference/cli/serve-and-configure#cua-driver-grant) | Manage live, in-memory runtime grants on a running daemon without restarting. |
+| <span id="cua-driver-grant-existing-profile"></span>[`cua-driver grant existing-profile`](/cua-driver/reference/cli/serve-and-configure#cua-driver-grant-existing-profile) | Grant attachment to existing logged-in Chromium browser profiles without restarting the daemon. |
+| <span id="cua-driver-grant-status"></span>[`cua-driver grant status`](/cua-driver/reference/cli/serve-and-configure#cua-driver-grant-status) | Show active startup and live grants on the running daemon. |
+| <span id="cua-driver-grant-revoke"></span>[`cua-driver grant revoke`](/cua-driver/reference/cli/serve-and-configure#cua-driver-grant-revoke) | Immediately revoke an active grant (and close grant-backed browser connections). |
+| <span id="cua-driver-revoke"></span>[`cua-driver revoke`](/cua-driver/reference/cli/serve-and-configure#cua-driver-revoke) | Revoke one session, one active grant, or every live authorization scope. |
 | <span id="cua-driver-autostart"></span>[`cua-driver autostart`](/cua-driver/reference/cli/serve-and-configure#cua-driver-autostart) | Manage platform-native daemon autostart. |
 | <span id="cua-driver-autostart-enable"></span>[`cua-driver autostart enable`](/cua-driver/reference/cli/serve-and-configure#cua-driver-autostart-enable) | Register the autostart entry. |
 | <span id="cua-driver-autostart-disable"></span>[`cua-driver autostart disable`](/cua-driver/reference/cli/serve-and-configure#cua-driver-autostart-disable) | Remove the autostart entry. |
@@ -123,4 +127,4 @@ The agent skill pack, signed extensions, perception and trajectory recording. [R
 | `0` | Success. |
 | `1` | Failure: the daemon is not running or is incompatible, a tool call returned an error, or the operation failed. `call` and direct tool invocations exit with the daemon's result code (1 on a tool error); `update --apply` passes through the installer's status. |
 | `2` | Invalid input: tool arguments that are not valid JSON, an unknown `mcp-config` client, or an `update --apply` refused on a local development install. |
-| `64` | Usage error: an unknown or missing subcommand or argument, or conflicting flags (for example `revoke` without exactly one of `--session` or `--all`, or an authorization flag passed to `mcp`). |
+| `64` | Usage error: an unknown or missing subcommand or argument, or conflicting flags (for example `revoke` without exactly one of `--session`, `--grant`, or `--all`, or an authorization flag passed to `mcp`). |

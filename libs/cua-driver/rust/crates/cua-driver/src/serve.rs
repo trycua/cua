@@ -52,6 +52,459 @@ struct TrustedConnectionSession {
 type TrustedResumeRegistry =
     std::sync::Arc<tokio::sync::Mutex<HashMap<String, TrustedResumeRecord>>>;
 
+const GRANT_CHALLENGE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_PENDING_GRANT_CHALLENGES: usize = 16;
+const GRANT_CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+const GRANT_CODE_LEN: usize = 8;
+#[cfg(all(target_os = "macos", not(test)))]
+const LOCAL_AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantChallengeArgs {
+    grant: String,
+    #[serde(default)]
+    browsers: Option<Vec<String>>,
+    #[serde(default)]
+    ttl: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantAuthorizationArgs {
+    grant: String,
+    #[serde(default)]
+    browsers: Option<Vec<String>>,
+    #[serde(default)]
+    ttl: Option<String>,
+    #[serde(default)]
+    challenge_id: Option<String>,
+    #[serde(default)]
+    confirmation_code: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum GrantChallengeKind {
+    #[cfg(target_os = "macos")]
+    LocalAuthentication,
+    TtyCode(String),
+}
+
+#[derive(Debug, Clone)]
+struct PendingGrantChallenge {
+    grant: &'static str,
+    scope: cua_driver_core::authorization::GrantScope,
+    ttl: Option<std::time::Duration>,
+    kind: GrantChallengeKind,
+    expires_at: std::time::Instant,
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestLocalAuthMode {
+    Unavailable,
+    CheckDenied,
+    Approve,
+    Deny,
+    EvaluateUnavailable,
+}
+
+struct GrantCoordinatorInner {
+    challenges: tokio::sync::Mutex<HashMap<String, PendingGrantChallenge>>,
+    confirm_lock: tokio::sync::Mutex<()>,
+    #[cfg(all(test, target_os = "macos"))]
+    test_local_auth: TestLocalAuthMode,
+}
+
+#[derive(Clone)]
+struct GrantCoordinator(std::sync::Arc<GrantCoordinatorInner>);
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
+    use ring::rand::{SecureRandom as _, SystemRandom};
+    let mut bytes = [0_u8; N];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "failed to gather random bytes for grant challenge".to_owned())?;
+    Ok(bytes)
+}
+
+fn new_grant_challenge_id() -> Result<String, String> {
+    let bytes = random_bytes::<16>()?;
+    let mut out = String::with_capacity(3 + bytes.len() * 2);
+    out.push_str("gc-");
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
+fn new_grant_confirmation_code() -> Result<String, String> {
+    // 32-char alphabet divides 256 evenly (no modulo bias).
+    let bytes = random_bytes::<GRANT_CODE_LEN>()?;
+    Ok(bytes
+        .into_iter()
+        .map(|byte| GRANT_CODE_ALPHABET[(byte as usize) % GRANT_CODE_ALPHABET.len()] as char)
+        .collect())
+}
+
+fn confirmation_codes_match(expected: &str, supplied: &str) -> bool {
+    let left = expected.as_bytes();
+    let normalized = supplied.trim().to_ascii_uppercase();
+    let right = normalized.as_bytes();
+    let mut difference = left.len() ^ right.len();
+    let width = left.len().max(right.len());
+    for index in 0..width {
+        let a = left.get(index).copied().unwrap_or_default();
+        let b = right.get(index).copied().unwrap_or_default();
+        difference |= usize::from(std::hint::black_box(a ^ b));
+    }
+    difference == 0
+}
+
+fn check_grant_ipc_allowed(
+    mode: Result<cua_driver_core::authorization::PermissionMode, String>,
+    embedded: bool,
+    trusted_host_connection: bool,
+    fresh: bool,
+) -> Result<(), DaemonResponse> {
+    if !fresh {
+        return Err(DaemonResponse::err(
+            "live grant management requires a fresh daemon connection without an active session",
+            77,
+        ));
+    }
+    if embedded && !trusted_host_connection {
+        return Err(DaemonResponse::err(
+            "live grant management in embedded mode requires the authenticated host connection",
+            77,
+        ));
+    }
+    match mode {
+        Ok(cua_driver_core::authorization::PermissionMode::Standard) => Ok(()),
+        Ok(other) => Err(DaemonResponse::err(
+            format!(
+                "live grant management is allowed only in standard permission mode (current mode: {})",
+                other.as_str()
+            ),
+            77,
+        )),
+        Err(error) => Err(DaemonResponse::err(
+            format!("permission mode is unavailable: {error}"),
+            77,
+        )),
+    }
+}
+
+fn parse_grant_target(
+    grant: &str,
+    browsers: Option<&[String]>,
+    ttl: Option<&str>,
+) -> Result<
+    (
+        &'static str,
+        cua_driver_core::authorization::GrantScope,
+        Option<std::time::Duration>,
+    ),
+    String,
+> {
+    let canonical = cua_driver_core::authorization::normalize_launch_grant(grant)?;
+    let scope = crate::grant::parse_grant_scope(browsers)?;
+    let ttl = ttl
+        .map(cua_driver_core::authorization::parse_grant_ttl)
+        .transpose()?;
+    Ok((canonical, scope, ttl))
+}
+
+impl GrantCoordinator {
+    fn new() -> Self {
+        Self(std::sync::Arc::new(GrantCoordinatorInner {
+            challenges: tokio::sync::Mutex::new(HashMap::new()),
+            confirm_lock: tokio::sync::Mutex::new(()),
+            #[cfg(all(test, target_os = "macos"))]
+            test_local_auth: TestLocalAuthMode::Unavailable,
+        }))
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    fn with_test_local_auth(mode: TestLocalAuthMode) -> Self {
+        Self(std::sync::Arc::new(GrantCoordinatorInner {
+            challenges: tokio::sync::Mutex::new(HashMap::new()),
+            confirm_lock: tokio::sync::Mutex::new(()),
+            test_local_auth: mode,
+        }))
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn can_use_local_auth(&self) -> platform_macos::grant_prompt::LocalAuthAvailability {
+        use platform_macos::grant_prompt::LocalAuthAvailability;
+        #[cfg(test)]
+        {
+            match self.0.test_local_auth {
+                TestLocalAuthMode::Unavailable => {
+                    LocalAuthAvailability::Unavailable("test local auth disabled".to_owned())
+                }
+                TestLocalAuthMode::CheckDenied => {
+                    LocalAuthAvailability::Denied("biometry locked out".to_owned())
+                }
+                TestLocalAuthMode::Approve
+                | TestLocalAuthMode::Deny
+                | TestLocalAuthMode::EvaluateUnavailable => LocalAuthAvailability::Available,
+            }
+        }
+        #[cfg(not(test))]
+        {
+            match tokio::task::spawn_blocking(platform_macos::grant_prompt::can_authenticate).await
+            {
+                Ok(availability) => availability,
+                Err(error) => {
+                    LocalAuthAvailability::Denied(format!("local auth check task failed: {error}"))
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn run_local_auth(
+        &self,
+        reason: String,
+    ) -> platform_macos::grant_prompt::LocalAuthOutcome {
+        use platform_macos::grant_prompt::LocalAuthOutcome;
+        #[cfg(test)]
+        {
+            let _ = reason;
+            match self.0.test_local_auth {
+                TestLocalAuthMode::Approve => LocalAuthOutcome::Approved,
+                TestLocalAuthMode::Deny | TestLocalAuthMode::CheckDenied => {
+                    LocalAuthOutcome::Denied("user declined".to_owned())
+                }
+                TestLocalAuthMode::Unavailable | TestLocalAuthMode::EvaluateUnavailable => {
+                    LocalAuthOutcome::Unavailable("not interactive".to_owned())
+                }
+            }
+        }
+        #[cfg(not(test))]
+        {
+            match tokio::task::spawn_blocking(move || {
+                platform_macos::grant_prompt::evaluate(&reason, LOCAL_AUTH_TIMEOUT)
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => LocalAuthOutcome::Denied(format!("local auth task failed: {error}")),
+            }
+        }
+    }
+
+    async fn insert_challenge(
+        &self,
+        challenge: PendingGrantChallenge,
+    ) -> Result<String, DaemonResponse> {
+        let now = std::time::Instant::now();
+        let id = new_grant_challenge_id().map_err(|error| DaemonResponse::err(error, 70))?;
+        let mut challenges = self.0.challenges.lock().await;
+        challenges.retain(|_, candidate| candidate.expires_at > now);
+        if challenges.len() >= MAX_PENDING_GRANT_CHALLENGES {
+            return Err(DaemonResponse::err(
+                "too many pending grant confirmation challenges; try again shortly",
+                75,
+            ));
+        }
+        challenges.insert(id.clone(), challenge);
+        Ok(id)
+    }
+
+    async fn take_challenge(&self, id: &str) -> Result<PendingGrantChallenge, DaemonResponse> {
+        // Remove before validation so every presented challenge is single use,
+        // including expired, replayed, or scope-mismatched attempts.
+        let now = std::time::Instant::now();
+        let challenge = {
+            let mut challenges = self.0.challenges.lock().await;
+            let entry = challenges.remove(id);
+            challenges.retain(|_, candidate| candidate.expires_at > now);
+            entry
+        }
+        .ok_or_else(|| {
+            DaemonResponse::err(
+                "grant confirmation challenge is missing, expired, or already used",
+                77,
+            )
+        })?;
+        if now >= challenge.expires_at {
+            return Err(DaemonResponse::err(
+                "grant confirmation challenge expired",
+                77,
+            ));
+        }
+        Ok(challenge)
+    }
+
+    async fn issue_tty_challenge(
+        &self,
+        grant: &'static str,
+        scope: cua_driver_core::authorization::GrantScope,
+        ttl: Option<std::time::Duration>,
+    ) -> Result<(String, String), DaemonResponse> {
+        let code = new_grant_confirmation_code().map_err(|error| DaemonResponse::err(error, 70))?;
+        let challenge = PendingGrantChallenge {
+            grant,
+            scope,
+            ttl,
+            kind: GrantChallengeKind::TtyCode(code.clone()),
+            expires_at: std::time::Instant::now() + GRANT_CHALLENGE_TTL,
+        };
+        let id = self.insert_challenge(challenge).await?;
+        Ok((id, code))
+    }
+
+    async fn handle_challenge(&self, args: Option<serde_json::Value>) -> DaemonResponse {
+        let parsed: GrantChallengeArgs =
+            match serde_json::from_value(args.unwrap_or_else(|| serde_json::json!({}))) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    return DaemonResponse::err(
+                        format!("invalid grant_challenge request: {error}"),
+                        64,
+                    );
+                }
+            };
+        let (grant, scope, ttl) = match parse_grant_target(
+            &parsed.grant,
+            parsed.browsers.as_deref(),
+            parsed.ttl.as_deref(),
+        ) {
+            Ok(target) => target,
+            Err(error) => return DaemonResponse::err(error, 64),
+        };
+        if self.0.confirm_lock.try_lock().is_err() {
+            return DaemonResponse::err("another grant confirmation is already in progress", 75);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            match self.can_use_local_auth().await {
+                platform_macos::grant_prompt::LocalAuthAvailability::Available => {
+                    let challenge = PendingGrantChallenge {
+                        grant,
+                        scope: scope.clone(),
+                        ttl,
+                        kind: GrantChallengeKind::LocalAuthentication,
+                        expires_at: std::time::Instant::now() + GRANT_CHALLENGE_TTL,
+                    };
+                    return match self.insert_challenge(challenge).await {
+                        Ok(challenge_id) => DaemonResponse::ok(serde_json::json!({
+                            "method": "local_authentication",
+                            "challenge_id": challenge_id,
+                            "expires_in_seconds": GRANT_CHALLENGE_TTL.as_secs(),
+                            "scope": crate::grant::format_scope(&scope),
+                            "ttl_seconds": ttl.map(|d| d.as_secs()),
+                        })),
+                        Err(resp) => resp,
+                    };
+                }
+                platform_macos::grant_prompt::LocalAuthAvailability::Denied(reason) => {
+                    return DaemonResponse::err(format!("grant confirmation denied: {reason}"), 77);
+                }
+                platform_macos::grant_prompt::LocalAuthAvailability::Unavailable(_) => {}
+            }
+        }
+
+        match self.issue_tty_challenge(grant, scope.clone(), ttl).await {
+            Ok((challenge_id, code)) => DaemonResponse::ok(serde_json::json!({
+                "method": "tty_code",
+                "challenge_id": challenge_id,
+                "code": code,
+                "expires_in_seconds": GRANT_CHALLENGE_TTL.as_secs(),
+                "scope": crate::grant::format_scope(&scope),
+                "ttl_seconds": ttl.map(|d| d.as_secs()),
+            })),
+            Err(resp) => resp,
+        }
+    }
+
+    async fn handle_authorize(&self, args: Option<serde_json::Value>) -> DaemonResponse {
+        let parsed: GrantAuthorizationArgs =
+            match serde_json::from_value(args.unwrap_or_else(|| serde_json::json!({}))) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    return DaemonResponse::err(
+                        format!("invalid grant_authorization request: {error}"),
+                        64,
+                    );
+                }
+            };
+        let (grant, scope, ttl) = match parse_grant_target(
+            &parsed.grant,
+            parsed.browsers.as_deref(),
+            parsed.ttl.as_deref(),
+        ) {
+            Ok(target) => target,
+            Err(error) => return DaemonResponse::err(error, 64),
+        };
+        let Some(challenge_id) = parsed.challenge_id.as_deref().filter(|id| !id.is_empty()) else {
+            return DaemonResponse::err("grant confirmation challenge is required", 77);
+        };
+        let Ok(_confirm_guard) = self.0.confirm_lock.try_lock() else {
+            return DaemonResponse::err("another grant confirmation is already in progress", 75);
+        };
+        let challenge = match self.take_challenge(challenge_id).await {
+            Ok(challenge) => challenge,
+            Err(resp) => return resp,
+        };
+        if challenge.grant != grant || challenge.scope != scope || challenge.ttl != ttl {
+            return DaemonResponse::err(
+                "grant confirmation challenge does not match requested grant, scope, or TTL",
+                77,
+            );
+        }
+
+        match challenge.kind {
+            #[cfg(target_os = "macos")]
+            GrantChallengeKind::LocalAuthentication => {
+                let reason = crate::grant::format_local_auth_reason(grant, &scope, ttl);
+                match self.run_local_auth(reason).await {
+                    platform_macos::grant_prompt::LocalAuthOutcome::Approved => {}
+                    platform_macos::grant_prompt::LocalAuthOutcome::Denied(reason) => {
+                        return DaemonResponse::err(
+                            format!("grant confirmation denied: {reason}"),
+                            77,
+                        );
+                    }
+                    platform_macos::grant_prompt::LocalAuthOutcome::Unavailable(reason) => {
+                        return match self.issue_tty_challenge(grant, scope.clone(), ttl).await {
+                            Ok((next_id, code)) => DaemonResponse::ok(serde_json::json!({
+                                "status": "challenge_required",
+                                "method": "tty_code",
+                                "challenge_id": next_id,
+                                "code": code,
+                                "expires_in_seconds": GRANT_CHALLENGE_TTL.as_secs(),
+                                "reason": reason,
+                            })),
+                            Err(resp) => resp,
+                        };
+                    }
+                }
+            }
+            GrantChallengeKind::TtyCode(expected_code) => {
+                let Some(supplied) = parsed.confirmation_code.as_deref() else {
+                    return DaemonResponse::err("grant confirmation code is required", 77);
+                };
+                if !confirmation_codes_match(&expected_code, supplied) {
+                    return DaemonResponse::err("grant confirmation code did not match", 77);
+                }
+            }
+        }
+
+        match cua_driver_core::authorization::grant_live_authorization(grant, scope, ttl) {
+            Ok(status) => DaemonResponse::ok(serde_json::json!({
+                "status": "granted",
+                "grant": status,
+            })),
+            Err(error) => DaemonResponse::err(error, 64),
+        }
+    }
+}
+
 fn new_resume_credential() -> String {
     format!("resume-{}", uuid::Uuid::new_v4())
 }
@@ -825,6 +1278,7 @@ async fn authenticated_connection(
     trusted_host_connection: bool,
     shutdown: Shutdown,
     trusted_resume_registry: TrustedResumeRegistry,
+    grant_coordinator: GrantCoordinator,
 ) {
     use tokio::io::{AsyncWriteExt, BufReader};
     async fn reply(
@@ -918,6 +1372,28 @@ async fn authenticated_connection(
             "authorization_status" => {
                 DaemonResponse::ok(service_authorization_status(trusted_host_connection))
             }
+            "grant_challenge" => {
+                match check_grant_ipc_allowed(
+                    cua_driver_core::authorization::configured_permission_mode(),
+                    cua_driver_core::embedded_mode(),
+                    trusted_host_connection,
+                    fresh,
+                ) {
+                    Ok(()) => grant_coordinator.handle_challenge(req.args).await,
+                    Err(resp) => resp,
+                }
+            }
+            "grant_authorization" => {
+                match check_grant_ipc_allowed(
+                    cua_driver_core::authorization::configured_permission_mode(),
+                    cua_driver_core::embedded_mode(),
+                    trusted_host_connection,
+                    fresh,
+                ) {
+                    Ok(()) => grant_coordinator.handle_authorize(req.args).await,
+                    Err(resp) => resp,
+                }
+            }
             "revoke_authorization" => {
                 let args = req.args.as_ref().unwrap_or(&serde_json::Value::Null);
                 let all = args
@@ -928,22 +1404,72 @@ async fn authenticated_connection(
                     .get("session")
                     .and_then(serde_json::Value::as_str)
                     .filter(|value| !value.is_empty());
-                let result: Result<serde_json::Value, String> = if all && session.is_none() {
-                    let count = reg.revoke_all_sessions().await;
-                    Ok(serde_json::json!({"revoked": count, "scope": "all"}))
-                } else if !all {
-                    match session {
-                        Some(session) => reg
-                            .end_session(session)
-                            .await
-                            .map(|()| serde_json::json!({"revoked": 1, "scope": "session"})),
-                        None => Err("revoke_authorization requires session or all=true".to_owned()),
-                    }
-                } else {
+                let grant = args
+                    .get("grant")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty());
+                let has_browsers = args
+                    .get("browsers")
+                    .is_some_and(|value| !value.is_null());
+                let selected = usize::from(all)
+                    + usize::from(session.is_some())
+                    + usize::from(grant.is_some());
+                let result: Result<serde_json::Value, String> = if selected != 1 {
                     Err(
-                        "revoke_authorization accepts exactly one of session or all=true"
+                        "revoke_authorization requires exactly one of session, grant, or all=true"
                             .to_owned(),
                     )
+                } else if all {
+                    if has_browsers {
+                        Err("revoke_authorization does not accept browsers with all=true".to_owned())
+                    } else {
+                        let count = reg.revoke_all_sessions().await;
+                        let revoked_grants = cua_driver_core::authorization::revoke_all_grants();
+                        Ok(serde_json::json!({
+                            "revoked": count,
+                            "revoked_grants": revoked_grants,
+                            "scope": "all",
+                        }))
+                    }
+                } else if let Some(session) = session {
+                    if has_browsers {
+                        Err("revoke_authorization does not accept browsers with session".to_owned())
+                    } else {
+                        reg.end_session(session)
+                            .await
+                            .map(|()| serde_json::json!({"revoked": 1, "scope": "session"}))
+                    }
+                } else {
+                    let grant = grant.expect("selected == 1 and neither all nor session");
+                    let browsers_vec: Result<Option<Vec<String>>, String> = match args.get("browsers") {
+                        None | Some(serde_json::Value::Null) => Ok(None),
+                        Some(serde_json::Value::Array(items)) => items
+                            .iter()
+                            .map(|item| {
+                                item.as_str()
+                                    .map(str::to_owned)
+                                    .ok_or_else(|| "browsers entries must be strings".to_owned())
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                            .map(Some),
+                        Some(_) => Err("browsers must be an array of browser names".to_owned()),
+                    };
+                    browsers_vec.and_then(|raw_browsers| {
+                        let canonical =
+                            cua_driver_core::authorization::normalize_launch_grant(grant)?;
+                        let products =
+                            crate::grant::parse_revoke_browsers(raw_browsers.as_deref())?;
+                        let revoked = cua_driver_core::authorization::revoke_grant(
+                            canonical,
+                            products.as_ref(),
+                        )?;
+                        Ok(serde_json::json!({
+                            "revoked": revoked,
+                            "grant": canonical,
+                            "scope": if products.is_some() { "products" } else { "grant" },
+                            "active_grants": cua_driver_core::authorization::active_grants(),
+                        }))
+                    })
                 };
                 match result {
                     Ok(value) => DaemonResponse::ok(value),
@@ -1141,6 +1667,7 @@ async fn serve_claimed_socket(
     let shutdown_tx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(shutdown_tx)));
     let trusted_resume_registry: TrustedResumeRegistry =
         std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let grant_coordinator = GrantCoordinator::new();
     let mut connection_tasks = tokio::task::JoinSet::new();
     let parent_liveness = async {
         if cua_driver_core::parent_liveness_stdin_enabled() {
@@ -1208,6 +1735,7 @@ async fn serve_claimed_socket(
                 connection_tasks.spawn(authenticated_connection(
                     reader, writer, sdk.clone(), trusted_host_connection,
                     shutdown_tx.clone(), trusted_resume_registry.clone(),
+                    grant_coordinator.clone(),
                 ));
             }
             _ = &mut shutdown_rx => {
@@ -1361,6 +1889,7 @@ async fn serve_claimed_socket(
     let shutdown_tx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(shutdown_tx)));
     let trusted_resume_registry: TrustedResumeRegistry =
         std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let grant_coordinator = GrantCoordinator::new();
     let mut connection_tasks = tokio::task::JoinSet::new();
     let parent_liveness = async {
         if cua_driver_core::parent_liveness_stdin_enabled() {
@@ -1498,6 +2027,7 @@ async fn serve_claimed_socket(
                 connection_tasks.spawn(authenticated_connection(
                     reader, writer, sdk.clone(), trusted_host_connection,
                     shutdown_tx.clone(), trusted_resume_registry.clone(),
+                    grant_coordinator.clone(),
                 ));
             }
             _ = &mut shutdown_rx => {
@@ -2167,6 +2697,12 @@ pub fn run_status_cmd(socket_path: &str, pid_file_path: Option<&str>) {
                         .as_str()
                         .unwrap_or("unavailable")
                 );
+                let grant_lines = crate::grant::format_grants_for_status(&status);
+                if grant_lines.is_empty() {
+                    println!("  active grants: none");
+                } else {
+                    println!("  active grants: {}", grant_lines.join("; "));
+                }
                 println!(
                     "  capability manifest: configured={}, approved_at_startup={}, valid={}",
                     status["capability_manifest_configured"]
@@ -2315,9 +2851,21 @@ pub fn run_sessions_list_cmd(socket_path: &str, json: bool) {
     }
 }
 
-/// Revoke one authorization/session scope or every live scope. This local
-/// control is intentionally deny-only and never accepts a grant token.
-pub fn run_revoke_cmd(socket_path: &str, session: Option<&str>, all: bool) {
+/// Revoke one authorization/session scope, one runtime grant, or every live
+/// scope and grant. This local control is intentionally deny-only and never
+/// accepts a grant token.
+pub fn run_revoke_cmd(
+    socket_path: &str,
+    session: Option<&str>,
+    all: bool,
+    grant: Option<&str>,
+    browsers: &[String],
+    json_out: bool,
+) {
+    if let Some(grant) = grant {
+        crate::grant::run_revoke_grant(socket_path, grant, browsers, json_out);
+        return;
+    }
     let request = DaemonRequest {
         method: "revoke_authorization".to_owned(),
         name: None,
@@ -2333,10 +2881,20 @@ pub fn run_revoke_cmd(socket_path: &str, session: Option<&str>, all: bool) {
     match send_request(socket_path, &request) {
         Ok(response) if response.ok => {
             let result = response.result.unwrap_or_default();
-            println!(
-                "Revoked {} authorization scope(s).",
-                result["revoked"].as_u64().unwrap_or(0)
-            );
+            if json_out {
+                println!("{}", serde_json::to_string(&result).unwrap());
+                return;
+            }
+            let revoked = result["revoked"].as_u64().unwrap_or(0);
+            if let Some(revoked_grants) = result["revoked_grants"].as_u64() {
+                if revoked_grants > 0 {
+                    println!(
+                        "Revoked {revoked} authorization scope(s) and {revoked_grants} grant(s)."
+                    );
+                    return;
+                }
+            }
+            println!("Revoked {revoked} authorization scope(s).");
         }
         Ok(response) => {
             eprintln!(
@@ -2796,6 +3354,558 @@ mod presence_tests {
             .unwrap();
         server.await.unwrap().unwrap();
         let _ = std::fs::remove_file(AppPaths::pipe_lock_for(&socket));
+    }
+}
+
+#[cfg(test)]
+mod grant_ipc_policy_tests {
+    use super::check_grant_ipc_allowed;
+    use cua_driver_core::authorization::PermissionMode;
+
+    #[test]
+    fn grant_ipc_policy_gate_rejects_wrong_mode_embedded_non_host_and_non_fresh() {
+        assert!(check_grant_ipc_allowed(Ok(PermissionMode::Standard), false, false, true).is_ok());
+        assert!(check_grant_ipc_allowed(Ok(PermissionMode::Standard), true, true, true).is_ok());
+        for (mode, embedded, trusted, fresh) in [
+            (Ok(PermissionMode::Bounded), false, false, true),
+            (Ok(PermissionMode::Unrestricted), false, false, true),
+            (Err("bad mode".to_owned()), false, false, true),
+            (Ok(PermissionMode::Standard), true, false, true),
+            (Ok(PermissionMode::Standard), false, false, false),
+            (Ok(PermissionMode::Standard), true, true, false),
+        ] {
+            let err = check_grant_ipc_allowed(mode, embedded, trusted, fresh).unwrap_err();
+            assert!(!err.ok);
+            assert_eq!(err.exit_code, Some(77), "{err:?}");
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod grant_ipc_tests {
+    use super::{
+        authenticated_connection, DaemonRequest, DaemonResponse, GrantChallengeKind,
+        GrantCoordinator, PendingGrantChallenge,
+    };
+    use cua_driver_core::authorization::GrantScope;
+    use cua_driver_core::browser::BrowserProduct;
+    use serde_json::json;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    struct ClearGrants;
+    impl Drop for ClearGrants {
+        fn drop(&mut self) {
+            let _ = cua_driver_core::authorization::revoke_all_grants();
+        }
+    }
+
+    fn req(method: &str, name: Option<&str>, args: Option<serde_json::Value>) -> DaemonRequest {
+        DaemonRequest {
+            method: method.to_owned(),
+            name: name.map(str::to_owned),
+            args,
+            session_id: None,
+            observation_origin: None,
+            client_kind: None,
+        }
+    }
+
+    async fn exchange(
+        client: &mut BufReader<tokio::net::UnixStream>,
+        request: &DaemonRequest,
+    ) -> DaemonResponse {
+        let mut line = serde_json::to_vec(request).unwrap();
+        line.push(b'\n');
+        client.get_mut().write_all(&line).await.unwrap();
+        client.get_mut().flush().await.unwrap();
+        let mut reply = String::new();
+        let n = client.read_line(&mut reply).await.unwrap();
+        assert!(n > 0, "daemon closed connection unexpectedly");
+        serde_json::from_str(&reply).unwrap()
+    }
+
+    fn spawn_conn(
+        sdk: Arc<crate::sdk_adapter::SdkAdapter>,
+        trusted_host: bool,
+        coordinator: GrantCoordinator,
+    ) -> (
+        BufReader<tokio::net::UnixStream>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let (reader, writer) = server.into_split();
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
+        let shutdown = Arc::new(tokio::sync::Mutex::new(Some(shutdown_tx)));
+        let resumes = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let handle = tokio::spawn(authenticated_connection(
+            reader,
+            writer,
+            sdk,
+            trusted_host,
+            shutdown,
+            resumes,
+            coordinator,
+        ));
+        (BufReader::new(client), handle)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn grant_ipc_challenge_and_revocation_security_boundary() {
+        let _runtime_guard = crate::test_runtime_lock().lock().await;
+        let _clear = ClearGrants;
+        let _ = cua_driver_core::authorization::revoke_all_grants();
+
+        let (_driver, sdk, _calls) = crate::probe_sdk().await;
+        let coordinator = GrantCoordinator::new();
+        let (mut client, handle) = spawn_conn(sdk.clone(), false, coordinator.clone());
+
+        // 1. Missing challenge is refused with exit 77.
+        let missing = exchange(
+            &mut client,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({"grant": "existing-profile"})),
+            ),
+        )
+        .await;
+        assert!(!missing.ok);
+        assert_eq!(missing.exit_code, Some(77), "{missing:?}");
+
+        // 2. Forged `confirmed: true` is rejected.
+        let forged = exchange(
+            &mut client,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({"grant": "existing-profile", "confirmed": true})),
+            ),
+        )
+        .await;
+        assert!(!forged.ok, "{forged:?}");
+        assert!(!cua_driver_core::authorization::has_any_active_grant(
+            "existing_profile"
+        ));
+
+        // 3. Wrong code is refused and burns the single-use challenge so replay fails.
+        let ch = exchange(
+            &mut client,
+            &req(
+                "grant_challenge",
+                None,
+                Some(json!({"grant": "existing-profile", "browsers": ["chrome"], "ttl": "30m"})),
+            ),
+        )
+        .await;
+        assert!(ch.ok, "{ch:?}");
+        let ch_val = ch.result.unwrap();
+        assert_eq!(ch_val["method"], "tty_code");
+        let ch_id = ch_val["challenge_id"].as_str().unwrap().to_owned();
+        let code = ch_val["code"].as_str().unwrap().to_owned();
+        assert_eq!(code.len(), super::GRANT_CODE_LEN);
+
+        let wrong = exchange(
+            &mut client,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({
+                    "grant": "existing-profile",
+                    "browsers": ["chrome"],
+                    "ttl": "30m",
+                    "challenge_id": ch_id,
+                    "confirmation_code": "WRONG999",
+                })),
+            ),
+        )
+        .await;
+        assert!(!wrong.ok);
+        assert_eq!(wrong.exit_code, Some(77), "{wrong:?}");
+
+        let replay = exchange(
+            &mut client,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({
+                    "grant": "existing-profile",
+                    "browsers": ["chrome"],
+                    "ttl": "30m",
+                    "challenge_id": ch_id,
+                    "confirmation_code": code,
+                })),
+            ),
+        )
+        .await;
+        assert!(!replay.ok);
+        assert_eq!(replay.exit_code, Some(77), "{replay:?}");
+
+        // 4. Scope mismatch is refused and burns the challenge.
+        let ch = exchange(
+            &mut client,
+            &req(
+                "grant_challenge",
+                None,
+                Some(json!({"grant": "existing-profile", "browsers": ["chrome"]})),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+        let mismatch = exchange(
+            &mut client,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({
+                    "grant": "existing-profile",
+                    "browsers": ["edge"],
+                    "challenge_id": ch["challenge_id"],
+                    "confirmation_code": ch["code"],
+                })),
+            ),
+        )
+        .await;
+        assert!(!mismatch.ok);
+        assert_eq!(mismatch.exit_code, Some(77), "{mismatch:?}");
+
+        // 5. Expired challenge is refused.
+        coordinator.0.challenges.lock().await.insert(
+            "gc-expired".to_owned(),
+            PendingGrantChallenge {
+                grant: "existing_profile",
+                scope: GrantScope::All,
+                ttl: None,
+                kind: GrantChallengeKind::TtyCode("ABCDEFGH".to_owned()),
+                expires_at: Instant::now() - Duration::from_secs(1),
+            },
+        );
+        let expired = exchange(
+            &mut client,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({
+                    "grant": "existing-profile",
+                    "challenge_id": "gc-expired",
+                    "confirmation_code": "ABCDEFGH",
+                })),
+            ),
+        )
+        .await;
+        assert!(!expired.ok);
+        assert_eq!(expired.exit_code, Some(77), "{expired:?}");
+
+        // 6. Concurrent confirmation attempts are serialized (exit 75 when busy).
+        {
+            let _held = coordinator.0.confirm_lock.lock().await;
+            let busy = exchange(
+                &mut client,
+                &req(
+                    "grant_challenge",
+                    None,
+                    Some(json!({"grant": "existing-profile"})),
+                ),
+            )
+            .await;
+            assert!(!busy.ok);
+            assert_eq!(busy.exit_code, Some(75), "{busy:?}");
+        }
+
+        // 7. Valid scoped grant succeeds and hides from legacy launch_grants.
+        let ch = exchange(
+            &mut client,
+            &req(
+                "grant_challenge",
+                None,
+                Some(json!({"grant": "existing-profile", "browsers": ["chrome", "edge"]})),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+        let granted = exchange(
+            &mut client,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({
+                    "grant": "existing-profile",
+                    "browsers": ["chrome", "edge"],
+                    "challenge_id": ch["challenge_id"],
+                    "confirmation_code": ch["code"].as_str().unwrap().to_ascii_lowercase(),
+                })),
+            ),
+        )
+        .await;
+        assert!(granted.ok, "{granted:?}");
+        assert_eq!(granted.result.unwrap()["status"], "granted");
+
+        let status = exchange(&mut client, &req("authorization_status", None, None))
+            .await
+            .result
+            .unwrap();
+        assert_eq!(status["launch_grants"], json!([]));
+        assert_eq!(
+            status["active_grants"][0]["products"],
+            json!(["chrome", "edge"])
+        );
+
+        // 8. Scoped revoke removes only Chrome.
+        let rev_chrome = exchange(
+            &mut client,
+            &req(
+                "revoke_authorization",
+                None,
+                Some(json!({"grant": "existing-profile", "browsers": ["chrome"]})),
+            ),
+        )
+        .await;
+        assert!(rev_chrome.ok, "{rev_chrome:?}");
+        assert_eq!(rev_chrome.result.unwrap()["revoked"], 1);
+        assert!(!cua_driver_core::authorization::grant_covers_product(
+            "existing_profile",
+            Some(BrowserProduct::GoogleChrome)
+        ));
+        assert!(cua_driver_core::authorization::grant_covers_product(
+            "existing_profile",
+            Some(BrowserProduct::MicrosoftEdge)
+        ));
+
+        // 9. Grant `all`, reject single-browser revoke, then `revoke_authorization {all: true}`.
+        let ch = exchange(
+            &mut client,
+            &req(
+                "grant_challenge",
+                None,
+                Some(json!({"grant": "existing-profile"})),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+        assert!(
+            exchange(
+                &mut client,
+                &req(
+                    "grant_authorization",
+                    None,
+                    Some(json!({
+                        "grant": "existing-profile",
+                        "challenge_id": ch["challenge_id"],
+                        "confirmation_code": ch["code"],
+                    })),
+                ),
+            )
+            .await
+            .ok
+        );
+        let bad_rev = exchange(
+            &mut client,
+            &req(
+                "revoke_authorization",
+                None,
+                Some(json!({"grant": "existing-profile", "browsers": ["edge"]})),
+            ),
+        )
+        .await;
+        assert!(!bad_rev.ok);
+        assert_eq!(bad_rev.exit_code, Some(64), "{bad_rev:?}");
+
+        // 10. MCP `call` cannot reach grant RPC methods.
+        for tool in ["grant", "grant_challenge", "grant_authorization"] {
+            let called = exchange(&mut client, &req("call", Some(tool), Some(json!({})))).await;
+            assert!(!called.ok, "{tool} must not be callable as a tool");
+            assert_eq!(called.exit_code, Some(64), "{tool}: {called:?}");
+        }
+
+        // 11. Connection that already bound a session is refused (not fresh).
+        let mut begin = req("session_begin", None, None);
+        begin.session_id = Some("bound-sess".to_owned());
+        assert!(exchange(&mut client, &begin).await.ok);
+        let non_fresh = exchange(
+            &mut client,
+            &req(
+                "grant_challenge",
+                None,
+                Some(json!({"grant": "existing-profile"})),
+            ),
+        )
+        .await;
+        assert!(!non_fresh.ok);
+        assert_eq!(non_fresh.exit_code, Some(77), "{non_fresh:?}");
+
+        // 12. `revoke_authorization {all: true}` clears both sessions and grants.
+        let rev_all = exchange(
+            &mut client,
+            &req("revoke_authorization", None, Some(json!({"all": true}))),
+        )
+        .await;
+        assert!(rev_all.ok, "{rev_all:?}");
+        let rev_val = rev_all.result.unwrap();
+        assert!(rev_val["revoked"].is_u64());
+        assert_eq!(rev_val["revoked_grants"], 1);
+        assert!(!cua_driver_core::authorization::has_any_active_grant(
+            "existing_profile"
+        ));
+
+        drop(client);
+        let _ = handle.await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn macos_local_auth_approve_deny_and_tty_fallback() {
+        let _runtime_guard = crate::test_runtime_lock().lock().await;
+        let _clear = ClearGrants;
+        let _ = cua_driver_core::authorization::revoke_all_grants();
+        let (_driver, sdk, _calls) = crate::probe_sdk().await;
+
+        // CheckDenied -> fail closed with exit 77 on challenge instead of falling back to tty_code
+        let denied_check_coord =
+            GrantCoordinator::with_test_local_auth(super::TestLocalAuthMode::CheckDenied);
+        let (mut c, h) = spawn_conn(sdk.clone(), false, denied_check_coord);
+        let ch_denied = exchange(
+            &mut c,
+            &req(
+                "grant_challenge",
+                None,
+                Some(json!({"grant": "existing-profile"})),
+            ),
+        )
+        .await;
+        assert!(!ch_denied.ok, "{ch_denied:?}");
+        assert_eq!(ch_denied.exit_code, Some(77));
+        assert!(ch_denied.result.is_none());
+        assert!(!cua_driver_core::authorization::has_any_active_grant(
+            "existing_profile"
+        ));
+        drop(c);
+        let _ = h.await;
+
+        // Deny
+        let deny_coord = GrantCoordinator::with_test_local_auth(super::TestLocalAuthMode::Deny);
+        let (mut c, h) = spawn_conn(sdk.clone(), false, deny_coord);
+        let ch = exchange(
+            &mut c,
+            &req(
+                "grant_challenge",
+                None,
+                Some(json!({"grant": "existing-profile"})),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(ch["method"], "local_authentication");
+        let denied = exchange(
+            &mut c,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({"grant": "existing-profile", "challenge_id": ch["challenge_id"]})),
+            ),
+        )
+        .await;
+        assert!(!denied.ok);
+        assert_eq!(denied.exit_code, Some(77));
+        assert!(!cua_driver_core::authorization::has_any_active_grant(
+            "existing_profile"
+        ));
+        drop(c);
+        let _ = h.await;
+
+        // Approve
+        let ok_coord = GrantCoordinator::with_test_local_auth(super::TestLocalAuthMode::Approve);
+        let (mut c, h) = spawn_conn(sdk.clone(), false, ok_coord);
+        let ch = exchange(
+            &mut c,
+            &req(
+                "grant_challenge",
+                None,
+                Some(json!({"grant": "existing-profile"})),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(ch["method"], "local_authentication");
+        let ok = exchange(
+            &mut c,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({"grant": "existing-profile", "challenge_id": ch["challenge_id"]})),
+            ),
+        )
+        .await;
+        assert!(ok.ok, "{ok:?}");
+        assert!(cua_driver_core::authorization::launch_grant_enabled(
+            "existing_profile"
+        ));
+        let _ = cua_driver_core::authorization::revoke_all_grants();
+        drop(c);
+        let _ = h.await;
+
+        // EvaluateUnavailable -> falls back to daemon-issued tty_code challenge (never silent-allow)
+        let fb_coord =
+            GrantCoordinator::with_test_local_auth(super::TestLocalAuthMode::EvaluateUnavailable);
+        let (mut c, h) = spawn_conn(sdk, false, fb_coord);
+        let ch = exchange(
+            &mut c,
+            &req(
+                "grant_challenge",
+                None,
+                Some(json!({"grant": "existing-profile", "browsers": ["brave"]})),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+        let fallback = exchange(
+            &mut c,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({
+                    "grant": "existing-profile",
+                    "browsers": ["brave"],
+                    "challenge_id": ch["challenge_id"],
+                })),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(fallback["status"], "challenge_required");
+        assert_eq!(fallback["method"], "tty_code");
+        assert!(!cua_driver_core::authorization::has_any_active_grant(
+            "existing_profile"
+        ));
+        let completed = exchange(
+            &mut c,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({
+                    "grant": "existing-profile",
+                    "browsers": ["brave"],
+                    "challenge_id": fallback["challenge_id"],
+                    "confirmation_code": fallback["code"],
+                })),
+            ),
+        )
+        .await;
+        assert!(completed.ok, "{completed:?}");
+        assert!(cua_driver_core::authorization::grant_covers_product(
+            "existing_profile",
+            Some(BrowserProduct::Brave)
+        ));
+        drop(c);
+        let _ = h.await;
     }
 }
 

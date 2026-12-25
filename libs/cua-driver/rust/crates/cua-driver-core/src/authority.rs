@@ -6,10 +6,10 @@
 //! [`Authority`] holds two things. [`CompiledPolicy`] is everything the
 //! launcher approved: it is read and validated once and never changes, so
 //! every tool call reads it without a lock. [`SessionTable`] is everything
-//! that changes: session episodes, their callbacks, the process authorization
-//! registry, and the contexts trusted hosts delegated. One lock guards it, so
-//! an admission, an end, and a revocation are always ordered against each
-//! other.
+//! that changes: session episodes, their callbacks, runtime and revocable
+//! startup grants, the process authorization registry, and the contexts
+//! trusted hosts delegated. One lock guards it, so an admission, an end, and
+//! a revocation are always ordered against each other.
 //!
 //! No callback ever runs under that lock. A callback may read session state,
 //! and dropping one may release what it captured.
@@ -22,7 +22,6 @@
 //!    [`CallLease`]. An end waits for every lease, and dropping the last one
 //!    completes it.
 
-use std::collections::BTreeSet;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::authorization::{configured_mode, env_flag, PermissionMode, DISABLE_UNRESTRICTED_ENV};
@@ -67,11 +66,10 @@ pub(crate) struct CompiledPolicy {
     /// The one clock every context built from `manifest` shares. It starts
     /// with the first of them.
     pub(crate) manifest_clock: OnceLock<Arc<AuthorizationClock>>,
-    pub(crate) launch_grants: BTreeSet<String>,
 }
 
 impl CompiledPolicy {
-    fn compile(launch_grants: BTreeSet<String>) -> Self {
+    fn compile() -> Self {
         let (mode_configured, mode) = configured_mode();
         Self {
             mode,
@@ -82,7 +80,6 @@ impl CompiledPolicy {
             manifest: load_configured_manifest().map(|manifest| manifest.map(Arc::new)),
             manifest_approved: env_flag(CAPABILITY_MANIFEST_APPROVED_ENV),
             manifest_clock: OnceLock::new(),
-            launch_grants,
         }
     }
 }
@@ -90,17 +87,15 @@ impl CompiledPolicy {
 /// The process policy, compiled from the trusted launch configuration by the
 /// first caller.
 pub(crate) fn compiled_policy() -> &'static CompiledPolicy {
-    AUTHORITY
-        .policy
-        .get_or_init(|| CompiledPolicy::compile(BTreeSet::new()))
+    AUTHORITY.policy.get_or_init(CompiledPolicy::compile)
 }
 
-/// Compile the process policy with the launcher's grants. Fails once anything
-/// has read the policy: a grant can never join a policy already in force.
-pub(crate) fn compile_policy_with(launch_grants: BTreeSet<String>) -> Result<(), String> {
+/// Compile the process policy once at startup. Fails once anything has read
+/// the policy: a startup grant can never join a policy already in force.
+pub(crate) fn compile_policy_once() -> Result<(), String> {
     AUTHORITY
         .policy
-        .set(CompiledPolicy::compile(launch_grants))
+        .set(CompiledPolicy::compile())
         .map_err(|_| "launch grants were already configured".to_owned())
 }
 

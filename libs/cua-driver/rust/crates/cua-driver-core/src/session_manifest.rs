@@ -1173,30 +1173,31 @@ mod yaml {
         }
         Ok(canonical.to_string_lossy().into_owned())
     }
+}
 
-    pub(super) fn parse_duration(raw: &str) -> Result<Duration, String> {
-        let value = raw.trim();
-        if value.len() < 2 {
-            return Err(format!(
-                "invalid duration '{raw}'; use forms such as 30m or 8h"
-            ));
-        }
-        let (number, unit) = value.split_at(value.len() - 1);
-        let number = number
-            .parse::<u64>()
-            .map_err(|_| format!("invalid duration '{raw}'; use forms such as 30m or 8h"))?;
-        let seconds = match unit {
-            "s" => number,
-            "m" => number.saturating_mul(60),
-            "h" => number.saturating_mul(60 * 60),
-            _ => {
-                return Err(format!(
-                    "invalid duration unit in '{raw}'; expected s, m, or h"
-                ))
-            }
-        };
-        Ok(Duration::from_secs(seconds))
+/// Parse an explicit ASCII duration such as `30m` or `8h`.
+pub(crate) fn parse_duration(raw: &str) -> Result<Duration, String> {
+    let value = raw.trim();
+    if value.len() < 2 || !value.is_ascii() {
+        return Err(format!(
+            "invalid duration '{raw}'; use forms such as 30m or 8h"
+        ));
     }
+    let (number, unit) = value.split_at(value.len() - 1);
+    let number = number
+        .parse::<u64>()
+        .map_err(|_| format!("invalid duration '{raw}'; use forms such as 30m or 8h"))?;
+    let seconds = match unit {
+        "s" => number,
+        "m" => number.saturating_mul(60),
+        "h" => number.saturating_mul(60 * 60),
+        _ => {
+            return Err(format!(
+                "invalid duration unit in '{raw}'; expected s, m, or h"
+            ))
+        }
+    };
+    Ok(Duration::from_secs(seconds))
 }
 
 /// Whether a `bundle_id` grant names a Windows program by file path (for
@@ -1347,7 +1348,7 @@ pub(crate) fn now_unix_ms() -> u128 {
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "yaml")]
-    use super::yaml::{canonical_manifest_path, manifest_path, parse_duration};
+    use super::yaml::{canonical_manifest_path, manifest_path};
     use super::*;
 
     #[cfg(feature = "yaml")]

@@ -9,12 +9,17 @@
 //! startup and cannot be changed by a tool call or transport argument.
 
 use std::collections::BTreeSet;
+#[cfg(test)]
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::authority::{compile_policy_with, compiled_policy};
+use crate::authority::{compile_policy_once, compiled_policy, sessions};
+use crate::browser::BrowserProduct;
 use crate::policy::AuthorizationError;
+use crate::session::{register_grant_change_hook, GrantChangeHook, HookRegistration};
 use crate::session_authorization::EffectiveAuthorizationContext;
 use crate::session_manifest::ManifestDecision;
 
@@ -22,6 +27,398 @@ pub const PERMISSION_MODE_ENV: &str = "CUA_DRIVER_PERMISSION_MODE";
 pub const DANGEROUS_BYPASS_ENV: &str = "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS";
 pub const DISABLE_UNRESTRICTED_ENV: &str = "CUA_DRIVER_DISABLE_UNRESTRICTED";
 pub const RISK_METADATA_VERSION: &str = "1";
+
+/// Shortest allowed live-grant TTL (1 second).
+pub const MIN_GRANT_TTL: Duration = Duration::from_secs(1);
+/// Longest allowed live-grant TTL (24 hours).
+pub const MAX_GRANT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Browser scope covered by a runtime grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantScope {
+    All,
+    Products(BTreeSet<BrowserProduct>),
+}
+
+/// How an active runtime grant was installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantSource {
+    Startup,
+    Live,
+}
+
+/// One in-memory authorization grant entry. Never persisted to disk and never
+/// populated from environment variables or tool arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantEntry {
+    pub kind: &'static str,
+    pub scope: GrantScope,
+    pub source: GrantSource,
+    pub granted_at_unix_ms: u64,
+    pub expires_at: Option<Instant>,
+    pub expires_at_unix_ms: Option<u64>,
+}
+
+/// Public, content-free summary of one active grant in `authorization_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantStatus {
+    pub grant: String,
+    pub scope: String,
+    pub products: Vec<String>,
+    pub source: GrantSource,
+    pub granted_at_unix_ms: u64,
+    pub expires_at_unix_ms: Option<u64>,
+    pub expires_in_seconds: Option<u64>,
+}
+
+/// Process-local in-memory grant table, stored inside [`crate::session::SessionTable`]
+/// under the single [`crate::authority`] lock.
+#[derive(Debug, Default)]
+pub(crate) struct GrantStore {
+    pub(crate) startup_configured: bool,
+    pub(crate) entries: Vec<GrantEntry>,
+}
+
+fn now_unix_ms() -> u64 {
+    u64::try_from(crate::session_manifest::now_unix_ms()).unwrap_or(u64::MAX)
+}
+
+fn validate_grant_ttl(ttl: Duration) -> Result<Duration, String> {
+    if !(MIN_GRANT_TTL..=MAX_GRANT_TTL).contains(&ttl) {
+        return Err("grant TTL must be between 1s and 24h".to_owned());
+    }
+    Ok(ttl)
+}
+
+/// Parse and validate a live-grant TTL string (such as `30m` or `8h`).
+pub fn parse_grant_ttl(raw: &str) -> Result<Duration, String> {
+    let duration = crate::session_manifest::parse_duration(raw)?;
+    validate_grant_ttl(duration)
+}
+
+fn validate_products(products: &BTreeSet<BrowserProduct>) -> Result<(), String> {
+    if products.is_empty() {
+        return Err("browser grant scope cannot be empty".to_owned());
+    }
+    for product in products {
+        if product.cli_name().is_none() {
+            return Err(format!(
+                "browser '{product:?}' does not support existing-profile grants"
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl GrantEntry {
+    fn is_expired(&self, now: Instant) -> bool {
+        self.expires_at.is_some_and(|expires| expires <= now)
+    }
+
+    fn covers(&self, product: Option<BrowserProduct>) -> bool {
+        match (&self.scope, product) {
+            (GrantScope::All, _) => true,
+            (GrantScope::Products(_), None) => false,
+            (GrantScope::Products(set), Some(product)) => set.contains(&product),
+        }
+    }
+
+    fn to_status(&self, now: Instant) -> GrantStatus {
+        let (scope, products) = match &self.scope {
+            GrantScope::All => ("all".to_owned(), Vec::new()),
+            GrantScope::Products(set) => (
+                "products".to_owned(),
+                set.iter()
+                    .filter_map(BrowserProduct::cli_name)
+                    .map(str::to_owned)
+                    .collect(),
+            ),
+        };
+        let expires_in_seconds = self.expires_at.map(|expires| {
+            let remaining = expires.saturating_duration_since(now);
+            if remaining.is_zero() {
+                0
+            } else {
+                remaining.as_secs().max(1)
+            }
+        });
+        GrantStatus {
+            grant: self.kind.to_owned(),
+            scope,
+            products,
+            source: self.source,
+            granted_at_unix_ms: self.granted_at_unix_ms,
+            expires_at_unix_ms: self.expires_at_unix_ms,
+            expires_in_seconds,
+        }
+    }
+}
+
+impl GrantStore {
+    pub(crate) fn prune_expired(&mut self, now: Instant) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| !entry.is_expired(now));
+        self.entries.len() != before
+    }
+
+    pub(crate) fn configure_startup(
+        &mut self,
+        grants: &[String],
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        let mut normalized = BTreeSet::new();
+        for grant in grants {
+            normalized.insert(normalize_launch_grant(grant)?);
+        }
+        if self.startup_configured {
+            return Err("launch grants were already configured".to_owned());
+        }
+        self.startup_configured = true;
+        let changed = !normalized.is_empty();
+        for kind in normalized {
+            self.entries.push(GrantEntry {
+                kind,
+                scope: GrantScope::All,
+                source: GrantSource::Startup,
+                granted_at_unix_ms: now_ms,
+                expires_at: None,
+                expires_at_unix_ms: None,
+            });
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn grant_live(
+        &mut self,
+        kind: &str,
+        scope: GrantScope,
+        ttl: Option<Duration>,
+        now: Instant,
+        now_ms: u64,
+    ) -> Result<GrantStatus, String> {
+        let canonical = normalize_launch_grant(kind)?;
+        if let GrantScope::Products(ref products) = scope {
+            validate_products(products)?;
+        }
+        let ttl = ttl.map(validate_grant_ttl).transpose()?;
+        self.prune_expired(now);
+
+        let expires_at = ttl.map(|duration| now + duration);
+        let expires_at_unix_ms = ttl.map(|duration| {
+            let delta = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+            now_ms.saturating_add(delta)
+        });
+
+        match scope {
+            GrantScope::All => {
+                if ttl.is_none()
+                    && self.entries.iter().any(|entry| {
+                        entry.kind == canonical
+                            && entry.source == GrantSource::Startup
+                            && matches!(entry.scope, GrantScope::All)
+                            && entry.expires_at.is_none()
+                    })
+                {
+                    self.entries.retain(|entry| {
+                        !(entry.kind == canonical && entry.source == GrantSource::Live)
+                    });
+                    let startup = self
+                        .entries
+                        .iter()
+                        .find(|entry| {
+                            entry.kind == canonical
+                                && entry.source == GrantSource::Startup
+                                && matches!(entry.scope, GrantScope::All)
+                        })
+                        .expect("startup all grant present");
+                    return Ok(startup.to_status(now));
+                }
+                self.entries.retain(|entry| {
+                    if entry.kind != canonical || entry.source != GrantSource::Live {
+                        return true;
+                    }
+                    match (&entry.scope, expires_at) {
+                        (GrantScope::All, _) => false,
+                        (GrantScope::Products(_), None) => false,
+                        (GrantScope::Products(_), Some(new_exp)) => {
+                            entry.expires_at.is_none_or(|existing| existing > new_exp)
+                        }
+                    }
+                });
+                let entry = GrantEntry {
+                    kind: canonical,
+                    scope: GrantScope::All,
+                    source: GrantSource::Live,
+                    granted_at_unix_ms: now_ms,
+                    expires_at,
+                    expires_at_unix_ms,
+                };
+                let status = entry.to_status(now);
+                self.entries.push(entry);
+                Ok(status)
+            }
+            GrantScope::Products(new_products) => {
+                for entry in &mut self.entries {
+                    if entry.kind == canonical && entry.source == GrantSource::Live {
+                        if let GrantScope::Products(ref mut existing) = entry.scope {
+                            existing.retain(|product| !new_products.contains(product));
+                        }
+                    }
+                }
+                self.entries.retain(|entry| {
+                    !matches!(&entry.scope, GrantScope::Products(existing) if existing.is_empty())
+                });
+                let entry = GrantEntry {
+                    kind: canonical,
+                    scope: GrantScope::Products(new_products),
+                    source: GrantSource::Live,
+                    granted_at_unix_ms: now_ms,
+                    expires_at,
+                    expires_at_unix_ms,
+                };
+                let status = entry.to_status(now);
+                self.entries.push(entry);
+                Ok(status)
+            }
+        }
+    }
+
+    pub(crate) fn revoke(
+        &mut self,
+        kind: &str,
+        products: Option<&BTreeSet<BrowserProduct>>,
+        now: Instant,
+    ) -> Result<(usize, bool), String> {
+        let canonical = normalize_launch_grant(kind)?;
+        let pruned = self.prune_expired(now);
+        match products {
+            None => {
+                let before = self.entries.len();
+                self.entries.retain(|entry| entry.kind != canonical);
+                Ok((before - self.entries.len(), pruned))
+            }
+            Some(target_products) => {
+                validate_products(target_products)?;
+                let has_all = self
+                    .entries
+                    .iter()
+                    .any(|entry| entry.kind == canonical && matches!(entry.scope, GrantScope::All));
+                if has_all {
+                    let cli = launch_grant_cli_name(canonical);
+                    return Err(format!(
+                        "cannot revoke specific browser(s) while an 'all' {cli} grant is active; \
+                         revoke the 'all' grant first (`cua-driver revoke --grant {cli}`) and \
+                         re-grant specific browsers"
+                    ));
+                }
+                let mut removed = 0_usize;
+                for entry in &mut self.entries {
+                    if entry.kind == canonical {
+                        if let GrantScope::Products(ref mut existing) = entry.scope {
+                            for product in target_products {
+                                if existing.remove(product) {
+                                    removed += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.entries.retain(|entry| {
+                    !matches!(&entry.scope, GrantScope::Products(existing) if existing.is_empty())
+                });
+                Ok((removed, pruned))
+            }
+        }
+    }
+
+    pub(crate) fn revoke_all(&mut self, now: Instant) -> (usize, bool) {
+        let pruned = self.prune_expired(now);
+        let removed = self.entries.len();
+        self.entries.clear();
+        (removed, pruned)
+    }
+
+    pub(crate) fn has_any_active(&self, kind: &str, now: Instant) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.kind == kind
+                && !entry.is_expired(now)
+                && match &entry.scope {
+                    GrantScope::All => true,
+                    GrantScope::Products(set) => !set.is_empty(),
+                }
+        })
+    }
+
+    pub(crate) fn covers_product(
+        &self,
+        kind: &str,
+        product: Option<BrowserProduct>,
+        now: Instant,
+    ) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.kind == kind && !entry.is_expired(now) && entry.covers(product))
+    }
+
+    pub(crate) fn active_launch_grants(&self, now: Instant) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        for entry in &self.entries {
+            if !entry.is_expired(now) && matches!(entry.scope, GrantScope::All) {
+                names.insert(entry.kind.to_owned());
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    pub(crate) fn active_grants(&self, now: Instant) -> Vec<GrantStatus> {
+        let mut statuses: Vec<GrantStatus> = self
+            .entries
+            .iter()
+            .filter(|entry| !entry.is_expired(now))
+            .map(|entry| entry.to_status(now))
+            .collect();
+        statuses.sort_by(|a, b| {
+            (
+                &a.grant,
+                &a.scope,
+                &a.products,
+                a.source,
+                a.granted_at_unix_ms,
+            )
+                .cmp(&(
+                    &b.grant,
+                    &b.scope,
+                    &b.products,
+                    b.source,
+                    b.granted_at_unix_ms,
+                ))
+        });
+        statuses
+    }
+}
+
+fn with_grants<R>(f: impl FnOnce(&GrantStore, Instant) -> R) -> R {
+    let now = Instant::now();
+    let mut table = sessions();
+    table.grants.prune_expired(now);
+    f(&table.grants, now)
+}
+
+fn fire_hooks(hooks: Vec<GrantChangeHook>) {
+    for hook in hooks {
+        hook();
+    }
+}
+
+/// Register a callback invoked whenever the process's grant store changes.
+/// Hooks always run after the authority lock has been released.
+/// Dropping the returned guard removes the callback.
+pub fn register_scoped_grant_change_hook(
+    hook: impl Fn() + Send + Sync + 'static,
+) -> HookRegistration {
+    register_grant_change_hook(hook)
+}
 
 /// Validate and canonicalize one trusted launch grant flag value.
 pub fn normalize_launch_grant(grant: &str) -> Result<&'static str, String> {
@@ -40,21 +437,137 @@ pub fn launch_grant_cli_name(grant: &str) -> &str {
     }
 }
 
-/// Install immutable launcher grants before the action runtime is created, and
-/// before anything reads the process policy they become part of.
+/// Install startup launcher grants before the action runtime is created, and
+/// before anything reads the process policy.
 ///
 /// These grants are process-local trusted configuration. They are never read
-/// from environment variables or accepted from tool arguments.
+/// from environment variables or accepted from tool arguments, and this
+/// function may be called only once per process.
 pub fn configure_launch_grants(grants: &[String]) -> Result<(), String> {
-    let normalized = grants
-        .iter()
-        .map(|grant| normalize_launch_grant(grant).map(str::to_owned))
-        .collect::<Result<_, _>>()?;
-    compile_policy_with(normalized)
+    for grant in grants {
+        normalize_launch_grant(grant)?;
+    }
+    compile_policy_once()?;
+    let now_ms = now_unix_ms();
+    let hooks = {
+        let mut table = sessions();
+        let changed = table.grants.configure_startup(grants, now_ms)?;
+        if changed {
+            table.grant_change_hooks()
+        } else {
+            Vec::new()
+        }
+    };
+    fire_hooks(hooks);
+    Ok(())
 }
 
+/// Upsert an in-memory live grant after trusted human confirmation.
+///
+/// Fires registered grant-change hooks after releasing the authority lock.
+pub fn grant_live_authorization(
+    kind: &str,
+    scope: GrantScope,
+    ttl: Option<Duration>,
+) -> Result<GrantStatus, String> {
+    let now = Instant::now();
+    let now_ms = now_unix_ms();
+    let (status, hooks) = {
+        let mut table = sessions();
+        let status = table.grants.grant_live(kind, scope, ttl, now, now_ms)?;
+        (status, table.grant_change_hooks())
+    };
+    fire_hooks(hooks);
+    Ok(status)
+}
+
+/// Whether any unexpired grant (of any scope) is active for `kind`.
+pub fn has_any_active_grant(kind: &str) -> bool {
+    let Ok(canonical) = normalize_launch_grant(kind) else {
+        return false;
+    };
+    with_grants(|store, now| store.has_any_active(canonical, now))
+}
+
+/// Whether an unexpired grant for `kind` covers `product`.
+///
+/// `None` matches only `GrantScope::All` so callers without a verified
+/// browser product fail closed against scoped grants.
+pub fn grant_covers_product(kind: &str, product: Option<BrowserProduct>) -> bool {
+    let Ok(canonical) = normalize_launch_grant(kind) else {
+        return false;
+    };
+    with_grants(|store, now| store.covers_product(canonical, product, now))
+}
+
+/// Revoke an active grant in whole (`products == None`) or for specific
+/// browsers (`products == Some(...)`).
+///
+/// Revoking specific browsers while an `all` grant is active returns an error
+/// instead of synthesizing a negation set.
+pub fn revoke_grant(
+    kind: &str,
+    products: Option<&BTreeSet<BrowserProduct>>,
+) -> Result<usize, String> {
+    let now = Instant::now();
+    let (removed, hooks) = {
+        let mut table = sessions();
+        let (removed, pruned) = table.grants.revoke(kind, products, now)?;
+        let hooks = if removed > 0 || pruned {
+            table.grant_change_hooks()
+        } else {
+            Vec::new()
+        };
+        (removed, hooks)
+    };
+    fire_hooks(hooks);
+    Ok(removed)
+}
+
+/// Revoke every active grant (both startup and live). Preserves single-init
+/// protection for [`configure_launch_grants`].
+pub fn revoke_all_grants() -> usize {
+    let now = Instant::now();
+    let (removed, hooks) = {
+        let mut table = sessions();
+        let (removed, pruned) = table.grants.revoke_all(now);
+        let hooks = if removed > 0 || pruned {
+            table.grant_change_hooks()
+        } else {
+            Vec::new()
+        };
+        (removed, hooks)
+    };
+    fire_hooks(hooks);
+    removed
+}
+
+/// Backward-compatible check: `true` only when an unexpired `GrantScope::All`
+/// grant is active for `grant`.
 pub fn launch_grant_enabled(grant: &str) -> bool {
-    compiled_policy().launch_grants.contains(grant)
+    grant_covers_product(grant, None)
+}
+
+/// Canonical names of every grant with an active unexpired `GrantScope::All`
+/// entry in this process (backward-compatible `launch_grants` status field).
+pub fn active_launch_grants() -> Vec<String> {
+    with_grants(|store, now| store.active_launch_grants(now))
+}
+
+/// Detailed summaries of every active unexpired grant in this process.
+pub fn active_grants() -> Vec<GrantStatus> {
+    with_grants(|store, now| store.active_grants(now))
+}
+
+/// Extract `active_grants` from an `authorization_status` JSON payload.
+/// Returns `None` when the field is absent or malformed (for example, from an
+/// older daemon).
+pub fn active_grants_from_status(status: &Value) -> Option<Vec<GrantStatus>> {
+    let raw = status.get("active_grants")?;
+    if !raw.is_array() {
+        return None;
+    }
+    serde_json::from_value(raw.clone()).ok()
 }
 
 /// Extract canonical active launch grants from an `authorization_status` JSON
@@ -70,6 +583,129 @@ pub fn launch_grants_from_status(status: &Value) -> Option<BTreeSet<String>> {
         }
     }
     Some(grants)
+}
+
+#[cfg(test)]
+pub(crate) struct TestGrantRegistry {
+    store: Mutex<GrantStore>,
+    hooks: Mutex<Vec<std::sync::Weak<dyn Fn() + Send + Sync>>>,
+}
+
+#[cfg(test)]
+pub(crate) struct TestGrantHookGuard {
+    _hook: Arc<dyn Fn() + Send + Sync>,
+}
+
+#[cfg(test)]
+impl TestGrantRegistry {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            store: Mutex::new(GrantStore::default()),
+            hooks: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub(crate) fn register_hook(
+        &self,
+        hook: impl Fn() + Send + Sync + 'static,
+    ) -> TestGrantHookGuard {
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(hook);
+        self.hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::downgrade(&hook));
+        TestGrantHookGuard { _hook: hook }
+    }
+
+    fn fire_hooks(&self) {
+        let live: Vec<Arc<dyn Fn() + Send + Sync>> = {
+            let mut hooks = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = Vec::with_capacity(hooks.len());
+            hooks.retain(|weak| match weak.upgrade() {
+                Some(strong) => {
+                    live.push(strong);
+                    true
+                }
+                None => false,
+            });
+            live
+        };
+        for hook in live {
+            hook();
+        }
+    }
+
+    pub(crate) fn grant_live(
+        &self,
+        kind: &str,
+        scope: GrantScope,
+        ttl: Option<Duration>,
+    ) -> Result<GrantStatus, String> {
+        let now = Instant::now();
+        let now_ms = now_unix_ms();
+        let status = {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.grant_live(kind, scope, ttl, now, now_ms)?
+        };
+        self.fire_hooks();
+        Ok(status)
+    }
+
+    pub(crate) fn insert_with_expiry(
+        &self,
+        kind: &'static str,
+        scope: GrantScope,
+        expires_at: Option<Instant>,
+    ) {
+        {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.entries.push(GrantEntry {
+                kind,
+                scope,
+                source: GrantSource::Live,
+                granted_at_unix_ms: now_unix_ms(),
+                expires_at,
+                expires_at_unix_ms: None,
+            });
+        }
+        self.fire_hooks();
+    }
+
+    pub(crate) fn revoke(
+        &self,
+        kind: &str,
+        products: Option<&BTreeSet<BrowserProduct>>,
+    ) -> Result<usize, String> {
+        let now = Instant::now();
+        let (removed, pruned) = {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.revoke(kind, products, now)?
+        };
+        if removed > 0 || pruned {
+            self.fire_hooks();
+        }
+        Ok(removed)
+    }
+
+    pub(crate) fn has_any_active(&self, kind: &str) -> bool {
+        let Ok(canonical) = normalize_launch_grant(kind) else {
+            return false;
+        };
+        let now = Instant::now();
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.prune_expired(now);
+        store.has_any_active(canonical, now)
+    }
+
+    pub(crate) fn covers_product(&self, kind: &str, product: Option<BrowserProduct>) -> bool {
+        let Ok(canonical) = normalize_launch_grant(kind) else {
+            return false;
+        };
+        let now = Instant::now();
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.prune_expired(now);
+        store.covers_product(canonical, product, now)
+    }
 }
 
 /// Reviewed risk attached to a typed tool operation. `Unclassified` is a
@@ -922,6 +1558,8 @@ pub fn status_json_with_provider(authorization_host: Option<&'static str>) -> se
             "ask_count": 0,
         })
     });
+    let (launch_grants, active_grants) =
+        with_grants(|store, now| (store.active_launch_grants(now), store.active_grants(now)));
     let mut status = serde_json::json!({
         "permission_mode": mode.map(|mode| mode.as_str()),
         "permission_mode_valid": mode.is_some(),
@@ -954,7 +1592,8 @@ pub fn status_json_with_provider(authorization_host: Option<&'static str>) -> se
         } else {
             "unavailable"
         },
-        "launch_grants": policy.launch_grants,
+        "launch_grants": launch_grants,
+        "active_grants": active_grants,
         "capability_manifest_configured": !matches!(policy.manifest, Ok(None)),
         "capability_manifest_approved_at_startup": policy.manifest_approved,
         "capability_manifest_valid": policy.manifest.is_ok(),
@@ -1596,6 +2235,7 @@ mod tests {
             serde_json::json!(["standard"])
         );
         assert_eq!(status["launch_grants"], serde_json::json!([]));
+        assert_eq!(status["active_grants"], serde_json::json!([]));
         assert_eq!(
             launch_grants_from_status(&serde_json::json!({"launch_grants": ["existing-profile"]})),
             Some(BTreeSet::from(["existing_profile".to_owned()]))
@@ -1606,5 +2246,215 @@ mod tests {
             Ok("existing_profile")
         );
         assert!(normalize_launch_grant("unknown").is_err());
+    }
+
+    #[test]
+    fn grant_store_startup_is_single_init_and_revokable() {
+        let mut store = GrantStore::default();
+        let now = Instant::now();
+        assert!(store
+            .configure_startup(&["existing-profile".to_owned()], 1_000)
+            .unwrap());
+        assert!(store.startup_configured);
+        assert_eq!(
+            store.configure_startup(&[], 1_001).unwrap_err(),
+            "launch grants were already configured"
+        );
+        assert_eq!(
+            store.active_launch_grants(now),
+            vec!["existing_profile".to_owned()]
+        );
+        assert!(store.covers_product("existing_profile", None, now));
+        assert!(store.covers_product("existing_profile", Some(BrowserProduct::GoogleChrome), now));
+        let statuses = store.active_grants(now);
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].scope, "all");
+        assert_eq!(statuses[0].source, GrantSource::Startup);
+        assert_eq!(statuses[0].expires_in_seconds, None);
+
+        // Revoking a single browser against an `all` grant must fail clearly.
+        let chrome = BTreeSet::from([BrowserProduct::GoogleChrome]);
+        let err = store
+            .revoke("existing_profile", Some(&chrome), now)
+            .unwrap_err();
+        assert!(err.contains("revoke the 'all' grant first"), "{err}");
+
+        // Revoking the whole grant clears it, while keeping startup single-init.
+        assert_eq!(store.revoke("existing_profile", None, now).unwrap().0, 1);
+        assert!(!store.has_any_active("existing_profile", now));
+        assert!(store.active_launch_grants(now).is_empty());
+        assert!(store.configure_startup(&[], 1_002).is_err());
+    }
+
+    #[test]
+    fn grant_store_scoped_grants_upsert_fail_closed_and_expire() {
+        let mut store = GrantStore::default();
+        let t0 = Instant::now();
+        let chrome = BTreeSet::from([BrowserProduct::GoogleChrome]);
+        let edge = BTreeSet::from([BrowserProduct::MicrosoftEdge]);
+        let brave = BTreeSet::from([BrowserProduct::Brave]);
+
+        // TTL bounds and invalid scopes are rejected.
+        assert!(store
+            .grant_live(
+                "existing-profile",
+                GrantScope::All,
+                Some(Duration::ZERO),
+                t0,
+                1_000
+            )
+            .is_err());
+        assert!(store
+            .grant_live(
+                "existing-profile",
+                GrantScope::All,
+                Some(MAX_GRANT_TTL + Duration::from_secs(1)),
+                t0,
+                1_000
+            )
+            .is_err());
+        assert!(store
+            .grant_live(
+                "existing-profile",
+                GrantScope::Products(BTreeSet::new()),
+                None,
+                t0,
+                1_000
+            )
+            .is_err());
+        assert!(store
+            .grant_live(
+                "existing-profile",
+                GrantScope::Products(BTreeSet::from([BrowserProduct::Firefox])),
+                None,
+                t0,
+                1_000
+            )
+            .is_err());
+        assert!(parse_grant_ttl("0s").is_err());
+        assert!(parse_grant_ttl("25h").is_err());
+        assert!(parse_grant_ttl("1é").is_err());
+        assert_eq!(parse_grant_ttl("30m").unwrap(), Duration::from_secs(1800));
+
+        // Grant chrome (30s) and edge (no expiry).
+        store
+            .grant_live(
+                "existing-profile",
+                GrantScope::Products(chrome.clone()),
+                Some(Duration::from_secs(30)),
+                t0,
+                1_000,
+            )
+            .unwrap();
+        store
+            .grant_live(
+                "existing-profile",
+                GrantScope::Products(edge.clone()),
+                None,
+                t0,
+                1_000,
+            )
+            .unwrap();
+
+        // Scoped grants must NOT appear in legacy `launch_grants`, and `None` fails closed.
+        assert!(store.active_launch_grants(t0).is_empty());
+        assert!(store.has_any_active("existing_profile", t0));
+        assert!(!store.covers_product("existing_profile", None, t0));
+        assert!(store.covers_product("existing_profile", Some(BrowserProduct::GoogleChrome), t0));
+        assert!(store.covers_product("existing_profile", Some(BrowserProduct::MicrosoftEdge), t0));
+        assert!(!store.covers_product("existing_profile", Some(BrowserProduct::Brave), t0));
+
+        // Re-granting chrome + brave replaces chrome's old entry without duplicating it.
+        let chrome_brave = BTreeSet::from([BrowserProduct::GoogleChrome, BrowserProduct::Brave]);
+        store
+            .grant_live(
+                "existing-profile",
+                GrantScope::Products(chrome_brave),
+                Some(Duration::from_secs(60)),
+                t0,
+                1_000,
+            )
+            .unwrap();
+        let active = store.active_grants(t0);
+        assert_eq!(active.len(), 2);
+
+        // Revoking brave removes only brave, leaving chrome and edge intact.
+        assert_eq!(
+            store
+                .revoke("existing_profile", Some(&brave), t0)
+                .unwrap()
+                .0,
+            1
+        );
+        assert!(!store.covers_product("existing_profile", Some(BrowserProduct::Brave), t0));
+        assert!(store.covers_product("existing_profile", Some(BrowserProduct::GoogleChrome), t0));
+        assert!(store.covers_product("existing_profile", Some(BrowserProduct::MicrosoftEdge), t0));
+
+        // After 60s, chrome expires while edge remains.
+        let t1 = t0 + Duration::from_secs(60);
+        assert!(!store.covers_product("existing_profile", Some(BrowserProduct::GoogleChrome), t1));
+        assert!(store.covers_product("existing_profile", Some(BrowserProduct::MicrosoftEdge), t1));
+
+        // Permanent `all` supersedes live scoped entries and populates `launch_grants`.
+        store
+            .grant_live("existing-profile", GrantScope::All, None, t1, 61_000)
+            .unwrap();
+        assert_eq!(store.active_grants(t1).len(), 1);
+        assert_eq!(
+            store.active_launch_grants(t1),
+            vec!["existing_profile".to_owned()]
+        );
+
+        // `revoke_all` clears everything.
+        assert_eq!(store.revoke_all(t1).0, 1);
+        assert!(!store.has_any_active("existing_profile", t1));
+    }
+
+    #[test]
+    fn grant_change_hooks_fire_after_dropping_lock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let registry = TestGrantRegistry::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let reg_ref = registry.clone();
+        let guard = registry.register_hook(move || {
+            // Re-entering the registry from the hook would deadlock if the
+            // lock were still held.
+            let _ = reg_ref.has_any_active("existing_profile");
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+        });
+        registry
+            .grant_live("existing-profile", GrantScope::All, None)
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        registry.revoke("existing-profile", None).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        drop(guard);
+        registry
+            .grant_live("existing-profile", GrantScope::All, None)
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "dropped hook must not fire"
+        );
+    }
+
+    #[test]
+    fn global_grant_change_hook_registration_and_drop_works_without_mutating_grants() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let guard = register_scoped_grant_change_hook(move || {
+            let _ = has_any_active_grant("existing_profile");
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+        });
+        let hooks = sessions().grant_change_hooks();
+        fire_hooks(hooks);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(guard);
+        let hooks = sessions().grant_change_hooks();
+        fire_hooks(hooks);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

@@ -1346,7 +1346,10 @@ pub fn resolve_window_owner(pid: i32, window_id: u32) -> WindowOwner {
 /// sits on the active Space of its display. Shares a single `describe_window`
 /// lookup so callers can pass Space routing into capture without repeating
 /// WindowServer IPC inside the capture deadline.
-pub(crate) fn preflight_window_owner(pid: i32, window_id: u32) -> (WindowOwner, Option<bool>) {
+pub(crate) fn preflight_window_owner(
+    pid: i32,
+    window_id: u32,
+) -> (WindowOwner, Option<bool>, Option<WindowDescription>) {
     preflight_window_owner_with(
         describe_window(window_id),
         pid,
@@ -1358,19 +1361,20 @@ fn preflight_window_owner_with(
     window: Option<WindowDescription>,
     pid: i32,
     space_lookup: impl FnOnce(&WindowDescription) -> Option<bool>,
-) -> (WindowOwner, Option<bool>) {
+) -> (WindowOwner, Option<bool>, Option<WindowDescription>) {
     let Some(window) = window else {
-        return (WindowOwner::Unknown, None);
+        return (WindowOwner::Unknown, None, None);
     };
     if window.pid == pid {
         let on_current_space = space_lookup(&window);
-        (WindowOwner::SamePid, on_current_space)
+        (WindowOwner::SamePid, on_current_space, Some(window))
     } else {
         (
             WindowOwner::ForeignPid {
                 owner_pid: window.pid,
                 owner_app_name: window.app_name,
             },
+            None,
             None,
         )
     }
@@ -1957,7 +1961,7 @@ mod tests {
             space_calls += 1;
             Some(true)
         });
-        assert_eq!(unknown, (WindowOwner::Unknown, None));
+        assert_eq!(unknown, (WindowOwner::Unknown, None, None));
         assert_eq!(space_calls, 0);
 
         let foreign = preflight_window_owner_with(Some(desc(99)), 42, |_| {
@@ -1971,6 +1975,7 @@ mod tests {
                     owner_pid: 99,
                     owner_app_name: "Demo".into(),
                 },
+                None,
                 None
             )
         );
@@ -1981,7 +1986,7 @@ mod tests {
             assert_eq!(w.window_id, 77);
             Some(false)
         });
-        assert_eq!(same, (WindowOwner::SamePid, Some(false)));
+        assert_eq!(same, (WindowOwner::SamePid, Some(false), Some(desc(42))));
         assert_eq!(space_calls, 1);
     }
 

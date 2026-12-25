@@ -482,17 +482,44 @@ fn chromium_browser_window(pid: i32) -> bool {
         })
 }
 
+/// Reuse the post-capture `WindowDescription` already verified by the capture
+/// backend when available; otherwise run `lookup`.
+async fn post_capture_window_description<F, Fut>(
+    window_id: u32,
+    prefetched: Option<&crate::capture::WindowCaptureOutcome>,
+    lookup: F,
+) -> (BoundedRead<Option<crate::windows::WindowDescription>>, u64)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = BoundedRead<Option<crate::windows::WindowDescription>>>,
+{
+    if let Some(desc) = prefetched
+        .filter(|outcome| outcome.result.is_ok())
+        .and_then(|outcome| outcome.verified_window.as_ref())
+        .filter(|desc| desc.window_id == window_id)
+    {
+        return (BoundedRead::Resolved(Some(desc.clone())), 0);
+    }
+    let started = std::time::Instant::now();
+    let described = lookup().await;
+    (described, elapsed_ms(started))
+}
+
 /// Validate the bounded `describe_window` result before verifying a screenshot.
 ///
 /// A missing or zero-area window keeps `WindowNotFound` so callers do not bump
 /// `capture_timeout_ms` for a closed window. A lookup timeout never claims the
 /// window disappeared: if a prefetched capture already failed, its error and
-/// trace are preserved; otherwise capture fails closed with `CaptureUnavailable`
-/// and `timed_out = true` so an unvalidated frame is never exposed.
+/// trace are preserved; if a prefetched capture succeeded and `preflight` holds
+/// valid bounds for `window_id`, validate the captured pixel dimensions at
+/// `1x`/`2x` scale against `preflight.bounds` rather than discarding a valid
+/// frame (returning `FrameMismatch` if they disagree); otherwise capture fails
+/// closed with `CaptureUnavailable` and `timed_out = true`.
 fn resolve_capture_bounds(
     window_id: u32,
     described: BoundedRead<Option<&crate::windows::WindowBounds>>,
     prefetched: Option<&crate::capture::WindowCaptureOutcome>,
+    preflight: Option<&crate::windows::WindowDescription>,
     bounds_budget: std::time::Duration,
     lookup_elapsed_ms: u64,
 ) -> Result<crate::windows::WindowBounds, (super::px_frame::PxFrameError, CaptureTrace)> {
@@ -513,14 +540,34 @@ fn resolve_capture_bounds(
             if let Some(outcome) = prefetched {
                 let mut trace = CaptureTrace::from_outcome(outcome);
                 trace.backend = None;
-                if let Err(err) = &outcome.result {
-                    return Err((
-                        super::px_frame::PxFrameError::CaptureUnavailable {
-                            window_id,
-                            reason: err.to_string(),
-                        },
-                        trace,
-                    ));
+                match &outcome.result {
+                    Err(err) => {
+                        return Err((
+                            super::px_frame::PxFrameError::CaptureUnavailable {
+                                window_id,
+                                reason: err.to_string(),
+                            },
+                            trace,
+                        ));
+                    }
+                    Ok(image) => {
+                        if let Some(pre) = preflight.filter(|pre| {
+                            pre.window_id == window_id
+                                && pre.bounds.width > 0.0
+                                && pre.bounds.height > 0.0
+                        }) {
+                            if let Ok((w, h)) = image.dimensions() {
+                                super::px_frame::validate_capture_frame(
+                                    window_id,
+                                    &pre.bounds,
+                                    w,
+                                    h,
+                                )
+                                .map_err(|err| (err, trace.clone()))?;
+                                return Ok(pre.bounds.clone());
+                            }
+                        }
+                    }
                 }
                 trace.timed_out = true;
                 return Err((
@@ -1319,18 +1366,19 @@ impl super::backend::Native {
         // `com.apple.appkit.xpc.openAndSavePanelService`, so the owner-mismatch
         // shape is routine, and the caller must be told the real owner pid.
         let preflight_started = std::time::Instant::now();
-        let (owner, on_current_space) = match tokio::task::spawn_blocking(move || {
-            crate::windows::preflight_window_owner(pid, window_id)
-        })
-        .await
-        {
-            Ok(preflight) => preflight,
-            Err(e) => {
-                return ToolResult::error(format!(
-                    "window ownership lookup for window_id {window_id} failed: {e}"
-                ))
-            }
-        };
+        let (owner, on_current_space, preflight_description) =
+            match tokio::task::spawn_blocking(move || {
+                crate::windows::preflight_window_owner(pid, window_id)
+            })
+            .await
+            {
+                Ok(preflight) => preflight,
+                Err(e) => {
+                    return ToolResult::error(format!(
+                        "window ownership lookup for window_id {window_id} failed: {e}"
+                    ))
+                }
+            };
         if let Some(scope) = crate::ax::window_scope::scope_from_owner(&owner) {
             if let Some(refusal) = window_scope_refusal(pid, window_id, &scope) {
                 return refusal;
@@ -1363,8 +1411,14 @@ impl super::backend::Native {
         let capture_deadline =
             (should_capture && want_tree).then(|| std::time::Instant::now() + capture_budget);
         let prefetched_capture = capture_deadline.and_then(|deadline| {
+            let preflight_for_capture = preflight_description.clone();
             prefetch_capture(true, true, move || {
-                crate::capture::screenshot_window_image_within(window_id, deadline, off_space)
+                crate::capture::screenshot_window_image_within(
+                    window_id,
+                    deadline,
+                    off_space,
+                    preflight_for_capture,
+                )
             })
         });
         let ax_started = std::time::Instant::now();
@@ -1451,6 +1505,7 @@ impl super::backend::Native {
                     Ok(Err(error)) => crate::capture::WindowCaptureOutcome {
                         result: Err(anyhow::anyhow!(error)),
                         backend: None,
+                        verified_window: None,
                         timed_out: false,
                         elapsed_ms: elapsed_ms(ax_started),
                         attempts: Vec::new(),
@@ -1460,6 +1515,7 @@ impl super::backend::Native {
                             "window {window_id} capture timed out after {capture_timeout_ms} ms"
                         )),
                         backend: None,
+                        verified_window: None,
                         timed_out: true,
                         elapsed_ms: capture_timeout_ms,
                         attempts: Vec::new(),
@@ -1486,12 +1542,13 @@ impl super::backend::Native {
                     .unwrap_or(std::time::Duration::ZERO)
                     .max(POST_CAPTURE_PROBE_BUDGET)
             };
-            let lookup_started = std::time::Instant::now();
-            let described = run_bounded(bounds_budget, move || {
-                crate::windows::describe_window(window_id)
-            })
-            .await;
-            let lookup_elapsed_ms = elapsed_ms(lookup_started);
+            let (described, lookup_elapsed_ms) =
+                post_capture_window_description(window_id, prefetched_raw.as_ref(), || {
+                    run_bounded(bounds_budget, move || {
+                        crate::windows::describe_window(window_id)
+                    })
+                })
+                .await;
             let described_bounds = match &described {
                 BoundedRead::Resolved(info) => {
                     BoundedRead::Resolved(info.as_ref().map(|window| &window.bounds))
@@ -1502,6 +1559,7 @@ impl super::backend::Native {
                 window_id,
                 described_bounds,
                 prefetched_raw.as_ref(),
+                preflight_description.as_ref(),
                 bounds_budget,
                 lookup_elapsed_ms,
             );
@@ -1516,6 +1574,14 @@ impl super::backend::Native {
                     None
                 }
                 Ok(bounds) => {
+                    let capture_preflight = if prefetched_raw.is_none() {
+                        match live_lookup.as_ref() {
+                            Some(BoundedRead::Resolved(Some(desc))) => Some(desc.clone()),
+                            _ => preflight_description.clone(),
+                        }
+                    } else {
+                        None
+                    };
                     let res = tokio::task::spawn_blocking(
                         move || -> (
                             Result<WindowCapture, super::px_frame::PxFrameError>,
@@ -1529,7 +1595,10 @@ impl super::backend::Native {
                                 deadline,
                                 |deadline| {
                                     crate::capture::screenshot_window_image_within(
-                                        window_id, deadline, off_space,
+                                        window_id,
+                                        deadline,
+                                        off_space,
+                                        capture_preflight,
                                     )
                                 },
                             );
@@ -2735,6 +2804,7 @@ mod tests {
         crate::capture::WindowCaptureOutcome {
             result: Ok(image),
             backend: Some(backend),
+            verified_window: None,
             timed_out: false,
             elapsed_ms: ms,
             attempts: vec![crate::capture::CaptureAttempt {
@@ -2751,6 +2821,7 @@ mod tests {
         crate::capture::WindowCaptureOutcome {
             result: Err(anyhow::anyhow!("{reason}")),
             backend: None,
+            verified_window: None,
             timed_out,
             elapsed_ms: ms,
             attempts: vec![crate::capture::CaptureAttempt {
@@ -4685,6 +4756,7 @@ mod post_capture_facts_tests {
         let failed_prefetch = crate::capture::WindowCaptureOutcome {
             result: Err(anyhow::anyhow!("capture deadline expired")),
             backend: None,
+            verified_window: None,
             timed_out: true,
             elapsed_ms: 5000,
             attempts: vec![CaptureAttempt {
@@ -4698,14 +4770,22 @@ mod post_capture_facts_tests {
         let ok_prefetch = crate::capture::WindowCaptureOutcome {
             result: Ok(CapturedImage::Png(vec![1, 2, 3])),
             backend: Some(CaptureBackend::Screencapturekit),
+            verified_window: None,
             timed_out: false,
             elapsed_ms: 120,
             attempts: vec![],
         };
 
         assert_eq!(
-            resolve_capture_bounds(WID, BoundedRead::Resolved(Some(&valid)), None, budget, 1)
-                .unwrap(),
+            resolve_capture_bounds(
+                WID,
+                BoundedRead::Resolved(Some(&valid)),
+                None,
+                None,
+                budget,
+                1,
+            )
+            .unwrap(),
             valid
         );
 
@@ -4714,7 +4794,7 @@ mod post_capture_facts_tests {
             BoundedRead::Resolved(Some(&zero)),
         ] {
             let (err, trace) =
-                resolve_capture_bounds(WID, missing, Some(&failed_prefetch), budget, 2)
+                resolve_capture_bounds(WID, missing, Some(&failed_prefetch), None, budget, 2)
                     .unwrap_err();
             assert_eq!(err, PxFrameError::WindowNotFound { window_id: WID });
             assert_eq!(trace.elapsed_ms, 5000);
@@ -4726,6 +4806,7 @@ mod post_capture_facts_tests {
             WID,
             BoundedRead::TimedOut,
             Some(&failed_prefetch),
+            None,
             budget,
             500,
         )
@@ -4741,10 +4822,16 @@ mod post_capture_facts_tests {
         assert_eq!(trace.backend, None);
         assert_eq!(trace.elapsed_ms, 5000);
 
-        // Timed-out lookup after a successful prefetch fails closed rather than exposing it.
-        let (err, trace) =
-            resolve_capture_bounds(WID, BoundedRead::TimedOut, Some(&ok_prefetch), budget, 500)
-                .unwrap_err();
+        // Timed-out lookup after a successful prefetch without preflight bounds fails closed.
+        let (err, trace) = resolve_capture_bounds(
+            WID,
+            BoundedRead::TimedOut,
+            Some(&ok_prefetch),
+            None,
+            budget,
+            500,
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
             PxFrameError::CaptureUnavailable { window_id: WID, ref reason }
@@ -4755,13 +4842,192 @@ mod post_capture_facts_tests {
 
         // Timed-out lookup with no prefetch also fails closed with elapsed_ms.
         let (err, trace) =
-            resolve_capture_bounds(WID, BoundedRead::TimedOut, None, budget, 500).unwrap_err();
+            resolve_capture_bounds(WID, BoundedRead::TimedOut, None, None, budget, 500)
+                .unwrap_err();
         assert!(matches!(
             err,
             PxFrameError::CaptureUnavailable { window_id: WID, .. }
         ));
         assert!(trace.timed_out);
         assert_eq!(trace.elapsed_ms, 500);
+    }
+
+    #[tokio::test]
+    async fn prefetched_ok_with_verified_window_skips_fourth_describe_window() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let verified = desc(WID, PID, 0, true);
+        let outcome = crate::capture::WindowCaptureOutcome {
+            result: Ok(CapturedImage::Rgba(crate::capture::RgbaFrame {
+                width: 800,
+                height: 600,
+                rgba: vec![255; 800 * 600 * 4],
+            })),
+            backend: Some(CaptureBackend::Screencapturekit),
+            verified_window: Some(verified.clone()),
+            timed_out: false,
+            elapsed_ms: 42,
+            attempts: vec![],
+        };
+        let lookups = AtomicUsize::new(0);
+        let (described, elapsed) = post_capture_window_description(WID, Some(&outcome), || async {
+            lookups.fetch_add(1, Ordering::Relaxed);
+            BoundedRead::TimedOut
+        })
+        .await;
+        assert_eq!(lookups.load(Ordering::Relaxed), 0);
+        assert_eq!(elapsed, 0);
+        assert_eq!(described, BoundedRead::Resolved(Some(verified.clone())));
+
+        // When verified_window is absent (fallback backend), the lookup runs.
+        let fallback_outcome = crate::capture::WindowCaptureOutcome {
+            result: Ok(CapturedImage::Rgba(crate::capture::RgbaFrame {
+                width: 800,
+                height: 600,
+                rgba: vec![255; 800 * 600 * 4],
+            })),
+            backend: Some(CaptureBackend::Skylight),
+            verified_window: None,
+            timed_out: false,
+            elapsed_ms: 95,
+            attempts: vec![],
+        };
+        let (described, _) =
+            post_capture_window_description(WID, Some(&fallback_outcome), || async {
+                lookups.fetch_add(1, Ordering::Relaxed);
+                BoundedRead::Resolved(Some(verified.clone()))
+            })
+            .await;
+        assert_eq!(lookups.load(Ordering::Relaxed), 1);
+        assert_eq!(described, BoundedRead::Resolved(Some(verified)));
+    }
+
+    #[test]
+    fn prefetched_ok_falls_back_to_preflight_bounds_on_post_capture_lookup_timeout() {
+        use super::super::px_frame::PxFrameError;
+
+        let rgba = |w: u32, h: u32| {
+            CapturedImage::Rgba(crate::capture::RgbaFrame {
+                width: w,
+                height: h,
+                rgba: vec![255; (w * h * 4) as usize],
+            })
+        };
+        let skylight_ok = |image: CapturedImage| crate::capture::WindowCaptureOutcome {
+            result: Ok(image),
+            backend: Some(CaptureBackend::Skylight),
+            verified_window: None,
+            timed_out: false,
+            elapsed_ms: 950,
+            attempts: vec![CaptureAttempt {
+                backend: CaptureBackend::Skylight,
+                ms: 950,
+                outcome: CaptureAttemptOutcome::Ok,
+                retake: false,
+                detail: None,
+            }],
+        };
+
+        let mut preflight = desc(WID, PID, 0, true);
+        preflight.bounds = WindowBounds {
+            x: 10.0,
+            y: 20.0,
+            width: 300.0,
+            height: 200.0,
+        };
+        let budget = Duration::from_millis(500);
+
+        // 1x and 2x captures matching preflight bounds are preserved.
+        let one_x = skylight_ok(rgba(300, 200));
+        let bounds_1x = resolve_capture_bounds(
+            WID,
+            BoundedRead::TimedOut,
+            Some(&one_x),
+            Some(&preflight),
+            budget,
+            500,
+        )
+        .expect("1x match preserves capture");
+        assert_eq!(bounds_1x, preflight.bounds);
+        let (verified, trace) = verified_capture(
+            WID,
+            Some(one_x),
+            &bounds_1x,
+            std::time::Instant::now() + Duration::from_secs(1),
+            |_| panic!("valid capture must not retake"),
+        );
+        let (_, w, h, scale) = verified.expect("verified 1x frame");
+        assert_eq!((w, h, scale), (300, 200, 1.0));
+        assert_eq!(trace.backend, Some(CaptureBackend::Skylight));
+
+        let two_x = skylight_ok(rgba(600, 400));
+        assert_eq!(
+            resolve_capture_bounds(
+                WID,
+                BoundedRead::TimedOut,
+                Some(&two_x),
+                Some(&preflight),
+                budget,
+                500,
+            )
+            .expect("2x match preserves capture"),
+            preflight.bounds
+        );
+
+        // Mismatched dimensions fail closed with FrameMismatch.
+        let mismatched = skylight_ok(rgba(450, 300));
+        let (err, trace) = resolve_capture_bounds(
+            WID,
+            BoundedRead::TimedOut,
+            Some(&mismatched),
+            Some(&preflight),
+            budget,
+            500,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PxFrameError::FrameMismatch {
+                    window_id: WID,
+                    capture_width: 450,
+                    capture_height: 300,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(trace.backend, None);
+
+        // A resolved None (closed window) still returns WindowNotFound even with matching preflight.
+        let matching_for_closed = skylight_ok(rgba(300, 200));
+        let (err, _) = resolve_capture_bounds(
+            WID,
+            BoundedRead::Resolved(None),
+            Some(&matching_for_closed),
+            Some(&preflight),
+            budget,
+            5,
+        )
+        .unwrap_err();
+        assert_eq!(err, PxFrameError::WindowNotFound { window_id: WID });
+
+        // Undecodable image bytes still fail closed with CaptureUnavailable on timeout.
+        let corrupt = skylight_ok(CapturedImage::Png(vec![1, 2, 3]));
+        let (err, trace) = resolve_capture_bounds(
+            WID,
+            BoundedRead::TimedOut,
+            Some(&corrupt),
+            Some(&preflight),
+            budget,
+            500,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            PxFrameError::CaptureUnavailable { window_id: WID, .. }
+        ));
+        assert!(trace.timed_out);
     }
 
     #[test]

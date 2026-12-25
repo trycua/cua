@@ -447,7 +447,8 @@ async fn locator_deadlines_follow_paused_tokio_clock_across_wall_clock_stalls() 
     }
 }
 
-#[tokio::test]
+// A busy machine must not change how often the target is read.
+#[tokio::test(start_paused = true)]
 async fn a_missing_target_is_read_a_bounded_number_of_times() {
     let harness = Harness::new();
     let result = harness

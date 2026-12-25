@@ -942,6 +942,62 @@ fn redraw(
     Ok(())
 }
 
+fn union_tile(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+/// Output-local `[left, top, right, bottom]` holding every pixel `core` paints.
+fn cursor_tile(core: &RenderStateCore, layout: &OutputLayout) -> Option<[u32; 4]> {
+    const MARGIN: f64 = 64.0;
+    let (x, y) = core.pos;
+    if !core.is_revealed() || core.pinned_target_off_workspace || !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let (ox, oy) = (f64::from(layout.origin_x), f64::from(layout.origin_y));
+    let (w, h) = (f64::from(layout.width), f64::from(layout.height));
+    let pad = f64::from(cursor_overlay::session_badge_extents().above);
+    let badge = cursor_overlay::session_badge_layout(core.session_badge_input(
+        ((x - ox) as f32, (y - oy) as f32),
+        1.0,
+        Some((w as f32, h as f32)),
+    ))
+    .map(|badge| {
+        let rect = badge.rect;
+        [
+            ox + f64::from(rect.left()) - pad,
+            oy + f64::from(rect.top()) - pad,
+            f64::from(rect.width()) + 2.0 * pad,
+            f64::from(rect.height()) + 2.0 * pad,
+        ]
+    });
+    let around = [x - MARGIN, y - MARGIN, 2.0 * MARGIN, 2.0 * MARGIN];
+    let [left, top, right, bottom] = [
+        Some(around),
+        badge,
+        core.theme_bounds(),
+        core.effect_bounds(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|rect| rect.iter().all(|v| v.is_finite()))
+    .fold(
+        [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
+        |b, [x, y, w, h]| [b[0].min(x), b[1].min(y), b[2].max(x + w), b[3].max(y + h)],
+    );
+    let tile = [
+        (left - ox).floor().clamp(0.0, w) as u32,
+        (top - oy).floor().clamp(0.0, h) as u32,
+        (right - ox).ceil().clamp(0.0, w) as u32,
+        (bottom - oy).ceil().clamp(0.0, h) as u32,
+    ];
+    (tile[2] > tile[0] && tile[3] > tile[1]).then_some(tile)
+}
+
 fn redraw_output(
     state: &mut OverlayState,
     render: &RenderMap,
@@ -963,53 +1019,59 @@ fn redraw_output(
         .checked_mul(4)
         .ok_or_else(|| anyhow::anyhow!("overlay row overflow"))?;
     let buffer = super::shm::Buffer::create(shm, qh, (wl_shm::Format::Argb8888, w, h, stride))?;
-    let mut pm = tiny_skia::Pixmap::new(w, h)
-        .ok_or_else(|| anyhow::anyhow!("cannot allocate {w}x{h} overlay pixmap"))?;
     let mut painted_positions = Vec::new();
-    {
-        // HashMap iteration is intentionally normalized by key so overlapping
-        // named cursors composite deterministically from frame to frame.
-        for (_, core) in visible_cores_for_output(&render.cursors, layouts, target.id) {
+    // HashMap iteration is intentionally normalized by key so overlapping
+    // named cursors composite deterministically from frame to frame.
+    let cores = visible_cores_for_output(&render.cursors, layouts, target.id);
+    let tile = cores
+        .iter()
+        .filter_map(|(_, core)| cursor_tile(core, &layout))
+        .reduce(union_tile);
+    if let Some([left, top, right, bottom]) = tile {
+        let (tw, th) = (right - left, bottom - top);
+        let mut pm = tiny_skia::Pixmap::new(tw, th)
+            .ok_or_else(|| anyhow::anyhow!("cannot allocate {tw}x{th} overlay pixmap"))?;
+        for (_, core) in cores {
             cursor_overlay::paint_cursor(
                 &mut pm,
                 core,
-                f64::from(layout.origin_x),
-                f64::from(layout.origin_y),
+                f64::from(layout.origin_x) + f64::from(left),
+                f64::from(layout.origin_y) + f64::from(top),
                 None,
                 1.0,
             );
             painted_positions.push(core.pos);
         }
-    }
 
-    // CUA_OVERLAY_DEBUG=1 paints a 60x60 magenta square at the cursor's
-    // current pos on top of the gradient arrow. Useful when validating
-    // layer-shell visibility on a new compositor — the gradient arrow is
-    // small at native scale and easy to miss in a screenshot, while the
-    // magenta block is impossible to miss.
-    if std::env::var_os("CUA_OVERLAY_DEBUG").is_some() {
-        for &(cursor_x, cursor_y) in &painted_positions {
-            let cx = (cursor_x - f64::from(layout.origin_x)) as i32;
-            let cy = (cursor_y - f64::from(layout.origin_y)) as i32;
-            let half = 30i32;
-            for dy in -half..half {
-                for dx in -half..half {
-                    let px = cx + dx;
-                    let py = cy + dy;
-                    if px < 0 || py < 0 || px >= w as i32 || py >= h as i32 {
-                        continue;
+        // CUA_OVERLAY_DEBUG=1 paints a 60x60 magenta square at the cursor's
+        // current pos on top of the gradient arrow. Useful when validating
+        // layer-shell visibility on a new compositor. The gradient arrow is
+        // small at native scale and easy to miss in a screenshot, while the
+        // magenta block is impossible to miss.
+        if std::env::var_os("CUA_OVERLAY_DEBUG").is_some() {
+            for &(cursor_x, cursor_y) in &painted_positions {
+                let cx = (cursor_x - f64::from(layout.origin_x)) as i32 - left as i32;
+                let cy = (cursor_y - f64::from(layout.origin_y)) as i32 - top as i32;
+                let half = 30i32;
+                for dy in -half..half {
+                    for dx in -half..half {
+                        let px = cx + dx;
+                        let py = cy + dy;
+                        if px < 0 || py < 0 || px >= tw as i32 || py >= th as i32 {
+                            continue;
+                        }
+                        let off = ((py as usize) * (tw as usize) + (px as usize)) * 4;
+                        pm.data_mut()[off] = 0xFF; // R
+                        pm.data_mut()[off + 1] = 0x00; // G
+                        pm.data_mut()[off + 2] = 0xFF; // B
+                        pm.data_mut()[off + 3] = 0xFF; // A
                     }
-                    let off = ((py as usize) * (w as usize) + (px as usize)) * 4;
-                    pm.data_mut()[off] = 0xFF; // R
-                    pm.data_mut()[off + 1] = 0x00; // G
-                    pm.data_mut()[off + 2] = 0xFF; // B
-                    pm.data_mut()[off + 3] = 0xFF; // A
                 }
             }
         }
+        buffer.paint_tile(pm.data_mut(), left, top, tw)?;
     }
 
-    buffer.paint(pm.data_mut())?;
     let buffer_id = buffer.object.id().protocol_id();
     dbg(&format!(
         "redraw output={} origin=({}, {}) w={w} h={h} stride={stride} buf_id={buffer_id} cursors={}",
@@ -1412,6 +1474,36 @@ mod tests {
         assert_eq!(select_output(&layouts, 400.0, 300.0).unwrap().id, 4);
         assert_eq!(visible_cores_for_output(&cores, &layouts, 4).len(), 1);
         assert!(visible_cores_for_output(&cores, &layouts, 8).is_empty());
+    }
+
+    #[test]
+    fn a_cursor_tile_is_small_and_holds_every_painted_pixel() {
+        let layout = OutputLayout {
+            id: 3,
+            origin_x: -1920,
+            origin_y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        for pos in [(-1000.0, 500.0), (-1919.0, 1.0), (-2.0, 1078.0)] {
+            let mut core = positioned_core();
+            core.pos = pos;
+            let [left, top, right, bottom] = cursor_tile(&core, &layout).unwrap();
+            assert!((right - left) * (bottom - top) < 1920 * 1080 / 10);
+            let mut screen = tiny_skia::Pixmap::new(1920, 1080).unwrap();
+            cursor_overlay::paint_cursor(&mut screen, &core, -1920.0, 0.0, None, 1.0);
+            let painted: Vec<(u32, u32)> = (0..1080)
+                .flat_map(|y| (0..1920).map(move |x| (x, y)))
+                .filter(|&(x, y)| screen.pixel(x, y).unwrap().alpha() > 0)
+                .collect();
+            assert!(!painted.is_empty(), "{pos:?}");
+            assert!(
+                painted
+                    .iter()
+                    .all(|(x, y)| (left..right).contains(x) && (top..bottom).contains(y)),
+                "{pos:?}"
+            );
+        }
     }
 
     #[test]

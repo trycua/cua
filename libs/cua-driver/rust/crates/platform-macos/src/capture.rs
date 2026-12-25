@@ -1401,12 +1401,13 @@ fn is_fully_transparent_image(image: &CapturedImage) -> bool {
     }
 }
 
-/// If a display-cropped snapshot returned a fully transparent frame while the
+/// If a display-cropped snapshot returned no verified pixels while the
 /// window identity still matched, run `fallback` (which rebuilds on
 /// `desktopIndependentWindow:`). The injected form keeps the fallback contract
 /// deterministic and testable without ScreenCaptureKit.
 fn capture_with_transparent_fallback<F>(
     uses_display_crop: bool,
+    verified_pixels: bool,
     outcome: CaptureIdentityValidation,
     fallback: F,
 ) -> anyhow::Result<CaptureIdentityValidation>
@@ -1414,27 +1415,27 @@ where
     F: FnOnce() -> anyhow::Result<CaptureIdentityValidation>,
 {
     match outcome {
-        CaptureIdentityValidation::Matched(ref image)
-            if uses_display_crop && is_fully_transparent_image(image) =>
-        {
+        CaptureIdentityValidation::Matched(_) if uses_display_crop && !verified_pixels => {
             fallback()
         }
         other => Ok(other),
     }
 }
 
+/// The outcome, and whether it holds verified pixels (scanned once here).
 fn capture_window_from_plan_validated(
     window_id: u32,
     plan: &WindowCapturePlan,
-) -> anyhow::Result<CaptureIdentityValidation> {
+) -> anyhow::Result<(CaptureIdentityValidation, bool)> {
     let result = capture_then_validate_identity(
         plan.identity,
         || capture_window_from_plan(window_id, plan),
         || current_window_capture_identity(window_id, plan.identity.mode),
     )?;
+    let verified_pixels = result.has_verified_pixels();
     plan.verified_snapshot
-        .store(result.has_verified_pixels(), Ordering::Relaxed);
-    Ok(result)
+        .store(verified_pixels, Ordering::Relaxed);
+    Ok((result, verified_pixels))
 }
 
 fn capture_snapshot_from_plan_validated(
@@ -1442,8 +1443,8 @@ fn capture_snapshot_from_plan_validated(
     plan: &std::sync::Arc<WindowCapturePlan>,
     deadline: Instant,
 ) -> anyhow::Result<CaptureIdentityValidation> {
-    let outcome = capture_window_from_plan_validated(window_id, plan)?;
-    capture_with_transparent_fallback(plan.uses_display_crop, outcome, || {
+    let (outcome, verified_pixels) = capture_window_from_plan_validated(window_id, plan)?;
+    capture_with_transparent_fallback(plan.uses_display_crop, verified_pixels, outcome, || {
         if remaining_budget(deadline).is_none() {
             anyhow::bail!(
                 "display-cropped capture of window {window_id} was fully transparent; \
@@ -1469,22 +1470,20 @@ fn capture_snapshot_from_plan_validated(
                  capture deadline expired before desktop-independent capture"
             );
         }
-        let fallback_outcome = capture_window_from_plan_validated(window_id, &fallback_plan)
-            .map_err(|error| {
+        let (fallback_outcome, fallback_verified) =
+            capture_window_from_plan_validated(window_id, &fallback_plan).map_err(|error| {
                 anyhow::anyhow!(
                     "display-cropped capture of window {window_id} was fully transparent; \
                      desktop-independent fallback capture failed: {error:#}"
                 )
             })?;
-        if let CaptureIdentityValidation::Matched(ref image) = fallback_outcome {
-            if !is_fully_transparent_image(image) {
-                let mut cache = lock_window_plan_cache();
-                cache.insert_at(
-                    (window_id, WindowCaptureMode::Snapshot),
-                    std::sync::Arc::clone(&fallback_plan),
-                    Instant::now(),
-                );
-            }
+        if fallback_verified {
+            let mut cache = lock_window_plan_cache();
+            cache.insert_at(
+                (window_id, WindowCaptureMode::Snapshot),
+                std::sync::Arc::clone(&fallback_plan),
+                Instant::now(),
+            );
         }
         Ok(fallback_outcome)
     })
@@ -2955,6 +2954,7 @@ mod tests {
         let fallback_calls = Cell::new(0u32);
         let got = capture_with_transparent_fallback(
             true,
+            false,
             CaptureIdentityValidation::Matched(transparent.clone()),
             || {
                 fallback_calls.set(fallback_calls.get() + 1);
@@ -2968,6 +2968,7 @@ mod tests {
         // Opaque display-cropped frame does not invoke fallback.
         let got_opaque = capture_with_transparent_fallback(
             true,
+            true,
             CaptureIdentityValidation::Matched(opaque.clone()),
             || panic!("opaque crop must not fall back"),
         )
@@ -2976,6 +2977,7 @@ mod tests {
 
         // Already on desktopIndependentWindow: do not recurse on transparent frame.
         let got_non_crop = capture_with_transparent_fallback(
+            false,
             false,
             CaptureIdentityValidation::Matched(transparent.clone()),
             || panic!("non-cropped plan must not fall back"),
@@ -3000,6 +3002,7 @@ mod tests {
         );
         let got_changed = capture_with_transparent_fallback(
             true,
+            false,
             CaptureIdentityValidation::Changed(changed),
             || panic!("identity change must not invoke transparent fallback"),
         )

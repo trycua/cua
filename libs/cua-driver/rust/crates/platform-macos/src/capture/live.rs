@@ -143,14 +143,15 @@ fn start(
             SCStreamOutputType::Screen,
         )
         .context("window stream handler refused")?;
-    ensure!(
-        !ready.is_closed() && current_window_capture_identity(window, mode)? == identity,
-        "window subscription expired"
-    );
     // Building the filter can outlast the preview that allowed this stream.
     ensure!(
         consented(),
         "window preview expired before the stream started"
+    );
+    // Last, because the consent read can block for up to a second.
+    ensure!(
+        !ready.is_closed() && current_window_capture_identity(window, mode)? == identity,
+        "window subscription expired"
     );
     stream
         .start_capture()

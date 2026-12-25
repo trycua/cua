@@ -530,18 +530,26 @@ impl super::backend::Native {
         let ax_started = std::time::Instant::now();
         let (tree_result, prepared_snapshot) = if want_tree {
             let q = view.key.query.clone();
+            // A search, a driver-internal check and a full read look at every
+            // row; an ordinary read lists the rows a person could see.
+            let every_row = observation_only
+                || view.options.full_output
+                || q.as_deref().is_some_and(|q| !q.trim().is_empty());
             // `timeout_ms` bounds the walk itself: it returns the partial tree
             // when the budget runs out. The outer deadline is only a backstop
             // for an AX call that ignores the per-element messaging timeout
             // (dropping a spawn_blocking JoinHandle cannot cancel it).
             let walk_future = tokio::task::spawn_blocking(move || {
-                let tree = crate::ax::tree::walk_tree_with_web_content(
+                let tree = crate::ax::tree::walk_tree_reaching(
                     pid,
                     Some((window_id, owner)),
                     q.as_deref(),
                     max_depth,
                     cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements),
-                    true,
+                    crate::ax::tree::Reach {
+                        web_content: true,
+                        every_row,
+                    },
                 );
                 let payload = crate::ax::snapshot::AxSnapshot::from_nodes(&tree.nodes);
                 (tree, payload)
@@ -822,16 +830,20 @@ impl super::backend::Native {
             capture_trace.timed_out,
         );
 
+        // WindowServer's word on the window now that the walk and the capture
+        // are over: its size, owner, title and Space all come from this one
+        // lookup.
+        let live = crate::windows::describe_window(window_id);
         // The size the image was validated against, or the live one when this
         // read took no image. Both use the live display's scale.
-        let geometry = (!observation_only && screenshot_frame_error.is_none())
-            .then(|| crate::windows::describe_window(window_id))
-            .flatten()
+        let geometry = live
+            .as_ref()
+            .filter(|_| !observation_only && screenshot_frame_error.is_none())
             .map(|live| {
-                let scale = crate::capture::window_display_scale(&live);
+                let scale = crate::capture::window_display_scale(live);
                 let bounds = screenshot_frame
                     .as_ref()
-                    .map_or(live.bounds, |(captured, _)| captured.clone());
+                    .map_or(&live.bounds, |(captured, _)| captured);
                 WindowGeometry::new((bounds.width, bounds.height), scale)
             });
         let frame_input = frame_update(
@@ -866,12 +878,12 @@ impl super::backend::Native {
                     sid,
                     &tree.nodes,
                 );
-                if screenshot.is_none() {
+                if let (None, Some(live)) = (&screenshot, &live) {
                     crate::fast_path_guard::record_window(
                         &self.state.guard_store,
                         session_id.as_deref(),
                         pid,
-                        window_id,
+                        live,
                     );
                 }
             }
@@ -1082,11 +1094,10 @@ impl super::backend::Native {
             apply_screenshot_frame_error(&mut structured, &error);
         }
         // Window identity metadata (additive): the owning app and the window's
-        // title for the requested window_id. A cheap WindowServer lookup that
-        // names the surface even on the capture-only path, where no AX tree is
-        // present to identify it. Omitted per-field when WindowServer reports an
-        // empty string.
-        if let Some(info) = crate::windows::describe_window(window_id) {
+        // title for the requested window_id, which name the surface even on the
+        // capture-only path, where no AX tree is present to identify it.
+        // Omitted per-field when WindowServer reports an empty string.
+        if let Some(info) = &live {
             if !info.app_name.is_empty() {
                 structured["app_name"] = serde_json::json!(info.app_name);
             }
@@ -1094,7 +1105,10 @@ impl super::backend::Native {
                 structured["window_title"] = serde_json::json!(info.title);
             }
         }
-        let on_current_space = crate::windows::window_on_current_space_by_id(window_id);
+        let on_current_space = live
+            .as_ref()
+            .and_then(crate::windows::window_space_view)
+            .and_then(|view| view.on_current_space);
         if on_current_space == Some(false) {
             structured["on_current_space"] = serde_json::json!(false);
         }

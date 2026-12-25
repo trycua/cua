@@ -15,7 +15,7 @@
 
 use core_foundation::{
     array::{CFArray, CFArrayRef},
-    base::{CFEqual, CFIndex, CFRelease, CFRetain, CFType, CFTypeID, CFTypeRef, TCFType},
+    base::{CFEqual, CFHash, CFIndex, CFRelease, CFRetain, CFType, CFTypeID, CFTypeRef, TCFType},
     boolean::CFBoolean,
     number::CFNumber,
     string::{CFString as CFStr, CFStringRef},
@@ -105,6 +105,15 @@ impl std::fmt::Debug for Ax {
 impl PartialEq for Ax {
     fn eq(&self, other: &Self) -> bool {
         unsafe { CFEqual(self.0 as CFTypeRef, other.0 as CFTypeRef) != 0 }
+    }
+}
+
+impl Eq for Ax {}
+
+/// Agrees with [`PartialEq`]: CoreFoundation hashes equal elements alike.
+impl std::hash::Hash for Ax {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_usize(unsafe { CFHash(self.0 as CFTypeRef) } as usize);
     }
 }
 

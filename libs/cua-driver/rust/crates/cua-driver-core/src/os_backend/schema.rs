@@ -256,7 +256,8 @@ impl Operation {
                     z_index; null means stacking is unavailable, so do not infer it from array order.",
             },
             Activate => match platform {
-                Linux => "Persistently activate a window so subsequent input lands on it. This deliberately breaks the \
+                Linux => "Persistently activate a window. Activation does not bind subsequent input to that window: \
+                    focus may change before an independent input call. This deliberately breaks the \
                     no-foreground contract and is not part of the normal input ladder. For an ordinary \
                     `background_unavailable` response, retry only the refused action with \
                     `delivery_mode:\"foreground\"`; the input tool performs its own activate, act, and restore \
@@ -1132,4 +1133,12 @@ fn windows_press_key_lists_canonical_key_vocabulary() {
         );
     }
     assert!(!key_desc.contains("see the Key vocabulary"));
+}
+
+#[test]
+fn linux_bring_to_front_warns_activation_does_not_bind_later_input() {
+    let def = Activate.definition(Linux);
+    assert_eq!(def.name, "bring_to_front");
+    assert!(def.description.contains("does not bind subsequent input"));
+    assert!(!def.description.contains("so subsequent input lands on it"));
 }

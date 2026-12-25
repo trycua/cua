@@ -125,27 +125,31 @@ pub fn read_image(
 }
 
 /// Record only the window fingerprint (tree-only reads).
-pub fn record_window(store: &GuardStore, session: Option<&str>, pid: i32, window_id: u32) {
+pub(crate) fn record_window(
+    store: &GuardStore,
+    session: Option<&str>,
+    pid: i32,
+    window: &crate::windows::WindowDescription,
+) {
     if !fp::mode().checks() {
         return;
     }
-    if let Some(info) = crate::windows::window_info_by_id(window_id) {
-        let scale = store
-            .window(session, pid, u64::from(window_id))
-            .map(|w| w.scale)
-            .unwrap_or(0.0);
-        let b = info.bounds;
-        store.put_window(
-            session,
+    let window_id = u64::from(window.window_id);
+    let scale = store
+        .window(session, pid, window_id)
+        .map(|w| w.scale)
+        .unwrap_or(0.0);
+    let b = &window.bounds;
+    store.put_window(
+        session,
+        pid,
+        WindowFingerprint {
+            window_id,
             pid,
-            WindowFingerprint {
-                window_id: u64::from(window_id),
-                pid,
-                frame: Rect::new(b.x, b.y, b.width, b.height),
-                scale,
-            },
-        );
-    }
+            frame: Rect::new(b.x, b.y, b.width, b.height),
+            scale,
+        },
+    );
 }
 
 // ── Act time: live reads ─────────────────────────────────────────────────

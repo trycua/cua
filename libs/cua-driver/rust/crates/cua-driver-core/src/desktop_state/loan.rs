@@ -126,7 +126,7 @@ pub enum Release {
 
 /// A second, one-shot readback for an owned dialog after handback. Only
 /// an adapter that can check modality, parentage and user activity opts in.
-pub(super) type OnDialog = Box<dyn FnOnce(Window) -> Result<()> + Send>;
+pub type OnDialog = Box<dyn FnOnce(Window) -> Result<()> + Send>;
 type Restore = Box<dyn FnOnce(Release) -> Result<Option<OnDialog>> + Send>;
 
 pub(super) struct Loan {
@@ -627,7 +627,7 @@ impl Worker {
 
     /// Return a follow-up check only after a positive native handback.
     /// No active loan or new input can be created by that check.
-    pub(super) fn begin_with_modal_guard(
+    pub fn begin_with_modal_guard(
         target: Window,
         prior: Window,
         mode: Mode,

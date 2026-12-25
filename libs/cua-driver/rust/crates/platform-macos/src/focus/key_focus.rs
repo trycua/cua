@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Keep the user's key window while the driver acts on an app behind it, on
-//! desktops where a process can take key focus or activate itself.
+//! Keep the user's key window while the driver acts on an app behind it. Any
+//! macOS process can take key focus or activate itself.
 //!
 //! A background target can disturb the user in three ways, and no client can
 //! forbid any of them. It can take key focus for a menu, so the user's typing
@@ -32,9 +32,10 @@
 //! during a lookup: at any other time the app must see them, or its menu items
 //! validate against a stale key window.
 
-use super::{
-    desktop, spawn_blocking, DesktopMode, DesktopState, Event, OrderWatch, SuppressionLease,
-    UndoWatch, Window,
+use super::undo::{OrderWatch, SuppressionLease};
+use super::{focus_state, FocusState};
+use cua_driver_core::desktop_state::{
+    desktop, spawn_blocking, DesktopMode, DesktopState, Event, UndoWatch, Undone, Window,
 };
 use std::future::Future;
 use std::time::{Duration, Instant};
@@ -128,18 +129,6 @@ pub trait KeyFocusNative: Sync {
     fn release(&self, theft: i32) -> bool;
 }
 
-/// How often the guard has undone a background target's raise or
-/// self-activation since the process started. An action compares these before
-/// and after to tell the caller that the user's window was disturbed and put
-/// back.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Undone {
-    /// The target's window was raised over the user's window and put back.
-    pub raises: u64,
-    /// The target activated itself and the user's app was made active again.
-    pub activations: u64,
-}
-
 /// What the guard remembers between actions.
 #[derive(Default)]
 pub(super) struct Keys {
@@ -167,24 +156,25 @@ fn release_newest_below(own: i32, mut release: impl FnMut(i32) -> bool) -> Optio
 #[derive(Clone, Copy)]
 pub struct KeyFocus {
     native: &'static dyn KeyFocusNative,
-    /// A desktop other than the process-wide one, for tests.
-    desktop: Option<&'static DesktopState>,
+    /// A desktop and a focus state other than the process-wide ones, for tests.
+    own: Option<(&'static DesktopState, &'static FocusState)>,
 }
 
 impl KeyFocus {
     pub const fn new(native: &'static dyn KeyFocusNative) -> Self {
-        Self {
-            native,
-            desktop: None,
-        }
+        Self { native, own: None }
     }
 
     pub(super) fn desktop(self) -> &'static DesktopState {
-        self.desktop.unwrap_or_else(desktop)
+        self.own.map_or_else(desktop, |own| own.0)
+    }
+
+    pub(super) fn state(self) -> &'static FocusState {
+        self.own.map_or_else(focus_state, |own| own.1)
     }
 
     fn with_keys<T>(self, f: impl FnOnce(&mut Keys) -> T) -> T {
-        f(&mut self.desktop().lock().keys)
+        f(&mut self.state().lock().keys)
     }
 
     /// The app to give the front back to, unless the host leaves focus alone.
@@ -263,7 +253,7 @@ impl KeyFocus {
         // epoch, its ordering is preserved, so a transient raise from an
         // earlier step is not mistaken for the user's resting window order.
         let undo = UndoWatch::arm_on(|| self.desktop());
-        let watch = self.desktop().guard_order(target, front, undo, self, stack);
+        let watch = self.guard_order(target, front, undo, stack);
         if !self.listen(front) {
             return None;
         }
@@ -300,7 +290,7 @@ impl KeyFocus {
     /// Whether `listener` on `pid` is still wanted, so the driver keeps none
     /// on the user's app between tasks. Forgets it when it is not.
     pub fn keep_listener(self, pid: i32, listener: usize) -> bool {
-        let state = &mut *self.desktop().lock();
+        let state = &mut *self.state().lock();
         let (rights, keys) = (&state.rights, &mut state.keys);
         let wanted = rights.guards(Some(pid)) || (keys.front == Some(pid) && rights.guards(None));
         let live = keys.listeners.contains(&(pid, listener));
@@ -322,7 +312,7 @@ impl KeyFocus {
         let Ok(thief) = i32::try_from(thief) else {
             return false;
         };
-        let state = self.desktop().lock();
+        let state = self.state().lock();
         if thief == std::process::id() as i32 {
             let lookup = state.keys.lookup_until;
             return lookup.is_some_and(|until| Instant::now() < until);
@@ -421,7 +411,7 @@ impl KeyFocus {
             pid: pid as u32,
             id: 0,
         }));
-        self.desktop().activation_changed(
+        self.state().activation_changed(
             pid,
             || self.native.user_switched(),
             |prior| {
@@ -446,7 +436,7 @@ impl KeyFocus {
         }
         self.native.observe();
         tracing::trace!(target, allowed, prior, origin, "watching activations");
-        Some(self.desktop().suppress(target, allowed, prior, undo))
+        Some(self.state().suppress(target, allowed, prior, undo))
     }
 
     /// Both protections for an action that runs on this blocking worker, unless
@@ -552,40 +542,40 @@ pub(super) mod tests {
     use super::*;
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    pub(in crate::desktop_state) const USER: i32 = -71;
-    pub(in crate::desktop_state) const TARGET: i32 = -72;
+    pub(in crate::focus) const USER: i32 = -71;
+    pub(in crate::focus) const TARGET: i32 = -72;
     const OTHER: i32 = -73;
 
     /// A window server that moves only when a test or the guard moves it.
-    pub(in crate::desktop_state) struct Desk {
-        pub(in crate::desktop_state) front: Option<i32>,
-        pub(in crate::desktop_state) key: Option<i32>,
-        pub(in crate::desktop_state) stack: WindowStack,
-        pub(in crate::desktop_state) user_switched: bool,
+    pub(in crate::focus) struct Desk {
+        pub(in crate::focus) front: Option<i32>,
+        pub(in crate::focus) key: Option<i32>,
+        pub(in crate::focus) stack: WindowStack,
+        pub(in crate::focus) user_switched: bool,
         /// Whether fronting an exact window works.
-        pub(in crate::desktop_state) obeys: bool,
+        pub(in crate::focus) obeys: bool,
         menu: bool,
         thefts: Vec<i32>,
         next_theft: i32,
-        pub(in crate::desktop_state) calls: Vec<String>,
+        pub(in crate::focus) calls: Vec<String>,
         frontmost_calls: usize,
         key_holder_calls: usize,
     }
 
     impl Desk {
         /// Put the windows of `pid` in front of all others.
-        pub(in crate::desktop_state) fn lift(&mut self, pid: i32) {
+        pub(in crate::focus) fn lift(&mut self, pid: i32) {
             self.stack.0.sort_by_key(|w| w.pid != pid);
         }
     }
 
-    pub(in crate::desktop_state) struct Fake {
+    pub(in crate::focus) struct Fake {
         desk: Mutex<Desk>,
-        machine: &'static DesktopState,
+        focus: &'static FocusState,
     }
 
     impl Fake {
-        pub(in crate::desktop_state) fn desk(&self) -> MutexGuard<'_, Desk> {
+        pub(in crate::focus) fn desk(&self) -> MutexGuard<'_, Desk> {
             self.desk.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
@@ -598,19 +588,19 @@ pub(super) mod tests {
         }
     }
 
-    pub(in crate::desktop_state) fn win(pid: i32, ordinary: bool, id: u32) -> StackedWindow {
+    pub(in crate::focus) fn win(pid: i32, ordinary: bool, id: u32) -> StackedWindow {
         StackedWindow { pid, id, ordinary }
     }
 
     /// Front to back.
-    pub(in crate::desktop_state) fn stack(windows: &[StackedWindow]) -> WindowStack {
+    pub(in crate::focus) fn stack(windows: &[StackedWindow]) -> WindowStack {
         WindowStack(windows.to_vec())
     }
 
     /// The user's window over the target's, on a desktop of its own.
-    pub(in crate::desktop_state) fn desk() -> (&'static Fake, KeyFocus) {
+    pub(in crate::focus) fn desk() -> (&'static Fake, KeyFocus) {
         let fake: &'static Fake = Box::leak(Box::new(Fake {
-            machine: Box::leak(Box::default()),
+            focus: Box::leak(Box::default()),
             desk: Mutex::new(Desk {
                 front: Some(USER),
                 key: Some(USER),
@@ -627,7 +617,7 @@ pub(super) mod tests {
         }));
         let guard = KeyFocus {
             native: fake,
-            desktop: Some(fake.machine),
+            own: Some((Box::leak(Box::default()), fake.focus)),
         };
         (fake, guard)
     }
@@ -639,7 +629,7 @@ pub(super) mod tests {
         fn observe(&self) {}
         fn listen(&self, pid: i32) -> bool {
             self.call(format!("listen {pid}"));
-            let keys = &mut self.machine.lock().keys;
+            let keys = &mut self.focus.lock().keys;
             keys.listeners.push((pid, pid.unsigned_abs() as usize));
             true
         }
@@ -790,7 +780,8 @@ pub(super) mod tests {
     #[test]
     fn only_the_targets_own_activation_is_reverted() {
         let (fake, guard) = desk();
-        let revert = |target, front| guard.revert(target, front, &UndoWatch::arm());
+        let undo = || UndoWatch::arm_on(|| guard.desktop());
+        let revert = |target, front| guard.revert(target, front, &undo());
         // The user's app is still in front, or a third app took it (not ours to
         // undo), or nothing is known.
         for front in [Some(USER), Some(OTHER), None] {
@@ -942,9 +933,8 @@ pub(super) mod tests {
     #[test]
     fn a_listener_ends_with_the_last_guarded_target() {
         let (_, guard) = desk();
-        let watch = guard
-            .desktop()
-            .guard_order(TARGET, USER, UndoWatch::arm(), guard, None);
+        let undo = UndoWatch::arm_on(|| guard.desktop());
+        let watch = guard.guard_order(TARGET, USER, undo, None);
         guard.with_keys(|keys| keys.front = Some(USER));
         for (pid, listener) in [(USER, 1), (TARGET, 2), (OTHER, 3)] {
             guard.add_listener(pid, listener);

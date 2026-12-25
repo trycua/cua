@@ -23,9 +23,8 @@
 //! `same_app_dialog`. A toolkit keyboard grab held by an open menu cannot be
 //! undone without closing the menu, so it is reported as `grab_held_by`.
 
-use super::loan::OnDialog;
-use super::{desktop, Dispatch, Mode, Release, Window, Worker};
 use anyhow::{bail, ensure, Result};
+use cua_driver_core::desktop_state::{desktop, Dispatch, Mode, OnDialog, Release, Window, Worker};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -375,7 +374,7 @@ pub fn borrow<S: SavedFocus + Send + Sync + 'static>(
         .map(Arc::new);
     let window = prior.as_deref().map(S::prior).unwrap_or_default();
     let borrowed = window.id != 0 && window.id != target.id;
-    let report_menu = borrowed && !crate::pacing::in_batch();
+    let report_menu = borrowed && !cua_driver_core::pacing::in_batch();
     let saved = prior.as_ref().filter(|_| report_menu).cloned();
     let mode = if borrowed {
         Mode::Borrowed

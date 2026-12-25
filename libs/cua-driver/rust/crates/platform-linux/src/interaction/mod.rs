@@ -142,8 +142,8 @@ pub fn with_x11_foreground<T>(
     mode: RestoreMode,
     body: impl FnOnce(Request<'_>) -> Result<T>,
 ) -> Result<(T, ForegroundReport)> {
+    use crate::input::handback::{popup_after, Borrowed};
     use crate::input::{focus_guard, foreground as x11};
-    use cua_driver_core::desktop_state::handback::{popup_after, Borrowed};
     use cua_driver_core::desktop_state::Worker;
     if DesktopMode::foreground() {
         let worker = Worker::direct()?;

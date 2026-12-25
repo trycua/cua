@@ -6,26 +6,20 @@
 //! it drains, even if the caller disappears.
 
 pub mod foreground;
-pub mod handback;
-mod key_focus;
 mod loan;
 mod machine;
 mod undo;
 use crate::tool::DesktopLease;
-pub use handback::{FocusGuardReport, SameAppWindow};
-pub use key_focus::{FocusGuard, KeyFocus, KeyFocusNative, StackedWindow, Undone, WindowStack};
 pub(crate) use loan::acquired;
 use loan::Owner;
 pub use loan::{
-    request, FocusCleanupError, Mode, PendingRelease, Release, Worker, MAX_BORROW_DURATION,
-    MAX_IDLE_GAP,
+    request, FocusCleanupError, Mode, OnDialog, PendingRelease, Release, Worker,
+    MAX_BORROW_DURATION, MAX_IDLE_GAP,
 };
-pub use machine::{
-    desktop, Bounds, DesktopSnapshot, DesktopState, Event, ForegroundHold, Ready, Repaint, Window,
-};
+pub use machine::{desktop, Bounds, DesktopSnapshot, DesktopState, Event, Ready, Repaint, Window};
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
-pub use undo::{OrderWatch, SuppressionLease, UndoWatch};
+pub use undo::{UndoWatch, Undone};
 
 /// The host selects the desktop policy once for a request. A per-action
 /// foreground fallback on an isolated desktop still borrows and restores

@@ -11,9 +11,10 @@
 //! Symbols are resolved at first use. When one is missing its function reports
 //! failure, and event posts fall back to the public `CGEvent::post_to_pid`.
 
+use crate::focus::front::Turn;
+use crate::focus::held_app::ActivationLease;
+use crate::key_focus_guard::KEY_FOCUS;
 use core_graphics::geometry::CGPoint;
-use cua_driver_core::desktop_state::foreground::ActivationLease;
-use cua_driver_core::desktop_state::foreground::Turn;
 use cua_driver_core::desktop_state::{desktop, Dispatch, Mode, Window, Worker};
 use cua_driver_core::pacing::poll_until;
 use libc::pid_t;
@@ -344,7 +345,7 @@ const KEY_RECORD_SETTLE: Duration = Duration::from_millis(120);
 /// Returns `true` when every record was posted. Whether the app acted on them
 /// is for the caller to confirm.
 pub fn post_window_key_records(pid: pid_t, current: Option<u32>, target: u32) -> bool {
-    desktop().end_detached();
+    KEY_FOCUS.end_detached();
     let mut ok = true;
     if let Some(current) = defocused(current, target) {
         ok &= post_records(pid, target, &[app_activation_record(current, false)]);
@@ -1334,7 +1335,7 @@ pub fn release_key_focus(theft_id: i32) -> i32 {
 /// Deliberately skips `SLPSSetFrontProcessWithOptions`: omitting it keeps
 /// Chromium's user-activation gate open. The user's front app receives nothing.
 pub fn activate_without_raise(pid: pid_t, wid: u32) -> bool {
-    desktop().end_detached();
+    KEY_FOCUS.end_detached();
     post_records(pid, wid, &[app_activation_record(wid, true)])
 }
 

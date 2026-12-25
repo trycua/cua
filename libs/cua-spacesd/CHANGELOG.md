@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.24.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.4...cua-spacesd-v0.24.0) (2026-12-25)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** `cua-driver kwin-capture` is removed. Exact window capture needs a compositor that can copy one window. GNOME and KDE refuse bring_to_front and foreground input at a window. Hyprland and Niri lose isolated background input and window positions. Window-scoped input from cua-spacesd on Hyprland is refused.
+
+### Features
+
+* **cua-driver:** standardize Linux Wayland on Portals, ext/wlr protocols and cua-compositor ([#10421](https://github.com/trycua/cua/issues/10421)) ([4cf1f15](https://github.com/trycua/cua/commit/4cf1f1561a70f597a9ff99cf72e4d984d6485d42))
+
 ## [0.23.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.3...cua-spacesd-v0.23.4) (2026-12-25)
 
 

@@ -242,6 +242,9 @@ fn delivery_failed(error: anyhow::Error) -> ToolResult {
     if let Some(refusal) = crate::security_prompt::tool_result(&error) {
         return refusal;
     }
+    if let Some(refusal) = crate::input::skylight::foreground_target_tool_result(&error) {
+        return refusal;
+    }
     if let Some(refusal) = super::key_focus_unconfirmed_error(&error) {
         return refusal;
     }
@@ -529,6 +532,27 @@ impl super::backend::Native {
             .await
             {
                 return e;
+            }
+        }
+
+        // Validate window existence and ownership before moving the cursor,
+        // snapshotting windows, or entering foreground HID activation so a
+        // closed window fails fast instead of waiting on focus settle.
+        if fg && !px_focus {
+            if let Some(wid) = window_id {
+                match spawn_blocking(move || {
+                    crate::input::skylight::check_window_owner(pid as libc::pid_t, wid)
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => return error.to_tool_result(),
+                    Err(error) => {
+                        return delivery_failed(anyhow::anyhow!(
+                            "window ownership check task failed: {error}"
+                        ));
+                    }
+                }
             }
         }
 
@@ -994,5 +1018,48 @@ mod tests {
             Some(42)
         ));
         assert!(!should_route_background_menu_equivalent(false, false, None));
+    }
+
+    #[test]
+    fn foreground_hid_press_key_fails_fast_with_window_not_found_on_dead_window() {
+        let start = std::time::Instant::now();
+        let err = crate::input::skylight::with_foreground_hid_activation(
+            std::process::id() as libc::pid_t,
+            0,
+            || panic!("must not dispatch a key to a closed window"),
+        )
+        .unwrap_err();
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "dead window must fail fast without waiting for focus settle"
+        );
+        let failure = delivery_failed(err);
+        assert_eq!(failure.is_error, Some(true));
+        let structured = failure.structured_content.unwrap();
+        assert_eq!(structured["code"], "window_not_found");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["dispatched"], false);
+        assert_eq!(structured["window_id"], 0);
+        assert_eq!(
+            structured["message"],
+            "window_id 0 is closed, stale, or unknown"
+        );
+
+        let mismatch = delivery_failed(
+            crate::input::skylight::check_window_owner_from(
+                42,
+                122,
+                crate::windows::WindowOwner::ForeignPid {
+                    owner_pid: 99,
+                    owner_app_name: "Browser".into(),
+                },
+            )
+            .unwrap_err()
+            .into(),
+        );
+        let mismatch_structured = mismatch.structured_content.unwrap();
+        assert_eq!(mismatch_structured["code"], "window_pid_mismatch");
+        assert_eq!(mismatch_structured["owner_pid"], 99);
+        assert_eq!(mismatch_structured["window_id"], 122);
     }
 }

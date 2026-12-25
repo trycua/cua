@@ -55,6 +55,100 @@ Historical `*-plan.md` and release evidence documents record
 what was run at that time. They are not current execution instructions and do
 not override this guide or `scripts/ci/README.md`.
 
+### Hyprland validation decision (2026-09-07)
+
+[PR #3572](https://github.com/trycua/cua/pull/3572) is the dated, exact-source
+result record for the input v3 candidate. It distinguishes ordinary CI, the
+complete hosted X11, Sway, and Windows harnesses, native Hyprland acceptance,
+and bounded app evidence. A native behavioral pass with a failed wrapper or
+source-provenance check is not an accepted run. Use that record for results;
+the coverage requirements below do not assert a passing result or add macOS
+certification.
+
+The maintainer selects the same canonical Linux Rust harness for native
+Hyprland: run `scripts/ci/linux/run-rust-e2e.sh` with its complete `all` suite
+in the prepared native Hyprland desktop at the exact candidate SHA. Preserve
+the runner's required cells, assertions, and evidence checks. Record compositor
+and backend provenance; an X11 run does not establish native Hyprland coverage.
+Environment failures and failed cells remain failures, not permission to skip
+tests or change expected results. In the same desktop, also run
+`cargo test -p cua-driver-e2e --test hyprland_foreground_test -- --ignored --test-threads=1`
+and the same command for `hyprland_native_observation_test` and
+`hyprland_user_admission_test` (which needs `python3` with PyQt6). No automated lane
+runs these foreground-safety and exact-identity rows, so
+`tests/manual-e2e-allowlist.txt` records them as a manual native-Hyprland gate.
+
+Before launching the native Hyprland harness, apply this map-time rule in the
+disposable desktop's Lua configuration and reload it:
+
+```lua
+hl.window_rule({
+    name = "cua-canonical-sentinel-animation",
+    match = {title = "^CuaTestHarness Sentinel \\[cdp=[0-9]+\\]$"},
+    no_anim = true,
+})
+```
+
+The preflight independently verifies `no_anim` for the exact sentinel, then
+waits for mapped fullscreen readiness before its first Driver activation.
+`hyprctl clients` reports geometry goals, not animated surface bounds; repeated
+equal goals alone cannot establish animation completion. This rule changes
+only the test sentinel's animation, not its placement or the product's geometry
+guard. Restore the original configuration after the run. It is a deterministic
+fixture requirement, not an Omarchy user configuration requirement.
+
+This is fixture regression coverage. For background `TARGET` input, the production compatibility check in
+`platform-linux/src/wayland/hyprland_compatibility.rs` admits any native Wayland
+window whose app bound the agent seats, so the GTK3 fixture's background pointer
+and key rows are delivered through the agent seats on Hyprland. A client that
+binds only its first `wl_seat` (Chromium and Electron through Ozone) refuses with
+`client_not_bound`; Qt 6 keys refuse with `client_drops_background_keys`. XWayland
+targets refuse. Do not add a test bypass to make a refusing client pass.
+
+The [accepted foreground extension](https://github.com/trycua/cua/issues/3550#issuecomment-5564996417)
+adds a separate production `FOREGROUND_TARGET` route for ordinary native
+top-level surfaces, advertised by `HELLO` with `foreground_target:true`.
+The existing
+complete suite covers defined native GTK3, Electron, and Tauri foreground
+cases. Acceptance requires those cases to pass. Preserve the runner and tests.
+Foreground activation and primary-cursor movement are intentional, with no
+restoration promise. Verify exact-target delivery and refusals for held
+keys/buttons, grabs, constraints, and drag-and-drop before primary takeover.
+Foreground drag cancellation on primary-input/focus transitions requires
+review and native evidence. No background refusal may escalate to this route.
+
+Retain a short real-app production smoke and instrumented isolation proof on
+both qualified apps as supporting compatibility evidence. Verify actual app
+effects, plugin transport attribution, primary-seat isolation, and cleanup;
+the uninstrumented smoke alone cannot establish those trace-based claims.
+The retained proof at source `f180e8828b8f31cc153e3c44eaa89a9c13c5bc68`
+includes 20 instrumented actions, nine pointer effects, and six observation
+intervals, plus an uninstrumented six-action smoke. Saved outputs confirm Calc
+cell A1 contains `a` and the Inkscape object's x-coordinate changes from 40 to
+42 while y remains 60. The plugin tree and uninstrumented module hash are
+unchanged at `1133a06e4f205cf80188a7ac9e41102f37611fea`. This is bounded
+supporting evidence, not a complete app matrix or release-byte proof; it
+predates the per-target admission above. Background input keeps the plain
+compiled `evdev`/`pc105`/`us` keymap and two seats. Chromium, Electron, and
+XWayland raw background input refuse; semantic AT-SPI actions are separate.
+See [production proof preparation](../hyprland-plugin/docs/production-proof.md)
+for the bounded plans and their limits.
+
+The explicit [Inkscape-only qualification profile](../hyprland-plugin/docs/production-inkscape-profile.md)
+supports a bounded packaging candidate using exact Inkscape `1.4.4-6`, with
+independent native clients, two app lanes, separate SVG oracles, and third-owner
+capacity refusal. It preserves the default Calc/Inkscape profile and the native
+all-suite gate. Product, harness, kit, and mapped module identities remain
+separate; adding the profile records no new native passing result and does not
+let diagnostic trace evidence certify trace-disabled package bytes.
+
+Three complete repetitions of the long Python Calc/Inkscape plan, including
+the 34 policy cases across both apps, are no longer a merge requirement.
+Extended Python stress runs remain diagnostics for specific unresolved
+failures. This decision changes test strategy, records no new passing result,
+and does not waive the affected CI, native evidence, or release gates in
+[RFC 3550](../../../docs/rfcs/3550-hyprland-isolated-input.md).
+
 ## Repository Map
 
 ```text
@@ -315,12 +409,14 @@ sentinel while the sentinel itself reports being fullscreen, and one that
 overlaps no other floating window as visible. It refuses tiled targets,
 overlapping floating windows, an open overview, and any other output-sized
 tile, including a maximized sentinel.
-The driver reads none of these compositors' IPC; only the test observers do.
-GNOME and KDE offer no protocol that activates or captures one window, so rows
-that need either must refuse there. Portal availability by itself is not
-evidence that input can be sent safely to a named window. A portal/libei grant
-persists until the user revokes it, so subsequent driver processes do not
-reopen the consent dialog.
+GNOME requires the optional WinRects Shell helper for
+authoritative frame and buffer geometry, observation, capture, and verified
+target activation. A portal/libei grant persists until the user revokes it, so
+subsequent driver processes do not reopen the consent dialog.
+KDE requires the optional Cua KWin helper with its input gate (protocol 2),
+built against the host's KWin; no canonical row builds it yet. Portal
+availability by itself is not evidence that input can be sent safely to a
+named window.
 Standard Wayland does not expose the physical pointer position, so canonical
 Wayland rows do not claim the real-cursor preservation oracle. Focus, full
 occlusion, sentinel input isolation, liveness, and fixture-state oracles remain
@@ -533,10 +629,11 @@ hierarchy:
 2. **Preserve exact-source validation.** Every accepted platform run must record
    one immutable source SHA and retain the typed evidence contract.
 3. **Close representative-desktop gaps.** Hosted Sway passes the complete
-   Electron, Tauri, GTK3, capture, and desktop-scope catalogs. GNOME and
-   Plasma 6 need a first accepted lane on the portal and standard-protocol
-   backends, and portal-video parity. Issue `#1922` tracks the grouped backend
-   work.
+   Electron, Tauri, GTK3, capture, and desktop-scope catalogs. A real GNOME 46
+   session passes GTK3, capture, and desktop scope, but still needs the shared
+   renderer catalog and portal-video parity. Plasma 6 still needs a verified
+   KWin activation adapter and its first accepted behavioral lane. Issue `#1922`
+   tracks the grouped backend work.
 4. **Add representative toolkit surfaces.** GTK4, Qt5/Qt6, VTE, VCL, and GL
    canvases remain optional real-app gaps; shared Electron/Tauri coverage does
    not substitute for those native stacks.
@@ -638,3 +735,76 @@ Perception tests have four owners, and each tests different code:
 | `libs/cua-driver/rust/crates/cua-driver-e2e/tests/perception_s1_decision_loop_test.rs` | The same loop with the published extension (OmniParser) and a resident Cua-S1-4B choosing the region, plus consumed and expired capture refusals | `s1-perception` lane of the Linux X11 runner, selected only by `ci-cua-s1-weights.yml` |
 
 Add a perception test to the directory that owns the code it exercises.
+
+## niri multi-output desktop frame (manual)
+
+niri 26.04 has no API to create an output. On a single-output host, load the
+kernel's virtual KMS module as a second output:
+
+```sh
+sudo modprobe vkms                 # root: creates Virtual-1
+niri msg outputs                   # eDP-2 + Virtual-1
+```
+
+niri hotplugs it automatically. To put a window on it, name its workspace and
+move the window there:
+
+```sh
+niri msg action focus-monitor-right
+niri msg action set-workspace-name multi
+niri msg action focus-window --id <window>
+niri msg action move-window-to-workspace multi
+niri msg action focus-workspace multi
+```
+
+Then `cua-driver call get_desktop_state` should report a frame spanning both
+outputs (for 1920x1080 + 1024x768 at x=1920: 2944x1080), list the window at its
+global frame coordinates, and accept a desktop-scope click there. Use a
+session label on the capture and click to exercise `capture_id` admission:
+
+```sh
+cid=$(cua-driver call get_desktop_state '{"session":"multi"}' | jq -r .capture_id)
+cua-driver call click "{\"scope\":\"desktop\",\"x\":2505,\"y\":494,\"capture_id\":\"$cid\",\"session\":\"multi\"}"
+```
+
+Turn the output off when done (`niri msg output Virtual-1 off`). The module can
+stay loaded until the compositor releases it; a reboot clears it. This is a
+manual host check, not a CI lane: CI has no second output.
+
+## niri tiled windows (manual, niri#4711+)
+
+Release 26.04 does not populate `tile_pos_in_workspace_view` for tiled
+windows. To exercise that path before the next niri release, build niri `main`
+and run it nested inside the current session:
+
+```sh
+git clone --depth 1 https://github.com/niri-wm/niri.git /tmp/niri-main
+cd /tmp/niri-main && cargo build --release
+```
+
+Start it with a script that launches a normal (not dialog) app and runs the
+driver, using the nested session's `WAYLAND_DISPLAY`/`NIRI_SOCKET`:
+
+```sh
+env WAYLAND_DISPLAY=wayland-1 \
+  NIRI_CONFIG=/tmp/niri-nested.kdl \
+  /tmp/niri-main/target/release/niri -- /tmp/nested-test.sh
+```
+
+Inside the nested session, `cua-driver list_windows` must report a non-zero
+tiled window rect (for example `16,16 453x998`), `get_window_state` must
+return that size with `frame_suppressed` unset, and window-coordinate typing
+and clicking must reach the app. `get_window_state` and a coordinate click
+must share a `session` label. On 26.04 the same tiled window must refuse
+window capture and window-coordinate input with `surface_identity_unproven`
+and `foreground_unavailable`.
+
+The same niri build carries `ext_foreign_toplevel_image_capture_source_manager_v1`
+(niri#4599), which the driver prefers for every niri window. With
+`CUA_LOG=platform_linux=debug`, the daemon log must contain
+`captured window <id> through ext-image-copy-capture toplevel source` for the
+tiled window.
+Browser identity has the same dependency: start Chrome with
+`--remote-debugging-port`, run `browser_prepare`, then `get_browser_state`;
+a tiled window must report `binding_quality: exact` and
+`binding_route: native_cdp_window`.

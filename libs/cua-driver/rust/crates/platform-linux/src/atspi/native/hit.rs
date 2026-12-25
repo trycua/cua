@@ -30,11 +30,21 @@ const APP_TTL: Duration = Duration::from_secs(3);
 /// Deepest descent; real trees are far shallower.
 const MAX_DEPTH: usize = 40;
 
+/// Which coordinate space the point is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitCoords {
+    /// Global screen pixels (X11 toolkits report these correctly).
+    Screen,
+    /// Relative to the top-level window (Wayland, where screen extents are
+    /// unknown to clients).
+    Window,
+}
+
 /// One node of a hit chain.
 #[derive(Debug, Clone)]
 pub struct HitNode {
     pub sample: RoleSample,
-    /// Extents in global screen pixels, when the node has them.
+    /// Extents in the requested coordinate space, when the node has them.
     pub extents: Option<(i32, i32, i32, i32)>,
 }
 
@@ -54,16 +64,14 @@ fn raw_of(acc: &AccessibleProxy<'_>) -> RawObjectRef {
     }
 }
 
-async fn sample(acc: &AccessibleProxy<'_>) -> Option<HitNode> {
+async fn sample(acc: &AccessibleProxy<'_>, coords: CoordType) -> Option<HitNode> {
     let role = accessible_role_name(acc).await?.ok()?;
     let states = call(acc.get_state()).await.and_then(|r| r.ok());
     let editable = states.is_some_and(|s| s.contains(State::Editable));
     let busy = states.is_some_and(|s| s.contains(State::Busy));
     let extents = match call(acc.proxies()).await {
         Some(Ok(p)) => match call(p.component()).await {
-            Some(Ok(c)) => call(c.get_extents(CoordType::Screen))
-                .await
-                .and_then(|r| r.ok()),
+            Some(Ok(c)) => call(c.get_extents(coords)).await.and_then(|r| r.ok()),
             _ => None,
         },
         _ => None,
@@ -92,6 +100,7 @@ async fn child_under(
     parent: &AccessibleProxy<'_>,
     x: i32,
     y: i32,
+    coords: CoordType,
     parent_role: &str,
 ) -> Option<RawObjectRef> {
     const MAX_CHILDREN: usize = 64;
@@ -111,7 +120,7 @@ async fn child_under(
         if parent_role == "page tab list" && states.contains(State::Selected) {
             selected = Some(raw.clone());
         }
-        let Some(node) = sample(&acc).await else {
+        let Some(node) = sample(&acc, coords).await else {
             continue;
         };
         if inside(node.extents, x, y) {
@@ -130,15 +139,20 @@ async fn child_under(
 /// The accessible chain under `(x, y)` in `pid`'s application, frame first.
 ///
 /// `title` narrows the frame when several of the app's frames could contain
-/// the point. `Ok(None)` when the
+/// the point (always the case in window coordinates). `Ok(None)` when the
 /// app has no accessible, no frame contains the point, or `budget` ran out.
 pub fn chain_at_point(
     pid: u32,
     x: i32,
     y: i32,
+    coords: HitCoords,
     title: Option<&str>,
     budget: Duration,
 ) -> Result<Option<Vec<HitNode>>> {
+    let coord_type = match coords {
+        HitCoords::Screen => CoordType::Screen,
+        HitCoords::Window => CoordType::Window,
+    };
     runtime().block_on(async move {
         let conn = shared_connection().await?;
         // Cache the app's top-level frame references (their bus names are
@@ -187,10 +201,10 @@ pub fn chain_at_point(
                 if !states.contains(State::Showing) {
                     continue;
                 }
-                let Some(node) = sample(&acc).await else {
+                let Some(node) = sample(&acc, coord_type).await else {
                     continue;
                 };
-                if !inside(node.extents, x, y) {
+                if coords == HitCoords::Screen && !inside(node.extents, x, y) {
                     if std::env::var_os("CUA_ATSPI_DEBUG").is_some() {
                         eprintln!("[cua-atspi] frame {:?} misses ({x},{y})", node.extents);
                     }
@@ -227,7 +241,7 @@ pub fn chain_at_point(
                 let Some(Ok(component)) = call(proxies.component()).await else {
                     break;
                 };
-                let at_point = call(component.get_accessible_at_point(x, y, CoordType::Screen))
+                let at_point = call(component.get_accessible_at_point(x, y, coord_type))
                     .await
                     .and_then(|r| r.ok())
                     .filter(|c| !c.is_null())
@@ -241,7 +255,7 @@ pub fn chain_at_point(
                     Some(raw) => raw,
                     None => {
                         let role = chain.last().map(|n| n.sample.role.as_str()).unwrap_or("");
-                        match child_under(conn, &current, x, y, role).await {
+                        match child_under(conn, &current, x, y, coord_type, role).await {
                             Some(raw) if raw.path != seen => raw,
                             _ => break,
                         }
@@ -251,7 +265,7 @@ pub fn chain_at_point(
                 let Ok(next) = accessible_for(conn, &raw).await else {
                     break;
                 };
-                let Some(node) = sample(&next).await else {
+                let Some(node) = sample(&next, coord_type).await else {
                     break;
                 };
                 chain.push(node);

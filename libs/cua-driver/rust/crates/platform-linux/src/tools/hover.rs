@@ -14,6 +14,8 @@ use super::impl_::{
     foreground_budget, input_error_result, resolve_cursor_key, reveal_pointer_action_for,
     screenshot_scale, spawn_blocking_bounded,
 };
+use super::seat_input;
+use crate::wayland::agent_seat::{self, Action, DeliveryRoute::Background};
 
 impl Native {
     pub(super) async fn move_pointer(
@@ -86,7 +88,8 @@ impl Native {
 impl Native {
     /// `target: {kind: "window", pid, window_id}`: x/y are window screenshot
     /// pixels, as for `click`. Moves the agent cursor over that point and, on
-    /// X11, hovers the app there.
+    /// Hyprland, hovers the app there through the lane's agent seat (`HOVER`),
+    /// which never touches the user's pointer, focus or stacking.
     async fn move_over_window(
         &self,
         call: &cua_driver_core::call::Call,
@@ -105,10 +108,15 @@ impl Native {
         }
         let screen = if crate::wayland::is_wayland() {
             let (lx, ly) = (x.round() as i32, y.round() as i32);
-            tokio::task::spawn_blocking(move || crate::wayland::window_local_to_output(xid, lx, ly))
-                .await
-                .ok()
-                .map(|(sx, sy)| (f64::from(sx), f64::from(sy)))
+            match tokio::task::spawn_blocking(move || {
+                crate::wayland::window_local_to_output(xid, lx, ly)
+            })
+            .await
+            {
+                Ok(Ok(aimed)) => Some((aimed.point.0 as f64, aimed.point.1 as f64)),
+                Ok(Err(error)) => return input_error_result(error),
+                Err(error) => return ToolResult::error(format!("Task error: {error}")),
+            }
         } else {
             tokio::task::spawn_blocking(move || super::impl_::window_local_to_screen(xid, x, y))
                 .await
@@ -126,6 +134,7 @@ impl Native {
         let moved = format!(
             "Agent cursor '{cursor_id}' moved over window {xid} at ({shot_x:.0}, {shot_y:.0})"
         );
+        let delivery = call.delivery;
         if !crate::wayland::is_wayland() {
             if let Some((sx, sy)) = screen {
                 return self
@@ -133,7 +142,24 @@ impl Native {
                     .await;
             }
         }
-        window_hover_unavailable(&moved, call)
+        if seat_input::route(delivery) != Some(Background) {
+            return window_hover_result(&moved, call, HoverOutcome::Unavailable);
+        }
+        let owner = call.named_cursor().map(str::to_owned);
+        let hover = Action::Hover { x, y };
+        let (_cancellation, dispatch) = match seat_input::spawn(call, Background, move |cancel| {
+            agent_seat::execute(owner, (pid, xid), hover.into(), Background, None, cancel)
+        }) {
+            Ok(dispatch) => dispatch,
+            Err(_) => return window_hover_result(&moved, call, HoverOutcome::Unavailable),
+        };
+        let outcome = match dispatch.await {
+            Ok(Ok(reply)) if reply["ok"] == true => HoverOutcome::Delivered,
+            Ok(Ok(_)) => HoverOutcome::Unavailable,
+            Ok(Err(error)) => HoverOutcome::Unknown(error.to_string()),
+            Err(error) => HoverOutcome::Unknown(error.to_string()),
+        };
+        window_hover_result(&moved, call, outcome)
     }
 
     /// `scope: "desktop"` with `dwell_ms` on X11: a real-pointer hover with the
@@ -221,23 +247,65 @@ impl Native {
     }
 }
 
-/// What to tell the agent after a window-target move the app saw nothing of.
-/// Agents trust an overlay-only move and click without the hover the task
-/// needed, so the missing hover is named.
-fn window_hover_unavailable(moved: &str, call: &cua_driver_core::call::Call) -> ToolResult {
-    ToolResult::text(format!(
-        "{moved}; the user's pointer did not move.{NO_HOVER_NOTE}"
-    ))
-    .with_structured(json!({
-        "ok": true,
-        "hover_delivered": false,
-        "code": "hover_unavailable",
-        "hint": "No background hover route on this desktop: only the drawn agent cursor moved. Read hover-only controls with get_window_state and act by element token, or, on X11, click button=none scope=desktop with dwell_ms (moves the user's pointer)."
-    }))
-    .with_action_record(ActionExecutionRecord::cursor_move(
-        ActionTransport::AgentCursorOverlay,
-        call,
-    ))
+#[derive(Debug, PartialEq)]
+enum HoverOutcome {
+    /// The app received pointer enter and motion on Cua's agent seat.
+    Delivered,
+    /// No background hover route on this desktop (not Hyprland with the
+    /// Cua plugin, or a foreground request), or the route refused before
+    /// sending anything.
+    Unavailable,
+    /// The route failed after it may have sent input.
+    Unknown(String),
+}
+
+/// What to tell the agent after a window-target move. An app that saw no
+/// hover must be named as such: the 6 Nov Omarchy run showed agents trusting
+/// an overlay-only move and clicking without the hover the task needed.
+fn window_hover_result(
+    moved: &str,
+    call: &cua_driver_core::call::Call,
+    outcome: HoverOutcome,
+) -> ToolResult {
+    let delivered = match &outcome {
+        HoverOutcome::Delivered => Some(true),
+        HoverOutcome::Unavailable => Some(false),
+        HoverOutcome::Unknown(_) => None,
+    };
+    let (text, transport) = match outcome {
+        HoverOutcome::Delivered => (
+            format!(
+                "{moved}, and hovered the app there through Cua's own input seat; the user's \
+                 pointer, focus and windows did not change. Hover styles, hover-only controls \
+                 and tooltips react to it. Call get_window_state to see them."
+            ),
+            ActionTransport::LinuxHyprlandIsolatedInput,
+        ),
+        HoverOutcome::Unknown(error) => (
+            format!(
+                "{moved}. The background hover may or may not have reached the app ({error}); \
+                 read the window again before relying on it."
+            ),
+            ActionTransport::LinuxHyprlandIsolatedInput,
+        ),
+        HoverOutcome::Unavailable => (
+            format!("{moved}; the user's pointer did not move.{NO_HOVER_NOTE}"),
+            ActionTransport::AgentCursorOverlay,
+        ),
+    };
+    let structured = match delivered {
+        Some(true) => json!({"ok": true, "hover_delivered": true}),
+        Some(false) => json!({
+            "ok": true,
+            "hover_delivered": false,
+            "code": "hover_unavailable",
+            "hint": "No background hover route on this desktop: only the drawn agent cursor moved. Read hover-only controls with get_window_state and act by element token, or, on X11, click button=none scope=desktop with dwell_ms (moves the user's pointer)."
+        }),
+        None => json!({"ok": true, "hover_delivered": null}),
+    };
+    ToolResult::text(text)
+        .with_structured(structured)
+        .with_action_record(ActionExecutionRecord::cursor_move(transport, call))
 }
 
 /// Refusals of the X11 hover keep the click route's codes: an occluded or
@@ -441,18 +509,49 @@ mod x11_hover_result_tests {
 }
 
 #[cfg(test)]
-#[test]
-fn an_overlay_only_move_says_the_app_saw_no_hover() {
-    let result = window_hover_unavailable("moved", &Default::default());
-    assert_eq!(
-        result.action_record,
-        Some(ActionExecutionRecord::cursor_move(
+mod window_hover_result_tests {
+    use super::{window_hover_result, HoverOutcome};
+    use cua_driver_core::action_record::{ActionExecutionRecord, ActionTransport};
+
+    fn text(outcome: HoverOutcome, transport: ActionTransport) -> String {
+        let result = window_hover_result("moved", &Default::default(), outcome);
+        assert_eq!(
+            result.action_record,
+            Some(ActionExecutionRecord::cursor_move(
+                transport,
+                &Default::default()
+            ))
+        );
+        serde_json::to_string(&result.content).unwrap()
+    }
+
+    #[test]
+    fn delivered_hover_names_its_route() {
+        let text = text(
+            HoverOutcome::Delivered,
+            ActionTransport::LinuxHyprlandIsolatedInput,
+        );
+        assert!(text.contains("through Cua's own input seat"), "{text}");
+    }
+
+    #[test]
+    fn an_overlay_only_move_says_the_app_saw_no_hover() {
+        let text = text(
+            HoverOutcome::Unavailable,
             ActionTransport::AgentCursorOverlay,
-            &Default::default()
-        ))
-    );
-    let text = serde_json::to_string(&result.content).unwrap();
-    assert!(text.contains("saw no hover"), "{text}");
+        );
+        assert!(text.contains("saw no hover"), "{text}");
+    }
+
+    #[test]
+    fn an_uncertain_dispatch_is_not_reported_as_no_hover() {
+        let text = text(
+            HoverOutcome::Unknown("timeout".into()),
+            ActionTransport::LinuxHyprlandIsolatedInput,
+        );
+        assert!(text.contains("may or may not have reached"), "{text}");
+        assert!(!text.contains("saw no hover"), "{text}");
+    }
 }
 
 #[cfg(test)]

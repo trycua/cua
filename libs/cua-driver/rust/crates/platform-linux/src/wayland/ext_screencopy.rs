@@ -8,7 +8,8 @@
 //! that don't speak wlroots protocols (GNOME mutter, KDE Plasma <6.2).
 //! The staging `ext-image-copy-capture-v1` protocol replaces wlr-screencopy
 //! across the ecosystem — sway 1.10+, labwc 0.8+, hyprland 0.45+, KDE
-//! Plasma 6.2+, GNOME mutter 47+ all implement it.
+//! Plasma 6.2+, GNOME mutter 47+ all implement it. niri (26.04) does not; it
+//! keeps wlr-screencopy.
 //!
 //! This module captures the FIRST `wl_output` advertised by the compositor
 //! via the chain:
@@ -26,12 +27,13 @@
 //! [`super::ext_toplevel`] issued the window_id for.
 
 use cua_driver_core::image_utils::RgbaFrame;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use wayland_client::{
     event_created_child,
     protocol::{
         wl_buffer::WlBuffer,
+        wl_callback::WlCallback,
         wl_output::WlOutput,
         wl_registry,
         wl_shm::{self, WlShm},
@@ -134,14 +136,24 @@ pub(super) fn capture_output() -> anyhow::Result<RgbaFrame> {
         anyhow::anyhow!("compositor does not expose ext_output_image_capture_source_manager_v1")
     })?;
     let source: ExtImageCaptureSourceV1 = source_mgr.create_source(&output, &qh, ());
-    copy_source(&mut queue, &mut state, source)?.into_rgba()
+    copy_source(&conn, &mut queue, &mut state, source, None)?.into_rgba()
 }
 
 /// Capture the toplevel whose `ext_foreign_toplevel_handle_v1` carries
 /// `identifier` and return its RGBA pixels. The compositor copies that window's
 /// own content, so covering windows and other workspaces never show.
 pub(super) fn screenshot_toplevel(identifier: &str) -> anyhow::Result<RgbaFrame> {
-    let conn = Connection::connect_to_env()?;
+    screenshot_toplevel_on(Connection::connect_to_env()?, identifier, None)
+}
+
+/// [`screenshot_toplevel`] on `conn`, with every round trip bounded by
+/// `deadline` when there is one, so a stalled compositor ends the copy instead
+/// of hanging it.
+pub(super) fn screenshot_toplevel_on(
+    conn: Connection,
+    identifier: &str,
+    deadline: Option<std::time::Instant>,
+) -> anyhow::Result<RgbaFrame> {
     let mut queue = conn.new_event_queue::<CapState>();
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
@@ -150,7 +162,7 @@ pub(super) fn screenshot_toplevel(identifier: &str) -> anyhow::Result<RgbaFrame>
         toplevel_capture: true,
         ..CapState::default()
     };
-    queue.roundtrip(&mut state)?;
+    super::connection::sync_by(&conn, &mut queue, &mut state, deadline)?;
     if state.toplevel_list.is_none() {
         anyhow::bail!("compositor does not expose ext_foreign_toplevel_list_v1");
     }
@@ -160,7 +172,7 @@ pub(super) fn screenshot_toplevel(identifier: &str) -> anyhow::Result<RgbaFrame>
         )
     })?;
     for _ in 0..3 {
-        queue.roundtrip(&mut state)?;
+        super::connection::sync_by(&conn, &mut queue, &mut state, deadline)?;
     }
 
     let handle = state
@@ -169,13 +181,16 @@ pub(super) fn screenshot_toplevel(identifier: &str) -> anyhow::Result<RgbaFrame>
         .find_map(|(handle, known)| (known == identifier).then(|| handle.clone()))
         .ok_or_else(|| anyhow::anyhow!("the compositor no longer lists toplevel {identifier:?}"))?;
     let source: ExtImageCaptureSourceV1 = source_mgr.create_source(&handle, &qh, ());
-    copy_source(&mut queue, &mut state, source)?.into_rgba()
+    copy_source(&conn, &mut queue, &mut state, source, deadline)?.into_rgba()
 }
 
+/// One round trip, bounded by `deadline` when there is one.
 fn copy_source(
+    conn: &Connection,
     queue: &mut EventQueue<CapState>,
     state: &mut CapState,
     source: ExtImageCaptureSourceV1,
+    deadline: Option<std::time::Instant>,
 ) -> anyhow::Result<super::shm::RawFrame> {
     let qh = queue.handle();
     let copy_mgr = state.copy_mgr.clone().ok_or_else(|| {
@@ -194,9 +209,13 @@ fn copy_source(
     );
 
     // Wait for the session to announce buffer dimensions + format + done.
-    let specs_by = Instant::now() + Duration::from_secs(3);
-    while !state.done && !state.stopped && Instant::now() < specs_by {
-        queue.roundtrip(state)?;
+    let within = |wait: Duration| {
+        let until = std::time::Instant::now() + wait;
+        deadline.map_or(until, |deadline| deadline.min(until))
+    };
+    let specs_by = within(Duration::from_secs(3));
+    while !state.done && !state.stopped && std::time::Instant::now() < specs_by {
+        super::connection::sync_by(conn, queue, state, deadline)?;
         if state.width > 0 && state.height > 0 && state.fmt.is_some() {
             // Some compositors don't emit `done` explicitly — proceed once
             // we have geometry + format.
@@ -229,7 +248,7 @@ fn copy_source(
     let frame: ExtImageCopyCaptureFrameV1 = session.create_frame(&qh, ());
     frame.attach_buffer(&buffer.object);
     frame.capture();
-    let frame_by = Instant::now() + Duration::from_secs(5);
+    let frame_by = within(Duration::from_secs(5));
     super::connection::dispatch_until(
         queue,
         state,
@@ -243,6 +262,8 @@ fn copy_source(
     state.frame.finish(state.stopped)?;
     buffer.read(false)
 }
+
+wayland_client::delegate_dispatch!(CapState: [WlCallback: super::connection::Answered] => super::connection::Answered);
 
 impl Dispatch<wl_registry::WlRegistry, ()> for CapState {
     fn event(

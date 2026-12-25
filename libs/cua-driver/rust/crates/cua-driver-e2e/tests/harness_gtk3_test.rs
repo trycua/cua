@@ -1263,6 +1263,18 @@ fn invoke_operation(
                 "GTK3 scroll failed: {}",
                 response.text()
             );
+            if !pixel
+                && mode == "foreground"
+                && platform_linux::wayland::is_wayland()
+                && platform_linux::wayland::hyprland::is_session()
+            {
+                assert_eq!(
+                    response.action_route(),
+                    Some("accessibility"),
+                    "GTK3 AX scroll must use its semantic action: {}",
+                    response.raw
+                );
+            }
             wait_for_positive_state(driver, pid, window_id, state_key);
             return false;
         }
@@ -1316,6 +1328,17 @@ fn invoke_operation(
                 "GTK3 popover click failed: {}",
                 response.text()
             );
+            if mode == "foreground"
+                && platform_linux::wayland::is_wayland()
+                && platform_linux::wayland::hyprland::is_session()
+            {
+                assert_eq!(
+                    response.action_route(),
+                    Some("accessibility"),
+                    "GTK3 popover must use its semantic action: {}",
+                    response.raw
+                );
+            }
             wait_for_state(driver, pid, window_id, expected);
             assert_popover_marker(driver, pid, window_id);
             return false;
@@ -1356,8 +1379,16 @@ fn invoke_operation(
     false
 }
 
+/// Hyprland's agent seats (the Cua plugin's isolated input) take background
+/// pointer and key input for any native Wayland client that binds them, the
+/// GTK3 fixture included.
+fn hyprland_agent_seats() -> bool {
+    DisplayServer::current() == DisplayServer::Wayland
+        && platform_linux::wayland::hyprland_input::enabled()
+}
+
 fn row_expects_refusal(row: CatalogRow) -> bool {
-    if row.delivery != Delivery::Background {
+    if row.delivery != Delivery::Background || hyprland_agent_seats() {
         return false;
     }
     // X11 promotes a plain left click on an accessible GTK control to the
@@ -1429,6 +1460,8 @@ fn run_catalog_row(row: CatalogRow) {
         ) && row.delivery == Delivery::Background
         {
             DriverRoute::LinuxAtSpiAction
+        } else if row.delivery == Delivery::Background && hyprland_agent_seats() {
+            DriverRoute::LinuxHyprlandIsolatedInput
         } else if std::env::var_os("CUA_INJECT_SOCKET").is_some() {
             DriverRoute::LinuxCuaCompositorInject
         } else {

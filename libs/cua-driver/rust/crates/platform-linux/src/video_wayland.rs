@@ -3,38 +3,63 @@
 
 //! Native Wayland full-desktop video capture.
 //!
+//! Video uses the same ordered capture routes as still frames:
+//!
+//! - GNOME's attested Shell helper supplies compositor-owned PNG frames that
+//!   are encoded into MP4 through FFmpeg; no consent dialog is involved.
 //! - wlroots compositors advertise `zwlr_screencopy_manager_v1`, which
 //!   `wf-recorder` consumes directly.
-//! - Everything else (GNOME, KDE and other portal-only desktops) records through the
+//! - Everything else (KDE/KWin, portal-only desktops) records through the
 //!   xdg-desktop-portal ScreenCast: the user grants a monitor once, the
 //!   PipeWire stream is paced to a constant frame rate, and FFmpeg encodes
 //!   raw frames into the same MP4 artifact. This route needs the
 //!   `portal-capture` feature; builds without it report the limitation.
 
 use std::io::Read;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use crate::routes::{first_route, Backend, Outcome};
 use cua_driver_core::process::ManagedChild;
 use cua_driver_core::video::{VideoBackend, VideoBackendFactory, VideoMetadata};
+use cua_driver_core::video_ffmpeg::find_ffmpeg;
 
 pub struct WaylandVideoBackendFactory;
 
 impl VideoBackendFactory for WaylandVideoBackendFactory {
     fn start(&self, output_path: &Path) -> anyhow::Result<Box<dyn VideoBackend>> {
-        let screencopy = crate::wayland::probe_managers().ok().map(|m| m.screencopy);
-        if needs_portal(screencopy) {
-            return start_portal_video(output_path);
-        }
-        Ok(Box::new(WfRecorderVideoBackend::start(output_path)?))
+        let routes = video_routes(|| crate::wayland::probe_managers().ok().map(|m| m.screencopy));
+        first_route("video capture", routes, |backend| match backend {
+            Backend::Gnome => {
+                let Some(first) = crate::wayland::shell_helper::trusted_screenshot_display() else {
+                    return Outcome::NotApplicable;
+                };
+                GnomeShellVideoBackend::start(output_path, first)
+                    .map(|recorder| Box::new(recorder) as Box<dyn VideoBackend>)
+                    .into()
+            }
+            Backend::Wlr => WfRecorderVideoBackend::start(output_path)
+                .map(|recorder| Box::new(recorder) as Box<dyn VideoBackend>)
+                .into(),
+            Backend::Portal => start_portal_video(output_path).into(),
+            _ => Outcome::NotApplicable,
+        })
     }
 }
 
 /// Only a confirmed absence of wlr-screencopy warrants a portal consent
-/// dialog.
-fn needs_portal(screencopy: Option<bool>) -> bool {
-    screencopy == Some(false)
+/// dialog. Skip even the registry probe when Shell supplies trusted frames.
+fn video_routes(probe: impl FnOnce() -> Option<bool>) -> impl Iterator<Item = &'static Backend> {
+    std::iter::once(&Backend::Gnome).chain(std::iter::once_with(move || {
+        if probe() == Some(false) {
+            &Backend::Portal
+        } else {
+            &Backend::Wlr
+        }
+    }))
 }
 
 #[cfg(not(feature = "portal-capture"))]
@@ -51,6 +76,10 @@ fn start_portal_video(_output_path: &Path) -> anyhow::Result<Box<dyn VideoBacken
 fn start_portal_video(output_path: &Path) -> anyhow::Result<Box<dyn VideoBackend>> {
     portal_video::PortalVideoBackend::start(output_path)
         .map(|backend| Box::new(backend) as Box<dyn VideoBackend>)
+}
+
+fn require_ffmpeg(route: &str) -> anyhow::Result<PathBuf> {
+    find_ffmpeg().ok_or_else(|| anyhow::anyhow!("ffmpeg is required for {route} video capture"))
 }
 
 fn prepare_output_dir(output_path: &Path) -> anyhow::Result<()> {
@@ -79,6 +108,138 @@ fn drain_stderr_tail(child: &mut ManagedChild) -> Option<std::thread::JoinHandle
             output
         })
     })
+}
+
+struct GnomeShellVideoBackend {
+    stop_tx: mpsc::Sender<()>,
+    worker: std::thread::JoinHandle<anyhow::Result<()>>,
+    output_path: PathBuf,
+    started_at: Instant,
+}
+
+impl GnomeShellVideoBackend {
+    fn start(output_path: &Path, first_frame: Vec<u8>) -> anyhow::Result<Self> {
+        let ffmpeg = require_ffmpeg("GNOME Wayland")?;
+        prepare_output_dir(output_path)?;
+
+        let output_path = output_path.to_path_buf();
+        let worker_output = output_path.clone();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let result =
+                run_gnome_shell_encoder(&ffmpeg, &worker_output, first_frame, stop_rx, &ready_tx);
+            if result.is_err() {
+                let _ = ready_tx.send(result.as_ref().map(|_| ()).map_err(ToString::to_string));
+            }
+            result
+        });
+        match ready_rx.recv_timeout(Duration::from_secs(8)) {
+            Ok(Ok(())) => Ok(Self {
+                stop_tx,
+                worker,
+                output_path,
+                started_at: Instant::now(),
+            }),
+            Ok(Err(error)) => {
+                let _ = worker.join();
+                anyhow::bail!("GNOME Wayland video failed to start: {error}")
+            }
+            Err(error) => {
+                let _ = stop_tx.send(());
+                let _ = worker.join();
+                anyhow::bail!("GNOME Wayland video startup timed out: {error}")
+            }
+        }
+    }
+}
+
+fn run_gnome_shell_encoder(
+    ffmpeg: &Path,
+    output_path: &Path,
+    first_frame: Vec<u8>,
+    stop_rx: mpsc::Receiver<()>,
+    ready_tx: &mpsc::SyncSender<Result<(), String>>,
+) -> anyhow::Result<()> {
+    let mut child = owned_encoder()
+        .spawn(
+            Command::new(ffmpeg)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "image2pipe",
+                    "-framerate",
+                    "5",
+                    "-vcodec",
+                    "png",
+                    "-i",
+                    "-",
+                    "-an",
+                    "-vf",
+                    "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-movflags",
+                    "+faststart",
+                    "-y",
+                ])
+                .arg(output_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped()),
+        )
+        .map_err(|error| anyhow::anyhow!("failed to start GNOME FFmpeg encoder: {error}"))?;
+    let mut stdin = child
+        .take_stdin()
+        .ok_or_else(|| anyhow::anyhow!("GNOME FFmpeg encoder exposed no stdin"))?;
+    stdin.write_all(&first_frame)?;
+    stdin.flush()?;
+    let _ = ready_tx.send(Ok(()));
+
+    loop {
+        match stop_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                let frame = crate::wayland::shell_helper::trusted_screenshot_display()
+                    .ok_or_else(|| anyhow::anyhow!("trusted GNOME compositor capture stopped"))?;
+                stdin.write_all(&frame)?;
+                stdin.flush()?;
+            }
+        }
+    }
+    drop(stdin);
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "GNOME FFmpeg encoder exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    if output_path.metadata().map(|meta| meta.len()).unwrap_or(0) == 0 {
+        anyhow::bail!("GNOME FFmpeg encoder produced an empty artifact");
+    }
+    Ok(())
+}
+
+impl VideoBackend for GnomeShellVideoBackend {
+    fn stop(self: Box<Self>) -> anyhow::Result<VideoMetadata> {
+        let elapsed = self.started_at.elapsed();
+        let _ = self.stop_tx.send(());
+        match self.worker.join() {
+            Ok(result) => result?,
+            Err(_) => anyhow::bail!("GNOME Wayland video worker panicked"),
+        }
+        Ok(VideoMetadata {
+            path: self.output_path,
+            duration_ms: elapsed.as_millis() as u64,
+            finalized: true,
+        })
+    }
 }
 
 struct WfRecorderVideoBackend {
@@ -230,11 +391,10 @@ mod portal_video {
         capture_monitor, Frame, FrameFlow, FrameSink, RawFormat, StreamOptions, CONSENT_TIMEOUT,
         PORTAL_CALL_TIMEOUT,
     };
-    use cua_driver_core::video_ffmpeg::find_ffmpeg;
-    use std::io::{ErrorKind, Write};
+    use std::io::ErrorKind;
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{mpsc, Arc};
+    use std::sync::Arc;
 
     pub(super) const FPS: u32 = 10;
     pub(super) const TICK: Duration = Duration::from_millis(1000 / FPS as u64);
@@ -259,9 +419,7 @@ mod portal_video {
 
     impl PortalVideoBackend {
         pub(super) fn start(output_path: &Path) -> anyhow::Result<Self> {
-            let ffmpeg = find_ffmpeg().ok_or_else(|| {
-                anyhow::anyhow!("ffmpeg is required for portal ScreenCast video capture")
-            })?;
+            let ffmpeg = require_ffmpeg("portal ScreenCast")?;
             // Before the consent dialog, so a host without PipeWire never asks.
             libpipewire()?;
             prepare_output_dir(output_path)?;
@@ -682,10 +840,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_confirmed_absence_of_wlr_screencopy_asks_the_portal() {
-        assert!(needs_portal(Some(false)));
+    fn trusted_gnome_frames_take_precedence_over_every_probe_result() {
+        let routes = video_routes(|| panic!("unnecessary probe"));
+        assert_eq!(
+            first_route("video", routes, Outcome::Done).unwrap(),
+            Backend::Gnome
+        );
+    }
+
+    #[test]
+    fn compositors_without_wlr_screencopy_route_to_the_portal() {
+        assert!(video_routes(|| Some(false))
+            .copied()
+            .eq([Backend::Gnome, Backend::Portal]));
+    }
+
+    #[test]
+    fn wlr_screencopy_and_unprobeable_registries_keep_wf_recorder() {
         for probe in [Some(true), None] {
-            assert!(!needs_portal(probe));
+            assert!(video_routes(|| probe)
+                .copied()
+                .eq([Backend::Gnome, Backend::Wlr]));
         }
     }
 
@@ -865,14 +1040,14 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
 
-        let Some(ffmpeg) = cua_driver_core::video_ffmpeg::find_ffmpeg() else {
+        let Some(ffmpeg) = find_ffmpeg() else {
             eprintln!("skipping: ffmpeg is not on PATH");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("paced.mp4");
         let stop = Arc::new(AtomicBool::new(false));
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let mut sink = RawVideoEncoder::new(ffmpeg, output.clone(), stop.clone(), ready_tx);
 
         let (width, height) = (1920u32, 1200u32);
@@ -936,13 +1111,13 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
 
-        let Some(ffmpeg) = cua_driver_core::video_ffmpeg::find_ffmpeg() else {
+        let Some(ffmpeg) = find_ffmpeg() else {
             eprintln!("skipping: ffmpeg is not on PATH");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("wedged.mp4");
-        let (ready_tx, _ready_rx) = std::sync::mpsc::sync_channel(1);
+        let (ready_tx, _ready_rx) = mpsc::sync_channel(1);
         let mut sink = RawVideoEncoder::new(
             ffmpeg,
             output.clone(),

@@ -25,8 +25,8 @@
 //! Nothing here performs I/O, so the whole decision matrix is testable in
 //! ordinary CI. Platform crates provide the native sessions
 //! (`platform_macos::input::interactive`, `platform_linux::input::interactive`
-//! and `platform_linux::input::targeted`). An adapter that can only deliver
-//! whole gestures (through the driver tools) folds batches with
+//! and `platform_linux::input::targeted`). A platform that can only deliver
+//! whole gestures (Hyprland, through the driver tools) folds batches with
 //! [`gestures::GestureFolder`].
 
 use thiserror::Error;

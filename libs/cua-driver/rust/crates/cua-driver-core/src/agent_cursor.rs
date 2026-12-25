@@ -3,8 +3,9 @@
 
 //! Visibility lifecycle of the on-screen agent cursor overlay.
 //!
-//! Every platform overlay (macOS, Windows, X11 and Wayland layer-shell)
-//! follows the same contract, kept here so the adapters stay thin:
+//! Every platform overlay (macOS, Windows, X11, Wayland layer-shell and the
+//! GNOME Shell helper) follows the same contract, kept here so the adapters
+//! stay thin:
 //!
 //! - **Session end.** When the driver session that owns a cursor ends
 //!   (`end_session`, `DELETE /mcp`, a closed transport, idle eviction), that
@@ -257,6 +258,86 @@ impl AgentCursorVisibility {
         } else {
             idle_alpha(self.idle_secs, idle_hide_ms)
         }
+    }
+}
+
+/// What a single-cursor surface should do after an event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SharedSurfaceAction {
+    /// Draw the command; `switched` is true when a different session now owns
+    /// the surface (restyle it for that session).
+    Draw { switched: bool },
+    /// Hide the surface.
+    Hide,
+    /// Leave the surface as it is.
+    Keep,
+}
+
+/// Arbitration for a backend that can draw only one agent cursor, such as the
+/// GNOME Shell helper. The surface belongs to the session that drew last; only
+/// that session's end, or its idle timeout, hides it. Another session ending
+/// leaves it alone.
+#[derive(Debug, Clone, Default)]
+pub struct SharedCursorSurface {
+    owner: Option<String>,
+    last_activity: Option<Instant>,
+    ended: std::collections::HashSet<String>,
+}
+
+impl SharedCursorSurface {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A render command for `key` at `now`.
+    pub fn on_command(&mut self, key: &str, now: Instant) -> SharedSurfaceAction {
+        if self.ended.contains(key) {
+            return SharedSurfaceAction::Keep;
+        }
+        let switched = self.owner.as_deref() != Some(key);
+        self.owner = Some(key.to_owned());
+        self.last_activity = Some(now);
+        SharedSurfaceAction::Draw { switched }
+    }
+
+    /// The session behind `key` ended.
+    pub fn on_session_end(&mut self, key: &str) -> SharedSurfaceAction {
+        if key.is_empty() || key == "default" {
+            return SharedSurfaceAction::Keep;
+        }
+        self.ended.insert(key.to_owned());
+        if self.owner.as_deref() == Some(key) {
+            self.owner = None;
+            self.last_activity = None;
+            SharedSurfaceAction::Hide
+        } else {
+            SharedSurfaceAction::Keep
+        }
+    }
+
+    /// The session behind `key` was explicitly revived.
+    pub fn on_session_revive(&mut self, key: &str) {
+        self.ended.remove(key);
+    }
+
+    /// Check the idle timeout at `now`.
+    pub fn poll_idle(&mut self, now: Instant, idle_timeout: Duration) -> SharedSurfaceAction {
+        match self.last_activity {
+            Some(at) if now.saturating_duration_since(at) >= idle_timeout => {
+                self.last_activity = None;
+                SharedSurfaceAction::Hide
+            }
+            _ => SharedSurfaceAction::Keep,
+        }
+    }
+
+    /// When the idle timeout hides the surface, if it is showing.
+    pub fn idle_deadline(&self, idle_timeout: Duration) -> Option<Instant> {
+        self.last_activity.map(|at| at + idle_timeout)
+    }
+
+    pub fn owner(&self) -> Option<&str> {
+        self.owner.as_deref()
     }
 }
 
@@ -603,6 +684,65 @@ mod tests {
         b.tick(1.0, false);
         assert!(a.alpha(IDLE_MS) == 0.0);
         assert_eq!(b.alpha(IDLE_MS), 1.0);
+    }
+
+    #[test]
+    fn shared_surface_hides_only_for_its_owner() {
+        let now = Instant::now();
+        let mut surface = SharedCursorSurface::new();
+        assert_eq!(
+            surface.on_command("run-a", now),
+            SharedSurfaceAction::Draw { switched: true }
+        );
+        assert_eq!(
+            surface.on_command("run-a", now),
+            SharedSurfaceAction::Draw { switched: false }
+        );
+        // Another session (that never drew, or drew earlier) ending keeps it.
+        assert_eq!(surface.on_session_end("run-b"), SharedSurfaceAction::Keep);
+        assert_eq!(surface.owner(), Some("run-a"));
+        // A late command from the ended session cannot take the surface.
+        assert_eq!(surface.on_command("run-b", now), SharedSurfaceAction::Keep);
+        assert_eq!(surface.on_session_end("run-a"), SharedSurfaceAction::Hide);
+        assert_eq!(surface.owner(), None);
+        assert_eq!(surface.on_session_end("default"), SharedSurfaceAction::Keep);
+        surface.on_session_revive("run-b");
+        assert_eq!(
+            surface.on_command("run-b", now),
+            SharedSurfaceAction::Draw { switched: true }
+        );
+    }
+
+    #[test]
+    fn shared_surface_hides_after_idle_timeout() {
+        let start = Instant::now();
+        let mut surface = SharedCursorSurface::new();
+        surface.on_command("run-a", start);
+        assert_eq!(
+            surface.idle_deadline(AGENT_CURSOR_IDLE_TIMEOUT),
+            Some(start + AGENT_CURSOR_IDLE_TIMEOUT)
+        );
+        let before = start + AGENT_CURSOR_IDLE_TIMEOUT - Duration::from_millis(1);
+        assert_eq!(
+            surface.poll_idle(before, AGENT_CURSOR_IDLE_TIMEOUT),
+            SharedSurfaceAction::Keep
+        );
+        let after = start + AGENT_CURSOR_IDLE_TIMEOUT;
+        assert_eq!(
+            surface.poll_idle(after, AGENT_CURSOR_IDLE_TIMEOUT),
+            SharedSurfaceAction::Hide
+        );
+        // Hidden once: no repeated hides, no deadline until the next command.
+        assert_eq!(
+            surface.poll_idle(after, AGENT_CURSOR_IDLE_TIMEOUT),
+            SharedSurfaceAction::Keep
+        );
+        assert_eq!(surface.idle_deadline(AGENT_CURSOR_IDLE_TIMEOUT), None);
+        // The idle owner still owns it; its next action redraws in place.
+        assert_eq!(
+            surface.on_command("run-a", after),
+            SharedSurfaceAction::Draw { switched: false }
+        );
     }
 
     #[test]

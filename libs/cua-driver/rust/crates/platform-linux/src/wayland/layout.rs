@@ -1,34 +1,48 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! The desktop's logical layout, and the space desktop input is addressed in.
+//! The desktop's logical layout as the active compositor reports it, and the
+//! space virtual-pointer coordinates are mapped into.
 
-use super::frame::DesktopFrame;
+use super::compositor::{owner, owner_route};
+use super::frame::{DesktopFrame, DesktopSnapshot};
 use super::{is_wayland, logical_layout};
 
 /// How one desktop-scope action is addressed: desktop-frame points (from
-/// `get_desktop_state`) convert to layout coordinates from a single snapshot.
-/// A compositor that reports no logical layout keeps the frame at the layout
-/// origin, in the pixels of its first output.
+/// `get_desktop_state`) convert to layout coordinates, and the virtual pointer
+/// is sized, from a single compositor snapshot. Compositors without an adapter
+/// keep the frame at the layout origin and the pointer on the output's own mode.
 #[derive(Clone, Debug, Default)]
 pub struct DesktopInputSpace {
-    frame: Option<DesktopFrame>,
+    pub(super) snapshot: Option<DesktopSnapshot>,
     distorted: Option<logical_layout::DistortedCapture>,
 }
 
 impl DesktopInputSpace {
     pub fn current() -> anyhow::Result<Self> {
-        Ok(desktop_layout()?.map_or_else(Self::default, |layout| Self {
-            frame: Some(layout.frame),
+        if let Some(owner) = owner() {
+            return Ok(Self {
+                snapshot: Some(owner.desktop_snapshot()?),
+                distorted: None,
+            });
+        }
+        let Some(layout) = logical_desktop_layout()? else {
+            return Ok(Self::default());
+        };
+        Ok(Self {
+            snapshot: Some(DesktopSnapshot {
+                frame: layout.frame,
+                pointer: None,
+            }),
             distorted: layout.distorted,
-        }))
+        })
     }
 
     /// Layout coordinates of a desktop-frame point.
     pub fn to_layout(&self, x: i32, y: i32) -> (i32, i32) {
-        self.frame
+        self.snapshot
             .as_ref()
-            .map_or((x, y), |frame| frame.to_layout(x, y))
+            .map_or((x, y), |snapshot| snapshot.frame.to_layout(x, y))
     }
 
     /// Layout coordinates of a desktop-frame point that input may target.
@@ -36,36 +50,81 @@ impl DesktopInputSpace {
     /// is refused rather than left for the compositor to move to another
     /// output edge. A single output keeps the existing edge clamping.
     pub fn input_layout(&self, x: i32, y: i32) -> anyhow::Result<(i32, i32)> {
-        let Some(frame) = self.frame.as_ref() else {
+        let Some(snapshot) = self.snapshot.as_ref() else {
             return Ok((x, y));
         };
-        let (layout_x, layout_y) = frame.to_layout(x, y);
+        let (layout_x, layout_y) = snapshot.frame.to_layout(x, y);
         anyhow::ensure!(
-            frame.outputs.len() <= 1 || frame.output_contains_layout(layout_x, layout_y),
+            snapshot.frame.outputs.len() <= 1
+                || snapshot.frame.output_contains_layout(layout_x, layout_y),
             "desktop point ({x}, {y}) is not on a powered monitor in the current layout; call get_desktop_state again"
         );
         if let Some(distorted) = &self.distorted {
-            distorted.admit(frame, (x, y), (layout_x, layout_y))?;
+            distorted.admit(&snapshot.frame, (x, y), (layout_x, layout_y))?;
         }
         Ok((layout_x, layout_y))
     }
 }
 
-/// The logical rectangles Mutter and KWin expose through xdg-output.
+/// The layout from the compositor's own IPC, else the logical rectangles
+/// Mutter and KWin expose through xdg-output.
 pub(crate) fn desktop_layout() -> anyhow::Result<Option<logical_layout::DesktopLayout>> {
-    if is_wayland() {
-        logical_layout::desktop_layout()
-    } else {
-        Ok(None)
+    match ipc_layout()? {
+        None if is_wayland() => logical_layout::desktop_layout(),
+        layout => Ok(layout),
     }
 }
 
-pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, serde_json::Value)>> {
-    if is_wayland() {
-        logical_layout::screen_report()
-    } else {
-        Ok(None)
+pub(crate) fn ipc_layout() -> anyhow::Result<Option<logical_layout::DesktopLayout>> {
+    let Some((backend, owner)) = owner_route() else {
+        return Ok(None);
+    };
+    let (frame, composite) = owner.capture_layout()?;
+    Ok(Some(logical_layout::DesktopLayout {
+        backend,
+        frame,
+        composite,
+        distorted: None,
+    }))
+}
+
+pub(super) fn logical_desktop_layout() -> anyhow::Result<Option<logical_layout::DesktopLayout>> {
+    if !is_wayland() || owner().is_some() {
+        return Ok(None);
     }
+    logical_layout::desktop_layout()
+}
+
+pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, serde_json::Value)>> {
+    match owner() {
+        Some(owner) => owner.screen_report().map(Some),
+        None if is_wayland() => logical_layout::screen_report(),
+        None => Ok(None),
+    }
+}
+
+/// Pointer space for `zwlr_virtual_pointer_v1::motion_absolute`, as
+/// `(origin_x, origin_y, extent_w, extent_h)`. The compositor maps
+/// `x / x_extent` onto its logical layout, so the extent must be in the
+/// caller's coordinate frame. Hyprland maps absolute motion across the
+/// bounding box of every enabled output's logical rectangle, not just the
+/// first `wl_output`; a scaled output's `wl_output` mode is physical and
+/// would land every motion at `1 / scale` of its target. Hyprland qualifies
+/// every valid `wl_output` transform (`0..=7`) and fails closed on invalid
+/// monitor geometry rather than falling back to a single `wl_output` mode.
+pub(super) fn virtual_pointer_space(
+    output_mode: (u32, u32),
+) -> anyhow::Result<(i32, i32, u32, u32)> {
+    let layout = owner().map_or(Ok(None), |owner| owner.pointer_space())?;
+    Ok(select_virtual_pointer_space(output_mode, layout))
+}
+
+pub(super) fn select_virtual_pointer_space(
+    output_mode: (u32, u32),
+    compositor_layout: Option<(i32, i32, u32, u32)>,
+) -> (i32, i32, u32, u32) {
+    let (x, y, width, height) = compositor_layout.unwrap_or((0, 0, output_mode.0, output_mode.1));
+    (x, y, width.max(1), height.max(1))
 }
 
 #[cfg(test)]
@@ -75,30 +134,33 @@ mod tests {
 
     fn space() -> DesktopInputSpace {
         DesktopInputSpace {
-            frame: Some(DesktopFrame {
-                x: 100,
-                y: 50,
-                width: 250,
-                height: 100,
-                scale: 1.0,
-                outputs: vec![
-                    FrameOutput {
-                        scale: 1.,
-                        name: "DP-1".into(),
-                        x: 100,
-                        y: 50,
-                        width: 100,
-                        height: 100,
-                    },
-                    FrameOutput {
-                        scale: 1.,
-                        name: "DP-2".into(),
-                        x: 250,
-                        y: 50,
-                        width: 100,
-                        height: 100,
-                    },
-                ],
+            snapshot: Some(DesktopSnapshot {
+                frame: DesktopFrame {
+                    x: 100,
+                    y: 50,
+                    width: 250,
+                    height: 100,
+                    scale: 1.0,
+                    outputs: vec![
+                        FrameOutput {
+                            scale: 1.,
+                            name: "DP-1".into(),
+                            x: 100,
+                            y: 50,
+                            width: 100,
+                            height: 100,
+                        },
+                        FrameOutput {
+                            scale: 1.,
+                            name: "DP-2".into(),
+                            x: 250,
+                            y: 50,
+                            width: 100,
+                            height: 100,
+                        },
+                    ],
+                },
+                pointer: None,
             }),
             distorted: None,
         }

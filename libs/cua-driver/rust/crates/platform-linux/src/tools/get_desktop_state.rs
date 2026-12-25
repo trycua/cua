@@ -10,12 +10,19 @@ use super::impl_::{
 };
 
 fn capture_display(max_image_dimension: Option<u32>) -> anyhow::Result<DesktopImage> {
+    use crate::routes::Backend;
     let layout = crate::wayland::desktop_layout()?;
     let ((image, coverage), overlay_capture) =
         cursor_overlay::capture_exclusion::capture_excluding_overlays(
             &crate::overlay_capture::OverlayExcluder,
             |hidden| {
-                let (image, coverage) = crate::desktop::desktop().capture_display()?;
+                let (image, coverage) = match &layout {
+                    Some(plan) if plan.composite => (
+                        plan.backend.compose_display(&plan.frame)?,
+                        crate::capture::DisplayCoverage::Screen,
+                    ),
+                    _ => crate::desktop::desktop().capture_display()?,
+                };
                 let (image, residual) =
                     crate::overlay_capture::verify_hidden_image_region(image, Some((0, 0)), hidden);
                 Ok::<_, anyhow::Error>(((image, coverage), residual))
@@ -41,11 +48,16 @@ fn capture_display(max_image_dimension: Option<u32>) -> anyhow::Result<DesktopIm
     if let Some(plan) = &layout {
         let current = crate::wayland::desktop_layout()?;
         anyhow::ensure!(
-            current.is_some_and(|live| live.frame == plan.frame),
-            "the compositor's output layout changed during get_desktop_state; call it again",
+            current
+                .as_ref()
+                .is_some_and(|live| live.backend == plan.backend && live.frame == plan.frame),
+            "the {:?} output layout changed during get_desktop_state; call it again",
+            plan.backend,
         );
         plan.frame.rebase_windows(&mut windows);
-        scale_factor = plan.frame.scale;
+        if matches!(plan.backend, Backend::KWin | Backend::Gnome) {
+            scale_factor = plan.frame.scale;
+        }
     }
 
     let frame_scale = f64::from(screen_w) / f64::from(shot_w.max(1));
@@ -197,6 +209,10 @@ pub(super) async fn pointer_metadata() -> ToolResult {
     use crate::routes::CursorReadout;
     let result = tokio::task::spawn_blocking(|| crate::desktop::desktop().cursor_position()).await;
     match result {
+            Ok(Ok(CursorReadout::Compositor(x, y))) => {
+                ToolResult::text(format!("✅ Cursor at ({x}, {y}) in the desktop frame"))
+                    .with_structured(json!({ "x": x, "y": y, "source": "compositor" }))
+            }
             Ok(Ok(CursorReadout::Unsupported {
                 last_synthetic: Some((x, y)),
             })) => ToolResult::text(format!(

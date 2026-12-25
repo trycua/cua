@@ -110,15 +110,27 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         let owner = u32::try_from(pid).map_err(|_| gone(pid))?;
         let list = move || {
             let windows = crate::wayland::list_windows_dispatch(Some(owner)).into_iter();
-            let windows = windows.map(|window| NativeWindow {
-                id: window.xid,
-                title: window.title,
-                bounds: Rect {
-                    x: f64::from(window.x),
-                    y: f64::from(window.y),
-                    width: f64::from(window.width),
-                    height: f64::from(window.height),
-                },
+            let windows = windows.map(|window| {
+                let bounds = crate::wayland::compositor::browser_bounds(window.xid);
+                let [x, y, width, height] = bounds.unwrap_or_else(|| {
+                    [
+                        window.x,
+                        window.y,
+                        window.width as i32,
+                        window.height as i32,
+                    ]
+                    .map(f64::from)
+                });
+                NativeWindow {
+                    id: window.xid,
+                    title: window.title,
+                    bounds: Rect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                }
             });
             windows.collect()
         };

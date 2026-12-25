@@ -22,7 +22,7 @@
 //! recorded under them ([`scrub_residual_overlay_region`]) — the same save-under rule
 //! the overlay's own compositing uses.
 //!
-//! Wayland overlays (layer-shell surfaces) are drawn by the
+//! Wayland overlays (layer-shell surface, GNOME Shell helper) are drawn by the
 //! compositor into the same output the screencopy / portal capture reads, and
 //! the Driver has no way to leave them out. That limitation is reported as
 //! `not_excluded` instead of being papered over.

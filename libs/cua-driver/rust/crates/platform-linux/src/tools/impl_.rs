@@ -7,6 +7,7 @@ use cua_driver_core::desktop_state::foreground::FocusAfter;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolRegistry},
+    tool_args::ArgsExt,
     window_target::{PidOnlyWindowTargetGuard, WindowTargetCandidate, WindowTargetCandidates},
 };
 use serde_json::{json, Value};
@@ -16,6 +17,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::atspi::Snapshots;
 pub(crate) use crate::input::action::spawn_blocking_bounded;
+pub(crate) use crate::wayland::AimedPoint;
 use cursor_overlay::CursorRegistry;
 
 use super::{check_permissions, parallel_mouse_drag::ParallelMouseDragTool};
@@ -50,6 +52,10 @@ pub(crate) fn pid_window_target_candidates(pid: i64) -> Vec<WindowTargetCandidat
 fn desktop_point_window_resolver() -> cua_driver_core::window_target::DesktopPointWindowResolver {
     Arc::new(move |pid, x, y| {
         let pid = u32::try_from(pid).ok()?;
+        let (x, y) = match crate::wayland::ipc_layout().ok()? {
+            Some(layout) => (x + f64::from(layout.frame.x), y + f64::from(layout.frame.y)),
+            None => (x, y),
+        };
         topmost_window_at(&crate::wayland::list_windows_dispatch(Some(pid)), pid, x, y)
     })
 }
@@ -87,10 +93,15 @@ pub(crate) fn pid_fallback_window_resolver(
 ) -> cua_driver_core::window_target::PidFallbackWindowResolver {
     Arc::new(|pid| {
         let pid = u32::try_from(pid).ok()?;
-        let windows: Vec<crate::x11::WindowInfo> = crate::wayland::list_windows_dispatch(Some(pid))
-            .into_iter()
-            .filter(|w| w.pid == Some(pid))
-            .collect();
+        if let Some(window) = crate::wayland::compositor::window_in_use(pid) {
+            return window;
+        }
+        // A tooltip stacks highest but never takes the keyboard.
+        let windows: Vec<crate::x11::WindowInfo> =
+            crate::wayland::without_popups(crate::wayland::list_windows_dispatch(Some(pid)))
+                .into_iter()
+                .filter(|w| w.pid == Some(pid))
+                .collect();
         if crate::wayland::is_wayland() {
             return topmost_on_screen_window(&windows);
         }
@@ -162,6 +173,21 @@ mod pid_window_resolver_tests {
         let unranked = win(1, None, true, 1920, 1080);
         assert_eq!(
             topmost_window_at(&[ranked, unranked], 7, 10.0, 10.0),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn a_kwin_popup_is_a_point_target_but_not_a_pid_only_default() {
+        let popup = crate::wayland::kwin_capture::register_popup("pid-default-popup", "main");
+        let windows = vec![
+            win(1, Some(1), true, 800, 600),
+            win(2, Some(2), true, 400, 300),
+            win(popup, Some(9), true, 100, 20),
+        ];
+        assert_eq!(topmost_window_at(&windows, 7, 10.0, 10.0), Some(popup));
+        assert_eq!(
+            topmost_on_screen_window(&crate::wayland::without_popups(windows)),
             Some(2)
         );
     }
@@ -353,6 +379,13 @@ pub(crate) fn screenshot_scale(
     state
         .snapshots
         .screenshot_scale(pid as i32, window_id, call)
+        .map_err(|missing| {
+            // A window without a place never has a screenshot: say why instead
+            // of asking for the get_window_state read that cannot give one.
+            window_id
+                .and_then(crate::wayland::compositor::unplaced_refusal)
+                .map_or(missing, input_error_result)
+        })
 }
 
 /// Return the lowercase basename of an executable token, stripping any
@@ -801,8 +834,8 @@ pub(crate) fn window_scope_unproven_refusal(tool: &str, xid: u64, reason: &str) 
 
 /// Prove from a fresh walk that the token's observed element is still in the
 /// token's window, then carry that element to dispatch. `Ok(None)` without a
-/// token. Refuses before any dispatch. X11 and compositors without a GNOME
-/// Shell need no proof.
+/// token. Refuses before any dispatch. X11, Hyprland and compositors without
+/// a GNOME Shell need no proof.
 pub(crate) async fn prove_token_element(
     pid: u32,
     resolved: &cua_driver_core::element_token::ResolvedElement<
@@ -920,27 +953,43 @@ pub(crate) fn window_local_to_screen(xid: u64, x: f64, y: f64) -> anyhow::Result
 /// Convert desktop (screen) coordinates to `xid`'s window-local frame so the
 /// rest of the pointer pipeline (which is window-local by contract) is reused.
 pub(crate) fn desktop_to_window_local(xid: u64, x: f64, y: f64) -> anyhow::Result<(f64, f64)> {
-    // A Wayland window id is no X11 window: never ask XWayland.
-    anyhow::ensure!(
-        !crate::wayland::is_wayland(),
-        "no Wayland protocol reports where a window is; omit pid and window_id to act on the desktop point"
-    );
+    // A compositor's own window id is no X11 window: never ask XWayland.
+    if let Some(refusal) = crate::wayland::compositor::desktop_frame_refusal(xid) {
+        return Err(refusal);
+    }
     let (ox, oy) = window_local_to_screen(xid, 0.0, 0.0)?;
     Ok((x - ox, y - oy))
 }
 
-/// A failed desktop-to-window mapping.
+/// A failed desktop-to-window mapping; a coded refusal keeps its structure.
 pub(crate) fn desktop_frame_unmapped(xid: u64, error: anyhow::Error) -> ToolResult {
+    if crate::input::foreground::error_code(&error).is_some() {
+        return input_error_result(error);
+    }
     ToolResult::error(format!(
         "desktop-frame coordinates could not be mapped into window {xid}: {error}"
     ))
 }
 
 #[cfg(test)]
+#[test]
+fn a_niri_desktop_frame_window_refusal_is_structured() {
+    let refused =
+        desktop_frame_unmapped(31, crate::wayland::niri::desktop_frame_window_refusal(31));
+    let structured = refused.structured_content.unwrap();
+    assert_eq!(structured["code"], "foreground_unavailable");
+    assert_eq!(structured["effect"], "none");
+    assert!(structured["suggestion"]
+        .as_str()
+        .unwrap()
+        .starts_with("Drop pid and window_id"));
+}
+
+#[cfg(test)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_timed_out_call_holds_the_desktop_until_its_late_cleanup_is_done() {
     use cua_driver_core::tool::DesktopCall;
-    // Call 1 focused its window, then waited past its budget.
+    // niri: call 1 focused its window, then waited in niri past its budget.
     // Its worker gives focus back afterwards. Desktop typing that started in
     // between would have focus moved away under it.
     let events = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1074,6 +1123,15 @@ pub(crate) fn foreground_budget(chars: usize) -> std::time::Duration {
     std::time::Duration::from_millis(12_000 + (chars as u64) * 40)
 }
 
+/// The budget of a `type_text` call that types `chars` characters. A
+/// compositor's own keyboard may give itself a deadline, which starts once the
+/// window is focused and stops the call with how far it got; the call allows
+/// that `own` time plus the foreground setup, so that deadline ends it first.
+pub(crate) fn typing_budget(chars: usize, own: Option<std::time::Duration>) -> std::time::Duration {
+    let budget = foreground_budget(chars);
+    own.map_or(budget, |own| budget.max(foreground_budget(0) + own))
+}
+
 /// The budget of a `type_text` call that types `text`, whichever input route it
 /// takes. libei text with line breaks takes time between its parts, and X11
 /// text with non-ASCII characters settles around remaps and ASCII/non-ASCII
@@ -1084,7 +1142,22 @@ pub(crate) fn text_typing_budget(text: &str) -> std::time::Duration {
     } else {
         crate::x11_text_plan::x11_text_pacing(text)
     };
-    foreground_budget(text.chars().count()) + extra
+    let chars = text.chars().count();
+    typing_budget(chars, crate::wayland::compositor::typing_budget(chars)) + extra
+}
+
+#[cfg(test)]
+#[test]
+fn niri_typing_outlasts_the_keyboard_deadline() {
+    // niri's keyboard allows itself a deadline per key and reports how far
+    // it got when that passes. A call budget that ran out first would cut
+    // the text off with a bare timeout, and a retry would type its start
+    // again.
+    for chars in [0, 1, 150, 1_000, 100_000] {
+        let own = crate::wayland::niri::keyboard_budget(chars);
+        assert!(typing_budget(chars, Some(own)) > own, "{chars} characters");
+        assert_eq!(typing_budget(chars, None), foreground_budget(chars));
+    }
 }
 
 /// A GTK edit can schedule a modal from the changed signal, whether the
@@ -1242,7 +1315,9 @@ pub(crate) fn input_error_result(e: anyhow::Error) -> ToolResult {
             "suggestion": if code == crate::input::foreground::CODE_TIMEOUT {
                 "Take a screenshot (get_desktop_state) to confirm the desktop is responsive, then retry once."
             } else {
-                "Call bring_to_front on the window (or its modal dialog), confirm with get_window_state, then retry."
+                crate::wayland::compositor::refusal_suggestion(&text).unwrap_or(
+                    "Call bring_to_front on the window (or its modal dialog), confirm with get_window_state, then retry.",
+                )
             },
         })),
         None => linux_input_error(e),
@@ -1271,6 +1346,20 @@ fn a_refused_text_says_why_instead_of_blaming_a_window() {
             "suggestion": "Use set_value on the element, or clipboard_write and then press_key ctrl+v.",
         })
     );
+}
+
+#[cfg(test)]
+#[test]
+fn a_niri_refusal_suggests_its_own_remedy_instead_of_bring_to_front() {
+    let refused = input_error_result(anyhow::anyhow!(
+        "foreground_unavailable: the niri layout changed after the get_desktop_state screenshot, so its pixels may be elsewhere now; take a new screenshot"
+    ));
+    let structured = refused.structured_content.unwrap();
+    assert_eq!(structured["code"], "foreground_unavailable");
+    assert!(structured["suggestion"]
+        .as_str()
+        .unwrap()
+        .starts_with("Take a new screenshot"));
 }
 
 /// Structured payload for a completed foreground transaction.
@@ -2912,14 +3001,6 @@ pub(crate) fn linux_input_error(error: anyhow::Error) -> ToolResult {
             "hint": hint,
         }));
     }
-    if error.is::<crate::wayland::WindowPositionUnproven>() {
-        return ToolResult::error(error.to_string()).with_structured(json!({
-            "code": "window_position_unproven",
-            "effect": "refused",
-            "hint": "Act on an element with an accessibility action (click, set_value), or take \
-                 get_desktop_state and aim at the desktop point, without pid and window_id.",
-        }));
-    }
     if let Some(unusable) = error.downcast_ref::<ElementBoundsUnusable>() {
         let hint = "Re-snapshot with get_window_state and click by pixel (x/y) from the \
              screenshot, or pick a child element that reports a frame.";
@@ -3404,7 +3485,8 @@ mod desktop_click_arrival_tests {
         let reveals = Cell::new(0);
         let clicks = Cell::new(0);
         prepare_desktop_click_cursor(
-            crate::wayland::overlay::available(),
+            crate::overlay::wayland_overlay_backend()
+                == crate::overlay::WaylandOverlayBackend::LayerShell,
             async { panic!("unavailable layer-shell must not gate clicks") },
             async { reveals.set(reveals.get() + 1) },
         )
@@ -4077,6 +4159,27 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         r.set_token_window_resolver(Arc::new(move |args| state.snapshots.window_for_token(args)));
     }
     crate::recording_hooks::install();
+    if crate::wayland::compositor::records_desktop() {
+        let recording_state = Arc::downgrade(&state);
+        r.recording
+            .set_pixel_point_fn(move |args, window_id, pid, mut x, mut y| {
+                let state = recording_state.upgrade()?;
+                if let Some(pid) = pid {
+                    let pid = u32::try_from(pid).ok()?;
+                    // Match the action's screenshot scale before mapping into the recording.
+                    if let Ok(ratio) = screenshot_scale(
+                        &state,
+                        &cua_driver_core::call::Call::parse(args),
+                        pid,
+                        args.opt_u64("window_id"),
+                    ) {
+                        x *= ratio;
+                        y *= ratio;
+                    }
+                }
+                crate::recording_hooks::desktop_pixel_recording_point(window_id, pid, x, y)
+            });
+    }
     cursor_overlay::tools::bind_sessions(
         &mut r,
         state.cursor_registry.clone(),
@@ -4085,12 +4188,16 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         crate::overlay::revive_cursor,
     );
     r.retain_hook(cua_driver_core::session::register_scoped_session_end_hook(
-        crate::input::forget_master_pointer,
+        |id| {
+            crate::input::forget_master_pointer(id);
+            crate::wayland::agent_seat::end_session(id);
+        },
     ));
-    if cua_driver_core::tool::current_dispatch_runtime_scope().is_some() {
+    if let Some(scope) = cua_driver_core::tool::current_dispatch_runtime_scope() {
         let service = state.capture_service.clone();
         r.retain_runtime_cleanup(move || {
             crate::capture_action_frame::retire_runtime(&service);
+            crate::wayland::agent_seat::end_runtime(&format!("__cua_runtime_{scope}:"));
         });
     }
     let pid_window_candidates: PidWindowGuardParts = (

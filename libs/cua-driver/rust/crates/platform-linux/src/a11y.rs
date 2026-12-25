@@ -103,17 +103,6 @@ fn desktop_name(env: Option<String>, gnome_shell: impl FnOnce() -> bool) -> Opti
     env.or_else(|| gnome_shell().then(|| "GNOME".to_owned()))
 }
 
-/// Whether GNOME Shell is this session's compositor: the desktop name says so,
-/// or `org.gnome.Shell` has an owner on the session bus. The bus check keeps a
-/// daemon started without `XDG_CURRENT_DESKTOP` from missing GNOME.
-pub(crate) fn gnome_shell_session() -> bool {
-    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktops| {
-        desktops
-            .split(':')
-            .any(|desktop| desktop.eq_ignore_ascii_case("gnome"))
-    }) || gnome_shell_on_session_bus()
-}
-
 /// Whether GNOME Shell runs in this session. A bus that cannot say counts as no.
 fn gnome_shell_on_session_bus() -> bool {
     crate::session_bus::has_owner("org.gnome.Shell", GNOME_SHELL_PROBE_TIMEOUT).unwrap_or(false)

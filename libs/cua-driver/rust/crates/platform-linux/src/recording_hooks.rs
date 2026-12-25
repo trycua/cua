@@ -204,10 +204,79 @@ fn element_window_local_xy_blocking(
         .ok()
     })?;
     let window = resolve_window_for_recording(pid, Some(window_id))?;
+    if let Some(frame) = crate::wayland::compositor::recorded_desktop() {
+        let frame = frame.ok()?;
+        // This hook retains the whole output, not the window-local tool image.
+        return desktop_element_point(
+            (screen_x, screen_y, width, height),
+            (window.x, window.y, window.width, window.height),
+            (frame.width, frame.height),
+        );
+    }
     Some((
         f64::from(screen_x) - f64::from(window.x) + f64::from(width) / 2.0,
         f64::from(screen_y) - f64::from(window.y) + f64::from(height) / 2.0,
     ))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn desktop_element_point(
+    element: (i32, i32, u32, u32),
+    window: (i32, i32, u32, u32),
+    display: (u32, u32),
+) -> Option<(f64, f64)> {
+    let (x, y, width, height) = element;
+    if width == 0 || height == 0 || window.2 == 0 || window.3 == 0 {
+        return None;
+    }
+    let cx = f64::from(x) + f64::from(width) / 2.0;
+    let cy = f64::from(y) + f64::from(height) / 2.0;
+    desktop_point((cx, cy), window, display)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn desktop_point(
+    (cx, cy): (f64, f64),
+    window: (i32, i32, u32, u32),
+    display: (u32, u32),
+) -> Option<(f64, f64)> {
+    let in_window = cx >= f64::from(window.0)
+        && cy >= f64::from(window.1)
+        && cx < f64::from(window.0) + f64::from(window.2)
+        && cy < f64::from(window.1) + f64::from(window.3);
+    let in_display =
+        cx >= 0.0 && cy >= 0.0 && cx < f64::from(display.0) && cy < f64::from(display.1);
+    (in_window && in_display).then_some((cx, cy))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn desktop_pixel_recording_point(
+    window_id: Option<u64>,
+    pid: Option<i64>,
+    x: f64,
+    y: f64,
+) -> Option<(f64, f64)> {
+    // The recorded image is the desktop frame. Window geometry is in layout
+    // coordinates, so move a window point into the frame before placing it.
+    let frame = crate::wayland::compositor::recorded_desktop()?.ok()?;
+    let (width, height) = (frame.width, frame.height);
+    match (window_id, pid) {
+        (Some(window_id), Some(pid)) => {
+            let pid = u32::try_from(pid).ok()?;
+            let window = resolve_window_for_recording(pid, Some(window_id))?;
+            if window.pid != Some(pid) {
+                return None;
+            }
+            let (frame_x, frame_y) = frame.from_layout(window.x, window.y);
+            desktop_point(
+                (f64::from(frame_x) + x, f64::from(frame_y) + y),
+                (frame_x, frame_y, window.width, window.height),
+                (width, height),
+            )
+        }
+        (None, None) => desktop_point((x, y), (0, 0, width, height), (width, height)),
+        _ => None,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -274,7 +343,7 @@ pub fn element_window_local_xy(
 
 #[cfg(test)]
 mod tests {
-    use super::fallback_xid_if_closed;
+    use super::{desktop_element_point, desktop_point, fallback_xid_if_closed};
 
     #[test]
     fn closed_or_unmapped_dialog_falls_back_to_surviving_window() {
@@ -290,5 +359,41 @@ mod tests {
         // No surviving peer window.
         assert_eq!(fallback_xid_if_closed(&[(20, false)], 20), None);
         assert_eq!(fallback_xid_if_closed(&[], 20), None);
+    }
+
+    #[test]
+    fn hyprland_marker_uses_retained_output_coordinates() {
+        assert_eq!(
+            desktop_element_point((130, 250, 20, 30), (100, 200, 940, 780), (1920, 1080)),
+            Some((140.0, 265.0))
+        );
+    }
+
+    #[test]
+    fn hyprland_marker_does_not_invent_an_offscreen_point() {
+        for element in [(10, 800, 20, 20), (-30, 10, 20, 20), (10, 10, 0, 20)] {
+            assert_eq!(
+                desktop_element_point(element, (0, 0, 940, 780), (1920, 1080)),
+                None
+            );
+        }
+        assert_eq!(
+            desktop_element_point((1900, 10, 80, 20), (1800, 0, 940, 780), (1920, 1080)),
+            None
+        );
+    }
+
+    #[test]
+    fn hyprland_pixel_marker_keeps_fractional_output_coordinates() {
+        assert_eq!(
+            desktop_point((130.5, 250.25), (100, 200, 940, 780), (1920, 1080)),
+            Some((130.5, 250.25))
+        );
+        for point in [(f64::NAN, 200.0), (100.0, f64::INFINITY), (99.0, 200.0)] {
+            assert_eq!(
+                desktop_point(point, (100, 200, 940, 780), (1920, 1080)),
+                None
+            );
+        }
     }
 }

@@ -4,74 +4,37 @@
 //! What a window handle resolves to: its process, geometry, class and output
 //! position.
 
-use super::compositor_peer::{connect_unix, session};
+use super::compositor::{ask, owner, owner_route, Bounds};
+use super::compositor_peer::session;
 use super::cua_compositor::{apply_inject_geometry, inject_geometry, is_inject_mode};
-use super::foreign_toplevel::generic_windows;
+use super::gate::AimedPoint;
 use super::identity::identity_for;
 use super::identity::remember_listed_windows;
 use super::identity::windows as ids;
-use super::{ext_toplevel, is_wayland};
-use crate::proc_fs::process_instance_id;
+use super::{compositor_peer, ext_toplevel, hyprland, is_wayland, kwin, sway_ipc, window_tree};
+use crate::routes::{Backend, Outcome, LISTING_ROUTES, WINDOW_PID_ROUTES};
 use crate::x11::WindowInfo;
 use anyhow::Context as _;
 use std::collections::HashSet;
 
-/// `(x, y, width, height)` in layout coordinates.
-type Bounds = (i32, i32, u32, u32);
-
-/// How long one socket may take to accept the check for a listening compositor.
-const LIVE_SOCKET_CAP: std::time::Duration = std::time::Duration::from_millis(200);
-
-/// Translate window-local screenshot coordinates into output coordinates. No
-/// standard protocol places a window, so the position is what its toolkit
-/// reports, and a window without one is taken to start at the output origin.
-pub fn window_local_to_output(window_id: u64, x: i32, y: i32) -> (i32, i32) {
-    window_geometry(window_id).map_or((x, y), |(window_x, window_y, _, _)| {
-        (window_x.saturating_add(x), window_y.saturating_add(y))
-    })
-}
-
-/// The session can't say where a window is, so a pointer aimed inside it could
-/// land in another application. Nothing was sent.
-#[derive(Debug)]
-pub struct WindowPositionUnproven(pub u64);
-
-impl std::fmt::Display for WindowPositionUnproven {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "window_position_unproven: this Wayland session does not report where window {} is, \
-             so the pointer could land in another application; no input was sent",
-            self.0
-        )
+/// Translate window-local screenshot coordinates into compositor output
+/// coordinates when the active compositor exposes the target geometry. A
+/// compositor that aims itself refuses a window without a place, and its point
+/// carries the rectangle used, so the pointer gate refuses if the window moved
+/// before the input is sent.
+pub fn window_local_to_output(window_id: u64, x: i32, y: i32) -> anyhow::Result<AimedPoint> {
+    let aimed = owner().map_or(Outcome::NotApplicable, |owner| {
+        owner.aim(window_id, Some((x, y)))
+    });
+    match aimed {
+        Outcome::Done(point) => Ok(point),
+        Outcome::Refused(error) => Err(error),
+        Outcome::NotApplicable => Ok(window_geometry(window_id)
+            .map_or((x, y), |(window_x, window_y, _, _)| {
+                (window_x.saturating_add(x), window_y.saturating_add(y))
+            })
+            .into()),
     }
-}
-
-impl std::error::Error for WindowPositionUnproven {}
-
-/// Check that window `id` is where [`window_geometry`] says before a pointer is
-/// aimed with it. A native client can't know its own position: its toolkit
-/// reports the output origin, or a guess. The report holds in the nested
-/// compositor, which places the window itself, for an XWayland client, whose X
-/// server knows, and for a window that covers the only output.
-pub fn ensure_window_placed(id: u64) -> anyhow::Result<()> {
-    let from_x_server =
-        || window_pid(id).is_some_and(|pid| !crate::x11::list_windows(Some(pid)).is_empty());
-    let sole_output = || super::connection::sole_output_size().ok().flatten();
-    let placed = is_inject_mode()
-        || window_geometry(id)
-            .is_some_and(|bounds| covers(bounds, sole_output()) || from_x_server());
-    anyhow::ensure!(placed, WindowPositionUnproven(id));
-    Ok(())
-}
-
-/// Whether a window of `bounds` leaves no part of the session's only output to
-/// another window.
-fn covers((x, y, width, height): Bounds, sole_output: Option<(u32, u32)>) -> bool {
-    (x, y) == (0, 0)
-        && sole_output.is_some_and(|(output_width, output_height)| {
-            output_width > 0 && width >= output_width && height >= output_height
-        })
 }
 
 /// The single match, `None` when none or several match.
@@ -84,7 +47,32 @@ fn only<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
 /// object ID came from an earlier Wayland connection. Protocol object IDs are
 /// connection-local, so direct equality is only a fast path.
 pub fn window_geometry(window_id: u64) -> Option<Bounds> {
+    if let Some(Outcome::Done(bounds)) = owner().map(|owner| owner.window_bounds(window_id)) {
+        return bounds;
+    }
+    if let Some(window) = window_tree::by_id(window_id) {
+        return Some((window.x, window.y, window.width, window.height));
+    }
+
     let identity = identity_for(window_id);
+    if let Some(identity) = identity.as_ref() {
+        let windows = sway_ipc::list_windows().unwrap_or_default();
+        let window =
+            only(
+                windows
+                    .iter()
+                    .filter(|window| !identity.title.is_empty() && window.title == identity.title),
+            )
+            .or_else(|| {
+                only(windows.iter().filter(|window| {
+                    !identity.app_id.is_empty() && window.app_id == identity.app_id
+                }))
+            });
+        if let Some(window) = window {
+            return Some((window.x, window.y, window.width, window.height));
+        }
+    }
+
     let mut windows = list_windows_dispatch(None);
     windows.retain(|window| window.width > 0 && window.height > 0);
     let listed = windows.iter().find(|window| window.xid == window_id);
@@ -103,20 +91,27 @@ pub fn window_geometry(window_id: u64) -> Option<Bounds> {
     Some((window.x, window.y, window.width, window.height))
 }
 
-/// The window of `pid` a recording hook means by `window_id`. An ext toplevel
-/// id outlives a connection and names it exactly. A wlr foreign-toplevel id is
-/// scoped to one connection and these hooks open a fresh one, so there the
-/// target is resolved again by pid.
+/// The window of `pid` a recording hook means by `window_id`. Compositor ids
+/// that outlive a connection name it exactly. A foreign-toplevel id is scoped
+/// to one connection and these hooks open a fresh one, so elsewhere the target
+/// is resolved again by pid.
 pub(crate) fn window_for_recording(pid: u32, window_id: Option<u64>) -> Option<WindowInfo> {
     let mut windows = list_windows_dispatch(Some(pid));
-    let named = windows
-        .iter()
-        .position(|window| Some(window.xid) == window_id);
-    (!windows.is_empty()).then(|| windows.swap_remove(named.unwrap_or(0)))
+    if matches!(owner_route(), Some((Backend::Niri | Backend::Hyprland, _))) {
+        return match window_id {
+            Some(id) => windows.into_iter().find(|window| window.xid == id),
+            None if windows.len() == 1 => windows.pop(),
+            None => None,
+        };
+    }
+    if let Some(window) = window_id.and_then(|id| kwin::window_for_recording(&windows, id)) {
+        return Some(window.clone());
+    }
+    windows.into_iter().next()
 }
 
 /// Resolve a window_id to its xdg app_id via the stable identity registry that
-/// [`list_windows_dispatch`] populates (falling back to AT-SPI through
+/// [`list_windows`] populates (falling back to sway IPC / AT-SPI through
 /// [`identity_for`]) — the nested cua-compositor injection protocol addresses
 /// windows by app_id. Returns `None` when no identity is registered or the
 /// resolved app_id is empty, so callers can surface a clear error.
@@ -151,6 +146,14 @@ fn wayland_atspi_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<
 }
 
 fn reconcile_wayland_atspi_windows(mut windows: Vec<WindowInfo>) -> Vec<WindowInfo> {
+    // Toolkits can retain their default placement after the compositor moved them.
+    if !windows.is_empty() {
+        if let Some(tree) = window_tree::snapshot() {
+            for window in &mut windows {
+                window_tree::reconcile(&tree, window);
+            }
+        }
+    }
     if is_inject_mode() {
         for window in &mut windows {
             if let Some(pid) = window.pid {
@@ -163,62 +166,133 @@ fn reconcile_wayland_atspi_windows(mut windows: Vec<WindowInfo>) -> Vec<WindowIn
     windows
 }
 
+/// Compositor geometry is in logical coordinates. Unknown placements
+/// have an empty rectangle, never a guessed origin or stacking order.
+pub(super) fn window_info(
+    xid: u64,
+    pid: Option<u32>,
+    app_name: String,
+    title: String,
+    is_on_screen: bool,
+    (x, y, width, height): (i32, i32, u32, u32),
+) -> WindowInfo {
+    WindowInfo {
+        xid,
+        pid,
+        app_name,
+        title,
+        is_on_screen,
+        z_index: None,
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+pub(super) fn apply_pid_filter(
+    mut windows: Vec<WindowInfo>,
+    filter_pid: Option<u32>,
+) -> Vec<WindowInfo> {
+    if let Some(pid) = filter_pid {
+        windows.retain(|window| window.pid == Some(pid));
+    }
+    windows
+}
+
 /// Fallible window enumeration: native Wayland when available, else X11.
 ///
-/// Propagates real compositor, AT-SPI, and X11 enumeration failures as
+/// Propagates real compositor, helper, AT-SPI, and X11 enumeration failures as
 /// `Err` instead of collapsing them to an empty list, so security-critical
 /// guards (such as [`crate::security_prompt`]) fail closed.
 pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<WindowInfo>> {
+    list_windows_checked_with_note(filter_pid).map(|(windows, _)| windows)
+}
+
+fn check_missing_wayland_display() -> Option<String> {
+    use crate::wayland_display::{
+        classify_display_env, missing_display_message, IpcCompositor, IpcSocketState,
+        MissingDisplayContext, WaylandDisplayState,
+    };
+    use std::path::Path;
+
+    if !crate::desktop::wayland_opted_in() {
+        return None;
+    }
+    let wayland_display = std::env::var_os("WAYLAND_DISPLAY");
+    let display_state = classify_display_env(wayland_display.as_deref());
+    if display_state == WaylandDisplayState::Present {
+        return None;
+    }
+    let injected = std::env::var("CUA_INJECT_SOCKET")
+        .ok()
+        .is_some_and(|value| !value.is_empty());
+    if injected {
+        return None;
+    }
+    let session_type = std::env::var("XDG_SESSION_TYPE").ok();
+    if session_type
+        .as_deref()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("x11"))
+    {
+        return None;
+    }
+    let non_empty = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let probe_env_socket =
+        |name| non_empty(name).map(|value| compositor_peer::probe_ipc_socket(Path::new(&value)));
+    let hyprland_state = non_empty("HYPRLAND_INSTANCE_SIGNATURE").map(|_| {
+        hyprland::ipc_path().map_or(IpcSocketState::Inconclusive, |path| {
+            compositor_peer::probe_ipc_socket(&path)
+        })
+    });
+    let current_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    let session_desktop = std::env::var("XDG_SESSION_DESKTOP").ok();
+    let desktop_session = std::env::var("DESKTOP_SESSION").ok();
+    let ctx = MissingDisplayContext {
+        wayland_opted_in: true,
+        wayland_display: display_state,
+        wayland_socket_set: std::env::var_os("WAYLAND_SOCKET").is_some(),
+        injected: false,
+        display_set: non_empty("DISPLAY").is_some(),
+        session_type: session_type.as_deref(),
+        desktop_vars: [
+            current_desktop.as_deref(),
+            session_desktop.as_deref(),
+            desktop_session.as_deref(),
+        ],
+        ipc_sockets: [
+            (IpcCompositor::Niri, probe_env_socket("NIRI_SOCKET")),
+            (IpcCompositor::Hyprland, hyprland_state),
+            (IpcCompositor::Sway, probe_env_socket("SWAYSOCK")),
+            (IpcCompositor::Umbriel, probe_env_socket("UMBRIEL_SOCKET")),
+        ],
+    };
+    missing_display_message(&ctx)
+}
+
+/// Like [`list_windows_checked`], also returning an optional plain-text note
+/// (for example when native KWin enumeration falls back to the read-only KWin
+/// helper because of a desktop-entry mismatch).
+pub(crate) fn list_windows_checked_with_note(
+    filter_pid: Option<u32>,
+) -> anyhow::Result<(Vec<WindowInfo>, Option<String>)> {
     if let Some(message) = check_missing_wayland_display() {
         anyhow::bail!("{message}");
     }
     if !is_wayland() {
         return crate::x11::list_windows_checked(filter_pid)
+            .map(|windows| (windows, None))
             .context("X11 window enumeration unavailable");
     }
     let full_since = filter_pid.is_none().then(std::time::Instant::now);
-    // A toplevel the compositor can also copy keeps that identity.
-    let windows = match ext_toplevel::capture_listing() {
-        Some(windows) => foreign_windows(windows, filter_pid, Protocol::Ext),
-        None => generic_windows(filter_pid)?,
-    };
-    remember_listed_windows(&windows, full_since);
-    Ok(windows)
-}
-
-fn check_missing_wayland_display() -> Option<String> {
-    use crate::wayland_display::{
-        classify_display_env, missing_display_message, MissingDisplayContext, WaylandDisplayState,
-    };
-
-    if !crate::desktop::wayland_opted_in() {
-        return None;
-    }
-    let wayland_display = classify_display_env(std::env::var_os("WAYLAND_DISPLAY").as_deref());
-    if wayland_display == WaylandDisplayState::Present {
-        return None;
-    }
-    let non_empty = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-    missing_display_message(&MissingDisplayContext {
-        wayland_opted_in: true,
-        wayland_display,
-        wayland_socket_set: std::env::var_os("WAYLAND_SOCKET").is_some(),
-        injected: non_empty("CUA_INJECT_SOCKET"),
-        display_set: non_empty("DISPLAY"),
-        session_type: std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
-        live_socket: live_wayland_socket().as_deref(),
+    let result = ask(&LISTING_ROUTES, |compositor| {
+        compositor.list_windows(filter_pid)
     })
-}
-
-/// A `wayland-N` socket of this user that a compositor is listening on.
-fn live_wayland_socket() -> Option<String> {
-    let dir = std::env::var("XDG_RUNTIME_DIR").ok()?;
-    let mut names: Vec<_> = super::wl_sockets(&dir).into_iter().collect();
-    names.sort_unstable();
-    let live = |name: &String| {
-        connect_unix(&std::path::Path::new(&dir).join(name), LIVE_SOCKET_CAP).is_ok()
-    };
-    names.into_iter().find(live)
+    .unwrap_or_refuse(|| {
+        anyhow::anyhow!("no Linux window enumeration route applies to this desktop")
+    })?;
+    remember_listed_windows(&result.0, full_since);
+    Ok(result)
 }
 
 /// The owning process of window `id`, read without AT-SPI so that a wedged
@@ -228,11 +302,10 @@ pub(crate) fn window_pid(id: u64) -> Option<u32> {
         return None;
     }
     let pid = if is_wayland() {
-        let listed = ids().owner(id);
-        listed
-            .filter(|&(pid, start)| process_instance_id(pid) == Some(start))
-            .map(|(pid, _)| pid)
-            .or_else(|| crate::x11::window_pid(id))
+        match ask(&WINDOW_PID_ROUTES, |compositor| compositor.window_pid(id)) {
+            Outcome::Done(pid) => pid,
+            _ => crate::x11::window_pid(id),
+        }
     } else {
         crate::x11::window_pid(id).or_else(|| {
             crate::x11::list_windows(None)
@@ -244,20 +317,15 @@ pub(crate) fn window_pid(id: u64) -> Option<u32> {
     pid.filter(|&pid| pid != 0)
 }
 
-/// The process that receives desktop keys, when the session can say. No
-/// Wayland protocol reports it.
+/// The process that receives desktop keys, when the session can say.
 pub(crate) fn focused_pid() -> Option<u32> {
-    if is_wayland() {
-        return None;
+    if !is_wayland() {
+        return crate::x11::active_window().and_then(window_pid);
     }
-    crate::x11::active_window().and_then(window_pid)
-}
-
-/// The protocol a window list came from.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Protocol {
-    Wlr,
-    Ext,
+    match ask(&WINDOW_PID_ROUTES, |compositor| compositor.focused_pid()) {
+        Outcome::Done(pid) => pid,
+        _ => None,
+    }
 }
 
 /// A native list may have no pid metadata. Read AT-SPI at most once for
@@ -265,16 +333,17 @@ pub(super) enum Protocol {
 pub(super) fn foreign_windows(
     mut ws: Vec<WindowInfo>,
     pid: Option<u32>,
-    source: Protocol,
+    source: Backend,
 ) -> Vec<WindowInfo> {
     session().foreign_toplevel = true;
     let mut accessible = None;
     if !ws.is_empty() {
-        if source == Protocol::Wlr {
+        if source != Backend::Ext {
             let atspi = wayland_atspi_windows(pid);
             let injected = is_inject_mode();
             ws = enrich_native_windows(ws, &atspi, injected);
-            if !injected
+            if source == Backend::Wlr
+                && !injected
                 && ws
                     .iter()
                     .any(|w| w.pid.is_none() && !w.app_name.trim().is_empty())
@@ -310,7 +379,7 @@ pub(super) fn fallback_windows(
         anyhow::anyhow!("{native_error}; AT-SPI window enumeration failed ({atspi_error:#})")
     })?;
     // On hybrid Wayland sessions without either foreign-toplevel
-    // protocol (e.g. GNOME), combine
+    // protocol (e.g. GNOME without the helper extension), combine
     // XWayland clients (real XID + geometry) with native AT-SPI
     // frames whose pid X11 did not expose (#1978).
     //
@@ -459,18 +528,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn only_a_window_over_the_whole_output_proves_its_own_position() {
-        let output = Some((1280, 720));
-        assert!(covers((0, 0, 1280, 720), output));
-        // Every tile of a tiling compositor reports the output origin.
-        assert!(!covers((0, 0, 640, 720), output));
-        assert!(!covers((0, 0, 1280, 700), output));
-        // With several outputs it could cover any of them.
-        assert!(!covers((0, 0, 1280, 720), None));
-        assert!(!covers((0, 0, 1280, 720), Some((0, 0))));
-    }
-
-    #[test]
     fn atspi_merge_keeps_x11_geometry_owner_and_native_only_frames() {
         let mut windows = vec![window(10, Some(100), "XWayland")];
         let x11_pids = std::collections::HashSet::from([100]);
@@ -487,6 +544,21 @@ pub(super) mod tests {
         assert_eq!(windows[0].xid, 10);
         assert_eq!(windows[1].pid, Some(200));
         assert_eq!(windows[2].pid, None);
+    }
+
+    #[test]
+    fn pid_filter_excludes_other_process_windows() {
+        let filtered = apply_pid_filter(
+            vec![
+                window(10, Some(100), "wanted"),
+                window(20, Some(200), "other"),
+                window(30, None, "unknown"),
+            ],
+            Some(100),
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].pid, Some(100));
+        assert_eq!(filtered[0].xid, 10);
     }
 
     #[test]

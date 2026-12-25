@@ -700,7 +700,9 @@ fn resolve_launched_windows(
         .then(crate::x11::ClientListWatch::open)
         .flatten();
     loop {
-        let all = crate::wayland::list_windows_dispatch(None);
+        // A popup of a running app is new and carries the app's class, but
+        // no launch opened it.
+        let all = crate::wayland::without_popups(crate::wayland::list_windows_dispatch(None));
         if let Some(launched) = settle_launch(
             &all,
             launcher_pid,

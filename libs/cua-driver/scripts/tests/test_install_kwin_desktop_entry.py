@@ -1,7 +1,9 @@
-"""The uninstaller removes the KWin desktop entry an earlier version wrote.
+"""KWin grants window capture only to an executable named by a desktop entry.
 
-`cua-driver kwin-capture on`, since removed, wrote that entry. It goes only
-when it names this install.
+`cua-driver kwin-capture on` writes that entry; the installer writes none. The
+uninstaller removes it only when it names this install. That the release
+installer prints the hint on a KWin host is proved in
+test_cua_driver_installer_integrity.py, which runs the whole installer.
 """
 
 from __future__ import annotations

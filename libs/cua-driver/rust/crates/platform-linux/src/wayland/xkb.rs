@@ -1,23 +1,17 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! The part of libxkbcommon that typing uses, declared here and nowhere else,
-//! and which key and modifiers of a compositor's keymap type a symbol.
+//! The part of libxkbcommon that typing uses, declared here and nowhere else.
 //!
 //! The `xkbcommon` crate also wraps libxkbcommon 1.0 functions. A linker such
 //! as mold keeps an import from every object it links, also when the code
 //! that uses the import is dropped, so with that crate the binary could need
 //! libxkbcommon 1.0 to load at all. This module imports only functions that
 //! libxkbcommon 0.5 and 0.6 have. [`ffi`] declares the two 1.0 functions
-//! typing needs only for a type check: [`xkb1`] looks them up at run
+//! typing needs only for a type check: `text_keys::xkb1` looks them up at run
 //! time.
 
-use std::ffi::CString;
-use std::ops::RangeInclusive;
-use std::sync::OnceLock;
-
-use super::text_keys::refused;
-use anyhow::{anyhow, Result};
+use std::ffi::{c_char, CStr, CString};
 
 pub(crate) use xkeysym::KeyCode as Keycode;
 pub(crate) use xkeysym::Keysym;
@@ -25,6 +19,7 @@ pub(crate) use xkeysym::Keysym;
 pub(crate) type ContextFlags = u32;
 pub(crate) type KeymapFormat = u32;
 pub(crate) type KeymapCompileFlags = u32;
+pub(crate) type KeysymFlags = u32;
 pub(crate) type StateComponent = u32;
 pub(crate) type ModIndex = u32;
 pub(crate) type ModMask = u32;
@@ -35,13 +30,24 @@ const CONTEXT_NO_DEFAULT_INCLUDES: ContextFlags = 1 << 0;
 const CONTEXT_NO_ENVIRONMENT_NAMES: ContextFlags = 1 << 1;
 const KEYMAP_FORMAT_TEXT_V1: KeymapFormat = 1;
 const KEYMAP_COMPILE_NO_FLAGS: KeymapCompileFlags = 0;
+pub(crate) const KEYSYM_NO_FLAGS: KeysymFlags = 0;
+pub(crate) const KEYSYM_CASE_INSENSITIVE: KeysymFlags = 1 << 0;
+#[cfg(feature = "portal-input")]
 pub(crate) const STATE_MODS_DEPRESSED: StateComponent = 1 << 0;
+#[cfg(feature = "portal-input")]
 pub(crate) const STATE_MODS_LATCHED: StateComponent = 1 << 1;
+#[cfg(feature = "portal-input")]
 pub(crate) const STATE_MODS_LOCKED: StateComponent = 1 << 2;
+pub(crate) const STATE_MODS_EFFECTIVE: StateComponent = 1 << 3;
 pub(crate) const STATE_LAYOUT_EFFECTIVE: StateComponent = 1 << 7;
 
+pub(crate) const MOD_NAME_SHIFT: &str = "Shift";
+#[cfg(feature = "portal-input")]
+pub(crate) const MOD_NAME_CAPS: &str = "Lock";
 pub(crate) const MOD_NAME_CTRL: &str = "Control";
 pub(crate) const MOD_NAME_ALT: &str = "Mod1";
+#[cfg(feature = "portal-input")]
+pub(crate) const MOD_NAME_NUM: &str = "Mod2";
 pub(crate) const MOD_NAME_LOGO: &str = "Mod4";
 
 /// Which way a key moves (`enum xkb_key_direction`).
@@ -82,8 +88,13 @@ pub(crate) mod ffi {
         pub(crate) fn xkb_keymap_unref(keymap: *mut xkb_keymap);
         pub(crate) fn xkb_keymap_min_keycode(keymap: *mut xkb_keymap) -> u32;
         pub(crate) fn xkb_keymap_max_keycode(keymap: *mut xkb_keymap) -> u32;
+        pub(crate) fn xkb_keymap_num_mods(keymap: *mut xkb_keymap) -> u32;
+        pub(crate) fn xkb_keymap_mod_get_name(keymap: *mut xkb_keymap, idx: u32) -> *const c_char;
         pub(crate) fn xkb_keymap_mod_get_index(keymap: *mut xkb_keymap, name: *const c_char)
             -> u32;
+        pub(crate) fn xkb_keymap_num_layouts(keymap: *mut xkb_keymap) -> u32;
+        pub(crate) fn xkb_keymap_key_get_name(keymap: *mut xkb_keymap, key: u32) -> *const c_char;
+        pub(crate) fn xkb_keymap_num_layouts_for_key(keymap: *mut xkb_keymap, key: u32) -> u32;
         pub(crate) fn xkb_keymap_num_levels_for_key(
             keymap: *mut xkb_keymap,
             key: u32,
@@ -111,8 +122,10 @@ pub(crate) mod ffi {
         pub(crate) fn xkb_state_key_get_one_sym(state: *mut xkb_state, key: u32) -> u32;
         pub(crate) fn xkb_state_serialize_mods(state: *mut xkb_state, components: u32) -> u32;
         pub(crate) fn xkb_state_serialize_layout(state: *mut xkb_state, components: u32) -> u32;
+        pub(crate) fn xkb_keysym_get_name(keysym: u32, buffer: *mut c_char, size: usize) -> c_int;
+        pub(crate) fn xkb_keysym_from_name(name: *const c_char, flags: u32) -> u32;
 
-        // libxkbcommon 1.0. Only [`xkb1`] names these, to check the
+        // libxkbcommon 1.0. Only `text_keys::xkb1` names these, to check the
         // type of the pointers it looks up; nothing calls them through here.
         pub(crate) fn xkb_utf32_to_keysym(ucs: u32) -> u32;
         pub(crate) fn xkb_keymap_key_get_mods_for_level(
@@ -169,6 +182,18 @@ impl Drop for Keymap {
     }
 }
 
+/// A NUL-terminated string libxkbcommon owns, or `None` for NULL.
+///
+/// # Safety
+/// `ptr` is NULL or a NUL-terminated string that lives at least as long as `'a`.
+unsafe fn borrowed<'a>(ptr: *const c_char) -> Option<&'a str> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the caller guarantees a live NUL-terminated string.
+    std::str::from_utf8(unsafe { CStr::from_ptr(ptr) }.to_bytes()).ok()
+}
+
 impl Keymap {
     /// Compile the keymap a compositor sent, or `None` when `text` is not
     /// one. Neither the environment nor the system's xkb files change it.
@@ -205,6 +230,17 @@ impl Keymap {
         Keycode::new(unsafe { ffi::xkb_keymap_max_keycode(self.ptr) })
     }
 
+    pub(crate) fn num_mods(&self) -> ModIndex {
+        // SAFETY: `ptr` is a live keymap.
+        unsafe { ffi::xkb_keymap_num_mods(self.ptr) }
+    }
+
+    /// The modifier's name, empty for an index the keymap does not have.
+    pub(crate) fn mod_get_name(&self, index: ModIndex) -> &str {
+        // SAFETY: the keymap owns the name for as long as it lives.
+        unsafe { borrowed(ffi::xkb_keymap_mod_get_name(self.ptr, index)) }.unwrap_or_default()
+    }
+
     /// The modifier's index, or `XKB_MOD_INVALID` (`u32::MAX`).
     pub(crate) fn mod_get_index(&self, name: &str) -> ModIndex {
         let Ok(name) = CString::new(name) else {
@@ -212,6 +248,21 @@ impl Keymap {
         };
         // SAFETY: `ptr` is a live keymap and `name` a NUL-terminated string.
         unsafe { ffi::xkb_keymap_mod_get_index(self.ptr, name.as_ptr()) }
+    }
+
+    pub(crate) fn num_layouts(&self) -> LayoutIndex {
+        // SAFETY: `ptr` is a live keymap.
+        unsafe { ffi::xkb_keymap_num_layouts(self.ptr) }
+    }
+
+    pub(crate) fn key_get_name(&self, key: Keycode) -> Option<&str> {
+        // SAFETY: the keymap owns the name for as long as it lives.
+        unsafe { borrowed(ffi::xkb_keymap_key_get_name(self.ptr, key.raw())) }
+    }
+
+    pub(crate) fn num_layouts_for_key(&self, key: Keycode) -> LayoutIndex {
+        // SAFETY: `ptr` is a live keymap.
+        unsafe { ffi::xkb_keymap_num_layouts_for_key(self.ptr, key.raw()) }
     }
 
     pub(crate) fn num_levels_for_key(&self, key: Keycode, layout: LayoutIndex) -> LevelIndex {
@@ -315,202 +366,27 @@ impl Drop for State {
     }
 }
 
-/// An evdev code is its xkb keycode minus this.
-pub(in crate::wayland) const EVDEV_OFFSET: u32 = 8;
-
-/// The evdev codes up to the highest keycode X11 clients can receive (255) that
-/// Chromium gives a DOM `code` (the rows of
-/// `ui/events/keycodes/dom/dom_code_data.inc` with an evdev code and a code
-/// string). Chromium and Electron drop a key without one.
-pub(in crate::wayland) const CHROMIUM_CODES: [RangeInclusive<u32>; 22] = [
-    1..=83,
-    85..=94,
-    96..=100,
-    102..=111,
-    113..=117,
-    119..=129,
-    131..=138,
-    140..=140,
-    142..=144,
-    155..=156,
-    158..=159,
-    161..=161,
-    163..=168,
-    171..=173,
-    179..=180,
-    183..=194,
-    201..=201,
-    207..=208,
-    217..=217,
-    224..=225,
-    227..=227,
-    231..=233,
-];
-
-/// Whether Chromium receives evdev `code`, which X11 apps then do too. A symbol
-/// a layout has only on other keys, such as US's `EuroSign` on `<I443>` (evdev
-/// 435), cannot reach every app.
-pub(in crate::wayland) fn chromium_receives(code: u32) -> bool {
-    CHROMIUM_CODES.iter().any(|range| range.contains(&code))
+/// The keysym's name, empty when it has none.
+pub(crate) fn keysym_get_name(keysym: Keysym) -> String {
+    let mut buffer = [0 as c_char; 64];
+    // SAFETY: the buffer and its length match.
+    let len = unsafe { ffi::xkb_keysym_get_name(keysym.raw(), buffer.as_mut_ptr(), buffer.len()) };
+    if len <= 0 {
+        return String::new();
+    }
+    // SAFETY: libxkbcommon NUL-terminates the name, truncating to the buffer.
+    unsafe { CStr::from_ptr(buffer.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
 }
 
-/// Whether evdev `code` is on the main typing block: the row keys, the space
-/// bar, the 102nd key and the two extra keys of JIS and ABNT layouts.
-pub(in crate::wayland) fn is_typing_key(code: u32) -> bool {
-    matches!(code, 1..=53 | 57 | 86 | 89 | 124)
-}
-
-super::dynamic_library::entry_points! { Xkb1, ffi, {
-    xkb_utf32_to_keysym: fn(u32) -> u32;
-    xkb_keymap_key_get_mods_for_level: fn(*mut ffi::xkb_keymap, u32, u32, u32, *mut u32, usize) -> usize;
-}}
-
-/// libxkbcommon 1.0's two functions typing needs. Importing them would stop
-/// cua-driver and the SDK library from loading at all with an older
-/// libxkbcommon, such as Ubuntu 20.04's 0.10, so they are looked up at run time
-/// and typing refuses without them.
-pub(in crate::wayland) fn xkb1() -> Result<&'static Xkb1> {
-    // The process already links libxkbcommon.so.0, and opening it again returns
-    // that library, also when the SDK library was loaded RTLD_LOCAL. Its symbols
-    // cannot change, so a failure is cached as well.
-    static LOADED: OnceLock<Result<Xkb1>> = OnceLock::new();
-    LOADED
-        .get_or_init(|| load_xkb1("libxkbcommon.so.0"))
-        .as_ref()
-        .map_err(|error| anyhow!("{error}"))
-}
-
-fn load_xkb1(soname: &str) -> Result<Xkb1> {
-    // SAFETY: libxkbcommon has no load-time initialisers with preconditions.
-    unsafe { Xkb1::open(soname) }.map_err(|_| {
-        refused("typing needs libxkbcommon 1.0 or later (libxkbcommon0 on Debian and Ubuntu)")
-    })
-}
-
-pub(in crate::wayland) fn level_mods(
-    xkb: &Xkb1,
-    map: &Keymap,
-    code: Keycode,
-    layout: u32,
-    level: u32,
-) -> Vec<u32> {
-    let mut masks = [0_u32; 32];
-    // SAFETY: `map` holds a live keymap, and `masks` has room for `masks.len()` masks.
-    let count = unsafe {
-        (xkb.xkb_keymap_key_get_mods_for_level)(
-            map.as_ptr(),
-            code.raw(),
-            layout,
-            level,
-            masks.as_mut_ptr(),
-            masks.len(),
-        )
+/// The keysym named `name`, or `NoSymbol`.
+pub(crate) fn keysym_from_name(name: &str, flags: KeysymFlags) -> Keysym {
+    let Ok(name) = CString::new(name) else {
+        return Keysym::NoSymbol;
     };
-    masks.iter().take(count).copied().collect()
-}
-
-/// The modifiers apps read as commands, whatever the key's symbol: Alt+`÷` is a
-/// shortcut, not a typed `÷`.
-fn command_modifiers(map: &Keymap) -> u32 {
-    [MOD_NAME_CTRL, MOD_NAME_ALT, MOD_NAME_LOGO]
-        .into_iter()
-        .map(|name| 1_u32.checked_shl(map.mod_get_index(name)).unwrap_or(0))
-        .fold(0, |mask, bit| mask | bit)
-}
-
-/// The key that types `sym` in layout `group`: one Chromium receives first, then
-/// one on the main typing block, then the fewest modifiers, then the lowest
-/// code. `us` also has `(` and `)` with no modifier on keypad keys, which
-/// terminals can read as commands, and `$` on a media key that X11 apps drop.
-///
-/// `reach` is asked about each key and modifier mask the keymap offers for
-/// `sym`. It proves that the mask really types `sym` on that keyboard, and
-/// returns how many modifiers it takes and its own answer, which comes back with
-/// the key's evdev code.
-pub(in crate::wayland) fn find_key<T>(
-    xkb: &Xkb1,
-    map: &Keymap,
-    group: u32,
-    sym: Keysym,
-    mut reach: impl FnMut(Keycode, u32) -> Option<(u32, T)>,
-) -> Option<(u32, T)> {
-    let commands = command_modifiers(map);
-    let mut best: Option<((bool, bool, u32, u32), T)> = None;
-    for raw in map.min_keycode().raw().max(EVDEV_OFFSET)..=map.max_keycode().raw() {
-        let code = Keycode::new(raw);
-        for level in 0..map.num_levels_for_key(code, group) {
-            if map.key_get_syms_by_level(code, group, level) != [sym] {
-                continue;
-            }
-            for mask in level_mods(xkb, map, code, group, level) {
-                if mask & commands != 0 {
-                    continue;
-                }
-                let Some((modifiers, answer)) = reach(code, mask) else {
-                    continue;
-                };
-                let evdev = raw - EVDEV_OFFSET;
-                let rank = (
-                    !chromium_receives(evdev),
-                    !is_typing_key(evdev),
-                    modifiers,
-                    evdev,
-                );
-                if best.as_ref().is_none_or(|(known, _)| rank < *known) {
-                    best = Some((rank, answer));
-                }
-            }
-        }
-    }
-    best.map(|((_, _, _, evdev), answer)| (evdev, answer))
-}
-
-/// The ways to hold modifiers in layout `group` while typing, fewest keys first,
-/// including none: combinations of keys every app receives whose press only sets
-/// modifiers while it is down. A key that locks, latches or changes the layout is
-/// left out, so typing never moves the user's keyboard state, and so are the
-/// modifiers apps read as commands. Keys on the main typing block go first, and
-/// each modifier takes one key.
-pub(in crate::wayland) fn modifier_chords(map: &Keymap, group: u32) -> Vec<Vec<u32>> {
-    /// More than any real layout has: Shift, AltGr and a level 5 key.
-    const MOST_MODIFIER_KEYS: usize = 5;
-    let commands = command_modifiers(map);
-    let mut found: Vec<(u32, u32)> = (map.min_keycode().raw().max(EVDEV_OFFSET)
-        ..=map.max_keycode().raw())
-        .filter(|raw| chromium_receives(raw - EVDEV_OFFSET))
-        .filter_map(|raw| {
-            let mut state = State::new(map);
-            state.update_mask(0, 0, 0, 0, 0, group);
-            state.update_key(Keycode::new(raw), KeyDirection::Down);
-            let held = state.serialize_mods(STATE_MODS_DEPRESSED);
-            let sticky =
-                state.serialize_mods(STATE_MODS_LATCHED) | state.serialize_mods(STATE_MODS_LOCKED);
-            (held != 0
-                && held & commands == 0
-                && sticky == 0
-                && state.serialize_layout(STATE_LAYOUT_EFFECTIVE) == group)
-                .then_some((raw - EVDEV_OFFSET, held))
-        })
-        .collect();
-    found.sort_by_key(|&(evdev, _)| (!is_typing_key(evdev), evdev));
-    let mut keys: Vec<(u32, u32)> = Vec::new();
-    for (evdev, held) in found {
-        if keys.iter().all(|&(_, other)| other != held) {
-            keys.push((evdev, held));
-        }
-    }
-    keys.truncate(MOST_MODIFIER_KEYS);
-    let mut chords: Vec<Vec<u32>> = (0..1_u32 << keys.len())
-        .map(|subset| {
-            keys.iter()
-                .enumerate()
-                .filter(|(index, _)| subset & (1 << index) != 0)
-                .map(|(_, &(evdev, _))| evdev)
-                .collect()
-        })
-        .collect();
-    chords.sort_by_key(Vec::len);
-    chords
+    // SAFETY: `name` is NUL-terminated.
+    Keysym::new(unsafe { ffi::xkb_keysym_from_name(name.as_ptr(), flags) })
 }
 
 #[cfg(test)]
@@ -543,22 +419,29 @@ mod tests {
         let a = Keycode::new(38);
         let shift = Keycode::new(50);
         assert_eq!((map.min_keycode().raw(), map.max_keycode().raw()), (38, 50));
+        assert_eq!(map.num_layouts(), 1);
+        assert_eq!(map.num_layouts_for_key(a), 1);
         assert_eq!(map.num_levels_for_key(a, 0), 2);
         assert_eq!(map.key_get_syms_by_level(a, 0, 1), [Keysym::A]);
         assert_eq!(map.key_get_syms_by_level(Keycode::new(9), 0, 0), []);
-        let shift_index = map.mod_get_index("Shift");
+        assert_eq!(map.key_get_name(a), Some("AC01"));
+        assert_eq!(map.key_get_name(Keycode::new(9)), None);
+        let shift_index = map.mod_get_index(MOD_NAME_SHIFT);
+        assert_eq!(map.mod_get_name(shift_index), MOD_NAME_SHIFT);
+        assert!(shift_index < map.num_mods());
         assert_eq!(map.mod_get_index("Nonexistent"), u32::MAX);
         assert_eq!(map.mod_get_index("Shi\0ft"), u32::MAX);
+        assert_eq!(map.mod_get_name(u32::MAX), "");
 
         let mut state = State::new(&map.clone());
         assert_eq!(state.key_get_one_sym(a), Keysym::a);
         state.update_key(shift, KeyDirection::Down);
-        assert_eq!(state.serialize_mods(STATE_MODS_DEPRESSED), 1 << shift_index);
+        assert_eq!(state.serialize_mods(STATE_MODS_EFFECTIVE), 1 << shift_index);
         assert_eq!(state.key_get_one_sym(a), Keysym::A);
         state.update_mask(0, 0, 1 << shift_index, 0, 0, 0);
         assert_eq!(state.key_get_one_sym(a), Keysym::A);
         state.update_mask(0, 0, 0, 0, 0, 0);
-        assert_eq!(state.serialize_mods(STATE_MODS_LOCKED), 0);
+        assert_eq!(state.serialize_mods(STATE_MODS_EFFECTIVE), 0);
         assert_eq!(state.key_get_one_sym(a), Keysym::a);
         assert_eq!(state.serialize_layout(STATE_LAYOUT_EFFECTIVE), 0);
     }
@@ -571,39 +454,20 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_library_names_the_requirement() {
+    fn keysyms_and_their_names_round_trip() {
+        assert_eq!(keysym_get_name(Keysym::Return), "Return");
+        assert_eq!(keysym_from_name("Return", KEYSYM_NO_FLAGS), Keysym::Return);
         assert_eq!(
-            load_xkb1("libxkbcommon-cua-test-absent.so.0")
-                .err()
-                .expect("no such library")
-                .to_string(),
-            "foreground_unavailable: typing needs libxkbcommon 1.0 or later (libxkbcommon0 on \
-             Debian and Ubuntu); nothing was typed"
+            keysym_from_name("return", KEYSYM_CASE_INSENSITIVE),
+            Keysym::Return
         );
-    }
-
-    #[test]
-    fn the_crate_does_not_require_libxkbcommon_1_0() {
-        // Keep both typing paths live so dead-code elimination cannot hide a
-        // load-time requirement in them.
-        std::hint::black_box(super::super::text_keys::text_sym as *const ());
-        std::hint::black_box(level_mods as *const ());
-        let exe = std::env::current_exe().unwrap();
-        let output = std::process::Command::new("readelf")
-            .arg("--version-info")
-            .arg(&exe)
-            .output()
-            .expect("readelf (binutils) is needed to inspect the test binary");
-        assert!(
-            output.status.success(),
-            "readelf failed for {}",
-            exe.display()
+        assert_eq!(
+            keysym_from_name("return", KEYSYM_NO_FLAGS),
+            Keysym::NoSymbol
         );
-        let versions = String::from_utf8_lossy(&output.stdout);
-        let xkb = versions
-            .split("File: ")
-            .find(|entry| entry.starts_with("libxkbcommon.so.0 "))
-            .expect("the test binary links libxkbcommon");
-        assert!(!xkb.contains("Name: V_1.0.0 "), "{xkb}");
+        assert_eq!(
+            keysym_from_name("Ret\0urn", KEYSYM_NO_FLAGS),
+            Keysym::NoSymbol
+        );
     }
 }

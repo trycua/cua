@@ -2,15 +2,16 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Binds Linux windows to the shared foreground transaction
-//! ([`cua_driver_core::desktop_state::foreground`]) and decides what each
-//! action gives focus back to. Wayland supplies mechanical save, focus and
-//! restore steps; X11 supplies activate and report steps.
+//! ([`cua_driver_core::desktop_state::foreground`]): which compositor adapter
+//! owns a target, and what each action gives focus back to there. Wayland
+//! adapters supply mechanical save, focus and restore steps; X11 supplies
+//! activate and report steps.
 
 use std::time::Instant;
 
 use anyhow::Result;
 
-use crate::desktop::Desktop;
+use crate::desktop::{Compositor, Desktop};
 use crate::input::{ForegroundOptions, ForegroundReport, Request};
 use cua_driver_core::desktop_state::foreground;
 use cua_driver_core::desktop_state::{DesktopMode, Window};
@@ -50,7 +51,7 @@ pub struct ForegroundPolicy {
     pub gesture: RestoreMode,
     /// Right clicks and `set_value`, whose input opens a menu or popup that
     /// giving focus back would close. The X11 restore detects that popup and
-    /// keeps the target focused; Wayland cannot.
+    /// keeps the target focused; the Wayland adapters cannot.
     pub menu: RestoreMode,
     /// The browser setup and consent flows, which act for the driver rather
     /// than the agent.
@@ -58,35 +59,39 @@ pub struct ForegroundPolicy {
 }
 
 /// The one table of foreground restore rules. XWayland takes the X11 input
-/// routes, so it reads the X11 row.
+/// routes, so it reads the X11 row. Pass a niri claim through
+/// [`Desktop::attested`] first.
 pub fn foreground_policy(desktop: Desktop) -> ForegroundPolicy {
     use RestoreMode::{LeaveFocused as Leave, RestorePrevious as Restore};
-    // X11 detects popups at restore. Wayland cannot, and leaves the target of
-    // a gesture or menu focused.
-    let popups = match desktop {
-        Desktop::Wayland(_) => Leave,
-        Desktop::X11 | Desktop::XWayland(_) => Restore,
-    };
+    // X11 detects popups at restore. Wayland leaves them focused. Only niri
+    // can also give focus back after native Wayland gestures.
+    let native = matches!(desktop, Desktop::Wayland(_));
     ForegroundPolicy {
         typing: Restore,
         key: Restore,
         click: Restore,
-        gesture: popups,
-        menu: popups,
+        gesture: if native && desktop != Desktop::Wayland(Compositor::Niri) {
+            Leave
+        } else {
+            Restore
+        },
+        menu: if native { Leave } else { Restore },
         setup: Restore,
     }
 }
 
 /// This session's [`foreground_policy`].
 pub fn session_policy() -> ForegroundPolicy {
-    foreground_policy(crate::desktop::desktop())
+    foreground_policy(crate::desktop::desktop().attested())
 }
 
-/// Run `body` with the exact `pid`/`window_id` pair focused. On Wayland
-/// `zwlr_foreign_toplevel_manager_v1` activates and confirms the verified
-/// toplevel on one live connection and restores any prior active toplevel
-/// afterwards. Global input is refused when the compositor cannot confirm it.
-/// On X11 [`with_x11_foreground`] activates the window and restores the
+/// Run `body` with the exact `pid`/`window_id` pair focused. On Wayland a
+/// compositor adapter confirms the pair and restores the prior focus
+/// afterwards; on a generic wlroots compositor without a dedicated IPC
+/// adapter, `zwlr_foreign_toplevel_manager_v1` activates and confirms the
+/// verified toplevel on one live connection and restores any prior active
+/// toplevel afterwards. Global input is refused when no adapter can confirm
+/// it. On X11 [`with_x11_foreground`] activates the window and restores the
 /// prior focus afterwards. [`RestoreMode::LeaveFocused`] runs `body` as it is:
 /// it activates the target itself and leaves it focused.
 pub fn with_target_foreground<T>(
@@ -114,7 +119,8 @@ pub fn with_target_foreground<T>(
     let target = Window { pid, id: window_id };
     crate::wayland::compositor::with_focus(req, target, |req| {
         if LockScope::WindowInput.needs_probe() {
-            admit_lock(LockScope::WindowInput, Some(true))?;
+            let focused = crate::wayland::compositor::holds_keyboard(window_id);
+            admit_lock(LockScope::WindowInput, focused)?;
         }
         body(req)
     })
@@ -233,9 +239,13 @@ mod tests {
     }
 
     #[test]
-    fn x11_restores_every_action_and_wayland_all_but_menus_and_gestures() {
-        use crate::desktop::Compositor;
-        let compositors = [Compositor::Injected, Compositor::Standard];
+    fn x11_restores_every_action_and_wayland_all_but_menus_and_gestures_off_niri() {
+        let compositors = [
+            Compositor::Injected,
+            Compositor::Hyprland,
+            Compositor::Niri,
+            Compositor::Other,
+        ];
         let x11 = std::iter::once(Desktop::X11).chain(compositors.map(Desktop::XWayland));
         for desktop in x11 {
             let policy = foreground_policy(desktop);
@@ -256,9 +266,13 @@ mod tests {
             for restored in [policy.typing, policy.key, policy.click, policy.setup] {
                 assert_eq!(restored, RestoreMode::RestorePrevious, "{desktop:?}");
             }
-            for left in [policy.menu, policy.gesture] {
-                assert_eq!(left, RestoreMode::LeaveFocused, "{desktop:?}");
-            }
+            assert_eq!(policy.menu, RestoreMode::LeaveFocused, "{desktop:?}");
+            let gesture = if desktop == Desktop::Wayland(Compositor::Niri) {
+                RestoreMode::RestorePrevious
+            } else {
+                RestoreMode::LeaveFocused
+            };
+            assert_eq!(policy.gesture, gesture, "{desktop:?}");
         }
     }
 

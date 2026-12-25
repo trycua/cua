@@ -18,6 +18,13 @@ case "${ENVIRONMENT}" in
       echo "XDG_CURRENT_DESKTOP does not identify GNOME: ${XDG_CURRENT_DESKTOP:-<unset>}" >&2
       exit 2
     }
+    gdbus call --session \
+      --dest org.cua.WinRects \
+      --object-path /org/cua/WinRects \
+      --method org.cua.WinRects.GetRects >/dev/null || {
+        echo "The GNOME WinRects helper is not available in this user session" >&2
+        exit 2
+      }
     export CUA_E2E_COMPOSITOR=gnome-mutter
     export CUA_E2E_INPUT_BACKENDS=atspi,libei-portal
     export CUA_DRIVER_RS_ENABLE_WAYLAND=1

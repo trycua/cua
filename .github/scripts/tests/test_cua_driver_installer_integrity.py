@@ -87,7 +87,7 @@ case "${1:-}" in -m) echo x86_64 ;; *) echo Linux ;; esac
 
 # Programs the installer probes for. A test that wants one adds a shim; the
 # host's own copy is never visible.
-PROBED = frozenset({"cosign"})
+PROBED = frozenset({"cosign", "kwin_wayland"})
 
 HOST_TOOL_DIRS = (Path("/usr/bin"), Path("/bin"))
 
@@ -238,6 +238,66 @@ def test_slim_cli_archive_is_preferred_when_published(fixture: Fixture) -> None:
     assert f"verified {cli_name} against SHA256SUMS" in result.stdout
     assert f"verified the Sigstore signature of {cli_name}" in result.stdout
     assert fixture.installed()
+
+
+KWIN_HINT = "==> KWin window capture is off; `cua-driver kwin-capture on` turns it on"
+
+
+@linux_only
+@pytest.mark.parametrize("kwin", [True, False])
+def test_a_release_install_grants_nothing_on_kwin_and_says_how_to(fixture: Fixture, kwin: bool) -> None:
+    if kwin:
+        shim = fixture.shims / "kwin_wayland"
+        shim.write_text("#!/bin/sh\nexit 0\n")
+        shim.chmod(0o755)
+    fixture.with_cosign()
+    fixture.publish("0.31.0")
+    result = fixture.install("0.31.0")
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert result.stdout.splitlines().count(KWIN_HINT) == int(kwin)
+    assert not (fixture.home / ".local/share/applications").exists()
+
+
+@linux_only
+def test_a_host_kwin_wayland_does_not_reach_the_install(tmp_path: Path) -> None:
+    host_bin = tmp_path / "host-bin"
+    host_bin.mkdir()
+    kwin = host_bin / "kwin_wayland"
+    kwin.write_text("#!/bin/sh\nexit 0\n")
+    kwin.chmod(0o755)
+    fixture = Fixture(tmp_path / "fixture", (host_bin, *HOST_TOOL_DIRS))
+    fixture.with_cosign()
+    fixture.publish("0.31.0")
+    result = fixture.install("0.31.0")
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert KWIN_HINT not in result.stdout.splitlines()
+
+
+KWIN_ON_STATUS = (
+    "kwin window capture: on",
+    "desktop entry: /home/u/.local/share/applications/ai.cua.driver.desktop",
+)
+
+
+@linux_only
+def test_a_release_install_on_kwin_reports_a_switch_the_user_turned_on(fixture: Fixture) -> None:
+    shim = fixture.shims / "kwin_wayland"
+    shim.write_text("#!/bin/sh\nexit 0\n")
+    shim.chmod(0o755)
+    status = "\\n".join(KWIN_ON_STATUS)
+    driver = (
+        '#!/bin/sh\nif [ "$1 $2" = "kwin-capture status" ]; then printf "'
+        + status
+        + '\\n"; fi\nexit 0\n'
+    ).encode()
+    fixture.with_cosign()
+    fixture.publish("0.31.0", driver=driver)
+    result = fixture.install("0.31.0")
+    assert result.returncode == 0, result.stderr + result.stdout
+    lines = result.stdout.splitlines()
+    assert KWIN_HINT not in lines
+    for line in KWIN_ON_STATUS:
+        assert f"==> {line}" in lines, result.stdout
 
 
 @linux_only

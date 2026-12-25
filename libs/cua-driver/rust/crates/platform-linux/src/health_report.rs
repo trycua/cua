@@ -180,6 +180,14 @@ async fn check_screen_capture_capability() -> CheckEntry {
     // misleading "screen capture will fail" just because wlroots isn't
     // present.
     if is_wayland_session() {
+        // Tier order follows `routes::display_routes`: the KWin adapter,
+        // when the operator switched it on, comes before the native tiers.
+        let kwin = tokio::task::spawn_blocking(kwin_switch)
+            .await
+            .unwrap_or(KwinSwitch::Off);
+        if let Some(entry) = kwin_capture_first(&kwin) {
+            return entry;
+        }
         let snap = tokio::task::spawn_blocking(probe_wayland_managers)
             .await
             .ok()
@@ -323,6 +331,58 @@ fn probe_x11_root_read() -> X11RootRead {
     X11RootRead::Unreachable
 }
 
+use crate::kwin_registration::{registration_problem, KwinEntry};
+
+/// The KWin adapter's switch, as the capture dispatch reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum KwinSwitch {
+    /// Off, kept off by a saved portal Deny, or not a KWin session: the native
+    /// tiers decide.
+    Off,
+    On(KwinEntry),
+}
+
+#[cfg(target_os = "linux")]
+fn kwin_switch() -> KwinSwitch {
+    use crate::wayland::{kwin_access, kwin_capture};
+    if !kwin_capture::may_be_session() {
+        return KwinSwitch::Off;
+    }
+    let status = kwin_access::status();
+    if !status.on() {
+        return KwinSwitch::Off;
+    }
+    KwinSwitch::On(kwin_entry(status.entry))
+}
+
+#[cfg(target_os = "linux")]
+fn kwin_entry(entry: crate::wayland::kwin_access::Entry) -> KwinEntry {
+    entry.to_registration()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kwin_switch() -> KwinSwitch {
+    KwinSwitch::Off
+}
+
+/// With the KWin adapter on, desktop capture asks KWin's ScreenShot2 first.
+fn kwin_capture_first(kwin: &KwinSwitch) -> Option<CheckEntry> {
+    let KwinSwitch::On(entry) = kwin else {
+        return None;
+    };
+    let mut message = "KWin capture is on (`cua-driver kwin-capture on`): screenshots go \
+         through KWin ScreenShot2 first, with no portal request; the native tiers \
+         and the Screenshot portal are the fallback."
+        .to_owned();
+    if let Some(problem) = registration_problem(entry) {
+        message.push_str(&format!(
+            " {problem}, so KWin 6.7 and older refuse this executable and capture \
+             falls back; run `cua-driver kwin-capture on` again."
+        ));
+    }
+    Some(CheckEntry::pass(NAME_SCREEN_CAPTURE_CAPABILITY, message))
+}
+
 /// `wayland_backend` doctor entry — surfaces which wlroots manager globals
 /// the running compositor advertises. Skipped on non-Wayland sessions and
 /// when the experimental Wayland backend isn't opted into, so X11 users see
@@ -369,7 +429,21 @@ async fn check_wayland_backend() -> CheckEntry {
     } else {
         None
     };
-    classify_wayland_backend(&snap, portal_input_enabled(), &remote_desktop_portal(probe))
+    let remote_desktop = remote_desktop_portal(probe);
+    let mut entry = classify_wayland_backend(
+        &snap,
+        portal_input_enabled(),
+        &remote_desktop,
+        target_activation_available(),
+    );
+    if let Some(note) = tokio::task::spawn_blocking(compositor_note)
+        .await
+        .ok()
+        .flatten()
+    {
+        entry.message = format!("{} {note}", entry.message);
+    }
+    entry
 }
 
 /// What doctor learned about the RemoteDesktop portal.
@@ -458,6 +532,7 @@ fn classify_wayland_backend(
     snap: &WaylandManagers,
     portal_libei_enabled: bool,
     remote_desktop: &RemoteDesktopPortal,
+    target_activation_available: bool,
 ) -> CheckEntry {
     let msg = format!(
         "foreign-toplevel={ftl}, screencopy={cap}, ext-image-copy={ext_cap}, \
@@ -483,7 +558,8 @@ fn classify_wayland_backend(
                 hint.clone(),
             );
         }
-        if *remote_desktop == RemoteDesktopPortal::Reachable && snap.foreign_toplevel {
+        let remote_desktop_portal_reachable = *remote_desktop == RemoteDesktopPortal::Reachable;
+        if remote_desktop_portal_reachable && target_activation_available {
             return CheckEntry::pass(
                 NAME_WAYLAND_BACKEND,
                 format!(
@@ -493,24 +569,26 @@ fn classify_wayland_backend(
                      select_devices → start → connect_to_eis handshake is NOT \
                      exercised here, to avoid a consent prompt on every doctor \
                      run, so this is not a guarantee that injection succeeds). \
-                     zwlr_foreign_toplevel_manager_v1 also provides verified target \
+                     The compositor helper also provides verified target \
                      activation before focus-bound portal input."
                 ),
             );
         }
-        if *remote_desktop == RemoteDesktopPortal::Reachable {
+        if remote_desktop_portal_reachable {
             return CheckEntry::fail(
                 NAME_WAYLAND_BACKEND,
                 format!(
                     "The RemoteDesktop portal is reachable, but this compositor \
-                     has no protocol for verified target-activation ({msg}). Portal/libei \
+                     has no verified target-activation adapter ({msg}). Portal/libei \
                      input is global and would otherwise affect whichever window is \
                      focused, potentially the wrong application, so cua-driver \
                      refuses foreground dispatch."
                 ),
-                "Use a compositor with zwlr_foreign_toplevel_manager_v1 (sway, labwc, \
-                 hyprland, niri), or run the target under XWayland. AX actions and \
-                 desktop-scope input remain usable.",
+                "On GNOME, install and enable the bundled WinRects Shell helper, then \
+                 log out and back in. On KDE, foreground input needs the Cua KWin \
+                 helper (kwin-target-helper, protocol 2) installed and \
+                 `cua-driver kwin-capture on`, which loads it; AX actions and exact background \
+                 refusals remain usable.",
             );
         }
         if portal_libei_enabled {
@@ -639,6 +717,26 @@ fn portal_input_enabled() -> bool {
 #[cfg(not(target_os = "linux"))]
 fn portal_input_enabled() -> bool {
     false
+}
+
+#[cfg(target_os = "linux")]
+fn target_activation_available() -> bool {
+    crate::wayland::compositor::activates_by_helper()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn target_activation_available() -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn compositor_note() -> Option<String> {
+    crate::wayland::compositor::health_note()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn compositor_note() -> Option<String> {
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -783,6 +881,20 @@ mod tests {
     use cua_driver_core::tool::Tool;
     use std::sync::Arc;
 
+    fn kwin_message(entry: KwinEntry) -> String {
+        let entry = kwin_capture_first(&KwinSwitch::On(entry)).unwrap();
+        assert_eq!(entry.status, CheckStatus::Pass);
+        assert!(
+            entry.message.contains("KWin ScreenShot2 first"),
+            "{}",
+            entry.message
+        );
+        entry.message
+    }
+
+    const TURN_ON_AGAIN: &str = "KWin 6.7 and older refuse this executable and capture \
+         falls back; run `cua-driver kwin-capture on` again.";
+
     #[test]
     fn an_unreadable_x11_root_is_named_instead_of_reported_as_plain_functional() {
         let readable = x11_capture_entry(X11RootRead::Readable).unwrap();
@@ -834,9 +946,69 @@ mod tests {
     }
 
     #[test]
-    fn wayland_backend_passes_without_a_virtual_pointer_when_the_portal_can_target_a_window() {
+    fn kwin_capture_on_is_reported_as_the_first_capture_tier() {
+        let message = kwin_message(KwinEntry::Current);
+        assert!(!message.contains("6.7 and older"), "{message}");
+    }
+
+    #[test]
+    fn kwin_capture_on_with_another_executables_entry_says_to_turn_it_on_again() {
+        let path = "/home/u/.local/share/applications/ai.cua.driver.desktop";
+        let message = kwin_message(KwinEntry::Other(path.into()));
+        assert!(
+            message.ends_with(&format!(
+                " The desktop entry {path} names another executable, so {TURN_ON_AGAIN}"
+            )),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn kwin_capture_on_without_a_desktop_entry_says_to_turn_it_on_again() {
+        let message = kwin_message(KwinEntry::Missing);
+        assert!(
+            message.ends_with(&format!(
+                " There is no desktop entry for it, so {TURN_ON_AGAIN}"
+            )),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn kwin_capture_on_with_an_entry_missing_the_grants_says_to_turn_it_on_again() {
+        let path = "/home/u/.local/share/applications/ai.cua.driver.desktop";
+        let message = kwin_message(KwinEntry::Ungranted(path.into()));
+        assert!(
+            message.ends_with(&format!(
+                " The desktop entry {path} doesn't grant window management \
+                 and ScreenShot2, so {TURN_ON_AGAIN}"
+            )),
+            "{message}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kwin_capture_on_with_an_edited_but_granting_entry_reports_no_problem() {
+        use crate::wayland::kwin_access::{classify, desktop_entry};
+        let exe = std::path::Path::new("/opt/cua/cua-driver");
+        let edited = desktop_entry(exe)
+            .unwrap()
+            .replace("Name=Cua Driver", "Name=My Driver\nComment=mine");
+        let path = std::path::PathBuf::from("/home/u/ai.cua.driver.desktop");
+        let message = kwin_message(kwin_entry(classify(path, &edited, exe)));
+        assert!(!message.contains("6.7 and older"), "{message}");
+    }
+
+    #[test]
+    fn kwin_capture_off_leaves_capture_to_the_native_tiers() {
+        assert!(kwin_capture_first(&KwinSwitch::Off).is_none());
+    }
+
+    #[test]
+    fn wayland_backend_passes_on_non_wlroots_when_portal_libei_backend_is_reachable() {
         let snap = WaylandManagers {
-            foreign_toplevel: true,
+            foreign_toplevel: false,
             screencopy: false,
             ext_image_copy_capture: false,
             ext_output_image_capture_source: false,
@@ -844,7 +1016,7 @@ mod tests {
             wl_shm: true,
         };
 
-        let entry = classify_wayland_backend(&snap, true, &RemoteDesktopPortal::Reachable);
+        let entry = classify_wayland_backend(&snap, true, &RemoteDesktopPortal::Reachable, true);
 
         assert_eq!(entry.status, CheckStatus::Pass);
         assert!(entry.message.contains("portal/libei"), "{}", entry.message);
@@ -862,7 +1034,7 @@ mod tests {
             wl_shm: true,
         };
 
-        let entry = classify_wayland_backend(&snap, true, &RemoteDesktopPortal::Unreachable);
+        let entry = classify_wayland_backend(&snap, true, &RemoteDesktopPortal::Unreachable, false);
 
         assert_eq!(entry.status, CheckStatus::Fail);
         assert!(entry.message.contains("portal/libei"), "{}", entry.message);
@@ -884,7 +1056,7 @@ mod tests {
             wl_shm: true,
         };
 
-        let entry = classify_wayland_backend(&snap, true, &RemoteDesktopPortal::Reachable);
+        let entry = classify_wayland_backend(&snap, true, &RemoteDesktopPortal::Reachable, false);
 
         assert_eq!(entry.status, CheckStatus::Fail);
         assert!(
@@ -917,6 +1089,7 @@ mod tests {
                 message: message.clone(),
                 hint: hint.clone(),
             },
+            true,
         );
 
         assert_eq!(entry.status, CheckStatus::Fail);

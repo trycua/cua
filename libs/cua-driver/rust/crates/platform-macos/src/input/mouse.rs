@@ -870,11 +870,16 @@ fn background_drag_plan(
 /// session shows, the rest of the path is skipped: the gesture moves straight
 /// to the drop point and repeats the drag there until the session ends or
 /// [`DRAG_SESSION_HOLD`] runs out, then releases at the drop point.
+///
+/// `user_button_held` reports whether the user holds a hardware mouse button;
+/// the release waits until it reads false. After [`USER_RELEASE_WAIT`] the
+/// release goes out anyway.
 pub fn drag_background(
     pid: i32,
     drag: Drag<'_>,
     mut observe: impl FnMut(f64, f64),
     mut session_open: impl FnMut() -> bool,
+    mut user_button_held: impl FnMut() -> bool,
 ) -> anyhow::Result<BackgroundDragOutcome> {
     let (from, to) = (drag.from.screen, drag.to.screen);
     let (wid, local) = drag.from.window.ok_or_else(|| {
@@ -905,7 +910,7 @@ pub fn drag_background(
             continue;
         }
         if !step.is_primer() && step.kind == PointerKind::Up {
-            await_user_release(USER_RELEASE_WAIT, crate::focus_guard::user_button_held);
+            await_user_release(USER_RELEASE_WAIT, &mut user_button_held);
         }
         gesture.post(&step)?;
         if !step.is_primer() && step.kind != PointerKind::Up {
@@ -1892,6 +1897,7 @@ mod tests {
             },
             |x, y| observed.push((x, y)),
             || false,
+            || false,
         )
         .unwrap();
         let posted = capture.posted();
@@ -1942,6 +1948,7 @@ mod tests {
             },
             |_, _| {},
             || false,
+            || false,
         )
         .unwrap();
         let posted = capture.posted();
@@ -1979,6 +1986,7 @@ mod tests {
                 // holds at the drop point; closed after the third.
                 (2..=4).contains(&checks)
             },
+            || false,
         )
         .unwrap();
         assert_eq!(outcome, BackgroundDragOutcome::DragSession { ended: true });
@@ -2011,11 +2019,48 @@ mod tests {
             window_drag((0.0, 0.0), (100.0, 0.0), 2),
             |_, _| {},
             || true,
+            || false,
         )
         .unwrap();
         assert_eq!(outcome, BackgroundDragOutcome::DragSession { ended: false });
         assert_eq!(capture.posted().last().unwrap().event, "LeftMouseUp");
         assert_eq!(capture.locations().last(), Some(&(100.0, 0.0)));
+    }
+
+    #[test]
+    fn background_drag_holds_its_release_until_the_user_lets_go() {
+        let capture = Capture::start(true);
+        let mut reads = 0;
+        drag_background(
+            42,
+            window_drag((0.0, 0.0), (100.0, 0.0), 2),
+            |_, _| {},
+            || false,
+            || {
+                reads += 1;
+                let events: Vec<_> = capture.posted().into_iter().map(|p| p.event).collect();
+                assert_eq!(
+                    events,
+                    [
+                        "MouseMoved",
+                        "LeftMouseDown",
+                        "LeftMouseUp",
+                        "LeftMouseDown",
+                        "LeftMouseDragged",
+                        "LeftMouseDragged",
+                    ],
+                    "read {reads}: the primer's up is out and the drag's own release is not"
+                );
+                assert_eq!(capture.locations().last(), Some(&(100.0, 0.0)));
+                reads < 4
+            },
+        )
+        .unwrap();
+        assert_eq!(reads, 4, "three held reads, then free");
+        let posted = capture.posted();
+        assert_eq!(posted.len(), 7, "exactly one release follows the wait");
+        assert_eq!(posted[6].event, "LeftMouseUp");
+        assert_eq!(capture.locations()[6], (100.0, 0.0));
     }
 
     #[test]
@@ -2130,6 +2175,7 @@ mod tests {
             42,
             drag(Aim::desktop(0.0, 0.0), Aim::desktop(10.0, 10.0)),
             |_, _| {},
+            || false,
             || false,
         )
         .unwrap_err();

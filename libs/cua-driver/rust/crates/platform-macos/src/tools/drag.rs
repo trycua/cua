@@ -265,7 +265,13 @@ impl super::backend::Native {
                     // outlives the hold did not drop there.
                     let before = drag_image_windows(pid);
                     let session_open = || !drag_image_windows(pid).is_subset(&before);
-                    let outcome = drag_background(pid, drag, observe, session_open)?;
+                    let outcome = drag_background(
+                        pid,
+                        drag,
+                        observe,
+                        session_open,
+                        focus_guard::user_button_held,
+                    )?;
                     Ok(match outcome {
                         BackgroundDragOutcome::DragSession { ended: false } => {
                             BackgroundDrag::SessionOpen

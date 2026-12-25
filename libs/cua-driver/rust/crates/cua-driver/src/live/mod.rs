@@ -1238,16 +1238,15 @@ pub(crate) fn main(grant: Grant, grants: Vec<String>) -> i32 {
             1
         }
     };
-    // A headless stdio host has no AppKit overlay to service the main
-    // dispatch queue. Keep it available to ScreenCaptureKit and the window
-    // observer while the worker owns the session.
+    // A headless stdio host has no AppKit overlay to service the main run loop
+    // or dispatch queue. `run_with_main_runloop` enters
+    // `platform_macos::run_main_runloop()` (holding `enter_main_loop()`) so
+    // `CFRunLoopGetMain()` sources and `_dispatch_main_q` stay pumped, then
+    // stops it when the worker finishes and returns its exit code so `main()`
+    // runs `cli::complete` and `telemetry::flush_pending`.
     #[cfg(target_os = "macos")]
     {
-        use crate::platform_main::PlatformMainHooks;
-        crate::Platform::run_long_lived(run, || {
-            core_foundation::runloop::CFRunLoop::run_current();
-            dispatch2::dispatch_main()
-        })
+        crate::Platform::run_with_main_runloop(run)
     }
     #[cfg(not(target_os = "macos"))]
     run()

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.45.8](https://github.com/trycua/cua/compare/cua-spaces-v0.45.7...cua-spaces-v0.45.8) (2026-12-25)
+
+
+### Bug Fixes
+
+* **sdk:** say "not found" once when a Volume path is missing ([#6276](https://github.com/trycua/cua/issues/6276)) ([e3cd39a](https://github.com/trycua/cua/commit/e3cd39a17f757a3e970202dba876ce303721b8ba))
+
 ## [0.45.7](https://github.com/trycua/cua/compare/cua-spaces-v0.45.6...cua-spaces-v0.45.7) (2026-12-25)
 
 

@@ -76,7 +76,7 @@ impl AxWindows {
 /// reports, and is added when the list left it out.
 ///
 /// `spaces_known` says the Space query worked. Without it a window on another
-/// Space looks like a helper window.
+/// Space looks like an unmapped off-screen window.
 pub(crate) fn classify(windows: &mut Vec<WindowInfo>, spaces_known: bool) {
     classify_with(
         windows,
@@ -109,7 +109,7 @@ fn classify_with(
                 .entry(window.pid)
                 .or_default()
                 .insert(window.window_id);
-        } else if spaces_known && is_helper_shaped(window) {
+        } else if spaces_known && is_unmapped_offscreen_candidate(window) {
             unclear.entry(window.pid).or_default();
         }
     }
@@ -136,7 +136,7 @@ fn classify_with(
             } else if ax.popups.contains(&window.window_id) {
                 WindowKind::TransientPopup
             } else if unlisted
-                && (spaces_known && is_helper_shaped(window)
+                && (spaces_known && is_unmapped_offscreen_candidate(window)
                     // The glass drawn behind an attached sheet (#10317).
                     || popup_shaped.contains(&window.window_id)
                         && sheet_bounds
@@ -192,13 +192,13 @@ fn show_sheet(
     );
 }
 
-/// The shape of an AppKit-internal helper: off screen, untitled and in no
-/// Space. A window that is minimized, hidden or on another Space keeps a
-/// Space or stays listed in `AXWindows` (#4525).
-fn is_helper_shaped(window: &WindowInfo) -> bool {
-    !window.is_on_screen
-        && window.title.trim().is_empty()
-        && window.space_ids.as_ref().is_none_or(Vec::is_empty)
+/// Off screen and in no Space: either an AppKit-internal helper or a window
+/// retained briefly by WindowServer after closing, which can still keep its
+/// last `kCGWindowName` title. A window on another Space keeps a Space id, and
+/// a minimized or hidden window keeps a Space id or stays listed in
+/// `AXWindows` (#4525).
+fn is_unmapped_offscreen_candidate(window: &WindowInfo) -> bool {
+    !window.is_on_screen && window.space_ids.as_ref().is_none_or(Vec::is_empty)
 }
 
 fn is_popup_shaped(window: &WindowInfo) -> bool {
@@ -466,7 +466,9 @@ mod tests {
 
         let mut off_space = window(1, false, "");
         off_space.space_ids = Some(vec![4]);
-        let mut windows = vec![off_space, window(2, false, "Notes"), window(3, true, "")];
+        let mut off_space_titled = window(2, false, "Notes");
+        off_space_titled.space_ids = Some(vec![4]);
+        let mut windows = vec![off_space, off_space_titled, window(3, true, "")];
         classify_with(
             &mut windows,
             true,
@@ -474,6 +476,71 @@ mod tests {
             |_| None,
         );
         assert_eq!(windows.len(), 3);
+    }
+
+    #[test]
+    fn closed_titled_offscreen_windows_without_space_are_dropped_while_live_ones_stay() {
+        let on_screen = window(10, true, "Current Page");
+        let mut ghost_none = window(11, false, "Closed Page");
+        ghost_none.space_ids = None;
+        let ghost_empty = window(12, false, "Another Closed Page");
+        let mut minimized_none = window(13, false, "Minimized Window");
+        minimized_none.space_ids = None;
+        let mut other_space = window(14, false, "Other Space Window");
+        other_space.space_ids = Some(vec![4]);
+        let list = || {
+            vec![
+                on_screen.clone(),
+                ghost_none.clone(),
+                ghost_empty.clone(),
+                minimized_none.clone(),
+                other_space.clone(),
+            ]
+        };
+
+        let mut windows = list();
+        classify_with(
+            &mut windows,
+            true,
+            |_, _| Some(ax(&[10, 13], &[])),
+            |_| None,
+        );
+        assert_eq!(
+            kinds(&windows),
+            [
+                (10, WindowKind::Normal),
+                (13, WindowKind::Normal),
+                (14, WindowKind::Normal),
+            ]
+        );
+
+        // Partial AX read, missing AX read, or unknown Space metadata all fail safe.
+        let mut partial_windows = list();
+        classify_with(
+            &mut partial_windows,
+            true,
+            |_, _| {
+                Some(AxWindows {
+                    complete: false,
+                    ..ax(&[10, 13], &[])
+                })
+            },
+            |_| None,
+        );
+        assert_eq!(partial_windows.len(), 5);
+
+        let mut no_ax_windows = list();
+        classify_with(&mut no_ax_windows, true, |_, _| None, |_| None);
+        assert_eq!(no_ax_windows.len(), 5);
+
+        let mut no_spaces_windows = list();
+        classify_with(
+            &mut no_spaces_windows,
+            false,
+            |_, _| panic!("AX must not be read when Spaces are unknown"),
+            |_| None,
+        );
+        assert_eq!(no_spaces_windows.len(), 5);
     }
 
     #[test]

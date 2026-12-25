@@ -937,20 +937,54 @@ pub fn key_window_of_pid(pid: pid_t) -> Option<u32> {
     })
 }
 
-/// The PSN of the process that owns `wid`, from WindowServer, or of `pid` on
-/// systems without that lookup.
-fn psn_of_window(wid: u32, pid: pid_t) -> Option<Psn> {
-    let mut psn = Psn::default();
-    if let (Some(owner_of), Some(psn_of), Some(cid)) =
+/// Result of querying SkyLight for the process serial number owning a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowPsnLookup {
+    Found(Psn),
+    /// SkyLight is available and reported no owner for the window.
+    Missing,
+    /// SkyLight lookup symbols are absent on this system.
+    Unavailable,
+}
+
+fn lookup_window_psn(wid: u32) -> WindowPsnLookup {
+    let (Some(owner_of), Some(psn_of), Some(cid)) =
         (window_owner_fn(), connection_psn_fn(), main_connection_id())
-    {
-        let mut owner = 0;
-        let found = unsafe { owner_of(cid, wid, &mut owner) == 0 && owner != 0 };
-        if found && unsafe { psn_of(owner, &mut psn) } == 0 {
-            return Some(psn);
-        }
+    else {
+        return WindowPsnLookup::Unavailable;
+    };
+    let mut owner = 0;
+    let mut psn = Psn::default();
+    let found = unsafe { owner_of(cid, wid, &mut owner) == 0 && owner != 0 };
+    if found && unsafe { psn_of(owner, &mut psn) } == 0 {
+        WindowPsnLookup::Found(psn)
+    } else {
+        WindowPsnLookup::Missing
     }
+}
+
+fn process_psn_for_pid(pid: pid_t) -> Option<Psn> {
+    let mut psn = Psn::default();
     (unsafe { process_for_pid_fn()?(pid, &mut psn) } == 0).then_some(psn)
+}
+
+fn resolve_psn_of_window(
+    lookup: WindowPsnLookup,
+    fallback_by_pid: impl FnOnce() -> Option<Psn>,
+) -> Option<Psn> {
+    match lookup {
+        WindowPsnLookup::Found(psn) => Some(psn),
+        WindowPsnLookup::Missing => None,
+        WindowPsnLookup::Unavailable => fallback_by_pid(),
+    }
+}
+
+/// The PSN of the process that owns `wid`, from WindowServer, or of `pid` on
+/// systems without that lookup. When `SLSGetWindowOwner` is present and
+/// reports no owner for `wid`, return `None` instead of substituting `pid`'s
+/// PSN for a closed or unknown window.
+fn psn_of_window(wid: u32, pid: pid_t) -> Option<Psn> {
+    resolve_psn_of_window(lookup_window_psn(wid), || process_psn_for_pid(pid))
 }
 
 /// Return whether WindowServer currently considers the exact window's process
@@ -1110,10 +1144,11 @@ fn window_focused(pid: pid_t, window_id: u32) -> bool {
 }
 
 /// Why `target_wid` could not take focus, as a caller-actionable suffix for
-/// the refusal: another window of the app holds focus (an open modal dialog,
+/// the refusal: the target window no longer exists (closed before focus could
+/// be confirmed), another window of the app holds focus (an open modal dialog,
 /// e.g. LibreOffice "Delete Contents"), or the target is not a visible window
-/// (a closed Chrome omnibox popup) and can never be key. Empty when neither
-/// is proven.
+/// (a closed Chrome omnibox popup) and can never be key. Empty when none of
+/// those is proven.
 fn focus_failure_hint(pid: pid_t, target_wid: u32) -> String {
     // A blocked app cannot take focus, and asking it for its focused window
     // would only wait out the timeout again (#9253).
@@ -1125,6 +1160,7 @@ fn focus_failure_hint(pid: pid_t, target_wid: u32) -> String {
         .filter(|focused| !focused.is(target_wid))
         .map(|focused| focused.own);
     focus_failure_hint_from(
+        target_wid,
         target.as_ref().map(|window| {
             window.is_on_screen && window.bounds.width >= 2.0 && window.bounds.height >= 2.0
         }),
@@ -1138,10 +1174,19 @@ fn focus_failure_hint(pid: pid_t, target_wid: u32) -> String {
 }
 
 fn focus_failure_hint_from(
+    target_wid: u32,
     target_visible: Option<bool>,
     focused_other: Option<(u32, String)>,
 ) -> String {
     match (target_visible, focused_other) {
+        (None, Some((window_id, title))) => format!(
+            ": window_id {target_wid} no longer exists (it closed before focus could be \
+             confirmed); the app's focused window is window_id {window_id} \"{title}\""
+        ),
+        (None, None) => format!(
+            ": window_id {target_wid} no longer exists (it closed before focus could be \
+             confirmed)"
+        ),
         (Some(false), Some((window_id, title))) => format!(
             ": the target is not a visible window and cannot take keyboard focus; the \
              app's focused window is window_id {window_id} \"{title}\", act on that instead"
@@ -1149,11 +1194,11 @@ fn focus_failure_hint_from(
         (Some(false), None) => {
             ": the target is not a visible window and cannot take keyboard focus".to_owned()
         }
-        (_, Some((window_id, title))) => format!(
+        (Some(true), Some((window_id, title))) => format!(
             ": window_id {window_id} \"{title}\" of the same app holds focus (an open \
              dialog or panel); act on that window_id, or close it first"
         ),
-        _ => String::new(),
+        (Some(true), None) => String::new(),
     }
 }
 
@@ -1229,6 +1274,128 @@ fn front_psn() -> Option<Psn> {
     (unsafe { front_process_fn()?(&mut psn) } == 0 && psn != Psn::default()).then_some(psn)
 }
 
+/// Foreground HID activation refused because the addressed window no longer
+/// exists or belongs to another process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ForegroundTargetError {
+    WindowNotFound {
+        pid: pid_t,
+        window_id: u32,
+    },
+    WindowPidMismatch {
+        pid: pid_t,
+        window_id: u32,
+        owner_pid: i32,
+        owner_app_name: String,
+    },
+}
+
+impl std::fmt::Display for ForegroundTargetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WindowNotFound { window_id, .. } => {
+                write!(f, "window_id {window_id} is closed, stale, or unknown")
+            }
+            Self::WindowPidMismatch {
+                pid,
+                window_id,
+                owner_pid,
+                owner_app_name,
+            } if owner_app_name.is_empty() => {
+                write!(
+                    f,
+                    "window_id {window_id} is owned by pid {owner_pid}, not pid {pid}"
+                )
+            }
+            Self::WindowPidMismatch {
+                pid,
+                window_id,
+                owner_pid,
+                owner_app_name,
+            } => write!(
+                f,
+                "window_id {window_id} is owned by pid {owner_pid} ({owner_app_name}), not pid {pid}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ForegroundTargetError {}
+
+impl ForegroundTargetError {
+    pub(crate) fn to_tool_result(&self) -> cua_driver_core::protocol::ToolResult {
+        let message = self.to_string();
+        let structured = match self {
+            Self::WindowNotFound { pid, window_id } => serde_json::json!({
+                "code": "window_not_found",
+                "effect": "refused",
+                "dispatched": false,
+                "pid": pid,
+                "window_id": window_id,
+                "message": message,
+            }),
+            Self::WindowPidMismatch {
+                pid,
+                window_id,
+                owner_pid,
+                owner_app_name,
+            } => serde_json::json!({
+                "code": "window_pid_mismatch",
+                "effect": "refused",
+                "dispatched": false,
+                "pid": pid,
+                "window_id": window_id,
+                "owner_pid": owner_pid,
+                "owner_app_name": owner_app_name,
+                "message": message,
+            }),
+        };
+        cua_driver_core::protocol::ToolResult::error(&message).with_structured(structured)
+    }
+}
+
+/// Extract the structured refusal when `error` carries a
+/// [`ForegroundTargetError`].
+pub(crate) fn foreground_target_tool_result(
+    error: &anyhow::Error,
+) -> Option<cua_driver_core::protocol::ToolResult> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ForegroundTargetError>())
+        .map(ForegroundTargetError::to_tool_result)
+}
+
+pub(crate) fn check_window_owner_from(
+    pid: pid_t,
+    window_id: u32,
+    owner: crate::windows::WindowOwner,
+) -> Result<(), ForegroundTargetError> {
+    match owner {
+        crate::windows::WindowOwner::SamePid => Ok(()),
+        crate::windows::WindowOwner::Unknown => {
+            Err(ForegroundTargetError::WindowNotFound { pid, window_id })
+        }
+        crate::windows::WindowOwner::ForeignPid {
+            owner_pid,
+            owner_app_name,
+        } => Err(ForegroundTargetError::WindowPidMismatch {
+            pid,
+            window_id,
+            owner_pid,
+            owner_app_name,
+        }),
+    }
+}
+
+/// Verify that `window_id` still exists in WindowServer and is owned by `pid`.
+pub(crate) fn check_window_owner(pid: pid_t, window_id: u32) -> Result<(), ForegroundTargetError> {
+    check_window_owner_from(
+        pid,
+        window_id,
+        crate::windows::resolve_window_owner(pid, window_id),
+    )
+}
+
 fn with_activation(
     pid: pid_t,
     wid: u32,
@@ -1236,14 +1403,54 @@ fn with_activation(
     prepare: impl FnOnce() -> anyhow::Result<()>,
     action: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
+    with_activation_using_owner(
+        pid,
+        wid,
+        hid,
+        || crate::windows::resolve_window_owner(pid, wid),
+        prepare,
+        action,
+    )
+}
+
+fn with_activation_using_owner(
+    pid: pid_t,
+    wid: u32,
+    hid: bool,
+    owner_of: impl Fn() -> crate::windows::WindowOwner,
+    prepare: impl FnOnce() -> anyhow::Result<()>,
+    action: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
     use crate::ax::bindings::{focused_window_id_of_pid, inline_editor_open};
     let context = Dispatch::current();
     context.check()?;
+    if hid {
+        check_window_owner_from(pid, wid, owner_of())?;
+    }
     let direct = cua_driver_core::desktop_state::DesktopMode::foreground();
     let turn = (!direct).then(foreground_turn);
-    let (Some(set), Some(previous), Some(psn)) =
-        (set_front_process_fn(), front_psn(), psn_of_window(wid, pid))
-    else {
+    let (Some(set), Some(previous)) = (set_front_process_fn(), front_psn()) else {
+        anyhow::ensure!(!hid, "foreground HID delivery is unavailable");
+        prepare()?;
+        action()?;
+        return Ok(false);
+    };
+    let psn = match lookup_window_psn(wid) {
+        WindowPsnLookup::Found(psn) => Some(psn),
+        WindowPsnLookup::Missing => {
+            if hid {
+                check_window_owner_from(pid, wid, owner_of())?;
+                return Err(ForegroundTargetError::WindowNotFound {
+                    pid,
+                    window_id: wid,
+                }
+                .into());
+            }
+            None
+        }
+        WindowPsnLookup::Unavailable => process_psn_for_pid(pid),
+    };
+    let Some(psn) = psn else {
         anyhow::ensure!(!hid, "foreground HID delivery is unavailable");
         prepare()?;
         action()?;
@@ -1357,6 +1564,9 @@ fn with_activation(
         let fronted = || front_psn() == Some(psn) && window_focused(pid, wid);
         anyhow::ensure!(front(), "WindowServer rejected foreground activation");
         if !settles(activation_end(), fronted) {
+            if hid {
+                check_window_owner_from(pid, wid, owner_of())?;
+            }
             front();
             settles(activation_end(), fronted);
         }
@@ -1445,18 +1655,131 @@ mod tests {
 
     #[test]
     fn focus_failure_names_the_dialog_that_holds_focus() {
-        let hint = focus_failure_hint_from(Some(true), Some((3991, "Delete Contents".into())));
+        let hint =
+            focus_failure_hint_from(3990, Some(true), Some((3991, "Delete Contents".into())));
         assert!(hint.contains("window_id 3991"), "{hint}");
         assert!(hint.contains("Delete Contents"), "{hint}");
     }
 
     #[test]
     fn focus_failure_on_an_invisible_target_says_it_cannot_be_key() {
-        let hint = focus_failure_hint_from(Some(false), Some((2497, "Morrowglass".into())));
+        let hint = focus_failure_hint_from(2496, Some(false), Some((2497, "Morrowglass".into())));
         assert!(hint.contains("not a visible window"), "{hint}");
         assert!(hint.contains("window_id 2497"), "{hint}");
-        assert_eq!(focus_failure_hint_from(Some(true), None), "");
-        assert_eq!(focus_failure_hint_from(None, None), "");
+        assert_eq!(focus_failure_hint_from(2496, Some(true), None), "");
+    }
+
+    #[test]
+    fn focus_failure_on_a_missing_target_names_the_closed_window() {
+        let alone = focus_failure_hint_from(122, None, None);
+        assert!(alone.contains("window_id 122"), "{alone}");
+        assert!(alone.contains("no longer exists"), "{alone}");
+        assert!(alone.contains("closed"), "{alone}");
+
+        let with_other = focus_failure_hint_from(122, None, Some((130, "Other Window".into())));
+        assert!(with_other.contains("window_id 122"), "{with_other}");
+        assert!(with_other.contains("no longer exists"), "{with_other}");
+        assert!(with_other.contains("window_id 130"), "{with_other}");
+        assert!(with_other.contains("Other Window"), "{with_other}");
+    }
+
+    #[test]
+    fn psn_of_window_only_falls_back_to_pid_when_skylight_symbols_are_absent() {
+        let window_psn = [1, 2, 3, 4, 5, 6, 7, 8];
+        let pid_psn = [8, 7, 6, 5, 4, 3, 2, 1];
+        assert_eq!(
+            resolve_psn_of_window(WindowPsnLookup::Found(window_psn), || {
+                panic!("must not fall back when SkyLight resolved the window")
+            }),
+            Some(window_psn)
+        );
+        assert_eq!(
+            resolve_psn_of_window(WindowPsnLookup::Missing, || {
+                panic!("must not fall back when SkyLight reported the window missing")
+            }),
+            None
+        );
+        assert_eq!(
+            resolve_psn_of_window(WindowPsnLookup::Unavailable, || Some(pid_psn)),
+            Some(pid_psn)
+        );
+        assert_eq!(
+            resolve_psn_of_window(WindowPsnLookup::Unavailable, || None),
+            None
+        );
+    }
+
+    #[test]
+    fn foreground_hid_activation_fails_fast_on_missing_or_foreign_window() {
+        use crate::windows::WindowOwner;
+
+        let start = Instant::now();
+        let err = with_activation_using_owner(
+            42,
+            122,
+            true,
+            || WindowOwner::Unknown,
+            || panic!("prepare must not run for a closed window"),
+            || panic!("action must not run for a closed window"),
+        )
+        .unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "closed window must fail fast without waiting for focus settle"
+        );
+        let structured = foreground_target_tool_result(&err)
+            .expect("typed ForegroundTargetError")
+            .structured_content
+            .unwrap();
+        assert_eq!(structured["code"], "window_not_found");
+        assert_eq!(structured["pid"], 42);
+        assert_eq!(structured["window_id"], 122);
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["dispatched"], false);
+
+        let foreign_err = with_activation_using_owner(
+            42,
+            122,
+            true,
+            || WindowOwner::ForeignPid {
+                owner_pid: 99,
+                owner_app_name: "OtherApp".into(),
+            },
+            || panic!("prepare must not run for a foreign window"),
+            || panic!("action must not run for a foreign window"),
+        )
+        .unwrap_err();
+        let foreign = foreground_target_tool_result(&foreign_err)
+            .expect("typed ForegroundTargetError")
+            .structured_content
+            .unwrap();
+        assert_eq!(foreign["code"], "window_pid_mismatch");
+        assert_eq!(foreign["pid"], 42);
+        assert_eq!(foreign["window_id"], 122);
+        assert_eq!(foreign["owner_pid"], 99);
+        assert_eq!(foreign["owner_app_name"], "OtherApp");
+        assert!(foreign["message"]
+            .as_str()
+            .unwrap()
+            .contains("owned by pid 99 (OtherApp), not pid 42"));
+
+        let unnamed_foreign = check_window_owner_from(
+            42,
+            122,
+            WindowOwner::ForeignPid {
+                owner_pid: 99,
+                owner_app_name: String::new(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            unnamed_foreign.to_string(),
+            "window_id 122 is owned by pid 99, not pid 42"
+        );
+        assert_eq!(
+            check_window_owner_from(42, 122, WindowOwner::SamePid),
+            Ok(())
+        );
     }
 
     #[test]

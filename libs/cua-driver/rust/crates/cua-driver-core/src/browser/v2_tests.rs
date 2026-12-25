@@ -35,6 +35,12 @@ use super::types::{
 // ── Scripted Chromium fixture ────────────────────────────────────────────────
 
 #[derive(Debug, Default)]
+struct BoundsPause {
+    requested: tokio::sync::Notify,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Debug, Default)]
 pub(super) struct FixtureState {
     pub(super) endpoint_responses:
         std::collections::VecDeque<Result<Option<OwnedEndpoint>, BrowserRefusal>>,
@@ -61,6 +67,9 @@ pub(super) struct FixtureState {
     omit_primary_target: bool,
     /// Make `Browser.getWindowForTarget` for T1 answer this CDP error.
     primary_window_error: Option<(i64, String)>,
+    /// Return plausible inline bounds but a malformed explicit bounds reply.
+    malformed_bounds_window: Option<i64>,
+    pause_primary_bounds: Option<Arc<BoundsPause>>,
     /// A page-owned JavaScript dialog is open in T1: `Page.enable` on a tab
     /// session announces it, and the renderer answers nothing else.
     dialog_open: bool,
@@ -134,12 +143,35 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                         .find(|tab| tab["targetId"].as_str() == Some(target_id))
                         .and_then(|tab| tab["windowId"].as_i64())
                         .unwrap_or(11);
+                    if st.malformed_bounds_window == Some(window_id) {
+                        return MockReply::ok(json!({
+                            "windowId": window_id,
+                            "bounds": { "left": 0, "top": 0, "width": 800, "height": 600 }
+                        }));
+                    }
                     MockReply::ok(json!({ "windowId": window_id }))
                 }
             }
-            "Browser.getWindowBounds" => MockReply::ok(json!({
-                "bounds": { "left": 0.0, "top": 0.0, "width": 800.0, "height": 600.0 }
-            })),
+            "Browser.getWindowBounds"
+                if st.malformed_bounds_window.is_some()
+                    && call.params["windowId"].as_i64() == st.malformed_bounds_window =>
+            {
+                MockReply::ok(
+                    json!({ "bounds": { "left": 0, "top": 0, "width": 800, "height": "600" } }),
+                )
+            }
+            "Browser.getWindowBounds" => {
+                let reply = MockReply::ok(json!({
+                    "bounds": { "left": 0.0, "top": 0.0, "width": 800.0, "height": 600.0 }
+                }));
+                if call.params["windowId"] == 11 {
+                    if let Some(pause) = st.pause_primary_bounds.take() {
+                        pause.requested.notify_one();
+                        return reply.after_notification(pause.release.clone());
+                    }
+                }
+                reply
+            }
             "Target.attachToTarget" => {
                 st.tab_sessions += 1;
                 MockReply::ok(json!({ "sessionId": format!("tab-sess-{}", st.tab_sessions) }))
@@ -2388,7 +2420,7 @@ async fn windowless_side_panel_target_is_skipped_and_bind_stays_exact() {
 
 #[tokio::test]
 async fn bound_tabs_keep_the_browser_order_across_binds() {
-    let urls: Vec<String> = (1..=5).map(|n| format!("https://tab{n}.test/")).collect();
+    let urls: Vec<String> = (1..=35).map(|n| format!("https://tab{n}.test/")).collect();
     let f = fixture_with(|st| {
         for (n, url) in urls.iter().enumerate().skip(1) {
             st.sibling_tabs.push(json!({
@@ -2414,6 +2446,106 @@ async fn bound_tabs_keep_the_browser_order_across_binds() {
             .collect();
         assert_eq!(listed, expected, "{s}");
         assert_eq!(s["tabs"][0]["active"], true, "{s}");
+    }
+
+    // Each page needs a window id before its bounds request can start.
+    let mut waiting_for_bounds = 0;
+    let mut peak = 0;
+    for (_, method, _) in &f.state.lock().unwrap().calls {
+        match method.as_str() {
+            "Browser.getWindowForTarget" => waiting_for_bounds += 1,
+            "Browser.getWindowBounds" => waiting_for_bounds -= 1,
+            _ => continue,
+        }
+        peak = peak.max(waiting_for_bounds);
+    }
+    assert_eq!(waiting_for_bounds, 0);
+    assert!((2..=16).contains(&peak), "peak window lookups: {peak}");
+}
+
+#[tokio::test]
+async fn revalidation_checks_the_bound_tab_after_a_slow_sibling() {
+    for moved in [false, true] {
+        let f = fixture_with(|st| {
+            st.omit_primary_target = true;
+            st.sibling_tabs.push(json!({
+                "type": "page", "targetId": "B", "windowId": 22,
+                "title": "Fixture", "url": "https://fixture.test/"
+            }));
+        })
+        .await;
+        let (target, tab) = bind(&f).await;
+        let pause = Arc::new(BoundsPause::default());
+        {
+            let mut st = f.state.lock().unwrap();
+            // T1 now precedes B. Its bounds reply blocks the end of the walk.
+            st.omit_primary_target = false;
+            st.pause_primary_bounds = Some(pause.clone());
+            st.calls.clear();
+        }
+        let tool = BrowserCdpTool::new(f.engine.clone());
+        let navigate = tool.invoke(json!({
+            "target_id": target, "tab_id": tab, "session": SESSION,
+            "method": "Page.navigate", "params": {"url": "https://fixture.test/next"}
+        }));
+        let release = async {
+            pause.requested.notified().await;
+            if moved {
+                f.state.lock().unwrap().sibling_tabs[0]["windowId"] = json!(33);
+            }
+            pause.release.notify_one();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(navigate, release)
+        })
+        .await
+        .expect("validation must read the sibling and finish");
+        let result = structured(&result);
+        let sent = recorded_calls(&f, "Page.navigate");
+        assert_eq!(recorded_calls(&f, "Browser.getWindowForTarget").len(), 2);
+        assert_eq!(recorded_calls(&f, "Browser.getWindowBounds").len(), 2);
+        if moved {
+            assert_eq!(
+                result["refusal"]["code"], "browser_wrong_target_refused",
+                "{result}"
+            );
+            assert!(sent.is_empty(), "{sent:?}");
+        } else {
+            assert_eq!(result["status"], "ok", "{result}");
+            assert_eq!(sent.len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn revalidation_refuses_the_first_bad_window_even_after_finding_the_bound_tab() {
+    for malformed in [11, 22] {
+        let f = fixture().await;
+        let (target, tab) = bind(&f).await;
+        {
+            let mut st = f.state.lock().unwrap();
+            st.malformed_bounds_window = Some(malformed);
+            st.sibling_tabs = vec![
+                json!({"type": "worker"}),
+                json!({"type": "page", "url": "devtools://devtools/"}),
+                json!({"type": "page", "targetId": "OTHER", "windowId": 22}),
+                // This later error is visible before the window lookup finishes.
+                json!({"type": "page"}),
+            ];
+        }
+        let result = BrowserCdpTool::new(f.engine.clone())
+            .invoke(json!({
+                "target_id": target, "tab_id": tab, "session": SESSION,
+                "method": "Page.navigate", "params": {"url": "https://fixture.test/next"}
+            }))
+            .await;
+        let refusal = &structured(&result)["refusal"];
+        assert_eq!(refusal["code"], "browser_route_unavailable", "{refusal}");
+        assert_eq!(
+            refusal["message"],
+            "Browser.getWindowBounds returned no numeric height"
+        );
+        assert!(recorded_calls(&f, "Page.navigate").is_empty());
     }
 }
 

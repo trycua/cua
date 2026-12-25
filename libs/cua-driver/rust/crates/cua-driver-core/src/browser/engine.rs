@@ -7,6 +7,7 @@
 
 use std::sync::{Arc, Mutex, Weak};
 
+use futures_util::{stream, StreamExt};
 use indexmap::IndexMap;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -991,15 +992,16 @@ impl BrowserEngine {
     async fn window_candidates(
         &self,
         conn: &CdpConnection,
+        bound_target: Option<&str>,
     ) -> Result<Vec<CdpWindowCandidate>, BrowserRefusal> {
-        let targets = conn
+        let mut targets = conn
             .call(None, "Target.getTargets", json!({}))
             .await
             .map_err(|e| route_err("Target.getTargets failed", e))?;
-        let infos = targets
-            .get("targetInfos")
-            .and_then(Value::as_array)
-            .cloned()
+        let mut infos = targets
+            .get_mut("targetInfos")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
             .ok_or_else(|| {
                 refuse(
                     BrowserRefusalCode::BrowserRouteUnavailable,
@@ -1007,19 +1009,27 @@ impl BrowserEngine {
                 )
             })?;
 
-        let mut out = Vec::new();
-        for info in infos {
-            if info.get("type").and_then(Value::as_str) != Some("page") {
-                continue;
-            }
+        infos.retain(|info| {
+            info.get("type").and_then(Value::as_str) == Some("page")
+                && !info
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .starts_with("devtools://")
+        });
+
+        // A tab can move while a sibling's reply is pending. Start the bound
+        // tab's lookup only after the siblings, keeping its original position.
+        let deferred = bound_target.and_then(|target| {
+            let index = infos.iter().position(|info| info["targetId"] == target)?;
+            Some((index, infos.remove(index)))
+        });
+        let lookup = |info: Value| async move {
             let url = info
                 .get("url")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            if url.starts_with("devtools://") {
-                continue;
-            }
             let target_id = info
                 .get("targetId")
                 .and_then(Value::as_str)
@@ -1099,7 +1109,7 @@ impl BrowserEngine {
                 // tab of the requested native window, so it is skipped: it enters
                 // neither the geometry correlation nor the title tie-break. Every
                 // other error still fails the whole proof.
-                Err(error) if is_window_not_found(&error) => continue,
+                Err(error) if is_window_not_found(&error) => return Ok(None),
                 Err(error) => {
                     return Err(route_err(
                         "Browser.getWindowForTarget failed while proving the native window",
@@ -1107,13 +1117,48 @@ impl BrowserEngine {
                     ));
                 }
             };
-            out.push(CdpWindowCandidate {
+            Ok(Some(CdpWindowCandidate {
                 cdp_target_id: target_id,
                 cdp_window_id: window_geometry.map(|(window_id, _)| window_id),
                 title,
                 url,
                 bounds: window_geometry.map(|(_, bounds)| bounds),
-            });
+            }))
+        };
+
+        const WINDOW_LOOKUP_CONCURRENCY: usize = 16;
+        let mut pending = stream::iter(infos.into_iter().map(lookup))
+            .buffered(WINDOW_LOOKUP_CONCURRENCY)
+            .enumerate();
+        let mut out = Vec::new();
+        let mut bound_slot = 0;
+        let mut later_error = None;
+        while let Some((index, result)) = pending.next().await {
+            let after_bound = deferred.as_ref().is_some_and(|(slot, _)| index >= *slot);
+            match result {
+                Ok(Some(candidate)) => {
+                    if !after_bound {
+                        bound_slot += 1;
+                    }
+                    out.push(candidate);
+                }
+                Ok(None) => {}
+                // An earlier error on the bound tab still takes precedence.
+                Err(error) if after_bound => {
+                    later_error = Some(error);
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        drop(pending);
+        if let Some((_, info)) = deferred {
+            if let Some(candidate) = lookup(info).await? {
+                out.insert(bound_slot, candidate);
+            }
+        }
+        if let Some(error) = later_error {
+            return Err(error);
         }
         Ok(out)
     }
@@ -1259,7 +1304,7 @@ impl BrowserEngine {
         } else {
             self.connect(&endpoint.ws_url).await?
         };
-        let candidates = self.window_candidates(&conn).await?;
+        let candidates = self.window_candidates(&conn, None).await?;
 
         let mut correlation = correlate(&native, &candidates, BOUNDS_TOLERANCE_PX);
         if matches!(correlation, BindingOutcome::Ambiguous(_)) {
@@ -1576,7 +1621,9 @@ impl BrowserEngine {
         // 4. CDP target still a page in the bound CDP window, with either
         //    matching geometry or the same singleton cardinality proof.
         let conn = self.connection_for_record(session, &record).await?;
-        let candidates = self.window_candidates(&conn).await?;
+        let candidates = self
+            .window_candidates(&conn, Some(&tab.cdp_target_id))
+            .await?;
         let live = candidates
             .iter()
             .find(|c| c.cdp_target_id == tab.cdp_target_id)

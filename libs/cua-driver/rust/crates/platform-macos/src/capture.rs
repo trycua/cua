@@ -301,14 +301,24 @@ struct BackendAttemptError {
     error: anyhow::Error,
 }
 
+fn elapsed_ms_at(started: Instant, now: Instant) -> u64 {
+    now.saturating_duration_since(started)
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
 fn elapsed_ms(started: Instant) -> u64 {
-    started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+    elapsed_ms_at(started, Instant::now())
+}
+
+fn remaining_budget_at(deadline: Instant, now: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(now)
+        .filter(|remaining| !remaining.is_zero())
 }
 
 pub(crate) fn remaining_budget(deadline: Instant) -> Option<Duration> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|remaining| !remaining.is_zero())
+    remaining_budget_at(deadline, Instant::now())
 }
 
 #[derive(Debug)]
@@ -1839,16 +1849,45 @@ fn capture_window_with_budget_for_shell<N, F, S>(
     off_space: bool,
     shell_disabled: bool,
     deadline: Instant,
-    mut sck: N,
-    mut shell: F,
-    mut skylight: S,
+    sck: N,
+    shell: F,
+    skylight: S,
 ) -> WindowCaptureOutcome
 where
     N: FnMut(u32, Instant) -> Result<CapturedImage, BackendAttemptError>,
     F: FnMut(u32, Instant) -> Result<CapturedImage, BackendAttemptError>,
     S: FnMut(u32, Instant) -> Result<CapturedImage, BackendAttemptError>,
 {
-    let started = Instant::now();
+    capture_window_with_clock(
+        window_id,
+        off_space,
+        shell_disabled,
+        deadline,
+        Instant::now,
+        sck,
+        shell,
+        skylight,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_window_with_clock<C, N, F, S>(
+    window_id: u32,
+    off_space: bool,
+    shell_disabled: bool,
+    deadline: Instant,
+    mut clock: C,
+    mut sck: N,
+    mut shell: F,
+    mut skylight: S,
+) -> WindowCaptureOutcome
+where
+    C: FnMut() -> Instant,
+    N: FnMut(u32, Instant) -> Result<CapturedImage, BackendAttemptError>,
+    F: FnMut(u32, Instant) -> Result<CapturedImage, BackendAttemptError>,
+    S: FnMut(u32, Instant) -> Result<CapturedImage, BackendAttemptError>,
+{
+    let started = clock();
     let order = if off_space {
         [
             CaptureBackend::Skylight,
@@ -1866,11 +1905,8 @@ where
     let mut attempts = Vec::with_capacity(order.len());
     let mut errors = Vec::with_capacity(order.len());
     for (index, backend) in order.into_iter().enumerate() {
-        let now = Instant::now();
-        let Some(remaining) = deadline
-            .checked_duration_since(now)
-            .filter(|remaining| !remaining.is_zero())
-        else {
+        let now = clock();
+        let Some(remaining) = remaining_budget_at(deadline, now) else {
             attempts.push(CaptureAttempt {
                 backend,
                 ms: 0,
@@ -1889,7 +1925,7 @@ where
             CaptureBackend::Skylight => skylight(window_id, attempt_deadline),
             CaptureBackend::Consent => unreachable!("consent runs before backend routing"),
         };
-        let ms = elapsed_ms(attempt_started);
+        let ms = elapsed_ms_at(attempt_started, clock());
         match response {
             Ok(image) if !image.is_empty() => {
                 attempts.push(CaptureAttempt {
@@ -1903,7 +1939,7 @@ where
                     result: Ok(image),
                     backend: Some(backend),
                     timed_out: false,
-                    elapsed_ms: elapsed_ms(started),
+                    elapsed_ms: elapsed_ms_at(started, clock()),
                     attempts,
                 };
             }
@@ -1951,7 +1987,7 @@ where
         result: Err(anyhow::anyhow!(message)),
         backend: None,
         timed_out,
-        elapsed_ms: elapsed_ms(started),
+        elapsed_ms: elapsed_ms_at(started, clock()),
         attempts,
     }
 }
@@ -3745,26 +3781,24 @@ mod tests {
     fn sck_and_shell_timeouts_still_leave_budget_for_skylight_fallback() {
         let sky_remaining_ms = Cell::new(0u128);
         let started = Instant::now();
+        let clock = Cell::new(started);
         let outer_deadline = started + Duration::from_millis(600);
 
-        let outcome = capture_window_with_budget_for_shell(
+        let outcome = capture_window_with_clock(
             11,
             false,
             false,
             outer_deadline,
+            || clock.get(),
             |_, attempt_deadline| {
-                if let Some(remaining) = remaining_budget(attempt_deadline) {
-                    std::thread::sleep(remaining);
-                }
+                clock.set(clock.get().max(attempt_deadline));
                 Err(BackendAttemptError {
                     outcome: CaptureAttemptOutcome::Timeout,
                     error: anyhow::anyhow!("ScreenCaptureKit timed out at share"),
                 })
             },
             |_, attempt_deadline| {
-                if let Some(remaining) = remaining_budget(attempt_deadline) {
-                    std::thread::sleep(remaining);
-                }
+                clock.set(clock.get().max(attempt_deadline));
                 Err(BackendAttemptError {
                     outcome: CaptureAttemptOutcome::Timeout,
                     error: anyhow::anyhow!("screencapture timed out at share"),
@@ -3772,7 +3806,7 @@ mod tests {
             },
             |window_id, attempt_deadline| {
                 sky_remaining_ms.set(
-                    remaining_budget(attempt_deadline)
+                    remaining_budget_at(attempt_deadline, clock.get())
                         .unwrap_or(Duration::ZERO)
                         .as_millis(),
                 );
@@ -3792,9 +3826,10 @@ mod tests {
         assert_eq!(outcome.attempts[1].outcome, CaptureAttemptOutcome::Timeout);
         assert_eq!(outcome.attempts[2].outcome, CaptureAttemptOutcome::Ok);
         assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "bounded fallback chain overran: {:?}",
-            started.elapsed()
+            clock.get() < outer_deadline,
+            "bounded fallback chain overran: {:?} >= {:?}",
+            clock.get().saturating_duration_since(started),
+            outer_deadline.duration_since(started),
         );
     }
 

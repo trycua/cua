@@ -509,8 +509,8 @@ impl Operation {
                 "key": {"type": "string", "description": (match platform {
                     Linux => "Key name: enter/return, tab, escape, space, backspace, delete, insert, home, end, \
                         pageup, pagedown, up, down, left, right, f1-f12, or any single ASCII character.",
-                    Windows => "Key name (return, tab, escape, up, down, left, right, space, delete, home, end, \
-                        pageup, pagedown, f1-f12, letter, digit).",
+                    Windows => "Key name (return/enter, tab, escape, backspace, up, down, left, right, space, \
+                        delete, insert, home, end, pageup, pagedown, capslock, numlock, f1-f12, letter, digit).",
                     Macos => "Key name.",
                 })},
                 "modifiers": (match platform {
@@ -1089,6 +1089,50 @@ fn windows_scroll_describes_the_element_token_uia_route() {
     assert!(def.description.contains("through UIA ScrollPattern"));
     assert!(!def.description.contains("no-op"));
     assert!(def.input_schema["properties"]["element_token"].is_object());
+}
+
+// Windows press_key carries its key vocabulary only on the `key` parameter, so
+// every canonical non-modifier name accepted by key_name_to_vk must stay listed
+// inline instead of pointing at a removed tool-description section.
+#[test]
+fn windows_press_key_lists_canonical_key_vocabulary() {
+    let def = PressKey.definition(Windows);
+    let key_desc = def.input_schema["properties"]["key"]["description"]
+        .as_str()
+        .expect("Windows press_key key description");
+    let tokens: Vec<&str> = key_desc
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .filter(|token| !token.is_empty())
+        .collect();
+    for key in [
+        "return",
+        "enter",
+        "tab",
+        "escape",
+        "backspace",
+        "up",
+        "down",
+        "left",
+        "right",
+        "space",
+        "delete",
+        "insert",
+        "home",
+        "end",
+        "pageup",
+        "pagedown",
+        "capslock",
+        "numlock",
+        "f1-f12",
+        "letter",
+        "digit",
+    ] {
+        assert!(
+            tokens.contains(&key),
+            "Windows press_key key description omits {key:?}: {key_desc}"
+        );
+    }
+    assert!(!key_desc.contains("see the Key vocabulary"));
 }
 
 #[test]

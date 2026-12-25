@@ -280,7 +280,7 @@ With element_token, foreground focuses the control first. Background posts to th
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="press_key--windows--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` |  | Always try background first (default). UIA Invoke or PostMessage keeps the user's window in front. Only retry with foreground after background_unavailable or a verified no-op. Never infer this from the app type. Foreground activates the target for SendInput, then attempts to restore prior focus. |
-| <span id="press_key--windows--key"></span>`key` | `string` | required | Key name (return, tab, escape, up, down, left, right, space, delete, home, end, pageup, pagedown, f1-f12, letter, digit). |
+| <span id="press_key--windows--key"></span>`key` | `string` | required | Key name (return/enter, tab, escape, backspace, up, down, left, right, space, delete, insert, home, end, pageup, pagedown, capslock, numlock, f1-f12, letter, digit). |
 | <span id="press_key--windows--modifiers"></span>`modifiers` | `string[]` |  | Optional modifier names held while the key is pressed (ctrl/shift/alt/win). |
 | <span id="press_key--windows--pid"></span>`pid` | `integer` |  | Target process ID. |
 | <span id="press_key--windows--scope"></span>`scope` | `"window" \| "desktop"` |  | Use desktop with no pid/window_id to send the key to the current foreground application. |

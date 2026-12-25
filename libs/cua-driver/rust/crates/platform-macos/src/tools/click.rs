@@ -133,6 +133,19 @@ fn element_dispatch_refusal(
         .map(|disabled| super::element_disabled_result(pid, wid, disabled, foreground))
 }
 
+fn element_click_error_result(
+    pid: i32,
+    wid: u32,
+    foreground: bool,
+    error: &anyhow::Error,
+    action: &str,
+) -> ToolResult {
+    element_dispatch_refusal(pid, wid, foreground, error)
+        .or_else(|| crate::security_prompt::tool_result(error))
+        .or_else(|| crate::input::skylight::foreground_target_tool_result(error))
+        .unwrap_or_else(|| ToolResult::error(format!("{action} failed: {error}")))
+}
+
 /// Focus posture for the raw pixel transport after AX hit-testing has failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PixelActivationPolicy {
@@ -1634,6 +1647,9 @@ fn pixel_delivery_error_result(
     if let Some(refusal) = crate::security_prompt::tool_result(error) {
         return refusal;
     }
+    if let Some(refusal) = crate::input::skylight::foreground_target_tool_result(error) {
+        return refusal;
+    }
     if let Some(refusal) = crate::fast_path_guard::occluded_result("click", error) {
         *fast_path = None;
         return refusal;
@@ -2047,9 +2063,7 @@ impl ElementClick {
     }
 
     fn error(&self, error: anyhow::Error, action: &str) -> ToolResult {
-        element_dispatch_refusal(self.pid, self.wid, self.foreground, &error)
-            .or_else(|| crate::security_prompt::tool_result(&error))
-            .unwrap_or_else(|| ToolResult::error(format!("{action} failed: {error}")))
+        element_click_error_result(self.pid, self.wid, self.foreground, &error, action)
     }
 
     fn pointer_click(&self, cx: f64, cy: f64) -> anyhow::Result<ElementPointerDelivery> {
@@ -3661,6 +3675,108 @@ mod tests {
         assert_eq!(structured["fast_path"]["check_ms"], 251.3);
         assert!(structured["fast_path"].get("verified").is_none());
         assert!(structured["fast_path"].get("target_class").is_none());
+    }
+
+    #[test]
+    fn foreground_hid_click_maps_dead_and_mismatched_windows_to_structured_refusals() {
+        let pid = std::process::id() as libc::pid_t;
+        let start = std::time::Instant::now();
+        let missing = crate::input::skylight::with_foreground_hid_activation_prepared(
+            pid,
+            0,
+            || panic!("must not prepare a click on a closed window"),
+            || panic!("must not dispatch a click to a closed window"),
+        )
+        .unwrap_err();
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "dead window must fail fast without waiting for focus settle"
+        );
+
+        let mismatch: anyhow::Error = crate::input::skylight::check_window_owner_from(
+            42,
+            122,
+            crate::windows::WindowOwner::ForeignPid {
+                owner_pid: 99,
+                owner_app_name: "Browser".into(),
+            },
+        )
+        .unwrap_err()
+        .into();
+
+        let mut fast_path = Some(serde_json::json!({ "mode": "guard", "verified": "window" }));
+        let px_missing = pixel_delivery_error_result(
+            &missing,
+            PixelClickRoute::ForegroundHid,
+            "click",
+            Some(0),
+            &mut fast_path,
+        );
+        assert_eq!(px_missing.is_error, Some(true));
+        let px_missing_body = px_missing.structured_content.expect("structured refusal");
+        assert_eq!(px_missing_body["code"], "window_not_found");
+        assert_eq!(px_missing_body["effect"], "refused");
+        assert_eq!(px_missing_body["dispatched"], false);
+        assert_eq!(px_missing_body["pid"], pid);
+        assert_eq!(px_missing_body["window_id"], 0);
+        assert_eq!(
+            px_missing_body["message"],
+            "window_id 0 is closed, stale, or unknown"
+        );
+
+        let px_mismatch = pixel_delivery_error_result(
+            &mismatch,
+            PixelClickRoute::ForegroundHid,
+            "click",
+            Some(122),
+            &mut fast_path,
+        );
+        assert_eq!(px_mismatch.is_error, Some(true));
+        let px_mismatch_body = px_mismatch.structured_content.expect("structured refusal");
+        assert_eq!(px_mismatch_body["code"], "window_pid_mismatch");
+        assert_eq!(px_mismatch_body["effect"], "refused");
+        assert_eq!(px_mismatch_body["dispatched"], false);
+        assert_eq!(px_mismatch_body["pid"], 42);
+        assert_eq!(px_mismatch_body["window_id"], 122);
+        assert_eq!(px_mismatch_body["owner_pid"], 99);
+        assert_eq!(px_mismatch_body["owner_app_name"], "Browser");
+
+        let px_other = pixel_delivery_error_result(
+            &anyhow::anyhow!("window never focused"),
+            PixelClickRoute::ForegroundHid,
+            "click",
+            Some(7),
+            &mut fast_path,
+        );
+        assert_eq!(
+            px_other.structured_content.unwrap()["code"],
+            "foreground_unavailable"
+        );
+
+        let el_missing = element_click_error_result(pid, 0, true, &missing, "AX action");
+        assert_eq!(el_missing.is_error, Some(true));
+        let el_missing_body = el_missing.structured_content.expect("structured refusal");
+        assert_eq!(el_missing_body["code"], "window_not_found");
+        assert_eq!(el_missing_body["effect"], "refused");
+        assert_eq!(el_missing_body["dispatched"], false);
+        assert_eq!(el_missing_body["window_id"], 0);
+
+        let el_mismatch = element_click_error_result(42, 122, true, &mismatch, "double-click");
+        assert_eq!(el_mismatch.is_error, Some(true));
+        let el_mismatch_body = el_mismatch.structured_content.expect("structured refusal");
+        assert_eq!(el_mismatch_body["code"], "window_pid_mismatch");
+        assert_eq!(el_mismatch_body["owner_pid"], 99);
+        assert_eq!(el_mismatch_body["window_id"], 122);
+
+        let el_other = element_click_error_result(
+            42,
+            7,
+            true,
+            &anyhow::anyhow!("window never focused"),
+            "AX action",
+        );
+        assert_eq!(el_other.is_error, Some(true));
+        assert!(el_other.structured_content.is_none());
     }
 
     #[test]

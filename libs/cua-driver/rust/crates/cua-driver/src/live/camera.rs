@@ -914,7 +914,11 @@ mod tests {
         }
         for near in [[40, 50], [60, 70], [260, 50], [240, 30]] {
             let changed = verify_frame(&mut camera, &sender, &drag, png(400, Some(near))).await;
-            assert_eq!(changed.unwrap_err().to_string(), "pixels changed", "{near:?}");
+            assert_eq!(
+                changed.unwrap_err().to_string(),
+                "pixels changed",
+                "{near:?}"
+            );
         }
     }
 

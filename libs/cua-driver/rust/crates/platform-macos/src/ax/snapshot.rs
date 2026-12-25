@@ -118,7 +118,6 @@ impl RetainedElement {
 /// The indexed elements of one read, in token index order. An element without
 /// an observed identity never passes
 /// [`RetainedElement::observed_identity_is_current`].
-#[derive(Default)]
 pub struct AxSnapshot(pub Vec<RetainedElement>);
 
 impl AxSnapshot {

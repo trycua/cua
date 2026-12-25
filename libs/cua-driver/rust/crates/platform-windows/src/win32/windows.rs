@@ -211,6 +211,28 @@ fn exact_window_from_probe(
     probe(hwnd).filter(|window| window.pid == pid && window.hwnd == hwnd)
 }
 
+/// The effective DPI of the monitor showing `hwnd`'s top-level window.
+pub(crate) fn window_monitor_dpi(hwnd: HWND) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+    let (mut x, mut y) = (0, 0);
+    unsafe {
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let window = if root.is_invalid() { hwnd } else { root };
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid() {
+            return None;
+        }
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y).ok()?;
+    }
+    Some((x, y))
+}
+
+pub(crate) fn window_display_scale(hwnd: u64) -> Option<f64> {
+    window_monitor_dpi(HWND(hwnd as *mut _)).map(|(x, _)| f64::from(x) / 96.0)
+}
+
 /// Return the native owner of one exact HWND without enumerating Win32 or UIA.
 pub(crate) fn window_owner_pid(hwnd: u64) -> Option<u32> {
     let hwnd = HWND(hwnd as *mut _);

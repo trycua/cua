@@ -4,7 +4,7 @@
 use cua_driver_contract::Platform;
 use cua_driver_core::accessibility::Projection;
 use cua_driver_core::os_backend::WindowImage;
-use cua_driver_core::snapshot_store::SnapshotFrameInput;
+use cua_driver_core::snapshot_store::{FrameUpdate, Rows, WindowGeometry};
 
 use crate::input::focus_guard::X as X11;
 
@@ -850,6 +850,16 @@ impl super::backend::Native {
                 Some(x) => window_observation(x, pid, xid),
                 None => (WindowOverlays::default(), wayland_meta),
             };
+            let geometry = match &probe {
+                Some(_) => overlays.window_rect.map(|(_, _, w, h)| ((w, h), 1.0)),
+                None => window_meta
+                    .as_ref()
+                    .map(|meta| (meta.width, meta.height))
+                    .zip(crate::wayland::desktop_layout().ok().flatten())
+                    .map(|(size, layout)| (size, layout.frame.scale)),
+            }
+            .filter(|((w, h), _)| *w != 0 && *h != 0)
+            .map(|((w, h), scale)| WindowGeometry::new((f64::from(w), f64::from(h)), scale));
             let screenshot = if should_capture {
                 // A screenshot-only read with a size cap (a live preview) asks
                 // a GNOME helper with API 10 to downscale in the compositor,
@@ -971,7 +981,7 @@ impl super::backend::Native {
                 bounds,
                 screenshot_error,
                 overlay_capture,
-                (overlays, window_meta),
+                (overlays, window_meta, geometry),
                 binds_window,
             ))
         })
@@ -984,7 +994,7 @@ impl super::backend::Native {
                 bounds,
                 screenshot_error,
                 overlay_capture,
-                (overlays, window_meta),
+                (overlays, window_meta, geometry),
                 binds_window,
             ))) => {
                 let mut content = Vec::new();
@@ -993,9 +1003,9 @@ impl super::backend::Native {
                     .as_ref()
                     .map(|error| window_capture_error(xid, error));
                 let frame_input = if let Some((image, _)) = shot_opt.as_ref() {
-                    SnapshotFrameInput::Captured {
+                    FrameUpdate::Captured {
                         scale: image.capture_scale(),
-                        window_size: None,
+                        geometry,
                     }
                 } else if let Some(payload) = screenshot_error_payload.as_ref() {
                     let code = payload
@@ -1003,36 +1013,31 @@ impl super::backend::Native {
                         .and_then(Value::as_str)
                         .unwrap_or("px_capture_unavailable")
                         .to_owned();
-                    SnapshotFrameInput::Failed {
+                    FrameUpdate::Failed {
                         code,
                         timed_out: false,
                     }
                 } else {
-                    SnapshotFrameInput::Omitted { window_size: None }
+                    FrameUpdate::Omitted { geometry }
                 };
                 // A walk for a different window retires this session's old rows.
-                let removed = if tree_opt.is_some() && !binds_window && !observation_only {
-                    crate::atspi::snapshot::forget_window(pid, xid);
-                    state
-                        .snapshots
-                        .remove(pid as i32, xid, session_id.as_deref())
-                } else {
-                    None
+                let rows = match &tree_opt {
+                    Some(tr) if binds_window && !observation_only => Rows::Replace(
+                        crate::atspi::snapshot::update_snapshot(pid, xid, &tr.nodes, &tr.bounds),
+                    ),
+                    Some(_) if !observation_only => {
+                        crate::atspi::snapshot::forget_window(pid, xid);
+                        Rows::Retire
+                    }
+                    _ => Rows::Keep,
                 };
-                let payload = tree_opt
-                    .as_ref()
-                    .filter(|_| binds_window && !observation_only)
-                    .map(|tr| {
-                        crate::atspi::snapshot::update_snapshot(pid, xid, &tr.nodes, &tr.bounds)
-                    });
-                let mut update = view.snapshot(
+                let update = view.snapshot(
                     &state.snapshots,
                     (pid as i32, xid),
                     session_id.as_deref(),
-                    payload,
+                    rows,
                     frame_input,
                 );
-                update.invalidated.extend(removed);
                 let snapshot_id = update.id.filter(|_| binds_window);
 
                 if let Some(mut tr) = tree_opt {

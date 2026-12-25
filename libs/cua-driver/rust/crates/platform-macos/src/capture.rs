@@ -709,6 +709,12 @@ fn window_capture_identity(
     )
 }
 
+/// Pixels per point of the display a window is on.
+pub(crate) fn window_display_scale(info: &crate::windows::WindowDescription) -> f64 {
+    let identity = window_capture_identity(info, WindowCaptureMode::Snapshot);
+    f64::from(f32::from_bits(identity.point_pixel_scale))
+}
+
 /// A capture plan can supply dimensions for a foreground pointer action
 /// only while the entire live identity still matches. No screen read, AX
 /// query or second window lookup on a warm hit.

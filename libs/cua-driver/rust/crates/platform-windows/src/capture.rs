@@ -981,14 +981,11 @@ impl Drop for WindowCaptureDc {
 /// `DPI_AWARENESS_SYSTEM_AWARE` with `window_dpi != monitor_dpi`) when called from
 /// a Per-Monitor aware thread.
 unsafe fn print_window_logical_size(hwnd: HWND, w: i32, h: i32) -> Option<(i32, i32)> {
-    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
     use windows::Win32::UI::HiDpi::{
-        GetAwarenessFromDpiAwarenessContext, GetDpiForMonitor, GetDpiForWindow,
-        GetThreadDpiAwarenessContext, GetWindowDpiAwarenessContext,
-        DPI_AWARENESS_PER_MONITOR_AWARE, DPI_AWARENESS_SYSTEM_AWARE, DPI_AWARENESS_UNAWARE,
-        MDT_EFFECTIVE_DPI,
+        GetAwarenessFromDpiAwarenessContext, GetDpiForWindow, GetThreadDpiAwarenessContext,
+        GetWindowDpiAwarenessContext, DPI_AWARENESS_PER_MONITOR_AWARE, DPI_AWARENESS_SYSTEM_AWARE,
+        DPI_AWARENESS_UNAWARE,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
 
     if GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext())
         != DPI_AWARENESS_PER_MONITOR_AWARE
@@ -1001,17 +998,8 @@ unsafe fn print_window_logical_size(hwnd: HWND, w: i32, h: i32) -> Option<(i32, 
     ) {
         return None;
     }
-    let root = GetAncestor(hwnd, GA_ROOT);
-    let monitor = MonitorFromWindow(
-        if root.is_invalid() { hwnd } else { root },
-        MONITOR_DEFAULTTONEAREST,
-    );
-    if monitor.is_invalid() {
-        return None;
-    }
-    let (mut mon_x, mut mon_y) = (0u32, 0u32);
-    GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut mon_x, &mut mon_y).ok()?;
-    scale_logical_dims(w, h, GetDpiForWindow(hwnd), (mon_x, mon_y))
+    let monitor = crate::win32::window_monitor_dpi(hwnd)?;
+    scale_logical_dims(w, h, GetDpiForWindow(hwnd), monitor)
 }
 
 /// Rescale a DPI-virtualized `PrintWindow` BGRA buffer to physical `GetWindowRect`

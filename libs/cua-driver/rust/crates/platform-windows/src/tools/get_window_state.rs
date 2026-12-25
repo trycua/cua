@@ -4,7 +4,7 @@
 use cua_driver_contract::Platform;
 use cua_driver_core::accessibility::Projection;
 use cua_driver_core::os_backend::WindowImage;
-use cua_driver_core::snapshot_store::SnapshotFrameInput;
+use cua_driver_core::snapshot_store::{FrameUpdate, WindowGeometry};
 
 use cua_driver_core::protocol::ToolResult;
 use serde_json::json;
@@ -256,6 +256,9 @@ impl super::backend::Native {
             window.width,
             window.height,
         ));
+        let geometry = crate::win32::window_display_scale(hwnd).map(|scale| {
+            WindowGeometry::new((f64::from(window.width), f64::from(window.height)), scale)
+        });
         let state = self.state.clone();
         let q = view.key.query.clone();
         let out_file = screenshot_out_file.clone();
@@ -385,17 +388,17 @@ impl super::backend::Native {
                 let mut content = Vec::new();
                 let mut structured = json!({ "window_id": hwnd, "pid": pid });
                 let frame_input = if let Some((image, _)) = screenshot_opt.as_ref() {
-                    SnapshotFrameInput::Captured {
+                    FrameUpdate::Captured {
                         scale: image.capture_scale(),
-                        window_size: None,
+                        geometry,
                     }
                 } else if screenshot_err.is_some() {
-                    SnapshotFrameInput::Failed {
+                    FrameUpdate::Failed {
                         code: "px_capture_unavailable".to_owned(),
                         timed_out: screenshot_timed_out,
                     }
                 } else {
-                    SnapshotFrameInput::Omitted { window_size: None }
+                    FrameUpdate::Omitted { geometry }
                 };
                 let (walked, payload) = tree_result
                     .map(|(tr, payload, walk, occluded)| ((tr, walk, occluded), payload))

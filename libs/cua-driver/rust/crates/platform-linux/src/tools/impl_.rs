@@ -3858,7 +3858,7 @@ fn nested_inject_focus_point_maps_screenshot_pixels_or_refuses() {
 
     // A screenshot downscaled to half the window's size: its pixels are
     // doubled into the window-local frame the compositor clicks in.
-    state.snapshots.publish_capture_for_session(
+    state.snapshots.publish_for_session(
         41,
         9,
         crate::atspi::snapshot::AtspiSnapshot::from_nodes(&[]),

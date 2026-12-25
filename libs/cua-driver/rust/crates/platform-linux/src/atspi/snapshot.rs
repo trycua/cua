@@ -57,7 +57,6 @@ pub struct CachedElement {
     pub bounds: Option<(i32, i32, u32, u32)>,
 }
 
-#[derive(Default)]
 pub struct AtspiSnapshot {
     elements: Arc<HashMap<usize, CachedElement>>,
 }

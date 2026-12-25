@@ -4,7 +4,7 @@
 use cua_driver_contract::Platform;
 use cua_driver_core::accessibility::Projection;
 use cua_driver_core::os_backend::WindowImage;
-use cua_driver_core::snapshot_store::SnapshotFrameInput;
+use cua_driver_core::snapshot_store::{FrameUpdate, Rows, WindowGeometry};
 
 #[cfg(test)]
 use cua_driver_core::tool::Tool;
@@ -99,16 +99,16 @@ fn append_screenshot_unavailable_note(
     }
 }
 
-fn snapshot_frame_input(
+fn frame_update(
     screenshot_resize_scale: Option<f64>,
-    window_size: Option<(f64, f64)>,
+    geometry: Option<WindowGeometry>,
     screenshot_frame_error: Option<&super::px_frame::PxFrameError>,
     capture_timed_out: bool,
-) -> SnapshotFrameInput {
+) -> FrameUpdate {
     if let Some(scale) = screenshot_resize_scale {
-        SnapshotFrameInput::Captured { scale, window_size }
+        FrameUpdate::Captured { scale, geometry }
     } else if let Some(error) = screenshot_frame_error {
-        SnapshotFrameInput::Failed {
+        FrameUpdate::Failed {
             code: screenshot_error_code(error).to_owned(),
             timed_out: capture_timed_out
                 && matches!(
@@ -117,7 +117,7 @@ fn snapshot_frame_input(
                 ),
         }
     } else {
-        SnapshotFrameInput::Omitted { window_size }
+        FrameUpdate::Omitted { geometry }
     }
 }
 
@@ -133,8 +133,8 @@ fn record_screenshot_only_failure(
         snapshots,
         (target.0, u64::from(target.1)),
         session_id,
-        None,
-        snapshot_frame_input(None, None, Some(error), capture_timed_out),
+        Rows::Keep,
+        frame_update(None, None, Some(error), capture_timed_out),
     )
 }
 
@@ -594,14 +594,6 @@ impl super::backend::Native {
         // this tool never does — so treat that as resolved.
         let scope_matched = window_scope.as_ref().is_none_or(|s| s.is_matched());
 
-        let removed = (!scope_matched && !observation_only)
-            .then(|| {
-                self.state
-                    .snapshots
-                    .remove(pid, u64::from(window_id), session_id.as_deref())
-            })
-            .flatten();
-
         // Capture the screenshot and deliver it alongside the tree — the
         // grounding frame the agent cross-checks the (sometimes-lying) tree
         // against. Skipped only when `include_screenshot:false` (and no
@@ -841,41 +833,39 @@ impl super::backend::Native {
             capture_trace.timed_out,
         );
 
-        // Window size in points: the captured bounds, or, for an omitted
-        // screenshot read, a cheap WindowServer lookup. An omitted read keeps
-        // the last screenshot's pixel frame while the window keeps this size; a
-        // failed capture never inherits a prior frame.
-        let window_size = screenshot_frame
-            .as_ref()
-            .map(|(bounds, _)| (bounds.width, bounds.height))
-            .or_else(|| {
-                (prepared_snapshot.is_some()
-                    && !observation_only
-                    && screenshot_frame_error.is_none())
-                .then(|| crate::windows::window_bounds_by_id(window_id))
-                .flatten()
-                .map(|bounds| (bounds.width, bounds.height))
+        // The size the image was validated against, or the live one when this
+        // read took no image. Both use the live display's scale.
+        let geometry = (!observation_only && screenshot_frame_error.is_none())
+            .then(|| crate::windows::describe_window(window_id))
+            .flatten()
+            .map(|live| {
+                let scale = crate::capture::window_display_scale(&live);
+                let bounds = screenshot_frame
+                    .as_ref()
+                    .map_or(live.bounds, |(captured, _)| captured.clone());
+                WindowGeometry::new((bounds.width, bounds.height), scale)
             });
-        let frame_input = snapshot_frame_input(
+        let frame_input = frame_update(
             screenshot_resize_scale,
-            window_size,
+            geometry,
             screenshot_frame_error.as_ref(),
             capture_trace.timed_out,
         );
         // A screenshot-only read adds an image but no new element rows, so it
-        // refreshes the current snapshot's frame and keeps its tokens valid.
-        let mut update = if scope_matched {
-            view.snapshot(
-                &self.state.snapshots,
-                (pid, u64::from(window_id)),
-                session_id.as_deref(),
-                prepared_snapshot,
-                frame_input,
-            )
-        } else {
-            Default::default()
+        // refreshes the frame and keeps the current tokens valid. A walk that
+        // could not find this window vouches for neither rows nor a new image.
+        let (rows, frame_input) = match (scope_matched, should_capture) {
+            (true, _) => (prepared_snapshot.into(), frame_input),
+            (false, false) => (Rows::Retire, frame_input),
+            (false, true) => (Rows::Retire, FrameUpdate::Omitted { geometry: None }),
         };
-        update.invalidated.extend(removed);
+        let update = view.snapshot(
+            &self.state.snapshots,
+            (pid, u64::from(window_id)),
+            session_id.as_deref(),
+            rows,
+            frame_input,
+        );
         let snapshot_id = update.id;
         if let (Some(sid), Some(tree)) = (snapshot_id, tree_result.as_ref()) {
             if !observation_only {
@@ -2107,6 +2097,12 @@ mod tests {
             .all(|part| matches!(part, Content::Text { .. })));
     }
 
+    const GEOMETRY: Option<WindowGeometry> = Some(WindowGeometry {
+        width: 800.0,
+        height: 600.0,
+        display_scale: 2.0,
+    });
+
     #[test]
     fn failed_capture_keeps_tree_valid_emits_notice_and_records_capture_failed() {
         use super::super::px_frame::{self, PxFrameError};
@@ -2148,29 +2144,26 @@ mod tests {
         append_screenshot_unavailable_note(&mut omitted_content, true, true, None, false);
         assert_eq!(omitted_content.len(), 1);
         assert_eq!(
-            snapshot_frame_input(Some(2.0), Some((800.0, 600.0)), None, false),
-            SnapshotFrameInput::Captured {
+            frame_update(Some(2.0), GEOMETRY, None, false),
+            FrameUpdate::Captured {
                 scale: 2.0,
-                window_size: Some((800.0, 600.0)),
+                geometry: GEOMETRY,
             }
         );
         assert_eq!(
-            snapshot_frame_input(None, Some((800.0, 600.0)), None, false),
-            SnapshotFrameInput::Omitted {
-                window_size: Some((800.0, 600.0)),
-            }
+            frame_update(None, GEOMETRY, None, false),
+            FrameUpdate::Omitted { geometry: GEOMETRY }
         );
 
         let state = ToolState::new(false, false, None);
         // Seed a prior captured frame at the same logical size to verify a failed
         // capture does not carry it over.
-        state.snapshots.publish_sized_for_session(
+        state.snapshots.record_read(
             42,
             7,
-            AxSnapshot::from_nodes(&[]),
             Some("s1"),
-            Some(2.0),
-            Some((800.0, 600.0)),
+            Rows::Replace(AxSnapshot::from_nodes(&[])),
+            frame_update(Some(2.0), GEOMETRY, None, false),
         );
 
         for (timed_out, error, expected_code) in [
@@ -2210,7 +2203,7 @@ mod tests {
                 "window_id=7 pid=42 elements=1\n\n- [0] AXButton \"OK\"",
             )];
             append_screenshot_unavailable_note(&mut content, true, false, Some(&error), timed_out);
-            let frame_input = snapshot_frame_input(None, None, Some(&error), timed_out);
+            let frame_input = frame_update(None, None, Some(&error), timed_out);
             let update = view.snapshot(
                 &state.snapshots,
                 (42, 7),
@@ -2327,7 +2320,7 @@ mod tests {
             (42, 7),
             Some("s1"),
             Some(AxSnapshot::from_nodes(&[])),
-            snapshot_frame_input(None, None, Some(&error), trace.timed_out),
+            frame_update(None, None, Some(&error), trace.timed_out),
         );
         let refusal = state
             .snapshots
@@ -2350,21 +2343,21 @@ mod tests {
             window_state_view::{ViewKey, ViewOptions},
         };
 
-        // Only CaptureUnavailable propagates timed_out = true into SnapshotFrameInput::Failed.
+        // Only CaptureUnavailable propagates timed_out = true into FrameUpdate::Failed.
         assert_eq!(
-            snapshot_frame_input(
+            frame_update(
                 None,
                 None,
                 Some(&PxFrameError::WindowNotFound { window_id: 7 }),
                 true,
             ),
-            SnapshotFrameInput::Failed {
+            FrameUpdate::Failed {
                 code: "px_window_not_found".into(),
                 timed_out: false,
             }
         );
         assert_eq!(
-            snapshot_frame_input(
+            frame_update(
                 None,
                 None,
                 Some(&PxFrameError::FrameMismatch {
@@ -2378,13 +2371,13 @@ mod tests {
                 }),
                 true,
             ),
-            SnapshotFrameInput::Failed {
+            FrameUpdate::Failed {
                 code: "px_frame_mismatch".into(),
                 timed_out: false,
             }
         );
         assert_eq!(
-            snapshot_frame_input(
+            frame_update(
                 None,
                 None,
                 Some(&PxFrameError::CaptureUnavailable {
@@ -2393,7 +2386,7 @@ mod tests {
                 }),
                 true,
             ),
-            SnapshotFrameInput::Failed {
+            FrameUpdate::Failed {
                 code: "px_capture_unavailable".into(),
                 timed_out: true,
             }
@@ -2413,25 +2406,14 @@ mod tests {
 
         let state = ToolState::new(false, false, None);
         let nodes = vec![node(Some(0), "AXButton", Some("OK"), 0, None, None, vec![])];
-        let (sid, _) = state
-            .snapshots
-            .publish_sized_for_session(
-                42,
-                7,
-                AxSnapshot::from_nodes(&nodes),
-                Some("s1"),
-                Some(2.0),
-                Some((800.0, 600.0)),
-            )
-            .expect("publish s1 snapshot");
-        state.snapshots.publish_sized_for_session(
-            42,
-            7,
-            AxSnapshot::from_nodes(&nodes),
-            Some("s2"),
-            Some(2.0),
-            Some((800.0, 600.0)),
-        );
+        let [sid, _] = ["s1", "s2"].map(|session| {
+            let rows = AxSnapshot::from_nodes(&nodes);
+            let published =
+                state
+                    .snapshots
+                    .publish_for_session(42, 7, rows, Some(session), Some(2.0));
+            published.expect("publish snapshot").0
+        });
 
         let unavailable = PxFrameError::CaptureUnavailable {
             window_id: 7,

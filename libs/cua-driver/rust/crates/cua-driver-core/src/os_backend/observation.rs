@@ -8,7 +8,7 @@ use super::OsBackend;
 use crate::{
     image_utils::ScreenshotEncoding,
     protocol::{Content, ToolResult},
-    snapshot_store::{SnapshotFrameInput, SnapshotPayload, SnapshotStore, SnapshotUpdate},
+    snapshot_store::{FrameUpdate, Rows, SnapshotPayload, SnapshotStore, SnapshotUpdate},
     tool_args::{desktop_state_input, ArgsExt},
     walk_defaults::{self, WalkDefaults, WalkLimits},
     window_state_view::{self, ViewContext, ViewKey, ViewOptions},
@@ -117,18 +117,18 @@ impl WindowRead {
 }
 
 impl WindowView {
-    pub fn snapshot<S: SnapshotPayload + Default>(
+    pub fn snapshot<S: SnapshotPayload>(
         &self,
         store: &SnapshotStore<S>,
         (pid, window_id): (i32, u64),
         session: Option<&str>,
-        tree: Option<S>,
-        frame: SnapshotFrameInput,
+        rows: impl Into<Rows<S>>,
+        frame: FrameUpdate,
     ) -> SnapshotUpdate {
         if self.observation_only {
             return SnapshotUpdate::default();
         }
-        store.record_read(pid, window_id, session, tree, frame)
+        store.record_read(pid, window_id, session, rows.into(), frame)
     }
 
     pub fn finish(

@@ -178,7 +178,6 @@ pub enum SnapshotKind {
     Msaa,
 }
 
-#[derive(Default)]
 pub struct UiaSnapshot {
     elements: Vec<RetainedElement>,
 }

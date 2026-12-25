@@ -183,6 +183,10 @@ impl super::backend::Native {
         }
         let mods = modifiers;
         let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(window_id);
+        if let Some(refusal) = super::impl_::refuse_if_unanswered(pid, &admitted, "press_key").await
+        {
+            return refusal;
+        }
 
         let px_focus = point.is_some();
         let hwnd = match super::impl_::keyboard_target(

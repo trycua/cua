@@ -3,30 +3,10 @@
 
 use cua_driver_core::{os_backend::ActivateWindow, protocol::ToolResult};
 
-use super::seat_input;
-use crate::wayland::agent_seat::{self, Action, DeliveryRoute::Foreground};
-
 impl super::backend::Native {
     pub(super) async fn bring_to_front(&self, target: ActivateWindow) -> ToolResult {
-        let ActivateWindow {
-            pid,
-            window_id,
-            call,
-        } = target;
+        let ActivateWindow { pid, window_id, .. } = target;
         if crate::wayland::is_wayland() {
-            if agent_seat::serves_session() {
-                let Some(window_id) = window_id else {
-                    return seat_input::refusal(Foreground, "an exact window_id is required");
-                };
-                return seat_input::send_action(
-                    &call,
-                    pid,
-                    window_id,
-                    Foreground,
-                    Action::Activate,
-                )
-                .await;
-            }
             let window_id = match window_id {
                 Some(window_id) => window_id,
                 None => match crate::wayland::list_windows_dispatch(Some(pid)).first() {

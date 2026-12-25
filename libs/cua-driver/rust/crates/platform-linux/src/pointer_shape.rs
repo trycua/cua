@@ -9,10 +9,7 @@
 //!   resize bands on the WM frame, AT-SPI element chain in screen
 //!   coordinates, XFixes cursor name for the real cursor, XTest motion for
 //!   the probe warp.
-//! - Hyprland: client frames from `hyprctl clients`, AT-SPI in window
-//!   coordinates, `cursorpos` and `movecursor` for the pointer, no real
-//!   cursor readout (so no probe).
-//! - Other Wayland compositors: nothing (see the limitation text).
+//! - Wayland: nothing (see the limitation text).
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -27,8 +24,7 @@ use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, MapState, Window};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
-use crate::atspi::native::hit::{chain_at_point, HitCoords};
-use crate::wayland::compositor::pointer_probe;
+use crate::atspi::native::hit::chain_at_point;
 use cua_driver_core::pointer_shape_map::{shape_for_atspi_chain, shape_for_xcursor_name};
 
 /// AT-SPI descent budget per hit-test.
@@ -44,18 +40,14 @@ const CORNER: f64 = 16.0;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Session {
     X11,
-    /// A Wayland compositor with a [`PointerProbe`](crate::wayland::compositor::PointerProbe).
-    ProbedWayland,
-    OtherWayland,
+    Wayland,
 }
 
 fn session() -> Session {
-    if !crate::wayland::is_wayland() {
-        Session::X11
-    } else if pointer_probe().is_some() {
-        Session::ProbedWayland
+    if crate::wayland::is_wayland() {
+        Session::Wayland
     } else {
-        Session::OtherWayland
+        Session::X11
     }
 }
 
@@ -222,27 +214,6 @@ impl LinuxPointerShape {
         })
     }
 
-    fn probed_top_level_at(&self, x: f64, y: f64) -> Option<TopLevel> {
-        let windows = pointer_probe()?.windows().ok()?;
-        windows.into_iter().find_map(|w| {
-            let client = ScreenRect::new(
-                f64::from(w.x),
-                f64::from(w.y),
-                f64::from(w.width),
-                f64::from(w.height),
-            );
-            client.inflate(MIN_BAND).contains(x, y).then_some(TopLevel {
-                id: w.xid,
-                pid: w.pid,
-                title: w.title,
-                client,
-                frame: client,
-                band: MIN_BAND,
-                resizable: true,
-            })
-        })
-    }
-
     fn cached(&self, window: u64, x: f64, y: f64) -> Option<HitTest> {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.retain(|e| e.at.elapsed() < CACHE_TTL);
@@ -294,21 +265,10 @@ impl LinuxPointerShape {
             return Some(hit);
         }
         let pid = top.pid?;
-        let (coords, px, py, dx, dy) = match self.session {
-            Session::X11 => (HitCoords::Screen, x, y, 0.0, 0.0),
-            _ => (
-                HitCoords::Window,
-                x - top.client.x,
-                y - top.client.y,
-                top.client.x,
-                top.client.y,
-            ),
-        };
         let chain = chain_at_point(
             pid,
-            px.round() as i32,
-            py.round() as i32,
-            coords,
+            x.round() as i32,
+            y.round() as i32,
             Some(top.title.as_str()),
             HIT_BUDGET,
         )
@@ -317,12 +277,7 @@ impl LinuxPointerShape {
         let (shape, decided) = shape_for_atspi_chain(&samples);
         let rect = |i: usize| {
             chain[i].extents.map(|(ex, ey, w, h)| {
-                ScreenRect::new(
-                    f64::from(ex) + dx,
-                    f64::from(ey) + dy,
-                    f64::from(w),
-                    f64::from(h),
-                )
+                ScreenRect::new(f64::from(ex), f64::from(ey), f64::from(w), f64::from(h))
             })
         };
         let deciding = decided.unwrap_or(chain.len() - 1);
@@ -360,20 +315,14 @@ impl PointerShapeBackend for LinuxPointerShape {
                 system: "xfixes",
                 probe: "xtest",
             },
-            Session::ProbedWayland => BackendNames {
-                hit_test: "atspi",
-                system: "",
-                probe: "",
-            },
-            Session::OtherWayland => BackendNames::default(),
+            Session::Wayland => BackendNames::default(),
         }
     }
 
     fn hit_test(&self, x: f64, y: f64) -> Option<HitTest> {
         let top = match self.session {
             Session::X11 => self.x11_top_level_at(x, y),
-            Session::ProbedWayland => self.probed_top_level_at(x, y),
-            Session::OtherWayland => return None,
+            Session::Wayland => return None,
         };
         match top {
             Some(top) => self.hit_in(&top, x, y),
@@ -394,8 +343,7 @@ impl PointerShapeBackend for LinuxPointerShape {
                 let p = conn.query_pointer(root).ok()?.reply().ok()?;
                 Some((f64::from(p.root_x), f64::from(p.root_y)))
             }),
-            Session::ProbedWayland => pointer_probe()?.position().ok(),
-            Session::OtherWayland => None,
+            Session::Wayland => None,
         }
     }
 
@@ -420,18 +368,14 @@ impl PointerShapeBackend for LinuxPointerShape {
                     Some(())
                 })
                 .is_some(),
-            Session::ProbedWayland => pointer_probe().is_some_and(|probe| probe.warp(x, y).is_ok()),
-            Session::OtherWayland => false,
+            Session::Wayland => false,
         }
     }
 
     fn limitation(&self) -> Option<String> {
         match self.session {
             Session::X11 => None,
-            Session::ProbedWayland => Some(
-                "Wayland does not expose the compositor's cursor shape to clients; shapes come from the accessibility hit-test only.".into(),
-            ),
-            Session::OtherWayland => Some(
+            Session::Wayland => Some(
                 "This Wayland compositor exposes neither window geometry nor the cursor shape to clients; every cursor is drawn as the arrow.".into(),
             ),
         }
@@ -470,8 +414,7 @@ mod tests {
     //! | Session | Hit-test | Real cursor | Probe (warp) |
     //! |---|---|---|---|
     //! | X11 (Xorg, Xvfb, Xtigervnc) | AT-SPI element at point + window-frame edges (`_NET_CLIENT_LIST_STACKING`, `_NET_FRAME_EXTENTS`) | XFixes cursor name | XTest motion |
-    //! | Wayland, Hyprland | AT-SPI in window coordinates + client frames from `hyprctl clients` | none | none |
-    //! | Wayland, GNOME / KDE / other | none | none | none |
+    //! | Wayland | none | none | none |
     //!
     //! - X11: the real-cursor readout depends on the cursor carrying a name
     //!   (libXcursor names theme cursors; a toolkit that uploads a bare bitmap
@@ -486,11 +429,8 @@ mod tests {
     //!   where the guest would show the arrow.
     //! - Wayland: the compositor owns the cursor image and never exposes it to
     //!   clients, and clients cannot move the pointer, so neither the real cursor
-    //!   nor the probe exists. Hyprland exposes window geometry and stacking
-    //!   (focus history approximates z-order, so a floating window behind the
-    //!   focused one can be missed) and AT-SPI answers in window coordinates.
-    //!   GNOME and KDE expose no window geometry to clients, so no hit-test runs
-    //!   there and every cursor is the arrow.
+    //!   nor the probe exists. No standard protocol exposes window geometry to
+    //!   clients, so no hit-test runs there and every cursor is the arrow.
     use super::*;
 
     fn live() -> bool {

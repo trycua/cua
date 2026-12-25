@@ -1965,43 +1965,6 @@ fn correlate_toplevels(
     )
 }
 
-/// Classify Umbriel window PID ownership from a single compositor snapshot,
-/// failing closed (`Mismatch { owner_pid: None }`) when the window is absent
-/// from the snapshot, the owning process is no longer live, or a previously
-/// recorded `process_instance_id` no longer matches (PID recycled).
-pub(crate) fn umbriel_window_pid_ownership(
-    pid: u32,
-    snapshot_owner_pid: Option<u32>,
-    recorded_instance: Option<u64>,
-    mut instance_of: impl FnMut(u32) -> Option<u64>,
-    mut is_live: impl FnMut(u32) -> bool,
-) -> PidOwnership {
-    let Some(owner_pid) = snapshot_owner_pid else {
-        return PidOwnership::Mismatch { owner_pid: None };
-    };
-    if pid == 0 || owner_pid == 0 {
-        return PidOwnership::Mismatch { owner_pid: None };
-    }
-    if owner_pid == pid {
-        if !is_live(pid) {
-            return PidOwnership::Mismatch { owner_pid: None };
-        }
-        let Some(current_instance) = instance_of(pid) else {
-            return PidOwnership::Mismatch { owner_pid: None };
-        };
-        if recorded_instance.is_some_and(|recorded| recorded != current_instance) {
-            return PidOwnership::Mismatch { owner_pid: None };
-        }
-        PidOwnership::Verified
-    } else if is_live(owner_pid) {
-        PidOwnership::Mismatch {
-            owner_pid: Some(owner_pid),
-        }
-    } else {
-        PidOwnership::Mismatch { owner_pid: None }
-    }
-}
-
 /// Verify that an `ext-foreign-toplevel-list-v1` capture requesting an explicit
 /// `pid` matches a live, previously recorded owner of `window_id`.
 ///
@@ -3452,52 +3415,6 @@ mod tests {
             no_env,
         );
         assert_eq!(scoped_res.matched, vec![Some(ToplevelMatch::Pid(605))]);
-    }
-
-    #[test]
-    fn m2_umbriel_ownership_fails_closed_when_missing_or_recycled() {
-        // Missing from single snapshot -> Mismatch { owner_pid: None }.
-        assert_eq!(
-            umbriel_window_pid_ownership(500, None, Some(42), |_| Some(42), |_| true),
-            PidOwnership::Mismatch { owner_pid: None }
-        );
-        // Live matching PID with no prior recorded instance -> Verified.
-        assert_eq!(
-            umbriel_window_pid_ownership(500, Some(500), None, |_| Some(42), |_| true),
-            PidOwnership::Verified
-        );
-        // Live matching PID with matching recorded instance -> Verified.
-        assert_eq!(
-            umbriel_window_pid_ownership(500, Some(500), Some(42), |_| Some(42), |_| true),
-            PidOwnership::Verified
-        );
-        // Recycled PID (different start-time instance ID) -> Mismatch { owner_pid: None }.
-        assert_eq!(
-            umbriel_window_pid_ownership(500, Some(500), Some(42), |_| Some(99), |_| true),
-            PidOwnership::Mismatch { owner_pid: None }
-        );
-        // Dead / zombie matching PID -> Mismatch { owner_pid: None }.
-        assert_eq!(
-            umbriel_window_pid_ownership(500, Some(500), Some(42), |_| Some(42), |_| false),
-            PidOwnership::Mismatch { owner_pid: None }
-        );
-        // Different live owner -> Mismatch { owner_pid: Some(other) }.
-        assert_eq!(
-            umbriel_window_pid_ownership(500, Some(600), None, |_| Some(77), |p| p == 600),
-            PidOwnership::Mismatch {
-                owner_pid: Some(600),
-            }
-        );
-        // Different dead owner -> Mismatch { owner_pid: None }.
-        assert_eq!(
-            umbriel_window_pid_ownership(500, Some(600), None, |_| None, |_| false),
-            PidOwnership::Mismatch { owner_pid: None }
-        );
-        // Zero PID -> Mismatch { owner_pid: None }.
-        assert_eq!(
-            umbriel_window_pid_ownership(0, Some(0), None, |_| Some(1), |_| true),
-            PidOwnership::Mismatch { owner_pid: None }
-        );
     }
 
     #[test]

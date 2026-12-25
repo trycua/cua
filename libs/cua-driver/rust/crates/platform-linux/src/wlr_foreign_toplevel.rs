@@ -2,9 +2,8 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Pure selection, PID-ownership verification, activation confirmation, and
-//! focus-restore decisions for generic wlroots Wayland compositors exposing
-//! `zwlr_foreign_toplevel_manager_v1` without a dedicated compositor IPC
-//! adapter (for example `labwc`).
+//! focus-restore decisions for Wayland compositors exposing
+//! `zwlr_foreign_toplevel_manager_v1`.
 //!
 //! Kept outside `#[cfg(target_os = "linux")]` so its unit tests compile and
 //! run on every host.
@@ -328,7 +327,6 @@ pub(crate) fn active_summary(toplevels: &[LiveToplevel]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routes::allow_generic_foreground;
 
     fn tl(id: u32, title: &str, app_id: &str, activated: bool) -> LiveToplevel {
         LiveToplevel {
@@ -354,14 +352,6 @@ mod tests {
             app_id: app_name.to_owned(),
             app_id_exact: false,
         }
-    }
-
-    #[test]
-    fn allow_generic_wlroots_requires_wayland_and_no_dedicated_adapter() {
-        assert!(allow_generic_foreground(true, false));
-        assert!(!allow_generic_foreground(false, false));
-        assert!(!allow_generic_foreground(true, true));
-        assert!(!allow_generic_foreground(false, true));
     }
 
     #[test]
@@ -733,7 +723,6 @@ mod tests {
     }
 
     struct SimulatedScenario<'a> {
-        dedicated: bool,
         pid: u32,
         window_id: u64,
         ownership: PidOwnership,
@@ -751,7 +740,6 @@ mod tests {
         body: impl FnOnce() -> anyhow::Result<T>,
     ) -> anyhow::Result<(T, Vec<u32>)> {
         let SimulatedScenario {
-            dedicated,
             pid,
             window_id,
             ownership,
@@ -760,11 +748,6 @@ mod tests {
             after_activate,
             after_body,
         } = scenario;
-        anyhow::ensure!(
-            allow_generic_foreground(true, dedicated),
-            "foreground_unavailable: no trusted Wayland compositor adapter can confirm exact \
-             target window {window_id} for pid {pid}; no global keyboard input was sent"
-        );
         verify_pid_ownership(pid, window_id, ownership)?;
         let target_id = resolve_target(window_id, identity, initial)
             .map_err(|err| anyhow::Error::msg(format_resolve_error(pid, window_id, err)))?;
@@ -811,7 +794,6 @@ mod tests {
         let mut typed = Vec::new();
         let (_, seq) = run_simulated_foreground(
             SimulatedScenario {
-                dedicated: false,
                 pid: 707,
                 window_id: u64::from(browser),
                 ownership: PidOwnership::Verified,
@@ -833,7 +815,6 @@ mod tests {
         let mut pressed = Vec::new();
         let (_, seq) = run_simulated_foreground(
             SimulatedScenario {
-                dedicated: false,
                 pid: 707,
                 window_id: u64::from(browser),
                 ownership: PidOwnership::Verified,
@@ -856,7 +837,6 @@ mod tests {
         let mut pressed_unfocused = false;
         let (_, seq) = run_simulated_foreground(
             SimulatedScenario {
-                dedicated: false,
                 pid: 707,
                 window_id: u64::from(browser),
                 ownership: PidOwnership::Verified,
@@ -889,7 +869,6 @@ mod tests {
         let mut sent = false;
         let err = run_simulated_foreground(
             SimulatedScenario {
-                dedicated: false,
                 pid: 707,
                 window_id: u64::from(browser),
                 ownership: PidOwnership::Verified,
@@ -918,7 +897,6 @@ mod tests {
         let after_close = [closed_browser, tl(term, "foot", "foot", true)];
         let err = run_simulated_foreground(
             SimulatedScenario {
-                dedicated: false,
                 pid: 707,
                 window_id: u64::from(browser),
                 ownership: PidOwnership::Verified,
@@ -941,34 +919,11 @@ mod tests {
         // Wrong PID -> must NOT activate or type.
         let err = run_simulated_foreground(
             SimulatedScenario {
-                dedicated: false,
                 pid: 800,
                 window_id: u64::from(browser),
                 ownership: PidOwnership::Mismatch {
                     owner_pid: Some(707),
                 },
-                identity: Some(&id),
-                initial: &initial,
-                after_activate: &initial,
-                after_body: &initial,
-            },
-            || {
-                sent = true;
-                Ok(())
-            },
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(!sent);
-        assert!(err.starts_with("foreground_unavailable:"));
-
-        // Dedicated adapter active (e.g. Sway) -> must NOT fall back to generic wlr.
-        let err = run_simulated_foreground(
-            SimulatedScenario {
-                dedicated: true,
-                pid: 707,
-                window_id: u64::from(browser),
-                ownership: PidOwnership::Verified,
                 identity: Some(&id),
                 initial: &initial,
                 after_activate: &initial,

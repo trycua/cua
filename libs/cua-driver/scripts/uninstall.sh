@@ -874,7 +874,8 @@ uninstall_driver() {
     fi
 
     # --- KWin desktop entry ---
-    # `cua-driver kwin-capture on` writes it. Only an entry naming this install goes.
+    # Earlier versions wrote it with `cua-driver kwin-capture on`. Only an entry
+    # naming this install goes.
     KWIN_DESKTOP_ENTRY="${XDG_DATA_HOME:-$HOME/.local/share}/applications/ai.cua.driver.desktop"
     if [[ -f "$KWIN_DESKTOP_ENTRY" ]]; then
         case "$(sed -n 's/^Exec="\(.*\)" serve$/\1/p' "$KWIN_DESKTOP_ENTRY")" in

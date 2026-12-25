@@ -47,7 +47,7 @@ fn main() {
 
     eprintln!("\n-- type_text('hello world') --");
     let t = std::time::Instant::now();
-    match platform_linux::wayland::libei::type_text("hello world") {
+    match platform_linux::wayland::libei::type_text(Default::default(), "hello world") {
         Ok(()) => eprintln!("  OK in {:?}", t.elapsed()),
         Err(e) => eprintln!("  ERR after {:?}: {}", t.elapsed(), e),
     }

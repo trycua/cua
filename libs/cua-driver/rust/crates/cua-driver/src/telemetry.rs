@@ -2261,7 +2261,6 @@ fn fixed_cli_command(command: &str) -> &'static str {
         "diagnose" => "diagnose",
         "permissions" => "permissions",
         "autostart" => "autostart",
-        "kwin_capture" => "kwin_capture",
         "skills" => "skills",
         "extension" => "extension",
         "config" => "config",

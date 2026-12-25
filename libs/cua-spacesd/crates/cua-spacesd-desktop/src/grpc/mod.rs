@@ -268,8 +268,8 @@ impl DesktopServiceProvider {
     /// A Hyprland (Wayland) session: the X11 backend would see only XWayland,
     /// so displays, windows and capture come from the Hyprland providers
     /// (`hyprctl`, `grim`) and every action from cua-driver's tools, which
-    /// route Wayland input (virtual pointer and keyboard, the
-    /// cua-hyprland-plugin seats) and accessibility themselves.
+    /// route Wayland input (virtual pointer and keyboard) and accessibility
+    /// themselves.
     #[cfg(target_os = "linux")]
     fn for_wayland(
         ctx: ServerContext,

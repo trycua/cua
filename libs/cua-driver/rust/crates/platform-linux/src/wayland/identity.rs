@@ -7,62 +7,22 @@
 //! runs under this lock.
 
 use super::connection::Toplevel;
-use super::window_tree;
 use crate::proc_fs::process_instance_id;
-use crate::routes::Backend;
 use crate::wlr_foreign_toplevel::{classify_pid_ownership, PidOwnership};
 use crate::x11::WindowInfo;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
 
-// Both namespaces fit JSON integers and have a low word outside X11.
-// Ext must also be disjoint from AT-SPI's (pid << 16 | ordinal).
-const KWIN: u64 = 0xe000_0000;
+// The namespace fits JSON integers and has a low word outside X11. It must
+// also be disjoint from AT-SPI's (pid << 16 | ordinal).
 pub(super) const EXT: u64 = (1 << 48) | 0xf000_0000;
 const LAST_EXT: u64 = (1 << 48) | 0xffff_fffe;
 
-#[derive(Clone)]
-pub(super) struct PopupRecord {
-    pub owner: String,
-    pub pid: u32,
-}
-
-#[derive(Clone)]
-pub(super) enum Source {
-    Ext,
-    KwinNative,
-    KwinX11,
-    KwinPopup(PopupRecord),
-}
-
-impl Source {
-    pub(super) fn kwin(native: bool) -> Self {
-        if native {
-            Self::KwinNative
-        } else {
-            Self::KwinX11
-        }
-    }
-
-    fn backend(&self) -> Backend {
-        match self {
-            Self::Ext => Backend::Ext,
-            _ => Backend::KWin,
-        }
-    }
-
-    pub(super) fn popup(&self) -> Option<&PopupRecord> {
-        match self {
-            Self::KwinPopup(popup) => Some(popup),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Default)]
 struct Record {
-    name: Option<(String, Source)>,
+    /// The ext-foreign-toplevel identifier this handle stands for.
+    name: Option<String>,
     label: Option<ToplevelIdentity>,
     owner: Option<(u32, u64)>,
     origin: Option<(Instant, (i32, i32))>,
@@ -73,7 +33,6 @@ struct Record {
 pub(super) struct Windows {
     records: HashMap<u64, Record>,
     next_ext: u64,
-    next_kwin: u64,
 }
 
 pub(super) fn windows() -> MutexGuard<'static, Windows> {
@@ -90,64 +49,40 @@ impl Windows {
         record
     }
 
-    fn find(&self, name: &str, backend: Backend) -> Option<u64> {
-        self.records.iter().find_map(|(&id, record)| {
-            let (stored, source) = record.name.as_ref()?;
-            let matches = source.backend() == backend
-                && match source {
-                    Source::Ext => name == stored,
-                    _ => super::kwin_capture::same_uuid(stored, name),
-                };
-            matches.then_some(id)
-        })
-    }
-
-    pub(super) fn assign(&mut self, name: &str, source: Source) -> anyhow::Result<u64> {
-        let backend = source.backend();
-        let id = if let Some(id) = self.find(name, backend) {
+    /// The handle of the ext toplevel `identifier`.
+    pub(super) fn assign(&mut self, identifier: &str) -> anyhow::Result<u64> {
+        let known = self
+            .records
+            .iter()
+            .find_map(|(&id, record)| (record.name.as_deref() == Some(identifier)).then_some(id));
+        let id = if let Some(id) = known {
             id
         } else {
-            let (next, start, end) = if backend == Backend::Ext {
-                (&mut self.next_ext, EXT, LAST_EXT)
-            } else {
-                (&mut self.next_kwin, KWIN, 0xefff_ffff)
-            };
-            *next = (*next).max(start);
-            while *next <= end && self.records.contains_key(next) {
-                *next += 1;
+            self.next_ext = self.next_ext.max(EXT);
+            while self.next_ext <= LAST_EXT && self.records.contains_key(&self.next_ext) {
+                self.next_ext += 1;
             }
-            anyhow::ensure!(*next <= end, "Wayland window id space exhausted");
-            *next += 1;
-            *next - 1
+            anyhow::ensure!(
+                self.next_ext <= LAST_EXT,
+                "Wayland window id space exhausted"
+            );
+            self.next_ext += 1;
+            self.next_ext - 1
         };
-        self.observe(id).name = Some((name.to_owned(), source));
+        self.observe(id).name = Some(identifier.to_owned());
         Ok(id)
     }
 
     /// A partial or filtered listing cannot retire unseen surfaces. Complete
     /// snapshots drop closed handles without reusing a number. An overlapping
     /// snapshot that saw a surface more recently wins.
-    pub(super) fn retire(&mut self, backend: Backend, since: Instant) {
-        self.records.retain(|_, entry| match &entry.name {
-            Some((_, source)) if source.backend() == backend => entry.seen >= Some(since),
-            _ => true,
-        });
+    pub(super) fn retire(&mut self, since: Instant) {
+        self.records
+            .retain(|_, entry| entry.name.is_none() || entry.seen >= Some(since));
     }
 
     pub(super) fn ext(&self, id: u64) -> Option<String> {
-        match self.records.get(&id)?.name.as_ref()? {
-            (name, Source::Ext) => Some(name.clone()),
-            _ => None,
-        }
-    }
-
-    pub(super) fn kwin(&self, id: u64) -> Option<(&str, &Source)> {
-        let (name, source) = self.records.get(&id)?.name.as_ref()?;
-        (source.backend() == Backend::KWin).then_some((name, source))
-    }
-
-    pub(super) fn kwin_id(&self, uuid: &str) -> Option<u64> {
-        self.find(uuid, Backend::KWin)
+        self.records.get(&id)?.name.clone()
     }
 
     pub(super) fn label(&self, id: u64) -> Option<ToplevelIdentity> {
@@ -189,10 +124,7 @@ impl Windows {
             let Some(entry) = self.records.get_mut(&w.xid) else {
                 continue;
             };
-            if (w.x, w.y) != (0, 0)
-                && entry.owner.is_some_and(|(pid, _)| w.pid == Some(pid))
-                && !matches!(entry.name, Some((_, Source::KwinPopup(_))))
-            {
+            if (w.x, w.y) != (0, 0) && entry.owner.is_some_and(|(pid, _)| w.pid == Some(pid)) {
                 entry.origin = Some((Instant::now(), (w.x, w.y)));
             }
         }
@@ -246,16 +178,8 @@ pub fn window_was_listed_for_pid(pid: u32, id: u64) -> bool {
     listed_pid_ownership(pid, id) == PidOwnership::Verified
 }
 
-/// `windows` without the popups a compositor listed: a menu or tooltip belongs to a window and is
-/// never the one a caller means by naming only its application.
-pub(crate) fn without_popups(mut windows: Vec<WindowInfo>) -> Vec<WindowInfo> {
-    let ids = self::windows();
-    windows.retain(|w| !matches!(ids.kwin(w.xid), Some((_, Source::KwinPopup(_)))));
-    windows
-}
-
-/// A popup or unknown position must not displace its application's last
-/// observed frame. Compositor geometry always takes precedence at lookup.
+/// An unknown position must not displace its application's last observed
+/// frame. Compositor geometry always takes precedence at lookup.
 pub fn remember_observed_window_origins(list: &[WindowInfo]) {
     windows().remember_origins(list);
 }
@@ -276,59 +200,42 @@ pub(super) fn remember_identity(id: u64, toplevel: &Toplevel) {
 }
 
 pub(super) fn identity_for(id: u64) -> Option<ToplevelIdentity> {
-    windows()
-        .label(id)
-        .or_else(|| {
-            window_tree::by_id(id).map(|window| ToplevelIdentity {
+    windows().label(id).or_else(|| {
+        crate::atspi::list_windows(None)
+            .into_iter()
+            .find(|window| window.xid == id || u64::from(window.xid as u32) == id)
+            .map(|window| ToplevelIdentity {
                 title: window.title,
-                app_id: window.app_id,
+                app_id: window.app_name,
             })
-        })
-        .or_else(|| {
-            crate::atspi::list_windows(None)
-                .into_iter()
-                .find(|window| window.xid == id || u64::from(window.xid as u32) == id)
-                .map(|window| ToplevelIdentity {
-                    title: window.title,
-                    app_id: window.app_name,
-                })
-        })
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::kwin_capture;
     use super::super::windows::tests::window;
     use super::*;
 
     #[test]
     fn handles_are_stable_disjoint_and_never_reassigned_after_close() {
         let mut ids = Windows::default();
-        let kwin = Source::KwinNative;
-        let first = ids.assign("a", Source::Ext).unwrap();
-        let second = ids.assign("b", Source::Ext).unwrap();
-        let plasma = ids.assign("{a}", kwin.clone()).unwrap();
+        let first = ids.assign("a").unwrap();
+        let second = ids.assign("b").unwrap();
         assert_ne!(first, second);
-        assert_eq!(ids.assign("a", kwin).unwrap(), plasma);
         assert_eq!(ids.ext(first).as_deref(), Some("a"));
         assert_eq!(ids.ext(second).as_deref(), Some("b"));
-        assert_eq!(ids.ext(plasma), None);
-        assert!(ids.kwin(first).is_none());
-        assert!(matches!(ids.kwin(plasma).unwrap().1, Source::KwinNative));
-        assert_eq!(ids.kwin_id("{a}"), Some(plasma));
         assert!(first > crate::atspi::native::accessibility_window_id(u32::MAX, 0xffff));
         assert!(first < 1 << 53);
         assert_eq!(first as u32, 0xf000_0000);
         for other in [0, 0xdfff_ffff, 0xf000_0000, u64::MAX] {
-            assert!(ids.kwin(other).is_none() && ids.ext(other).is_none());
+            assert!(ids.ext(other).is_none());
         }
         let snapshot = Instant::now();
-        assert_eq!(ids.assign("b", Source::Ext).unwrap(), second);
-        ids.retire(Backend::Ext, snapshot);
+        assert_eq!(ids.assign("b").unwrap(), second);
+        ids.retire(snapshot);
         assert!(ids.ext(first).is_none());
-        assert!(ids.kwin(plasma).is_some());
         assert_eq!(ids.ext(second).as_deref(), Some("b"));
-        assert_ne!(ids.assign("a", Source::Ext).unwrap(), first);
+        assert_ne!(ids.assign("a").unwrap(), first);
     }
 
     #[test]
@@ -337,7 +244,7 @@ mod tests {
         for pid in 1..=3 {
             ids.list(pid as u64, Some((pid, 10)));
         }
-        let named = ids.assign("surface", Source::Ext).unwrap();
+        let named = ids.assign("surface").unwrap();
         let snapshot = Instant::now();
         ids.list(4, Some((4, 10)));
         ids.retire_numeric(
@@ -355,10 +262,10 @@ mod tests {
     fn occupied_and_exhausted_slots_are_never_aliased() {
         let mut ids = Windows::default();
         ids.list(EXT, Some((10, 1000)));
-        assert_eq!(ids.assign("next", Source::Ext).unwrap(), EXT + 1);
+        assert_eq!(ids.assign("next").unwrap(), EXT + 1);
         ids.next_ext = LAST_EXT;
-        assert_eq!(ids.assign("last", Source::Ext).unwrap(), LAST_EXT);
-        assert!(ids.assign("exhausted", Source::Ext).is_err());
+        assert_eq!(ids.assign("last").unwrap(), LAST_EXT);
+        assert!(ids.assign("exhausted").is_err());
         ids.list(123, Some((10, 1000)));
         ids.list(EXT, Some((20, 2000)));
         assert_eq!(ids.owner(EXT), Some((20, 2000)));
@@ -380,21 +287,6 @@ mod tests {
 
         ids.remember_origins(&[window(0x100_0001, Some(pid), "Unknown")]);
         assert_eq!(ids.origin((pid, 2)), None);
-        assert_eq!(ids.origin((pid, 1)), Some((120, 80)));
-    }
-
-    #[test]
-    fn a_kwin_popup_does_not_replace_its_window_s_observed_origin() {
-        let pid = u32::MAX - 18;
-        let mut parent = window(0x100_0002, Some(pid), "Parent");
-        (parent.x, parent.y) = (120, 80);
-        let popup = kwin_capture::register_popup("origin-popup", "main");
-        let mut popup = window(popup, Some(pid), "Popup of Parent");
-        (popup.x, popup.y) = (300, 200);
-        let mut ids = windows();
-        ids.list(parent.xid, Some((pid, 1)));
-        ids.list(popup.xid, Some((pid, 1)));
-        ids.remember_origins(&[parent, popup]);
         assert_eq!(ids.origin((pid, 1)), Some((120, 80)));
     }
 

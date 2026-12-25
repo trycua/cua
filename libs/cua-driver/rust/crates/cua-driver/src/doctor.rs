@@ -507,8 +507,6 @@ fn append_platform_probes(report: &mut Report) {
         }
     }
 
-    append_kwin_capture_probe(report, desktop);
-
     // AT-SPI bus probe. We don't link D-Bus directly — instead, check for
     // the AT_SPI_BUS env var which the at-spi daemon advertises when
     // running, and fall back to checking gdbus's view of the
@@ -616,297 +614,6 @@ fn native_wayland_windows_probe(count: usize) -> Probe {
             if count == 1 { "" } else { "s" }
         ),
     )
-}
-
-#[cfg(target_os = "linux")]
-fn append_kwin_capture_probe(report: &mut Report, desktop: platform_linux::desktop::Desktop) {
-    use platform_linux::desktop::{Compositor, Desktop};
-    use platform_linux::kwin_registration::requires_desktop_entry;
-    use platform_linux::wayland::kwin_access::{doctor_status, Entry, Setting};
-
-    let native_wayland = match desktop {
-        Desktop::Wayland(Compositor::Other) => true,
-        Desktop::XWayland(Compositor::Other) => false,
-        _ => return,
-    };
-    let Some((status, version)) = doctor_status(native_wayland) else {
-        return;
-    };
-    let setting = match status.setting {
-        Setting::Off => KwinSetting::Off,
-        Setting::On => KwinSetting::On,
-        Setting::OverridePortalDeny => KwinSetting::OverridePortalDeny,
-    };
-    let entry = match status.entry {
-        Entry::None => KwinEntryState::Missing,
-        Entry::Current(path) => KwinEntryState::Current(path.display().to_string()),
-        Entry::Other(path) => KwinEntryState::Other(path.display().to_string()),
-        Entry::Ungranted(path) => KwinEntryState::Ungranted(path.display().to_string()),
-    };
-    let release = version.as_ref().map(|(release, _)| *release);
-    let current_exe = std::env::current_exe()
-        .ok()
-        .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
-        .map(|path| path.display().to_string());
-    let input = KwinCaptureProbeInput {
-        native_wayland,
-        setting,
-        kept_off: status.kept_off,
-        entry,
-        kwin_version: version.map(|(_, text)| text),
-        desktop_entry_required: requires_desktop_entry(release),
-        current_exe,
-    };
-    if let Some(probe) = kwin_capture_probe_from(&input) {
-        report.push(probe);
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KwinSetting {
-    Off,
-    On,
-    OverridePortalDeny,
-}
-
-#[cfg(any(target_os = "linux", test))]
-impl KwinSetting {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::On => "on",
-            Self::OverridePortalDeny => "override-portal-deny",
-        }
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum KwinEntryState {
-    Missing,
-    Current(String),
-    Other(String),
-    Ungranted(String),
-}
-
-#[cfg(any(target_os = "linux", test))]
-struct KwinCaptureProbeInput {
-    native_wayland: bool,
-    setting: KwinSetting,
-    kept_off: bool,
-    entry: KwinEntryState,
-    kwin_version: Option<String>,
-    desktop_entry_required: bool,
-    current_exe: Option<String>,
-}
-
-/// Build the KDE/KWin desktop-entry registration probe from pure `kwin-capture
-/// status` data. Returns `None` on non-opted-in XWayland sessions where
-/// `kwin-capture` is off and no desktop entry exists.
-#[cfg(any(target_os = "linux", test))]
-fn kwin_capture_probe_from(input: &KwinCaptureProbeInput) -> Option<Probe> {
-    if !input.native_wayland
-        && input.setting == KwinSetting::Off
-        && matches!(input.entry, KwinEntryState::Missing)
-    {
-        return None;
-    }
-
-    let (entry_state, entry_path) = match &input.entry {
-        KwinEntryState::Missing => ("missing", None),
-        KwinEntryState::Current(path) => ("current", Some(path.as_str())),
-        KwinEntryState::Other(path) => ("other", Some(path.as_str())),
-        KwinEntryState::Ungranted(path) => ("ungranted", Some(path.as_str())),
-    };
-    let on_label = match input.setting {
-        KwinSetting::OverridePortalDeny => "on (override-portal-deny)",
-        _ => "on",
-    };
-    let scope = input
-        .kwin_version
-        .as_deref()
-        .map(|version| format!("KWin {version} (6.7 and older)"))
-        .unwrap_or_else(|| "KWin 6.7 and older".to_owned());
-    let version_label = input
-        .kwin_version
-        .as_deref()
-        .map(|version| format!("KWin {version}"))
-        .unwrap_or_else(|| "KWin 6.8 and newer".to_owned());
-
-    let mut details = Vec::new();
-    let probe = if input.kept_off {
-        details.push(
-            "Run `cua-driver kwin-capture on --override-portal-deny` to ignore the saved portal \
-             Deny."
-                .to_owned(),
-        );
-        if input.desktop_entry_required {
-            match &input.entry {
-                KwinEntryState::Current(_) => {}
-                KwinEntryState::Missing => details.push(format!(
-                    "On {scope}, no desktop entry is registered for this executable; run \
-                     `cua-driver kwin-capture on` with this binary to create it."
-                )),
-                KwinEntryState::Other(path) => details.push(format!(
-                    "Desktop entry {path} also names another executable; rerun \
-                     `cua-driver kwin-capture on` with this binary to update it."
-                )),
-                KwinEntryState::Ungranted(path) => details.push(format!(
-                    "Desktop entry {path} also doesn't grant window management and ScreenShot2; \
-                     rerun `cua-driver kwin-capture on` with this binary to update it."
-                )),
-            }
-        }
-        Probe::warn(
-            "KWin capture",
-            "kept off by a saved desktop portal screenshot Deny (or unanswered permission store)",
-        )
-    } else if !input.desktop_entry_required {
-        let state = if input.setting == KwinSetting::Off {
-            "off"
-        } else {
-            on_label
-        };
-        match &input.entry {
-            KwinEntryState::Current(path) => Probe::ok(
-                "KWin capture",
-                format!("{state}; desktop entry matches this executable ({path})"),
-            ),
-            KwinEntryState::Other(path) => {
-                details.push(format!(
-                    "Desktop entry {path} names another executable (ignored by {version_label}); \
-                     rerun `cua-driver kwin-capture on` with this binary to refresh it."
-                ));
-                Probe::ok(
-                    "KWin capture",
-                    format!("{state} ({version_label} does not require a desktop entry)"),
-                )
-            }
-            KwinEntryState::Ungranted(path) => {
-                details.push(format!(
-                    "Desktop entry {path} doesn't grant window management and ScreenShot2 \
-                     (ignored by {version_label}); rerun `cua-driver kwin-capture on` with this \
-                     binary to refresh it."
-                ));
-                Probe::ok(
-                    "KWin capture",
-                    format!("{state} ({version_label} does not require a desktop entry)"),
-                )
-            }
-            KwinEntryState::Missing => {
-                if input.setting == KwinSetting::Off {
-                    details.push(
-                        "Run `cua-driver kwin-capture on` with this binary to enable exact KWin \
-                         window listing, capture, and activation."
-                            .to_owned(),
-                    );
-                }
-                Probe::ok(
-                    "KWin capture",
-                    format!("{state} ({version_label} does not require a desktop entry)"),
-                )
-            }
-        }
-    } else {
-        match (input.setting, &input.entry) {
-            (KwinSetting::Off, KwinEntryState::Missing) => {
-                details.push(
-                    "Run `cua-driver kwin-capture on` with this binary to enable exact KWin \
-                     window listing, capture, and activation."
-                        .to_owned(),
-                );
-                Probe::ok("KWin capture", "off")
-            }
-            (KwinSetting::Off, KwinEntryState::Current(path)) => {
-                details.push("Run `cua-driver kwin-capture on` to enable it.".to_owned());
-                Probe::ok(
-                    "KWin capture",
-                    format!("off (desktop entry {path} matches this executable)"),
-                )
-            }
-            (_, KwinEntryState::Current(path)) => Probe::ok(
-                "KWin capture",
-                format!("{on_label}; desktop entry matches this executable ({path})"),
-            ),
-            (_, KwinEntryState::Missing) => {
-                details.push(format!(
-                    "On {scope}, KWin withholds Plasma window management and ScreenShot2 without \
-                     a desktop entry naming this executable."
-                ));
-                details.push(
-                    "Run `cua-driver kwin-capture status` and run `cua-driver kwin-capture on` \
-                     with this binary."
-                        .to_owned(),
-                );
-                Probe::warn(
-                    "KWin capture",
-                    format!("{on_label}, but no desktop entry is registered for this executable"),
-                )
-            }
-            (setting, KwinEntryState::Other(path)) => {
-                if let Some(exe) = &input.current_exe {
-                    details.push(format!("current executable: {exe}"));
-                }
-                details.push(format!(
-                    "On {scope}, desktop-entry grants follow the registered executable path, so \
-                     KWin withholds Plasma window management and ScreenShot2 from this binary."
-                ));
-                details.push(
-                    "Run `cua-driver kwin-capture status` and rerun `cua-driver kwin-capture on` \
-                     with this binary."
-                        .to_owned(),
-                );
-                let prefix = if setting == KwinSetting::Off {
-                    "off; desktop entry".to_owned()
-                } else {
-                    format!("{on_label}, but desktop entry")
-                };
-                Probe::warn(
-                    "KWin capture",
-                    format!("{prefix} {path} names another executable"),
-                )
-            }
-            (setting, KwinEntryState::Ungranted(path)) => {
-                if let Some(exe) = &input.current_exe {
-                    details.push(format!("current executable: {exe}"));
-                }
-                details.push(format!(
-                    "On {scope}, KWin withholds Plasma window management and ScreenShot2 without \
-                     those grants."
-                ));
-                details.push(
-                    "Run `cua-driver kwin-capture status` and rerun `cua-driver kwin-capture on` \
-                     with this binary."
-                        .to_owned(),
-                );
-                let prefix = if setting == KwinSetting::Off {
-                    "off; desktop entry".to_owned()
-                } else {
-                    format!("{on_label}, but desktop entry")
-                };
-                Probe::warn(
-                    "KWin capture",
-                    format!("{prefix} {path} doesn't grant window management and ScreenShot2"),
-                )
-            }
-        }
-    };
-
-    let mut probe = if details.is_empty() {
-        probe
-    } else {
-        probe.with_detail(details.join("\n"))
-    };
-    probe.data = Some(serde_json::json!({
-        "setting": input.setting.as_str(),
-        "kept_off": input.kept_off,
-        "entry_state": entry_state,
-        "entry_path": entry_path,
-        "kwin_version": input.kwin_version,
-        "desktop_entry_required": input.desktop_entry_required,
-    }));
-    Some(probe)
 }
 
 #[cfg(target_os = "macos")]
@@ -1582,7 +1289,7 @@ mod tests {
         );
 
         let xwayland = display_server_probe(
-            Desktop::XWayland(Compositor::Other),
+            Desktop::XWayland(Compositor::Standard),
             Some(":1"),
             Some("wayland-0"),
         );
@@ -1596,7 +1303,7 @@ mod tests {
         // Without the opt-in, a Wayland-only session has no route: it needs
         // XWayland or the native backend, and the warning names both.
         let wayland_only = display_server_probe(
-            Desktop::XWayland(Compositor::Other),
+            Desktop::XWayland(Compositor::Standard),
             None,
             Some("wayland-0"),
         );
@@ -1613,8 +1320,11 @@ mod tests {
 
         // With the opt-in, the native backend is the route: no XWayland
         // needed, with or without a DISPLAY beside it.
-        let native =
-            display_server_probe(Desktop::Wayland(Compositor::Other), None, Some("wayland-1"));
+        let native = display_server_probe(
+            Desktop::Wayland(Compositor::Standard),
+            None,
+            Some("wayland-1"),
+        );
         assert_eq!(native.status, Status::Ok);
         assert_eq!(
             native.message,
@@ -1622,7 +1332,7 @@ mod tests {
         );
         assert!(!detail(&native).contains("XWayland"), "{native:?}");
         let hybrid = display_server_probe(
-            Desktop::Wayland(Compositor::Hyprland),
+            Desktop::Wayland(Compositor::Injected),
             Some(":1"),
             Some("wayland-1"),
         );
@@ -1764,137 +1474,6 @@ mod tests {
             assert_eq!(probe.status, Status::Err);
             assert_eq!(probe.message, error);
         }
-    }
-
-    #[test]
-    fn kwin_capture_probe_reports_matching_stale_missing_and_ungranted_entries() {
-        let entry_path = "/home/u/.local/share/applications/ai.cua.driver.desktop";
-        let input = |setting, entry| KwinCaptureProbeInput {
-            native_wayland: true,
-            setting,
-            kept_off: false,
-            entry,
-            kwin_version: Some("6.6.7".to_owned()),
-            desktop_entry_required: true,
-            current_exe: Some("/opt/tools/cua-driver-0.76.3-linux-x64".to_owned()),
-        };
-
-        let matching = kwin_capture_probe_from(&input(
-            KwinSetting::On,
-            KwinEntryState::Current(entry_path.into()),
-        ))
-        .unwrap();
-        assert_eq!(matching.status, Status::Ok);
-        assert!(matching.message.contains("matches this executable"));
-        assert_eq!(matching.data.as_ref().unwrap()["entry_state"], "current");
-
-        let stale = kwin_capture_probe_from(&input(
-            KwinSetting::On,
-            KwinEntryState::Other(entry_path.into()),
-        ))
-        .unwrap();
-        assert_eq!(stale.status, Status::Warn);
-        assert!(stale.message.contains("names another executable"));
-        let stale_detail = stale.detail.as_deref().unwrap_or("");
-        assert!(
-            stale_detail.contains("cua-driver-0.76.3-linux-x64"),
-            "{stale_detail}"
-        );
-        assert!(stale_detail.contains("KWin 6.6.7"), "{stale_detail}");
-        assert!(
-            stale_detail.contains("`cua-driver kwin-capture status`"),
-            "{stale_detail}"
-        );
-        assert!(
-            stale_detail.contains("rerun `cua-driver kwin-capture on` with this binary"),
-            "{stale_detail}"
-        );
-        assert_eq!(stale.data.as_ref().unwrap()["entry_state"], "other");
-
-        let missing =
-            kwin_capture_probe_from(&input(KwinSetting::On, KwinEntryState::Missing)).unwrap();
-        assert_eq!(missing.status, Status::Warn);
-        assert!(missing.message.contains("no desktop entry"));
-        let missing_detail = missing.detail.as_deref().unwrap_or("");
-        assert!(
-            missing_detail.contains("`cua-driver kwin-capture on` with this binary"),
-            "{missing_detail}"
-        );
-
-        let ungranted = kwin_capture_probe_from(&input(
-            KwinSetting::OverridePortalDeny,
-            KwinEntryState::Ungranted(entry_path.into()),
-        ))
-        .unwrap();
-        assert_eq!(ungranted.status, Status::Warn);
-        assert!(ungranted.message.starts_with("on (override-portal-deny)"));
-        assert!(ungranted
-            .message
-            .contains("doesn't grant window management and ScreenShot2"));
-
-        // Off with no desktop entry is the default and stays ok on native Wayland,
-        // and is omitted on non-opted-in XWayland.
-        let off_native =
-            kwin_capture_probe_from(&input(KwinSetting::Off, KwinEntryState::Missing)).unwrap();
-        assert_eq!(off_native.status, Status::Ok);
-        assert_eq!(off_native.message, "off");
-
-        let mut off_xwayland = input(KwinSetting::Off, KwinEntryState::Missing);
-        off_xwayland.native_wayland = false;
-        assert!(kwin_capture_probe_from(&off_xwayland).is_none());
-
-        // A stale desktop entry on disk still warns on XWayland even when the switch is off.
-        let mut stale_xwayland = input(KwinSetting::Off, KwinEntryState::Other(entry_path.into()));
-        stale_xwayland.native_wayland = false;
-        let stale_xwayland_probe = kwin_capture_probe_from(&stale_xwayland).unwrap();
-        assert_eq!(stale_xwayland_probe.status, Status::Warn);
-        assert!(stale_xwayland_probe
-            .message
-            .contains("names another executable"));
-    }
-
-    #[test]
-    fn kwin_capture_probe_avoids_false_warning_on_kwin_6_8_and_reports_portal_deny() {
-        let entry_path = "/home/u/.local/share/applications/ai.cua.driver.desktop";
-        for entry in [
-            KwinEntryState::Missing,
-            KwinEntryState::Other(entry_path.into()),
-            KwinEntryState::Ungranted(entry_path.into()),
-            KwinEntryState::Current(entry_path.into()),
-        ] {
-            let probe = kwin_capture_probe_from(&KwinCaptureProbeInput {
-                native_wayland: true,
-                setting: KwinSetting::On,
-                kept_off: false,
-                entry: entry.clone(),
-                kwin_version: Some("6.8.2".to_owned()),
-                desktop_entry_required: false,
-                current_exe: None,
-            })
-            .unwrap();
-            assert_eq!(probe.status, Status::Ok, "{entry:?}: {probe:?}");
-            assert_eq!(
-                probe.data.as_ref().unwrap()["desktop_entry_required"],
-                false
-            );
-        }
-
-        // Portal screenshot Deny still warns on every KWin release, and mentions a stale entry
-        // when the desktop entry is required.
-        let denied = kwin_capture_probe_from(&KwinCaptureProbeInput {
-            native_wayland: true,
-            setting: KwinSetting::On,
-            kept_off: true,
-            entry: KwinEntryState::Other(entry_path.into()),
-            kwin_version: Some("6.6.7".to_owned()),
-            desktop_entry_required: true,
-            current_exe: None,
-        })
-        .unwrap();
-        assert_eq!(denied.status, Status::Warn);
-        let detail = denied.detail.as_deref().unwrap_or("");
-        assert!(detail.contains("--override-portal-deny"), "{detail}");
-        assert!(detail.contains("names another executable"), "{detail}");
     }
 
     #[test]

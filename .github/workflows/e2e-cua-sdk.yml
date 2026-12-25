@@ -45,7 +45,6 @@ on:
       - "libs/cua-driver/rust/Cargo.toml"
       - "libs/cua-driver/rust/Skills/**"
       - "libs/cua-driver/rust/include/**"
-      - "libs/cua-driver/wayland-helper/**"
       - "tests/e2e/cua-sdk/**"
       # The browse-the-web scenario's MCP client session.
       - "tests/e2e/browse/**"

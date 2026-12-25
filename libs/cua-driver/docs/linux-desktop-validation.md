@@ -8,8 +8,8 @@ explicitly provisions the corresponding environment.
 
 | Environment | Required evidence | Current status | Preflight |
 | --- | --- | --- | --- |
-| GNOME/Mutter | WinRects geometry and activation, portal/libei input, portal recording, and shared renderer apps | Native GTK behavior, capture, and desktop scope are accepted; shared renderers and portal video remain open | Wayland user session, enabled WinRects helper, and portal grant |
-| KDE/KWin | KWin-specific activation and portal behavior | Plasma 6 session startup, GTK AT-SPI discovery, and portal interfaces were observed; no behavioral matrix is accepted | Plasma/KWin 6 Wayland session; Plasma 5.27 is rejected |
+| GNOME/Mutter | Portal/libei input and portal screenshots at desktop scope, exact refusals for window capture and window-targeted foreground input, portal recording, and shared renderer apps | Not yet validated on the portal and standard-protocol backends | Wayland user session and portal grant |
+| KDE/KWin | The same as GNOME | Plasma 6 session startup, GTK AT-SPI discovery, and portal interfaces were observed; no behavioral matrix is accepted | Plasma/KWin 6 Wayland session; Plasma 5.27 is rejected |
 | Real Xorg | MPX/uinput behavior that Xvfb cannot provide | Not yet validated | Non-Wayland Xorg session with `/dev/uinput` access |
 | DRM/EGL renderer | Representative WebKitGTK/Tauri accessibility tree | Not available on the hosted Sway or representative desktop hosts used so far | A real `/dev/dri/renderD128`; software-only headless rendering is rejected |
 

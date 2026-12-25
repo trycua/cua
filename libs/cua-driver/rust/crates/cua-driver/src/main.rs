@@ -721,12 +721,6 @@ fn dispatch() -> i32 {
         cli::Command::Autostart { subcommand } => {
             autostart::run_autostart_cmd(&subcommand);
         }
-        cli::Command::KwinCapture {
-            subcommand,
-            override_portal_deny,
-        } => {
-            cli::run_kwin_capture_cmd(&subcommand, override_portal_deny);
-        }
         cli::Command::Skills { subcommand, flags } => {
             skills::run(&subcommand, &flags);
         }

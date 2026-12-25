@@ -213,19 +213,7 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
                 "delivery_mode": "foreground"
             }),
         );
-        if niri_session() {
-            // The click landed on the empty desktop, so no window has
-            // keyboard focus. niri reports that and types nothing, where
-            // other compositors accept text that reaches no one.
-            assert!(
-                typed.is_error()
-                    && typed
-                        .text()
-                        .starts_with("foreground_unavailable: no niri window has keyboard focus"),
-                "type_text on the empty niri desktop did not refuse exactly: {}",
-                typed.text()
-            );
-        } else if std::env::var_os("CUA_INJECT_SOCKET").is_some() {
+        if std::env::var_os("CUA_INJECT_SOCKET").is_some() {
             // cua-compositor types only into a window the driver brought to
             // the front, and this session brought none, so it refuses.
             assert!(
@@ -1589,17 +1577,6 @@ fn recorded_turn_screenshot(driver: &McpDriver, tool: &str, min_matches: usize) 
 fn call_ok(driver: &mut McpDriver, tool: &str, arguments: serde_json::Value) {
     let response = driver.call(tool, arguments);
     assert!(!response.is_error(), "{tool} failed: {}", response.text());
-}
-
-fn niri_session() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        platform_linux::wayland::is_wayland() && platform_linux::wayland::niri::is_session()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
 }
 
 fn settle(milliseconds: u64) {

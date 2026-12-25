@@ -5,11 +5,10 @@
 //!
 //! Some platforms can deliver input only as whole gestures (a click, a drag,
 //! a key press, a scroll of N wheel clicks), not as the separate pointer and
-//! key edges an interactive batch carries. Hyprland is one: its input goes
-//! through the cua-driver tools (virtual pointer and keyboard for the desktop,
-//! the cua-hyprland-plugin seats for background window input), each of which
-//! takes a complete gesture. [`GestureFolder`] is the shared, platform-neutral
-//! translation, so every such adapter folds a batch the same way:
+//! key edges an interactive batch carries. Wayland input through the
+//! cua-driver tools is one: each tool takes a complete gesture.
+//! [`GestureFolder`] is the shared, platform-neutral translation, so every
+//! such adapter folds a batch the same way:
 //!
 //! - pointer down then up within [`CLICK_SLOP_PX`] is a click at the down
 //!   point; further apart it is a drag from the down point to the up point;

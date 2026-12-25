@@ -221,9 +221,8 @@ Limits, stated rather than papered over:
 | X11 / XWayland client, XFCE or any EWMH WM | yes (second master pointer); refuses `target_occluded` / `point_outside_window` before sending anything |
 | X11, `click {button:"none", scope:"desktop", x, y, dwell_ms}` | warps the user's REAL pointer with XTEST (desktop screenshot pixels), waits and returns the same observation; the way to see a GTK3 tooltip |
 | X11 tooltips in the background | **not shown for GTK3**: the second pointer's enter/leave/motion reach the app (`query-tooltip` fires, hover styles and hover-only controls react) but GTK3 displays a tooltip only for the user's own pointer. The reply says `[code hover_tooltip_not_shown]`; repeat as `click {button:"none", scope:"desktop", x, y, dwell_ms}` to read it (moves the user's pointer for `dwell_ms`; explicit user authorization applies). Qt and others not verified |
-| Hyprland with the Cua plugin | yes (agent seat), unchanged |
 | XWayland clients under a compositor | not verified: XWayland masters are driven by the compositor, so `XIWarpPointer` on an added master may not move; treat as `hover_unavailable` unless the reply says `hover_delivered` |
-| Other Wayland compositors (GNOME, KDE, niri, sway) | no per-window hover without moving the compositor's pointer: the reply has `hover_delivered:false`, `code:"hover_unavailable"`; only the drawn agent cursor moved |
+| Native Wayland windows | no per-window hover without moving the compositor's pointer: the reply has `hover_delivered:false`, `code:"hover_unavailable"`; only the drawn agent cursor moved |
 | Chromium/Electron, Qt, an app holding a pointer grab (open menu) | not verified yet; read the reply's `popups`/`region_changed_pct` and fall back to [page hover](BROWSER.md) for web content |
 
 ## Native application menus
@@ -242,10 +241,9 @@ in the application's language.
 
 On Wayland, a process can register several accessibility trees. For example,
 Ardia exposes window controls through AccessKit and page content through
-Chromium. Keep the exact `window_id` from `list_windows` with the PID and
-refresh both after changing KWin capture. With capture enabled, matching
-multiple trees to a KWin window requires an unambiguous caption match. If
-that match is ambiguous, avoid acting until a fresh read identifies the window.
+Chromium. Keep the exact `window_id` from `list_windows` with the PID. If a
+read cannot tell which tree belongs to that window, avoid acting until a fresh
+read identifies it.
 
 ## AT-SPI needs the session bus (headless / containers / `runuser`)
 
@@ -318,55 +316,53 @@ genuine background limitation, and `foreground` is the documented escalation.)
 
 Set `CUA_DRIVER_RS_ENABLE_WAYLAND=1` to enable native Wayland support. It
 must be in the daemon's own environment: an export in an interactive shell
-does not reach a daemon that a user service started. The driver selects a
-backend from compositor capabilities:
+does not reach a daemon that a user service started. The driver has no
+compositor-specific adapters. It uses three backends:
 
-- Sway and other wlroots compositors use foreign-toplevel discovery,
-  wlr-screencopy, virtual pointer, and virtual keyboard protocols.
-- Hyprland has separate discovery and capture adapters. Its optional plugin
-  defaults to discovery-only; the opt-in input v3 source candidate has the
-  qualification and validation limits below. Do not inherit Sway coverage.
-- GNOME/Mutter uses the bundled WinRects Shell helper for target geometry,
-  activation and window capture, plus portal/libei for foreground raw input.
-  Window capture needs helper API 9 or newer; with an older helper loaded,
-  `get_window_state` returns the tree and `surface_identity_unproven`, whose
-  reason names the API the helper reports, if any. Ask the user to re-run the Cua Driver
-  installer and log in again; `get_desktop_state` still works meanwhile.
-- KDE/KWin uses AT-SPI and portal facilities where available. Where the
-  operator has enabled it, it also gets exact window geometry, stacking,
-  capture of a covered window, and `bring_to_front`; otherwise window capture
-  returns `surface_identity_unproven`. For a minimized window the native capture
-  adapter returns `screenshot_error.code:"window_minimized"`. Read the control
-  value from the tree or restore the window for a fresh image. Raw input at a window runs only in the
-  foreground, with the optional Cua KWin helper's input gate (protocol 2)
-  loaded: the input then reaches that window or nothing, and a call whose
-  input was held back because focus left the window fails with
-  `input_interrupted`. Without the gate it refuses with
-  `foreground_unavailable`.
-- The optional `cua-compositor` is a separate nested session enabled
-  explicitly for controlled automation. GNOME and KDE never switch into it.
+- **Standard protocols.** Windows come from `ext-foreign-toplevel-list` or wlr
+  foreign-toplevel, one window's own pixels from `ext-image-copy-capture`,
+  whole displays from wlr or ext screencopy, and foreground input from the wlr
+  virtual pointer and `zwp_virtual_keyboard`. Sway and other wlroots
+  compositors offer most of these.
+- **Desktop portal.** Where the compositor offers no virtual pointer or
+  screencopy (GNOME, KDE), pointer and keyboard input goes through the
+  RemoteDesktop portal and libei, and `get_desktop_state` through the
+  Screenshot portal. The user grants each once. Portal input follows the focus
+  and cannot name a window, so use desktop scope with it.
+- **`cua-compositor`.** An optional nested session for controlled automation,
+  enabled explicitly. No desktop session ever switches into it.
+
+What the compositor does not offer refuses before any input or capture:
+
+- Window capture needs `ext-image-copy-capture` with per-window sources.
+  Without it `get_window_state` returns the tree and
+  `surface_identity_unproven`. The driver never returns a crop of the screen
+  as a window image; use `get_desktop_state`.
+- Foreground keyboard input at a window needs wlr foreign-toplevel activation.
+  GNOME and KDE do not offer it, so `bring_to_front` and foreground input at a
+  window refuse there with `foreground_unavailable`. Use AT-SPI actions, or
+  desktop-scope input after the user has put the window in front.
+- Standard Wayland does not report where a window is. A foreground click, drag
+  or element scroll that needs the pointer inside a window refuses with
+  `window_position_unproven`, unless the window covers the only output or is an
+  XWayland one. Use an element action, or take the coordinates from
+  `get_desktop_state` and act at desktop scope.
 
 **Desktop `type_text` gives the exact text or a refusal.** A refused text sends
 no key at all and returns `code: "foreground_unavailable"`, `effect: "none"` and
-a detail ending in `nothing was typed`, on libei, niri, wtype and Hyprland alike.
+a detail ending in `nothing was typed`, on every backend.
 Enter such text with `set_value`, or `clipboard_write` and then `press_key({key:"v",modifiers:["ctrl"]})`.
 
-- On libei, keys follow the active layout and the lock keys. KWin 6.8 and Mutter
-  report them over libei. When nothing has been reported yet, the driver taps
-  Shift once before its first text, because KWin 6.8 reports only changes. Earlier
-  KWin is asked over D-Bus (`org.kde.keyboard`, through `gdbus`) and
-  `org_kde_kwin_keystate` version 5, which reports the lock keys and whether a
-  modifier key is held.
-- KWin 6.3 to 6.5 offers `org_kde_kwin_keystate` only to a program whose desktop
-  entry lists it in `X-KDE-Wayland-Interfaces`. Without that, or on KWin before
-  6.3, whose version doesn't report modifier keys, typing keys is refused, since
-  a held Shift would change digits as well as letters. A keymap with several
-  layouts is refused when the active one can't be read.
+- On libei, keys follow the active layout and the lock keys, as the compositor
+  reports them over libei (KWin 6.8 or later, and Mutter). When nothing has been
+  reported yet, the driver taps Shift once before its first text, because KWin
+  6.8 reports only changes. Before KWin 6.8 there is no such report, so text
+  with line breaks and text for an X11 app are refused.
 - Also refused: a character the active layout has only behind Ctrl, Alt or Super
   or on a key apps drop, while a modifier key is held or latched, and any control
   character except a line feed, carriage return or tab. A carriage return and
   line feed pair is one press of Return.
-- On KWin 6.8, a line with no line break goes through `ei_text`, which types
+- On KWin, a line with no line break goes through `ei_text`, which types
   characters the layout lacks, unless an X11 app has or may have focus: X11 apps
   lose those characters, so that text goes as keys or is refused. A compositor
   with `ei_text` and no keyboard types a line only when no X11 app may have
@@ -379,7 +375,7 @@ Enter such text with `set_value`, or `clipboard_write` and then `press_key({key:
 
 Sway recording works through the wlroots recorder path and is exercised by the
 canonical harness runner. Compositors that expose no wlr-screencopy protocol,
-including KDE/KWin, record through the xdg-desktop-portal ScreenCast: the
+including GNOME and KDE, record through the xdg-desktop-portal ScreenCast: the
 first `start_recording` with `record_video:true` opens the desktop's screen
 share dialog, the granted monitor is remembered through a restore token, and
 frames are encoded with ffmpeg. That route exists only in builds with the
@@ -389,8 +385,7 @@ PipeWire client library (`libpipewire-0.3-0` on Debian and Ubuntu), which the
 driver loads only when that recording starts; without it, that recording
 reports the missing library and every other tool works. Portal-backed GNOME
 recording is still an evidence gap. Capture and recording availability
-therefore depend on the compositor, installed helpers, build features, and
-portal grant.
+therefore depend on the compositor, build features, and portal grant.
 
 Standard Wayland has no general client protocol for raw input to an arbitrary
 occluded surface. Background AX actions can still deliver through AT-SPI, and
@@ -399,186 +394,21 @@ control. Other focus-bound background pointer and keyboard shapes return an
 exact `background_unavailable` result. They do not report success after a
 silent drop.
 
-Outside an explicitly enabled, qualified compositor-owned background route,
-raw Wayland input requires explicitly authorized `delivery_mode:"foreground"`.
-The driver activates the selected target through a verified compositor adapter
-before dispatch. If
-the compositor has no target-addressable activation or input backend, the call
-refuses before sending input. Reconstructing coordinates alone does not make
+Outside the nested `cua-compositor`, raw Wayland input requires explicitly
+authorized `delivery_mode:"foreground"`. The driver activates the selected
+target and confirms it has the focus before dispatch. If the compositor offers
+no protocol for that, the call refuses before sending input. Reconstructing coordinates alone does not make
 raw background PX possible on a standard compositor.
 
-### GNOME/Mutter
+### GNOME shell prompts
 
-- **Supported Shell versions.** The WinRects helper supports GNOME Shell 45
-  to 49. On GNOME Shell 50 or newer, keep it disabled. If an older copy is
-  still active, leave disabling it to the user or trusted host before any
-  helper diagnostics.
-- **Shell attestation.** The driver uses the WinRects helper only when its
-  bus owner also owns `org.gnome.Shell` and runs a root-owned `gnome-shell`
-  image that no other user can write.
-- **Helper API and window capture.** Standard window screenshots use the
-  helper's `CaptureWindow` on API 9 or later, which captures the window's own
-  content even when another window covers it. With an older helper, the
-  window image is a crop of the Shell stage and shows whatever covers the
-  window. Shell loads a new helper version only at the next login, so query
-  the running helper's version, not the files on disk:
-  `gdbus call --session --dest org.cua.WinRects --object-path /org/cua/WinRects --method org.cua.WinRects.GetVersion`.
-- **Window scope.** AT-SPI publishes one tree per process and can omit a
-  window the Shell has mapped. Element tokens, pixel hit-tests and element
-  bounds are bound to one exact Shell window only when the driver proves
-  which AT-SPI top-level belongs to it, by geometry correlation or because the
-  helper lists that window as the process's only window. Otherwise
-  `get_window_state` marks the tree `degraded`
-  (`accessibility_window_identity_unproven`) and omits element tokens. Treat
-  any returned element frames as unverified. Using a token invalidated by
-  that read returns `stale_element_token`. A token that
-  still resolves but whose window membership cannot be proved refuses with
-  `window_scope_unproven` before any input, and a background pixel click
-  returns `background_unavailable`. Read that exact window again after its
-  other windows (often a menu or popover) close, or use an authorized
-  foreground pixel click. Without the helper, an application with one AT-SPI
-  top-level can still use the window handle from the AT-SPI window list for
-  semantic reads and actions.
-- **Shell prompts.** Polkit authentication and keyring prompts are drawn by
-  the Shell, not by an application window, so the helper's window list does
-  not include them. While one is open, its input grab blocks ordinary pointer
-  and keyboard delivery to application windows; it does not prove that an
-  AT-SPI action had no effect. When full-display capture is authorized, find
-  the prompt with `get_desktop_state` (pass `screenshot_out_file` to write the
-  PNG to disk). Leave the prompt to the user or trusted host under the
-  [permission-prompt rule](SKILL.md#rules).
-
-### Hyprland input v3 source candidate
-
-[PR #3572](https://github.com/trycua/cua/pull/3572) records dated, exact-source
-validation results for the experimental opt-in input v3 candidate. Acceptance
-requires the unchanged complete Linux canonical runner on native Hyprland and
-separate bounded qualified-app proof. The default plugin build remains
-discovery-only.
-The candidate source reports Driver `0.23.2`; published Driver `0.23.2` does not
-include these branch changes. Switching Driver channels does not install or
-enable the plugin. Build and loading require the exact Hyprland ABI and compiler
-toolchain; v3 uses `CUA_HYPRLAND_INPUT=ON`, separate from the historical
-`CUA_HYPRLAND_TEST_INPUT` experiment.
-
-Driver admits each action through its normal shared permission, resource, and
-lifecycle policy. There is no additional Omarchy approval panel or external
-signer. The plugin accepts the trusted desktop account over same-user local
-sockets; this does not sandbox native code running as that user. Application
-qualification is a compatibility check, not authorization.
-
-Background input reaches any native Wayland app that binds the agent seats
-(GTK 3 and 4 and Qt 6 apps do). Before each action, Driver checks that the
-compositor reports the target as a native Wayland window of that process;
-XWayland windows refuse with `client_xwayland`. The plugin refuses an app that
-never bound the agent seat with `client_not_bound`: Chromium and Electron bind
-only the user's seat, so use the browser tools for their pages. Qt 6 apps take
-background clicks, scrolls and drags, but refuse keys
-(`client_drops_background_keys`): Qt sends keys only to the window the user has
-active.
-
-An app you have checked yourself can skip that quirk refusal. List its absolute
-executable path, one per line (`#` starts a comment), in
-`$XDG_CONFIG_HOME/cua-driver/hyprland-apps.txt` (`~/.config/cua-driver/` by
-default). Driver matches each entry, symlinks resolved, against the target's
-`/proc/<pid>/exe`. A dispatch admitted this way carries `admission: "user"` and
-says the user qualified the app, not Cua. The list lifts only quirk refusals:
-XWayland, `client_not_bound` (Chromium, Electron) and the plugin's own checks
-still refuse.
-
-The plugin separately binds the exact live native surface and checks geometry,
-desktop availability, and primary-client and other-lane conflicts. Each
-background lane publishes a private canonical `evdev`/`pc105`/`us` keymap, so
-user options such as Caps Lock remapped to Ctrl or Super do not alter agent key
-semantics. A physical keymap transition cancels existing authority; use a fresh
-action afterward. Multiple agent layout groups, Unicode, IME input, arbitrary
-held-key streams, and modified pointer gestures remain outside this scope.
-Chromium, Electron, and XWayland raw background input are outside this scope.
-AT-SPI routes retain their separate behavior.
-
-Two compositor seats, `Cua-Agent` and `Cua-Agent-2`, persist across configuration
-disable/re-enable. Each connection claims one lane, and each admitted action
-requires a fresh target binding. Plugin replacement requires a desktop restart;
-do not treat historical experiment reload workarounds as a supported lifecycle.
-Refusals never authorize a hidden foreground fallback, display wake, or session
-unlock. A dispatch acknowledgement is `effect:"unverifiable"`; verify the
-application effect from fresh state. Do not replay canceled, partial, or unknown
-actions.
-
-The candidate also adds an explicitly requested foreground route, advertised
-by the plugin as `foreground_target:true`. It binds the exact native top-level
-surface on the compositor thread and intentionally changes primary focus and,
-for pointer actions, cursor position. It does not restore the previous focus or
-cursor. The canonical
-native harness covers defined GTK3, Electron, and Tauri foreground cases. It refuses
-held physical input, grabs, constraints, drag-and-drop, ambiguous primary seat
-bindings, and non-neutral keyboard modifiers. Background refusal never selects
-this route automatically. Driver expands bounded ASCII text under the exact
-US keymap; Unicode and IME remain outside its raw-input scope. Foreground
-pointer-only actions are layout-independent. Foreground keyboard actions leave
-the user's Num Lock and Caps Lock untouched. They work with Num Lock on and with
-keymap options that leave every typing and modifier key unchanged, such as
-`compose:caps`. They refuse before any input under Caps Lock
-(`foreground_keyboard_caps_lock`), for a keypad key that Num Lock changes
-(`foreground_keyboard_numlock_keypad`), and for a different layout or remapped
-key (`foreground_unsupported_layout`). Ask the user to turn Caps Lock off, or
-use the equivalent non-keypad key, instead of retrying the same call.
-
-The retained bounded app evidence at source
-`f180e8828b8f31cc153e3c44eaa89a9c13c5bc68` includes instrumented Calc/Inkscape
-proof on both seats and an uninstrumented smoke. The plugin tree and
-uninstrumented module hash are unchanged at
-`1133a06e4f205cf80188a7ac9e41102f37611fea`. The proof covers recorded actions
-and observation intervals, not every application operation or release package.
-Portable tests and historical experiments do not replace complete native
-harness acceptance. Compatible release artifacts and final image
-packaging and lifecycle validation require separate evidence. Physical Omarchy
-parity requires separate acceptance; it is not a gate for publishing a validated
-image.
-
-### niri
-
-niri 25.08 or later is recognised when `NIRI_SOCKET` and `WAYLAND_DISPLAY`
-belong to the same niri process; window ids are niri's own. niri has no
-RemoteDesktop or libei, so input is foreground only and the libei/portal
-recovery refuses. Refusals carry `foreground_unavailable` and a `suggestion`
-that names the remedy.
-
-- Floating windows get window capture, cropped from the output, and
-  window-coordinate pointer input from niri's floating geometry. A point under
-  another floating window refuses, because niri reports no stacking order.
-- Tiled windows, niri's default layout, refuse window capture and
-  window-coordinate pointer input: niri does not report where they are.
-  `get_window_state` still returns their accessibility tree, and element
-  actions work. For pixels, call `get_desktop_state` and act at desktop scope
-  (no `pid` or `window_id`), or float the window.
-- Desktop-scope pointer input takes pixels of the single output, as
-  `get_desktop_state` shows it, and refuses points past the output edge.
-  niri does not report where tiled windows are or every scroll of its view,
-  so the driver does not prove a screenshot is still current: take a new one
-  after anything that may have moved the layout.
-- Window-coordinate pointer input and window capture first wait, at most
-  five reads 30 ms apart, for two consecutive reads that agree on the
-  window's place, and refuse a window that keeps moving. They then check it
-  again before every press, wheel tick or motion, along with exact keyboard
-  focus for pointer input. A move away and back between two reads, or an
-  animation still drawing the window elsewhere, is not detected.
-- The driver does not check whether the session is locked. At a lock screen
-  niri reports no focused window, so keyboard and window-coordinate pointer
-  input refuse; desktop-scope pointer input and capture are not refused.
-- `coordinate_frame:"desktop"` with a window target refuses.
-- Foreground actions activate the target, act, and give focus back to the
-  window that had it. `click` with `button:"right"` and `set_value` leave the target focused,
-  as on Sway: giving focus back would close the menu they opened. Text and keys
-  use niri's own keymap, and focus is checked before every key.
-- `list_windows` gives tiled windows 0x0 bounds, and a tiled window reads
-  `is_on_screen:true` only while it is the active window of a shown workspace.
-  With a floating window active, visible tiled windows read `false`, so do not
-  filter niri windows on `is_on_screen`.
-- With more than one output, window capture, `get_desktop_state`,
-  window-coordinate pointer input, and desktop-scope input refuse.
-- A floating window that moves between the coordinate translation and the
-  input refuses the input; take a new screenshot and retry.
+Polkit authentication and keyring prompts are drawn by GNOME Shell, not by an
+application window, so `list_windows` does not include them. While one is open,
+its input grab blocks ordinary pointer and keyboard delivery to application
+windows; it does not prove that an AT-SPI action had no effect. When
+full-display capture is authorized, find the prompt with `get_desktop_state`
+(pass `screenshot_out_file` to write the PNG to disk). Leave the prompt to the
+user or trusted host under the [permission-prompt rule](SKILL.md#rules).
 
 ## Quick triage
 
@@ -629,14 +459,13 @@ ask the user.
 
 ## What to expect
 
-| Environment             | Proven baseline                                                                                                                | Main limits                                                                                                                                                                                                    |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| X11/Openbox             | AT-SPI trees and actions, foreground pointer and keyboard input, window and desktop capture, and video                         | Raw background delivery remains toolkit-specific; unsupported shapes refuse                                                                                                                                    |
-| Sway/wlroots            | AT-SPI, native discovery, full-display and cropped-window screencopy, foreground input, semantic background actions, and video | Raw background pointer and keyboard input remains focus-bound                                                                                                                                                  |
-| Hyprland/Omarchy        | Experimental source candidate with separate discovery-foundation and bounded two-seat app evidence                             | Default plugin is discovery-only; raw background v3 qualification is limited to the exact native Calc/Inkscape packages and a private agent US keymap; user Caps-to-Ctrl/Super remaps do not alter agent semantics; complete native harness and release acceptance are separate gates |
-| GNOME/Mutter            | AT-SPI, WinRects geometry and activation, capture, and portal/libei foreground input                                           | Requires the helper and portal grant; portal video parity remains open                                                                                                                                         |
-| KDE/KWin                | AT-SPI and generic discovery where exposed; where the operator enabled it, exact window geometry, capture and `bring_to_front` | Raw input at a window runs only in the foreground with the KWin helper's input gate loaded, else refuses with `foreground_unavailable`; otherwise window capture returns `surface_identity_unproven`; video needs a `portal-capture` build and a portal monitor grant                     |
-| Nested `cua-compositor` | Versioned direct per-surface input, native GTK 31/31, capture/scope 5/5, and partial Electron coverage                         | The complete shared matrix remains experimental; do not infer standard-Wayland support                                                                                                                         |
+| Environment | Expect | Main limits |
+| --- | --- | --- |
+| X11/Openbox | AT-SPI trees and actions, foreground pointer and keyboard input, window and desktop capture, and video | Raw background delivery remains toolkit-specific; unsupported shapes refuse |
+| Sway and other wlroots compositors | AT-SPI, native discovery, full-display capture, foreground input, semantic background actions, and video | Raw background pointer and keyboard input remains focus-bound; window capture needs a release with `ext-image-copy-capture` window sources |
+| niri, Hyprland | AT-SPI and whichever standard protocols the release offers | No driver adapter for either: window positions, layouts and seats of their own are not read. Not tested since the driver moved to standard protocols |
+| GNOME/Mutter, KDE/KWin | AT-SPI, and desktop-scope capture and input through the portal once granted | No window capture, `bring_to_front` or foreground input at a window; video needs a `portal-capture` build and a portal monitor grant |
+| Nested `cua-compositor` | Versioned direct per-surface input and capture | Experimental; do not infer standard-Wayland support |
 
 See [WORKFLOW.md](WORKFLOW.md) for exact targeting and verification and `RECORDING.md` for session
 recording.

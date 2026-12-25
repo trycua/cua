@@ -6,8 +6,8 @@
 //! Portal/libei pointer input takes logical desktop coordinates on both, while
 //! their screenshots can be physical pixels. On a scaled output those two
 //! frames differ, so a coordinate read off the screenshot lands in the wrong
-//! place. This reads the layout into the [`DesktopFrame`] Hyprland and niri
-//! publish, so capture and input share one frame, whatever the layout's origin.
+//! place. This reads the layout into a [`DesktopFrame`], so capture and input
+//! share one frame, whatever the layout's origin.
 
 use anyhow::Context as _;
 use wayland_client::{
@@ -20,7 +20,6 @@ use wayland_protocols::xdg::xdg_output::zv1::client::{
 };
 
 use super::frame::{DesktopFrame, FrameOutput};
-use crate::routes::Backend;
 
 /// One output's logical rectangle plus its current mode, as announced.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -44,13 +43,6 @@ pub(crate) enum Compositor {
 }
 
 impl Compositor {
-    fn backend(self) -> Backend {
-        match self {
-            Self::KWin => Backend::KWin,
-            Self::Mutter => Backend::Gnome,
-        }
-    }
-
     pub(crate) fn name(self) -> &'static str {
         match self {
             Compositor::KWin => "KWin",
@@ -208,11 +200,6 @@ fn announces_kwin(interface: &str) -> bool {
 /// pixel (0, 0) at its top-left layout point, and the largest output scale,
 /// which is the scale a whole-desktop capture is rendered at.
 fn frame_of(compositor: Compositor, outputs: &[OutputRect]) -> anyhow::Result<DesktopFrame> {
-    anyhow::ensure!(
-        !outputs.is_empty(),
-        "{} announced no output layout",
-        compositor.name()
-    );
     let frame_outputs = outputs
         .iter()
         .map(|output| {
@@ -236,7 +223,7 @@ fn frame_of(compositor: Compositor, outputs: &[OutputRect]) -> anyhow::Result<De
             }
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    compositor.backend().desktop_frame(frame_outputs)
+    DesktopFrame::spanning(compositor.name(), frame_outputs)
 }
 
 /// Physical pixels per logical pixel. Compared by area, so a rotated output
@@ -315,14 +302,12 @@ impl DistortedCapture {
 /// The desktop frame and what its capture gets wrong (KWin only).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DesktopLayout {
-    pub backend: Backend,
-    pub composite: bool,
     pub frame: DesktopFrame,
     pub distorted: Option<DistortedCapture>,
 }
 
 /// `major.minor` and the full version from KWin's support report.
-pub(crate) fn reported_version(support: &str) -> Option<((u32, u32), String)> {
+fn reported_version(support: &str) -> Option<((u32, u32), String)> {
     let (_, rest) = support.split_once("KWin version: ")?;
     let end = rest
         .find(|c: char| !c.is_ascii_digit() && c != '.')
@@ -331,6 +316,27 @@ pub(crate) fn reported_version(support: &str) -> Option<((u32, u32), String)> {
     let mut parts = version.split('.').map(str::parse::<u32>);
     let release = (parts.next()?.ok()?, parts.next()?.ok()?);
     Some((release, version.to_owned()))
+}
+
+/// KWin's own support report, which names its version. No permission needed.
+fn support_information() -> Option<String> {
+    crate::session_bus::run(async {
+        let call = async {
+            let reply = zbus::Connection::session()
+                .await?
+                .call_method(
+                    Some("org.kde.KWin"),
+                    "/KWin",
+                    Some("org.kde.KWin"),
+                    "supportInformation",
+                    &(),
+                )
+                .await?;
+            anyhow::Ok(reply.body().deserialize::<String>()?)
+        };
+        tokio::time::timeout(super::portal::PROBE_TIMEOUT, call).await?
+    })
+    .ok()
 }
 
 fn distorted_capture(
@@ -368,28 +374,17 @@ pub(crate) fn desktop_layout() -> anyhow::Result<Option<DesktopLayout>> {
         return Ok(None);
     };
     let distorted = match compositor {
-        Compositor::KWin => distorted_capture(&outputs, super::kwin_helper::support_information),
+        Compositor::KWin => distorted_capture(&outputs, support_information),
         Compositor::Mutter => None,
     };
     Ok(Some(DesktopLayout {
-        backend: compositor.backend(),
-        composite: false,
         frame: frame_of(compositor, &outputs)?,
         distorted,
     }))
 }
 
-/// The largest output scale of a KWin or Mutter desktop, which KWin also runs
-/// XWayland at.
-pub(crate) fn largest_scale() -> anyhow::Result<Option<f64>> {
-    let Some((compositor, outputs)) = query()? else {
-        return Ok(None);
-    };
-    Ok(Some(frame_of(compositor, &outputs)?.scale))
-}
-
 /// The frame plus the monitor list `get_desktop_state` reports, both from one
-/// read of the layout, in the shape the Hyprland and niri adapters publish.
+/// read of the layout.
 pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, serde_json::Value)>> {
     let Some((compositor, outputs)) = query()? else {
         return Ok(None);
@@ -608,10 +603,9 @@ mod tests {
         }
     }
 
-    // gdbus prints the report as a tuple with escaped newlines.
     fn support(version: &str) -> Option<String> {
         Some(format!(
-            "('KWin Support Information:\\n\\nVersion\\n=======\\nKWin version: {version}\\nQt Version: 6.8.2\\n',)"
+            "KWin Support Information:\n\nVersion\n=======\nKWin version: {version}\nQt Version: 6.8.2\n"
         ))
     }
 

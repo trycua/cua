@@ -96,8 +96,6 @@ pub enum ActionTransport {
     LinuxLibei,
     LinuxWaylandVirtualPointer,
     LinuxCuaCompositorInject,
-    LinuxHyprlandIsolatedInput,
-    LinuxHyprlandForegroundInput,
     LinuxX11ConfigureWindow,
     BrowserCdpInputMouse,
 }
@@ -134,8 +132,6 @@ impl ActionTransport {
         Self::LinuxLibei,
         Self::LinuxWaylandVirtualPointer,
         Self::LinuxCuaCompositorInject,
-        Self::LinuxHyprlandIsolatedInput,
-        Self::LinuxHyprlandForegroundInput,
         Self::LinuxX11ConfigureWindow,
         Self::BrowserCdpInputMouse,
     ];
@@ -159,8 +155,7 @@ impl ActionTransport {
             Self::MacosCgEventPid
             | Self::WindowsPostMessage
             | Self::LinuxPty
-            | Self::LinuxXSendEvent
-            | Self::LinuxHyprlandIsolatedInput => ActionRoute::SyntheticEvents,
+            | Self::LinuxXSendEvent => ActionRoute::SyntheticEvents,
             Self::MacosCgEventHid
             | Self::WindowsTargetedInjection
             | Self::WindowsSendInput
@@ -170,7 +165,6 @@ impl ActionTransport {
             | Self::LinuxX11MpxUinput
             | Self::LinuxLibei
             | Self::LinuxWaylandVirtualPointer
-            | Self::LinuxHyprlandForegroundInput
             | Self::LinuxCuaCompositorInject => ActionRoute::GlobalInput,
             Self::WindowsSetWindowPos | Self::LinuxX11ConfigureWindow | Self::MacosAppleEvent => {
                 ActionRoute::SystemApi
@@ -1070,8 +1064,6 @@ fn transport_name(transport: ActionTransport) -> &'static str {
         ActionTransport::LinuxLibei => "linux_libei",
         ActionTransport::LinuxWaylandVirtualPointer => "linux_wayland_virtual_pointer",
         ActionTransport::LinuxCuaCompositorInject => "linux_cua_compositor_inject",
-        ActionTransport::LinuxHyprlandIsolatedInput => "linux_hyprland_isolated_input",
-        ActionTransport::LinuxHyprlandForegroundInput => "linux_hyprland_foreground_input",
         ActionTransport::LinuxX11ConfigureWindow => "linux_x11_configure_window",
         ActionTransport::BrowserCdpInputMouse => "browser_cdp_input_mouse",
     }
@@ -1239,26 +1231,6 @@ mod tests {
         assert!(routes.contains(&ActionRoute::GlobalInput));
         assert!(routes.contains(&ActionRoute::SystemApi));
         assert!(routes.contains(&ActionRoute::TrustedInput));
-    }
-
-    #[test]
-    fn hyprland_foreground_does_not_claim_isolated_background_delivery() {
-        let record = ActionExecutionRecord::builder(
-            ActionEffect::Unverifiable,
-            ActionTransport::LinuxHyprlandForegroundInput,
-            RequestedDelivery::Foreground,
-        )
-        .actual_delivery(ActualDelivery::Foreground)
-        .build()
-        .unwrap();
-        assert_eq!(
-            record.stable_projection().unwrap().route,
-            ActionRoute::GlobalInput
-        );
-        assert_eq!(
-            ActionTransport::LinuxHyprlandIsolatedInput.route(),
-            ActionRoute::SyntheticEvents
-        );
     }
 
     #[test]

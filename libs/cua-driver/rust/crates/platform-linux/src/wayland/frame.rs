@@ -3,24 +3,12 @@
 
 //! Logical output geometry shared by desktop capture, window rebasing and input.
 
-use crate::routes::Backend;
-use anyhow::{bail, Context, Result};
+use anyhow::{ensure, Context, Result};
 
 const MAX_LOGICAL_PIXELS: u64 = 64 * 1024 * 1024;
 
 pub(super) fn valid_dimensions(width: u32, height: u32) -> bool {
     width > 0 && height > 0 && u64::from(width) * u64::from(height) <= MAX_LOGICAL_PIXELS
-}
-
-/// One compositor snapshot of everything a desktop-scope action needs: the
-/// desktop frame (screenshot coordinates) and the virtual-pointer layout.
-/// `pointer` is `None` for compositors whose input uses layout coordinates
-/// directly (such as KWin and Mutter over libei) rather than a virtual-pointer
-/// extent.
-#[derive(Clone, Debug)]
-pub struct DesktopSnapshot {
-    pub frame: DesktopFrame,
-    pub pointer: Option<(i32, i32, u32, u32)>,
 }
 
 /// One output's logical rectangle in compositor layout coordinates.
@@ -57,7 +45,7 @@ impl DesktopFrame {
         (self.x.saturating_add(x), self.y.saturating_add(y))
     }
 
-    pub fn from_layout(&self, x: i32, y: i32) -> (i32, i32) {
+    pub fn to_local(&self, x: i32, y: i32) -> (i32, i32) {
         (x.saturating_sub(self.x), y.saturating_sub(self.y))
     }
 
@@ -80,16 +68,17 @@ impl DesktopFrame {
     /// geometry (the compositor did not report one) has nothing to move.
     pub fn rebase_windows(&self, windows: &mut [crate::x11::WindowInfo]) {
         for window in windows.iter_mut().filter(|w| w.width > 0 && w.height > 0) {
-            (window.x, window.y) = self.from_layout(window.x, window.y);
+            (window.x, window.y) = self.to_local(window.x, window.y);
         }
     }
 }
 
-impl Backend {
-    pub(super) fn desktop_frame(self, outputs: Vec<FrameOutput>) -> Result<DesktopFrame> {
+impl DesktopFrame {
+    /// The frame spanning `compositor`'s `outputs`.
+    pub(super) fn spanning(compositor: &str, outputs: Vec<FrameOutput>) -> Result<Self> {
         let first = outputs
             .first()
-            .with_context(|| format!("{self:?} has no enabled output"))?;
+            .with_context(|| format!("{compositor} announced no output layout"))?;
         let (mut x, mut y) = (first.x, first.y);
         let (mut right, mut bottom) = (i64::MIN, i64::MIN);
         let mut scale = first.scale;
@@ -102,14 +91,11 @@ impl Backend {
         }
         let width = u32::try_from(right - i64::from(x))?;
         let height = u32::try_from(bottom - i64::from(y))?;
-        let valid = match self {
-            Self::Umbriel => (1..=32_768).contains(&width) && (1..=32_768).contains(&height),
-            _ => valid_dimensions(width, height),
-        };
-        if !valid {
-            bail!("{self:?} outputs span {width}x{height} logical pixels, too large for one desktop frame");
-        }
-        Ok(DesktopFrame {
+        ensure!(
+            valid_dimensions(width, height),
+            "{compositor} outputs span {width}x{height} logical pixels, too large for one desktop frame"
+        );
+        Ok(Self {
             x,
             y,
             width,
@@ -118,19 +104,13 @@ impl Backend {
             outputs,
         })
     }
-}
-
-impl DesktopFrame {
-    pub(super) fn bounds(&self) -> (i32, i32, u32, u32) {
-        (self.x, self.y, self.width, self.height)
-    }
 
     pub(super) fn screen_report(self) -> (Self, serde_json::Value) {
         let monitors = self
             .outputs
             .iter()
             .map(|output| {
-                let (frame_x, frame_y) = self.from_layout(output.x, output.y);
+                let (frame_x, frame_y) = self.to_local(output.x, output.y);
                 serde_json::json!({
                     "name": output.name, "width": output.width, "height": output.height,
                     "scale": output.scale, "powered": true,
@@ -139,42 +119,5 @@ impl DesktopFrame {
             })
             .collect();
         (self, serde_json::Value::Array(monitors))
-    }
-
-    /// Place each output's capture at its logical rectangle inside the frame. A
-    /// scaled output's capture is resized to its logical size, which must be a
-    /// uniform scaling of the captured image.
-    pub(super) fn compose(
-        &self,
-        mut capture: impl FnMut(&FrameOutput) -> Result<image::RgbaImage>,
-    ) -> Result<image::RgbaImage> {
-        let mut canvas = image::RgbaImage::new(self.width, self.height);
-        for output in &self.outputs {
-            let mut image = capture(output)?;
-            if (image.width(), image.height()) != (output.width, output.height) {
-                let scale_x = f64::from(image.width()) / f64::from(output.width);
-                let scale_y = f64::from(image.height()) / f64::from(output.height);
-                if (scale_x - scale_y).abs() > 0.01 {
-                    bail!(
-                        "output {} captured at {}x{}, which does not scale uniformly to its {}x{} \
-                     logical size",
-                        output.name,
-                        image.width(),
-                        image.height(),
-                        output.width,
-                        output.height
-                    );
-                }
-                image = image::imageops::resize(
-                    &image,
-                    output.width,
-                    output.height,
-                    image::imageops::FilterType::Lanczos3,
-                );
-            }
-            let (left, top) = self.from_layout(output.x, output.y);
-            image::imageops::replace(&mut canvas, &image, i64::from(left), i64::from(top));
-        }
-        Ok(canvas)
     }
 }

@@ -425,9 +425,6 @@ type ElementBoundsFnBox =
     Box<dyn Fn(i64, &Value, bool) -> Option<(u64, Option<(f64, f64)>)> + Send + Sync>;
 static ELEMENT_BOUNDS_FN: OnceLock<ElementBoundsFnBox> = OnceLock::new();
 
-type PixelPointFnBox =
-    Box<dyn Fn(&Value, Option<u64>, Option<i64>, f64, f64) -> Option<(f64, f64)> + Send + Sync>;
-
 /// Resolve the same retained target as input dispatch. Metadata-only evidence
 /// never queries geometry, and a missing point still identifies the window.
 pub fn recorded_element<S: crate::snapshot_store::SnapshotPayload>(
@@ -708,7 +705,6 @@ pub enum StopBy<'a> {
 /// Persistent recording session state owned by one tool registry.
 pub struct RecordingSession {
     inner: Mutex<RecordingInner>,
-    pixel_point_fn: OnceLock<PixelPointFnBox>,
 }
 
 struct RecordingInner {
@@ -815,7 +811,6 @@ pub struct RecordingState {
 impl RecordingSession {
     pub fn new() -> Self {
         Self {
-            pixel_point_fn: OnceLock::new(),
             inner: Mutex::new(RecordingInner {
                 generation: 0,
                 recorder: Recorder::Idle { last_video: None },
@@ -823,18 +818,6 @@ impl RecordingSession {
                 last_error: None,
             }),
         }
-    }
-
-    /// Install this registry's mapper from tool pixels to recording pixels.
-    /// Register once during runtime assembly; absent mappers preserve coordinates.
-    pub fn set_pixel_point_fn(
-        &self,
-        f: impl Fn(&Value, Option<u64>, Option<i64>, f64, f64) -> Option<(f64, f64)>
-            + Send
-            + Sync
-            + 'static,
-    ) {
-        let _ = self.pixel_point_fn.set(Box::new(f));
     }
 
     /// Enable recording at `output_dir`, optionally with video capture.
@@ -1117,14 +1100,8 @@ impl RecordingSession {
         let window_id = element
             .map(|(window, _)| window)
             .or_else(|| args.opt_u64("window_id"));
-        let click_point = resolve_click_point(
-            tool_name,
-            &args,
-            element.and_then(|(_, point)| point),
-            window_id,
-            pid,
-            self.pixel_point_fn.get(),
-        );
+        let click_point =
+            resolve_click_point(tool_name, &args, element.and_then(|(_, point)| point));
         let mut before = if capture_visual_state {
             capture_turn(
                 window_id,
@@ -1322,19 +1299,13 @@ fn resolve_click_point(
     tool_name: &str,
     args: &Value,
     element_point: Option<(f64, f64)>,
-    window_id: Option<u64>,
-    pid: Option<i64>,
-    pixel_point_fn: Option<&PixelPointFnBox>,
 ) -> Option<(f64, f64)> {
     use crate::tool_args::ArgsExt;
     if !presses_button(tool_name, args) {
         return None;
     }
     match (args.opt_f64("x"), args.opt_f64("y")) {
-        (Some(x), Some(y)) => match pixel_point_fn {
-            Some(resolve) => resolve(args, window_id, pid, x, y),
-            None => Some((x, y)),
-        },
+        (Some(x), Some(y)) => Some((x, y)),
         _ => element_point,
     }
 }
@@ -1822,69 +1793,6 @@ mod tests {
             cursor: None,
             redactions: Redactions::default(),
         }
-    }
-
-    #[test]
-    fn pixel_mappers_follow_registry_lifetimes_and_concurrent_runtime_state() {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        use std::sync::Arc;
-
-        fn registry(ratio: &Arc<AtomicU32>) -> (crate::tool::ToolRegistry, tempfile::TempDir) {
-            let registry = crate::tool::ToolRegistry::new();
-            let output = tempfile::tempdir().unwrap();
-            {
-                let mut inner = registry.recording.inner.lock().unwrap();
-                inner.recorder = Recorder::Live(live_at(output.path()));
-            }
-            let ratio = Arc::downgrade(ratio);
-            registry.recording.set_pixel_point_fn(move |_, _, _, x, y| {
-                let ratio = f64::from(ratio.upgrade()?.load(Ordering::SeqCst));
-                Some((x * ratio, y * ratio))
-            });
-            (registry, output)
-        }
-
-        fn point(registry: &crate::tool::ToolRegistry) -> Option<(f64, f64)> {
-            // Suppress platform capture so this tests runtime mapping without
-            // depending on the process-wide screenshot and accessibility hooks.
-            registry
-                .recording
-                .begin_private_turn(
-                    "click",
-                    &serde_json::json!({"pid": 1, "window_id": 2, "x": 3, "y": 4}),
-                    now_ms(),
-                    RecordingCaller::default(),
-                )
-                .unwrap()
-                .click_point
-        }
-
-        let first_state = Arc::new(AtomicU32::new(2));
-        let (first, first_output) = registry(&first_state);
-        assert_eq!(point(&first), Some((6.0, 8.0)));
-        drop(first);
-        drop(first_state);
-        drop(first_output);
-
-        let replacement_state = Arc::new(AtomicU32::new(3));
-        let other_state = Arc::new(AtomicU32::new(5));
-        let (replacement, _replacement_output) = registry(&replacement_state);
-        let (other, _other_output) = registry(&other_state);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                assert_eq!(point(&replacement), Some((9.0, 12.0)));
-                replacement_state.store(7, Ordering::SeqCst);
-                assert_eq!(point(&replacement), Some((21.0, 28.0)));
-            });
-            scope.spawn(|| {
-                assert_eq!(point(&other), Some((15.0, 20.0)));
-                other_state.store(11, Ordering::SeqCst);
-                assert_eq!(point(&other), Some((33.0, 44.0)));
-            });
-        });
-        drop(other);
-        drop(other_state);
-        assert_eq!(point(&replacement), Some((21.0, 28.0)));
     }
 
     fn semantic_click_fixture() -> Value {

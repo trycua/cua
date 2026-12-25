@@ -149,14 +149,9 @@ macOS:             scripts/ci/macos/run-rust-e2e.sh
 ```
 
 The hosted Sway, nested niri, and nested-compositor runners create controlled
-sessions. The niri lane covers floating-window and desktop-scope input only;
-tiled windows, overlapping floating windows, an open overview and more than one
-output are refused (see `libs/cua-driver/rust/Skills/cua-driver/LINUX.md`).
-Unit tests for bounded input workers and late-send refusal live in
-`platform-linux/src/input/action.rs` and `input/mod.rs`; niri pointer admission
-goes through the gate in `wayland/niri/gate.rs`. Window-coordinate niri input
-carries the window rectangle its point was translated against
-(`wayland::AimedPoint`) from the tool body to that gate.
+sessions. The niri lane exercises the standard Wayland protocols on a second
+compositor. Unit tests for bounded input workers and late-send refusal live in
+`platform-linux/src/input/action.rs` and `input/mod.rs`.
 GNOME, KDE, real Xorg, Windows, and macOS use an existing graphical login. The
 suites are often maintainer-triggered and retain typed case/results,
 screenshots, accessibility state, trajectories, logs, and video where the lane

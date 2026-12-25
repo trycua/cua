@@ -216,19 +216,14 @@ fn background_element_click_reveals_cursor_at_element_output_coordinates() {
     );
     call_ok(
         &mut driver,
-        "set_agent_cursor_motion",
-        serde_json::json!({"session": SESSION, "glide_duration_ms": 100, "idle_hide_ms": 0}),
-    );
-    call_ok(
-        &mut driver,
-        "set_agent_cursor_enabled",
-        serde_json::json!({"session": SESSION, "enabled": true}),
+        "set_agent_cursor",
+        serde_json::json!({"session": SESSION, "enabled": true, "motion": {"glide_duration_ms": 100, "idle_hide_ms": 0}}),
     );
     let neutral = (wx + ww / 2.0, wy + wh / 2.0);
     call_ok(
         &mut driver,
-        "move_cursor",
-        serde_json::json!({"session": SESSION, "x": neutral.0, "y": neutral.1}),
+        "click",
+        serde_json::json!({"button":"none", "session": SESSION, "x": neutral.0, "y": neutral.1}),
     );
     std::thread::sleep(Duration::from_millis(400));
 

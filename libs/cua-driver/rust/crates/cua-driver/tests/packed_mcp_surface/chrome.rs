@@ -40,7 +40,7 @@ fn check_jpeg(image: &Value, max_dim: u32) {
 }
 
 #[test]
-#[ignore = "isolated Linux X11 desktop with Google Chrome, Openbox and AT-SPI"]
+#[ignore = "isolated Linux X11 desktop with Google Chrome, Openbox, xmessage and AT-SPI"]
 fn chrome_streams_verified_tab_commands_across_native_turns() {
     let fixture = BrowserFixtureServer::start(
         r#"<!doctype html><head><title>Browser MCP test</title></head>
@@ -95,22 +95,135 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
     let pid = child.id();
     reaper.push(child);
 
-    let mut client =
-        Client::start(&["--direct", "--foreground", "--grant", "existing-profile"]).unwrap();
+    let mut client = Client::start(&[
+        "--direct",
+        "--allow-foreground",
+        "--grant",
+        "existing-profile",
+    ])
+    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(35);
     loop {
         let list = client.call("apps", json!({}));
         if text(&list).contains("Browser MCP test") && text(&list).contains(&pid.to_string()) {
+            assert!(text(&list).contains(r#""cdp":"available""#), "{list}");
             break;
         }
         assert!(Instant::now() < deadline, "Chrome window missing: {list}");
         std::thread::sleep(Duration::from_millis(100));
     }
+    let chrome = platform_linux::x11::list_windows(Some(pid))
+        .into_iter()
+        .find(|w| w.title.contains("Browser MCP test"))
+        .unwrap();
+    // Linux identifies Helium by executable name. The focus observer
+    // doubles as a visible Helium window without a DevTools endpoint.
+    let xmessage = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("xmessage"))
+        .find(|path| path.is_file())
+        .unwrap();
+    let helium = root.path().join("helium");
+    std::fs::copy(xmessage, &helium).unwrap();
+    let observer = spawn_in_job(
+        Command::new(helium)
+            .env("HOME", root.path())
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .args(["-name", "Helium", "Focus starts here"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .unwrap();
+    let helium_pid = observer.id();
+    reaper.push(observer);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let prior = loop {
+        if let Some(id) = platform_linux::x11::active_window().filter(|&id| id != chrome.xid) {
+            break id;
+        }
+        assert!(Instant::now() < deadline, "xmessage did not take focus");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let missing = client.call(
+        "browser",
+        json!({"app":"No such browser", "steps":[{"eval":"document.title='wrong target'"}]}),
+    );
+    assert_eq!(missing["result"]["isError"], true, "{missing}");
+    assert!(
+        all_text(&missing).contains("No visible supported browser"),
+        "{missing}"
+    );
+    assert_eq!(missing["result"]["_meta"]["ai.cua/live"]["attempted"], 0);
     let mut other = Client::start(&["--direct", "--foreground"]).unwrap();
-    let denied = other.call("browser", json!({}));
-    assert_eq!(denied["result"]["isError"], true, "{denied}");
-    assert!(!denied.to_string().contains("ws://"));
-    let first = client.call("browser", json!({}));
+    let list = other.call("apps", json!({}));
+    assert!(text(&list).contains(r#""cdp":"grant_required""#), "{list}");
+    assert!(!text(&list).contains(r#""cdp":"available""#), "{list}");
+    for args in [json!({}), json!({"pid":pid})] {
+        let denied = other.call("browser", args);
+        assert_eq!(denied["result"]["isError"], true, "{denied}");
+        assert!(
+            text(&denied).contains("--grant existing-profile"),
+            "{denied}"
+        );
+        assert!(!denied.to_string().contains("ws://"));
+        assert_eq!(platform_linux::x11::active_window(), Some(prior));
+    }
+    let selected = client.call(
+        "browser",
+        json!({"pid":pid,"steps":[{"eval":"document.title"}]}),
+    );
+    assert_eq!(selected["result"]["isError"], false, "{selected}");
+    assert!(
+        text(&selected).contains("1. eval: Browser MCP test"),
+        "{selected}"
+    );
+    assert!(text(&client.call("apps", json!({}))).contains(&format!("Selected: {pid}.")));
+    assert_eq!(platform_linux::x11::active_window(), Some(chrome.xid));
+    assert_eq!(
+        platform_linux::x11::focused_window_among(&[chrome.xid]),
+        Some(chrome.xid)
+    );
+    // Focus permission must not upgrade native or CDP input.
+    let blocked = client.call(
+        "browser",
+        json!({"steps":[{"cdp":"Input.insertText","params":{"text":"blocked"}}]}),
+    );
+    assert_eq!(
+        blocked["result"]["_meta"]["ai.cua/live"]["error"]["code"], "background_unavailable",
+        "{blocked}"
+    );
+    // The profile grant cannot enable remote debugging in Helium. Even
+    // an explicit selector must leave Chrome in front in this case.
+    let list = client.call("apps", json!({}));
+    assert!(
+        text(&list).contains(r#""cdp":"endpoint_required""#),
+        "{list}"
+    );
+    let manual = client.call(
+        "browser",
+        json!({"pid":helium_pid,"steps":[{"eval":"document.title"}]}),
+    );
+    assert_eq!(manual["result"]["isError"], true, "{manual}");
+    assert_eq!(manual["result"]["_meta"]["ai.cua/live"]["attempted"], 0);
+    assert!(
+        all_text(&manual).contains("helium://inspect/#remote-debugging"),
+        "{manual}"
+    );
+    assert_eq!(platform_linux::x11::active_window(), Some(chrome.xid));
+    drop(client);
+
+    let mut client = Client::start(&[
+        "--direct",
+        "--foreground",
+        "--grant",
+        "existing-profile",
+        "--image-format",
+        "jpeg",
+        "--image-quality",
+        "75",
+    ])
+    .unwrap();
+    let first = client.call("browser", json!({"app":chrome.app_name}));
     assert_eq!(first["result"]["isError"], false, "{first}");
     for expected in [
         "Tabs: *t1",
@@ -142,7 +255,7 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
         "{filtered}"
     );
     assert!(text(&filtered).contains("Choice 19") && !text(&filtered).contains("#editor"));
-    let same = client.call("browser", json!({}));
+    let same = client.call("browser", json!({"pid":pid}));
     assert!(text(&same).contains("no page changes"), "{same}");
     let evaluated = steps(
         &mut client,
@@ -164,14 +277,8 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
     );
     let apps = client.call("apps", json!({}));
     assert!(text(&apps).contains(r#""cdp":"attached""#) && text(&apps).contains(r#""windows":["#));
-    assert_eq!(
-        client.call("apps", json!({"select":pid,"focus":true}))["result"]["isError"],
-        false
-    );
-    let view = client.call(
-        "computer",
-        json!({"format":"jpeg","quality":65,"max_width":600,"image_only":true}),
-    );
+    assert!(text(&apps).contains(&format!("Selected: {pid}.")));
+    let view = client.call("computer", json!({"max_width":600,"image_only":true}));
     assert_eq!(view["result"]["isError"], false, "{}", text(&view));
     let image = view["result"]["content"]
         .as_array()
@@ -179,6 +286,16 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
         .last()
         .unwrap();
     check_jpeg(image, 600);
+    let replay = client.call(
+        "computer",
+        json!({"replay":true,"image_only":true,"max_width":600}),
+    );
+    assert_eq!(replay["result"]["isError"], false, "{}", all_text(&replay));
+    for block in replay["result"]["content"].as_array().unwrap() {
+        if block["type"] == "image" {
+            check_jpeg(block, 600);
+        }
+    }
 
     let middle = steps(
         &mut client,
@@ -219,18 +336,24 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
     let stale = client.call(
         "computer",
         json!({
-            "view":view["result"]["_meta"]["ai.cua/live"]["view"],
+            "view":replay["result"]["_meta"]["ai.cua/live"]["view"],
             "actions":[{"click":{"point":[0,0]}}]
         }),
     );
     assert_eq!(stale["result"]["isError"], true);
     assert_eq!(stale["result"]["_meta"]["ai.cua/live"]["attempted"], 0);
-    let pic = client.call(
-        "browser",
-        json!({"tab":"t1","image":true,"format":"jpeg","quality":70,"max_width":500}),
-    );
+    let pic = client.call("browser", json!({"tab":"t1","image":true,"max_width":500}));
     assert_eq!(pic["result"]["isError"], false, "{}", text(&pic));
     check_jpeg(&pic["result"]["content"][1], 500);
+    let png = client.call(
+        "browser",
+        json!({"image":true,"format":"png","max_width":500}),
+    );
+    assert_eq!(png["result"]["content"][1]["mimeType"], "image/png");
+    assert_eq!(
+        client.call("apps", json!({"select":pid,"focus":true}))["result"]["isError"],
+        false
+    );
 
     for (command, reason) in [
         (json!({"cdp":"Network.getCookies"}), "policy blocked"),

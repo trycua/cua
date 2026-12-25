@@ -222,3 +222,67 @@ def test_driver_release_restores_each_target_and_only_branches_save():
             assert f"'libs/cua-driver/{path}'" in restore["with"]["key"]
         assert save["with"]["key"] == "${{ steps.rust-cache.outputs.cache-primary-key }}"
         assert save["with"]["path"] == restore["with"]["path"] == "${{ env.DRIVER_RUST_CACHE_PATHS }}"
+
+
+@pytest.mark.parametrize("mode", ["warm", "cold", "missing", "failed", "interrupted", "previous"])
+def test_nightly_seed_is_only_used_on_a_miss_and_never_installed_partially(tmp_path, mode):
+    """Exercise the real lookup, including the source run and artifact requested."""
+    cache = tmp_path / "sccache"
+    if mode == "warm":
+        cache.mkdir()
+        (cache / "hit").write_text("cached")
+    elif mode != "cold":
+        cache.mkdir()
+    action = yaml.safe_load(ACTION.read_text())
+    restore = next(s for s in steps() if s.get("id") == "seed")
+    assert action["inputs"]["seed-workflow"]["default"] == ""
+    assert restore["if"] == "inputs.seed-workflow != ''" and restore["continue-on-error"]
+    assert restore["env"]["SEED"] == action["outputs"]["seed-name"]["value"] == "${{ steps.plan.outputs.prefix }}seed"
+    order = [s.get("id") or s.get("name") for s in steps()]
+    assert max(order.index("restore"), order.index("restore-save")) < order.index("seed") < order.index("Route rustc through sccache")
+
+    gh = tmp_path / "gh"
+    gh.write_text(r"""#!/bin/bash
+set -eu
+echo "$*" >> calls
+if [[ "$1" == api ]]; then
+    if [[ "$MODE" == failed ]]; then exit 1; fi
+    if [[ "$MODE" != missing ]]; then echo 123; fi
+    if [[ "$MODE" == previous ]]; then echo 122; fi
+    exit 0
+fi
+[[ "$1 $2" == 'run download' && "$8" == --dir ]]
+mkdir -p "$9/ab/cd"
+echo seed > "$9/ab/cd/object"
+if [[ "$MODE" == interrupted || ( "$MODE" == previous && "$3" == 123 ) ]]; then
+    touch "$9/partial"
+    exit 1
+fi
+""")
+    gh.chmod(0o755)
+    seed = "sccache-v2-Linux-X64-cua-e2e-images_seed"
+    env = dict(PATH=f"{tmp_path}:{os.environ['PATH']}", DIR=str(cache), SEED=seed, MODE=mode,
+               GITHUB_REPOSITORY="owner/repo", WORKFLOW="e2e-cua-sdk.yml", RUNNER_TEMP=str(tmp_path),
+               GITHUB_OUTPUT=str(tmp_path / "output"))
+    result = subprocess.run(["bash", "-ec", restore["run"]], env=env, cwd=tmp_path,
+                            capture_output=True, text=True, timeout=5)
+    assert result.returncode == (1 if mode == "failed" else 0), result.stderr
+    if mode == "warm":
+        assert (cache / "hit").read_text() == "cached"
+        assert not (tmp_path / "calls").exists()
+        return
+    calls = (tmp_path / "calls").read_text().splitlines()
+    assert calls[0].startswith("api repos/owner/repo/actions/workflows/e2e-cua-sdk.yml/runs?"
+                               "event=schedule&branch=main&status=completed&per_page=2 ")
+    if mode in ("cold", "interrupted", "previous"):
+        assert calls[1].startswith(f"run download 123 --repo owner/repo --name {seed} --dir ")
+    else:
+        assert len(calls) == 1
+    assert not list(tmp_path.glob("seed.*"))
+    if mode in ("cold", "previous"):
+        expected = "122" if mode == "previous" else "123"
+        assert (tmp_path / "output").read_text() == f"run={expected}\n"
+        assert (cache / "ab/cd/object").read_text() == "seed\n"
+        assert not (cache / "partial").exists()
+    else:
+        assert not list(cache.iterdir()) and not (tmp_path / "output").exists()

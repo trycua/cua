@@ -23,7 +23,7 @@ use crate::{
 struct Probe {
     def: ToolDef,
     calls: Arc<Mutex<Vec<Value>>>,
-    pacings: Arc<Mutex<Vec<(String, crate::step_pacing::StepPacing)>>>,
+    pacings: Arc<Mutex<Vec<(String, crate::pacing::StepPacing)>>>,
 }
 
 #[async_trait]
@@ -37,7 +37,7 @@ impl Tool for Probe {
         self.pacings
             .lock()
             .unwrap()
-            .push((self.def.name.clone(), crate::step_pacing::current()));
+            .push((self.def.name.clone(), crate::pacing::current()));
         if let Some(message) = args["fail_message"].as_str() {
             let result = ToolResult::error(message.to_owned());
             return match args.get("fail_structured") {
@@ -51,9 +51,9 @@ impl Tool for Probe {
             ToolResult::text("set_value done").with_structured(json!({
                 "effect":"unverifiable", "committed":"unproven", "value":"private text"
             }))
-        } else if self.def.name == "move_cursor" {
+        } else if self.def.name == "click" && args["button"] == "none" {
             // Its producers attach their own record; nothing guesses one.
-            ToolResult::text("move_cursor done").with_action_record(
+            ToolResult::text("hover done").with_action_record(
                 crate::action_record::ActionExecutionRecord::cursor_move(
                     crate::action_record::ActionTransport::AgentCursorOverlay,
                     &args,
@@ -68,19 +68,19 @@ impl Tool for Probe {
 struct Harness {
     registry: Arc<ToolRegistry>,
     calls: std::collections::HashMap<&'static str, Arc<Mutex<Vec<Value>>>>,
-    pacings: Arc<Mutex<Vec<(String, crate::step_pacing::StepPacing)>>>,
+    pacings: Arc<Mutex<Vec<(String, crate::pacing::StepPacing)>>>,
 }
 
 impl Harness {
     fn new() -> Self {
         let mut registry = ToolRegistry::new();
         let mut calls = std::collections::HashMap::new();
-        let pacings: Arc<Mutex<Vec<(String, crate::step_pacing::StepPacing)>>> = Arc::default();
-        for name in super::BATCHABLE_TOOLS.iter().copied().chain([
-            "get_window_state",
-            "zoom",
-            "invoke_menu",
-        ]) {
+        let pacings: Arc<Mutex<Vec<(String, crate::pacing::StepPacing)>>> = Arc::default();
+        for name in super::BATCHABLE_TOOLS
+            .iter()
+            .copied()
+            .chain(["get_window_state", "invoke_menu"])
+        {
             let log = Arc::new(Mutex::new(Vec::new()));
             calls.insert(name, log.clone());
             registry.register(Box::new(Probe {
@@ -113,14 +113,14 @@ impl Harness {
                             "amount": {"type": "integer", "minimum": 1, "maximum": 50},
                             "x": {"type": "number"},
                             "y": {"type": "number"},
-                            "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                            "button": crate::tool_schema::click_button_schema(),
                             "target": {"type": "object"},
                             "full_output": {"type": "boolean"},
                             "max_elements": {"type": "integer", "minimum": 1}
                         },
                         "additionalProperties": false
                     }),
-                    read_only: matches!(name, "get_window_state" | "zoom"),
+                    read_only: name == "get_window_state",
                     destructive: false,
                     idempotent: false,
                     open_world: false,
@@ -204,7 +204,7 @@ fn text(result: &ToolResult) -> String {
 
 #[tokio::test]
 async fn every_step_but_the_last_is_paced_as_a_batched_step() {
-    use crate::step_pacing::StepPacing::{Batched, Single};
+    use crate::pacing::StepPacing::{Batched, Single};
     // Each batch that types uses its own pid: text input admission is a
     // process-wide per-pid lock, so parallel tests sharing one pid refuse
     // each other with `input_busy`.
@@ -265,7 +265,7 @@ async fn live_receipts_survive_dispatch_without_changing_the_step_report() {
 
 #[tokio::test]
 async fn an_observer_survives_one_step_batches_without_changing_the_wire_call() {
-    use crate::step_pacing::StepPacing::{Batched, Single};
+    use crate::pacing::StepPacing::{Batched, Single};
     let harness = Harness::new();
     let args = json!({"steps":[{"press_key":{"pid":43,"window_id":7}}]});
     crate::window_observation::with_observer(async {
@@ -769,14 +769,14 @@ async fn a_typed_window_target_step_ignores_the_batch_window() {
         .run(json!({
             "pid": 4090,
             "window_id": 7,
-            "steps": [{"tool": "hotkey", "args": {
+            "steps": [{"tool": "press_key", "args": {
                 "target": {"kind": "window", "pid": 4090, "window_id": 7},
-                "keys": ["ctrl", "s"],
+                "key": "s", "modifiers": ["ctrl"],
             }}],
         }))
         .await;
     assert_ne!(result.is_error, Some(true), "{}", text(&result));
-    let call = harness.last("hotkey");
+    let call = harness.last("press_key");
     assert_eq!(call["pid"], 4090);
     assert_eq!(call["window_id"], 7);
     assert_eq!(call["scope"], "window");
@@ -789,9 +789,9 @@ async fn a_typed_window_target_step_after_a_token_step_runs() {
         .run(json!({
             "steps": [
                 {"tool": "click", "args": {"element_token": "s00000001:3"}},
-                {"tool": "hotkey", "args": {
+                {"tool": "press_key", "args": {
                     "target": {"kind": "window", "pid": 4091, "window_id": 8},
-                    "keys": ["ctrl", "s"],
+                    "key": "s", "modifiers": ["ctrl"],
                 }},
             ],
             "observe": {},
@@ -799,7 +799,7 @@ async fn a_typed_window_target_step_after_a_token_step_runs() {
         .await;
     assert_ne!(result.is_error, Some(true), "{}", text(&result));
     assert_eq!(harness.hits("click"), 1);
-    let call = harness.last("hotkey");
+    let call = harness.last("press_key");
     assert_eq!(call["pid"], 4091);
     assert_eq!(call["window_id"], 8);
     // The end read looks at the window the last step targeted.
@@ -820,7 +820,7 @@ async fn a_typed_target_step_refuses_a_window_or_element_selector() {
         let harness = Harness::new();
         let mut args = json!({
             "target": {"kind": "window", "pid": 4090, "window_id": 7},
-            "keys": ["ctrl", "s"],
+            "key": "s", "modifiers": ["ctrl"],
         });
         for (key, value) in selector.as_object().unwrap() {
             args[key] = value.clone();
@@ -831,7 +831,7 @@ async fn a_typed_target_step_refuses_a_window_or_element_selector() {
                 "window_id": 7,
                 "steps": [
                     {"tool": "click", "args": {"x": 1, "y": 1}},
-                    {"tool": "hotkey", "args": args},
+                    {"tool": "press_key", "args": args},
                 ],
             }))
             .await;
@@ -842,7 +842,7 @@ async fn a_typed_target_step_refuses_a_window_or_element_selector() {
             text(&result)
         );
         assert_eq!(harness.hits("click"), 0, "{selector}");
-        assert_eq!(harness.hits("hotkey"), 0, "{selector}");
+        assert_eq!(harness.hits("press_key"), 0, "{selector}");
     }
 }
 
@@ -968,13 +968,13 @@ async fn a_flat_step_means_the_same_as_the_nested_form() {
     let flat = Harness::new();
     let nested_result = nested
         .run(json!({"steps": [
-            {"tool": "hotkey", "args": {"pid": 42, "keys": ["cmd", "s"]}},
+            {"tool": "press_key", "args": {"pid": 42, "key": "s", "modifiers": ["cmd"]}},
             {"tool": "press_key", "args": {"pid": 42, "key": "return"}, "timeout_ms": 500},
         ]}))
         .await;
     let flat_result = flat
         .run(json!({"steps": [
-            {"tool": "hotkey", "pid": 42, "keys": ["cmd", "s"]},
+            {"tool": "press_key", "pid": 42, "key": "s", "modifiers": ["cmd"]},
             {"tool": "press_key", "pid": 42, "key": "return", "timeout_ms": 500},
         ]}))
         .await;
@@ -991,7 +991,7 @@ async fn a_flat_step_means_the_same_as_the_nested_form() {
         object.retain(|key, _| !key.starts_with('_'));
         args
     };
-    assert_eq!(args_of(&flat, "hotkey"), args_of(&nested, "hotkey"));
+    assert_eq!(args_of(&flat, "press_key"), args_of(&nested, "press_key"));
     assert_eq!(args_of(&flat, "press_key"), args_of(&nested, "press_key"));
 }
 

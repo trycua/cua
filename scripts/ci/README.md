@@ -268,8 +268,14 @@ least 40 cells. The Electron job also covers the Windows WebView2 route and
 the checks independent of the action host. Filtered diagnostics and quick
 runs use one shared job and cannot issue a canonical certification.
 
-The Linux and Windows desktop jobs share the existing `cua-driver-e2e-shared`
-Rust cache per OS. Native, capture, installer and fast-link jobs only restore it.
+Desktop tests use `cua-driver-e2e-shared` per OS. Windows release builds read
+`cua-driver-e2e-browser`, the family seeded by the standalone browser build.
+Windows native splits WPF and the cursor and menu cases from WebView2 and
+WinUI3. Each shard builds its own fixtures and the Electron sentinel.
+On same-repository PRs, the hosted Windows desktop driver build, live smoke
+and native docs jobs can reuse one default-feature fast executable for the
+exact merge commit. The desktop job still packages its own run-bound bundle.
+Forks, merge groups, dispatches and release builds never import this artifact.
 A dispatch against a different reviewed SHA may restore the cache but cannot
 save it. Exact-ref branch dispatches save only in that branch's GitHub cache
 scope. Windows RDP parity replays cannot save a cache. The Electron fixture
@@ -496,8 +502,8 @@ On Linux, Windows and macOS, two jobs build the release driver and selected
 debug test binaries in parallel. The test job uses one Cargo test invocation
 with `--no-run`. The Linux GTK lane also runs the SDK checks in a full desktop
 run. Filtered shared-only Windows checks build in the shared job without an
-upload. Windows runs WPF and WinUI3 separately from WebView2, and installer
-regression checks in parallel with update and migration checks. Each hosted Mac
+upload. Windows pairs WinUI3 with WebView2 and runs WPF separately. Installer
+regression checks run in parallel with update and migration checks. Each hosted Mac
 stages and signs its own install, seeds permissions and checks the daemon SHA.
 The Tauri shard builds its packaged custom-protocol fixture.
 

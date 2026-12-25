@@ -29,7 +29,61 @@
 //! looks again on each call, so a daemon that asked before the desktop
 //! session was up still adopts the bus once it is.
 
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
+use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
+
+/// AT-SPI event streams, portal sessions and input gates outlive individual
+/// calls (and sometimes the runtime of an SDK client). Drive their connections
+/// on one lazy executor, also available to standalone synchronous callers.
+pub(crate) fn runtime() -> &'static Runtime {
+    static BUS: LazyLock<Runtime> = LazyLock::new(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("cua-session-bus")
+            .enable_all()
+            .build()
+            .expect("start Linux session bus worker")
+    });
+    &BUS
+}
+
+/// One-shot calls borrow the caller's scheduler. A single-threaded Tokio
+/// host cannot yield its worker to block_in_place, so only that case needs a
+/// scoped thread. Do not retain the caller's handle or connection.
+pub(crate) fn run<T: Send>(
+    work: impl std::future::Future<Output = anyhow::Result<T>> + Send,
+) -> anyhow::Result<T> {
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match Handle::try_current() {
+                Ok(host) if host.runtime_flavor() == RuntimeFlavor::MultiThread => {
+                    tokio::task::block_in_place(|| host.block_on(work))
+                }
+                Ok(_) => std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| runtime().block_on(work))
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("D-Bus worker panicked"))?
+                }),
+                Err(_) => runtime().block_on(work),
+            }
+        }));
+    result.map_err(|_| anyhow::anyhow!("D-Bus call panicked"))?
+}
+
+/// Check a well-known bus name without starting the service or requesting
+/// consent. Keep the connection local to the caller's runtime.
+pub(crate) fn has_owner(name: &str, budget: std::time::Duration) -> anyhow::Result<bool> {
+    run(async {
+        tokio::time::timeout(budget, async {
+            let connection = zbus::Connection::session().await?;
+            let dbus = zbus::fdo::DBusProxy::new(&connection).await?;
+            Ok(dbus.name_has_owner(name.try_into()?).await?)
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("{name} availability probe timed out"))?
+    })
+}
 
 /// Held while the address is discovered and exported.
 static ADOPT: Mutex<()> = Mutex::new(());
@@ -166,6 +220,29 @@ fn is_session_process(comm: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn one_shot_calls_borrow_the_host_scheduler() {
+        let id = Handle::current().id();
+        tokio::spawn(async move {
+            assert_eq!(
+                run(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    Ok(Handle::current().id())
+                })
+                .unwrap(),
+                id
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_single_threaded_host_can_call_the_bus_without_nesting_runtimes() {
+        let host = Handle::current().id();
+        assert_ne!(run(async { Ok(Handle::current().id()) }).unwrap(), host);
+    }
 
     #[test]
     fn matches_session_leaders_with_comm_truncation() {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -12,6 +13,22 @@ import { LINUX_WINDOW_ICON, windowIconPath } from "../src/icon";
 const require = createRequire(import.meta.url);
 const config = require("../electron-builder.config.cjs");
 const { normalizeModes } = require("../packaging/linux-permissions.cjs");
+const { FUSE_SENTINEL } = require("../packaging/fuses.cjs") as { FUSE_SENTINEL: Buffer };
+const { PIN_MAGIC, PIN_SLOT_SIZE, PIN_VERSION, assertReleaseElectronFuses, readLinuxBundlePin, stampLinuxBundlePin, unsealedPinSlot } =
+  require("../packaging/linux-bundle-pin.cjs") as {
+    PIN_MAGIC: Buffer;
+    PIN_SLOT_SIZE: number;
+    PIN_VERSION: number;
+    assertReleaseElectronFuses: (filePath: string, chunkSize?: number) => void;
+    readLinuxBundlePin: (buf: Buffer) => {
+      appExe: { len: bigint; sha256: string };
+      appAsar: { len: bigint; sha256: string };
+      ffiLib: { len: bigint; sha256: string };
+      nodeRt: { len: bigint; sha256: string };
+    } | null;
+    stampLinuxBundlePin: (appOutDir: string, executableName: string, options?: { checkFuses?: boolean }) => unknown;
+    unsealedPinSlot: () => Buffer;
+  };
 
 const repo = path.join(import.meta.dirname, "../../..");
 const readJson = (file: string) => JSON.parse(readFileSync(path.join(repo, file), "utf8"));
@@ -87,6 +104,32 @@ describe("the Linux install tree", () => {
   afterEach(() => dirs.splice(0).forEach((d) => rmSync(d, { recursive: true, force: true })));
   const mode = (p: string) => statSync(p).mode & 0o7777;
 
+  /** A synthetic Electron binary carrying either stock (pre-fuse) or flipped release fuse bytes. */
+  function fakeElectronExe(states: string, pad = 4): Buffer {
+    return Buffer.concat([
+      Buffer.from("\x7fELF"),
+      Buffer.alloc(pad, 0x90),
+      FUSE_SENTINEL,
+      Buffer.from([1, states.length]),
+      Buffer.from(states),
+      Buffer.from("tail"),
+    ]);
+  }
+  const STOCK_FUSE_STATES = "10110001";
+  const RELEASE_FUSE_STATES = "01001100";
+
+  /** A packager stub whose `doAddElectronFuses` flips `cua-spaces-app` to release fuse bytes. */
+  function linuxPackager(flip?: (ctx: { appOutDir: string }) => Promise<void> | void) {
+    return {
+      appInfo: { productFilename: "Cua Spaces" },
+      doAddElectronFuses:
+        flip ??
+        (async (ctx: { appOutDir: string }) => {
+          writeFileSync(path.join(ctx.appOutDir, "cua-spaces-app"), fakeElectronExe(RELEASE_FUSE_STATES));
+        }),
+    };
+  }
+
   /** An unpacked app as a build machine with umask 002 leaves it. */
   function groupWritableApp(): string {
     const root = mkdtempSync(path.join(tmpdir(), "cua-linux-unpacked-"));
@@ -96,13 +139,20 @@ describe("the Linux install tree", () => {
     const files = {
       "cua-spaces-app": 0o775,
       "resources.pak": 0o664,
+      "resources/app.asar": 0o664,
       "resources/native/cua": 0o775,
       "resources/native/libcua_spaces_ffi.so": 0o664,
       "resources/native/cua_node_runtime.node": 0o664,
       "resources/native/cua-spacesd-linux-x86_64": 0o775,
     };
     for (const [f, m] of Object.entries(files)) {
-      writeFileSync(path.join(root, f), "x");
+      const content =
+        f === "resources/native/cua"
+          ? Buffer.concat([Buffer.from("\x7fELF"), unsealedPinSlot(), Buffer.from("tail")])
+          : f === "cua-spaces-app"
+            ? fakeElectronExe(RELEASE_FUSE_STATES)
+            : Buffer.from("x");
+      writeFileSync(path.join(root, f), content);
       chmodSync(path.join(root, f), m);
     }
     for (const d of [root, path.join(root, "resources"), native]) chmodSync(d, 0o775);
@@ -139,10 +189,116 @@ describe("the Linux install tree", () => {
 
   it("is fixed by afterPack before the deb and the AppImage are made", async () => {
     const root = groupWritableApp();
-    await config.afterPack({ electronPlatformName: "linux", arch: 1, appOutDir: root, packager: { appInfo: { productFilename: "Cua Spaces" } } });
+    writeFileSync(path.join(root, "cua-spaces-app"), fakeElectronExe(STOCK_FUSE_STATES));
+    chmodSync(path.join(root, "cua-spaces-app"), 0o775);
+    await config.afterPack({ electronPlatformName: "linux", arch: 1, appOutDir: root, packager: linuxPackager() });
     expect(mode(path.join(root, "resources/native"))).toBe(0o755);
     expect(mode(path.join(root, "resources/native/cua"))).toBe(0o755);
     expect(mode(path.join(root, "resources/native/cua-spacesd-linux-x86_64"))).toBe(0o755);
+    expect(readLinuxBundlePin(readFileSync(path.join(root, "resources/native/cua")))).not.toBeNull();
+  });
+
+  it("flips Electron fuses before stamping the Linux Keyvault bundle pin into cua", async () => {
+    const root = groupWritableApp();
+    const cua = path.join(root, "resources/native/cua");
+    expect(readLinuxBundlePin(readFileSync(cua))).toBeNull();
+    const sha = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
+    const postFuseExe = fakeElectronExe(RELEASE_FUSE_STATES, 12);
+    writeFileSync(path.join(root, "cua-spaces-app"), fakeElectronExe(STOCK_FUSE_STATES, 12));
+    writeFileSync(path.join(root, "resources/app.asar"), "asar-payload");
+    writeFileSync(path.join(root, "resources/native/libcua_spaces_ffi.so"), "ffi-payload");
+    writeFileSync(path.join(root, "resources/native/cua_node_runtime.node"), "rt-payload");
+
+    const packager = linuxPackager(async (ctx) => {
+      writeFileSync(path.join(ctx.appOutDir, "cua-spaces-app"), postFuseExe);
+    });
+    await config.afterPack({ electronPlatformName: "linux", arch: 1, appOutDir: root, packager });
+
+    expect(readLinuxBundlePin(readFileSync(cua))).toEqual({
+      appExe: { len: BigInt(postFuseExe.length), sha256: sha(postFuseExe) },
+      appAsar: { len: BigInt("asar-payload".length), sha256: sha("asar-payload") },
+      ffiLib: { len: BigInt("ffi-payload".length), sha256: sha("ffi-payload") },
+      nodeRt: { len: BigInt("rt-payload".length), sha256: sha("rt-payload") },
+    });
+    // Re-stamping with identical files is idempotent.
+    expect(() => stampLinuxBundlePin(root, "cua-spaces-app")).not.toThrow();
+    // Re-stamping after a sibling changes is refused.
+    writeFileSync(path.join(root, "resources/app.asar"), "tampered");
+    expect(() => stampLinuxBundlePin(root, "cua-spaces-app")).toThrow(/different Linux Keyvault bundle pin/);
+  });
+
+  it("fails hard when doAddElectronFuses is missing or fuses are not flipped unless CUA_SPACES_NO_FUSES=1", async () => {
+    const prev = process.env.CUA_SPACES_NO_FUSES;
+    delete process.env.CUA_SPACES_NO_FUSES;
+    try {
+      const missingFn = groupWritableApp();
+      await expect(
+        config.afterPack({ electronPlatformName: "linux", arch: 1, appOutDir: missingFn, packager: { appInfo: { productFilename: "Cua Spaces" } } }),
+      ).rejects.toThrow(/missing doAddElectronFuses/);
+
+      const preFuse = groupWritableApp();
+      writeFileSync(path.join(preFuse, "cua-spaces-app"), fakeElectronExe(STOCK_FUSE_STATES));
+      // Simulate electron-builder reordering/no-op where fuses were not flipped before stamping.
+      await expect(
+        config.afterPack({ electronPlatformName: "linux", arch: 1, appOutDir: preFuse, packager: linuxPackager(async () => undefined) }),
+      ).rejects.toThrow(/does not have release Electron fuses flipped/);
+      expect(() => stampLinuxBundlePin(preFuse, "cua-spaces-app")).toThrow(/runAsNode: on, expected off/);
+
+      const noWire = groupWritableApp();
+      writeFileSync(path.join(noWire, "cua-spaces-app"), "no-sentinel-here");
+      expect(() => stampLinuxBundlePin(noWire, "cua-spaces-app")).toThrow(/no fuse wire found/);
+
+      // Streaming fuse scan still finds a sentinel split across a chunk boundary.
+      const split = groupWritableApp();
+      const splitExe = path.join(split, "cua-spaces-app");
+      writeFileSync(splitExe, fakeElectronExe(RELEASE_FUSE_STATES, 20));
+      expect(() => assertReleaseElectronFuses(splitExe, 32)).not.toThrow();
+      writeFileSync(splitExe, fakeElectronExe(STOCK_FUSE_STATES, 20));
+      expect(() => assertReleaseElectronFuses(splitExe, 32)).toThrow(/runAsNode: on, expected off/);
+
+      // Explicit opt-out CUA_SPACES_NO_FUSES=1 allows unflipped fuses and skips doAddElectronFuses.
+      process.env.CUA_SPACES_NO_FUSES = "1";
+      const optOut = groupWritableApp();
+      writeFileSync(path.join(optOut, "cua-spaces-app"), fakeElectronExe(STOCK_FUSE_STATES));
+      await expect(
+        config.afterPack({ electronPlatformName: "linux", arch: 1, appOutDir: optOut, packager: { appInfo: { productFilename: "Cua Spaces" } } }),
+      ).resolves.toBeUndefined();
+      expect(readLinuxBundlePin(readFileSync(path.join(optOut, "resources/native/cua")))).not.toBeNull();
+    } finally {
+      if (prev === undefined) delete process.env.CUA_SPACES_NO_FUSES;
+      else process.env.CUA_SPACES_NO_FUSES = prev;
+    }
+  });
+
+  it("refuses to stamp a cua binary without a unique, valid bundle-pin slot or with symlink/empty siblings", () => {
+    const missing = groupWritableApp();
+    writeFileSync(path.join(missing, "resources/native/cua"), "no slot here");
+    expect(() => stampLinuxBundlePin(missing, "cua-spaces-app")).toThrow(/missing the Linux Keyvault bundle-pin slot/);
+
+    const dup = groupWritableApp();
+    writeFileSync(path.join(dup, "resources/native/cua"), Buffer.concat([unsealedPinSlot(), unsealedPinSlot()]));
+    expect(() => stampLinuxBundlePin(dup, "cua-spaces-app")).toThrow(/more than one Linux Keyvault bundle-pin slot/);
+
+    const empty = groupWritableApp();
+    writeFileSync(path.join(empty, "resources/app.asar"), "");
+    expect(() => stampLinuxBundlePin(empty, "cua-spaces-app")).toThrow(/must not be empty/);
+
+    const sym = groupWritableApp();
+    const target = path.join(sym, "real.asar");
+    writeFileSync(target, "x");
+    rmSync(path.join(sym, "resources/app.asar"));
+    symlinkSync(target, path.join(sym, "resources/app.asar"));
+    expect(() => stampLinuxBundlePin(sym, "cua-spaces-app")).toThrow(/expected a regular file/);
+  });
+
+  it("matches the Linux Keyvault bundle-pin constants in Rust", () => {
+    const rust = readFileSync(path.join(repo, "libs/cua/crates/cua-keyvault/src/linux_appimage.rs"), "utf8");
+    expect(PIN_MAGIC.length).toBe(32);
+    expect(PIN_VERSION).toBe(1);
+    expect(PIN_SLOT_SIZE).toBe(196);
+    expect(rust).toContain(`b"${PIN_MAGIC.toString("ascii")}"`);
+    expect(rust).toContain(`PIN_VERSION: u8 = ${PIN_VERSION}`);
+    expect(rust).toContain(`assert_eq!(PIN_SLOT_SIZE, ${PIN_SLOT_SIZE})`);
   });
 
   it("refuses a Linux package without the static cua-spacesd next to cua", async () => {

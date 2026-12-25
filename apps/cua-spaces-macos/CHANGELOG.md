@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.45.2](https://github.com/trycua/cua/compare/cua-spaces-v0.45.1...cua-spaces-v0.45.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle Cua Driver 0.86.0 in Cua Spaces ([#10253](https://github.com/trycua/cua/issues/10253)) ([333aa60](https://github.com/trycua/cua/commit/333aa606dcb1590bdc4acc989d3995ef40108465))
+
+## [0.45.1](https://github.com/trycua/cua/compare/cua-spaces-v0.45.0...cua-spaces-v0.45.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.35.0 in Cua Spaces ([#10323](https://github.com/trycua/cua/issues/10323)) ([9448a04](https://github.com/trycua/cua/commit/9448a04ec525338855d6a042f924f9a64f12978e))
+
+## [0.45.0](https://github.com/trycua/cua/compare/cua-spaces-v0.44.14...cua-spaces-v0.45.0) (2026-12-23)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** Use browser CDP for pages, click and press_key for gestures, get_desktop_state for display and pointer metadata, and set_agent_cursor for live cursor updates. Migrate Spaces, generated SDK bindings, CLI documentation, and test clients together.
+
+### Features
+
+* **cua-driver:** retire the page stack and consolidate desktop tools ([#10280](https://github.com/trycua/cua/issues/10280)) ([d283957](https://github.com/trycua/cua/commit/d2839575820c9eb8339412f42b1a704d81ee2919))
+
+## [0.44.14](https://github.com/trycua/cua/compare/cua-spaces-v0.44.13...cua-spaces-v0.44.14) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cua-cli:** clarify which AWS resources receive --tag (CUA-5356) ([#10267](https://github.com/trycua/cua/issues/10267)) ([4b8c778](https://github.com/trycua/cua/commit/4b8c77837acc4cf1922890d20fbbd46e7814ee68)), closes [#8808](https://github.com/trycua/cua/issues/8808)
+
+## [0.44.13](https://github.com/trycua/cua/compare/cua-spaces-v0.44.12...cua-spaces-v0.44.13) (2026-12-23)
+
+
+### Bug Fixes
+
+* **keyvault:** verify Linux AppImage peers via FUSE mount and bundle pin (CUA-5356) ([#10259](https://github.com/trycua/cua/issues/10259)) ([4cf5e5d](https://github.com/trycua/cua/commit/4cf5e5d46ad7956aba10407a97cf8f5b27dd437f)), closes [#9231](https://github.com/trycua/cua/issues/9231)
+
 ## [0.44.12](https://github.com/trycua/cua/compare/cua-spaces-v0.44.11...cua-spaces-v0.44.12) (2026-12-23)
 
 

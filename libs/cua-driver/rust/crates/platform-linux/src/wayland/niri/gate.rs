@@ -100,12 +100,8 @@ impl<C: FnMut(Instant) -> Result<UnixStream>> PointerGate<C> {
                 .iter()
                 .find(|w| w.id == id)
                 .and_then(|w| w.pid);
-            confirm_focus(
-                &mut self.ipc,
-                id,
-                pid,
-                interaction::operation_deadline(FOCUS_CONFIRM_TIMEOUT),
-            )?;
+            let deadline = self.ipc.request().deadline(FOCUS_CONFIRM_TIMEOUT);
+            confirm_focus(&mut self.ipc, id, pid, deadline)?;
         }
         let current =
             pointer_space_of(&self.ipc.query(Request::Outputs)?).map_err(input_unavailable)?;
@@ -129,6 +125,7 @@ pub enum Target {
 /// current layout, and recheck it right before the first event. Call
 /// [`PointerGate::holds`] before every later one.
 pub fn prepare_target(
+    req: crate::input::Request<'_>,
     target: Target,
     space: (i32, i32, u32, u32),
     points: &[AimedPoint],
@@ -142,13 +139,13 @@ pub fn prepare_target(
         bail!("foreground_unavailable: point ({x}, {y}) is outside the niri pointer space");
     }
     let mut gate = PointerGate {
-        ipc: ipc(),
+        ipc: ipc().for_input(req),
         window: None,
         points: points.to_vec(),
         space,
     };
     let scene = match target {
-        Target::Window(id) => settled_window(|deadline| gate.ipc.scene_until(deadline), id),
+        Target::Window(id) => settled_window(req, |deadline| gate.ipc.scene_until(deadline), id),
         _ => gate.ipc.scene(),
     }
     .map_err(input_unavailable)?;
@@ -167,8 +164,13 @@ pub fn prepare_target(
     Ok(Some(gate))
 }
 
-fn settled_window(scene: impl FnMut(Instant) -> Result<Scene>, id: u64) -> Result<Scene> {
+fn settled_window(
+    req: crate::input::Request<'_>,
+    scene: impl FnMut(Instant) -> Result<Scene>,
+    id: u64,
+) -> Result<Scene> {
     settled(
+        req,
         scene,
         |scene| scene.window(id).map(|window| window.placement).ok(),
         || {
@@ -324,6 +326,7 @@ mod tests {
         let at = |x: f64| Ok(one_output(vec![floating(7, 1, (x, 60.0), (300, 200))]));
         let mut reads = 0;
         let settling = settled_window(
+            crate::input::Request::default(),
             |_| {
                 reads += 1;
                 at(if reads == 1 { 90.0 } else { 100.0 })
@@ -340,6 +343,7 @@ mod tests {
         );
         let mut x = 0.0;
         let moving = settled_window(
+            crate::input::Request::default(),
             |_| {
                 x += 10.0;
                 at(x)

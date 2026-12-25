@@ -21,6 +21,7 @@ pub use ring::{Frame, FrameReader, FrameWriter, PixelFormat, TargetEpoch, CAPACI
 use super::{ConnectPolicy, LocalIpcStream};
 use crate::{
     daemon::DaemonResponse,
+    image_defaults::ImageDefaults,
     mcp_wire::{validate_request_envelope, ProtocolEra, ProtocolSession},
     protocol::{Request, Response},
 };
@@ -43,10 +44,22 @@ pub enum Surface {
     Tools {
         text_only: bool,
     },
-    Live {
-        pid: Option<u32>,
-        foreground: bool,
-    },
+    Live(LiveGrant),
+}
+
+/// Host-selected live session options. An absent PID lets the packed tools
+/// choose the process. Omit new options on the wire for older daemons.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LiveGrant {
+    pub pid: Option<u32>,
+    /// Foreground input, pointer movement and potentially overlapping crops.
+    pub foreground: bool,
+    /// Permit window activation independently of foreground input.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_foreground: bool,
+    #[serde(skip_serializing_if = "ImageDefaults::is_empty")]
+    pub image: ImageDefaults,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

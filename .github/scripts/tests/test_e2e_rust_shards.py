@@ -62,19 +62,31 @@ def test_desktop_jobs_read_the_shared_cache_without_competing_for_writes(platfor
             assert caches[:-1] == [{"shared-key": "cua-driver-fast", "preload": "true"}]
         cache = caches[-1]
         if name == "installer":
-            assert cache["shared-key"] == "${{ (" + quick + ") && 'cua-driver-fast' || 'cua-driver-e2e-shared' }}"
+            assert cache["shared-key"] == "${{ (" + quick + ") && 'cua-driver-fast' || 'cua-driver-e2e-browser' }}"
         else:
             assert cache["shared-key"] == "cua-driver-e2e-shared"
         assert "key" not in cache
         assert cache["save-if"] == "false"
         assert cache["fast-link"] == "${{ " + quick + " }}"
-    build = next(s["with"] for s in jobs["desktop-build"]["steps"]
-                 if s.get("uses") == "./.github/actions/rust-cache")
-    assert build["shared-key"] == (
-        "${{ matrix.part == 'driver' && (" + quick + ") && 'cua-driver-fast' || 'cua-driver-e2e-shared' }}"
-    )
-    assert build["fast-link"] == "${{ " + quick + " }}"
-    assert "matrix.part == 'tests'" in build["save-if"]
+    builds = [s for s in jobs["desktop-build"]["steps"] if s.get("uses") == "./.github/actions/rust-cache"]
+    if platform == "windows":
+        driver, tests = builds
+        assert driver["if"] == "matrix.part == 'driver' && github.event_name != 'pull_request'"
+        assert driver["with"]["shared-key"] == (
+            "${{ (" + quick + ") && 'cua-driver-fast' || 'cua-driver-e2e-browser' }}"
+        )
+        assert driver["with"]["fast-link"] == "${{ " + quick + " }}"
+        assert driver["with"]["save-if"] == "false"
+        assert tests["if"] == "matrix.part == 'tests'"
+        assert tests["with"]["shared-key"] == "cua-driver-e2e-shared"
+        assert "fast-link" not in tests["with"]
+    else:
+        build = builds[0]["with"]
+        assert build["shared-key"] == (
+            "${{ matrix.part == 'driver' && (" + quick + ") && 'cua-driver-fast' || 'cua-driver-e2e-shared' }}"
+        )
+        assert build["fast-link"] == "${{ " + quick + " }}"
+        assert "matrix.part == 'tests'" in build["save-if"]
     for event in ("pull_request", "merge_group"):
         assert f"github.event_name != '{event}'" in jobs["certify"]["if"]
 

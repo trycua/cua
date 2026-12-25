@@ -88,7 +88,7 @@ class RelayE2eScopeTests(unittest.TestCase):
         self.assertFalse(self.relay([D + "platform-macos/src/x.rs", D + "platform-windows/src/y.rs"]))
 
     def test_spacesd_crates_outside_the_closure_skip(self):
-        self.assertFalse(self.relay(["libs/cua-spacesd/crates/cua-oidc/src/lib.rs"]))
+        self.assertFalse(self.relay(["libs/cua-spacesd/crates/cua-spacesd-test-apps/src/lib.rs"]))
 
     def test_relay_server_and_their_dependencies_run(self):
         for f in ("libs/cua-spacesd/crates/cua-relay/src/lib.rs",

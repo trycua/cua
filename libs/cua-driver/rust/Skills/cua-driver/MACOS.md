@@ -63,7 +63,7 @@ build/Build/Products/Debug/MyApp.app`): resolve the
   Finder's `⌘⇧G` (Go to Folder).** These aren't pure key events:
   the receiving app interprets "user wants to type here" as
   activation intent and raises its window to be key. Even when
-  delivered to a backgrounded pid via `hotkey`, the downstream app
+  delivered to a backgrounded pid via `press_key` with modifiers, the downstream app
   pulls focus. For an exactly bound Chromium page, use
   [page navigation](BROWSER.md); otherwise, in Chrome, open a window of your own
   with `launch_app` and `creates_new_application_instance: true`,
@@ -92,7 +92,7 @@ application's `AXMenuBarItem`: the visible macOS menu bar belongs to the
 frontmost app, and command items may be disabled otherwise. Use `invoke_menu`
 for a known application-menu path. With the app in the background it never
 brings the app to the front. It first makes the requested window the app's key
-window inside the app (in-app key-window records, no raise), as `hotkey` does,
+window inside the app (in-app key-window records, no raise), for keyboard shortcuts,
 and leaves it key once the command has run (a refused call hands key back).
 Both the app's focused and main window must then identify the requested window
 before menu lookup and again before dispatch. While a sheet is open (an Open,
@@ -114,7 +114,7 @@ One exception: a Save (the ⌘S item) of a document window that stays disabled i
 saved through the app's scripting interface instead, still in the background,
 and the result says so; TextEdit disables Save whenever it is behind the user's
 window.
-A Save is verified on disk. A scripted save that was sent but did not confirm (the app still reports unsaved changes, answered something unexpected, or its modified flag could not be read afterwards), or that timed out after 30 s and may have reached the app, returns `save_indeterminate` with `effect: "indeterminate"`: read the document's state (the window's edited mark or the file on disk) before saving again, and do not resend the save in the foreground blindly. A timeout for an app macOS had not yet asked Automation consent for, whose consent is still pending or was declined, sent nothing and is refused with `background_unavailable`. A background `hotkey` or `press_key` whose combo is a
+A Save is verified on disk. A scripted save that was sent but did not confirm (the app still reports unsaved changes, answered something unexpected, or its modified flag could not be read afterwards), or that timed out after 30 s and may have reached the app, returns `save_indeterminate` with `effect: "indeterminate"`: read the document's state (the window's edited mark or the file on disk) before saving again, and do not resend the save in the foreground blindly. A timeout for an app macOS had not yet asked Automation consent for, whose consent is still pending or was declined, sent nothing and is refused with `background_unavailable`. A background `press_key` whose combo is a
 menu item's key equivalent (⌘S, ⌘W, ⌘C, ...) in a native app takes the same route, because
 background key events never reach an app's menus; no keys are sent. A combo
 aimed at an open sheet is the exception: an Open or Save panel gets it as keys
@@ -161,12 +161,12 @@ is safe even for apps that normally foreground on media-load
 | Find a pid                            | `list_apps` or `launch_app`'s return                                                   | `pgrep`, `ps`, `osascript frontmost`                        |
 | Enumerate an app's windows            | `list_windows({pid})`: or read the `windows` array `launch_app` already returns       | `osascript 'every window of app …'`                         |
 | Move or resize one exact window       | `set_window_frame({pid, window_id, x, y, width, height})`                              | `osascript` position/size writes or title-bar dragging      |
-| Click / type / scroll / keys          | `click`, `type_text`, `scroll`, `press_key`, `hotkey`                                  | `osascript`, `cliclick`, raw `CGEvent`, `open <url>`        |
+| Click / type / scroll / keys          | `click`, `type_text`, `scroll`, `press_key`                                  | `osascript`, `cliclick`, raw `CGEvent`, `open <url>`        |
 | Loop, branch or retry over app actions | `run_script({script})` (sandboxed JavaScript over the `cua` API, one call); `run_steps` for a fixed list | an AppleScript or shell loop around `osascript` or `cua-driver` calls |
 | Drag / drag-and-drop / marquee select | `drag({pid, window_id, from_x, from_y, to_x, to_y})` in the background (pixel-only: macOS AX has no semantic drag). Verify with a screenshot; `delivery_mode:"foreground"` only if nothing changed. A bound browser tab: [page drag](BROWSER.md) | `cliclick dd:`, `osascript drag`, refusing a drag-only step as "needs the window in front" |
-| Hover (reveal a hover-only control)   | Window-targeted `move_cursor`; its result says whether it hovered (AX alternate UI or an Electron page). A web page in Chrome, Edge or Brave: [page hover](BROWSER.md) on the bound tab. If not, look for the same command elsewhere (menu item, context menu, shortcut, help text in `get_window_state`); only `move_cursor({scope:"desktop", delivery_mode:"foreground"})` (moves the user's pointer) or `bring_to_front` reveals it, and only if the user allows it | assuming a window-targeted `move_cursor` hovered when its result says the app sees no hover; a desktop `move_cursor` over a background browser page |
+| Hover (reveal a hover-only control)   | Window-targeted `click` with `button:"none"`; its result says whether it hovered (AX alternate UI or an Electron page). A web page in Chrome, Edge or Brave: [page hover](BROWSER.md) on the bound tab. If not, look for the same command elsewhere (menu item, context menu, shortcut, help text in `get_window_state`); only `click({button:"none",scope:"desktop", delivery_mode:"foreground"})` (moves the user's pointer) or `bring_to_front` reveals it, and only if the user allows it | assuming a window-targeted `click` with `button:"none"` hovered when its result says the app sees no hover; a desktop `click` with `button:"none"` over a background browser page |
 | Screenshot                            | `get_window_state` (window) or authorized `get_desktop_state` (desktop)                | `screencapture`                                             |
-| Quit an app                           | ask the user first, then `hotkey({pid, keys:["cmd","q"]})`                             | `kill`, `killall`, `pkill`                                  |
+| Quit an app                           | ask the user first, then `press_key({pid,key:"q",modifiers:["cmd"]})`                             | `kill`, `killall`, `pkill`                                  |
 | Hand a file/URL to an app             | `launch_app({bundle_id, urls:[<path>]})`                                               | `open -a <App> <path>`, `open <url>`                        |
 | View a local file in the GUI          | `launch_app({bundle_id, urls:["file:///…"]})`                                          | typing `file://` into the omnibox                           |
 
@@ -524,14 +524,35 @@ lines of the approval log: which prompts you approved, when, and on which host.
 Send these steps in plain words:
 
 1. Run `cua-driver permissions grant`.
-2. In the **CuaDriver Permissions** window, click **Open System Settings**.
-3. Under **Privacy & Security**, switch **CuaDriver** on under **Accessibility**
-   and under **Screen & System Audio Recording**. Add
-   `/Applications/CuaDriver.app` with **+** if it is missing. Enter your
-   password or use Touch ID when macOS asks.
-4. If macOS offers **Quit & Reopen**, accept it. If it asks whether CuaDriver
-   may control System Events or capture the screen directly, click **Allow**.
-5. Tell me when you are done, and I will check with `cua-driver permissions status`.
+2. In the **Set up Cua Driver** window, click **Open System Settings**.
+   If macOS asks you to confirm a change, enter your password or use Touch ID.
+3. In **Privacy & Security**, give CuaDriver permission to control apps.
+   - **macOS 27.3 or later:** if **Accessibility** opens with an empty
+     list and no **+** button, go back to **Privacy & Security**.
+     Open **System & App Protection Override**.
+     - To add CuaDriver, click **+**, select `/Applications/CuaDriver.app`,
+       then click **Choose Apps**.
+     - To edit an existing list of allowed apps, click the **Info** button
+       next to **CuaDriver**.
+     - Select only the apps you want CuaDriver to control. Use the menu
+       next to each app to choose **Ask First** if you want to approve
+       requests yourself or **At Any Time** for unattended access.
+       Click **Done** if shown.
+       See [Apple's guide to per-app access](https://support.apple.com/en-us/149699).
+   - **Otherwise, including earlier versions of macOS:** open
+     **Accessibility**. If CuaDriver isn't listed, click **+** and select
+     `/Applications/CuaDriver.app`. Turn on **CuaDriver**.
+4. In **Privacy & Security**, open **Screen & System Audio Recording**.
+   If CuaDriver isn't listed, click **+** and select `/Applications/CuaDriver.app`.
+   Turn on **CuaDriver**. If macOS offers **Quit & Reopen**, click it.
+5. If macOS asks whether CuaDriver may capture the screen directly or
+   control System Events, click **Allow** only for access you want to grant.
+6. Tell me when you're done. I'll run `cua-driver permissions status` to
+   check Accessibility and Screen Recording.
+
+With **Ask First**, the status check can report that Accessibility is
+enabled while CuaDriver still needs your approval to control a specific app.
+Check the setting for that app before retrying.
 
 ### Guardrails for approving prompts
 
@@ -631,7 +652,7 @@ window that another app's window covers:
   would put one of its panels on screen), `set_value` is refused with
   `background_unavailable`, reason `popup_menu_would_raise_window`, and
   nothing changes; `type_select` says why and the refusal gives the
-  current value. `click` and `right_click` on the popup, and `press_key`
+  current value. left and right clicks on the popup, and `press_key`
   of up, down, space or return on it, would open the menu and are refused
   the same way.
 - A menu button (a SwiftUI `Menu`, `AXMenuButton`): it has no `set_value`
@@ -646,8 +667,7 @@ window that another app's window covers:
   `user_busy`, which is temporary: retry the same action in a few
   seconds. This is macOS only; Windows and Linux background actions do
   not raise windows.
-- A context menu (an element that lists `show_menu`): `right_click`, or
-  `click` with `button:"right"`, is refused with `background_unavailable`,
+- A context menu (an element that lists `show_menu`): `click` with `button:"right"`, is refused with `background_unavailable`,
   reason `context_menu_would_raise_window`. Run the same command from the
   menu bar with `invoke_menu`, or with its keyboard shortcut.
 
@@ -668,7 +688,7 @@ made itself frontmost, re-activates the user's app and hands its window
 key focus back within a few tens of milliseconds. Prefer routes that do
 not ask the app to come forward: `set_value` on the address field or
 [page navigation](BROWSER.md) instead of `cmd+L`, and `AXOpen` through
-`double_click` on an element instead of a pixel double-click.
+`click` with `count:2` on an element instead of a pixel double-click.
 
 ### Work off the user's screen: `agent_display`
 
@@ -698,7 +718,7 @@ macOS apps track hover and show tooltips (help tags) from the real
 pointer. Pointer-move and enter events posted to a background app reach
 the app but never its tracking areas, so most hover-only controls and all
 native tooltips cannot be revealed in the background. A window-targeted
-`move_cursor` on a background app tries the two routes that leave the
+`click` with `button:"none"` on a background app tries the two routes that leave the
 real pointer, focus and z-order alone. Its result says whether it hovered
 and how:
 
@@ -713,17 +733,17 @@ and how:
   not show.
 
 For a web page in Chrome, Edge or Brave use [page hover](BROWSER.md). A
-window-target `move_cursor` can report that the page saw no hover. Otherwise `move_cursor` moves only the
+window-target `click` with `button:"none"` can report that the page saw no hover. Otherwise `click` with `button:"none"` moves only the
 agent cursor and says so. Look for the same command elsewhere first: a menu
 item, a context menu, a keyboard shortcut, or the control's help text in
 `get_window_state` (toolbar tooltips are usually there as `help=`).
-Otherwise the step needs the user's pointer (`move_cursor` with
+Otherwise the step needs the user's pointer (`click` with `button:"none"` with
 `scope:"desktop"` and `delivery_mode:"foreground"`) or the app in front
 (`bring_to_front`); use either only if the user allows it, and say which.
 
 ### Desktop-target pointer input over a background app
 
-`move_cursor`, `click`, `drag` and `scroll` with a desktop target move the
+`click`, `drag` and `scroll` with a desktop target move the
 user's real pointer. When the point lands on a window of an app that is not
 in front, they refuse with `background_unavailable` before sending anything,
 unless the call passes `delivery_mode:"foreground"`. Over a web browser the
@@ -732,10 +752,9 @@ Points over the app in front, or over no window, behave as before.
 
 ### `delivery_mode` on the pointer family (macOS)
 
-`click`, `double_click`, `right_click`, `drag`, and `scroll` accept
+`click`, `drag`, and `scroll` accept
 `delivery_mode` (`"background"` default / `"foreground"`): matching the
-breadth Windows and Linux already exposed (`type_text` / `press_key` /
-`hotkey` carry it too). `"background"` is the SkyLight per-pid path above:
+breadth Windows and Linux already exposed (`type_text` / `press_key` carry it too). `"background"` is the SkyLight per-pid path above:
 no raise, no focus steal. `"foreground"` briefly fronts the owning app,
 acts, then restores the prior frontmost: the explicit last resort for a
 surface that only accepts events while frontmost (the canvas/viewport/game
@@ -779,8 +798,7 @@ with `background_unavailable`. Toolkits that read the hardware pointer (Tk) or d
 mouse events (LibreOffice) refuse the background drag with
 `background_unavailable` before anything is sent.
 
-A foreground window-scoped **pixel** `click`, `double_click`, or
-`right_click` (`x`/`y` with `window_id`) is delivered like a desktop-scope click, not through the per-pid path: Cua Driver
+A foreground window-scoped **pixel** `click` (`x`/`y` with `window_id`) is delivered like a desktop-scope click, not through the per-pid path: Cua Driver
 activates the exact window (refusing with `foreground_unavailable` when that
 window never becomes focused), moves the hardware pointer to the mapped
 screen point, and posts through the HID event tap. The pointer stays at the
@@ -860,7 +878,7 @@ There is no backgrounded path that reaches these apps today.
   left-click: a known Chromium renderer-IPC limitation that affects
   every non-HID-tap synthesis path. For context menus on
   AX-addressable elements (links, buttons, toolbar items), use
-  `right_click({pid, element_token})` instead.
+  `click({pid, element_token, button:"right"})` instead.
 
 ### A value write the app does not apply (LibreOffice)
 
@@ -926,9 +944,8 @@ content. Send Cmd+V only after that read-back succeeds.
    that one `type_text` with `delivery_mode:"foreground"`.
 
 The `x,y` (px) form is **mutually exclusive** with `element_token`
-(ax): pass one or the other, not both. Why not `Cmd+V` / `hotkey`: a
-keyboard combo does **not** focus a text field, and `hotkey` /
-`press_key` no longer raise the window on their own (raising is gated
+(ax): pass one or the other, not both. Why not `Cmd+V` / `press_key` with modifiers: a
+keyboard combo does **not** focus a text field, and `press_key` does not raise the window on their own (raising is gated
 on `delivery_mode:"foreground"`, like every other tool). The reliable
 move is the px form of `type_text`: focus and type in one call.
 
@@ -992,9 +1009,7 @@ verified endpoint. Use native controls for WKWebView and Tauri hosts.
 
 Browser chrome, permission prompts, downloads, file pickers, Safari, Firefox,
 and unbound embedded webviews remain native surfaces. Inspect them with
-`get_window_state` and use the AX/PX ladder in this file. The legacy `page`
-tool is read-only now (`get_text` and `query_dom`) and is not the starting point
-for new browser workflows.
+`get_window_state` and use the AX/PX ladder in this file.
 
 ## macOS common error patterns
 
@@ -1028,7 +1043,7 @@ above (`invoke_menu` with a path such as `["Go", "Downloads"]`).
 
 ### LibreOffice, Numbers and other editors in the background
 
-With `window_id`, `type_text`, `press_key` and `hotkey` post keys to that exact window: the driver makes it the app's key window through in-app key-window records (no raise, no activation, real pointer untouched), confirms that the app's focused window and focused element are in that window, posts, and hands key back. This also covers another window or dialog of the app holding focus, and a LibreOffice that was never activated. When the switch cannot be confirmed the call is refused with `window_not_key` and no key is sent. A second window of the same app (Find & Replace, another document) is no longer `same_pid_keyboard_ambiguity`. When the menu route of a command key returns `background_unavailable` (the item is disabled while the app is in the background), the combo falls through to key events in that window only in LibreOffice, whose VCL handles its shortcuts from key events, or when it is aimed at an open sheet; in any other native app (Numbers, TextEdit) `hotkey` refuses it with `background_unavailable` and no key sent, with an escalation to `delivery_mode:"foreground"`. The exception is Save: a disabled Save of a file-backed document is saved in the background through its scripting interface when the driver may send the app Apple Events: Automation already granted, or, unless the daemon runs with `--no-automation-prompts`, allowed by the user at macOS's consent prompt within 30 s. Recipe: pass `window_id` on every call; go to the cell with Name Box navigation (`type_text` `A1\n`), type with `\n` and `\t`, read the cell back; run commands (Paste Special, Format, Save) with `invoke_menu({pid, window_id, path})` rather than clicking the menu bar. A `background_unavailable` refusal here means use `get_window_state` and act by element, not stop. Calc lists only the visible cells, so an address outside the view is a `not_found`: click the Name Box (the combo box named after the current cell), type the address and `\n`, then type the value. A sheet tab is an `AXRadioButton` without actions: switch with `press_key` `ctrl+pagedown` or `invoke_menu`. A `window_not_key` refusal now names the window that holds focus (Tip of the Day, Confirmation, Delete Contents): answer that dialog with its own `window_id`, then retry.
+With `window_id`, `type_text` and `press_key` post keys to that exact window: the driver makes it the app's key window through in-app key-window records (no raise, no activation, real pointer untouched), confirms that the app's focused window and focused element are in that window, posts, and hands key back. This also covers another window or dialog of the app holding focus, and a LibreOffice that was never activated. When the switch cannot be confirmed the call is refused with `window_not_key` and no key is sent. A second window of the same app (Find & Replace, another document) is no longer `same_pid_keyboard_ambiguity`. When the menu route of a command key returns `background_unavailable` (the item is disabled while the app is in the background), the combo falls through to key events in that window only in LibreOffice, whose VCL handles its shortcuts from key events, or when it is aimed at an open sheet; in any other native app (Numbers, TextEdit) `press_key` with modifiers refuses it with `background_unavailable` and no key sent, with an escalation to `delivery_mode:"foreground"`. The exception is Save: a disabled Save of a file-backed document is saved in the background through its scripting interface when the driver may send the app Apple Events: Automation already granted, or, unless the daemon runs with `--no-automation-prompts`, allowed by the user at macOS's consent prompt within 30 s. Recipe: pass `window_id` on every call; go to the cell with Name Box navigation (`type_text` `A1\n`), type with `\n` and `\t`, read the cell back; run commands (Paste Special, Format, Save) with `invoke_menu({pid, window_id, path})` rather than clicking the menu bar. A `background_unavailable` refusal here means use `get_window_state` and act by element, not stop. Calc lists only the visible cells, so an address outside the view is a `not_found`: click the Name Box (the combo box named after the current cell), type the address and `\n`, then type the value. A sheet tab is an `AXRadioButton` without actions: switch with `press_key` `ctrl+pagedown` or `invoke_menu`. A `window_not_key` refusal now names the window that holds focus (Tip of the Day, Confirmation, Delete Contents): answer that dialog with its own `window_id`, then retry.
 
 ### Preview: export before resizing
 

@@ -107,7 +107,7 @@ fn every_hint_variant_stays_within_the_length_limit() {
             json!({"code": "background_unavailable", "reason": "popup_menu_would_raise_window"}),
         ),
         (
-            "right_click",
+            "click",
             json!({"code": "background_unavailable", "reason": "context_menu_would_raise_window"}),
         ),
         (
@@ -696,16 +696,12 @@ fn unverifiable_actions_read_what_changed() {
     });
     for tool in [
         "click",
-        "double_click",
-        "right_click",
         "drag",
         "type_text",
         "press_key",
-        "hotkey",
         "scroll",
         "set_value",
         "invoke_menu",
-        "move_cursor",
     ] {
         for effect in ["unverifiable", "suspected_noop"] {
             let hint = hint_for(

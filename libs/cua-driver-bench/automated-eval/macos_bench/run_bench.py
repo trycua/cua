@@ -1804,10 +1804,10 @@ def park_pointer(ctx: "Ctx") -> dict[str, Any]:
     try:
         if platform_name == "macos":
             rec_home = ca.RECORDER_STATE / "home"
-            args = {"x": PARK_POINT[0], "y": PARK_POINT[1], "scope": "desktop"}
+            args = {"button": "none", "x": PARK_POINT[0], "y": PARK_POINT[1], "scope": "desktop"}
             ca.cua_cli(
                 "call",
-                "move_cursor",
+                "click",
                 json.dumps(args),
                 socket=ca.RECORDER_SOCKET,
                 home=rec_home,
@@ -1815,14 +1815,14 @@ def park_pointer(ctx: "Ctx") -> dict[str, Any]:
             )
             done = ca.cua_cli(
                 "call",
-                "get_cursor_position",
-                "{}",
+                "get_desktop_state",
+                '{"metadata_only":"pointer"}',
                 socket=ca.RECORDER_SOCKET,
                 home=rec_home,
                 timeout=20,
             )
             read_back = _xy_of(json.loads(done.stdout[done.stdout.index("{") :]))
-            record = v2.park_record(read_back, "recorder-daemon move_cursor")
+            record = v2.park_record(read_back, "recorder-daemon hover")
         elif platform_name == "linux" and shutil.which("xdotool") and os.environ.get("DISPLAY"):
             subprocess.run(
                 ["xdotool", "mousemove", str(PARK_POINT[0]), str(PARK_POINT[1])],

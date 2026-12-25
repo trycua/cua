@@ -7,20 +7,16 @@
 use super::Live;
 use crate::live::os;
 use anyhow::{ensure, Context, Result};
-use cua_driver_core::browser::{types::BrowserProcessRole, BrowserClassification};
+use cua_driver_core::browser::{
+    access::{supported, Access},
+    BrowserClassification,
+};
 use serde_json::{json, Value};
-
-fn supported(class: &BrowserClassification) -> bool {
-    class.supports_cdp
-        && matches!(
-            class.process_role,
-            BrowserProcessRole::StandaloneConsumer | BrowserProcessRole::EmbeddedApplication
-        )
-}
 
 impl Live {
     pub(in crate::live) fn browser_hint(
         &self,
+        access: &Access,
         class: &BrowserClassification,
         pid: u32,
         window: Option<u64>,
@@ -33,10 +29,12 @@ impl Live {
         });
         let cdp = if attached.is_some() {
             "attached"
-        } else if supported(class) {
-            "available"
         } else {
-            "unavailable"
+            access.status(
+                class,
+                json!({"pid":pid,"window_id":window,"session":self.driver.transport.as_deref()}),
+                self.driver.foreground,
+            )
         };
         let mut hint = json!({"engine":class.engine,"product":class.product_kind,"cdp":cdp,
             "activeTabHint":title.chars().take(120).collect::<String>()});
@@ -46,13 +44,25 @@ impl Live {
         hint
     }
 
-    pub(super) async fn browser_window(&self) -> Result<Window> {
+    pub(super) async fn browser_window(
+        &self,
+        selector: Option<&super::request::Selector>,
+    ) -> Result<Window> {
         // Use exactly the selection apps reports. Once a selected process
         // exits, only a newly verified, unambiguous browser may be used.
         let selected = self.selected();
         let mut windows = Vec::new();
         for (pid, app) in self.visible().await? {
+            // An explicit selector is a constraint. Never fall back to
+            // another process, even when the requested one just exited.
+            if selector.is_some_and(|s| !s.matches(pid, &app.name)) {
+                continue;
+            }
             if os::browser(pid).await.as_ref().is_some_and(supported) {
+                ensure!(
+                    selector.is_none() || windows.is_empty(),
+                    "Multiple browser processes match app. Use a pid from apps instead."
+                );
                 windows.extend(app.windows.into_iter().map(|(rank, id, _)| Window {
                     pid,
                     id,
@@ -60,6 +70,10 @@ impl Live {
                 }));
             }
         }
+        ensure!(
+            selector.is_none() || !windows.is_empty(),
+            "No visible supported browser window matches that pid or app. Check apps."
+        );
         choose(windows, selected)
     }
 }

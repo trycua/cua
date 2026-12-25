@@ -38,8 +38,8 @@ export interface DriverSnippets {
   configSet: string[];
   /** One session, from the shell. */
   cursorMotion: string;
-  /** The `set_agent_cursor_motion` arguments, including the shape knobs. */
-  setAgentCursorMotion: Record<string, unknown>;
+  /** The `set_agent_cursor` arguments, including the shape knobs. */
+  setAgentCursor: { session: string; motion: Record<string, unknown> };
   /** Knobs the saved default and the shell command cannot carry. */
   callOnly: string[];
 }
@@ -61,7 +61,7 @@ export function driverSnippets(params: Partial<MotionParams>, session = 'demo'):
   let cursorMotion = `cua-driver cursor motion --session ${session} --style ${p.style} --timing ${p.timing}`;
   if (effectArgs.length) cursorMotion += ` --effects ${effectArgs.join(',')}`;
   if (p.glideDurationMs > 0) cursorMotion += ` --glide-ms ${round(p.glideDurationMs)}`;
-  const call: Record<string, unknown> = { session, style: p.style, timing: p.timing };
+  const call: Record<string, unknown> = { style: p.style, timing: p.timing };
   const callOnly: string[] = [];
   for (const [camel, snake] of Object.entries(SNAKE)) {
     const v = p[camel as keyof MotionParams] as number;
@@ -75,7 +75,7 @@ export function driverSnippets(params: Partial<MotionParams>, session = 'demo'):
       EFFECT_NAMES.filter((n) => p.effects[n] != null).map((n) => [n, p.effects[n]])
     );
   }
-  return { configSet, cursorMotion, setAgentCursorMotion: call, callOnly };
+  return { configSet, cursorMotion, setAgentCursor: { session, motion: call }, callOnly };
 }
 
 /** TypeScript for planning these params with `@trycua/cursor-motion`. */

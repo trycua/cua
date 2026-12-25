@@ -32,6 +32,7 @@ const DAEMON_NOTE: &str = "Standalone daemon: this integrity level belongs to th
     session owns a direct runtime and inherits its launcher's token instead.";
 
 pub struct CheckPermissionsTool {
+    def: ToolDef,
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
 }
@@ -39,16 +40,15 @@ pub struct CheckPermissionsTool {
 impl CheckPermissionsTool {
     pub fn new(host_owns_permission_ux: bool, host_bundle_id: Option<String>) -> Self {
         Self {
+            def: def(),
             host_owns_permission_ux,
             host_bundle_id,
         }
     }
 }
 
-static PERMS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-pub(crate) fn def() -> &'static ToolDef {
-    PERMS_DEF.get_or_init(|| ToolDef {
+pub(crate) fn def() -> ToolDef {
+    ToolDef {
         name: "check_permissions".into(),
         description: "Report the answering process's Windows integrity level, UIA/PostMessage \
             availability, and `source` attribution (standalone `driver-daemon` vs direct or \
@@ -62,7 +62,7 @@ pub(crate) fn def() -> &'static ToolDef {
         destructive: false,
         idempotent: true,
         open_world: false,
-    })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,7 +257,7 @@ fn current_process_identity() -> ProcessIdentity {
 #[async_trait]
 impl Tool for CheckPermissionsTool {
     fn def(&self) -> &ToolDef {
-        def()
+        &self.def
     }
 
     async fn invoke(&self, _args: Value) -> ToolResult {

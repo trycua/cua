@@ -159,20 +159,17 @@ impl Azure {
     }
 
     fn issuer(&self) -> Result<Arc<dyn IssuerClient>> {
-        let mut slot = self.issuer.lock().expect("azure issuer");
-        if let Some(i) = slot.as_ref() {
-            return Ok(i.clone());
-        }
-        let i: Arc<dyn IssuerClient> =
-            Arc::new(crate::federation::HttpIssuer::from_env().ok_or_else(|| {
-                Error::Cloud(
-                    "azure: Azure signs in through Cua, and this device has no Cua sign-in yet \
-                     (run `cua auth login`)"
-                        .into(),
-                )
-            })?);
-        *slot = Some(i.clone());
-        Ok(i)
+        self.issuer
+            .lock()
+            .expect("azure issuer")
+            .clone()
+            .ok_or_else(|| {
+                Error::Cloud(format!(
+                    "azure: {}, and Azure does not support local CLI sign-in yet \
+                 (disconnect with `cua cloud disconnect azure`)",
+                    crate::federation::RETIRED_MESSAGE
+                ))
+            })
     }
 
     fn exchange(

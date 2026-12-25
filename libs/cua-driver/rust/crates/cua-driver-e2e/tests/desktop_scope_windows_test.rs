@@ -300,10 +300,10 @@ fn desktop_scope_hotkey_releases_modifiers() {
         DriverRoute::WindowsSendInput,
         |pid, wid, window_session, desktop_session, driver| {
             let hotkey = driver.call(
-                "hotkey",
+                "press_key",
                 serde_json::json!({
                     "session": desktop_session, "scope": "desktop",
-                    "keys": ["ctrl", "shift", "h"]
+                    "key": "h", "modifiers": ["ctrl", "shift"]
                 }),
             );
             assert!(

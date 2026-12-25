@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Pure AT-SPI control-state derivation, markdown labels, and JSON element
-//! serialization for `checked`, `expanded`, and `selected`.
+//! AT-SPI control-state derivation for `checked`, `expanded`, and `selected`.
 //!
 //! Kept free of Linux-only AT-SPI types so its unit tests compile and run on
 //! every host while [`crate::atspi::native`] and
 //! [`crate::tools::get_window_state`] feed it live state bits on Linux.
 
 use cua_driver_contract::CheckedState;
-use serde_json::{json, Value};
 
 /// Subset of AT-SPI `GetState` flags needed to derive semantic element states.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -101,52 +99,12 @@ pub(crate) fn resolve_control_states(
     }
 }
 
-/// Markdown suffix for `checked` on an indexed tree row.
-pub(crate) const fn checked_markdown(checked: Option<CheckedState>) -> &'static str {
-    match checked {
-        Some(CheckedState::Checked) => " checked=true",
-        Some(CheckedState::Unchecked) => " checked=false",
-        Some(CheckedState::Mixed) => " checked=mixed",
-        None => "",
-    }
-}
-
-/// Markdown suffix for `expanded` on an indexed tree row.
-pub(crate) const fn expanded_markdown(expanded: Option<bool>) -> &'static str {
-    match expanded {
-        Some(true) => " expanded=true",
-        Some(false) => " expanded=false",
-        None => "",
-    }
-}
-
-/// Attach known semantic state fields to a structured `get_window_state`
-/// element object, omitting any `None` field.
-pub(crate) fn write_state_fields(
-    entry: &mut Value,
-    enabled: Option<bool>,
-    selected: Option<bool>,
-    checked: Option<CheckedState>,
-    expanded: Option<bool>,
-) {
-    if let Some(enabled) = enabled {
-        entry["enabled"] = json!(enabled);
-    }
-    if let Some(selected) = selected {
-        entry["selected"] = json!(selected);
-    }
-    if let Some(checked) = checked {
-        entry["checked"] = json!(checked);
-    }
-    if let Some(expanded) = expanded {
-        entry["expanded"] = json!(expanded);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use cua_driver_contract::WindowElement;
+    use cua_driver_core::accessibility::Node;
+    use serde_json::json;
 
     #[test]
     fn checked_requires_checkable_and_maps_tri_state() {
@@ -377,37 +335,22 @@ mod tests {
     }
 
     #[test]
-    fn markdown_suffixes_and_json_fields_match_contract_schema() {
-        assert_eq!(
-            checked_markdown(Some(CheckedState::Checked)),
-            " checked=true"
-        );
-        assert_eq!(
-            checked_markdown(Some(CheckedState::Unchecked)),
-            " checked=false"
-        );
-        assert_eq!(
-            checked_markdown(Some(CheckedState::Mixed)),
-            " checked=mixed"
-        );
-        assert_eq!(checked_markdown(None), "");
-
-        assert_eq!(expanded_markdown(Some(true)), " expanded=true");
-        assert_eq!(expanded_markdown(Some(false)), " expanded=false");
-        assert_eq!(expanded_markdown(None), "");
-
+    fn state_fields_match_contract_schema() {
         for (checked, expected_json) in [
             (Some(CheckedState::Checked), Some(json!(true))),
             (Some(CheckedState::Unchecked), Some(json!(false))),
             (Some(CheckedState::Mixed), Some(json!("mixed"))),
             (None, None),
         ] {
-            let mut entry = json!({
-                "element_index": 0,
-                "role": "check box",
-                "depth": 1,
-            });
-            write_state_fields(&mut entry, Some(true), None, checked, None);
+            let entry = Node {
+                index: Some(0),
+                role: "check box",
+                enabled: Some(true),
+                checked,
+                ..Default::default()
+            }
+            .element(None)
+            .unwrap();
             assert_eq!(entry.get("checked").cloned(), expected_json);
             assert!(entry.get("expanded").is_none());
             assert!(entry.get("selected").is_none());
@@ -422,12 +365,15 @@ mod tests {
             (Some(false), Some(json!(false))),
             (None, None),
         ] {
-            let mut entry = json!({
-                "element_index": 1,
-                "role": "tree item",
-                "depth": 2,
-            });
-            write_state_fields(&mut entry, Some(true), None, None, expanded);
+            let entry = Node {
+                index: Some(1),
+                role: "tree item",
+                enabled: Some(true),
+                expanded,
+                ..Default::default()
+            }
+            .element(None)
+            .unwrap();
             assert_eq!(entry.get("expanded").cloned(), expected_json);
             assert!(entry.get("checked").is_none());
             let parsed: WindowElement = serde_json::from_value(entry).unwrap();

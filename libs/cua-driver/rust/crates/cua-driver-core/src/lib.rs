@@ -57,6 +57,7 @@ pub fn parent_liveness_stdin_enabled() -> bool {
     embedded_mode() && std::env::var_os(PARENT_LIVENESS_STDIN_ENV).is_some_and(|value| value == "1")
 }
 
+pub mod accessibility;
 pub mod action_record;
 pub mod action_target;
 pub mod agent_cursor;
@@ -71,9 +72,9 @@ pub mod browser;
 pub mod build_info;
 pub(crate) mod capture_registry;
 pub mod capture_runtime;
-pub mod cdp;
 pub mod clipboard;
 pub mod config_file;
+pub mod config_tools;
 pub mod consent;
 pub mod coordinate_space;
 pub mod cursor_events;
@@ -81,7 +82,6 @@ pub mod cursor_hook;
 pub mod cursor_sampler;
 pub mod cursor_shape;
 pub mod daemon;
-pub mod damage_settle;
 pub mod delivery;
 pub mod desktop_capture_scale;
 pub mod desktop_state;
@@ -92,19 +92,20 @@ pub mod element_token;
 pub mod expectation;
 pub mod fast_path;
 pub mod health_report;
+pub mod image_defaults;
 pub mod image_utils;
-pub mod input_pacing;
 pub mod interactive_input;
 #[cfg(any(unix, windows))]
 pub mod ipc;
-pub mod key_pacing;
 pub mod launch_guard;
 pub mod mcp_result;
-pub mod page;
+pub mod os_backend;
+pub mod pacing;
 pub mod paths;
 pub mod perception_client;
 pub mod perception_tools;
 pub mod pointer_shape;
+pub mod pointer_shape_map;
 pub mod policy;
 pub mod post_action_wait;
 pub mod process;
@@ -128,7 +129,6 @@ pub mod single_flight;
 pub mod snapshot_store;
 #[cfg(test)]
 pub(crate) mod snapshot_test_support;
-pub mod step_pacing;
 pub mod text_only;
 pub mod text_sanitize;
 pub mod timestamp;
@@ -136,7 +136,6 @@ pub mod tool;
 pub mod tool_activity;
 pub mod tool_args;
 pub mod tool_schema;
-pub mod type_pacing;
 pub mod ui_tree_revision;
 pub mod unsupported_platform;
 pub mod user_activity;

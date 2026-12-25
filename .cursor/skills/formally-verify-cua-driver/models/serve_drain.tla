@@ -14,8 +14,8 @@
 \*                         file and the pipe lock go (:2274-2279), then
 \*                         sdk.shutdown waits for in-flight calls (:2280)
 \*
-\* Check with TLC (tla2tools.jar):
-\*   java -cp tla2tools.jar tlc2.TLC -config serve_drain.cfg serve_drain.tla
+\* Check with EveryState:
+\*   everystate -config serve_drain.cfg serve_drain.tla
 \*     unix: every invariant holds
 \*   ... -config serve_drain_windows.cfg  SD1 and SD2 fail
 EXTENDS Naturals

@@ -180,16 +180,6 @@ pub struct TargetBoundVerification {
     pub window_id: u32,
 }
 
-impl TargetBoundVerification {
-    /// Whether a readback observed on an element whose resolved window is
-    /// `evidence_window_id` may confirm the requested action. Unresolvable
-    /// evidence (`None`) is never accepted — it is unverifiable, not proof —
-    /// and a sibling window's state can never confirm the requested target.
-    pub fn accepts_evidence_from(&self, evidence_window_id: Option<u32>) -> bool {
-        evidence_window_id == Some(self.window_id)
-    }
-}
-
 /// One decision for one gathered-facts snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BackgroundInputDecision {
@@ -393,7 +383,7 @@ pub fn decide_background_input(
                     format!(
                         "pid {} owns {} other eligible top-level window(s); process-scoped \
                          key events cannot be proven to reach window {} and could mutate a \
-                         sibling window. Use an exact element action, the page tool for \
+                         sibling window. Use an exact element action, browser_cdp for \
                          browser content, or delivery_mode:\"foreground\"",
                         target.pid, facts.competing_keyboard_destinations, target.window_id
                     ),
@@ -598,16 +588,6 @@ mod tests {
                 "{action:?} is window-addressed and stays available"
             );
         }
-    }
-
-    /// A sibling window's state can never satisfy the requested target's
-    /// verification plan, and unresolvable evidence is not proof.
-    #[test]
-    fn sibling_readback_never_confirms_the_requested_window() {
-        let verification = TargetBoundVerification { window_id: 700 };
-        assert!(verification.accepts_evidence_from(Some(700)));
-        assert!(!verification.accepts_evidence_from(Some(701)), "sibling");
-        assert!(!verification.accepts_evidence_from(None), "unresolvable");
     }
 
     #[test]

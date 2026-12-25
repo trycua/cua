@@ -3,6 +3,7 @@
 
 //! Acting `browser_prepare` implementation for driver-owned Chromium profiles.
 
+use crate::desktop_state::DesktopMode;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::Write;
@@ -24,7 +25,8 @@ use super::platform::{
 };
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 use super::types::{
-    BrowserEngineFamily, EndpointOwnershipMethod, EndpointOwnershipProof, OwnedEndpoint,
+    BrowserEngineFamily, BrowserProduct, EndpointOwnershipMethod, EndpointOwnershipProof,
+    OwnedEndpoint,
 };
 use super::BrowserEngine;
 
@@ -260,8 +262,7 @@ where
         })?,
     };
     if outcome != BrowserConsentOutcome::Accepted {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
+        return Err(BrowserRefusal::wrong_target(
             "browser consent action did not produce a confirmed outcome",
         ));
     }
@@ -271,8 +272,7 @@ where
         None => tokio::time::timeout(AUTOMATIC_CONSENT_BOUND, claim.as_mut())
             .await
             .map_err(|_| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                BrowserRefusal::wrong_target(
                     "browser reconnect did not settle after confirmed consent",
                 )
             })?,
@@ -504,15 +504,7 @@ fn with_setup_side_effects(
     }
     let cause = error.detail.take();
     error.detail = Some(serde_json::json!({
-        "setup_side_effects": {
-            "opened_setup_page": setup.opened_setup_page,
-            "closed_setup_page": setup.closed_setup_page,
-            "focused_setup_address_field": setup.focused_setup_address_field,
-            "enabled_remote_debugging": setup.enabled_remote_debugging,
-            "used_bounded_pixel_fallback": setup.used_bounded_pixel_fallback,
-            "foregrounded_window": setup.foregrounded_window,
-            "injected_global_input": setup.injected_global_input,
-        },
+        "setup_side_effects": setup.side_effects(),
         "cause": cause,
     }));
     error
@@ -544,86 +536,13 @@ fn with_prepare_side_effects(
     error
 }
 
-/// An existing-profile setup the platform holds open until core calls
-/// `commit` or `rollback`. Drop rolls back only a request that was cancelled
-/// mid-flight, and logs it.
-struct PendingExistingProfileSetup {
-    platform: Arc<dyn super::platform::BrowserPlatform>,
-    request: ExistingProfileSetupRequest,
-    // Set only once the platform call returns, so a cancellation while it is
-    // awaited still reaches the Drop backstop.
-    settled: bool,
-}
-
-impl PendingExistingProfileSetup {
-    fn new(
-        platform: Arc<dyn super::platform::BrowserPlatform>,
-        request: ExistingProfileSetupRequest,
-    ) -> Self {
-        Self {
-            platform,
-            request,
-            settled: false,
-        }
-    }
-
-    async fn rollback(mut self, error: BrowserRefusal) -> BrowserRefusal {
-        let result = self
-            .platform
-            .abort_existing_profile_setup(self.request.clone(), error)
-            .await;
-        self.settled = true;
-        result
-    }
-
-    /// A failed commit is rolled back by the platform before it returns.
-    async fn commit(mut self) -> Result<bool, BrowserRefusal> {
-        let result = self
-            .platform
-            .commit_existing_profile_setup(self.request.clone())
-            .await;
-        self.settled = true;
-        result
-    }
-}
-
 async fn rollback_pending_setup(
-    setup: Option<PendingExistingProfileSetup>,
+    setup: Option<super::setup::PendingSetup>,
     error: BrowserRefusal,
 ) -> BrowserRefusal {
     match setup {
         Some(setup) => setup.rollback(error).await,
         None => error,
-    }
-}
-
-impl Drop for PendingExistingProfileSetup {
-    fn drop(&mut self) {
-        if self.settled {
-            return;
-        }
-        let request = self.request.clone();
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            tracing::error!(
-                pid = request.pid,
-                window_id = request.window_id,
-                "existing-profile setup dropped outside a runtime; its pending setup was not rolled back"
-            );
-            return;
-        };
-        tracing::warn!(
-            pid = request.pid,
-            window_id = request.window_id,
-            "existing-profile setup dropped before commit or rollback; scheduling rollback"
-        );
-        let platform = self.platform.clone();
-        let error = BrowserRefusal::new(
-            BrowserRefusalCode::BrowserBindingStale,
-            "the existing-profile setup request ended before commit; rolling back its exact pending setup",
-        );
-        runtime.spawn(async move {
-            let _ = platform.abort_existing_profile_setup(request, error).await;
-        });
     }
 }
 
@@ -804,8 +723,7 @@ fn profile_root() -> Result<PathBuf, BrowserRefusal> {
         })
         .map(|path| path.join("cua-driver").join("browser-profiles"));
     root.ok_or_else(|| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
+        BrowserRefusal::route_unavailable(
             "could not resolve the current user's driver-owned profile directory",
         )
     })
@@ -949,8 +867,7 @@ fn driver_owned_browser_command(
 ) -> Result<Command, BrowserRefusal> {
     let under_root = profile.path.parent() == Some(root);
     if !under_root || !profile_matches_marker(&profile.path, &profile.marker) {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
+        return Err(BrowserRefusal::route_unavailable(
             "refusing to launch a browser on a profile that is not proven driver-owned; \
              attach to the user's own browser with strategy=existing_profile instead",
         ));
@@ -1016,15 +933,12 @@ impl IsolatedLaunchBreaker {
         };
         let retry_after = open_until.duration_since(now).as_secs().max(1);
         let last = state.last_failure.as_deref().unwrap_or("unknown");
-        Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!(
-                "Cua Driver stopped launching isolated browsers after {} failed launches in a row \
+        Err(BrowserRefusal::route_unavailable(format!(
+            "Cua Driver stopped launching isolated browsers after {} failed launches in a row \
                  (last failure: {last}). Fix the cause before retrying; the next launch is \
                  allowed in {retry_after}s.",
-                state.consecutive_failures
-            ),
-        )
+            state.consecutive_failures
+        ))
         .with_detail(serde_json::json!({
             "reason": "isolated_launch_backoff",
             "consecutive_failures": state.consecutive_failures,
@@ -1078,8 +992,7 @@ fn security_prompt_refusal(already_open: bool) -> BrowserRefusal {
              browser's Safe Storage prompt).",
         )
     };
-    BrowserRefusal::new(BrowserRefusalCode::BrowserRouteUnavailable, message)
-        .with_detail(serde_json::json!({ "reason": reason }))
+    BrowserRefusal::route_unavailable(message).with_detail(serde_json::json!({ "reason": reason }))
 }
 
 /// Switches that keep a driver-owned profile free of extensions and of the
@@ -1161,19 +1074,17 @@ fn write_profile_marker(path: &Path, marker: &ProfileMarker) -> Result<(), Brows
         options.mode(0o600);
     }
     let mut file = options.open(&marker_path).map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("could not create the isolated profile ownership marker: {error}"),
-        )
+        BrowserRefusal::route_unavailable(format!(
+            "could not create the isolated profile ownership marker: {error}"
+        ))
     })?;
     let bytes = serde_json::to_vec(marker).expect("serialize profile marker");
     file.write_all(&bytes)
         .and_then(|_| file.sync_all())
         .map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not persist the isolated profile ownership marker: {error}"),
-            )
+            BrowserRefusal::route_unavailable(format!(
+                "could not persist the isolated profile ownership marker: {error}"
+            ))
         })
 }
 
@@ -1181,30 +1092,26 @@ fn prepare_profile(profile: &PrepareProfile) -> Result<PreparedProfile, BrowserR
     validate_profile(profile)?;
     let root = profile_root()?;
     fs::create_dir_all(&root).map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("could not create the driver-owned profile root: {error}"),
-        )
+        BrowserRefusal::route_unavailable(format!(
+            "could not create the driver-owned profile root: {error}"
+        ))
     })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not restrict the driver-owned profile root: {error}"),
-            )
+            BrowserRefusal::route_unavailable(format!(
+                "could not restrict the driver-owned profile root: {error}"
+            ))
         })?;
     }
     let root_metadata = fs::symlink_metadata(&root).map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("could not inspect the driver-owned profile root: {error}"),
-        )
+        BrowserRefusal::route_unavailable(format!(
+            "could not inspect the driver-owned profile root: {error}"
+        ))
     })?;
     if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
+        return Err(BrowserRefusal::route_unavailable(
             "the driver-owned profile root is not a real directory",
         ));
     }
@@ -1222,42 +1129,37 @@ fn prepare_profile(profile: &PrepareProfile) -> Result<PreparedProfile, BrowserR
         if profile.mode != PrepareProfileMode::IsolatedNamed
             || !profile_matches_marker(&path, &marker)
         {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
+            return Err(BrowserRefusal::route_unavailable(
                 "the requested profile directory exists but is not proven driver-owned",
             ));
         }
         false
     } else {
         fs::create_dir(&path).map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not create an isolated browser profile: {error}"),
-            )
+            BrowserRefusal::route_unavailable(format!(
+                "could not create an isolated browser profile: {error}"
+            ))
         })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             if let Err(error) = fs::set_permissions(&path, fs::Permissions::from_mode(0o700)) {
                 let _ = fs::remove_dir(&path);
-                return Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    format!("could not restrict the isolated browser profile: {error}"),
-                ));
+                return Err(BrowserRefusal::route_unavailable(format!(
+                    "could not restrict the isolated browser profile: {error}"
+                )));
             }
         }
         let is_empty = fs::read_dir(&path)
             .map_err(|error| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    format!("could not verify the isolated browser profile: {error}"),
-                )
+                BrowserRefusal::route_unavailable(format!(
+                    "could not verify the isolated browser profile: {error}"
+                ))
             })?
             .next()
             .is_none();
         if !is_empty {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
+            return Err(BrowserRefusal::route_unavailable(
                 "new isolated browser profile was not empty",
             ));
         }
@@ -1297,10 +1199,9 @@ async fn wait_for_spawned_endpoint(
             return Err(security_prompt_refusal(false));
         }
         if let Some(status) = try_wait_isolated_browser(child).map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not inspect the isolated browser process: {error}"),
-            )
+            BrowserRefusal::route_unavailable(format!(
+                "could not inspect the isolated browser process: {error}"
+            ))
         })? {
             if clean_spawn_exit_can_be_launcher_handoff(&status) {
                 // Edge on Windows ARM can transfer the browser role to a
@@ -1309,10 +1210,9 @@ async fn wait_for_spawned_endpoint(
                 // listener and its descendant ownership are attested below.
                 observed_clean_launcher_exit = true;
             } else {
-                return Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    format!("isolated browser exited before exposing DevTools ({status})"),
-                ));
+                return Err(BrowserRefusal::route_unavailable(format!(
+                    "isolated browser exited before exposing DevTools ({status})"
+                )));
             }
         }
         let mut port_file_text = None;
@@ -1321,12 +1221,9 @@ async fn wait_for_spawned_endpoint(
                 port_file_text = fs::read_to_string(&port_file).ok();
             })
             .map_err(|error| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    format!(
-                        "could not read the isolated browser profile with the browser's token: {error}"
-                    ),
-                )
+                BrowserRefusal::route_unavailable(format!(
+                    "could not read the isolated browser profile with the browser's token: {error}"
+                ))
             })?;
         if let Some(text) = port_file_text {
             let mut lines = text.lines();
@@ -1356,8 +1253,7 @@ async fn wait_for_spawned_endpoint(
             }
         }
         if Instant::now() >= deadline {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
+            return Err(BrowserRefusal::route_unavailable(
                 if observed_clean_launcher_exit {
                     "isolated browser launcher exited cleanly, but its process tree did not expose a loopback DevTools endpoint before timeout"
                 } else {
@@ -1510,8 +1406,7 @@ impl BrowserEngine {
             return self.attach_existing_profile(request).await;
         }
         if request.strategy.is_some() {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
+            return Err(BrowserRefusal::route_unavailable(
                 "the requested browser preparation strategy is unsupported",
             ));
         }
@@ -1562,8 +1457,7 @@ impl BrowserEngine {
                 .await?
                 .executable
                 .ok_or_else(|| {
-                    BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRouteUnavailable,
+                    BrowserRefusal::route_unavailable(
                         "could not prove the requested browser executable for isolated launch",
                     )
                 })?
@@ -1596,7 +1490,7 @@ impl BrowserEngine {
                 return Err(error);
             }
         };
-        let previous_front = self.platform.frontmost_app_pid();
+        let previous_front = DesktopMode::prior(|| self.platform.frontmost_app_pid());
         let mut child = match self
             .platform
             .spawn_isolated_browser(command, &prepared_profile.path)
@@ -1614,7 +1508,8 @@ impl BrowserEngine {
         };
         let child_pid = i64::from(child.id());
         let previous_front = previous_front.filter(|front| *front != child_pid);
-        let foreground_watch = self.platform.watch_browser_foreground(child_pid);
+        let foreground_watch =
+            DesktopMode::prior(|| self.platform.watch_browser_foreground(child_pid));
         let launched =
             match wait_for_spawned_endpoint(child.as_mut(), &prepared_profile.path, &self.platform)
                 .await
@@ -1640,12 +1535,16 @@ impl BrowserEngine {
             .as_ref()
             .ok()
             .map(|endpoint| endpoint.ownership.owner_pid);
-        let (mut child, launch_fg) = tokio::task::spawn_blocking(move || {
-            let report = child.finish_launch_foreground(runtime_pid);
-            (child, report)
-        })
-        .await
-        .expect("isolated launch foreground task panicked");
+        let (mut child, launch_fg) = if DesktopMode::foreground() {
+            (child, IsolatedLaunchForeground::default())
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let report = child.finish_launch_foreground(runtime_pid);
+                (child, report)
+            })
+            .await
+            .expect("isolated launch foreground task panicked")
+        };
         let watch_saw = foreground_watch.is_some_and(|watch| watch.finish());
         let (foregrounded_window, restored_frontmost_app) = finalize_isolated_launch_foreground(
             &self.platform,
@@ -1773,6 +1672,9 @@ impl BrowserEngine {
         &self,
         request: PrepareRequest,
     ) -> Result<PrepareOutcome, BrowserRefusal> {
+        if DesktopMode::foreground() && request.foreground {
+            return self.attach_existing_profile_checked(request, false).await;
+        }
         let browser_pid = request.pid;
         // Where the platform can guard it (macOS: the browser window is on
         // another Space), attach in the background under the guard instead of
@@ -1824,7 +1726,7 @@ impl BrowserEngine {
 
     /// Refuse a background attachment the platform cannot make without
     /// bringing the browser in front of the user's app. Runs after the
-    /// read-only target proofs and before discovery, setup or any connection,
+    /// read-only target proofs and before setup or any WebSocket connection,
     /// so a refusal has no visible effect.
     fn existing_profile_background_check(
         &self,
@@ -1866,6 +1768,229 @@ impl BrowserEngine {
             "background_attach_requires": "browser_window_on_another_space",
             "visible_effects": false,
         })))
+    }
+
+    /// Claim only this grant's attested endpoint. A handshake rejected
+    /// during affirmative consent can retry once, on the same generation.
+    async fn claim_approved_profile(
+        &self,
+        grant: &super::grant::ExistingProfileGrant,
+        guarded: bool,
+        setup: &ExistingProfileSetupOutcome,
+    ) -> Result<bool, BrowserRefusal> {
+        let pid = grant.pid;
+        let window_id = grant.window_id;
+        // A person cannot answer a prompt on a different Space.
+        let person_wait = if guarded {
+            Duration::ZERO
+        } else {
+            PERSON_CONSENT_BOUND
+        };
+        let dial = |attempt| {
+            claim_with_delayed_consent(
+                claim_responsive_existing_profile_socket(
+                    &self.pool,
+                    &grant.endpoint_ws_url,
+                    grant.generation,
+                ),
+                move |action| {
+                    self.platform
+                        .handle_existing_profile_consent(BrowserConsentRequest {
+                            action,
+                            pid,
+                            window_id,
+                            attempt,
+                        })
+                },
+                person_wait,
+            )
+        };
+        let (claimed, displayed) = match dial(1).await {
+            Ok(result) => result,
+            Err(error) => {
+                let error = self
+                    .close_abandoned_consent_prompt(pid, window_id, error)
+                    .await;
+                return Err(with_setup_side_effects(error, setup));
+            }
+        };
+        // The second future is polled only if the browser rejected the
+        // original socket while its native consent prompt was open.
+        let (claimed, initial_error, fresh_prompt) =
+            match retry_claim_after_accepted_consent(claimed, displayed, dial(2)).await {
+                Ok(result) => result,
+                Err(error) => {
+                    let error = self
+                        .close_abandoned_consent_prompt(pid, window_id, error)
+                        .await;
+                    return Err(with_prepare_side_effects(error, setup, displayed));
+                }
+            };
+        let displayed = displayed || fresh_prompt;
+        if let Err(error) = claimed {
+            // Chromium also sends 403 when consent was dismissed or it
+            // could not display a prompt. An accepted prompt rules that out.
+            let refusal = if initial_error.is_none() && super::cdp_ws::handshake_refused(&error) {
+                BrowserRefusal::connection_declined()
+            } else {
+                BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserReconnectExhausted,
+                    "the approved browser socket could not be claimed",
+                )
+                .with_detail(serde_json::json!({
+                    "retried_after_consent":initial_error.is_some(),
+                    "fresh_claim_failed":initial_error.is_some(),
+                }))
+            };
+            return Err(with_prepare_side_effects(refusal, setup, displayed));
+        }
+        Ok(displayed)
+    }
+
+    async fn endpoint_after_setup(
+        &self,
+        target: &ExistingProfileSetupRequest,
+        expected: &super::ProcessFingerprint,
+        setup: &ExistingProfileSetupOutcome,
+    ) -> Result<OwnedEndpoint, BrowserRefusal> {
+        self.native_window_checked(target.pid, target.window_id)
+            .await?;
+        if self.platform.process_fingerprint(target.pid).await? != *expected {
+            return Err(BrowserRefusal::binding_stale(
+                "the approved browser process changed while remote debugging was being enabled",
+            ));
+        }
+        if let Some(endpoint) = &setup.endpoint {
+            return Ok(endpoint.clone());
+        }
+        self.platform
+            .discover_existing_profile_endpoint(target.pid, target.browser)
+            .await?
+            .ok_or_else(|| {
+                BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserRequiresSetup,
+                    "the approved browser still has no uniquely proven DevTools endpoint after bounded setup",
+                )
+            })
+    }
+
+    async fn prepare_profile_grant(
+        &self,
+        request: &PrepareRequest,
+        target: ExistingProfileSetupRequest,
+        fingerprint: super::ProcessFingerprint,
+        discovered: Option<OwnedEndpoint>,
+        setup: &ExistingProfileSetupOutcome,
+        protected: Option<crate::authorization::PermissionMode>,
+    ) -> Result<(OwnedEndpoint, super::grant::ExistingProfileGrant, u64), BrowserRefusal> {
+        let (pid, window_id) = (target.pid, target.window_id);
+        let endpoint = match discovered {
+            Some(endpoint) => endpoint,
+            None => self
+                .endpoint_after_setup(&target, &fingerprint, setup)
+                .await
+                .map_err(|error| with_setup_side_effects(error, setup))?,
+        };
+        if endpoint.ownership.owner_pid != pid {
+            return Err(with_setup_side_effects(
+                BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserEndpointOwnerMismatch,
+                    "the existing-profile endpoint is not owned by the approved browser process",
+                ),
+                setup,
+            ));
+        }
+
+        // Host authorization is requested only after the exact process,
+        // native window, browser product, and endpoint owner have all been
+        // proven. Bounded capability manifests, launch grants, and unrestricted mode
+        // never enter this callback path.
+        let protected_consent = if let Some(mode) = protected {
+            let transport_session = request
+                .transport_session
+                .as_deref()
+                .unwrap_or(request.session.as_str());
+            let approval_request = self.approval_broker.request(
+                mode,
+                "browser_prepare.existing_profile",
+                crate::authorization::RiskClass::R2,
+                request.session.clone(),
+                transport_session.to_owned(),
+                serde_json::json!({
+                    "pid": pid,
+                    "window_id": window_id,
+                    "process_fingerprint": fingerprint,
+                    "browser_product": target.browser,
+                    "endpoint_owner_pid": endpoint.ownership.owner_pid,
+                }),
+                format!(
+                    "Attach Cua Driver to {:?} window {} using its logged-in profile",
+                    target.browser, window_id
+                ),
+            );
+            match self.approval_broker.approve(&approval_request).await {
+                Ok(consent) => Some(consent),
+                Err(error) => {
+                    let error = BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserConsentRequired,
+                        format!("existing-profile authorization was not granted: {error}"),
+                    )
+                    .with_detail(serde_json::json!({
+                        "permission_mode": mode.as_str(),
+                        "trusted_consent_required": true,
+                        "provider": self.approval_broker.provider_id(),
+                        "approval_request_id": approval_request.nonce,
+                    }));
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+
+        let previous_grant = self
+            .existing_profile_grant(&request.session, request.transport_session.as_deref(), pid)
+            .await;
+        let previous_grant = match previous_grant {
+            Ok(grant) => grant,
+            Err(error) => {
+                if let Some(protected) = protected_consent.as_ref() {
+                    self.approval_broker.revoke(protected).await;
+                }
+                return Err(with_setup_side_effects(error, setup));
+            }
+        };
+        let previous_generation = previous_grant.as_ref().map_or(0, |grant| grant.generation);
+        let cleanup_remote_debugging = setup.enabled_remote_debugging
+            || previous_grant
+                .as_ref()
+                .is_some_and(|grant| grant.cleanup_remote_debugging);
+        let grant = self.existing_profile_grants.mint(
+            &request.session,
+            request.transport_session.as_deref(),
+            pid,
+            window_id,
+            fingerprint,
+            "chromium".to_owned(),
+            target.browser,
+            endpoint.ws_url.clone(),
+            cleanup_remote_debugging,
+            protected_consent,
+        );
+        // Minting parked an attached previous grant on its socket, so the new
+        // generation joins it below without another browser prompt.
+        if previous_grant.as_ref().is_some_and(|previous| {
+            matches!(previous.attachment, super::grant::Attachment::Attached)
+        }) {
+            self.schedule_parked_reaper();
+        }
+        if let Some(previous) = previous_grant {
+            if let Some(protected) = previous.protected_consent.as_ref() {
+                self.approval_broker.revoke(protected).await;
+            }
+        }
+
+        Ok((endpoint, grant, previous_generation))
     }
 
     async fn attach_existing_profile_checked(
@@ -1962,315 +2087,96 @@ impl BrowserEngine {
             ));
         }
         self.native_window_checked(pid, window_id).await?;
-        self.existing_profile_background_check(pid, request.foreground || guarded)?;
+        let automatic =
+            super::existing_profile_setup_descriptor(classification.product_kind).is_some();
+        if automatic {
+            self.existing_profile_background_check(pid, request.foreground || guarded)?;
+        }
         let fingerprint = self.platform.process_fingerprint(pid).await?;
-        let mut setup = ExistingProfileSetupOutcome::default();
         let setup_request = ExistingProfileSetupRequest {
             pid,
             window_id,
             browser: classification.product_kind,
         };
-        let mut pending_setup = None;
-        let mut endpoint = self
+        let endpoint = self
             .platform
-            .discover_existing_profile_endpoint(pid)
+            .discover_existing_profile_endpoint(pid, classification.product_kind)
             .await?;
-        if endpoint.is_none() {
-            setup = self
-                .platform
-                .setup_existing_profile_endpoint(setup_request.clone())
-                .await?;
-            pending_setup = Some(PendingExistingProfileSetup::new(
-                self.platform.clone(),
-                setup_request.clone(),
-            ));
-
-            // Setup is allowed to interact only with the already-approved
-            // process/window generation. Re-prove both before accepting the
-            // newly exposed listener.
-            if let Err(error) = self.native_window_checked(pid, window_id).await {
-                return Err(rollback_pending_setup(
-                    pending_setup,
-                    with_setup_side_effects(error, &setup),
-                )
-                .await);
-            }
-            let current_fingerprint = match self.platform.process_fingerprint(pid).await {
-                Ok(fingerprint) => fingerprint,
-                Err(error) => {
-                    return Err(rollback_pending_setup(
-                        pending_setup,
-                        with_setup_side_effects(error, &setup),
-                    )
-                    .await)
-                }
-            };
-            if current_fingerprint != fingerprint {
-                let error = with_setup_side_effects(
-                    BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserBindingStale,
-                        "the approved browser process changed while remote debugging was being enabled",
-                    ),
-                    &setup,
-                );
-                return Err(rollback_pending_setup(pending_setup, error).await);
-            }
-            endpoint = setup.endpoint.clone();
+        if !automatic {
+            // Discovery is read-only. Don't ask to bring a browser forward
+            // for a consent prompt it cannot show without an endpoint.
             if endpoint.is_none() {
-                endpoint = match self.platform.discover_existing_profile_endpoint(pid).await {
-                    Ok(endpoint) => endpoint,
-                    Err(error) => {
-                        return Err(rollback_pending_setup(
-                            pending_setup,
-                            with_setup_side_effects(error, &setup),
-                        )
-                        .await)
-                    }
+                let message = match classification.product_kind {
+                    BrowserProduct::Helium => "Helium has no verified DevTools endpoint. Ask the \
+                        user to enable remote debugging at helium://inspect/#remote-debugging in \
+                        this instance, then retry. Otherwise use the native window."
+                        .to_owned(),
+                    product => format!(
+                        "{product:?} has no verified DevTools endpoint. Enable remote debugging \
+                         manually in this app before retrying, or use the native window."
+                    ),
                 };
-            }
-        }
-        let endpoint = match endpoint {
-            Some(endpoint) => endpoint,
-            None => {
-                let error = with_setup_side_effects(BrowserRefusal::new(
+                return Err(BrowserRefusal::new(
                     BrowserRefusalCode::BrowserRequiresSetup,
-                    "the approved browser still has no uniquely proven DevTools endpoint after bounded setup",
-                ), &setup);
-                return Err(rollback_pending_setup(pending_setup, error).await);
+                    message,
+                ));
             }
-        };
-        if endpoint.ownership.owner_pid != pid {
-            let error = with_setup_side_effects(
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserEndpointOwnerMismatch,
-                    "the existing-profile endpoint is not owned by the approved browser process",
-                ),
-                &setup,
-            );
-            return Err(rollback_pending_setup(pending_setup, error).await);
+            self.existing_profile_background_check(pid, request.foreground || guarded)?;
         }
-
-        // Host authorization is requested only after the exact process,
-        // native window, browser product, and endpoint owner have all been
-        // proven. Bounded capability manifests, launch grants, and unrestricted mode
-        // never enter this callback path.
-        let protected_consent = if matches!(consent_path, ConsentPath::Protected) {
-            let transport_session = request
-                .transport_session
-                .as_deref()
-                .unwrap_or(request.session.as_str());
-            let approval_request = self.approval_broker.request(
-                mode,
-                "browser_prepare.existing_profile",
-                crate::authorization::RiskClass::R2,
-                request.session.clone(),
-                transport_session.to_owned(),
-                serde_json::json!({
-                    "pid": pid,
-                    "window_id": window_id,
-                    "process_fingerprint": fingerprint.clone(),
-                    "browser_product": classification.product_kind,
-                    "endpoint_owner_pid": endpoint.ownership.owner_pid,
-                }),
-                format!(
-                    "Attach Cua Driver to {:?} window {} using its logged-in profile",
-                    classification.product_kind, window_id
-                ),
-            );
-            match self.approval_broker.approve(&approval_request).await {
-                Ok(consent) => Some(consent),
-                Err(error) => {
-                    let error = BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserConsentRequired,
-                        format!("existing-profile authorization was not granted: {error}"),
-                    )
-                    .with_detail(serde_json::json!({
-                        "permission_mode": mode.as_str(),
-                        "trusted_consent_required": true,
-                        "provider": self.approval_broker.provider_id(),
-                        "approval_request_id": approval_request.nonce,
-                    }));
-                    return Err(rollback_pending_setup(pending_setup, error).await);
-                }
-            }
+        let mut pending_setup = if endpoint.is_none() {
+            Some(
+                self.platform
+                    .setup_existing_profile_endpoint(setup_request.clone())
+                    .await?,
+            )
         } else {
             None
         };
-
-        let previous_grant = self
-            .existing_profile_grant(&request.session, request.transport_session.as_deref(), pid)
+        let mut setup = pending_setup
+            .as_ref()
+            .map(|pending| pending.effects.clone())
+            .unwrap_or_default();
+        let protected = matches!(consent_path, ConsentPath::Protected).then_some(mode);
+        let prepared = self
+            .prepare_profile_grant(
+                &request,
+                setup_request,
+                fingerprint,
+                endpoint,
+                &setup,
+                protected,
+            )
             .await;
-        let previous_grant = match previous_grant {
-            Ok(grant) => grant,
-            Err(error) => {
-                if let Some(protected) = protected_consent.as_ref() {
-                    self.approval_broker.revoke(protected).await;
-                }
-                let error = with_setup_side_effects(error, &setup);
-                return Err(rollback_pending_setup(pending_setup, error).await);
-            }
+        let (endpoint, grant, previous_generation) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return Err(rollback_pending_setup(pending_setup, error).await),
         };
-        let previous_generation = previous_grant.as_ref().map_or(0, |grant| grant.generation);
-        let cleanup_remote_debugging = setup.enabled_remote_debugging
-            || previous_grant
-                .as_ref()
-                .is_some_and(|grant| grant.cleanup_remote_debugging);
-        let grant = self.existing_profile_grants.mint(
-            &request.session,
-            request.transport_session.as_deref(),
-            pid,
-            window_id,
-            fingerprint,
-            "chromium".to_owned(),
-            classification.product_kind,
-            endpoint.ws_url.clone(),
-            cleanup_remote_debugging,
-            protected_consent,
-        );
-        // Minting parked an attached previous grant on its socket, so the new
-        // generation joins it below without another browser prompt.
-        if previous_grant.as_ref().is_some_and(|previous| {
-            matches!(previous.attachment, super::grant::Attachment::Attached)
-        }) {
-            self.schedule_parked_reaper();
-        }
-        if let Some(previous) = previous_grant {
-            if let Some(protected) = previous.protected_consent.as_ref() {
-                self.approval_broker.revoke(protected).await;
+
+        // The dial (including any outstanding consent action) must have
+        // settled before revocation can take the same socket-pool mutex.
+        let attachment = async {
+            let displayed = self.claim_approved_profile(&grant, guarded, &setup).await?;
+            if let Some(pending) = pending_setup.take() {
+                setup.closed_setup_page = pending
+                    .commit()
+                    .await
+                    .map_err(|error| with_prepare_side_effects(error, &setup, displayed))?;
             }
+            Ok(displayed)
         }
-        // A person can answer the prompt only when it opens where they can
-        // see it. Under the background guard it opens on another Space.
-        let person_wait = if guarded {
-            Duration::ZERO
-        } else {
-            PERSON_CONSENT_BOUND
-        };
-        let (claimed, displayed_consent_prompt) = match claim_with_delayed_consent(
-            claim_responsive_existing_profile_socket(
-                &self.pool,
-                &endpoint.ws_url,
-                grant.generation,
-            ),
-            |action| {
-                self.platform
-                    .handle_existing_profile_consent(BrowserConsentRequest {
-                        action,
-                        pid,
-                        window_id,
-                        attempt: 1,
-                    })
-            },
-            person_wait,
-        )
-        .await
-        {
-            Ok(result) => result,
+        .await;
+        let displayed_consent_prompt = match attachment {
+            Ok(displayed) => displayed,
             Err(error) => {
-                // The helper owns and cancels the connection future before it
-                // returns a consent error. Grant revocation can therefore take
-                // the same socket-pool mutex without deadlocking.
-                let error = self
-                    .close_abandoned_consent_prompt(pid, window_id, error)
-                    .await;
                 self.revoke_existing_profile_grant(
                     &request.session,
                     request.transport_session.as_deref(),
                     pid,
                 )
                 .await;
-                let error = with_setup_side_effects(error, &setup);
                 return Err(rollback_pending_setup(pending_setup, error).await);
             }
         };
-        // Chrome on Windows can reject the WebSocket handshake that was
-        // pending while its native remote-debugging consent prompt was open.
-        // After an explicit acceptance, make one fresh, bounded dial to the
-        // same attested endpoint under the same grant. The driver does not
-        // broaden the approved target. Because Chrome can require consent for
-        // each genuinely new browser-level socket, the one fresh dial handles
-        // one exact browser-owned prompt against the same PID and window.
-        let retry = claim_with_delayed_consent(
-            claim_responsive_existing_profile_socket(
-                &self.pool,
-                &endpoint.ws_url,
-                grant.generation,
-            ),
-            |action| {
-                self.platform
-                    .handle_existing_profile_consent(BrowserConsentRequest {
-                        action,
-                        pid,
-                        window_id,
-                        attempt: 2,
-                    })
-            },
-            person_wait,
-        );
-        let (claimed, initial_claim_error, fresh_consent_prompt) =
-            match retry_claim_after_accepted_consent(claimed, displayed_consent_prompt, retry).await
-            {
-                Ok(result) => result,
-                Err(error) => {
-                    let error = self
-                        .close_abandoned_consent_prompt(pid, window_id, error)
-                        .await;
-                    self.revoke_existing_profile_grant(
-                        &request.session,
-                        request.transport_session.as_deref(),
-                        pid,
-                    )
-                    .await;
-                    let error = with_prepare_side_effects(error, &setup, displayed_consent_prompt);
-                    return Err(rollback_pending_setup(pending_setup, error).await);
-                }
-            };
-        let displayed_consent_prompt = displayed_consent_prompt || fresh_consent_prompt;
-        if let Err(final_claim_error) = claimed {
-            self.revoke_existing_profile_grant(
-                &request.session,
-                request.transport_session.as_deref(),
-                pid,
-            )
-            .await;
-            // Chromium answers 403 when its prompt is cancelled, closed or
-            // turned off, or when it has no window to show it in. Only a dial
-            // the driver accepted no prompt for is read that way.
-            let refusal = if initial_claim_error.is_none()
-                && super::cdp_ws::handshake_refused(&final_claim_error)
-            {
-                BrowserRefusal::connection_declined()
-            } else {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserReconnectExhausted,
-                    "the approved browser socket could not be claimed",
-                )
-                .with_detail(serde_json::json!({
-                    "retried_after_consent": initial_claim_error.is_some(),
-                    "fresh_claim_failed": initial_claim_error.is_some(),
-                }))
-            };
-            let error = with_prepare_side_effects(refusal, &setup, displayed_consent_prompt);
-            return Err(rollback_pending_setup(pending_setup, error).await);
-        }
-        if let Some(pending_setup) = pending_setup {
-            match pending_setup.commit().await {
-                Ok(closed) => setup.closed_setup_page = closed,
-                Err(error) => {
-                    self.revoke_existing_profile_grant(
-                        &request.session,
-                        request.transport_session.as_deref(),
-                        pid,
-                    )
-                    .await;
-                    return Err(with_prepare_side_effects(
-                        error,
-                        &setup,
-                        displayed_consent_prompt,
-                    ));
-                }
-            }
-        }
         self.store
             .invalidate_endpoint_generation(pid, previous_generation);
 
@@ -2333,10 +2239,7 @@ mod tests {
                     BrowserRefusalCode::BrowserEndpointOwnerMismatch,
                     "malformed second read",
                 )),
-                _ => Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    "unreadable second read",
-                )),
+                _ => Err(BrowserRefusal::route_unavailable("unreadable second read")),
             };
             f.state.lock().unwrap().endpoint_responses = [first, Ok(Some(endpoint.clone()))].into();
             let result = attest_spawned_endpoint(&f.engine, 1, endpoint.clone()).await;
@@ -2391,8 +2294,7 @@ mod tests {
             });
             let consent = async move {
                 if consent_error {
-                    Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
+                    Err(BrowserRefusal::wrong_target(
                         "no exact consent prompt was readable",
                     ))
                 } else {
@@ -2495,8 +2397,7 @@ mod tests {
                         // The prompt is not in the tree yet; this observation
                         // spends its whole bound looking for it.
                         tokio::time::sleep(AUTOMATIC_CONSENT_BOUND * 2).await;
-                        return Err(BrowserRefusal::new(
-                            BrowserRefusalCode::BrowserWrongTargetRefused,
+                        return Err(BrowserRefusal::wrong_target(
                             "no exact consent prompt appeared",
                         ));
                     }
@@ -2530,8 +2431,7 @@ mod tests {
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 // Fails at once, so the loop must pace itself.
                 async {
-                    Err::<BrowserConsentOutcome, _>(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
+                    Err::<BrowserConsentOutcome, _>(BrowserRefusal::wrong_target(
                         "no exact consent prompt appeared",
                     ))
                 }
@@ -2569,13 +2469,11 @@ mod tests {
                     async move {
                         if started_press {
                             action.perform(|| ());
-                            Err(BrowserRefusal::new(
-                                BrowserRefusalCode::BrowserWrongTargetRefused,
+                            Err(BrowserRefusal::wrong_target(
                                 "the exact Allow action failed",
                             ))
                         } else {
-                            Err(BrowserRefusal::new(
-                                BrowserRefusalCode::BrowserRouteUnavailable,
+                            Err(BrowserRefusal::route_unavailable(
                                 "this platform cannot read the prompt",
                             ))
                         }
@@ -2605,8 +2503,7 @@ mod tests {
                 Err::<u8, _>(anyhow::anyhow!("handshake rejected"))
             },
             |_| async {
-                Err::<BrowserConsentOutcome, _>(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                Err::<BrowserConsentOutcome, _>(BrowserRefusal::wrong_target(
                     "no exact consent prompt appeared",
                 ))
             },
@@ -2833,10 +2730,7 @@ mod tests {
         });
         let consent = async {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                "no consent surface",
-            ))
+            Err(BrowserRefusal::wrong_target("no consent surface"))
         };
         let (result, displayed) = claim_with_optional_consent(
             &mut claim,
@@ -3059,11 +2953,8 @@ mod tests {
     #[test]
     fn setup_side_effects_are_preserved_on_refusal() {
         let error = with_setup_side_effects(
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
-                "fixture binding changed",
-            )
-            .with_detail(serde_json::json!({"original": true})),
+            BrowserRefusal::binding_stale("fixture binding changed")
+                .with_detail(serde_json::json!({"original": true})),
             &ExistingProfileSetupOutcome {
                 opened_setup_page: true,
                 closed_setup_page: true,

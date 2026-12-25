@@ -161,7 +161,7 @@ fn a_screenshot_pixel_lands_on_target_on_every_output() {
     let width = right.max().expect("right") - origin_x;
     let height = bottom.max().expect("bottom") - origin_y;
 
-    let size = driver.call("get_screen_size", json!({}));
+    let size = driver.call("get_desktop_state", json!({"metadata_only":"display"}));
     assert!(!size.is_error(), "{}", size.text());
     let size = size.structured().clone();
     assert_eq!(
@@ -235,7 +235,7 @@ fn a_screenshot_pixel_lands_on_target_on_every_output() {
                 let value = press[axis].as_f64().expect("press coordinate");
                 assert!((start..start + side).contains(&value), "{press}");
             }
-            let cursor = driver.call("get_cursor_position", json!({}));
+            let cursor = driver.call("get_desktop_state", json!({"metadata_only":"pointer"}));
             let cursor = cursor.structured();
             assert_eq!(
                 (cursor["x"].as_i64(), cursor["y"].as_i64()),

@@ -13,8 +13,8 @@
 \*   DirFirst           the new directory is created before the old one is torn down
 \*   IdleByGen          the idle-TTL stop names the generation it read
 \*
-\* Check with TLC (tla2tools.jar), from this directory:
-\*   java -cp tla2tools.jar tlc2.TLC -config recording.cfg recording.tla
+\* Check with EveryState:
+\*   everystate -config recording.cfg recording.tla
 \*     the code: every invariant holds
 \*   ... -config recording_restart.cfg   RC3 fails: A starts, B starts
 \*   ... -config recording_dirfail.cfg   RC4 fails: a start whose directory fails

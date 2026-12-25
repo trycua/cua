@@ -6,7 +6,7 @@
 //! session's own delivery and policy, and discards the old app's view,
 //! watch and preview (`models/live_select.tla`, `Select`).
 
-use super::{call, invoke, os, structured, Live};
+use super::{browser, call, invoke, os, structured, transport::Desktop, Driver, Live};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -18,22 +18,20 @@ use std::time::Duration;
 pub struct Request {
     select: Option<u32>,
     launch: Option<String>,
-    pub(super) focus: bool,
+    focus: bool,
 }
 
-pub fn tool(launch: bool, focus: bool, browser: bool) -> Value {
+pub fn tool(launch: bool, browser: bool) -> Value {
     let mut properties = json!({
-        "select":{"type":"integer","minimum":1,"description":"Select PID for computer."}
+        "select":{"type":"integer","minimum":1,"description":"Select PID for computer."},
+        "focus":{"type":"boolean","description":"Bring selection to front with host permission."}
     });
     if launch {
         properties["launch"] = json!({"type":"string","minLength":1,
             "description":"Launch and select by name."});
     }
-    if focus {
-        properties["focus"] = json!({"type":"boolean","description":"Bring selection to front."});
-    }
     let description = if browser {
-        "{} lists apps, windows and browser hints. Selection resets the view."
+        "{} lists apps, windows and browser.cdp status. Select a PID for computer. Selection resets the view."
     } else {
         "{} lists apps and windows. Selection resets the view."
     };
@@ -81,7 +79,7 @@ fn visible(data: &Value) -> Result<BTreeMap<u32, App>> {
             || pid == std::process::id()
             || w["is_on_screen"] == false
             || w["window_id"].as_u64().unwrap_or(0) == 0
-            || w["kind"] == cua_driver_contract::WINDOW_KIND_SHARING_INDICATOR
+            || super::auxiliary_window(w)
         {
             continue;
         }
@@ -104,6 +102,34 @@ fn visible(data: &Value) -> Result<BTreeMap<u32, App>> {
     Ok(apps)
 }
 
+const FOCUS_DISABLED: &str = "Window focus is disabled. The host can start cua-driver mcp with --allow-foreground for focus only or --foreground for foreground input.";
+
+impl Driver {
+    pub(super) fn check_focus(&self, desktop: &Desktop) -> Result<(), &'static str> {
+        if !self.allow_focus {
+            return Err(FOCUS_DISABLED);
+        }
+        if !desktop.lists("bring_to_front") {
+            return Err("Focus is not enabled by host policy. The host must allow bring_to_front.");
+        }
+        Ok(())
+    }
+
+    // Ask the registry to activate this exact window. A focus request
+    // never grants permission or changes how native input is delivered.
+    pub(super) async fn focus_window(&self, id: u64) -> Result<()> {
+        ensure!(self.allow_focus, FOCUS_DISABLED);
+        let pid = self.target.pid;
+        let result = call(self, "bring_to_front", json!({"pid":pid,"window_id":id})).await?;
+        ensure!(!result.is_error, "focus refused: {}", result.text);
+        ensure!(
+            os::activation_verified(&structured(&result)?, pid, id).await,
+            "could not verify activation of this window"
+        );
+        Ok(())
+    }
+}
+
 impl Live {
     pub(super) async fn visible(&self) -> Result<BTreeMap<u32, App>> {
         let reply = invoke(&self.driver, "list_windows", json!({"on_screen_only":true})).await?;
@@ -116,12 +142,12 @@ impl Live {
         (usable && self.driver.target.verify().is_ok()).then_some(self.driver.target.pid)
     }
 
-    async fn list(&self, browser: bool) -> Result<String> {
+    async fn list(&self, browser: Option<&browser::Access>) -> Result<String> {
         let apps = self.visible().await?;
         let mut rows: Vec<_> = apps.iter().collect();
         rows.sort_by(|a, b| b.1.front.0.cmp(&a.1.front.0).then(a.0.cmp(b.0)));
         let mut visible = Vec::new();
-        let mut has_browser = false;
+        let mut hint = "";
         for (&pid, app) in rows.into_iter().take(50) {
             let front = app.front_window().map(|w| w.1);
             let windows: Vec<_> = app
@@ -136,43 +162,19 @@ impl Live {
                 .collect();
             let mut row = json!({"pid":pid,"app":app.name,"windows":windows,
                 "window_id":front,"title":app.front.1});
-            if browser {
+            if let Some(access) = browser {
                 if let Some(class) = os::browser(pid).await {
-                    row["browser"] = self.browser_hint(&class, pid, front, &app.front.1);
-                    has_browser = true;
+                    row["browser"] = self.browser_hint(access, &class, pid, front, &app.front.1);
+                    hint = " Use browser for cdp=available or attached. For endpoint_required the app must already expose CDP. Otherwise use computer.";
                 }
             }
             visible.push(row);
         }
-        let hint = if has_browser {
-            " For web pages use the browser tool."
-        } else {
-            ""
-        };
         Ok(format!(
             "Apps with visible windows, frontmost first: {}. Selected: {}. Select one with {{\"select\":PID}}.{hint}",
             json!(visible),
             self.selected().map_or("none".to_owned(), |pid| pid.to_string())
         ))
-    }
-
-    // Ask the registry to activate this exact window.
-    // Foreground is a host grant, never inferred from a focus request.
-    async fn focus_window(&self, id: u64) -> Result<()> {
-        ensure!(self.driver.foreground, "focus requires --foreground");
-        let pid = self.driver.target.pid;
-        let result = call(
-            &self.driver,
-            "bring_to_front",
-            json!({"pid":pid,"window_id":id}),
-        )
-        .await?;
-        ensure!(!result.is_error, "focus refused: {}", result.text);
-        ensure!(
-            os::activation_verified(&structured(&result)?, pid, id).await,
-            "could not verify activation of this window"
-        );
-        Ok(())
     }
 
     async fn select(&mut self, pid: u32, focus: bool) -> Result<String> {
@@ -192,9 +194,8 @@ impl Live {
             None
         };
         self.bind(pid).await?;
-        self.browser.app_selected(pid);
         if let Some(id) = window {
-            self.focus_window(id).await?;
+            self.driver.focus_window(id).await?;
         }
         Ok(format!(
             "Selected {name} (pid {pid}). Observe it with computer({{}})."
@@ -225,15 +226,17 @@ impl Live {
         self.select(pid, focus).await
     }
 
-    pub async fn apps(&mut self, request: Request, browser: bool) -> Result<String> {
+    pub async fn apps(&mut self, request: Request, desktop: &Desktop) -> Result<String> {
         let focus = request.focus;
-        ensure!(
-            !focus || self.driver.foreground,
-            "focus requires --foreground"
-        );
+        // Refuse before launching an app or changing the selection.
+        if focus {
+            self.driver
+                .check_focus(desktop)
+                .map_err(anyhow::Error::msg)?;
+        }
         match (request.select, request.launch) {
             (None, None) if focus => anyhow::bail!("focus requires select or launch"),
-            (None, None) => self.list(browser).await,
+            (None, None) => self.list(desktop.browser.as_ref()).await,
             (Some(pid), None) => self.select(pid, focus).await,
             (None, Some(name)) => self.launch(&name, focus).await,
             (Some(_), Some(_)) => anyhow::bail!("use either select or launch"),
@@ -251,6 +254,7 @@ mod tests {
         let data = json!({"windows":[
             {"pid":7,"window_id":1,"app_name":"Notes","title":"Back","is_on_screen":true,"z_index":1},
             {"pid":7,"window_id":2,"app_name":"Notes","title":"Front","is_on_screen":true,"z_index":5},
+            {"pid":7,"window_id":8,"title":"","is_on_screen":true,"z_index":6,"kind":"passive_popup"},
             {"pid":8,"window_id":3,"app_name":"Hidden","title":"","is_on_screen":false,"z_index":9},
             {"pid":9,"window_id":4,"app_name":"Shared","title":"","is_on_screen":true,"z_index":9,
              "kind":cua_driver_contract::WINDOW_KIND_SHARING_INDICATOR},
@@ -284,7 +288,7 @@ mod tests {
         assert!(parse(json!({})).is_ok());
         assert!(parse(json!({"select":7})).is_ok());
         assert!(parse(json!({"select":7, "focus":true})).unwrap().focus);
-        assert!(tool(false, true, true)["inputSchema"]["properties"]["focus"].is_object());
+        assert!(tool(false, true)["inputSchema"]["properties"]["focus"].is_object());
         assert!(parse(json!({"launch":"Notes"})).is_ok());
         for bad in [
             json!({"pid":7}),
@@ -295,13 +299,13 @@ mod tests {
             assert!(parse(bad.clone()).is_err(), "{bad}");
         }
         assert_eq!(
-            tool(false, false, false)["inputSchema"]["properties"]
+            tool(false, false)["inputSchema"]["properties"]
                 .as_object()
                 .unwrap()
                 .keys()
                 .collect::<Vec<_>>(),
-            ["select"]
+            ["focus", "select"]
         );
-        assert!(tool(true, false, false)["inputSchema"]["properties"]["launch"].is_object());
+        assert!(tool(true, false)["inputSchema"]["properties"]["launch"].is_object());
     }
 }

@@ -11,10 +11,10 @@
 //! wait is what tells them apart.
 
 use super::bindings::{
-    kAXErrorCannotComplete, kAXErrorSuccess, AXError, AXUIElementCreateApplication, AXUIElementRef,
-    AXUIElementSetMessagingTimeout,
+    kAXErrorCannotComplete, kAXErrorSuccess, AXError, AXUIElementRef,
+    AXUIElementSetMessagingTimeout, Ax,
 };
-use core_foundation::base::{CFIndex, CFRelease, CFTypeRef, TCFType};
+use core_foundation::base::{CFIndex, TCFType};
 use core_foundation::string::{CFString, CFStringRef};
 use std::time::{Duration, Instant};
 
@@ -47,10 +47,8 @@ pub fn install_default_messaging_timeout() {
     INSTALLED.call_once(|| unsafe {
         // Setting the timeout on the system-wide element sets the global
         // timeout for every element of this process.
-        let system_wide = AXUIElementCreateSystemWide();
-        if !system_wide.is_null() {
-            let _ = AXUIElementSetMessagingTimeout(system_wide, AX_MESSAGING_TIMEOUT_SECONDS);
-            CFRelease(system_wide as CFTypeRef);
+        if let Some(system_wide) = Ax::adopt(AXUIElementCreateSystemWide()) {
+            system_wide.set_timeout(AX_MESSAGING_TIMEOUT_SECONDS);
         }
     });
 }
@@ -84,15 +82,7 @@ pub(crate) unsafe fn app_unresponsive(app: AXUIElementRef) -> bool {
 /// do not inherit the system's 6 s default.
 pub fn pid_unresponsive(pid: i32) -> bool {
     install_default_messaging_timeout();
-    unsafe {
-        let app = AXUIElementCreateApplication(pid);
-        if app.is_null() {
-            return false;
-        }
-        let unresponsive = app_unresponsive(app);
-        CFRelease(app as CFTypeRef);
-        unresponsive
-    }
+    Ax::app(pid).is_some_and(|app| unsafe { app_unresponsive(*app) })
 }
 
 /// The plain-language cause shown when an application stopped answering.

@@ -21,6 +21,14 @@ pub mod ext_toplevel;
 pub mod hyprland;
 pub mod hyprland_capture;
 mod hyprland_compatibility;
+mod identity;
+mod shm;
+pub(crate) mod window_tree;
+use identity::{listed_pid_ownership, remember_listed_windows, windows as ids};
+pub use identity::{
+    observed_window_origin, remember_observed_window_origins, window_was_listed_for_pid,
+};
+mod frame;
 pub mod hyprland_input;
 pub mod keyboard_route;
 pub mod kwin_access;
@@ -29,12 +37,12 @@ pub(crate) mod kwin_gate;
 pub mod kwin_helper;
 #[cfg(feature = "portal-input")]
 mod kwin_keystate;
+use frame::{DesktopFrame, DesktopSnapshot};
 pub(crate) mod logical_layout;
 pub mod niri;
 pub use niri::keyboard::call_budget as niri_keyboard_budget;
 pub(crate) use niri::AimedPoint;
 pub mod overlay;
-pub mod persistent_vptr;
 pub(crate) mod portal;
 pub mod portal_screenshot;
 mod primary_seat;
@@ -60,12 +68,13 @@ pub(crate) mod portal_screencast;
 /// Whether the GNOME/KDE RemoteDesktop + libei input backend is compiled in.
 pub const PORTAL_INPUT_ENABLED: bool = cfg!(feature = "portal-input");
 
+use crate::capture::{pixels, rgba_frame};
+use compositor_peer::session;
 use cua_driver_core::action_record::ActionTransport;
-use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
 
-use keyboard_route::{note as note_route, KeyboardVia};
+use keyboard_route::{Keyboard, KeyboardVia};
 
 use wayland_client::{
     event_created_child,
@@ -100,38 +109,13 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 const BTN_LEFT: u32 = 0x110;
 
 use crate::routes::{
-    CursorReadout, CursorReadoutRoute, DesktopDrag, DesktopPointerRoute, DisplayRoute,
-    KeyboardRoute, LinuxCapture as _, LinuxKeyboard as _, Outcome, WindowRoute,
+    Backend, CursorReadout, CursorReadoutRoute, DesktopDrag, DesktopPointerRoute, KeyboardRoute,
+    Outcome,
 };
 use crate::x11::WindowInfo;
 
-thread_local! {
-    /// Exact foreground target currently held by an outer compositor guard.
-    /// Focus-bound helpers use this only to re-enter the guard after a blocking
-    /// portal/libei readiness wait, so the actual input is preceded by a fresh
-    /// compositor verification rather than relying on a stale pre-wait check.
-    static CURRENT_FOREGROUND_TARGET: std::cell::Cell<Option<(u32, u64)>> =
-        const { std::cell::Cell::new(None) };
-}
-
-pub(crate) struct ForegroundTargetGuard(Option<(u32, u64)>);
-
-impl Drop for ForegroundTargetGuard {
-    fn drop(&mut self) {
-        CURRENT_FOREGROUND_TARGET.with(|target| target.set(self.0));
-    }
-}
-
-pub(crate) fn bind_foreground_target(pid: u32, window_id: u64) -> ForegroundTargetGuard {
-    let previous = CURRENT_FOREGROUND_TARGET.with(|target| target.replace(Some((pid, window_id))));
-    ForegroundTargetGuard(previous)
-}
-
-fn current_foreground_target() -> Option<(u32, u64)> {
-    CURRENT_FOREGROUND_TARGET.with(std::cell::Cell::get)
-}
-
 pub use crate::desktop::ENABLE_WAYLAND_ENV;
+use crate::input::Request;
 
 /// True when this is an opted-in Wayland desktop session
 /// ([`crate::desktop::Desktop::Wayland`]).
@@ -265,123 +249,15 @@ struct ToplevelIdentity {
     app_id: String,
 }
 
-fn identity_registry() -> &'static Mutex<HashMap<u64, ToplevelIdentity>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<u64, ToplevelIdentity>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn observed_origin_registry() -> &'static Mutex<HashMap<u32, (i32, i32)>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<u32, (i32, i32)>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn listed_window_registry() -> &'static Mutex<HashMap<(u32, u64), u64>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<(u32, u64), u64>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn remember_listed_windows(windows: &[WindowInfo]) {
-    if let Ok(mut registry) = listed_window_registry().lock() {
-        for window in windows {
-            if let Some((pid, instance_id)) = window.pid.and_then(|pid| {
-                crate::proc_fs::process_instance_id(pid).map(|instance_id| (pid, instance_id))
-            }) {
-                registry.retain(|&(existing_pid, existing_xid), _| {
-                    existing_xid != window.xid || existing_pid == pid
-                });
-                registry.insert((pid, window.xid), instance_id);
-            }
-        }
-    }
-}
-
-fn listed_pid_ownership(pid: u32, window_id: u64) -> crate::wlr_foreign_toplevel::PidOwnership {
-    let entries: Vec<(u32, u64, u64)> = listed_window_registry()
-        .lock()
-        .map(|registry| {
-            registry
-                .iter()
-                .filter_map(|(&(entry_pid, entry_window), &instance)| {
-                    (entry_window == window_id).then_some((entry_pid, entry_window, instance))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    crate::wlr_foreign_toplevel::classify_pid_ownership(
-        pid,
-        window_id,
-        &entries,
-        crate::proc_fs::process_instance_id,
-    )
-}
-
-pub fn window_was_listed_for_pid(pid: u32, window_id: u64) -> bool {
-    let current_instance = crate::proc_fs::process_instance_id(pid);
-    listed_window_registry()
-        .lock()
-        .ok()
-        .and_then(|registry| registry.get(&(pid, window_id)).copied())
-        == current_instance
-        && current_instance.is_some()
-}
-
-fn listed_windows(windows: Vec<WindowInfo>) -> Vec<WindowInfo> {
-    remember_listed_windows(&windows);
-    windows
-}
-
-pub fn remember_observed_window_origins(windows: &[WindowInfo]) {
-    if let Ok(mut registry) = observed_origin_registry().lock() {
-        for window in windows {
-            // One origin is kept per process, and it is its window's.
-            if kwin_capture::popup_owner(window.xid).is_some() {
-                continue;
-            }
-            if let Some(pid) = window.pid {
-                // Generic foreign-toplevel and AT-SPI fallbacks use (0,0) when
-                // they do not know compositor geometry. Do not let that
-                // placeholder erase a previously observed real origin or
-                // prevent the caller from falling through to Sway/GNOME data.
-                if (window.x, window.y) != (0, 0) {
-                    registry.insert(pid, (window.x, window.y));
-                }
-            }
-        }
-    }
-}
-
-pub fn observed_window_origin(pid: u32) -> Option<(i32, i32)> {
-    observed_origin_registry()
-        .lock()
-        .ok()
-        .and_then(|registry| registry.get(&pid).copied())
-}
-
 fn remember_identity(id: u64, toplevel: &Toplevel) {
-    if let Ok(mut registry) = identity_registry().lock() {
-        registry.insert(
-            id,
-            ToplevelIdentity {
-                title: toplevel.title.clone(),
-                app_id: toplevel.app_id.clone(),
-            },
-        );
-    }
+    ids().name(id, &toplevel.title, &toplevel.app_id);
 }
 
 fn identity_for(id: u64) -> Option<ToplevelIdentity> {
-    identity_registry()
-        .lock()
-        .ok()
-        .and_then(|registry| registry.get(&id).cloned())
+    ids()
+        .label(id)
         .or_else(|| {
-            sway_ipc::window_for_id(id).map(|window| ToplevelIdentity {
-                title: window.title,
-                app_id: window.app_id,
-            })
-        })
-        .or_else(|| {
-            umbriel_ipc::window_for_id(id).map(|window| ToplevelIdentity {
+            window_tree::by_id(id).map(|window| ToplevelIdentity {
                 title: window.title,
                 app_id: window.app_id,
             })
@@ -420,11 +296,7 @@ fn matching_handle(state: &State, id: u64) -> Option<ZwlrForeignToplevelHandleV1
 /// Per-capture in-flight state populated by the screencopy frame Dispatch.
 #[derive(Default)]
 struct CaptureState {
-    /// wl_shm format code (Argb8888 / Xrgb8888 / …).
-    format: Option<u32>,
-    width: u32,
-    height: u32,
-    stride: u32,
+    buffer: Option<(wl_shm::Format, u32, u32, u32)>,
     y_invert: bool,
     ready: bool,
     failed: bool,
@@ -469,8 +341,7 @@ const NIRI_ROUNDTRIP_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// with one (see [`crate::input::action`]).
 const NIRI_POINTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
-/// niri did not answer a bounded round trip in time; its connection may
-/// still work.
+/// The connection may still be usable after a timeout.
 #[derive(Debug)]
 struct RoundTripTimedOut;
 
@@ -499,6 +370,75 @@ impl<D: Dispatch<WlCallback, Answered>> Dispatch<WlCallback, Answered, D> for An
     }
 }
 
+/// Dispatch events until `done(state)` or the deadline expires. Equivalent to
+/// `blocking_dispatch` but with a hard timeout, so a compositor that never
+/// answers (or a damage-gated copy) cannot wedge the recording hook path.
+fn dispatch_until<S: 'static>(
+    queue: &mut wayland_client::EventQueue<S>,
+    state: &mut S,
+    deadline: std::time::Instant,
+    what: &str,
+    done: impl Fn(&S) -> bool,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        poll_until(queue, state, deadline, done)?,
+        "wayland capture timed out waiting for {what}"
+    );
+    Ok(())
+}
+
+fn poll_until<S: 'static>(
+    queue: &mut wayland_client::EventQueue<S>,
+    state: &mut S,
+    deadline: std::time::Instant,
+    done: impl Fn(&S) -> bool,
+) -> anyhow::Result<bool> {
+    use anyhow::Context as _;
+    use std::os::fd::AsRawFd as _;
+    loop {
+        queue
+            .dispatch_pending(state)
+            .context("wayland dispatch failed")?;
+        if done(state) {
+            return Ok(true);
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        queue.flush().context("wayland flush failed")?;
+        let Some(guard) = queue.prepare_read() else {
+            continue; // events already queued — dispatch them
+        };
+        let fd = guard.connection_fd().as_raw_fd();
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let n = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err).context("poll on wayland fd failed");
+        }
+        if n == 0 {
+            continue;
+        }
+        match guard.read() {
+            Ok(_) => {}
+            // Another reader (none in practice — one connection per capture)
+            // or a spurious wakeup; loop and retry.
+            Err(wayland_client::backend::WaylandError::Io(e))
+                if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e).context("wayland read failed"),
+        }
+    }
+}
+
 /// Send `wl_display.sync` and dispatch until niri answers or `deadline`
 /// (at most [`NIRI_ROUNDTRIP_TIMEOUT`] away) passes. `EventQueue::roundtrip`
 /// blocks until the compositor answers, so a stalled niri would hang the
@@ -512,59 +452,23 @@ fn bounded_roundtrip<D>(
 where
     D: Dispatch<WlCallback, Answered> + 'static,
 {
-    use anyhow::Context as _;
-    use std::os::fd::AsRawFd as _;
     let deadline = deadline.min(std::time::Instant::now() + NIRI_ROUNDTRIP_TIMEOUT);
     let answered = Answered::default();
     connection.display().sync(&queue.handle(), answered.clone());
-    loop {
-        queue
-            .dispatch_pending(state)
-            .context("niri Wayland dispatch failed")?;
-        if answered.0.load(std::sync::atomic::Ordering::SeqCst) {
-            return Ok(());
-        }
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(RoundTripTimedOut.into());
-        }
-        queue.flush().context("niri Wayland flush failed")?;
-        let Some(guard) = queue.prepare_read() else {
-            continue;
-        };
-        let mut pfd = libc::pollfd {
-            fd: guard.connection_fd().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let timeout = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
-        // SAFETY: one valid pollfd that outlives the call.
-        let ready = unsafe { libc::poll(&mut pfd, 1, timeout) };
-        if ready < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error).context("poll on niri's Wayland socket failed");
-        }
-        if ready == 0 {
-            continue;
-        }
-        match guard.read() {
-            Ok(_) => {}
-            Err(wayland_client::backend::WaylandError::Io(error))
-                if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(error) => return Err(error).context("niri Wayland read failed"),
-        }
+    if !poll_until(queue, state, deadline, |_| {
+        answered.0.load(std::sync::atomic::Ordering::Acquire)
+    })? {
+        return Err(RoundTripTimedOut.into());
     }
+    Ok(())
 }
 
 /// A round trip bounded by `deadline` on niri; elsewhere the blocking one
 /// other compositors have always used.
-fn sync_by(
+fn sync_by<S: Dispatch<WlCallback, Answered> + 'static>(
     connection: &Connection,
-    queue: &mut wayland_client::EventQueue<State>,
-    state: &mut State,
+    queue: &mut wayland_client::EventQueue<S>,
+    state: &mut S,
     deadline: Option<std::time::Instant>,
 ) -> anyhow::Result<()> {
     match deadline {
@@ -711,80 +615,17 @@ impl Dispatch<WlOutput, ()> for State {
     }
 }
 
-impl Dispatch<ZwlrVirtualPointerManagerV1, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &ZwlrVirtualPointerManagerV1,
-        _: <ZwlrVirtualPointerManagerV1 as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
+wayland_client::delegate_noop!(State: ignore ZwlrVirtualPointerManagerV1);
 
-impl Dispatch<ZwlrVirtualPointerV1, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &ZwlrVirtualPointerV1,
-        _: <ZwlrVirtualPointerV1 as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
+wayland_client::delegate_noop!(State: ignore ZwlrVirtualPointerV1);
 
-impl Dispatch<WlShm, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &WlShm,
-        _: wl_shm::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        // wl_shm advertises supported formats via `format` events; we don't
-        // need to track them — screencopy tells us exactly which format to use
-        // for the frame buffer.
-    }
-}
+wayland_client::delegate_noop!(State: ignore WlShm);
 
-impl Dispatch<WlShmPool, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &WlShmPool,
-        _: wayland_client::protocol::wl_shm_pool::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
+wayland_client::delegate_noop!(State: ignore WlShmPool);
 
-impl Dispatch<WlBuffer, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &WlBuffer,
-        _: wayland_client::protocol::wl_buffer::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
+wayland_client::delegate_noop!(State: ignore WlBuffer);
 
-impl Dispatch<ZwlrScreencopyManagerV1, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &ZwlrScreencopyManagerV1,
-        _: <ZwlrScreencopyManagerV1 as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
+wayland_client::delegate_noop!(State: ignore ZwlrScreencopyManagerV1);
 
 impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
     fn event(
@@ -802,12 +643,11 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
                 height,
                 stride,
             } => {
-                if let WEnum::Value(fmt) = format {
-                    state.capture.format = Some(fmt as u32);
+                if let WEnum::Value(format) = format {
+                    state.capture.buffer = Some((format, width, height, stride));
+                } else {
+                    state.capture.failed = true;
                 }
-                state.capture.width = width;
-                state.capture.height = height;
-                state.capture.stride = stride;
             }
             scrcopy_frame::Event::Flags {
                 flags: WEnum::Value(f),
@@ -888,7 +728,7 @@ pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
 }
 
 fn list_windows_with_sway(
-    prefetched_sway: Option<&[sway_ipc::Window]>,
+    prefetched_sway: Option<&[window_tree::Window]>,
 ) -> anyhow::Result<Vec<WindowInfo>> {
     let conn = Connection::connect_to_env()?;
     let mut queue = conn.new_event_queue::<State>();
@@ -943,7 +783,9 @@ fn list_windows_with_sway(
         if let Some(window) = sway {
             used_sway_ids.insert(window.id);
         }
-        remember_identity(stable_id, tl);
+        if sway.is_none() {
+            remember_identity(stable_id, tl);
+        }
         out.push(WindowInfo {
             xid: stable_id,
             pid: sway.map(|window| window.pid),
@@ -962,20 +804,16 @@ fn list_windows_with_sway(
 
 // ── Capture (native screencopy + grim fallback) ──────────────────────────────
 
-/// Capture the Wayland output as PNG bytes via `zwlr_screencopy_manager_v1`.
-///
-/// Binds the screencopy manager plus `wl_shm`, asks the compositor to copy the
-/// next frame of the first advertised output into a shm buffer, channel-swaps
-/// from the compositor's pixel format to RGBA, and encodes a PNG via the
-/// existing `image` crate. Falls back to shelling out to `grim` when the
-/// screencopy manager or `wl_shm` is unavailable so users on lighter wlroots
-/// builds stay supported.
-pub fn screenshot_bytes() -> anyhow::Result<Vec<u8>> {
-    match capture_via_screencopy() {
-        Ok(bytes) => return Ok(bytes),
-        Err(e) => tracing::warn!("native screencopy failed, falling back to grim: {e}"),
+/// Capture the first output through wlroots. Some compositors only expose
+/// an output to grim, which already returns encoded bytes.
+fn capture_output() -> anyhow::Result<CapturedImage> {
+    match screencopy_output(None) {
+        Ok((frame, _)) => Ok(CapturedImage::Rgba(frame)),
+        Err(e) => {
+            tracing::warn!("native screencopy failed, falling back to grim: {e}");
+            capture_via_grim().map(CapturedImage::Png)
+        }
     }
-    capture_via_grim()
 }
 
 /// Shell out to `grim -t png -` — the wlroots reference screenshot tool. Kept
@@ -993,21 +831,8 @@ fn capture_via_grim() -> anyhow::Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-/// Native screencopy path: bind manager + shm, allocate an anon mmap buffer,
-/// request a copy, wait for Ready, swap channels, encode PNG. Returns an error
-/// if any global is missing or the compositor flags the capture as failed.
-fn capture_via_screencopy() -> anyhow::Result<Vec<u8>> {
-    screencopy_first_output().map(|(png, _)| png)
-}
-
-/// [`capture_via_screencopy`], plus the wl_output v4 name of the copied
-/// output when the compositor reports one.
-fn screencopy_first_output() -> anyhow::Result<(Vec<u8>, Option<String>)> {
-    screencopy_output(None)
-}
-
-/// Copy one output, or the first advertised output when `wanted` is `None`.
-fn screencopy_output(wanted: Option<&str>) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+/// Copy the named output, or the first one advertised by the compositor.
+fn screencopy_output(wanted: Option<&str>) -> anyhow::Result<(RgbaFrame, Option<String>)> {
     // The whole copy, connection included, waits at most this long.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     // On niri every round trip is bounded by it as well, so a stalled niri
@@ -1046,187 +871,30 @@ fn screencopy_output(wanted: Option<&str>) -> anyhow::Result<(Vec<u8>, Option<St
 
     let frame = manager.capture_output(0, &output, &qh, ());
     // Drain Buffer / Flags events; spin until Ready or Failed (or timeout).
-    let mut buffer: Option<WlBuffer> = None;
-    let mut pool: Option<WlShmPool> = None;
-    let mut mmap_ptr: *mut libc::c_void = std::ptr::null_mut();
-    let mut mmap_len: usize = 0;
-    let mut fd: i32 = -1;
-
-    loop {
-        if let Err(error) = sync_by(&conn, &mut queue, &mut state, bounded) {
-            cleanup_mmap(mmap_ptr, mmap_len, fd);
-            return Err(error);
-        }
-        if state.capture.failed {
-            anyhow::bail!("compositor signalled screencopy failure");
-        }
-        if state.capture.ready {
-            break;
-        }
-        // Once we know the buffer params, allocate + send copy exactly once.
-        if let Some(fmt_raw) = state
-            .capture
-            .format
-            .filter(|_| buffer.is_none() && state.capture.stride > 0 && state.capture.height > 0)
-        {
-            let size = (state.capture.stride as usize)
-                .checked_mul(state.capture.height as usize)
-                .ok_or_else(|| anyhow::anyhow!("screencopy buffer size overflow"))?;
-            let (anon_fd, p) = anon_shm(size)?;
-            fd = anon_fd;
-            mmap_ptr = p;
-            mmap_len = size;
-            use std::os::fd::AsFd as _;
-            let pool_fd = unsafe { borrowed_fd(fd) };
-            let p = shm.create_pool(pool_fd.as_fd(), size as i32, &qh, ());
-            let fmt: wl_shm::Format = match wl_shm::Format::try_from(fmt_raw) {
-                Ok(f) => f,
-                Err(_) => {
-                    cleanup_mmap(mmap_ptr, mmap_len, fd);
-                    anyhow::bail!("compositor advertised unsupported wl_shm format {fmt_raw:#x}");
-                }
-            };
-            let b = p.create_buffer(
-                0,
-                state.capture.width as i32,
-                state.capture.height as i32,
-                state.capture.stride as i32,
-                fmt,
-                &qh,
-                (),
-            );
-            frame.copy(&b);
-            buffer = Some(b);
-            pool = Some(p);
-        }
-        if std::time::Instant::now() >= deadline {
-            cleanup_mmap(mmap_ptr, mmap_len, fd);
-            anyhow::bail!("screencopy timed out waiting for frame");
-        }
-    }
-
-    let result = (|| -> anyhow::Result<Vec<u8>> {
-        let w = state.capture.width;
-        let h = state.capture.height;
-        let stride = state.capture.stride as usize;
-        let format = state.capture.format.unwrap_or(0);
-        if mmap_ptr.is_null() || mmap_len == 0 {
-            anyhow::bail!("screencopy ready without a backing buffer");
-        }
-        let raw = unsafe { std::slice::from_raw_parts(mmap_ptr as *const u8, mmap_len) };
-        let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
-        for row in 0..(h as usize) {
-            let src_row = if state.capture.y_invert {
-                (h as usize) - 1 - row
-            } else {
-                row
-            };
-            let base = src_row * stride;
-            for col in 0..(w as usize) {
-                let px = &raw[base + col * 4..base + col * 4 + 4];
-                let (r, g, b, a) = match wl_shm::Format::try_from(format).ok() {
-                    // Argb8888 / Xrgb8888 over wl_shm are little-endian BGRA / BGRX.
-                    Some(wl_shm::Format::Argb8888) => (px[2], px[1], px[0], px[3]),
-                    Some(wl_shm::Format::Xrgb8888) => (px[2], px[1], px[0], 255),
-                    Some(wl_shm::Format::Abgr8888) => (px[0], px[1], px[2], px[3]),
-                    Some(wl_shm::Format::Xbgr8888) => (px[0], px[1], px[2], 255),
-                    _ => (px[2], px[1], px[0], px[3]),
-                };
-                rgba.extend_from_slice(&[r, g, b, a]);
-            }
-        }
-        cua_driver_core::image_utils::encode_rgba_to_png(&rgba, w, h)
-    })();
-
-    // Always tear down regardless of result.
-    if let Some(b) = buffer {
-        b.destroy();
-    }
-    if let Some(p) = pool {
-        p.destroy();
-    }
+    dispatch_until(&mut queue, &mut state, deadline, "screencopy buffer", |s| {
+        s.capture.failed || s.capture.ready || s.capture.buffer.is_some()
+    })?;
+    let params = state
+        .capture
+        .buffer
+        .filter(|_| !state.capture.failed && !state.capture.ready)
+        .ok_or_else(|| anyhow::anyhow!("screencopy failed before buffer negotiation"))?;
+    let buffer = shm::Buffer::create(&shm, &qh, params)?;
+    frame.copy(&buffer.object);
+    dispatch_until(&mut queue, &mut state, deadline, "screencopy frame", |s| {
+        s.capture.failed || s.capture.ready
+    })?;
     frame.destroy();
-    let _ = sync_by(
-        &conn,
-        &mut queue,
-        &mut state,
-        niri.then(|| std::time::Instant::now() + crate::interaction::CLEANUP_CAP),
-    );
-    cleanup_mmap(mmap_ptr, mmap_len, fd);
-
+    if state.capture.failed {
+        anyhow::bail!("compositor signalled screencopy failure");
+    }
+    let frame = buffer.read(state.capture.y_invert)?.into_rgba()?;
     let name = state
         .outputs
         .iter()
         .find(|(handle, _)| handle == &output)
         .and_then(|(_, name)| name.clone());
-    result.map(|png| (png, name))
-}
-
-/// Allocate an anonymous shared-memory file of `size` bytes and mmap it RW.
-/// Returns the raw fd and the mmap pointer; the caller is responsible for
-/// passing both to [`cleanup_mmap`] when done.
-pub(crate) fn anon_shm(size: usize) -> anyhow::Result<(i32, *mut libc::c_void)> {
-    // memfd_create is Linux-only and is the cleanest path; fall back to
-    // shm_open if memfd isn't available for any reason.
-    let name = b"cua-scrcopy\0";
-    let fd = unsafe { libc::memfd_create(name.as_ptr() as *const libc::c_char, libc::MFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(anyhow::anyhow!(
-            "memfd_create failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let rc = unsafe { libc::ftruncate(fd, size as libc::off_t) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        unsafe { libc::close(fd) };
-        return Err(anyhow::anyhow!("ftruncate failed: {err}"));
-    }
-    let p = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            size,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            fd,
-            0,
-        )
-    };
-    if p == libc::MAP_FAILED {
-        let err = std::io::Error::last_os_error();
-        unsafe { libc::close(fd) };
-        return Err(anyhow::anyhow!("mmap failed: {err}"));
-    }
-    Ok((fd, p))
-}
-
-/// Unmap and close the screencopy backing buffer; safe to call with the
-/// sentinel values left from a never-allocated buffer.
-pub(crate) fn cleanup_mmap(ptr: *mut libc::c_void, len: usize, fd: i32) {
-    if !ptr.is_null() && len > 0 {
-        unsafe { libc::munmap(ptr, len) };
-    }
-    if fd >= 0 {
-        unsafe { libc::close(fd) };
-    }
-}
-
-/// Borrow a raw fd as an `OwnedFd` for wl_shm.create_pool. The pool keeps
-/// its own reference; we close our copy via [`cleanup_mmap`].
-///
-/// SAFETY: caller must guarantee `fd` is a valid open file descriptor.
-/// `libc::dup` may fail (returning -1, errno set), in which case we panic
-/// instead of constructing an `OwnedFd` from -1 (which would have UB on
-/// drop). Callers that need fallible behaviour should use the dup syscall
-/// directly and check the result before wrapping.
-pub(crate) unsafe fn borrowed_fd(fd: i32) -> std::os::fd::OwnedFd {
-    use std::os::fd::FromRawFd;
-    let dup = libc::dup(fd);
-    if dup < 0 {
-        let err = std::io::Error::last_os_error();
-        panic!("dup({fd}) failed: {err}");
-    }
-    std::os::fd::OwnedFd::from_raw_fd(dup)
+    Ok((frame, name))
 }
 
 /// A Wayland output crop cannot prove which surface supplied its pixels. This
@@ -1306,17 +974,7 @@ fn attested_wayland_crop(
 /// AT-SPI bounds are intentionally insufficient: an off-workspace XWayland
 /// window retains both while the output contains another application's pixels.
 fn wayland_window_crop(xid: u64) -> anyhow::Result<WaylandWindowCrop> {
-    if let Some(window) = sway_ipc::window_for_id(xid) {
-        return attested_wayland_crop(
-            xid,
-            window.x,
-            window.y,
-            window.width,
-            window.height,
-            window.visible,
-        );
-    }
-    if let Some(window) = umbriel_ipc::window_for_id(xid) {
+    if let Some(window) = window_tree::by_id(xid) {
         return attested_wayland_crop(
             xid,
             window.x,
@@ -1333,15 +991,53 @@ fn wayland_window_crop(xid: u64) -> anyhow::Result<WaylandWindowCrop> {
 }
 
 /// Copy the toplevel an ext-foreign-toplevel-list window_id names, or `None`
-/// when the window was not listed through that protocol.
-fn ext_toplevel_capture(xid: u64) -> Option<anyhow::Result<Vec<u8>>> {
-    let identifier = ext_toplevel::identifier_for(xid).or_else(|| umbriel_ipc::raw_id_for(xid))?;
+/// when the window was not listed through that protocol. When an explicit
+/// `pid` is provided, fail closed unless that PID is the live, verified owner
+/// of `xid`.
+fn ext_toplevel_capture(xid: u64, pid: Option<u32>) -> Option<anyhow::Result<RgbaFrame>> {
+    if let Some(identifier) = ext_toplevel::identifier_for(xid) {
+        if let Some(pid) = pid {
+            if let Err(error) = crate::foreign_toplevel_pid::verify_capture_ownership(
+                pid,
+                xid,
+                listed_pid_ownership(pid, xid),
+            ) {
+                return Some(Err(error));
+            }
+        }
+        return Some(ext_screencopy::screenshot_toplevel(&identifier));
+    }
+    if !umbriel_ipc::is_session() {
+        return None;
+    }
+    let window = umbriel_ipc::list_windows().and_then(|ws| ws.into_iter().find(|w| w.id == xid));
+    if let Some(pid) = pid {
+        let recorded_instance = ids()
+            .owner(xid)
+            .filter(|&(p, _)| p == pid)
+            .map(|(_, start)| start);
+        let ownership = crate::foreign_toplevel_pid::umbriel_window_pid_ownership(
+            pid,
+            window.as_ref().map(|w| w.pid),
+            recorded_instance,
+            crate::proc_fs::process_instance_id,
+            crate::proc_fs::is_process_live,
+        );
+        if let Err(error) =
+            crate::foreign_toplevel_pid::verify_capture_ownership(pid, xid, ownership)
+        {
+            return Some(Err(error));
+        }
+    }
+    let window_tree::Surface::Umbriel { identifier } = window?.surface else {
+        return None;
+    };
     Some(ext_screencopy::screenshot_toplevel(&identifier))
 }
 
 /// The compositor's own copy of an ext-listed toplevel. No crop is needed,
 /// and a refused copy must not fall back to output pixels.
-fn ext_toplevel_window(xid: u64, capture: Option<anyhow::Result<Vec<u8>>>) -> Outcome<Vec<u8>> {
+fn ext_toplevel_window(xid: u64, capture: Option<anyhow::Result<RgbaFrame>>) -> Outcome<RgbaFrame> {
     match capture {
         Some(capture) => capture
             .map_err(|error| {
@@ -1357,12 +1053,11 @@ fn ext_toplevel_window(xid: u64, capture: Option<anyhow::Result<Vec<u8>>>) -> Ou
 fn crop_attested_window(
     xid: u64,
     wayland_crop: impl FnOnce(u64) -> anyhow::Result<WaylandWindowCrop>,
-    display_capture: impl FnOnce() -> anyhow::Result<Vec<u8>>,
-) -> anyhow::Result<Vec<u8>> {
+    display_capture: impl FnOnce() -> anyhow::Result<CapturedImage>,
+) -> anyhow::Result<RgbaFrame> {
     let crop = wayland_crop(xid)?;
-    let output = display_capture()?;
-    crop_png_to_rect(
-        &output,
+    crop_to_rect(
+        pixels(display_capture()?)?,
         crop.x,
         crop.y,
         crop.width,
@@ -1371,11 +1066,11 @@ fn crop_attested_window(
     )
 }
 
-impl WindowRoute {
+impl Backend {
     /// Capture window `xid` on this route. Wayland crops output pixels only
     /// when compositor metadata proves that the requested surface is
     /// currently rendered; otherwise it fails closed.
-    pub(crate) fn run_with_overlay_report(
+    pub(crate) fn capture_window(
         self,
         xid: u64,
         pid: Option<u32>,
@@ -1383,8 +1078,8 @@ impl WindowRoute {
         CapturedImage,
         Option<cursor_overlay::capture_exclusion::AgentOverlayCapture>,
     )> {
-        let png = match self {
-            WindowRoute::KWin => {
+        let frame = match self {
+            Backend::KWin => {
                 if !kwin_capture::knows_window(xid) {
                     return Outcome::NotApplicable;
                 }
@@ -1398,7 +1093,7 @@ impl WindowRoute {
                     })
                     .into()
             }
-            WindowRoute::Hyprland => hyprland::capture(xid, pid)
+            Backend::Hyprland => hyprland::capture(xid, pid)
                 .map_err(|error| {
                     tracing::debug!("Hyprland target capture refused: {error:#}");
                     surface_identity_unproven(
@@ -1407,39 +1102,39 @@ impl WindowRoute {
                     )
                 })
                 .into(),
-            WindowRoute::Niri => {
+            Backend::Niri => {
                 if !niri::is_session() {
                     return Outcome::NotApplicable;
                 }
                 niri_window_capture(xid, pid).into()
             }
-            WindowRoute::CuaCompositor => cua_compositor_capture::capture(xid, pid)
+            Backend::Injected => cua_compositor_capture::capture(xid, pid)
                 .map_err(|error| {
                     surface_identity_unproven(xid, format!("cua-compositor: {error:#}"))
                 })
                 .into(),
-            WindowRoute::GnomeHelper => {
-                match gnome_window_capture(xid, shell_helper::screenshot_window(xid, pid)) {
-                    Some(result) => result.into(),
-                    None => Outcome::NotApplicable,
-                }
+            Backend::Gnome => {
+                return Outcome::optional(
+                    gnome_window_capture(xid, shell_helper::screenshot_window(xid, pid))
+                        .transpose(),
+                )
+                .map(|bytes| (CapturedImage::Png(bytes), None))
             }
-            WindowRoute::ExtToplevel => ext_toplevel_window(xid, ext_toplevel_capture(xid)),
-            WindowRoute::OutputCrop => crop_attested_window(xid, wayland_window_crop, || {
-                crate::routes::routes().capture_display()
+            Backend::Ext => ext_toplevel_window(xid, ext_toplevel_capture(xid, pid)),
+            Backend::Wlr => crop_attested_window(xid, wayland_window_crop, || {
+                crate::desktop::desktop()
+                    .capture_display()
+                    .map(|(image, _)| image)
             })
             .into(),
-            WindowRoute::X11 => {
+            Backend::Portal | Backend::Sway | Backend::Umbriel => Outcome::NotApplicable,
+            Backend::X11 => {
                 return crate::capture::screenshot_window_image_with_overlay_report(xid)
                     .map(|(image, report)| (image, Some(report)))
                     .into();
             }
         };
-        match png {
-            Outcome::Done(bytes) => Outcome::Done((CapturedImage::Png(bytes), None)),
-            Outcome::NotApplicable => Outcome::NotApplicable,
-            Outcome::Refused(error) => Outcome::Refused(error),
-        }
+        frame.map(|frame| (CapturedImage::Rgba(frame), None))
     }
 }
 
@@ -1487,7 +1182,7 @@ fn niri_display_capture(wanted: Option<&str>) -> anyhow::Result<niri::DisplayCap
     // Read the transforms on both sides of the copy: a change in between
     // would orient the buffer with a transform it was not taken in.
     let before = niri::output_transforms()?;
-    let (png, output) = screencopy_output(wanted)?;
+    let (frame, output) = screencopy_output(wanted)?;
     let output = output.ok_or_else(|| {
         anyhow::anyhow!("niri capture needs the wl_output name (wl_output v4) of the copied output")
     })?;
@@ -1498,34 +1193,23 @@ fn niri_display_capture(wanted: Option<&str>) -> anyhow::Result<niri::DisplayCap
     if before.get(&output) != Some(&transform) {
         anyhow::bail!("the transform of niri output {output:?} changed during capture");
     }
-    let png = orient_png_for_niri_transform(png, transform)?;
-    let size = image::ImageReader::new(std::io::Cursor::new(&png))
-        .with_guessed_format()?
-        .into_dimensions()?;
+    let pixels = orient(
+        pixels(CapturedImage::Rgba(frame))?,
+        transform,
+        Backend::Niri,
+    )?;
     Ok(niri::DisplayCapture {
-        png,
+        pixels,
         output,
         transform,
-        size,
     })
-}
-
-/// Capture one niri output by name as its oriented PNG, for the multi-output
-/// composer.
-pub(crate) fn niri_capture_output_png(name: &str) -> anyhow::Result<Vec<u8>> {
-    niri_display_capture(Some(name)).map(|capture| capture.png)
-}
-
-/// Capture one Umbriel output by name as PNG, for the multi-output composer.
-pub(super) fn umbriel_capture_output_png(name: &str) -> anyhow::Result<Vec<u8>> {
-    screencopy_output(Some(name)).map(|(png, _)| png)
 }
 
 /// Copy the window's own toplevel when niri offers that source. Otherwise
 /// crop a settled display capture to a placed, unoverlapped window and scale
 /// it to the window's logical size, the window-local coordinate frame input
 /// uses. A window niri reports no place for refuses.
-fn niri_window_capture(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
+fn niri_window_capture(xid: u64, pid: Option<u32>) -> anyhow::Result<RgbaFrame> {
     // niri captures a toplevel directly once it ships
     // ext_foreign_toplevel_image_capture_source_manager_v1 (niri #4599,
     // merged for the release after 26.04). The toplevel identifier is the
@@ -1535,69 +1219,63 @@ fn niri_window_capture(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
         .map_err(|reason| surface_identity_unproven(xid, format!("niri: {reason}")))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     match ext_screencopy::screenshot_niri_toplevel(&xid.to_string(), deadline) {
-        Ok(png) => {
+        Ok(frame) => {
             tracing::debug!(
                 "niri: captured window {xid} through ext-image-copy-capture toplevel source"
             );
-            return fit_niri_window_png(png, size);
+            return match size {
+                Some(size) => fit_window(frame, size, image::imageops::FilterType::Triangle),
+                None => Ok(frame),
+            };
         }
         Err(error) => {
             tracing::debug!("niri toplevel capture unavailable; using geometry: {error:#}");
         }
     }
-    let (png, plan) = niri::capture_window(xid, pid, niri_display_capture)
+    let (output, plan) = niri::capture_window(xid, pid, niri_display_capture)
         .map_err(|reason| surface_identity_unproven(xid, format!("niri: {reason}")))?;
     let pixels = plan.pixels;
-    let crop = crop_png_to_rect(
-        &png,
+    let crop = crop_to_rect(
+        output,
         pixels.x,
         pixels.y,
         pixels.width,
         pixels.height,
         &format!("niri window {xid}"),
     )?;
-    let image = image::load_from_memory_with_format(&crop, image::ImageFormat::Png)?;
-    if (image.width(), image.height()) == (plan.width, plan.height) {
-        return Ok(crop);
-    }
-    let image = image.resize_exact(
-        plan.width,
-        plan.height,
+    fit_window(
+        crop,
+        (plan.width, plan.height),
         image::imageops::FilterType::Triangle,
-    );
-    let mut out = std::io::Cursor::new(Vec::new());
-    image.write_to(&mut out, image::ImageFormat::Png)?;
-    Ok(out.into_inner())
+    )
 }
 
-/// niri's toplevel capture is the client content box; window bounds include
-/// the server-side border. Scale the capture to the reported window size so
-/// window-relative coordinates and the screenshot share one frame.
-fn fit_niri_window_png(png: Vec<u8>, size: Option<(u32, u32)>) -> anyhow::Result<Vec<u8>> {
-    let Some(size) = size else {
-        return Ok(png);
-    };
-    let image = image::load_from_memory(&png)?;
-    if (image.width(), image.height()) == size {
-        return Ok(png);
+/// Window-local coordinates are logical. A compositor may supply physical
+/// pixels at a fractional scale. Resample once, before any image encoding.
+fn fit_window(
+    frame: RgbaFrame,
+    (width, height): (u32, u32),
+    filter: image::imageops::FilterType,
+) -> anyhow::Result<RgbaFrame> {
+    if (width, height) == (frame.width, frame.height) {
+        return Ok(frame);
     }
-    let image = image.resize_exact(size.0, size.1, image::imageops::FilterType::Triangle);
-    let mut out = std::io::Cursor::new(Vec::new());
-    image.write_to(&mut out, image::ImageFormat::Png)?;
-    Ok(out.into_inner())
+    shm::packed_len(width, height)?;
+    let pixels = pixels(CapturedImage::Rgba(frame))?;
+    Ok(rgba_frame(image::imageops::resize(
+        &pixels, width, height, filter,
+    )))
 }
 
-fn crop_png_to_rect(
-    output_png: &[u8],
+fn crop_to_rect(
+    image: image::RgbaImage,
     rect_x: i32,
     rect_y: i32,
     rect_width: u32,
     rect_height: u32,
     label: &str,
-) -> anyhow::Result<Vec<u8>> {
-    let image = image::load_from_memory(output_png)?;
-    let image_width = image.width();
-    let image_height = image.height();
+) -> anyhow::Result<RgbaFrame> {
+    let (image_width, image_height) = image.dimensions();
     let x = rect_x.max(0) as u32;
     let y = rect_y.max(0) as u32;
     if x >= image_width || y >= image_height {
@@ -1610,80 +1288,72 @@ fn crop_png_to_rect(
     if width == 0 || height == 0 {
         anyhow::bail!("{label} has empty capture geometry");
     }
-    let cropped = image.crop_imm(x, y, width, height);
-    let mut cursor = std::io::Cursor::new(Vec::new());
-    cropped.write_to(&mut cursor, image::ImageFormat::Png)?;
-    Ok(cursor.into_inner())
+    Ok(rgba_frame(if (width, height) == image.dimensions() {
+        image
+    } else {
+        image::imageops::crop_imm(&image, x, y, width, height).to_image()
+    }))
 }
 
-impl DisplayRoute {
-    /// Capture the whole display on this route.
-    pub(crate) fn run(self) -> Outcome<Vec<u8>> {
-        match self {
-            DisplayRoute::Niri => {
-                if !niri::is_session() {
-                    return Outcome::NotApplicable;
-                }
-                niri_display_capture(None).map(|capture| capture.png).into()
+impl Backend {
+    pub(crate) fn compose_display(self, frame: &DesktopFrame) -> anyhow::Result<CapturedImage> {
+        let canvas = frame.compose(|output| match self {
+            Self::Hyprland => hyprland::capture_output(&output.name),
+            Self::Niri => Ok(niri_display_capture(Some(&output.name))?.pixels),
+            Self::Umbriel => pixels(CapturedImage::Rgba(
+                screencopy_output(Some(&output.name))?.0,
+            )),
+            _ => anyhow::bail!("{self:?} does not capture individual outputs"),
+        })?;
+        Ok(CapturedImage::Rgba(rgba_frame(canvas)))
+    }
+
+    pub(crate) fn capture_display(
+        self,
+    ) -> Outcome<(CapturedImage, crate::capture::DisplayCoverage)> {
+        let image = match self {
+            Self::Niri if niri::is_session() => niri_display_capture(None)
+                .map(|c| CapturedImage::Rgba(rgba_frame(c.pixels)))
+                .into(),
+            Self::Hyprland if hyprland::is_session() => {
+                Outcome::optional(hyprland::composite_desktop_capture().transpose())
             }
-            // The desktop action frame spans every powered output. The routes
-            // after this copy only the first output, so a multi-monitor layout
-            // is composed per output; a single output passes on.
-            DisplayRoute::HyprlandOutputs => {
-                if !hyprland::is_session() {
-                    return Outcome::NotApplicable;
-                }
-                match hyprland::composite_desktop_capture() {
-                    Some(capture) => capture.into(),
-                    None => Outcome::NotApplicable,
-                }
-            }
-            // The opt-in GNOME compositor helper avoids probing wlroots-only
-            // protocols and captures the Shell stage without consent. If the
-            // helper is present but capture fails, do not fall through to
-            // GNOME's portal implementation: on GNOME 50 a malformed 0x0 cursor
-            // sprite can crash Shell in GNOME's unsafe stage-content capture path.
-            DisplayRoute::GnomeHelper => match checked_shell_helper_capture(
-                shell_helper::available(),
-                shell_helper::screenshot_display,
-            ) {
-                Some(result) => result.into(),
-                None => Outcome::NotApplicable,
-            },
-            // Every output from KWin, with no portal request to wait on.
-            DisplayRoute::KWinWorkspace => match kwin_workspace_capture(
+            Self::Gnome => Outcome::optional(
+                checked_shell_helper_capture(
+                    shell_helper::available(),
+                    shell_helper::screenshot_display,
+                )
+                .transpose(),
+            )
+            .map(CapturedImage::Png),
+            Self::KWin => kwin_workspace_capture(
                 kwin_capture::may_be_session(),
                 kwin_access::allowed,
                 kwin_capture::capture_workspace,
-            ) {
-                Some(bytes) => Outcome::Done(bytes),
-                None => Outcome::NotApplicable,
-            },
-            // Native wlroots screencopy (fast, zero consent).
-            DisplayRoute::WlrScreencopy => match screenshot_bytes() {
-                Ok(bytes) => orient_display_png(bytes).into(),
-                Err(e) => {
-                    tracing::debug!(
-                        "wlroots screencopy unavailable ({e}); trying ext-image-copy-capture-v1"
-                    );
-                    Outcome::NotApplicable
+            )
+            .map_or(Outcome::NotApplicable, |frame| {
+                Outcome::Done(CapturedImage::Rgba(frame))
+            }),
+            Self::Wlr | Self::Ext => {
+                let frame = if self == Self::Wlr {
+                    capture_output()
+                } else {
+                    ext_screencopy::capture_output().map(CapturedImage::Rgba)
+                };
+                match frame {
+                    Ok(image) => orient_display(image).into(),
+                    Err(error) => {
+                        tracing::debug!(adapter=?self, %error, "output copy unavailable");
+                        Outcome::NotApplicable
+                    }
                 }
-            },
-            // sway 1.10+, labwc 0.8+, hyprland, KDE 6.2+, GNOME 47+.
-            DisplayRoute::ExtImageCopy => match ext_screencopy::screenshot_via_ext_copy() {
-                Ok(bytes) => orient_display_png(bytes).into(),
-                Err(e) => {
-                    tracing::debug!(
-                        "ext-image-copy-capture-v1 unavailable ({e}); trying xdg-desktop-portal"
-                    );
-                    Outcome::NotApplicable
-                }
-            },
-            // GNOME, KDE, COSMIC fallback. Asks once and saves the answer; the
-            // request has a 30-second deadline, after which X11 is tried.
-            DisplayRoute::Portal => portal_route(portal_screenshot::screenshot_via_portal),
-            DisplayRoute::X11Root => crate::capture::screenshot_display_bytes_x11().into(),
-        }
+            }
+            Self::Portal => Outcome::optional(portal_screenshot::screenshot_via_portal())
+                .map(CapturedImage::Png),
+            Self::X11 => return crate::capture::screenshot_display_x11().into(),
+            _ => Outcome::NotApplicable,
+        };
+        image.map(|image| (image, crate::capture::DisplayCoverage::Screen))
     }
 }
 
@@ -1697,49 +1367,38 @@ pub(crate) fn logical_output_size(mode: (u32, u32), transform: u32) -> (u32, u32
     }
 }
 
-/// Rotate a native-orientation output capture into the logical frame for a
-/// wl_output transform. `image::rotate90` is clockwise, which is what a
-/// transform-1 (portrait) Hyprland output needs. Flipped transforms refuse.
-fn rotate_png_for_output_transform(png: Vec<u8>, transform: u32) -> anyhow::Result<Vec<u8>> {
-    let rotate: fn(&image::DynamicImage) -> image::DynamicImage = match transform {
-        0 => return Ok(png),
-        1 => image::DynamicImage::rotate90,
-        2 => image::DynamicImage::rotate180,
-        3 => image::DynamicImage::rotate270,
+/// Rotate physical output pixels into logical layout orientation. Nested
+/// niri additionally supports pure horizontal and vertical flips.
+fn orient(
+    image: image::RgbaImage,
+    transform: u32,
+    backend: Backend,
+) -> anyhow::Result<image::RgbaImage> {
+    use image::imageops::*;
+    Ok(match transform {
+        0 => image,
+        1 => rotate90(&image),
+        2 => rotate180(&image),
+        3 => rotate270(&image),
+        4 if backend == Backend::Niri => flip_horizontal(&image),
+        6 if backend == Backend::Niri => flip_vertical(&image),
+        other if backend == Backend::Niri => {
+            anyhow::bail!("niri output transform {other} is not supported for capture")
+        }
         other => anyhow::bail!("flipped output transform {other} is not supported"),
-    };
-    let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png)?;
-    let mut out = Vec::new();
-    rotate(&img).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)?;
-    Ok(out)
+    })
 }
 
-/// Full-display screencopy returns the output buffer in the panel's native
-/// orientation. On Hyprland, turn it into the logical desktop frame
-/// so the screenshot matches what the user sees and what desktop-scope input
-/// uses.
-fn orient_display_png(png: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+fn orient_display(image: CapturedImage) -> anyhow::Result<CapturedImage> {
     if !hyprland::is_session() {
-        return Ok(png);
+        return Ok(image);
     }
-    rotate_png_for_output_transform(png, hyprland::single_output_transform()?)
-}
-
-/// niri output transforms: rotations as on Hyprland, plus the two pure
-/// flips. A nested niri forces `Flipped180` (a vertical flip) on its winit
-/// output, so its screencopy buffer is upside down. Flips combined with a
-/// quarter turn are refused rather than guessed.
-fn orient_png_for_niri_transform(png: Vec<u8>, transform: u32) -> anyhow::Result<Vec<u8>> {
-    let flip: fn(&image::DynamicImage) -> image::DynamicImage = match transform {
-        0..=3 => return rotate_png_for_output_transform(png, transform),
-        4 => image::DynamicImage::fliph,
-        6 => image::DynamicImage::flipv,
-        other => anyhow::bail!("niri output transform {other} is not supported for capture"),
-    };
-    let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png)?;
-    let mut out = Vec::new();
-    flip(&img).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)?;
-    Ok(out)
+    let transform = hyprland::single_output_transform()?;
+    if transform == 0 {
+        return Ok(image);
+    }
+    let image = orient(pixels(image)?, transform, Backend::Hyprland)?;
+    Ok(CapturedImage::Rgba(rgba_frame(image)))
 }
 
 fn checked_shell_helper_capture(
@@ -1754,11 +1413,11 @@ fn checked_shell_helper_capture(
 /// saved portal Deny: ScreenShot2 doesn't ask the portal, so skipping the switch
 /// would capture a desktop the user refused. A failure falls through to the
 /// tiers below.
-fn kwin_workspace_capture(
+fn kwin_workspace_capture<T>(
     may_be_kwin: bool,
     allowed: impl FnOnce() -> bool,
-    capture: impl FnOnce() -> anyhow::Result<Vec<u8>>,
-) -> Option<Vec<u8>> {
+    capture: impl FnOnce() -> anyhow::Result<T>,
+) -> Option<T> {
     if !may_be_kwin || !allowed() {
         return None;
     }
@@ -1767,19 +1426,9 @@ fn kwin_workspace_capture(
         .ok()
 }
 
-/// The portal route: a refusal (`Err`) is terminal; only an unavailable
-/// portal (`Ok(None)`) passes on.
-fn portal_route(portal: impl FnOnce() -> anyhow::Result<Option<Vec<u8>>>) -> Outcome<Vec<u8>> {
-    match portal() {
-        Ok(Some(bytes)) => Outcome::Done(bytes),
-        Ok(None) => Outcome::NotApplicable,
-        Err(error) => Outcome::Refused(error),
-    }
-}
-
 // ── Input session helper ─────────────────────────────────────────────────────
 
-/// Sentinel substring carried by the `open_vptr_session` error when the
+/// Sentinel substring carried by the `open_vptr_session_in` error when the
 /// compositor exposes no `zwlr_virtual_pointer_manager_v1` (KWin/Plasma,
 /// Mutter/GNOME). The input dispatch matches on this to decide whether the
 /// libei/portal fallback ([`libei`]) can recover the call. Kept as a string
@@ -1788,7 +1437,7 @@ fn portal_route(portal: impl FnOnce() -> anyhow::Result<Option<Vec<u8>>>) -> Out
 pub const NO_VPTR_MARKER: &str = "no-zwlr-virtual-pointer";
 
 /// True when `err` is the "compositor has no wlroots virtual-pointer" failure
-/// from [`open_vptr_session`] — i.e. the point where a non-wlroots compositor
+/// from [`open_vptr_session_in`] — i.e. the point where a non-wlroots compositor
 /// needs the libei fallback rather than a hard error.
 fn is_no_vptr(err: &anyhow::Error) -> bool {
     err.to_string().contains(NO_VPTR_MARKER)
@@ -1802,9 +1451,14 @@ fn is_no_vptr(err: &anyhow::Error) -> bool {
 /// KDE/GNOME input recovery flows.
 fn with_libei_fallback<T>(
     f: impl FnOnce() -> anyhow::Result<T>,
-    fallback: impl FnOnce() -> anyhow::Result<T>,
+    #[cfg(feature = "portal-input")] fallback: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    libei_recovery(niri::is_session(), f, fallback)
+    libei_recovery(
+        niri::is_session(),
+        f,
+        #[cfg(feature = "portal-input")]
+        fallback,
+    )
 }
 
 /// [`with_libei_fallback`] for a session known to be (or not be) niri.
@@ -1813,12 +1467,15 @@ fn with_libei_fallback<T>(
 fn libei_recovery<T>(
     on_niri: bool,
     f: impl FnOnce() -> anyhow::Result<T>,
-    fallback: impl FnOnce() -> anyhow::Result<T>,
+    #[cfg(feature = "portal-input")] fallback: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     match virtual_pointer_outcome(on_niri, f()) {
         Outcome::Done(value) => Ok(value),
         Outcome::Refused(error) => Err(error),
+        #[cfg(feature = "portal-input")]
         Outcome::NotApplicable => fallback(),
+        #[cfg(not(feature = "portal-input"))]
+        Outcome::NotApplicable => unreachable!("no virtual-pointer fallback compiled in"),
     }
 }
 
@@ -1840,7 +1497,7 @@ fn virtual_pointer_outcome<T>(on_niri: bool, result: anyhow::Result<T>) -> Outco
 }
 
 /// Live virtual-pointer session: connection + queue + the bound objects every
-/// pointer op (click, scroll, drag) needs. Returned by [`open_vptr_session`].
+/// pointer op (click, scroll, drag) needs. Returned by [`open_vptr_session_in`].
 pub struct VptrSession {
     pub conn: Connection,
     queue: wayland_client::EventQueue<State>,
@@ -1873,9 +1530,13 @@ impl VptrSession {
 
     /// Send pointer events, unless the tool call this action serves is over
     /// (see [`crate::input::action`]), then wait for the compositor.
-    fn send(&mut self, events: impl FnOnce(&ZwlrVirtualPointerV1)) -> anyhow::Result<()> {
+    fn send(
+        &mut self,
+        req: Request<'_>,
+        events: impl FnOnce(&ZwlrVirtualPointerV1),
+    ) -> anyhow::Result<()> {
         let (conn, vptr) = (&self.conn, &self.vptr);
-        crate::input::action::admit(|| {
+        req.admit(|| {
             events(vptr);
             vptr.frame();
             conn.flush()
@@ -1883,14 +1544,16 @@ impl VptrSession {
         self.sync()
     }
 
-    fn motion(&mut self, px: u32, py: u32) -> anyhow::Result<()> {
+    fn motion(&mut self, req: Request<'_>, px: u32, py: u32) -> anyhow::Result<()> {
         let (w, h) = (self.output_w, self.output_h);
-        self.send(|vptr| vptr.motion_absolute(event_time_ms(), px, py, w, h))
+        self.send(req, |vptr| {
+            vptr.motion_absolute(event_time_ms(), px, py, w, h)
+        })
     }
 
-    fn press(&mut self, button: u32) -> anyhow::Result<()> {
+    fn press(&mut self, req: Request<'_>, button: u32) -> anyhow::Result<()> {
         let (conn, vptr) = (&self.conn, &self.vptr);
-        crate::input::action::admit(|| {
+        req.admit(|| {
             vptr.button(event_time_ms(), button, ButtonState::Pressed);
             vptr.frame();
             conn.flush()
@@ -1913,14 +1576,6 @@ impl VptrSession {
         self.done = true;
         self.vptr.destroy();
         self.sync()
-    }
-
-    /// Hand the connection and the virtual pointer, with its pressed
-    /// buttons, to an owner that keeps them across calls.
-    fn keep(mut self) -> (Connection, ZwlrVirtualPointerV1) {
-        self.done = true;
-        self.held.clear();
-        (self.conn.clone(), self.vptr.clone())
     }
 
     /// Layout point -> clamped `motion_absolute` coordinates.
@@ -1965,41 +1620,32 @@ fn pointer_reaches(origin_x: i32, origin_y: i32, w: u32, h: u32, x: i32, y: i32)
 /// keep the frame at the layout origin and the pointer on the output's own mode.
 #[derive(Clone, Debug, Default)]
 pub struct DesktopInputSpace {
-    snapshot: Option<hyprland::DesktopSnapshot>,
+    snapshot: Option<DesktopSnapshot>,
     kwin_distorted: Option<logical_layout::DistortedCapture>,
 }
 
 impl DesktopInputSpace {
     pub fn current() -> anyhow::Result<Self> {
-        if is_wayland() && hyprland::is_session() {
-            return Ok(Self {
-                snapshot: Some(hyprland::desktop_snapshot()?),
-                kwin_distorted: None,
-            });
-        }
-        if niri::is_session() {
-            return Ok(Self {
-                snapshot: Some(niri::desktop_snapshot()?),
-                kwin_distorted: None,
-            });
-        }
-        if umbriel_ipc::is_session() {
-            return Ok(Self {
-                snapshot: Some(umbriel_ipc::desktop_snapshot()?),
-                kwin_distorted: None,
-            });
-        }
-        // KWin and Mutter input goes through libei, which takes layout
-        // coordinates, so it has no virtual-pointer layout to qualify.
-        let Some(layout) = logical_desktop_layout()? else {
-            return Ok(Self::default());
+        let snapshot = match ipc_layout_backend() {
+            Some(Backend::Hyprland) => hyprland::desktop_snapshot()?,
+            Some(Backend::Niri) => niri::desktop_snapshot()?,
+            Some(Backend::Umbriel) => umbriel_ipc::desktop_snapshot()?,
+            _ => {
+                let Some(layout) = logical_desktop_layout()? else {
+                    return Ok(Self::default());
+                };
+                return Ok(Self {
+                    snapshot: Some(DesktopSnapshot {
+                        frame: layout.frame,
+                        pointer: None,
+                    }),
+                    kwin_distorted: layout.distorted,
+                });
+            }
         };
         Ok(Self {
-            snapshot: Some(hyprland::DesktopSnapshot {
-                frame: layout.frame,
-                pointer: None,
-            }),
-            kwin_distorted: layout.distorted,
+            snapshot: Some(snapshot),
+            kwin_distorted: None,
         })
     }
 
@@ -2037,22 +1683,24 @@ mod desktop_input_space_tests {
 
     fn space() -> DesktopInputSpace {
         DesktopInputSpace {
-            snapshot: Some(hyprland::DesktopSnapshot {
-                frame: hyprland::DesktopFrame {
+            snapshot: Some(DesktopSnapshot {
+                frame: DesktopFrame {
                     x: 100,
                     y: 50,
                     width: 250,
                     height: 100,
                     scale: 1.0,
                     outputs: vec![
-                        hyprland::FrameOutput {
+                        frame::FrameOutput {
+                            scale: 1.,
                             name: "DP-1".into(),
                             x: 100,
                             y: 50,
                             width: 100,
                             height: 100,
                         },
-                        hyprland::FrameOutput {
+                        frame::FrameOutput {
+                            scale: 1.,
                             name: "DP-2".into(),
                             x: 250,
                             y: 50,
@@ -2087,9 +1735,9 @@ impl VptrSession {
     /// motion: a window mapped under a stationary pointer (a terminal opened
     /// from the keyboard) never got the wheel or the button that followed.
     /// Approaching from the next pixel always moves the pointer.
-    fn point_at(&mut self, px: u32, py: u32) -> anyhow::Result<()> {
-        self.motion(approach_pixel(px, self.output_w), py)?;
-        self.motion(px, py)
+    fn point_at(&mut self, req: Request<'_>, px: u32, py: u32) -> anyhow::Result<()> {
+        self.motion(req, approach_pixel(px, self.output_w), py)?;
+        self.motion(req, px, py)
     }
 }
 
@@ -2127,41 +1775,71 @@ fn approach_pixel(px: u32, extent: u32) -> u32 {
     }
 }
 
-/// Logical desktop frame published by a compositor adapter whose geometry is
-/// in logical pixels, or `None` when callers keep the protocol-native frame
-/// (for example the full-output screencopy buffer on Sway). Desktop capture
-/// and the virtual pointer both read this, so a desktop screenshot pixel and a
-/// pointer coordinate always share one frame.
-pub(crate) fn compositor_logical_frame() -> Option<anyhow::Result<(u32, u32)>> {
-    if niri::is_session() {
-        return Some(
-            niri::desktop_snapshot().map(|snapshot| (snapshot.frame.width, snapshot.frame.height)),
-        );
+/// The three IPC compositors resolve output names and origins themselves.
+/// Mutter and KWin expose logical rectangles through xdg-output.
+fn ipc_layout_backend() -> Option<Backend> {
+    if !is_wayland() {
+        return None;
     }
     if hyprland::is_session() {
-        return Some(hyprland::screen_size().map(|(width, height, _scale)| (width, height)));
+        Some(Backend::Hyprland)
+    } else if niri::is_session() {
+        Some(Backend::Niri)
+    } else if umbriel_ipc::is_session() {
+        Some(Backend::Umbriel)
+    } else {
+        None
     }
-    if umbriel_ipc::is_session() {
-        return Some(
-            umbriel_ipc::desktop_snapshot()
-                .map(|snapshot| (snapshot.frame.width, snapshot.frame.height)),
-        );
-    }
-    logical_desktop_layout()
-        .transpose()
-        .map(|layout| layout.map(|layout| (layout.frame.width, layout.frame.height)))
 }
 
-/// The KWin or GNOME Mutter desktop layout: their pointer input is logical
-/// while their screenshots can be physical, so a screenshot pixel and a
-/// pointer coordinate only agree in this frame. `None` on any other
-/// compositor; one that cannot report a usable layout is an error rather than
-/// a silent return to the mismatched physical frame.
-pub(crate) fn logical_desktop_layout() -> anyhow::Result<Option<logical_layout::DesktopLayout>> {
-    if !is_wayland() || hyprland::is_session() || niri::is_session() || umbriel_ipc::is_session() {
+pub(crate) fn desktop_layout() -> anyhow::Result<Option<logical_layout::DesktopLayout>> {
+    match ipc_layout()? {
+        None if is_wayland() => logical_layout::desktop_layout(),
+        layout => Ok(layout),
+    }
+}
+
+pub(crate) fn ipc_layout() -> anyhow::Result<Option<logical_layout::DesktopLayout>> {
+    let Some(backend) = ipc_layout_backend() else {
+        return Ok(None);
+    };
+    let (frame, composite) = match backend {
+        Backend::Hyprland => {
+            let plan = hyprland::desktop_capture_plan()?;
+            (plan.frame, plan.composite)
+        }
+        Backend::Niri => {
+            let frame = niri::desktop_snapshot()?.frame;
+            let composite = frame.outputs.len() > 1;
+            (frame, composite)
+        }
+        Backend::Umbriel => (umbriel_ipc::desktop_snapshot()?.frame, true),
+        _ => return Ok(None),
+    };
+    Ok(Some(logical_layout::DesktopLayout {
+        backend,
+        frame,
+        composite,
+        distorted: None,
+    }))
+}
+
+fn logical_desktop_layout() -> anyhow::Result<Option<logical_layout::DesktopLayout>> {
+    if !is_wayland() || ipc_layout_backend().is_some() {
         return Ok(None);
     }
     logical_layout::desktop_layout()
+}
+
+pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, serde_json::Value)>> {
+    let report = match ipc_layout_backend() {
+        Some(Backend::Hyprland) => hyprland::screen_report()?,
+        Some(Backend::Niri) => niri::screen_report()?,
+        Some(Backend::Umbriel) => umbriel_ipc::screen_report()?,
+        _ if is_wayland() => return logical_layout::screen_report(),
+        _ => return Ok(None),
+    };
+    Ok(Some(report))
 }
 
 /// Pointer space for `zwlr_virtual_pointer_v1::motion_absolute`, as
@@ -2174,14 +1852,11 @@ pub(crate) fn logical_desktop_layout() -> anyhow::Result<Option<logical_layout::
 /// every valid `wl_output` transform (`0..=7`) and fails closed on invalid
 /// monitor geometry rather than falling back to a single `wl_output` mode.
 fn virtual_pointer_space(output_mode: (u32, u32)) -> anyhow::Result<(i32, i32, u32, u32)> {
-    let layout = if hyprland::is_session() {
-        hyprland::pointer_space()?
-    } else if niri::is_session() {
-        Some(niri::pointer_space()?)
-    } else if umbriel_ipc::is_session() {
-        Some(umbriel_ipc::pointer_space()?)
-    } else {
-        None
+    let layout = match ipc_layout_backend() {
+        Some(Backend::Hyprland) => hyprland::pointer_space()?,
+        Some(Backend::Niri) => Some(niri::pointer_space()?),
+        Some(Backend::Umbriel) => Some(umbriel_ipc::pointer_space()?),
+        _ => None,
     };
     Ok(select_virtual_pointer_space(output_mode, layout))
 }
@@ -2194,37 +1869,29 @@ fn select_virtual_pointer_space(
     (x, y, width.max(1), height.max(1))
 }
 
-/// Bind manager + seat + virtual-pointer + first output, optionally activate a
-/// foreign-toplevel by `window_id` so the synthesised events land on it, and
-/// return the live session that scroll / drag / click reuse. Wayland forbids a
-/// client from knowing another window's on-screen geometry, so we drive every
-/// pointer event in *output* coordinates and rely on the activated toplevel
-/// covering the centre.
-pub fn open_vptr_session(activate_window_id: Option<u64>) -> anyhow::Result<VptrSession> {
-    open_vptr_session_in(activate_window_id, None)
-}
-
-/// [`open_vptr_session`] sized from `snapshot` when a desktop action was
-/// addressed in one.
+/// Open a virtual-pointer session, sized from `snapshot` when a desktop action
+/// was addressed in one.
 fn open_vptr_session_in(
+    req: Request<'_>,
     activate_window_id: Option<u64>,
-    snapshot: Option<&hyprland::DesktopSnapshot>,
+    snapshot: Option<&DesktopSnapshot>,
 ) -> anyhow::Result<VptrSession> {
     let niri = niri::is_session();
     let conn = wayland_connection(niri)?;
-    open_vptr_session_on(conn, niri, activate_window_id, snapshot)
+    open_vptr_session_on(req, conn, niri, activate_window_id, snapshot)
 }
 
 fn open_vptr_session_on(
+    req: Request<'_>,
     conn: Connection,
     niri: bool,
     activate_window_id: Option<u64>,
-    snapshot: Option<&hyprland::DesktopSnapshot>,
+    snapshot: Option<&DesktopSnapshot>,
 ) -> anyhow::Result<VptrSession> {
     // A niri window is activated by the pointer gate, once the action is
     // admitted; its id never reaches the foreign-toplevel match below.
     let deadline = niri.then(|| {
-        crate::input::action::current().map_or_else(
+        req.action.map_or_else(
             || std::time::Instant::now() + NIRI_POINTER_TIMEOUT,
             |action| action.deadline(),
         )
@@ -2246,7 +1913,7 @@ fn open_vptr_session_on(
     // fallback dead. See #1982.
     // KWin's input gate sees only libei input, so the virtual pointer stands
     // down while one is armed.
-    let vptr_manager = state.vptr_manager.clone().filter(|_| !kwin_gate::armed());
+    let vptr_manager = state.vptr_manager.clone().filter(|_| req.gate.is_none());
     let mgr = vptr_manager.ok_or_else(|| {
         if PORTAL_INPUT_ENABLED {
             // The caller (via `with_libei_fallback`) recognises NO_VPTR_MARKER
@@ -2336,14 +2003,15 @@ pub(crate) fn is_kwin_window(window_id: u64) -> bool {
 /// Run `body`, the input for `window`, with KWin's input gate armed for it
 /// when it is a KWin handle: then the input reaches that window or nothing.
 fn kwin_bound<T>(
+    req: Request<'_>,
     window: Option<u64>,
-    body: impl FnOnce() -> anyhow::Result<T>,
+    body: impl FnOnce(Request<'_>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     match window {
         Some(window_id) if kwin_capture::knows_window(window_id) => {
-            kwin_gate::gated(window_id, body)
+            kwin_gate::gated(req, window_id, body)
         }
-        _ => body(),
+        _ => body(req),
     }
 }
 
@@ -2369,7 +2037,7 @@ pub fn activate_window(window_id: u64, target_pid: Option<u32>) -> anyhow::Resul
     if kwin_capture::knows_window(window_id) {
         return kwin_capture::activate(window_id, target_pid);
     }
-    activate_window_for_input_target(window_id, target_pid)
+    activate_window_for_input_target(crate::input::Request::default(), window_id, target_pid)
 }
 
 /// Focus and raise a specific native Wayland toplevel before focus-bound
@@ -2377,25 +2045,26 @@ pub fn activate_window(window_id: u64, target_pid: Option<u32>) -> anyhow::Resul
 /// foreign-toplevel protocol; GNOME uses the bundled compositor helper. Other
 /// compositors must refuse until they provide an equally target-addressable
 /// adapter, because global injection without this gate can affect the wrong app.
-pub fn activate_window_for_input(window_id: u64) -> anyhow::Result<()> {
+pub fn activate_window_for_input(req: Request<'_>, window_id: u64) -> anyhow::Result<()> {
     let pid = crate::atspi::list_windows(None)
         .into_iter()
         .find(|window| window.xid == window_id)
         .and_then(|window| window.pid);
-    activate_window_for_input_target(window_id, pid)
+    activate_window_for_input_target(req, window_id, pid)
 }
 
 /// Activate a Wayland target with an explicit process identity when available.
 /// The bundled compositor does not depend on connection-local Wayland object
 /// ids: its control protocol resolves the one mapped toplevel owned by `pid`.
 pub fn activate_window_for_input_target(
+    req: Request<'_>,
     window_id: u64,
     target_pid: Option<u32>,
 ) -> anyhow::Result<()> {
     if kwin_capture::knows_window(window_id) {
         // Only under the window's own input gate, which holds back whatever
         // would reach another window if focus moves again.
-        return kwin_gate::activate_for_input(window_id, target_pid);
+        return kwin_gate::activate_for_input(req, window_id, target_pid);
     }
     if is_wayland() && hyprland::is_session() {
         // A full compositor address must never enter the generic protocol-id
@@ -2409,7 +2078,7 @@ pub fn activate_window_for_input_target(
     if niri::is_session() {
         // A niri id never enters the foreign-toplevel title route: focus the
         // exact window and read the focus back.
-        return niri::activate(window_id, target_pid);
+        return niri::activate(req, window_id, target_pid);
     }
     if umbriel_ipc::is_session() {
         return umbriel_ipc::activate(window_id, target_pid);
@@ -2420,9 +2089,8 @@ pub fn activate_window_for_input_target(
                 "foreground_unavailable: cua-compositor activation requires a verified target pid"
             )
         })?;
-        inject_send(&[format!("f {pid}")])?;
-        remember_inject_focused_target(pid, window_id);
-        crate::interaction::pause(std::time::Duration::from_millis(60));
+        inject_send(req, &[format!("f {pid}")])?;
+        req.pause(std::time::Duration::from_millis(60));
         return Ok(());
     }
 
@@ -2443,8 +2111,7 @@ pub fn activate_window_for_input_target(
     ) {
         let protocol_id = handle.id().protocol_id();
         handle.activate(&seat);
-        let deadline =
-            crate::interaction::operation_deadline(std::time::Duration::from_millis(500));
+        let deadline = req.deadline(std::time::Duration::from_millis(500));
         let activated = crate::interaction::confirm(deadline, |_| {
             queue.roundtrip(&mut state)?;
             anyhow::Ok(
@@ -2460,7 +2127,7 @@ pub fn activate_window_for_input_target(
     }
 
     if shell_helper::activate_window(window_id) {
-        crate::interaction::pause(std::time::Duration::from_millis(60));
+        req.pause(std::time::Duration::from_millis(60));
         return Ok(());
     }
 
@@ -2528,10 +2195,8 @@ fn wlr_windows_from_state(state: &State) -> Vec<WindowInfo> {
 }
 
 fn cached_wlr_identity(id: u64) -> Option<crate::wlr_foreign_toplevel::TargetIdentity> {
-    identity_registry()
-        .lock()
-        .ok()
-        .and_then(|registry| registry.get(&id).cloned())
+    ids()
+        .label(id)
         .map(|cached| crate::wlr_foreign_toplevel::TargetIdentity {
             title: cached.title,
             app_id: cached.app_id,
@@ -2557,16 +2222,19 @@ fn atspi_wlr_identity(
 }
 
 fn refresh_wlr_registry(state: &State, window_id: u64, atspi_windows: &[WindowInfo]) {
-    let existing_identities: HashMap<u64, ToplevelIdentity> = identity_registry()
-        .lock()
-        .map(|registry| registry.clone())
-        .unwrap_or_default();
-    let enriched =
-        enrich_native_windows(wlr_windows_from_state(state), atspi_windows.to_vec(), false);
+    let mut enriched = enrich_native_windows(wlr_windows_from_state(state), atspi_windows, false);
+    if !is_inject_mode()
+        && enriched
+            .iter()
+            .any(|w| w.pid.is_none() && !w.app_name.trim().is_empty())
+    {
+        ext_toplevel::correlate_unmatched_wlr_windows(&mut enriched, Some(atspi_windows));
+    }
     let mut to_remember = Vec::new();
     for window in enriched {
         let live_title = undecorated_native_title(&window);
-        let conflicts = existing_identities.get(&window.xid).is_some_and(|prior| {
+        let known = ids().label(window.xid);
+        let conflicts = known.as_ref().is_some_and(|prior| {
             crate::wlr_foreign_toplevel::identity_conflicts(
                 &prior.title,
                 &prior.app_id,
@@ -2577,26 +2245,18 @@ fn refresh_wlr_registry(state: &State, window_id: u64, atspi_windows: &[WindowIn
         if conflicts {
             continue;
         }
-        if !existing_identities.contains_key(&window.xid) {
-            remember_identity(
-                window.xid,
-                &Toplevel {
-                    title: live_title.to_owned(),
-                    app_id: window.app_name.clone(),
-                    closed: false,
-                    activated: false,
-                },
-            );
+        if known.is_none() {
+            ids().name(window.xid, live_title, &window.app_name);
         }
         to_remember.push(window);
     }
-    remember_listed_windows(&to_remember);
+    remember_listed_windows(&to_remember, None);
 
     let is_live_wlr_id = u32::try_from(window_id).is_ok_and(|id| state.toplevels.contains_key(&id));
     if !is_live_wlr_id {
         let ext_matched = ext_capture_listing().is_some_and(|ext_windows| {
             let matched = ext_windows.iter().any(|window| window.xid == window_id);
-            remember_listed_windows(&ext_windows);
+            remember_listed_windows(&ext_windows, None);
             matched
         });
         if !ext_matched {
@@ -2605,7 +2265,7 @@ fn refresh_wlr_registry(state: &State, window_id: u64, atspi_windows: &[WindowIn
                 .filter(|window| window.xid == window_id)
                 .cloned()
                 .collect();
-            remember_listed_windows(&matching);
+            remember_listed_windows(&matching, None);
         }
     }
 }
@@ -2847,43 +2507,45 @@ fn output_dimensions() -> anyhow::Result<(u32, u32)> {
     Ok((state.output_w.max(1), state.output_h.max(1)))
 }
 
-/// Map a cua/X11 pointer button (1=left / 2=middle / 3=right) to its evdev
-/// code, which is what `zwlr_virtual_pointer_v1::button` expects.
-pub fn evdev_pointer_button(button: u8) -> u32 {
-    match button {
-        2 => 0x112, // BTN_MIDDLE
-        3 => 0x111, // BTN_RIGHT
-        _ => 0x110, // BTN_LEFT
+/// Linux evdev codes used by the virtual pointer, nested compositor and EIS.
+#[derive(Debug, Clone, Copy)]
+#[repr(u32)]
+pub enum PointerButton {
+    Left = BTN_LEFT,
+    Right = 0x111,
+    Middle = 0x112,
+}
+
+impl From<u8> for PointerButton {
+    fn from(button: u8) -> Self {
+        match button {
+            2 => Self::Middle,
+            3 => Self::Right,
+            _ => Self::Left,
+        }
     }
 }
 
-fn event_time_ms() -> u32 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_millis()
-        .clamp(1, u32::MAX as u128) as u32
+pub fn evdev_pointer_button(button: u8) -> u32 {
+    PointerButton::from(button) as u32
 }
 
-/// Click a native Wayland toplevel identified by its `window_id` (the
-/// foreign-toplevel protocol id from `list_windows`) at output-relative
-/// `(x, y)`, with `button` (1/2/3 = left/middle/right) emitted `count` times.
-/// Coordinates default to the output centre when both x and y are zero so
-/// the legacy focus-based behaviour is preserved when callers can't supply
-/// real coords. A short delay between iterations gives the compositor time
-/// to discriminate single vs. double clicks.
-pub fn click(window_id: u64, at: AimedPoint, count: u32, button: u8) -> anyhow::Result<()> {
-    kwin_bound(Some(window_id), || {
-        with_libei_fallback(
-            || click_vptr(Some(window_id), at, count, button, None),
-            || {
-                libei_wait_pointer_ready()?;
-                activate_window_for_input(window_id)?;
-                libei_click(at.point.0, at.point.1, count, button)
-            },
-        )
-    })
+fn monotonic_us() -> u64 {
+    let mut value = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut value) } != 0 {
+        return 0;
+    }
+    (value.tv_sec as u64)
+        .saturating_mul(1_000_000)
+        .saturating_add(value.tv_nsec as u64 / 1000)
+}
+
+/// Wayland uses a wrapping 32-bit millisecond clock.
+fn event_time_ms() -> u32 {
+    ((monotonic_us() / 1000) as u32).max(1)
 }
 
 /// Click through a foreground target already guarded by
@@ -2894,39 +2556,39 @@ pub fn click(window_id: u64, at: AimedPoint, count: u32, button: u8) -> anyhow::
 /// KWin/GNOME/Sway ownership and focus are freshly verified immediately before
 /// the actual libei dispatch.
 #[cfg(feature = "portal-input")]
-pub fn click_focused(at: AimedPoint, count: u32, button: u8) -> anyhow::Result<()> {
+pub fn click_focused(
+    req: Request<'_>,
+    at: AimedPoint,
+    count: u32,
+    button: u8,
+) -> anyhow::Result<()> {
     let (x, y) = at.point;
     with_libei_fallback(
-        || click_vptr(None, at, count, button, None),
+        || click_vptr(req, None, at, count, button, None),
         || {
-            libei_wait_pointer_ready()?;
-            if let Some((pid, window_id)) = current_foreground_target() {
+            libei::wait_pointer_ready()?;
+            if let Some(target) = req.target {
                 return crate::interaction::with_target_foreground(
-                    pid,
-                    window_id,
+                    req,
+                    target.pid,
+                    target.id,
                     crate::interaction::RestoreMode::RestorePrevious,
-                    || libei_click(x, y, count, button),
+                    |req| libei_click(req, x, y, count, button),
                 );
             }
-            libei_click(x, y, count, button)
+            libei_click(req, x, y, count, button)
         },
     )
 }
 
 #[cfg(not(feature = "portal-input"))]
-pub fn click_focused(at: AimedPoint, count: u32, button: u8) -> anyhow::Result<()> {
-    click_vptr(None, at, count, button, None)
-}
-
-/// The niri pointer space now, read on an attested connection, or `None`
-/// off niri.
-fn niri_pointer_space_now() -> anyhow::Result<Option<(i32, i32, u32, u32)>> {
-    if !niri::is_session() {
-        return Ok(None);
-    }
-    niri::pointer_space()
-        .map(Some)
-        .map_err(niri::input_unavailable)
+pub fn click_focused(
+    req: Request<'_>,
+    at: AimedPoint,
+    count: u32,
+    button: u8,
+) -> anyhow::Result<()> {
+    click_vptr(req, None, at, count, button, None)
 }
 
 /// Refuse when the compositor's pointer space no longer matches the extent
@@ -3017,6 +2679,7 @@ fn centres_origin_click(x: i32, y: i32, layout_addressed: bool) -> bool {
 /// Desktop-scope input names no window: its points are pixels of the single
 /// output. Recheck the gate with [`niri_gate_holds`] before each event.
 fn niri_pointer_gate(
+    req: Request<'_>,
     window_id: Option<u64>,
     desktop: Option<&DesktopInputSpace>,
     sess: &VptrSession,
@@ -3026,11 +2689,9 @@ fn niri_pointer_gate(
         return Ok(None);
     }
     let window_id = window_id.or_else(|| {
-        desktop
-            .is_none()
-            .then(current_foreground_target)
-            .flatten()
-            .map(|(_, id)| id)
+        req.target
+            .filter(|_| desktop.is_none())
+            .map(|window| window.id)
     });
     let target = match (window_id, desktop) {
         (Some(id), _) => niri::Target::Window(id),
@@ -3038,7 +2699,7 @@ fn niri_pointer_gate(
         (None, None) => niri::Target::Unaddressed,
     };
     let space = (sess.origin_x, sess.origin_y, sess.output_w, sess.output_h);
-    niri::prepare_target(target, space, points)
+    niri::prepare_target(req, target, space, points)
 }
 
 fn niri_gate_holds(gate: &mut Option<niri::PointerGate>) -> anyhow::Result<()> {
@@ -3048,14 +2709,15 @@ fn niri_gate_holds(gate: &mut Option<niri::PointerGate>) -> anyhow::Result<()> {
 /// wlroots virtual-pointer implementation of [`click`]. Falls back to libei via
 /// [`with_libei_fallback`] when the compositor exposes no virtual-pointer.
 fn click_vptr(
+    req: Request<'_>,
     window_id: Option<u64>,
     at: AimedPoint,
     count: u32,
     button: u8,
     desktop: Option<&DesktopInputSpace>,
 ) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session_in(window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
-    crate::interaction::pause(std::time::Duration::from_millis(40));
+    let mut sess = open_vptr_session_in(req, window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
+    req.pause(std::time::Duration::from_millis(40));
     let (w, h) = (sess.output_w, sess.output_h);
     let (x, y) = at.point;
     let centre = centres_origin_click(
@@ -3073,29 +2735,29 @@ fn click_vptr(
     } else {
         at
     };
-    let mut gate = niri_pointer_gate(window_id, desktop, &sess, &[aimed])?;
+    let mut gate = niri_pointer_gate(req, window_id, desktop, &sess, &[aimed])?;
     let btn = evdev_pointer_button(button);
-    sess.point_at(px, py)?;
-    crate::interaction::pause(std::time::Duration::from_millis(15));
+    sess.point_at(req, px, py)?;
+    req.pause(std::time::Duration::from_millis(15));
     gated_events(
         &mut sess,
         count,
         ("click", "presses"),
         |sess| {
-            crate::interaction::pause(std::time::Duration::from_millis(80));
-            sess.motion(px, py)?;
-            crate::interaction::pause(std::time::Duration::from_millis(15));
+            req.pause(std::time::Duration::from_millis(80));
+            sess.motion(req, px, py)?;
+            req.pause(std::time::Duration::from_millis(15));
             Ok(())
         },
         |_| niri_gate_holds(&mut gate),
         |sess, _| {
-            sess.press(btn)?;
-            crate::interaction::pause(std::time::Duration::from_millis(20));
+            sess.press(req, btn)?;
+            req.pause(std::time::Duration::from_millis(20));
             sess.release(btn)
         },
     )?;
     // Keep the synthetic-cursor registry in sync with the warp we just
-    // performed so a subsequent `get_cursor_position` reflects reality.
+    // performed so a subsequent pointer metadata read reflects reality.
     record_synth_cursor(sess.origin_x + px as i32, sess.origin_y + py as i32);
     sess.finish()
 }
@@ -3104,8 +2766,13 @@ fn click_vptr(
 /// tick emits an `axis_source(wheel)` + `axis_discrete(1)` pair through the
 /// virtual-pointer protocol, mirroring how a real wheel notch decomposes. The
 /// magnitude follows wl_pointer convention: ±10 (in wl_fixed = ×256) per tick.
-pub fn scroll(window_id: u64, direction: &str, amount: u32) -> anyhow::Result<()> {
-    scroll_at(window_id, None, direction, amount)
+pub fn scroll(
+    req: Request<'_>,
+    window_id: u64,
+    direction: &str,
+    amount: u32,
+) -> anyhow::Result<()> {
+    scroll_at(req, window_id, None, direction, amount)
 }
 
 /// Translate window-local screenshot coordinates into compositor output
@@ -3144,10 +2811,7 @@ pub fn window_geometry(window_id: u64) -> Option<(i32, i32, u32, u32)> {
             placed.rect.height,
         ));
     }
-    if let Some(window) = sway_ipc::window_for_id(window_id) {
-        return Some((window.x, window.y, window.width, window.height));
-    }
-    if let Some(window) = umbriel_ipc::window_for_id(window_id) {
+    if let Some(window) = window_tree::by_id(window_id) {
         return Some((window.x, window.y, window.width, window.height));
     }
 
@@ -3213,22 +2877,24 @@ pub fn window_geometry(window_id: u64) -> Option<(i32, i32, u32, u32)> {
 /// target. Wayland routes wheel events to the surface beneath the pointer, so
 /// pixel-addressed scrolls must not inherit an unrelated cursor position.
 pub fn scroll_at(
+    req: Request<'_>,
     window_id: u64,
     point: Option<AimedPoint>,
     direction: &str,
     amount: u32,
 ) -> anyhow::Result<()> {
     let direction = direction.to_string();
-    kwin_bound(Some(window_id), || {
+    kwin_bound(req, Some(window_id), |req| {
         with_libei_fallback(
-            || scroll_vptr(Some(window_id), point, &direction, amount, None),
+            || scroll_vptr(req, Some(window_id), point, &direction, amount, None),
+            #[cfg(feature = "portal-input")]
             || {
-                libei_wait_scroll_ready()?;
-                activate_window_for_input(window_id)?;
+                libei::wait_scroll_ready()?;
+                activate_window_for_input(req, window_id)?;
                 if let Some(AimedPoint { point: (x, y), .. }) = point {
-                    libei_move_absolute(x, y)?;
+                    libei_move_absolute(req, x, y)?;
                 }
-                libei_scroll(&direction, amount)
+                libei_scroll(req, &direction, amount)
             },
         )
     })
@@ -3236,6 +2902,7 @@ pub fn scroll_at(
 
 /// wlroots virtual-pointer implementation of [`scroll`].
 fn scroll_vptr(
+    req: Request<'_>,
     window_id: Option<u64>,
     point: Option<AimedPoint>,
     direction: &str,
@@ -3256,14 +2923,14 @@ fn scroll_vptr(
         }
         (point, _) => point,
     };
-    let mut sess = open_vptr_session_in(window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
+    let mut sess = open_vptr_session_in(req, window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
     let mut gate = None;
     if let Some(aimed) = point {
         let (px, py) = sess.abs(aimed.point.0, aimed.point.1);
-        gate = niri_pointer_gate(window_id, desktop, &sess, &[aimed])?;
-        sess.point_at(px, py)?;
+        gate = niri_pointer_gate(req, window_id, desktop, &sess, &[aimed])?;
+        sess.point_at(req, px, py)?;
         record_synth_cursor(sess.origin_x + px as i32, sess.origin_y + py as i32);
-        crate::interaction::pause(std::time::Duration::from_millis(15));
+        req.pause(std::time::Duration::from_millis(15));
     }
     let (axis, sign): (Axis, i32) = match direction.to_ascii_lowercase().as_str() {
         "up" => (Axis::VerticalScroll, -1),
@@ -3280,12 +2947,12 @@ fn scroll_vptr(
         amount,
         ("scroll", "ticks"),
         |_| {
-            crate::interaction::pause(std::time::Duration::from_millis(25));
+            req.pause(std::time::Duration::from_millis(25));
             Ok(())
         },
         |_| niri_gate_holds(&mut gate),
         |sess, _| {
-            sess.send(|vptr| {
+            sess.send(req, |vptr| {
                 vptr.axis_source(AxisSource::Wheel);
                 vptr.axis_discrete(event_time_ms(), axis, value, sign);
             })
@@ -3294,54 +2961,31 @@ fn scroll_vptr(
     sess.finish()
 }
 
-/// Last cursor position the agent warped to via `move_cursor_absolute`.
-/// Wayland exposes no protocol for clients to read the real global cursor
-/// position; a Wayland-conformant `get_cursor_position` can therefore only
-/// report what THIS process synthesized. Updated every `motion_absolute`
-/// emitted from `move_cursor_absolute` / `click` / `drag`.
-static SYNTH_CURSOR_POS: std::sync::OnceLock<std::sync::Mutex<Option<(i32, i32)>>> =
-    std::sync::OnceLock::new();
-
 fn record_synth_cursor(x: i32, y: i32) {
-    let cell = SYNTH_CURSOR_POS.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(mut g) = cell.lock() {
-        *g = Some((x, y));
-    }
+    session().last_motion = Some((x, y));
 }
 
-/// Returns the last `(x, y)` this process warped the cursor to via the
-/// Wayland virtual-pointer protocol, or `None` if no warp has happened in
-/// this process. The reading is "synthetic": Wayland forbids clients from
-/// querying the real cursor position, so this value diverges from reality
-/// the moment the user moves their physical mouse. Callers should surface
-/// `source: "synthetic"` in the structured payload.
+/// The last position sent by this process, independent of physical motion.
 pub fn last_synth_cursor_pos() -> Option<(i32, i32)> {
-    SYNTH_CURSOR_POS
-        .get_or_init(|| std::sync::Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|g| *g)
+    session().last_motion
 }
 
 impl CursorReadoutRoute {
     /// Read the pointer on this route. An error carries the whole message.
-    pub(crate) fn read(self) -> Outcome<CursorReadout> {
+    pub(crate) fn read(self) -> anyhow::Result<CursorReadout> {
         match self {
             // Hyprland reports the real pointer over IPC; return it in the
             // desktop-frame coordinates that get_desktop_state and desktop
             // actions use. The synthetic registry holds layout coordinates,
             // not the desktop frame, so a failed compositor query is an error.
-            CursorReadoutRoute::Hyprland => {
-                let position = hyprland::cursor_position().and_then(|pos| {
-                    Ok(hyprland::cursor_in_frame(&hyprland::desktop_frame()?, pos))
-                });
-                match position {
-                    Ok((x, y)) => Outcome::Done(CursorReadout::Compositor(x, y)),
-                    Err(e) => Outcome::Refused(anyhow::anyhow!(
-                        "Could not read the Hyprland pointer position: {e:#}"
-                    )),
-                }
-            }
+            CursorReadoutRoute::Hyprland => hyprland::cursor_position()
+                .and_then(|pos| {
+                    let (x, y) = hyprland::cursor_in_frame(&hyprland::desktop_frame()?, pos);
+                    Ok(CursorReadout::Compositor(x, y))
+                })
+                .map_err(|e| {
+                    anyhow::anyhow!("Could not read the Hyprland pointer position: {e:#}")
+                }),
             // Native Wayland has no protocol for clients to query the real
             // global cursor position, so report the synthetic registry that
             // records every `motion_absolute` this process emits.
@@ -3349,23 +2993,18 @@ impl CursorReadoutRoute {
                 // The registry holds layout coordinates; a KWin or Mutter
                 // desktop frame can start elsewhere, and agents read this in
                 // that frame.
-                let frame = match logical_desktop_layout() {
-                    Ok(layout) => layout.map(|layout| layout.frame),
-                    Err(e) => {
-                        return Outcome::Refused(anyhow::anyhow!(
-                            "Could not read the desktop layout: {e:#}"
-                        ))
-                    }
-                };
+                let frame = logical_desktop_layout()
+                    .map_err(|e| anyhow::anyhow!("Could not read the desktop layout: {e:#}"))?
+                    .map(|l| l.frame);
                 let in_frame =
                     |(x, y): (i32, i32)| frame.as_ref().map_or((x, y), |f| f.from_layout(x, y));
-                Outcome::Done(CursorReadout::Unsupported {
+                Ok(CursorReadout::Unsupported {
                     last_synthetic: last_synth_cursor_pos().map(in_frame),
                 })
             }
-            CursorReadoutRoute::X11 => x11_pointer_position()
-                .map(|(x, y)| CursorReadout::X11(x, y))
-                .into(),
+            CursorReadoutRoute::X11 => {
+                x11_pointer_position().map(|(x, y)| CursorReadout::X11(x, y))
+            }
         }
     }
 }
@@ -3381,29 +3020,17 @@ fn x11_pointer_position() -> anyhow::Result<(i32, i32)> {
     Ok((reply.root_x as i32, reply.root_y as i32))
 }
 
-/// Warp the cursor to absolute output coordinates `(x, y)` using
-/// `zwlr_virtual_pointer_v1::motion_absolute`. Clamps to the output bounds
-/// reported by `open_vptr_session`. Emits a motion + frame and roundtrips so
-/// the compositor commits the warp before returning. Records the position in
-/// the synthetic-cursor registry so `last_synth_cursor_pos` can report it.
-pub fn move_cursor_absolute(window_id: Option<u64>, x: i32, y: i32) -> anyhow::Result<()> {
-    with_libei_fallback(
-        || move_cursor_absolute_vptr(window_id, x, y, None),
-        || libei_move_absolute(x, y),
-    )
-}
-
-/// wlroots virtual-pointer implementation of [`move_cursor_absolute`].
 fn move_cursor_absolute_vptr(
+    req: Request<'_>,
     window_id: Option<u64>,
     x: i32,
     y: i32,
     desktop: Option<&DesktopInputSpace>,
 ) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session_in(window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
+    let mut sess = open_vptr_session_in(req, window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
     let (px, py) = sess.abs(x, y);
-    niri_pointer_gate(window_id, desktop, &sess, &[(x, y).into()])?;
-    sess.motion(px, py)?;
+    niri_pointer_gate(req, window_id, desktop, &sess, &[(x, y).into()])?;
+    sess.motion(req, px, py)?;
     record_synth_cursor(sess.origin_x + px as i32, sess.origin_y + py as i32);
     sess.finish()
 }
@@ -3414,6 +3041,7 @@ fn move_cursor_absolute_vptr(
 /// output-relative; window-local coords need the nested cua-compositor
 /// injection socket (`CUA_INJECT_SOCKET`).
 pub fn drag(
+    req: Request<'_>,
     window_id: u64,
     from: AimedPoint,
     to: AimedPoint,
@@ -3421,14 +3049,16 @@ pub fn drag(
     duration_ms: u64,
     button: u8,
 ) -> anyhow::Result<()> {
-    let ((from_x, from_y), (to_x, to_y)) = (from.point, to.point);
-    kwin_bound(Some(window_id), || {
+    #[cfg(not(feature = "portal-input"))]
+    let _ = duration_ms;
+    kwin_bound(req, Some(window_id), |req| {
         with_libei_fallback(
-            || drag_vptr(Some(window_id), from, to, steps, button, None),
+            || drag_vptr(req, Some(window_id), from, to, steps, button, None),
+            #[cfg(feature = "portal-input")]
             || {
-                libei_wait_pointer_ready()?;
-                activate_window_for_input(window_id)?;
-                libei_drag(from_x, from_y, to_x, to_y, steps, duration_ms, button)
+                libei::wait_pointer_ready()?;
+                activate_window_for_input(req, window_id)?;
+                libei_drag(req, from.point, to.point, steps, duration_ms, button)
             },
         )
     })
@@ -3463,6 +3093,7 @@ fn drag_path(
 
 /// wlroots virtual-pointer implementation of [`drag`].
 fn drag_vptr(
+    req: Request<'_>,
     window_id: Option<u64>,
     from: AimedPoint,
     to: AimedPoint,
@@ -3470,8 +3101,8 @@ fn drag_vptr(
     button: u8,
     desktop: Option<&DesktopInputSpace>,
 ) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session_in(window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
-    crate::interaction::pause(std::time::Duration::from_millis(40));
+    let mut sess = open_vptr_session_in(req, window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
+    req.pause(std::time::Duration::from_millis(40));
     let (w, h) = (sess.output_w, sess.output_h);
     let btn = evdev_pointer_button(button);
     let (origin_x, origin_y) = (sess.origin_x, sess.origin_y);
@@ -3479,25 +3110,25 @@ fn drag_vptr(
     let ((from_x, from_y), (to_x, to_y)) = (from.point, to.point);
     let (fx, fy) = clamp_xy(from_x, from_y);
     let (tx, ty) = clamp_xy(to_x, to_y);
-    let mut gate = niri_pointer_gate(window_id, desktop, &sess, &[from, to])?;
-    sess.motion(fx, fy)?;
-    crate::interaction::pause(std::time::Duration::from_millis(15));
+    let mut gate = niri_pointer_gate(req, window_id, desktop, &sess, &[from, to])?;
+    sess.motion(req, fx, fy)?;
+    req.pause(std::time::Duration::from_millis(15));
     niri_gate_holds(&mut gate)?;
-    sess.press(btn)?;
+    sess.press(req, btn)?;
     let path = drag_path((from_x, from_y), (to_x, to_y), steps, (tx, ty), clamp_xy);
     held_motions(
         &mut sess,
         path,
         |_| niri_gate_holds(&mut gate),
         |sess, (x, y)| {
-            sess.motion(x, y)?;
-            crate::interaction::pause(std::time::Duration::from_millis(8));
+            sess.motion(req, x, y)?;
+            req.pause(std::time::Duration::from_millis(8));
             Ok(())
         },
         |sess| sess.release(btn),
     )?;
     // Sync the synthetic-cursor registry with the drag endpoint so a
-    // subsequent `get_cursor_position` reports where we left the pointer.
+    // subsequent pointer metadata read reports where we left the pointer.
     record_synth_cursor(origin_x + tx as i32, origin_y + ty as i32);
     sess.release(btn)?;
     sess.finish()
@@ -3508,6 +3139,7 @@ impl DesktopPointerRoute {
     /// toplevel: the Wayland peer of an XTest root-window click.
     pub(crate) fn click(
         self,
+        req: Request<'_>,
         space: &DesktopInputSpace,
         (x, y): (i32, i32),
         count: usize,
@@ -3519,8 +3151,8 @@ impl DesktopPointerRoute {
                 if !is_inject_mode() {
                     return Outcome::NotApplicable;
                 }
-                let btn = evdev_button(button as u32);
-                inject_send(&[format!("d {x} {y} {} {btn}", (count as u32).max(1))]).into()
+                let btn = evdev_pointer_button(button);
+                inject_send(req, &[format!("d {x} {y} {} {btn}", (count as u32).max(1))]).into()
             }
             DesktopPointerRoute::VirtualPointer => {
                 let (x, y) = match space.input_layout(x, y) {
@@ -3530,15 +3162,16 @@ impl DesktopPointerRoute {
                 let on_niri = niri::is_session();
                 virtual_pointer_outcome(
                     on_niri,
-                    click_vptr(None, (x, y).into(), count as u32, button, Some(space)),
+                    click_vptr(req, None, (x, y).into(), count as u32, button, Some(space)),
                 )
             }
+            #[cfg(feature = "portal-input")]
             DesktopPointerRoute::Libei => space
                 .input_layout(x, y)
-                .and_then(|(x, y)| libei_click_point(x, y, count as u32, button))
+                .and_then(|(x, y)| libei_click_point(req, x, y, count as u32, button))
                 .into(),
             DesktopPointerRoute::X11 => crate::input::send_click_xtest_desktop_with_modifiers(
-                x, y, button, count, modifiers,
+                req, x, y, button, count, modifiers,
             )
             .into(),
         }
@@ -3547,6 +3180,7 @@ impl DesktopPointerRoute {
     /// Scroll at a desktop-frame point without activating a named toplevel.
     pub(crate) fn scroll(
         self,
+        req: Request<'_>,
         space: &DesktopInputSpace,
         (x, y): (i32, i32),
         direction: &str,
@@ -3558,7 +3192,7 @@ impl DesktopPointerRoute {
                 if !is_inject_mode() {
                     return Outcome::NotApplicable;
                 }
-                inject_scroll_desktop(x, y, direction, ticks).into()
+                inject_scroll_desktop(req, x, y, direction, ticks).into()
             }
             DesktopPointerRoute::VirtualPointer => {
                 let (x, y) = match space.input_layout(x, y) {
@@ -3568,25 +3202,38 @@ impl DesktopPointerRoute {
                 let on_niri = niri::is_session();
                 virtual_pointer_outcome(
                     on_niri,
-                    scroll_vptr(None, Some((x, y).into()), direction, ticks, Some(space)),
+                    scroll_vptr(
+                        req,
+                        None,
+                        Some((x, y).into()),
+                        direction,
+                        ticks,
+                        Some(space),
+                    ),
                 )
             }
+            #[cfg(feature = "portal-input")]
             DesktopPointerRoute::Libei => space
                 .input_layout(x, y)
                 .and_then(|(x, y)| {
-                    libei_wait_scroll_ready()?;
-                    libei_move_absolute(x, y)?;
-                    libei_scroll(direction, ticks)
+                    libei::wait_scroll_ready()?;
+                    libei_move_absolute(req, x, y)?;
+                    libei_scroll(req, direction, ticks)
                 })
                 .into(),
             DesktopPointerRoute::X11 => {
-                crate::input::send_scroll_xtest_desktop(x, y, direction, amount).into()
+                crate::input::send_scroll_xtest_desktop(req, x, y, direction, amount).into()
             }
         }
     }
 
     /// Drag through desktop-frame points without activating a named toplevel.
-    pub(crate) fn drag(self, space: &DesktopInputSpace, drag: DesktopDrag<'_>) -> Outcome<()> {
+    pub(crate) fn drag(
+        self,
+        req: Request<'_>,
+        space: &DesktopInputSpace,
+        drag: DesktopDrag<'_>,
+    ) -> Outcome<()> {
         let DesktopDrag {
             from,
             to,
@@ -3607,11 +3254,12 @@ impl DesktopPointerRoute {
                     return Outcome::NotApplicable;
                 }
                 inject_drag_desktop(
+                    req,
                     from,
                     to,
                     steps as u32,
                     duration_ms,
-                    evdev_button(button as u32),
+                    evdev_pointer_button(button),
                 )
                 .into()
             }
@@ -3624,6 +3272,7 @@ impl DesktopPointerRoute {
                 virtual_pointer_outcome(
                     on_niri,
                     drag_vptr(
+                        req,
                         None,
                         from.into(),
                         to.into(),
@@ -3633,21 +3282,15 @@ impl DesktopPointerRoute {
                     ),
                 )
             }
+            #[cfg(feature = "portal-input")]
             DesktopPointerRoute::Libei => layout()
-                .and_then(|((from_x, from_y), (to_x, to_y))| {
-                    libei_wait_pointer_ready()?;
-                    libei_drag(
-                        from_x,
-                        from_y,
-                        to_x,
-                        to_y,
-                        steps as u32,
-                        duration_ms,
-                        button,
-                    )
+                .and_then(|(from, to)| {
+                    libei::wait_pointer_ready()?;
+                    libei_drag(req, from, to, steps as u32, duration_ms, button)
                 })
                 .into(),
             DesktopPointerRoute::X11 => crate::input::send_drag_xtest_desktop_with_modifiers(
+                req,
                 from.0,
                 from.1,
                 to.0,
@@ -3665,6 +3308,7 @@ impl DesktopPointerRoute {
     /// frame), returning the transport that moved it.
     pub(crate) fn move_cursor(
         self,
+        req: Request<'_>,
         space: &DesktopInputSpace,
         (x, y): (i32, i32),
     ) -> Outcome<ActionTransport> {
@@ -3678,61 +3322,56 @@ impl DesktopPointerRoute {
                 let on_niri = niri::is_session();
                 virtual_pointer_outcome(
                     on_niri,
-                    move_cursor_absolute_vptr(None, x, y, Some(space))
+                    move_cursor_absolute_vptr(req, None, x, y, Some(space))
                         .map(|()| ActionTransport::LinuxWaylandVirtualPointer),
                 )
             }
+            #[cfg(feature = "portal-input")]
             DesktopPointerRoute::Libei => space
                 .input_layout(x, y)
-                .and_then(|(x, y)| libei_move_absolute(x, y))
+                .and_then(|(x, y)| libei_move_absolute(req, x, y))
                 .map(|()| ActionTransport::LinuxLibei)
                 .into(),
-            DesktopPointerRoute::X11 => crate::input::send_move_xtest_desktop(x, y)
+            DesktopPointerRoute::X11 => crate::input::send_move_xtest_desktop(req, x, y)
                 .map(|()| ActionTransport::LinuxXTest)
                 .into(),
         }
     }
 }
 
-/// Type Unicode text into the focused Wayland surface via `wtype` (the
-/// virtual-keyboard tool — `zwp_virtual_keyboard_v1` under the hood; it builds
-/// the xkb keymap and resolves shift levels for us). This mirrors the X11
-/// backend's XSendEvent typing and the capture slice's shell-out to `grim`.
-/// foreign-toplevel exposes no pid and Wayland delivers keys to the *focused*
-/// surface, so this is window_id-free; pair it with `click`/`activate` to put
-/// the intended window in focus first. Under niri, text goes out on niri's
-/// own keymap instead (see [`niri::keyboard`]).
-pub fn type_text(window_id: u64, text: &str) -> anyhow::Result<()> {
-    type_into(Some(window_id), text)
+/// Type into an already verified surface. Validate and normalize the
+/// entire string before emitting anything, even for per-character pacing.
+pub fn type_text_focused(req: Request<'_>, text: &str) -> anyhow::Result<Option<KeyboardVia>> {
+    type_text_focused_paced(req, text, std::time::Duration::ZERO)
 }
 
-/// Type into a surface whose exact Sway container is already held focused by
-/// the caller. This avoids re-resolving a title that can change mid-sequence
-/// (for example after opening a Chromium tab). Under niri, text goes out on
-/// niri's own keymap and stops if focus leaves the window that had it.
-pub fn type_text_focused(text: &str) -> anyhow::Result<()> {
-    type_into(None, text)
-}
-
-/// [`type_text_focused`] one character at a time, `gap` after each. The whole
-/// text is checked and its line endings made line feeds first, so a character
-/// that can't be typed refuses it with nothing sent, and `\r\n` is one Return.
-pub fn type_text_focused_paced(text: &str, gap: std::time::Duration) -> anyhow::Result<()> {
+pub fn type_text_focused_paced(
+    req: Request<'_>,
+    text: &str,
+    gap: std::time::Duration,
+) -> anyhow::Result<Option<KeyboardVia>> {
     let text = text_keys::typable_text(text)?;
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if gap.is_zero() {
+        return Keyboard::Text(&text).send(req, None).map(Some);
+    }
     let total = text.chars().count();
+    let mut route = None;
     let mut buf = [0u8; 4];
     for (done, ch) in text.chars().enumerate() {
-        match type_into(None, ch.encode_utf8(&mut buf)) {
-            Err(error) if done > 0 => return Err(stopped_after(done, total, &error)),
-            result => result?,
-        }
-        std::thread::sleep(gap);
+        route = Some(
+            match Keyboard::Text(ch.encode_utf8(&mut buf)).send(req, None) {
+                Err(error) if done > 0 => return Err(stopped_after(done, total, &error)),
+                result => result?,
+            },
+        );
+        req.pause(gap);
     }
-    Ok(())
+    Ok(route)
 }
 
-/// A stop after `done` characters went out. A refusal of the next one loses its
-/// claim that nothing was typed, which held only for that character.
 fn stopped_after(done: usize, total: usize, error: &anyhow::Error) -> anyhow::Error {
     let detail = format!("{error:#}");
     let detail = detail
@@ -3741,285 +3380,16 @@ fn stopped_after(done: usize, total: usize, error: &anyhow::Error) -> anyhow::Er
     anyhow::anyhow!("type_text stopped after {done} of {total} characters: {detail}")
 }
 
-/// [`type_text`] into `window`, activated first, or [`type_text_focused`].
-fn type_into(window: Option<u64>, text: &str) -> anyhow::Result<()> {
-    kwin_bound(window, || {
-        if text.is_empty() {
-            return Ok(());
-        }
-        let text = &*text_keys::typable_text(text)?;
-        window.map_or(Ok(()), activate_window_for_input)?;
-        crate::routes::routes().type_text(window, text)
-    })
+pub fn press_key_focused(req: Request<'_>, key: &str) -> anyhow::Result<KeyboardVia> {
+    Keyboard::Key(key).send(req, None)
 }
 
-/// Type text and press one key while an outer exact-container focus guard is
-/// active. Keeping both operations in one virtual-keyboard lifetime avoids a
-/// headless wlroots seat dropping the first event from a second `wtype`
-/// process after the text has landed.
-pub fn type_text_then_key_focused(text: &str, key: &str) -> anyhow::Result<()> {
-    let text = &*text_keys::typable_text(text)?;
-    let keysym = key_to_keysym(key);
-    if niri::is_session() {
-        niri::keyboard::type_text(niri_expected_window(), text)?;
-        return niri::keyboard::press(niri_expected_window(), &[], &keysym)
-            .inspect(|()| note_route(KeyboardVia::Niri));
-    }
-    let result = wtype_output(&[
-        "-k",
-        "Shift_L",
-        "-s",
-        "30",
-        text,
-        "-s",
-        "50",
-        "-k",
-        keysym.as_str(),
-    ]);
-    match result {
-        Ok(out) if out.status.success() => {
-            note_route(KeyboardVia::VirtualKeyboard);
-            Ok(())
-        }
-        other => with_wtype_libei_fallback(
-            || {
-                libei_wait_keyboard_ready()?;
-                libei_type_text(text)?;
-                libei_press_key(key)
-            },
-            other.map(|out| String::from_utf8_lossy(&out.stderr).into_owned()),
-        ),
-    }
+pub fn hotkey(req: Request<'_>, window_id: u64, keys: &[String]) -> anyhow::Result<()> {
+    Keyboard::Chord(keys).send(req, Some(window_id)).map(drop)
 }
 
-/// Press a single named key into the focused Wayland surface via `wtype -k`.
-pub fn press_key(window_id: u64, key: &str) -> anyhow::Result<()> {
-    press_into(Some(window_id), key)
-}
-
-/// Press one key while an outer exact-container focus guard is active.
-pub fn press_key_focused(key: &str) -> anyhow::Result<()> {
-    press_into(None, key)
-}
-
-/// [`press_key`] into `window`, activated first, or [`press_key_focused`].
-fn press_into(window: Option<u64>, key: &str) -> anyhow::Result<()> {
-    kwin_bound(window, || {
-        window.map_or(Ok(()), activate_window_for_input)?;
-        crate::routes::routes().press_key(window, key)
-    })
-}
-
-/// Press a key combination (modifiers + final key) via `wtype`. Each modifier
-/// is pressed before the key, then released after, exactly like
-/// `wtype -M ctrl -M shift -k key -m shift -m ctrl`. Unknown values pass
-/// straight to wtype's `-k` so single-character keys and X keysym names work
-/// as-is. This is the Wayland equivalent of the X11 `send_key` modifier mask.
-pub fn hotkey(window_id: u64, keys: &[String]) -> anyhow::Result<()> {
-    chord_into(Some(window_id), keys)
-}
-
-/// Send a chord while an outer exact-container focus guard is active.
-pub fn hotkey_focused(keys: &[String]) -> anyhow::Result<()> {
-    chord_into(None, keys)
-}
-
-/// [`hotkey`] into `window`, activated first, or [`hotkey_focused`].
-fn chord_into(window: Option<u64>, keys: &[String]) -> anyhow::Result<()> {
-    kwin_bound(window, || {
-        window.map_or(Ok(()), activate_window_for_input)?;
-        crate::routes::routes().hotkey(window, keys)
-    })
-}
-
-impl KeyboardRoute {
-    /// Type `text` on this route.
-    pub(crate) fn type_text(self, window: Option<u64>, text: &str) -> Outcome<()> {
-        match self {
-            // cua-compositor has no virtual keyboard for `wtype`; window-less
-            // text goes to the verified foreground target, as keys do.
-            KeyboardRoute::Injected => {
-                if window.is_some() || !is_inject_mode() {
-                    return Outcome::NotApplicable;
-                }
-                inject_focused_target()
-                    .and_then(|(pid, window_id)| inject_type_text(pid, window_id, text))
-                    .inspect(|()| note_route(KeyboardVia::Compositor))
-                    .into()
-            }
-            KeyboardRoute::VirtualKeyboard => Outcome::NotApplicable,
-            KeyboardRoute::Niri => {
-                if !niri::is_session() {
-                    return Outcome::NotApplicable;
-                }
-                niri::keyboard::type_text(window.or_else(niri_expected_window), text)
-                    .inspect(|()| note_route(KeyboardVia::Niri))
-                    .into()
-            }
-            KeyboardRoute::Wtype => {
-                // Lead with a no-op Shift_L tap: on a freshly-focused window under a headless
-                // seat (notably sway), the compositor needs the first virtual-keyboard event
-                // to wire up keyboard routing, and that first key is dropped. Sacrificing a
-                // modifier tap (no character) absorbs the drop so the real text lands intact;
-                // it's harmless where routing is already live (labwc).
-                let result = wtype_output(&["-k", "Shift_L", "--", text]);
-                match result {
-                    Ok(out) if out.status.success() => {
-                        note_route(KeyboardVia::VirtualKeyboard);
-                        Outcome::Done(())
-                    }
-                    // `wtype` relies on `zwp_virtual_keyboard_v1`, which KWin/Plasma and
-                    // Mutter/GNOME don't implement (and the binary may be missing wtype
-                    // entirely). On a portal-input build, route typing through libei's
-                    // `ei_text` interface instead. See #1982.
-                    other => with_wtype_libei_fallback(
-                        || {
-                            libei_wait_keyboard_ready()?;
-                            window.map_or(Ok(()), activate_window_for_input)?;
-                            libei_type_text(text)
-                        },
-                        other.map(|o| String::from_utf8_lossy(&o.stderr).into_owned()),
-                    )
-                    .into(),
-                }
-            }
-        }
-    }
-
-    /// Press one key on this route.
-    pub(crate) fn press_key(self, window: Option<u64>, key: &str) -> Outcome<()> {
-        match self {
-            KeyboardRoute::Injected => {
-                if window.is_some() || !is_inject_mode() {
-                    return Outcome::NotApplicable;
-                }
-                inject_focused_target()
-                    .and_then(|(pid, window_id)| inject_press_key(pid, window_id, key))
-                    .inspect(|()| note_route(KeyboardVia::Compositor))
-                    .into()
-            }
-            KeyboardRoute::Niri => {
-                if !niri::is_session() {
-                    return Outcome::NotApplicable;
-                }
-                let keysym = key_to_keysym(key);
-                niri::keyboard::press(window.or_else(niri_expected_window), &[], &keysym)
-                    .inspect(|()| note_route(KeyboardVia::Niri))
-                    .into()
-            }
-            KeyboardRoute::VirtualKeyboard => Outcome::NotApplicable,
-            KeyboardRoute::Wtype => {
-                let keysym = key_to_keysym(key);
-                // Keep the sacrificial modifier and requested key in one virtual-keyboard
-                // lifetime. Starting a second wtype process creates a fresh protocol object,
-                // causing headless seats to drop the requested key as their first event.
-                let result = wtype_output(&["-k", "Shift_L", "-k", keysym.as_str()]);
-                match result {
-                    Ok(out) if out.status.success() => {
-                        note_route(KeyboardVia::VirtualKeyboard);
-                        Outcome::Done(())
-                    }
-                    other => with_wtype_libei_fallback(
-                        || {
-                            libei_wait_keyboard_ready()?;
-                            window.map_or(Ok(()), activate_window_for_input)?;
-                            libei_press_key(key)
-                        },
-                        other.map(|o| String::from_utf8_lossy(&o.stderr).into_owned()),
-                    )
-                    .into(),
-                }
-            }
-        }
-    }
-
-    /// Press the chord `keys` on this route. A chord with no final key is
-    /// refused by the first route past the injected one.
-    pub(crate) fn hotkey(self, window: Option<u64>, keys: &[String]) -> Outcome<()> {
-        match self {
-            KeyboardRoute::Injected => {
-                if window.is_some() || !is_inject_mode() {
-                    return Outcome::NotApplicable;
-                }
-                inject_focused_target()
-                    .and_then(|(pid, window_id)| inject_hotkey(pid, window_id, keys))
-                    .inspect(|()| note_route(KeyboardVia::Compositor))
-                    .into()
-            }
-            route => match partition_modifiers(keys) {
-                Ok((mods, final_key)) => route.chord(window, &mods, &final_key),
-                Err(error) => Outcome::Refused(error),
-            },
-        }
-    }
-
-    /// Press `mods` with `final_key` on this route.
-    fn chord(self, window: Option<u64>, mods: &[String], final_key: &str) -> Outcome<()> {
-        match self {
-            KeyboardRoute::Injected => Outcome::NotApplicable,
-            KeyboardRoute::Niri => {
-                if !niri::is_session() {
-                    return Outcome::NotApplicable;
-                }
-                let expected = window.or_else(niri_expected_window);
-                niri::keyboard::press(expected, mods, &chord_keysym(final_key))
-                    .inspect(|()| note_route(KeyboardVia::Niri))
-                    .into()
-            }
-            // KWin's input gate sees only libei input.
-            KeyboardRoute::VirtualKeyboard if kwin_gate::armed() => Outcome::NotApplicable,
-            KeyboardRoute::VirtualKeyboard => match virtual_keyboard::hotkey(mods, final_key) {
-                Ok(()) => {
-                    note_route(KeyboardVia::VirtualKeyboard);
-                    Outcome::Done(())
-                }
-                Err(_) => Outcome::NotApplicable,
-            },
-            KeyboardRoute::Wtype => {
-                let keysym = key_to_keysym(final_key);
-                let args = wtype_hotkey_args(mods, &keysym);
-                let result = wtype_output(&args);
-                match result {
-                    Ok(out) if out.status.success() => {
-                        note_route(KeyboardVia::VirtualKeyboard);
-                        Outcome::Done(())
-                    }
-                    other => {
-                        let stderr = other.map(|o| String::from_utf8_lossy(&o.stderr).into_owned());
-                        #[cfg(feature = "portal-input")]
-                        {
-                            with_wtype_libei_fallback(
-                                || {
-                                    libei::wait_keyboard_ready()?;
-                                    window.map_or(Ok(()), activate_window_for_input)?;
-                                    libei_hotkey(mods, final_key)
-                                },
-                                stderr,
-                            )
-                            .into()
-                        }
-                        #[cfg(not(feature = "portal-input"))]
-                        {
-                            Outcome::Refused(anyhow::anyhow!(
-                                "wtype {} failed: {}",
-                                args.join(" "),
-                                stderr.unwrap_or_else(|_| "wtype unavailable".into())
-                            ))
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Run `wtype` with `args`.
-fn wtype_output<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> std::io::Result<std::process::Output> {
-    if kwin_gate::armed() {
-        // KWin's input gate sees only libei input.
-        return Err(std::io::Error::other("KWin input goes through libei"));
-    }
-    std::process::Command::new("wtype").args(args).output()
+pub fn hotkey_focused(req: Request<'_>, keys: &[String]) -> anyhow::Result<KeyboardVia> {
+    Keyboard::Chord(keys).send(req, None)
 }
 
 fn wtype_hotkey_args(mods: &[String], keysym: &str) -> Vec<String> {
@@ -4070,13 +3440,6 @@ fn partition_modifiers(keys: &[String]) -> anyhow::Result<(Vec<String>, String)>
     Ok((mods, final_key))
 }
 
-/// The niri window focused keyboard input must reach: the target an outer
-/// [`crate::interaction::with_target_foreground`] focused, or `None` for
-/// desktop-scoped input into whatever has focus.
-fn niri_expected_window() -> Option<u64> {
-    current_foreground_target().map(|(_, window_id)| window_id)
-}
-
 /// The keysym of a chord's final key. A letter names its key whatever its
 /// case, as the virtual-keyboard chord route reads it: `ctrl+A` is `ctrl+a`,
 /// and Shift is held only when asked for.
@@ -4114,49 +3477,6 @@ fn key_to_keysym(key: &str) -> String {
     .to_string()
 }
 
-// ── libei / portal fallback adapters ───────────────────────────────────────
-//
-// These bridge the wlroots-shaped public input API (output-relative integer
-// coordinates, cua button codes, X-keysym key names) onto the libei worker
-// (`libei` module), which speaks logical device-region floats and evdev
-// codes. They are the recovery path for compositors with no
-// `zwlr_virtual_pointer_v1` (KWin/Plasma, Mutter/GNOME) — see #1982.
-//
-// In a build WITHOUT the `portal-input` feature the `libei` module does not
-// exist, so each adapter compiles to an error stub. The dispatch seams above
-// only ever CALL these inside `#[cfg(feature = "portal-input")]` branches, so
-// the stubs are dead in that build; they exist purely so the closures passed
-// to `with_libei_fallback` / `with_wtype_libei_fallback` type-check.
-
-/// libei recovery wrapper for the `wtype`-based typing/key functions: when the
-/// virtual-keyboard shell-out failed (`wtype_err`), try the libei `run` on a
-/// portal-input build, otherwise surface the original wtype failure.
-fn with_wtype_libei_fallback(
-    #[allow(unused_variables)] run: impl FnOnce() -> anyhow::Result<()>,
-    wtype_err: Result<String, std::io::Error>,
-) -> anyhow::Result<()> {
-    #[cfg(feature = "portal-input")]
-    {
-        match wtype_err {
-            Ok(stderr) => {
-                tracing::info!("wtype failed ({stderr}); falling back to libei/portal typing")
-            }
-            Err(e) => {
-                tracing::info!("wtype unavailable ({e}); falling back to libei/portal typing")
-            }
-        }
-        run()
-    }
-    #[cfg(not(feature = "portal-input"))]
-    {
-        let _ = run;
-        match wtype_err {
-            Ok(stderr) => anyhow::bail!("wtype failed: {stderr}"),
-            Err(e) => anyhow::bail!("wtype unavailable: {e}"),
-        }
-    }
-}
-
 /// Under niri, input goes only to the attested compositor: a failed
 /// attested route is refused, keeping its detail, rather than recovered.
 fn niri_refuses_libei(detail: String) -> anyhow::Error {
@@ -4166,89 +3486,14 @@ fn niri_refuses_libei(detail: String) -> anyhow::Error {
     )
 }
 
-// Stubs for the no-feature build: the dispatch seams never call these (the
-// libei branch in `with_libei_fallback` / `with_wtype_libei_fallback` is
-// `#[cfg]`-d out), but the closures still need them to exist to type-check.
-#[cfg(not(feature = "portal-input"))]
-fn libei_wait_pointer_ready() -> anyhow::Result<()> {
-    unreachable!("libei fallback compiled out (no portal-input feature)")
-}
-#[cfg(not(feature = "portal-input"))]
-fn libei_wait_scroll_ready() -> anyhow::Result<()> {
-    unreachable!("libei fallback compiled out (no portal-input feature)")
-}
-#[cfg(not(feature = "portal-input"))]
-fn libei_wait_keyboard_ready() -> anyhow::Result<()> {
-    unreachable!("libei fallback compiled out (no portal-input feature)")
-}
-#[cfg(not(feature = "portal-input"))]
-fn libei_click(_x: i32, _y: i32, _count: u32, _button: u8) -> anyhow::Result<()> {
-    unreachable!("libei fallback compiled out (no portal-input feature)")
-}
-#[cfg(not(feature = "portal-input"))]
-fn libei_click_point(_x: i32, _y: i32, _count: u32, _button: u8) -> anyhow::Result<()> {
-    unreachable!("libei fallback compiled out (no portal-input feature)")
-}
-#[cfg(not(feature = "portal-input"))]
-fn libei_scroll(_direction: &str, _amount: u32) -> anyhow::Result<()> {
-    unreachable!("libei fallback compiled out (no portal-input feature)")
-}
-#[cfg(not(feature = "portal-input"))]
-fn libei_move_absolute(_x: i32, _y: i32) -> anyhow::Result<()> {
-    unreachable!("libei fallback compiled out (no portal-input feature)")
-}
-#[cfg(not(feature = "portal-input"))]
-#[allow(clippy::too_many_arguments)]
-fn libei_drag(
-    _from_x: i32,
-    _from_y: i32,
-    _to_x: i32,
-    _to_y: i32,
-    _steps: u32,
-    _duration_ms: u64,
-    _button: u8,
-) -> anyhow::Result<()> {
-    unreachable!("libei fallback compiled out (no portal-input feature)")
-}
-#[cfg(not(feature = "portal-input"))]
-fn libei_type_text(_text: &str) -> anyhow::Result<()> {
-    unreachable!("libei fallback compiled out (no portal-input feature)")
-}
-#[cfg(not(feature = "portal-input"))]
-fn libei_press_key(_key: &str) -> anyhow::Result<()> {
-    unreachable!("libei fallback compiled out (no portal-input feature)")
-}
 #[cfg(feature = "portal-input")]
-fn cua_button_to_libei(button: u8) -> libei::Button {
-    match button {
-        2 => libei::Button::Middle,
-        3 => libei::Button::Right,
-        _ => libei::Button::Left,
-    }
-}
-
-#[cfg(feature = "portal-input")]
-fn libei_wait_pointer_ready() -> anyhow::Result<()> {
-    libei::wait_pointer_ready()
-}
-
-#[cfg(feature = "portal-input")]
-fn libei_wait_scroll_ready() -> anyhow::Result<()> {
-    libei::wait_scroll_ready()
-}
-
-#[cfg(feature = "portal-input")]
-fn libei_wait_keyboard_ready() -> anyhow::Result<()> {
-    libei::wait_keyboard_ready()
-}
-
-#[cfg(feature = "portal-input")]
-fn libei_click(x: i32, y: i32, count: u32, button: u8) -> anyhow::Result<()> {
-    libei_click_with(x, y, count, button, output_dimensions)
+fn libei_click(req: Request<'_>, x: i32, y: i32, count: u32, button: u8) -> anyhow::Result<()> {
+    libei_click_with(req, x, y, count, button, output_dimensions)
 }
 
 #[cfg(feature = "portal-input")]
 fn libei_click_with(
+    req: Request<'_>,
     x: i32,
     y: i32,
     count: u32,
@@ -4261,27 +3506,42 @@ fn libei_click_with(
     } else {
         (x, y)
     };
-    libei_click_point(px, py, count, button)
+    libei_click_point(req, px, py, count, button)
 }
 
 /// Click exactly at layout point `(x, y)`. Desktop-scope clicks use this: there
 /// `(0, 0)` is a real pixel of the screenshot, not "the output centre".
 #[cfg(feature = "portal-input")]
-fn libei_click_point(x: i32, y: i32, count: u32, button: u8) -> anyhow::Result<()> {
-    let btn = cua_button_to_libei(button);
-    libei::move_absolute(x as f64, y as f64)?;
+fn libei_click_point(
+    req: Request<'_>,
+    x: i32,
+    y: i32,
+    count: u32,
+    button: u8,
+) -> anyhow::Result<()> {
+    let btn = PointerButton::from(button);
+    libei::Input::MoveAbsolute {
+        x: x as f64,
+        y: y as f64,
+    }
+    .send(req)?;
     for i in 0..count.max(1) {
         if i > 0 {
-            crate::interaction::pause(std::time::Duration::from_millis(80));
+            req.pause(std::time::Duration::from_millis(80));
         }
-        libei::click(x as f64, y as f64, btn)?;
+        libei::Input::Click {
+            x: x as f64,
+            y: y as f64,
+            button: btn,
+        }
+        .send(req)?;
     }
     record_synth_cursor(x, y);
     Ok(())
 }
 
 #[cfg(feature = "portal-input")]
-fn libei_scroll(direction: &str, amount: u32) -> anyhow::Result<()> {
+fn libei_scroll(req: Request<'_>, direction: &str, amount: u32) -> anyhow::Result<()> {
     // libei scroll is logical-unit deltas; mirror the wlroots ±10/tick step.
     let (dx, dy): (f64, f64) = match direction.to_ascii_lowercase().as_str() {
         "up" => (0.0, -10.0),
@@ -4292,26 +3552,29 @@ fn libei_scroll(direction: &str, amount: u32) -> anyhow::Result<()> {
     };
     for i in 0..amount.max(1) {
         if i > 0 {
-            crate::interaction::pause(std::time::Duration::from_millis(25));
+            req.pause(std::time::Duration::from_millis(25));
         }
-        libei::scroll(dx, dy)?;
+        libei::Input::Scroll { dx, dy }.send(req)?;
     }
     Ok(())
 }
 
 #[cfg(feature = "portal-input")]
-fn libei_move_absolute(x: i32, y: i32) -> anyhow::Result<()> {
-    libei::move_absolute(x as f64, y as f64)?;
+fn libei_move_absolute(req: Request<'_>, x: i32, y: i32) -> anyhow::Result<()> {
+    libei::Input::MoveAbsolute {
+        x: x as f64,
+        y: y as f64,
+    }
+    .send(req)?;
     record_synth_cursor(x, y);
     Ok(())
 }
 
 #[cfg(feature = "portal-input")]
 fn libei_drag(
-    from_x: i32,
-    from_y: i32,
-    to_x: i32,
-    to_y: i32,
+    req: Request<'_>,
+    (from_x, from_y): (i32, i32),
+    (to_x, to_y): (i32, i32),
     steps: u32,
     duration_ms: u64,
     button: u8,
@@ -4319,16 +3582,15 @@ fn libei_drag(
     // ei_button exposes separate Press/Released states, so the libei worker can
     // hold the button across the interpolated motion — a genuine
     // press→move→release drag.
-    let btn = cua_button_to_libei(button);
-    libei::drag(
-        from_x as f64,
-        from_y as f64,
-        to_x as f64,
-        to_y as f64,
+    let btn = PointerButton::from(button);
+    libei::Input::Drag {
+        from: (from_x as f64, from_y as f64),
+        to: (to_x as f64, to_y as f64),
         steps,
         duration_ms,
-        btn,
-    )?;
+        button: btn,
+    }
+    .send(req)?;
     record_synth_cursor(to_x, to_y);
     Ok(())
 }
@@ -4347,25 +3609,28 @@ pub(crate) fn text_pacing(text: &str) -> std::time::Duration {
 }
 
 #[cfg(feature = "portal-input")]
-fn libei_type_text(text: &str) -> anyhow::Result<()> {
+fn libei_type_text(req: Request<'_>, text: &str) -> anyhow::Result<()> {
     if text.is_empty() {
         return Ok(());
     }
-    let baseline = kwin_gate::passed_baseline();
-    libei::type_text_counted(text).map(|presses| {
-        kwin_gate::note_expected_key_presses(baseline, presses);
-        note_route(KeyboardVia::Libei);
+    let baseline = kwin_gate::passed_baseline(req);
+    libei::type_text_counted(req, text).map(|presses| {
+        kwin_gate::note_expected_key_presses(req, baseline, presses);
     })
 }
 
 #[cfg(feature = "portal-input")]
-fn libei_press_key(key: &str) -> anyhow::Result<()> {
+fn libei_press_key(req: Request<'_>, key: &str) -> anyhow::Result<()> {
     let keycode = key_to_evdev(key)
         .ok_or_else(|| anyhow::anyhow!("no evdev keycode mapping for key '{key}' (libei path)"))?;
-    let baseline = kwin_gate::passed_baseline();
-    libei::press_key(keycode).inspect(|()| {
-        kwin_gate::note_expected_key_presses(baseline, 1);
-        note_route(KeyboardVia::Libei);
+    let baseline = kwin_gate::passed_baseline(req);
+    libei::Input::Keys(vec![
+        libei::KeyTransition::Press(keycode),
+        libei::KeyTransition::Release(keycode),
+    ])
+    .send(req)
+    .inspect(|()| {
+        kwin_gate::note_expected_key_presses(req, baseline, 1);
     })
 }
 
@@ -4402,12 +3667,11 @@ fn libei_hotkey_transitions(
 }
 
 #[cfg(feature = "portal-input")]
-fn libei_hotkey(mods: &[String], key: &str) -> anyhow::Result<()> {
+fn libei_hotkey(req: Request<'_>, mods: &[String], key: &str) -> anyhow::Result<()> {
     let (transitions, presses) = libei_hotkey_transitions(mods, key)?;
-    let baseline = kwin_gate::passed_baseline();
-    libei::key_sequence(&transitions).inspect(|()| {
-        kwin_gate::note_expected_key_presses(baseline, presses);
-        note_route(KeyboardVia::Libei);
+    let baseline = kwin_gate::passed_baseline(req);
+    libei::Input::Keys(transitions).send(req).inspect(|()| {
+        kwin_gate::note_expected_key_presses(req, baseline, presses);
     })
 }
 
@@ -4569,27 +3833,20 @@ pub fn is_inject_mode() -> bool {
     inject_socket_path().is_some()
 }
 
-static INJECT_FOCUSED_TARGET: OnceLock<Mutex<Option<(u32, u64)>>> = OnceLock::new();
-
-fn remember_inject_focused_target(pid: u32, window_id: u64) {
-    let target = INJECT_FOCUSED_TARGET.get_or_init(|| Mutex::new(None));
-    if let Ok(mut target) = target.lock() {
-        *target = Some((pid, window_id));
+/// Desktop input follows the nested compositor's current keyboard focus.
+/// `q` reports the focused client's PID even when the queried PID is absent.
+fn inject_focused_pid(req: Request<'_>) -> anyhow::Result<u32> {
+    use anyhow::Context as _;
+    if let Some(target) = req.target {
+        return Ok(target.pid);
     }
-}
-
-fn inject_focused_target() -> anyhow::Result<(u32, u64)> {
-    INJECT_FOCUSED_TARGET
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|target| *target)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "foreground_unavailable: cua-compositor has no verified foreground target; \
-                 call bring_to_front before desktop keyboard input"
-            )
-        })
+    InjectSocket::open(req)?
+        .request("q 0")?
+        .strip_prefix("state ")
+        .and_then(|line| line.split_once(' '))
+        .and_then(|(pid, _)| pid.parse::<u32>().ok())
+        .filter(|pid| (1..=i32::MAX as u32).contains(pid))
+        .context("foreground_unavailable: cua-compositor has no focused client")
 }
 
 fn inject_scroll_axis(direction: &str) -> anyhow::Result<(u32, f64)> {
@@ -4618,8 +3875,14 @@ fn inject_scroll_desktop_lines(
     ])
 }
 
-fn inject_scroll_desktop(x: i32, y: i32, direction: &str, amount: u32) -> anyhow::Result<()> {
-    inject_send(&inject_scroll_desktop_lines(x, y, direction, amount)?)
+fn inject_scroll_desktop(
+    req: Request<'_>,
+    x: i32,
+    y: i32,
+    direction: &str,
+    amount: u32,
+) -> anyhow::Result<()> {
+    inject_send(req, &inject_scroll_desktop_lines(x, y, direction, amount)?)
 }
 
 /// Desktop drag lines for the nested compositor: move to `from`, press,
@@ -4650,6 +3913,7 @@ fn inject_drag_desktop_lines(
 /// Send [`inject_drag_desktop_lines`] spread over `duration_ms`. A failed
 /// line after the press still sends the release, so no button stays held.
 fn inject_drag_desktop(
+    req: Request<'_>,
     from: (i32, i32),
     to: (i32, i32),
     steps: u32,
@@ -4657,18 +3921,24 @@ fn inject_drag_desktop(
     btn: u32,
 ) -> anyhow::Result<()> {
     let lines = inject_drag_desktop_lines(from, to, steps, btn);
-    let (release, lines) = lines.split_last().expect("a drag has a release line");
-    let gap = std::time::Duration::from_millis(duration_ms / (lines.len() as u64).max(1));
-    let mut result = Ok(());
-    for line in lines {
-        result = inject_send(std::slice::from_ref(line));
-        if result.is_err() {
-            break;
+    let [start, press, motions @ .., release] = lines.as_slice() else {
+        unreachable!()
+    };
+    let gap = std::time::Duration::from_millis(duration_ms / (lines.len() - 1) as u64);
+    InjectSocket::open(req)?.gesture(|socket| {
+        socket.end = req.deadline(
+            std::time::Duration::from_millis(duration_ms) + std::time::Duration::from_secs(5),
+        );
+        socket.send(start)?;
+        req.pause(gap);
+        socket.press(press, release.clone())?;
+        req.pause(gap);
+        for motion in motions {
+            socket.send(motion)?;
+            req.pause(gap);
         }
-        crate::interaction::pause(gap);
-    }
-    let released = inject_send(std::slice::from_ref(release));
-    result.and(released)
+        Ok(())
+    })
 }
 
 /// Reject any character the nested compositor cannot type before it reaches the
@@ -4788,58 +4058,144 @@ fn read_inject_line(reader: &mut impl std::io::BufRead) -> anyhow::Result<String
     Ok(line)
 }
 
-/// Connect to the nested cua-compositor control socket, perform the v1
-/// handshake, then send each command line and require exactly one
-/// acknowledgement per command. Fails on protocol mismatch, timeout, EOF, or a
-/// compositor error line — the earlier fire-and-forget path hid all of these.
-fn inject_exchange(lines: &[String]) -> anyhow::Result<Vec<String>> {
-    use std::io::{BufReader, Write};
-    use std::os::unix::net::UnixStream;
-    let path = inject_socket_path().ok_or_else(|| anyhow::anyhow!("CUA_INJECT_SOCKET not set"))?;
-    // The nested compositor may still be starting; retry the connect briefly.
-    let connect_by = crate::interaction::operation_deadline(std::time::Duration::from_secs(3));
-    let stream = loop {
-        match UnixStream::connect(&path) {
-            Ok(s) => break s,
-            Err(_) if std::time::Instant::now() < connect_by => {
-                crate::interaction::pause(std::time::Duration::from_millis(50))
+/// One v1 conversation. Check each acknowledgement before sending another
+/// event, and keep only the releases for presses already put on this socket.
+struct InjectSocket<'a> {
+    req: Request<'a>,
+    path: String,
+    held: std::collections::VecDeque<String>,
+    reader: std::io::BufReader<std::os::unix::net::UnixStream>,
+    end: std::time::Instant,
+}
+
+impl<'a> InjectSocket<'a> {
+    fn open(req: Request<'a>) -> anyhow::Result<Self> {
+        let path =
+            inject_socket_path().ok_or_else(|| anyhow::anyhow!("CUA_INJECT_SOCKET not set"))?;
+        Self::connect(req, path)
+    }
+
+    fn connect(req: Request<'a>, path: String) -> anyhow::Result<Self> {
+        // The nested compositor may still be starting.
+        let by = req.deadline(std::time::Duration::from_secs(3));
+        loop {
+            if req.action.is_some_and(|action| action.is_abandoned()) {
+                anyhow::bail!("input cancelled before connecting to the compositor");
             }
-            Err(_) => anyhow::bail!("could not connect to inject socket {path}"),
+            match compositor_peer::connect_unix(
+                path.as_ref(),
+                by.saturating_duration_since(std::time::Instant::now()),
+            ) {
+                Ok(stream) => {
+                    req.fence(&stream)?;
+                    let mut socket = Self {
+                        req,
+                        path,
+                        held: Default::default(),
+                        reader: std::io::BufReader::new(stream),
+                        end: req.deadline(std::time::Duration::from_secs(5)),
+                    };
+                    socket.handshake()?;
+                    return Ok(socket);
+                }
+                Err(_) if std::time::Instant::now() < by => {
+                    req.pause(std::time::Duration::from_millis(50))
+                }
+                Err(_) => anyhow::bail!("could not connect to inject socket {path}"),
+            }
         }
-    };
-    let read_by = crate::interaction::operation_deadline(std::time::Duration::from_secs(5));
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(stream);
-    let read_line = |reader: &mut BufReader<UnixStream>| {
-        let remaining = read_by.saturating_duration_since(std::time::Instant::now());
+    }
+
+    fn handshake(&mut self) -> anyhow::Result<()> {
+        self.write(INJECT_PROTO_HELLO)?;
+        parse_inject_hello(&self.reply()?)
+    }
+
+    fn remaining(&self) -> anyhow::Result<std::time::Duration> {
+        let remaining = self
+            .end
+            .saturating_duration_since(std::time::Instant::now());
         anyhow::ensure!(
             !remaining.is_zero(),
             "cua-compositor did not respond within the timeout"
         );
-        reader.get_ref().set_read_timeout(Some(remaining))?;
-        read_inject_line(reader)
-    };
-
-    // v1 handshake: send our banner and require the compositor to echo it.
-    writeln!(writer, "{INJECT_PROTO_HELLO}")?;
-    writer.flush()?;
-    parse_inject_hello(&read_line(&mut reader)?)?;
-
-    let mut replies = Vec::with_capacity(lines.len());
-    // One command per line; block on its response before the next.
-    for l in lines {
-        writeln!(writer, "{l}")?;
-        writer.flush()?;
-        replies.push(read_line(&mut reader)?);
+        Ok(remaining)
     }
-    Ok(replies)
+
+    fn write(&self, line: &str) -> anyhow::Result<()> {
+        use std::io::Write;
+        let mut stream = self.reader.get_ref();
+        stream.set_write_timeout(Some(self.remaining()?))?;
+        writeln!(stream, "{line}")?;
+        Ok(())
+    }
+
+    fn reply(&mut self) -> anyhow::Result<String> {
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(self.remaining()?))?;
+        read_inject_line(&mut self.reader)
+    }
+
+    fn request(&mut self, line: &str) -> anyhow::Result<String> {
+        self.req.admit(|| self.write(line))??;
+        self.reply()
+    }
+
+    fn send(&mut self, line: &str) -> anyhow::Result<()> {
+        parse_inject_reply(&self.request(line)?)
+    }
+
+    fn press(&mut self, down: &str, release: String) -> anyhow::Result<()> {
+        self.req.admit(|| self.write(down))??;
+        // The press may have landed even if its acknowledgement never arrives.
+        self.held.push_back(release);
+        let reply = self.reply()?;
+        if reply.starts_with("err ") {
+            self.held.pop_back();
+        }
+        parse_inject_reply(&reply)
+    }
+
+    fn release(&mut self) -> anyhow::Result<()> {
+        while let Some(line) = self.held.front() {
+            self.write(line)?;
+            self.held.pop_front();
+            parse_inject_reply(&self.reply()?)?;
+        }
+        Ok(())
+    }
+
+    fn gesture(mut self, run: impl FnOnce(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        let result = run(&mut self).and_then(|()| self.release());
+        // Abandonment shuts down the fenced socket. A fresh connection can
+        // send only the button-ups not yet written, never retry the gesture.
+        if !self.held.is_empty() {
+            if let Err(error) = self.finish_releases() {
+                tracing::warn!(%error, "could not release injected buttons");
+            }
+        }
+        result
+    }
+
+    fn finish_releases(&mut self) -> anyhow::Result<()> {
+        self.end = std::time::Instant::now() + crate::interaction::CLEANUP_CAP;
+        use std::os::fd::AsRawFd as _;
+        let cleanup = compositor_peer::connect_unix(self.path.as_ref(), self.remaining()?)?;
+        anyhow::ensure!(
+            compositor_peer::peer_pid(self.reader.get_ref().as_raw_fd())?
+                == compositor_peer::peer_pid(cleanup.as_raw_fd())?,
+            "compositor changed during button release"
+        );
+        self.reader = std::io::BufReader::new(cleanup);
+        self.handshake()?;
+        self.release()
+    }
 }
 
-fn inject_send(lines: &[String]) -> anyhow::Result<()> {
-    for reply in inject_exchange(lines)? {
-        parse_inject_reply(&reply)?;
-    }
-    Ok(())
+fn inject_send(req: Request<'_>, lines: &[String]) -> anyhow::Result<()> {
+    let mut socket = InjectSocket::open(req)?;
+    lines.iter().try_for_each(|line| socket.send(line))
 }
 
 /// One `g <pid>` reply from the nested compositor.
@@ -4888,10 +4244,11 @@ fn inject_geometry(pid: u32) -> Option<InjectGeometry> {
     if !is_inject_mode() || pid == 0 {
         return None;
     }
-    let replies = inject_exchange(&[format!("g {pid}")]).ok()?;
-    replies
-        .first()
-        .and_then(|line| parse_inject_geometry(line).ok())
+    let reply = InjectSocket::open(Request::default())
+        .ok()?
+        .request(&format!("g {pid}"))
+        .ok()?;
+    parse_inject_geometry(&reply).ok()
 }
 
 /// Return the offset that rebases native Wayland accessibility coordinates into
@@ -4939,15 +4296,6 @@ fn to_hex(s: &str) -> String {
     s.bytes().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Map a cua/X11 mouse-button number to its evdev (wl_pointer) button code.
-fn evdev_button(x_button: u32) -> u32 {
-    match x_button {
-        3 => 0x111, // BTN_RIGHT
-        2 => 0x112, // BTN_MIDDLE
-        _ => 0x110, // BTN_LEFT
-    }
-}
-
 /// Sentinel error when a window_id has no registered cua-compositor identity.
 fn no_app_id(window_id: u64) -> anyhow::Error {
     anyhow::anyhow!(
@@ -4956,34 +4304,28 @@ fn no_app_id(window_id: u64) -> anyhow::Error {
     )
 }
 
+// A Chromium renderer may own the toplevel. The compositor verifies
+// the PID or descendant against the client before delivering input.
+fn inject_app(pid: u32) -> anyhow::Result<String> {
+    anyhow::ensure!(pid > 0, "cua-compositor target pid must be positive");
+    Ok(format!("root:{pid}"))
+}
+
 /// Resolve the strongest target token understood by the private nested
 /// compositor. AT-SPI window IDs are synthetic on Wayland, but its process ID
 /// is the same credential the compositor observes on the owning wl_client.
 /// Fall back to app_id for clients whose accessibility metadata has no PID.
-pub fn inject_target_for_window(window_id: u64) -> anyhow::Result<String> {
-    inject_target_for_window_with_pid(window_id, None)
-}
-
-fn inject_target_for_window_with_pid(
+pub(crate) fn inject_target_for_window(
     window_id: u64,
-    target_pid: Option<u32>,
+    atspi: &[WindowInfo],
 ) -> anyhow::Result<String> {
-    if let Some(pid) = target_pid {
-        anyhow::ensure!(pid > 0, "cua-compositor target pid must be positive");
-        // Electron/Chromium may create the xdg_toplevel from a renderer child
-        // rather than the public tool target. The compositor verifies the
-        // wl_client owner is this process or one of its descendants.
-        return Ok(format!("root:{pid}"));
-    }
-    let atspi = crate::atspi::list_windows(None);
     let direct_pid = atspi
         .iter()
         .find(|window| window.xid == window_id)
         .and_then(|window| window.pid);
-    let correlated_pid = identity_for(window_id)
-        .as_ref()
-        .and_then(|identity| unique_atspi_pid_for_identity(identity, &atspi));
-    if let Some(pid) = direct_pid.or(correlated_pid) {
+    if let Some(pid) =
+        direct_pid.or_else(|| unique_atspi_pid_for_identity(&identity_for(window_id)?, atspi))
+    {
         return Ok(format!("pid:{pid}"));
     }
     app_id_for_window(window_id).ok_or_else(|| no_app_id(window_id))
@@ -5011,69 +4353,68 @@ fn unique_atspi_pid_for_identity(
 
 /// Focus-free type into the window's surface (no focus change). Rejects any
 /// character the compositor cannot emit before touching the socket.
-pub fn inject_type_text(target_pid: u32, window_id: u64, text: &str) -> anyhow::Result<()> {
+pub fn inject_type_text(req: Request<'_>, target_pid: u32, text: &str) -> anyhow::Result<()> {
     validate_injectable_text(text)?;
-    let app = inject_target_for_window_with_pid(window_id, Some(target_pid))?;
-    inject_send(&[format!("t {app} {}", to_hex(text))])
+    let app = inject_app(target_pid)?;
+    inject_send(req, &[format!("t {app} {}", to_hex(text))])
 }
 
 /// Focus-free named-key press into the window's surface. Rejects any key
 /// outside the compositor's whitelist before touching the socket.
-pub fn inject_press_key(target_pid: u32, window_id: u64, key: &str) -> anyhow::Result<()> {
+pub fn inject_press_key(req: Request<'_>, target_pid: u32, key: &str) -> anyhow::Result<()> {
     validate_injectable_key(key)?;
-    let app = inject_target_for_window_with_pid(window_id, Some(target_pid))?;
-    inject_send(&[format!("k {app} {}", key.trim())])
+    let app = inject_app(target_pid)?;
+    inject_send(req, &[format!("k {app} {}", key.trim())])
 }
 
 /// Focus-free modifier chord into the target surface.
-pub fn inject_hotkey(target_pid: u32, window_id: u64, keys: &[String]) -> anyhow::Result<()> {
+pub fn inject_hotkey(req: Request<'_>, target_pid: u32, keys: &[String]) -> anyhow::Result<()> {
     let (modifiers, key) = validate_injectable_hotkey(keys)?;
-    let app = inject_target_for_window_with_pid(window_id, Some(target_pid))?;
-    inject_send(&[format!("h {app} {modifiers} {key}")])
+    let app = inject_app(target_pid)?;
+    inject_send(req, &[format!("h {app} {modifiers} {key}")])
 }
 
 /// Focus-free wheel/axis input at one target-local point.
 pub fn inject_scroll(
+    req: Request<'_>,
     target_pid: u32,
-    window_id: u64,
     x: f64,
     y: f64,
     direction: &str,
     amount: u32,
 ) -> anyhow::Result<()> {
-    let app = inject_target_for_window_with_pid(window_id, Some(target_pid))?;
+    let app = inject_app(target_pid)?;
     let (axis, value) = inject_scroll_axis(direction)?;
     let mut lines = vec![format!("m {app} 0 {x:.1} {y:.1}")];
     lines.extend((0..amount.max(1)).map(|_| format!("a {app} 0 {axis} {value:.1}")));
-    inject_send(&lines)
+    inject_send(req, &lines)
 }
 
 /// Focus-free click into the window's surface via the nested cua-compositor.
 /// Coordinates are window-local, matching the rest of the inject protocol.
 pub fn inject_click(
+    req: Request<'_>,
     target_pid: u32,
-    window_id: u64,
     x: f64,
     y: f64,
     count: u32,
     button: u8,
 ) -> anyhow::Result<()> {
-    let app = inject_target_for_window_with_pid(window_id, Some(target_pid))?;
-    let btn = evdev_button(button as u32);
-    let n = count.max(1);
-    let mut lines = Vec::with_capacity((n as usize) * 4);
-    for i in 0..n {
-        if i > 0 {
-            // The line protocol is batch-oriented, so use a tiny move-only
-            // separator between clicks to give the compositor a frame boundary
-            // without introducing a protocol-level sleep primitive.
-            lines.push(format!("m {app} 0 {x:.1} {y:.1}"));
+    let app = inject_app(target_pid)?;
+    let btn = evdev_pointer_button(button);
+    InjectSocket::open(req)?.gesture(|socket| {
+        let point = format!("m {app} 0 {x:.1} {y:.1}");
+        for i in 0..count.max(1) {
+            // Give the compositor a frame boundary between clicks.
+            if i > 0 {
+                socket.send(&point)?;
+            }
+            socket.send(&point)?;
+            socket.press(&format!("b {app} 0 {btn} 1"), format!("b {app} 0 {btn} 0"))?;
+            socket.release()?;
         }
-        lines.push(format!("m {app} 0 {x:.1} {y:.1}"));
-        lines.push(format!("b {app} 0 {btn} 1"));
-        lines.push(format!("b {app} 0 {btn} 0"));
-    }
-    inject_send(&lines)
+        Ok(())
+    })
 }
 
 /// A single pointer drag for `inject_parallel_drags`: window-local waypoints,
@@ -5081,104 +4422,69 @@ pub fn inject_click(
 pub struct InjectDrag {
     pub app_id: String,
     pub idx: usize,
-    pub x_button: u32,
+    pub x_button: u8,
     pub path: Vec<(f64, f64)>,
     pub steps: usize,
-}
-
-fn resample(path: &[(f64, f64)], steps: usize) -> Vec<(f64, f64)> {
-    if path.len() < 2 || steps == 0 {
-        return path.to_vec();
-    }
-    let seglen: Vec<f64> = path
-        .windows(2)
-        .map(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt())
-        .collect();
-    let total: f64 = seglen.iter().sum();
-    if total == 0.0 {
-        return vec![path[0]; steps + 1];
-    }
-    let mut out = Vec::with_capacity(steps + 1);
-    for s in 0..=steps {
-        let target = total * (s as f64) / (steps as f64);
-        let mut acc = 0.0;
-        let mut pt = path[path.len() - 1];
-        for (i, &l) in seglen.iter().enumerate() {
-            if acc + l >= target || i == seglen.len() - 1 {
-                let f = if l > 0.0 { (target - acc) / l } else { 0.0 };
-                pt = (
-                    path[i].0 + (path[i + 1].0 - path[i].0) * f,
-                    path[i].1 + (path[i + 1].1 - path[i].1) * f,
-                );
-                break;
-            }
-            acc += l;
-        }
-        out.push(pt);
-    }
-    out
 }
 
 /// Run N pointer drags concurrently on their target windows: each cursor presses
 /// at its start, glides through its (interleaved) waypoints, and releases. This
 /// is true multi-cursor — each `idx` is an independent cursor in the compositor.
-pub fn inject_parallel_drags(drags: &[InjectDrag]) -> anyhow::Result<()> {
+pub fn inject_parallel_drags(req: Request<'_>, drags: &[InjectDrag]) -> anyhow::Result<()> {
     if drags.is_empty() {
         return Ok(());
     }
-    let resampled: Vec<Vec<(f64, f64)>> = drags
+    let paths = drags
         .iter()
-        .map(|d| resample(&d.path, d.steps.max(1)))
-        .collect();
-    let max_steps = resampled.iter().map(|p| p.len()).max().unwrap_or(0);
-    let mut lines = Vec::new();
-    // Press each cursor at its start point.
-    for (d, pts) in drags.iter().zip(&resampled) {
-        let (x, y) = pts[0];
-        lines.push(format!("m {} {} {x:.1} {y:.1}", d.app_id, d.idx));
-        lines.push(format!(
-            "b {} {} {} 1",
-            d.app_id,
-            d.idx,
-            evdev_button(d.x_button)
-        ));
-    }
-    // Glide all cursors together, one interleaved step at a time.
-    for s in 1..max_steps {
-        for (d, pts) in drags.iter().zip(&resampled) {
-            let (x, y) = pts[s.min(pts.len() - 1)];
-            lines.push(format!("m {} {} {x:.1} {y:.1}", d.app_id, d.idx));
+        .map(|d| crate::input::DragPath::new(&d.path))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let max_steps = drags
+        .iter()
+        .map(|d| d.steps.max(1))
+        .max()
+        .unwrap_or_default();
+    InjectSocket::open(req)?.gesture(|socket| {
+        for d in drags {
+            let (x, y) = d.path[0];
+            socket.send(&format!("m {} {} {x:.1} {y:.1}", d.app_id, d.idx))?;
+            let button = format!(
+                "b {} {} {}",
+                d.app_id,
+                d.idx,
+                evdev_pointer_button(d.x_button)
+            );
+            socket.press(&format!("{button} 1"), format!("{button} 0"))?;
         }
-    }
-    // Release each cursor.
-    for (d, _) in drags.iter().zip(&resampled) {
-        lines.push(format!(
-            "b {} {} {} 0",
-            d.app_id,
-            d.idx,
-            evdev_button(d.x_button)
-        ));
-    }
-    inject_send(&lines)
+        for s in 1..=max_steps {
+            for (d, path) in drags.iter().zip(&paths) {
+                let (x, y) = path.at(s as f64 / d.steps.max(1) as f64);
+                socket.send(&format!("m {} {} {x:.1} {y:.1}", d.app_id, d.idx))?;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Focus-free single drag using the same per-surface path as parallel drags.
 pub fn inject_drag(
+    req: Request<'_>,
     target_pid: u32,
-    window_id: u64,
     from: (f64, f64),
     to: (f64, f64),
     steps: usize,
-    x_button: u32,
+    x_button: u8,
 ) -> anyhow::Result<()> {
-    let app_id = inject_target_for_window_with_pid(window_id, Some(target_pid))?;
-    inject_parallel_drags(&[InjectDrag {
-        app_id,
-        idx: 0,
-        x_button,
-        path: vec![from, to],
-        steps,
-    }])
+    let app_id = inject_app(target_pid)?;
+    inject_parallel_drags(
+        req,
+        &[InjectDrag {
+            app_id,
+            idx: 0,
+            x_button,
+            path: vec![from, to],
+            steps,
+        }],
+    )
 }
 
 fn wayland_atspi_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
@@ -5192,35 +4498,12 @@ fn wayland_atspi_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<
 }
 
 fn reconcile_wayland_atspi_windows(mut windows: Vec<WindowInfo>) -> Vec<WindowInfo> {
-    // AT-SPI can retain a toolkit's default placement (commonly 120,120)
-    // after Sway has placed the real toplevel at another origin. Reconcile the
-    // fallback records with compositor-owned metadata before exposing them to
-    // callers; element bounds already use this same authoritative Sway tree.
-    for window in &mut windows {
-        let sway = window
-            .pid
-            .and_then(sway_ipc::window_for_pid)
-            .or_else(|| sway_ipc::window_for_title(&window.title))
-            .or_else(|| sway_ipc::window_for_app_id(&window.app_name));
-        if let Some(sway) = sway {
-            window.xid = sway.id;
-            window.x = sway.x;
-            window.y = sway.y;
-            window.width = sway.width;
-            window.height = sway.height;
-            window.is_on_screen = sway.visible && sway.width > 0 && sway.height > 0;
-        } else if let Some(umbriel) = window
-            .pid
-            .and_then(umbriel_ipc::window_for_pid)
-            .or_else(|| umbriel_ipc::window_for_title(&window.title))
-            .or_else(|| umbriel_ipc::window_for_app_id(&window.app_name))
-        {
-            window.xid = umbriel.id;
-            window.x = umbriel.x;
-            window.y = umbriel.y;
-            window.width = umbriel.width;
-            window.height = umbriel.height;
-            window.is_on_screen = umbriel.visible && umbriel.width > 0 && umbriel.height > 0;
+    // Toolkits can retain their default placement after the compositor moved them.
+    if !windows.is_empty() {
+        if let Some(tree) = window_tree::snapshot() {
+            for window in &mut windows {
+                window_tree::reconcile(&tree, window);
+            }
         }
     }
     if is_inject_mode() {
@@ -5235,25 +4518,22 @@ fn reconcile_wayland_atspi_windows(mut windows: Vec<WindowInfo>) -> Vec<WindowIn
     windows
 }
 
-/// A niri window as a listing entry. Only a placed floating window has
-/// geometry; any other window lists as 0x0 at the origin, so no caller can
-/// mistake it for a real rectangle.
-fn niri_window_info(window: niri::Window) -> WindowInfo {
-    let (x, y, width, height) = window.placement.map_or((0, 0, 0, 0), |placed| {
-        (
-            placed.rect.x,
-            placed.rect.y,
-            placed.rect.width,
-            placed.rect.height,
-        )
-    });
+/// Compositor geometry is in logical coordinates. Unknown placements
+/// have an empty rectangle, never a guessed origin or stacking order.
+fn window_info(
+    xid: u64,
+    pid: Option<u32>,
+    app_name: String,
+    title: String,
+    is_on_screen: bool,
+    (x, y, width, height): (i32, i32, u32, u32),
+) -> WindowInfo {
     WindowInfo {
-        xid: window.id,
-        pid: window.pid,
-        app_name: window.app_id,
-        title: window.title,
-        is_on_screen: window.on_screen,
-        // niri reports no stacking order; focus recency is not one.
+        xid,
+        pid,
+        app_name,
+        title,
+        is_on_screen,
         z_index: None,
         x,
         y,
@@ -5279,15 +4559,7 @@ fn ext_capture_listing() -> Option<Vec<WindowInfo>> {
     };
     // wlroots activation still resolves a window by title and app_id.
     for window in &windows {
-        remember_identity(
-            window.xid,
-            &Toplevel {
-                title: window.title.clone(),
-                app_id: window.app_name.clone(),
-                closed: false,
-                activated: false,
-            },
-        );
+        ids().name(window.xid, &window.title, &window.app_name);
     }
     (!windows.is_empty()).then_some(windows)
 }
@@ -5299,12 +4571,7 @@ fn apply_pid_filter(mut windows: Vec<WindowInfo>, filter_pid: Option<u32>) -> Ve
     windows
 }
 
-static WLR_OR_EXT_RECOGNIZED: OnceLock<()> = OnceLock::new();
-
-enum NativeListing {
-    Windows(Vec<WindowInfo>),
-    Unsupported(anyhow::Error),
-}
+type Listing = (Vec<WindowInfo>, Option<String>);
 
 /// Fallible window enumeration: native Wayland when available, else X11.
 ///
@@ -5385,269 +4652,259 @@ fn check_missing_wayland_display() -> Option<String> {
 pub(crate) fn list_windows_checked_with_note(
     filter_pid: Option<u32>,
 ) -> anyhow::Result<(Vec<WindowInfo>, Option<String>)> {
-    use anyhow::Context as _;
-
+    use Backend::*;
     if let Some(message) = check_missing_wayland_display() {
         anyhow::bail!("{message}");
     }
+    let native = is_wayland();
+    // Dedicated IPC owns the ID namespace once recognized. In particular,
+    // a nested niri can inherit a Hyprland environment, and Sway IDs must
+    // take precedence over connection-local foreign toplevel handles.
+    let adapters: &[Backend] = if native {
+        &[Niri, Hyprland, Umbriel, Gnome, KWin, Sway, Ext, Wlr]
+    } else {
+        &[X11]
+    };
+    let full_since = filter_pid.is_none().then(std::time::Instant::now);
+    let result = crate::routes::first_route("window enumeration", adapters, |adapter| {
+        Outcome::optional(adapter.windows(filter_pid))
+    })?;
+    if native {
+        remember_listed_windows(&result.0, full_since);
+    }
+    Ok(result)
+}
 
-    if is_wayland() {
-        // Check niri before Hyprland (matching `Desktop::attested` and
-        // `display_routes`): a niri session launched from Hyprland can inherit
-        // `HYPRLAND_INSTANCE_SIGNATURE`.
-        if niri::is_session() {
-            // niri IPC attests PIDs and its own window ids. Once niri is
-            // recognised, an IPC failure must not fall back to the
-            // foreign-toplevel title join, which loses that id namespace.
-            let windows = niri::list_windows().context("niri window enumeration unavailable")?;
-            return Ok((
-                listed_windows(apply_pid_filter(
-                    windows.into_iter().map(niri_window_info).collect(),
-                    filter_pid,
-                )),
-                None,
-            ));
-        }
-        if hyprland::is_session() {
-            // Hyprland IPC already attests PID and full native identity. A
-            // foreign-toplevel title join only makes that identity weaker.
-            let windows =
-                hyprland::list_windows().context("Hyprland window enumeration unavailable")?;
-            return Ok((
-                listed_windows(apply_pid_filter(
-                    windows
-                        .into_iter()
-                        .map(|w| WindowInfo {
-                            xid: w.address,
-                            pid: Some(w.pid),
-                            app_name: w.app_id,
-                            title: w.title,
-                            is_on_screen: w.visible,
-                            z_index: None,
-                            x: w.x,
-                            y: w.y,
-                            width: w.width,
-                            height: w.height,
+impl Backend {
+    fn windows(self, pid: Option<u32>) -> anyhow::Result<Option<Listing>> {
+        use anyhow::Context as _;
+        let (windows, note) = match self {
+            Self::Niri if niri::is_session() => {
+                let ws = niri::list_windows().context("niri window enumeration unavailable")?;
+                (
+                    ws.into_iter()
+                        .map(|w| {
+                            let bounds = w
+                                .placement
+                                .map(|p| (p.rect.x, p.rect.y, p.rect.width, p.rect.height))
+                                .unwrap_or_default();
+                            window_info(w.id, w.pid, w.app_id, w.title, w.on_screen, bounds)
                         })
                         .collect(),
-                    filter_pid,
-                )),
-                None,
-            ));
-        }
-        if umbriel_ipc::is_session() {
-            let windows = umbriel_ipc::list_windows_result()
-                .context("Umbriel window enumeration unavailable")?;
-            let mut out = Vec::with_capacity(windows.len());
-            for w in windows {
-                remember_identity(
-                    w.id,
-                    &Toplevel {
-                        title: w.title.clone(),
-                        app_id: w.app_id.clone(),
-                        closed: false,
-                        activated: w.focused,
-                    },
-                );
-                out.push(WindowInfo {
-                    xid: w.id,
-                    pid: Some(w.pid),
-                    app_name: w.app_id,
-                    title: w.title,
-                    is_on_screen: w.visible,
-                    z_index: None,
-                    x: w.x,
-                    y: w.y,
-                    width: w.width,
-                    height: w.height,
-                });
+                    None,
+                )
             }
-            return Ok((listed_windows(apply_pid_filter(out, filter_pid)), None));
-        }
-        // A verified GNOME helper already supplies exact IDs and ownership.
-        // Do not probe unrelated compositor protocols for every preview frame.
-        if let Some(ws) = shell_helper::list_windows_checked(filter_pid)? {
-            return Ok((listed_windows(ws), None));
-        }
-        let mut kwin_capture_error = None;
-        if kwin_capture::may_be_session() && kwin_access::allowed() {
-            match kwin_capture::list_windows() {
-                Ok(ws) => {
-                    kwin_capture::mark_session_recognized();
-                    return Ok((listed_windows(apply_pid_filter(ws, filter_pid)), None));
-                }
-                Err(error) => {
-                    kwin_capture_error = Some(error);
-                }
+            Self::Hyprland if hyprland::is_session() => {
+                let ws =
+                    hyprland::list_windows().context("Hyprland window enumeration unavailable")?;
+                (
+                    ws.into_iter()
+                        .map(|w| {
+                            window_info(
+                                w.address,
+                                Some(w.pid),
+                                w.app_id,
+                                w.title,
+                                w.visible,
+                                (w.x, w.y, w.width, w.height),
+                            )
+                        })
+                        .collect(),
+                    None,
+                )
             }
-        }
-        if let Some(ws) = kwin_helper::list_window_infos_checked()? {
-            kwin_capture::mark_session_recognized();
-            let note = if let Some(error) = kwin_capture_error.as_ref() {
-                let hint = kwin_capture::is_protocol_unavailable(error)
-                    .then(kwin_access::enumeration_fallback_hint)
-                    .flatten();
-                if let Some(hint) = hint {
-                    tracing::warn!(
-                        "KWin window enumeration unavailable ({error:#}); fell back to the \
-                         read-only KWin helper. {hint}"
-                    );
-                    Some(crate::kwin_registration::helper_fallback_note(&hint))
-                } else {
-                    tracing::warn!(
-                        "KWin window enumeration unavailable ({error:#}); fell back to the \
-                         read-only KWin helper"
-                    );
-                    None
-                }
-            } else {
-                None
-            };
-            return Ok((listed_windows(apply_pid_filter(ws, filter_pid)), note));
-        }
-        if let Some(error) = kwin_capture_error {
-            if kwin_capture::is_confirmed_session() {
-                let hint = kwin_capture::is_protocol_unavailable(&error)
-                    .then(kwin_access::enumeration_fallback_hint)
-                    .flatten();
-                let context = crate::kwin_registration::append_hint(
-                    "KWin window enumeration unavailable",
-                    hint.as_deref(),
-                );
-                tracing::warn!("{context}: {error:#}");
-                return Err(error.context(context));
+            Self::Umbriel if umbriel_ipc::is_session() => {
+                let ws = umbriel_ipc::list_windows_result()
+                    .context("Umbriel window enumeration unavailable")?;
+                (
+                    ws.into_iter()
+                        .map(|w| {
+                            window_info(
+                                w.id,
+                                Some(w.pid),
+                                w.app_id,
+                                w.title,
+                                w.visible,
+                                (w.x, w.y, w.width, w.height),
+                            )
+                        })
+                        .collect(),
+                    None,
+                )
             }
-            tracing::debug!("KWin window enumeration unavailable: {error:#}");
-        }
-        let sway_windows =
-            sway_ipc::list_windows_checked().context("Sway IPC window enumeration unavailable")?;
-        // A compositor that copies toplevels by their ext handle gets ext
-        // window_ids, so window capture names the exact toplevel (#5327).
-        // Otherwise prefer the richer wlroots protocol; ext-foreign-toplevel
-        // is then only consulted when wlroots is unsupported or yields no
-        // windows.
-        let native = if let Some(sway_windows) = sway_windows.as_deref() {
-            let ws = list_windows_with_sway(Some(sway_windows))
-                .context("Sway/wlroots window enumeration unavailable")?;
-            let _ = WLR_OR_EXT_RECOGNIZED.set(());
-            NativeListing::Windows(if ws.is_empty() {
-                ws
-            } else {
-                enrich_native_windows(ws, wayland_atspi_windows(filter_pid), is_inject_mode())
-            })
-        } else if let Some(ws) = ext_capture_listing() {
-            let _ = WLR_OR_EXT_RECOGNIZED.set(());
-            NativeListing::Windows(ws)
-        } else {
-            match list_windows_with_sway(Some(&[])) {
-                Ok(ws) => {
-                    let _ = WLR_OR_EXT_RECOGNIZED.set(());
-                    let ws = if ws.is_empty() {
-                        match ext_toplevel::list_windows() {
-                            Ok(ext_ws) => ext_ws,
-                            Err(ext_error) if ext_error.is::<ProtocolUnsupported>() => Vec::new(),
-                            Err(ext_error) => {
-                                tracing::debug!(
-                                    "ext toplevel fallback unavailable after empty wlr list: {ext_error:#}"
-                                );
-                                Vec::new()
-                            }
-                        }
-                    } else {
-                        enrich_native_windows(
-                            ws,
-                            wayland_atspi_windows(filter_pid),
-                            is_inject_mode(),
-                        )
-                    };
-                    NativeListing::Windows(ws)
-                }
-                Err(wlr_error) if wlr_error.is::<ProtocolUnsupported>() => {
-                    match ext_toplevel::list_windows() {
-                        Ok(ws) => {
-                            let _ = WLR_OR_EXT_RECOGNIZED.set(());
-                            NativeListing::Windows(ws)
-                        }
-                        Err(ext_error)
-                            if ext_error.is::<ProtocolUnsupported>()
-                                && WLR_OR_EXT_RECOGNIZED.get().is_none() =>
-                        {
-                            NativeListing::Unsupported(anyhow::anyhow!(
-                                "wlr provider failed ({wlr_error}); ext provider failed ({ext_error})"
-                            ))
-                        }
-                        Err(ext_error) => {
-                            return Err(anyhow::anyhow!(
-                                "wlr provider failed ({wlr_error}); ext provider failed ({ext_error})"
-                            ));
-                        }
-                    }
-                }
-                Err(wlr_error) => {
-                    return Err(wlr_error.context("wlroots window enumeration unavailable"));
-                }
-            }
-        };
-        return match native {
-            NativeListing::Windows(ws) => {
-                if !ws.is_empty() {
-                    let Some(pid) = filter_pid else {
-                        return Ok((listed_windows(ws), None));
-                    };
-                    if let Some(filtered) = native_windows_for_pid(ws, pid) {
-                        return Ok((listed_windows(filtered), None));
-                    }
-                    // A compositor window without pid metadata cannot satisfy a
-                    // pid-scoped request. Continue to the AT-SPI registry.
-                }
-                let atspi_ws = wayland_atspi_windows(filter_pid);
-                if !atspi_ws.is_empty() {
-                    return Ok((listed_windows(atspi_ws), None));
-                }
-                // Last resort under Wayland when native enumeration already
-                // succeeded with no matching windows: check XWayland if present.
-                Ok((listed_windows(crate::x11::list_windows(filter_pid)), None))
-            }
-            NativeListing::Unsupported(native_error) => {
-                tracing::debug!(
-                    "native Wayland protocols unavailable ({native_error}); trying AT-SPI registry"
-                );
-                let atspi_ws =
-                    wayland_atspi_windows_checked(filter_pid).map_err(|atspi_error| {
-                        anyhow::anyhow!(
-                            "{native_error}; AT-SPI window enumeration failed ({atspi_error:#})"
-                        )
-                    })?;
-                // On hybrid Wayland sessions without either foreign-toplevel
-                // protocol (e.g. GNOME without the helper extension), combine
-                // XWayland clients (real XID + geometry) with native AT-SPI
-                // frames whose pid X11 did not expose (#1978).
-                //
-                // Caveats for the merged AT-SPI entries: they carry a synthetic
-                // (non-X11) xid and zero geometry (x/y/w/h = 0), like the
-                // wlroots AT-SPI fallback — so `bring_to_front` /
-                // `screenshot_window` / pixel translation against them error
-                // cleanly rather than acting. Dedup is per-pid, so the rare app
-                // owning both an XWayland window and a separate native-Wayland
-                // toplevel lists only the XWayland one.
-                let mut ws = if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
-                    crate::x11::list_windows_checked(filter_pid)
-                        .context("XWayland window enumeration unavailable")?
-                } else {
-                    Vec::new()
+            Self::Gnome => return Ok(shell_helper::list_windows_checked(pid)?.map(|ws| (ws, None))),
+            Self::KWin => match kwin_windows()? {
+                Some(listing) => listing,
+                None => return Ok(None),
+            },
+            Self::Sway => {
+                let Some(sway) = sway_ipc::list_windows_checked()
+                    .context("Sway IPC window enumeration unavailable")?
+                else {
+                    return Ok(None);
                 };
-                let seen: HashSet<u32> = ws.iter().filter_map(|w| w.pid).collect();
-                let already_covered = filter_pid.is_some_and(|p| seen.contains(&p));
-                if !already_covered {
-                    merge_atspi_windows(&mut ws, &seen, atspi_ws);
-                }
-                Ok((listed_windows(ws), None))
+                let ws = list_windows_with_sway(Some(&sway))
+                    .context("Sway/wlroots window enumeration unavailable")?;
+                return Ok(Some((foreign_windows(ws, pid, Self::Sway), None)));
             }
+            Self::Ext => {
+                return Ok(
+                    ext_capture_listing().map(|ws| (foreign_windows(ws, pid, Backend::Ext), None))
+                )
+            }
+            Self::Wlr => return Ok(Some((generic_windows(pid)?, None))),
+            Self::X11 => {
+                return Ok(Some((
+                    crate::x11::list_windows_checked(pid)
+                        .context("X11 window enumeration unavailable")?,
+                    None,
+                )))
+            }
+            _ => return Ok(None),
         };
+        Ok(Some((apply_pid_filter(windows, pid), note)))
     }
-    crate::x11::list_windows_checked(filter_pid)
-        .context("X11 window enumeration unavailable")
-        .map(|ws| (listed_windows(ws), None))
+}
+
+fn kwin_windows() -> anyhow::Result<Option<Listing>> {
+    let failure = if kwin_capture::may_be_session() && kwin_access::allowed() {
+        match kwin_capture::list_windows() {
+            Ok(ws) => {
+                kwin_capture::mark_session_recognized();
+                return Ok(Some((ws, None)));
+            }
+            Err(error) => Some(error),
+        }
+    } else {
+        None
+    };
+    let hint = |error: &anyhow::Error| {
+        kwin_capture::is_protocol_unavailable(error)
+            .then(kwin_access::enumeration_fallback_hint)
+            .flatten()
+    };
+    if let Some(ws) = kwin_helper::list_window_infos_checked()? {
+        kwin_capture::mark_session_recognized();
+        let note = failure.and_then(|error| {
+            let hint = hint(&error);
+            tracing::warn!("KWin window enumeration unavailable ({error:#}); fell back to the read-only KWin helper. {}", hint.as_deref().unwrap_or_default());
+            hint.map(|hint| crate::kwin_registration::helper_fallback_note(&hint))
+        });
+        return Ok(Some((ws, note)));
+    }
+    if let Some(error) = failure {
+        if kwin_capture::is_confirmed_session() {
+            let context = crate::kwin_registration::append_hint(
+                "KWin window enumeration unavailable",
+                hint(&error).as_deref(),
+            );
+            tracing::warn!("{context}: {error:#}");
+            return Err(error.context(context));
+        }
+        tracing::debug!("KWin window enumeration unavailable: {error:#}");
+    }
+    Ok(None)
+}
+
+fn generic_windows(pid: Option<u32>) -> anyhow::Result<Vec<WindowInfo>> {
+    match list_windows_with_sway(Some(&[])) {
+        Ok(ws) if !ws.is_empty() => Ok(foreign_windows(ws, pid, Backend::Wlr)),
+        Ok(_) => {
+            // An empty supported list is still a successful observation.
+            let ws = ext_toplevel::list_windows().unwrap_or_else(|error| {
+                tracing::debug!(
+                    "ext toplevel fallback unavailable after empty wlr list: {error:#}"
+                );
+                Vec::new()
+            });
+            Ok(foreign_windows(ws, pid, Backend::Ext))
+        }
+        Err(wlr) if wlr.is::<ProtocolUnsupported>() => match ext_toplevel::list_windows() {
+            Ok(ws) => Ok(foreign_windows(ws, pid, Backend::Ext)),
+            Err(ext) => {
+                let error =
+                    anyhow::anyhow!("wlr provider failed ({wlr}); ext provider failed ({ext})");
+                if !ext.is::<ProtocolUnsupported>() || session().foreign_toplevel {
+                    return Err(error);
+                }
+                fallback_windows(pid, error)
+            }
+        },
+        Err(error) => Err(error.context("wlroots window enumeration unavailable")),
+    }
+}
+
+/// A native list may have no pid metadata. Read AT-SPI at most once for
+/// both the title join and the fallback when that join cannot resolve it.
+fn foreign_windows(mut ws: Vec<WindowInfo>, pid: Option<u32>, source: Backend) -> Vec<WindowInfo> {
+    session().foreign_toplevel = true;
+    let mut accessible = None;
+    if !ws.is_empty() {
+        if source != Backend::Ext {
+            let atspi = wayland_atspi_windows(pid);
+            let injected = is_inject_mode();
+            ws = enrich_native_windows(ws, &atspi, injected);
+            if source == Backend::Wlr
+                && !injected
+                && ws
+                    .iter()
+                    .any(|w| w.pid.is_none() && !w.app_name.trim().is_empty())
+            {
+                ext_toplevel::correlate_unmatched_wlr_windows(
+                    &mut ws,
+                    pid.is_none().then_some(atspi.as_slice()),
+                );
+            }
+            accessible = Some(atspi);
+        }
+        let Some(pid) = pid else { return ws };
+        if let Some(matches) = native_windows_for_pid(ws, pid) {
+            return matches;
+        }
+    }
+    let atspi = accessible.unwrap_or_else(|| wayland_atspi_windows(pid));
+    if atspi.is_empty() {
+        crate::x11::list_windows(pid)
+    } else {
+        atspi
+    }
+}
+
+fn fallback_windows(
+    filter_pid: Option<u32>,
+    native_error: anyhow::Error,
+) -> anyhow::Result<Vec<WindowInfo>> {
+    use anyhow::Context as _;
+    tracing::debug!(
+        "native Wayland protocols unavailable ({native_error}); trying AT-SPI registry"
+    );
+    let atspi_ws = wayland_atspi_windows_checked(filter_pid).map_err(|atspi_error| {
+        anyhow::anyhow!("{native_error}; AT-SPI window enumeration failed ({atspi_error:#})")
+    })?;
+    // On hybrid Wayland sessions without either foreign-toplevel
+    // protocol (e.g. GNOME without the helper extension), combine
+    // XWayland clients (real XID + geometry) with native AT-SPI
+    // frames whose pid X11 did not expose (#1978).
+    //
+    // Caveats for the merged AT-SPI entries: they carry a synthetic
+    // (non-X11) xid and zero geometry (x/y/w/h = 0), like the
+    // wlroots AT-SPI fallback — so `bring_to_front` /
+    // `screenshot_window` / pixel translation against them error
+    // cleanly rather than acting. Dedup is per-pid, so the rare app
+    // owning both an XWayland window and a separate native-Wayland
+    // toplevel lists only the XWayland one.
+    let mut ws = if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
+        crate::x11::list_windows_checked(filter_pid)
+            .context("XWayland window enumeration unavailable")?
+    } else {
+        Vec::new()
+    };
+    let seen: HashSet<u32> = ws.iter().filter_map(|w| w.pid).collect();
+    let already_covered = filter_pid.is_some_and(|p| seen.contains(&p));
+    if !already_covered {
+        merge_atspi_windows(&mut ws, &seen, atspi_ws);
+    }
+    Ok(ws)
 }
 
 /// Collect an unfiltered snapshot of generic Wayland foreign-toplevel windows
@@ -5682,14 +4939,7 @@ pub(crate) fn generic_foreign_toplevel_snapshot(
     if !matches!(shell_helper::list_windows_checked(None), Ok(None)) {
         return None;
     }
-    if kwin_capture::may_be_session()
-        && kwin_access::allowed()
-        && kwin_capture::list_windows().is_ok()
-    {
-        kwin_capture::mark_session_recognized();
-        return None;
-    }
-    if !matches!(kwin_helper::list_window_infos_checked(), Ok(None)) {
+    if !matches!(kwin_windows(), Ok(None)) {
         return None;
     }
     if !matches!(sway_ipc::list_windows_checked(), Ok(None)) {
@@ -5790,7 +5040,7 @@ fn merge_atspi_windows(
 
 fn enrich_native_windows(
     mut native: Vec<WindowInfo>,
-    atspi: Vec<WindowInfo>,
+    atspi: &[WindowInfo],
     adopt_atspi_ids: bool,
 ) -> Vec<WindowInfo> {
     let mut claimed = std::collections::HashSet::new();
@@ -5823,14 +5073,12 @@ fn enrich_native_windows(
         let candidate = &atspi[index];
         window.pid = candidate.pid;
         if adopt_atspi_ids {
-            let toplevel = Toplevel {
-                title: undecorated_native_title(window).to_owned(),
-                app_id: window.app_name.clone(),
-                closed: false,
-                activated: false,
-            };
             window.xid = candidate.xid;
-            remember_identity(window.xid, &toplevel);
+            ids().name(
+                window.xid,
+                undecorated_native_title(window),
+                &window.app_name,
+            );
         }
         if window.width == 0 || window.height == 0 {
             window.x = candidate.x;
@@ -5958,16 +5206,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ExtProbeState {
     }
 }
 
-// Suppress dead-code warning for the unused BTN_LEFT alias kept for backward
-// compatibility with earlier slice constants.
-#[allow(dead_code)]
-const _BTN_LEFT_ALIAS: u32 = BTN_LEFT;
-
 #[cfg(test)]
 mod output_transform_tests {
-    use super::{
-        logical_output_size, orient_png_for_niri_transform, rotate_png_for_output_transform,
-    };
+    use super::{logical_output_size, orient, Backend};
 
     #[test]
     fn logical_output_size_swaps_axes_for_quarter_turns() {
@@ -5978,45 +5219,28 @@ mod output_transform_tests {
         assert_eq!(logical_output_size((2560, 1080), 5), (1080, 2560));
     }
 
-    fn two_pixel_png() -> Vec<u8> {
-        // Native frame: red on the left, blue on the right.
-        let mut img = image::RgbaImage::new(2, 1);
-        img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
-        img.put_pixel(1, 0, image::Rgba([0, 0, 255, 255]));
-        let mut png = Vec::new();
-        image::DynamicImage::ImageRgba8(img)
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
-        png
-    }
-
-    fn decode(png: &[u8]) -> image::RgbaImage {
-        image::load_from_memory_with_format(png, image::ImageFormat::Png)
-            .unwrap()
-            .to_rgba8()
-    }
-
     #[test]
     fn capture_rotation_follows_the_output_transform() {
         let red = image::Rgba([255, 0, 0, 255]);
         let blue = image::Rgba([0, 0, 255, 255]);
-        let same = rotate_png_for_output_transform(two_pixel_png(), 0).unwrap();
-        assert_eq!(same, two_pixel_png());
-        let quarter = decode(&rotate_png_for_output_transform(two_pixel_png(), 1).unwrap());
+        let img = image::RgbaImage::from_fn(2, 1, |x, _| if x == 0 { red } else { blue });
+        let rotate = |transform| orient(img.clone(), transform, Backend::Hyprland);
+        assert_eq!(rotate(0).unwrap(), img);
+        let quarter = rotate(1).unwrap();
         assert_eq!(quarter.dimensions(), (1, 2));
         assert_eq!(
             (*quarter.get_pixel(0, 0), *quarter.get_pixel(0, 1)),
             (red, blue)
         );
-        let half = decode(&rotate_png_for_output_transform(two_pixel_png(), 2).unwrap());
+        let half = rotate(2).unwrap();
         assert_eq!((*half.get_pixel(0, 0), *half.get_pixel(1, 0)), (blue, red));
-        let three = decode(&rotate_png_for_output_transform(two_pixel_png(), 3).unwrap());
+        let three = rotate(3).unwrap();
         assert_eq!(three.dimensions(), (1, 2));
         assert_eq!(
             (*three.get_pixel(0, 0), *three.get_pixel(0, 1)),
             (blue, red)
         );
-        assert!(rotate_png_for_output_transform(two_pixel_png(), 5).is_err());
+        assert!(rotate(5).is_err());
     }
 
     #[test]
@@ -6027,25 +5251,20 @@ mod output_transform_tests {
         let (red, blue) = (image::Rgba([255, 0, 0, 255]), image::Rgba([0, 0, 255, 255]));
         img.put_pixel(0, 0, red);
         img.put_pixel(1, 1, blue);
-        let mut png = Vec::new();
-        image::DynamicImage::ImageRgba8(img)
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
-        let flipped180 = decode(&orient_png_for_niri_transform(png.clone(), 6).unwrap());
+        let flip = |transform| orient(img.clone(), transform, Backend::Niri);
+        let flipped180 = flip(6).unwrap();
         assert_eq!(
             (*flipped180.get_pixel(0, 1), *flipped180.get_pixel(1, 0)),
             (red, blue)
         );
-        let flipped = decode(&orient_png_for_niri_transform(png.clone(), 4).unwrap());
+        let flipped = flip(4).unwrap();
         assert_eq!(
             (*flipped.get_pixel(1, 0), *flipped.get_pixel(0, 1)),
             (red, blue)
         );
-        assert_eq!(orient_png_for_niri_transform(png.clone(), 0).unwrap(), png);
+        assert_eq!(flip(0).unwrap(), img);
         assert_eq!(
-            orient_png_for_niri_transform(png, 5)
-                .unwrap_err()
-                .to_string(),
+            flip(5).unwrap_err().to_string(),
             "niri output transform 5 is not supported for capture"
         );
     }
@@ -6057,9 +5276,13 @@ mod tests {
     /// its start twice.
     #[test]
     fn paced_text_with_a_late_control_character_types_nothing() {
-        let error = super::type_text_focused_paced("abc\u{8}", std::time::Duration::ZERO)
-            .unwrap_err()
-            .to_string();
+        let error = super::type_text_focused_paced(
+            crate::input::Request::default(),
+            "abc\u{8}",
+            std::time::Duration::ZERO,
+        )
+        .unwrap_err()
+        .to_string();
         assert_eq!(
             error,
             "foreground_unavailable: control character U+0008 cannot be typed; nothing was typed"
@@ -6091,6 +5314,7 @@ mod tests {
         let pointed: anyhow::Result<()> = super::libei_recovery(
             true,
             || anyhow::bail!("{}: none bound", super::NO_VPTR_MARKER),
+            #[cfg(feature = "portal-input")]
             || panic!("libei must not run under niri"),
         );
         assert_eq!(
@@ -6103,13 +5327,13 @@ mod tests {
     }
 
     #[test]
-    fn niri_focused_keyboard_input_expects_the_held_foreground_window() {
-        assert_eq!(super::niri_expected_window(), None);
-        {
-            let _held = super::bind_foreground_target(7, 42);
-            assert_eq!(super::niri_expected_window(), Some(42));
-        }
-        assert_eq!(super::niri_expected_window(), None);
+    fn a_nested_keyboard_send_borrows_only_its_own_requests_target() {
+        let req = super::Request {
+            target: Some(cua_driver_core::desktop_state::Window { pid: 7, id: 42 }),
+            ..Default::default()
+        };
+        assert_eq!(super::inject_focused_pid(req).unwrap(), 7);
+        assert!(super::Request::default().target.is_none());
     }
 
     #[test]
@@ -6515,9 +5739,9 @@ mod tests {
             }
         }
 
-        fn snapshot_without_pointer() -> hyprland::DesktopSnapshot {
-            hyprland::DesktopSnapshot {
-                frame: hyprland::DesktopFrame {
+        fn snapshot_without_pointer() -> DesktopSnapshot {
+            DesktopSnapshot {
+                frame: DesktopFrame {
                     x: 0,
                     y: 0,
                     width: 1366,
@@ -6550,15 +5774,24 @@ mod tests {
             let compositor = std::thread::spawn(move || serve(server, outputs, Vec::new()));
             let conn = Connection::from_socket(client).unwrap();
             let snap = snapshot_without_pointer();
-            let mut sess = open_vptr_session_on(conn, false, None, Some(&snap)).unwrap();
+            let mut sess = open_vptr_session_on(
+                crate::input::Request::default(),
+                conn,
+                false,
+                None,
+                Some(&snap),
+            )
+            .unwrap();
             assert_eq!((sess.output_w, sess.output_h), (1366, 768));
             assert_eq!(sess.abs(1078, 252), (1078, 252));
             assert_eq!(sess.abs(1208, 452), (1208, 452));
             assert_eq!(sess.abs(1008, 392), (1008, 392));
 
             let (px, py) = sess.abs(1078, 252);
-            sess.point_at(px, py).unwrap();
-            sess.press(BTN_LEFT).unwrap();
+            sess.point_at(crate::input::Request::default(), px, py)
+                .unwrap();
+            sess.press(crate::input::Request::default(), BTN_LEFT)
+                .unwrap();
             sess.release(BTN_LEFT).unwrap();
             sess.finish().unwrap();
 
@@ -6612,7 +5845,14 @@ mod tests {
             let compositor = std::thread::spawn(move || serve(server, outputs, late_modes));
             let conn = Connection::from_socket(client).unwrap();
             let snap = snapshot_without_pointer();
-            let mut sess = open_vptr_session_on(conn, false, None, Some(&snap)).unwrap();
+            let mut sess = open_vptr_session_on(
+                crate::input::Request::default(),
+                conn,
+                false,
+                None,
+                Some(&snap),
+            )
+            .unwrap();
             assert_eq!((sess.output_w, sess.output_h), (768, 1366));
 
             sess.sync().unwrap();
@@ -6639,7 +5879,14 @@ mod tests {
             let compositor = std::thread::spawn(move || serve(server, outputs, Vec::new()));
             let conn = Connection::from_socket(client).unwrap();
             let snap = snapshot_without_pointer();
-            let sess = open_vptr_session_on(conn, false, None, Some(&snap)).unwrap();
+            let sess = open_vptr_session_on(
+                crate::input::Request::default(),
+                conn,
+                false,
+                None,
+                Some(&snap),
+            )
+            .unwrap();
             assert_eq!((sess.output_w, sess.output_h), (1366, 768));
             assert_eq!(sess.state.output_transform, 0);
             assert_eq!(sess.state.output_name.as_deref(), Some("eDP-1"));
@@ -6750,7 +5997,8 @@ mod tests {
 
         #[test]
         fn click_adapter_does_not_clamp_or_shift_second_monitor_point() {
-            let (result, events) = record(|| libei_click(6237, 1014, 1, 1));
+            let (result, events) =
+                record(|| libei_click(crate::input::Request::default(), 6237, 1014, 1, 1));
             result.unwrap();
             assert_eq!(events[0], motion(6237.0, 1014.0));
             assert_eq!(events[1], motion(6237.0, 1014.0));
@@ -6758,7 +6006,11 @@ mod tests {
 
         #[test]
         fn click_at_origin_means_output_centre_not_literal_origin() {
-            let (result, events) = record(|| libei_click_with(0, 0, 1, 1, || Ok((3840, 2160))));
+            let (result, events) = record(|| {
+                libei_click_with(crate::input::Request::default(), 0, 0, 1, 1, || {
+                    Ok((3840, 2160))
+                })
+            });
             result.unwrap();
             assert!(!events.contains(&motion(0.0, 0.0)));
             assert_eq!(events.first(), Some(&motion(1920.0, 1080.0)));
@@ -6774,7 +6026,8 @@ mod tests {
 
         #[test]
         fn desktop_click_adapter_keeps_literal_origin() {
-            let (result, events) = record(|| libei_click_point(0, 0, 1, 1));
+            let (result, events) =
+                record(|| libei_click_point(crate::input::Request::default(), 0, 0, 1, 1));
             result.unwrap();
             assert_eq!(events[0], motion(0.0, 0.0));
             assert_eq!(events[1], motion(0.0, 0.0));
@@ -6782,17 +6035,28 @@ mod tests {
 
         #[test]
         fn move_adapter_keeps_second_monitor_point_and_literal_origin() {
-            let (result, events) = record(|| libei_move_absolute(6237, 1014));
+            let (result, events) =
+                record(|| libei_move_absolute(crate::input::Request::default(), 6237, 1014));
             result.unwrap();
             assert_eq!(events, vec![motion(6237.0, 1014.0)]);
-            let (result, events) = record(|| libei_move_absolute(0, 0));
+            let (result, events) =
+                record(|| libei_move_absolute(crate::input::Request::default(), 0, 0));
             result.unwrap();
             assert_eq!(events, vec![motion(0.0, 0.0)]);
         }
 
         #[test]
         fn drag_adapter_keeps_endpoints_and_literal_origin() {
-            let (result, events) = record(|| libei_drag(0, 0, 6237, 1014, 2, 0, 1));
+            let (result, events) = record(|| {
+                libei_drag(
+                    crate::input::Request::default(),
+                    (0, 0),
+                    (6237, 1014),
+                    2,
+                    0,
+                    1,
+                )
+            });
             result.unwrap();
             assert_eq!(events.first(), Some(&motion(0.0, 0.0)));
             assert_eq!(events[events.len() - 2], motion(6237.0, 1014.0));
@@ -6801,8 +6065,8 @@ mod tests {
         #[test]
         fn positioned_scroll_scrolls_after_a_valid_move() {
             let (result, events) = record(|| {
-                libei_move_absolute(6237, 1014)?;
-                libei_scroll("down", 1)
+                libei_move_absolute(crate::input::Request::default(), 6237, 1014)?;
+                libei_scroll(crate::input::Request::default(), "down", 1)
             });
             result.unwrap();
             assert_eq!(
@@ -6814,8 +6078,8 @@ mod tests {
         #[test]
         fn positioned_scroll_to_an_invalid_point_emits_no_scroll() {
             let (result, events) = record(|| {
-                libei_move_absolute(8000, 100)?;
-                libei_scroll("down", 1)
+                libei_move_absolute(crate::input::Request::default(), 8000, 100)?;
+                libei_scroll(crate::input::Request::default(), "down", 1)
             });
             assert_eq!(
                 result.unwrap_err().to_string(),
@@ -6966,26 +6230,32 @@ mod tests {
     #[test]
     fn zero_geometry_does_not_replace_a_real_observed_origin() {
         let pid = u32::MAX - 17;
-        let mut observed = window(1, Some(pid), "Observed");
+        let mut observed = window(0x100_0001, Some(pid), "Observed");
         observed.x = 120;
         observed.y = 80;
-        remember_observed_window_origins(&[observed]);
-        assert_eq!(observed_window_origin(pid), Some((120, 80)));
+        let mut ids = identity::Windows::default();
+        ids.list(observed.xid, Some((pid, 1)));
+        ids.remember_origins(&[observed]);
+        assert_eq!(ids.origin((pid, 1)), Some((120, 80)));
 
-        remember_observed_window_origins(&[window(2, Some(pid), "Unknown")]);
-        assert_eq!(observed_window_origin(pid), Some((120, 80)));
+        ids.remember_origins(&[window(0x100_0001, Some(pid), "Unknown")]);
+        assert_eq!(ids.origin((pid, 2)), None);
+        assert_eq!(ids.origin((pid, 1)), Some((120, 80)));
     }
 
     #[test]
     fn a_kwin_popup_does_not_replace_its_window_s_observed_origin() {
         let pid = u32::MAX - 18;
-        let mut parent = window(1, Some(pid), "Parent");
+        let mut parent = window(0x100_0002, Some(pid), "Parent");
         (parent.x, parent.y) = (120, 80);
         let popup = kwin_capture::register_popup("origin-popup", "main");
         let mut popup = window(popup, Some(pid), "Popup of Parent");
         (popup.x, popup.y) = (300, 200);
-        remember_observed_window_origins(&[parent, popup]);
-        assert_eq!(observed_window_origin(pid), Some((120, 80)));
+        let mut ids = ids();
+        ids.list(parent.xid, Some((pid, 1)));
+        ids.list(popup.xid, Some((pid, 1)));
+        ids.remember_origins(&[parent, popup]);
+        assert_eq!(ids.origin((pid, 1)), Some((120, 80)));
     }
 
     #[test]
@@ -6998,7 +6268,7 @@ mod tests {
         accessible.width = 800;
         accessible.height = 600;
 
-        let enriched = enrich_native_windows(vec![native], vec![accessible], false);
+        let enriched = enrich_native_windows(vec![native], &[accessible], false);
 
         assert_eq!(enriched[0].xid, 42);
         assert_eq!(enriched[0].pid, Some(123));
@@ -7020,7 +6290,7 @@ mod tests {
         accessible.y = 30;
         accessible.width = 800;
         accessible.height = 600;
-        let enriched = enrich_native_windows(native, vec![accessible], false);
+        let enriched = enrich_native_windows(native, &[accessible], false);
         assert_eq!(enriched[0].xid, 77);
         assert_eq!(enriched[0].pid, Some(123));
         assert_eq!(
@@ -7038,7 +6308,7 @@ mod tests {
     fn nested_enrichment_adopts_stable_atspi_id() {
         let native = vec![window(77, None, "CuaTestHarness")];
         let accessible = window(123 << 16, Some(123), "CuaTestHarness");
-        let enriched = enrich_native_windows(native, vec![accessible], true);
+        let enriched = enrich_native_windows(native, &[accessible], true);
         assert_eq!(enriched[0].xid, 123 << 16);
         assert_eq!(enriched[0].pid, Some(123));
         assert_eq!(
@@ -7065,11 +6335,8 @@ mod tests {
 
     #[test]
     fn inject_target_prefers_explicit_positive_pid() {
-        assert_eq!(
-            inject_target_for_window_with_pid(99, Some(123)).unwrap(),
-            "root:123"
-        );
-        assert!(inject_target_for_window_with_pid(99, Some(0)).is_err());
+        assert_eq!(inject_app(123).unwrap(), "root:123");
+        assert!(inject_app(0).is_err());
     }
 
     #[test]
@@ -7098,7 +6365,7 @@ mod tests {
             },
             || {
                 display_called.set(true);
-                Ok(vec![9, 9, 9])
+                Ok(CapturedImage::Png(vec![9, 9, 9]))
             },
         )
         .expect_err("Wayland output pixels cannot prove a window surface");
@@ -7148,18 +6415,21 @@ mod tests {
         let window_id = 0x000f_2962_0001;
         assert!(!window_was_listed_for_pid(pid, window_id));
 
-        remember_listed_windows(&[WindowInfo {
-            xid: window_id,
-            pid: Some(pid),
-            app_name: String::new(),
-            title: String::new(),
-            is_on_screen: false,
-            z_index: None,
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-        }]);
+        remember_listed_windows(
+            &[WindowInfo {
+                xid: window_id,
+                pid: Some(pid),
+                app_name: String::new(),
+                title: String::new(),
+                is_on_screen: false,
+                z_index: None,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            }],
+            None,
+        );
 
         assert!(window_was_listed_for_pid(pid, window_id));
         assert!(!window_was_listed_for_pid(pid + 1, window_id));
@@ -7172,27 +6442,24 @@ mod tests {
         let pid = std::process::id();
         let window_id = 0x000f_6711_0001_u64;
         let prior_pid = u32::MAX - 1;
-        listed_window_registry()
-            .lock()
-            .unwrap()
-            .insert((prior_pid, window_id), 42);
-        remember_listed_windows(&[WindowInfo {
-            xid: window_id,
-            pid: Some(pid),
-            app_name: "chromium".into(),
-            title: "New Tab [chromium]".into(),
-            is_on_screen: true,
-            z_index: None,
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-        }]);
+        ids().list(window_id, Some((prior_pid, 42)));
+        remember_listed_windows(
+            &[WindowInfo {
+                xid: window_id,
+                pid: Some(pid),
+                app_name: "chromium".into(),
+                title: "New Tab [chromium]".into(),
+                is_on_screen: true,
+                z_index: None,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            }],
+            None,
+        );
         assert!(window_was_listed_for_pid(pid, window_id));
-        assert!(!listed_window_registry()
-            .lock()
-            .unwrap()
-            .contains_key(&(prior_pid, window_id)));
+        assert_eq!(ids().owner(window_id).unwrap().0, pid);
         assert_eq!(listed_pid_ownership(pid, window_id), PidOwnership::Verified);
         assert_eq!(
             listed_pid_ownership(u32::MAX, window_id),
@@ -7200,6 +6467,25 @@ mod tests {
                 owner_pid: Some(pid),
             }
         );
+
+        // When a later listing reports pid=None for the same window, evict it.
+        remember_listed_windows(
+            &[WindowInfo {
+                xid: window_id,
+                pid: None,
+                app_name: "chromium".into(),
+                title: "New Tab [chromium]".into(),
+                is_on_screen: true,
+                z_index: None,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            }],
+            None,
+        );
+        assert!(!window_was_listed_for_pid(pid, window_id));
+        assert_eq!(listed_pid_ownership(pid, window_id), PidOwnership::Unknown);
     }
 
     #[test]
@@ -7266,19 +6552,24 @@ mod tests {
                     height: 4,
                 })
             },
-            || Ok(encoded.into_inner()),
+            || Ok(CapturedImage::Png(encoded.into_inner())),
         )
         .expect("visible compositor-attested Wayland surface should capture");
-        let decoded = image::load_from_memory(&cropped).expect("decode cropped PNG");
-        assert_eq!((decoded.width(), decoded.height()), (3, 4));
+        assert_eq!((cropped.width, cropped.height), (3, 4));
+        assert_eq!(cropped.rgba, [20, 40, 60, 255].repeat(12));
     }
 
     #[test]
     fn ext_toplevel_window_capture_returns_the_toplevel_copy_without_a_crop() {
-        let Outcome::Done(bytes) = ext_toplevel_window(0xF000_0000, Some(Ok(vec![7, 7, 7]))) else {
+        let frame = RgbaFrame {
+            width: 1,
+            height: 1,
+            rgba: vec![7; 4],
+        };
+        let Outcome::Done(bytes) = ext_toplevel_window(0xF000_0000, Some(Ok(frame.clone()))) else {
             panic!("an ext-listed window should capture through its toplevel source");
         };
-        assert_eq!(bytes, vec![7, 7, 7]);
+        assert_eq!(bytes, frame);
         assert!(
             matches!(ext_toplevel_window(0x2962, None), Outcome::NotApplicable),
             "a window not listed through ext-foreign-toplevel-list takes the next route"
@@ -7304,6 +6595,45 @@ mod tests {
              4026531840: ext toplevel capture: compositor does not expose \
              ext_foreign_toplevel_image_capture_source_manager_v1"
         );
+    }
+
+    #[test]
+    fn ext_toplevel_capture_refuses_unproven_and_mismatched_pid() {
+        let id = ext_toplevel::test_register_identifier("opaque-9668-ownership");
+        let self_pid = std::process::id();
+
+        // Unattributed toplevel: requesting capture with any explicit PID fails closed.
+        let Outcome::Refused(unknown) =
+            ext_toplevel_window(id, ext_toplevel_capture(id, Some(self_pid)))
+        else {
+            panic!("unattributed ext toplevel capture must fail closed");
+        };
+        assert!(is_surface_identity_unproven(&unknown), "{unknown}");
+        assert!(unknown.to_string().contains("cannot verify"), "{unknown}");
+
+        // Record self_pid as the live owner; a different PID must still be refused.
+        remember_listed_windows(
+            &[WindowInfo {
+                xid: id,
+                pid: Some(self_pid),
+                app_name: "com.system76.CosmicTerm".into(),
+                title: "Terminal".into(),
+                is_on_screen: true,
+                z_index: None,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            }],
+            None,
+        );
+        let Outcome::Refused(wrong) =
+            ext_toplevel_window(id, ext_toplevel_capture(id, Some(u32::MAX - 3)))
+        else {
+            panic!("mismatched PID ext toplevel capture must fail closed");
+        };
+        assert!(is_surface_identity_unproven(&wrong), "{wrong}");
+        assert!(wrong.to_string().contains("belongs to pid"), "{wrong}");
     }
 
     #[test]
@@ -7349,7 +6679,7 @@ mod tests {
             Some(b"kwin".to_vec())
         );
         // A KWin that refuses leaves the rest of the cascade to run.
-        let refused = || anyhow::bail!("not authorized");
+        let refused = || -> anyhow::Result<Vec<u8>> { anyhow::bail!("not authorized") };
         assert_eq!(kwin_workspace_capture(true, || true, refused), None);
     }
 
@@ -7379,15 +6709,15 @@ mod tests {
         let mut outcome = Some(outcome);
         let result = crate::routes::first_route(
             "display capture",
-            &[DisplayRoute::Portal, DisplayRoute::X11Root],
+            &[Backend::Portal, Backend::X11],
             |route| match route {
-                DisplayRoute::Portal => portal_route(|| {
+                Backend::Portal => Outcome::optional({
                     rt.block_on(portal_screenshot::request_outcome(
                         async { outcome.take().expect("one portal request") },
                         portal_screenshot::SCREENSHOT_TIMEOUT,
                     ))
                 }),
-                DisplayRoute::X11Root => {
+                Backend::X11 => {
                     x11_called.set(true);
                     Outcome::Done(b"x11-root".to_vec())
                 }
@@ -7490,8 +6820,10 @@ mod tests {
     #[ignore = "requires a focused native Wayland surface and wtype"]
     fn standalone_modifiers_reach_wayland_keyboard() {
         for key in ["meta", "ctrl", "alt", "shift"] {
-            press_key_focused(key).unwrap_or_else(|error| panic!("{key}: {error}"));
-            press_key_focused("escape").expect("input remains usable after a modifier tap");
+            press_key_focused(crate::input::Request::default(), key)
+                .unwrap_or_else(|error| panic!("{key}: {error}"));
+            press_key_focused(crate::input::Request::default(), "escape")
+                .expect("input remains usable after a modifier tap");
         }
     }
 
@@ -7579,6 +6911,49 @@ mod tests {
                 .to_string(),
             "unsupported cua-compositor scroll direction \"diagonal\""
         );
+    }
+
+    #[test]
+    fn abandoned_drag_releases_only_the_pressed_buttons_on_a_clean_socket() {
+        use std::io::{BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut lines = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                parse_inject_hello(&read_inject_line(&mut reader).unwrap()).unwrap();
+                writeln!(stream, "{INJECT_PROTO_HELLO}").unwrap();
+                while let Ok(line) = read_inject_line(&mut reader) {
+                    lines.push(line.trim().to_owned());
+                    writeln!(stream, "ok").unwrap();
+                }
+            }
+            tx.send(lines).unwrap();
+        });
+        let action = crate::input::action::Action::new(Duration::from_secs(5));
+        let socket =
+            InjectSocket::connect(Request::new(&action), path.to_string_lossy().into_owned())
+                .unwrap();
+        let result = socket.gesture(|s| {
+            s.press("b pid:3 0 272 1", "b pid:3 0 272 0".to_owned())?;
+            action.abandon();
+            s.press("b pid:7 1 272 1", "b pid:7 1 272 0".to_owned())
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ["b pid:3 0 272 1", "b pid:3 0 272 0"]
+        );
+        server.join().unwrap();
     }
 
     #[test]

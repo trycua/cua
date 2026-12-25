@@ -467,7 +467,7 @@ deny:
         .text()
         .contains("capability manifest denies tool 'list_apps'"));
 
-    let undeclared = driver.call("get_screen_size", serde_json::json!({}));
+    let undeclared = driver.call("list_windows", serde_json::json!({}));
     assert!(undeclared.is_error());
     assert!(undeclared
         .text()
@@ -540,12 +540,12 @@ fn assert_manifest_narrows(driver: &mut CliDriver) {
         denied.text()
     );
 
-    let undeclared = driver.call("get_screen_size", serde_json::json!({}));
+    let undeclared = driver.call("list_windows", serde_json::json!({}));
     assert!(undeclared.is_error());
     assert!(
         undeclared
             .text()
-            .contains("tool 'get_screen_size' is outside the capability manifest"),
+            .contains("tool 'list_windows' is outside the capability manifest"),
         "unexpected undeclared refusal: {}",
         undeclared.text()
     );

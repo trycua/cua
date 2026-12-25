@@ -28,10 +28,9 @@ pub struct CapturePlan {
 /// An oriented display capture, the output it copied and the transform the
 /// buffer was oriented with.
 pub struct DisplayCapture {
-    pub png: Vec<u8>,
+    pub pixels: image::RgbaImage,
     pub output: String,
     pub transform: u32,
-    pub size: (u32, u32),
 }
 
 /// Window `id`, refused when `pid` names a process other than its owner.
@@ -115,7 +114,7 @@ pub fn capture_window(
     id: u64,
     pid: Option<u32>,
     capture_display: impl FnOnce(Option<&str>) -> Result<DisplayCapture>,
-) -> Result<(Vec<u8>, CapturePlan), String> {
+) -> Result<(image::RgbaImage, CapturePlan), String> {
     let mut ipc = ipc();
     capture_window_in(
         |deadline| ipc.scene_until(deadline),
@@ -130,7 +129,7 @@ fn capture_window_in(
     id: u64,
     pid: Option<u32>,
     capture_display: impl FnOnce(Option<&str>) -> Result<DisplayCapture>,
-) -> Result<(Vec<u8>, CapturePlan), String> {
+) -> Result<(image::RgbaImage, CapturePlan), String> {
     let mut plan_now = |deadline| -> Result<CapturePlan, String> {
         Ok(capture_plan_in(
             &scene(deadline).map_err(|e| format!("{e:#}"))?,
@@ -138,9 +137,12 @@ fn capture_window_in(
             pid,
         )?)
     };
-    let plan = settled(&mut plan_now, CapturePlan::clone, || {
-        "the niri window or its output is still changing".to_owned()
-    })?;
+    let plan = settled(
+        crate::input::Request::default(),
+        &mut plan_now,
+        CapturePlan::clone,
+        || "the niri window or its output is still changing".to_owned(),
+    )?;
     let capture = capture_display(Some(&plan.output)).map_err(|e| format!("{e:#}"))?;
     let now = plan_now(interaction::operation_deadline(QUERY_TIMEOUT))?;
     if !interaction::policy::fresh(&plan, &interaction::facts::Fact::Known(now)) {
@@ -158,13 +160,17 @@ fn capture_window_in(
             capture.transform, plan.transform
         ));
     }
-    if capture.size != plan.image {
+    if capture.pixels.dimensions() != plan.image {
         return Err(format!(
             "the capture is {}x{} pixels, but niri reports {}x{} for output {:?}",
-            capture.size.0, capture.size.1, plan.image.0, plan.image.1, plan.output
+            capture.pixels.width(),
+            capture.pixels.height(),
+            plan.image.0,
+            plan.image.1,
+            plan.output
         ));
     }
-    Ok((capture.png, plan))
+    Ok((capture.pixels, plan))
 }
 
 #[cfg(test)]

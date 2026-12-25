@@ -32,18 +32,51 @@ function run(command, args, cwd, env = {}) {
   }
 }
 
-function nativeLibraryPath() {
-  const file =
-    process.platform === "darwin"
-      ? "libcua_driver_sdk.dylib"
-      : process.platform === "win32"
-        ? "cua_driver_sdk.dll"
-        : "libcua_driver_sdk.so"
-  // Cargo honors CARGO_TARGET_DIR (relative to the workspace) for the build above.
-  const targetRoot = process.env.CARGO_TARGET_DIR
-    ? resolve(rustRoot, process.env.CARGO_TARGET_DIR)
-    : join(rustRoot, "target")
-  return join(targetRoot, "release", file)
+function buildNativeLibrary() {
+  const result = spawnSync(
+    "cargo",
+    [
+      "build", "--locked", "--release", "-p", "cua-driver-sdk",
+      "--message-format=json-render-diagnostics",
+    ],
+    {
+      cwd: rustRoot,
+      encoding: "utf8",
+      stdio: ["inherit", "pipe", "inherit"],
+      maxBuffer: 16 * 1024 * 1024,
+      env: {
+        ...process.env,
+        CARGO_PROFILE_RELEASE_STRIP: "none",
+        CARGO_PROFILE_RELEASE_LTO: "off",
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16",
+      },
+    },
+  )
+  if (result.error) throw result.error
+  if (result.status !== 0) throw new Error(`cargo exited with status ${result.status}`)
+
+  // Use this build's artifact, not a guessed target directory or a stale library.
+  // Cargo already resolves config files, environment overrides and target triples.
+  const libraries = new Set()
+  for (const line of result.stdout.split("\n")) {
+    // Procedural macros can write ordinary text alongside Cargo's JSON messages.
+    if (!line.startsWith("{")) continue
+    const artifact = JSON.parse(line)
+    if (
+      artifact.reason !== "compiler-artifact"
+      || artifact.target.name !== "cua_driver_sdk"
+      || !artifact.target.crate_types.includes("cdylib")
+    ) {
+      continue
+    }
+    for (const file of artifact.filenames) {
+      if (/\.(?:dylib|dll|so)$/u.test(file)) libraries.add(resolve(rustRoot, file))
+    }
+  }
+  if (libraries.size !== 1) {
+    throw new Error("expected one built cua-driver-sdk dynamic library in Cargo output")
+  }
+  return [...libraries][0]
 }
 
 function normalizeWhitespace(source) {
@@ -289,12 +322,7 @@ try {
   // must not strip it. The release profile strips symbols and uses fat LTO to shrink
   // the shipped wheels; neither changes the generated bindings, so override both here
   // (strip off, no LTO, parallel codegen) to keep the check fast and readable.
-  run("cargo", ["build", "--locked", "--release", "-p", "cua-driver-sdk"], rustRoot, {
-    CARGO_PROFILE_RELEASE_STRIP: "none",
-    CARGO_PROFILE_RELEASE_LTO: "off",
-    CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16",
-  })
-  const library = nativeLibraryPath()
+  const library = buildNativeLibrary()
   if (!existsSync(library)) throw new Error(`missing built SDK library ${library}`)
 
   const pythonOutput = join(temporaryRoot, "python")

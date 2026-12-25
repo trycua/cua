@@ -151,9 +151,31 @@ Publication also requires attribution, staging smoke, platform builds, Windows
 x64 and ARM64 native package tests, archive contract, packaged MCP discovery,
 macOS notarization and Windows Authenticode checks. Only after the published
 signatures and installers pass does CD open the installer update PR.
-Successful CD completion triggers
-`CD: Cua Driver SDK packages`, which publishes the Python wheels, TypeScript SDK,
-and platform-native npm packages from the same tag.
+
+**A successful CD run with a skipped `release` job can still be waiting on staging.**
+The request job posts a pending `staging-smoke/cua-driver` status on the exact
+tag commit before dispatching to `trycua/cloud`. After the candidate checks,
+`Driver staging decision` reads the latest status once. If still pending, it
+leaves the draft unpublished and frees the runner.
+
+The cloud bot's success resumes the original staging job and its dependents.
+The same run keeps its verified archives, signature checks and desktop evidence.
+CD checks the tag commit, compares the downloaded candidate bytes with the
+verified set, and rechecks the exact status ID and cloud SHA-256 digest before
+publication. A new request on the same SHA supersedes the previous one.
+
+After two hours of deferred publication, automatic resumption stops. The next
+hourly `Release: Pipeline guard` raises a timeout and links the original attempt.
+Check the cloud run and its status on the tag SHA. If needed, run
+`spaces-staging-smoke.yml` in `trycua/cloud` with `component=cua-driver` and
+that SHA. Once green, rerun **Driver staging decision** on the linked CD run.
+Missing or changed archives require a new verified draft rebuild. An emergency
+manual status still needs the full `sha256:<64 lowercase hex digits>` followed
+by a reason. The posting repository admin must personally rerun the gate.
+No status older than 14 days is accepted.
+
+After publication, `CD: Cua Driver SDK packages` publishes the Python wheels,
+TypeScript SDK and platform-native npm packages from the same tag.
 
 Watch the SDK publisher before calling the component shipped:
 

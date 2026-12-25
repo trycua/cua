@@ -27,90 +27,22 @@
 //! Pass `delay_ms` when you explicitly need per-character pacing
 //! (e.g., to trigger live-search debounce handlers).
 
-use async_trait::async_trait;
-use cua_driver_contract::TypeTextInput;
 use cua_driver_core::desktop_state::spawn_blocking;
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-    tool_args::parse_typed_projection,
-};
+use cua_driver_core::protocol::ToolResult;
 use serde_json::Value;
-use std::sync::Arc;
 
 use crate::apps;
 use crate::ax::bindings::{
-    copy_string_attr, focused_element_of_pid, kAXErrorSuccess, set_string_attr, AXUIElementRef,
+    ancestry, copy_range_attr, copy_string_attr, kAXErrorSuccess, set_range_attr, set_string_attr,
+    AXUIElementRef, Ax,
 };
+use crate::ax::exact_target::{addressed_or_focused, focused_element_in_window};
 use crate::focus_guard;
 use crate::input::keyboard::KeyForwarder;
 use crate::window_change_detector::WindowChangeDetector;
-use core_foundation::base::CFRelease;
 use cua_driver_core::background_input::BackgroundRefusal;
+use cua_driver_core::pacing::poll_until;
 use cua_driver_core::security_prompt::PromptInput;
-
-use super::ToolState;
-
-pub struct TypeTextTool {
-    pub state: Arc<ToolState>,
-}
-
-impl TypeTextTool {
-    pub fn new(state: Arc<ToolState>) -> Self {
-        Self { state }
-    }
-}
-
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
-        name: "type_text".into(),
-        description: "Insert at the token or focused element with AXSelectedText. For special keys use press_key \
-            or hotkey. If AX is unsupported or unsafe, use key events within the transport budget. \
-            Longer inputs return a safe chunk size. target_focus_unconfirmed means no key was sent.\n\
-            \n\
-            AX echoes cannot confirm web input. Inspect the screenshot for an unverifiable result or \
-            use get_browser_state and browser_cdp with Input.insertText. Some web views refuse background delivery. For \
-            embedded web fields, x/y without a token clicks then types. Open closed controls with AX \
-            first. Use foreground only if background delivery fails.".into(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "required": ["text"],
-            "properties": {
-                "session": cua_driver_core::tool_schema::session_schema(),
-                "pid":  { "type": "integer", "description": "Target process ID." },
-                "text": { "type": "string",  "description": "Text to insert." },
-                "literal": { "type": "boolean", "description": "Type text exactly as given; by default a trailing run of unbalanced agent-protocol closing tags is dropped." },
-                "window_id": {
-                    "type": "integer",
-                    "description": "Window ID. Omit with element_token."
-                },
-                "element_token": cua_driver_core::tool_schema::element_token_schema(),
-                "x": { "type": "number", "description": "Screenshot-pixel X of the field (get_window_state PNG, as in click). With y and no element_token, pixel-clicks to focus, then types." },
-                "y": { "type": "number", "description": "Screenshot-pixel Y (see x)." },
-                "delay_ms": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 200,
-                    "description": "Ms between characters in the CGEvent fallback. Default 0: characters go in batched key events, fast. Set a positive value for one paced key per character (debounced search boxes)."
-                },
-                "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window", "description": "\"desktop\" with no pid/window_id types into the frontmost app." },
-                "delivery_mode": {
-                    "type": "string",
-                    "enum": ["background", "foreground"],
-                    "description": "Default \"background\": AX insert, then CGEvent keys, no focus steal. \"foreground\": front the window, type, restore; last resort for surfaces (WhatsApp/Catalyst) where background keys do not land."
-                },
-                "locked_input": super::locked_input_schema()
-            },
-            "additionalProperties": false
-        }),
-        read_only:   false,
-        destructive: true,
-        idempotent:  false,
-        open_world:  true,
-    })
-}
 
 fn key_forwarder_delivery_error(
     forwarder: Option<KeyForwarder>,
@@ -151,24 +83,24 @@ fn key_forwarder_delivery_error(
     )
 }
 
-#[async_trait]
-impl Tool for TypeTextTool {
-    fn def(&self) -> &ToolDef {
-        def()
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
+impl super::backend::Native {
+    pub(super) async fn deliver_type_text(
+        &self,
+        input: cua_driver_core::os_backend::Input<Self, String>,
+    ) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
-        if args.opt_str("scope").as_deref() == Some("desktop")
-            && args.get("pid").is_none()
-            && args.get("window_id").is_none()
-        {
-            let input = match parse_typed_projection::<TypeTextInput>("type_text", &args) {
-                Ok(input) => input,
-                Err(result) => return result,
-            };
-            let text = cua_driver_core::text_sanitize::strip_unless_literal(&input.text, &args)
-                .into_owned();
+        let cua_driver_core::os_backend::Input {
+            args,
+            action,
+            desktop,
+            pid,
+            window_id,
+            element: resolved,
+            point,
+            delivery,
+        } = input;
+        let text = action;
+        if desktop {
             let delay_ms = args.u64_or("delay_ms", DEFAULT_DELAY_MS).min(200);
             if let Some(refusal) = synthesis_preflight(
                 TextDeliveryRoute::UnicodeSynthesis,
@@ -184,14 +116,10 @@ impl Tool for TypeTextTool {
             })
             .await;
             return match result {
-                Ok(Ok(())) => {
-                    ToolResult::text("Typed text into the frontmost desktop application.")
-                        .with_structured(serde_json::json!({
-                            "scope": "desktop",
-                            "path": "hid",
-                            "effect": "unverifiable"
-                        }))
-                }
+                Ok(Ok(())) => cua_driver_core::os_backend::desktop_input_result(
+                    "Typed text into the frontmost desktop application.",
+                    "hid",
+                ),
                 Ok(Err(error)) => {
                     crate::security_prompt::tool_result(&error).unwrap_or_else(|| {
                         ToolResult::error(format!("desktop type_text failed: {error}"))
@@ -200,30 +128,15 @@ impl Tool for TypeTextTool {
                 Err(error) => ToolResult::error(format!("desktop type_text task failed: {error}")),
             };
         }
-        let pid = match super::target_pid(&self.state, &args) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let text_raw = match args.require_str("text") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        // Strip trailing agent-protocol closing tags — see
-        // cua_driver_core::text_sanitize docs for rationale.
-        let text =
-            cua_driver_core::text_sanitize::strip_unless_literal(&text_raw, &args).into_owned();
-        let window_id_arg = args.opt_u64("window_id");
-        let resolved = match self.state.snapshots.resolve(pid, &args) {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
-        let (element_index, window_id, element_guard) = resolved.into_parts(window_id_arg);
+        let pid = pid as i32;
+        let delivery_mode = delivery;
+        let (element_index, window_id, element_guard) = resolved.into_parts(window_id);
         let window_id = match super::native_window_id(window_id) {
             Ok(window_id) => window_id,
             Err(error) => return error,
         };
         let delay_ms = args.u64_or("delay_ms", DEFAULT_DELAY_MS);
-        let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
+
         if let Some(error) = key_forwarder_delivery_error(
             crate::input::keyboard::key_forwarder_for_pid(pid),
             delivery_mode.is_foreground(),
@@ -235,14 +148,6 @@ impl Tool for TypeTextTool {
         // Argument-shape errors are reported before any gating or retained
         // lookups: a malformed call must fail the same way regardless of
         // background-target state.
-        let px = args.get("x").and_then(|v| v.as_f64());
-        let py = args.get("y").and_then(|v| v.as_f64());
-        if px.is_some() && py.is_some() && element_index.is_some() {
-            return ToolResult::error(
-                "Pass either element_token (ax) or x,y (px) to type_text, not both.",
-            );
-        }
-
         let element_guard = element_guard.zip(element_index);
 
         // ── Exact-target background gate (macOS background input v1) ──
@@ -281,36 +186,33 @@ impl Tool for TypeTextTool {
         // Pass x,y (no element_token) for an *element px action*: pixel-click the
         // field to give the Chromium/Electron renderer the real keyboard focus the
         // AX path can't, then fall through to the focused-element type path (which
-        // escalates AX → CGEvent and lands once focused). Reuses ClickTool's exact
+        // escalates AX → CGEvent and lands once focused). Reuses the click handler's exact
         // coordinate translation + delivery_mode, so it lands on the same pixel a
         // px-click would.
-        let used_pixel_focus = px.is_some() && py.is_some();
+        let used_pixel_focus = point.is_some();
         if let (true, Some(wid), true) = (under_lock, window_id, used_pixel_focus) {
             return super::locked_pixel_refusal(pid, wid);
         }
-        if let (Some(cx), Some(cy)) = (px, py) {
+        if let Some(point) = point {
             // The px form has no exact element for a semantic-only write; when
             // the keyboard rung is refused, refuse before the focus click too.
             if let BackgroundKeyboardPolicy::SemanticOnly(ref refusal) = keyboard_policy {
                 let wid = window_id.expect("gate ran only with window_id");
                 return super::background_refusal_result(pid, wid, refusal);
             }
-            let from_zoom = args
-                .get("from_zoom")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+
             if let Err(e) = super::focus_by_pixel(
                 &self.state,
-                pid,
-                window_id,
-                cx,
-                cy,
+                cua_driver_core::os_backend::FocusClick {
+                    pid: pid as u32,
+                    window_id: window_id.map(u64::from),
+                    point,
+                    parent: &args,
+                    native: false,
+                },
                 delivery_mode.is_foreground(),
-                args.opt_str("session"),
-                args.opt_str("_session_id"),
-                from_zoom,
-                false,
                 _mutation_lease.as_ref(),
+                None,
             )
             .await
             {
@@ -324,7 +226,7 @@ impl Tool for TypeTextTool {
             .map(|(g, idx)| (g.as_ptr(), Some(*idx)));
 
         let electron_background_ax_unsafe = element_ptr.is_some()
-            && crate::browser::electron_js::ElectronJs::is_electron(pid)
+            && crate::browser::is_electron(pid)
             && electron_background_ax_ancestry_is_unsafe(classify_target_web_area(
                 pid,
                 element_ptr,
@@ -358,35 +260,8 @@ impl Tool for TypeTextTool {
         }
 
         if let (Some((element, _)), Some(wid)) = (element_guard.as_ref(), window_id) {
-            let center_guard = element.clone();
-            if let Ok((Some((screen_x, screen_y)), target_rect)) = spawn_blocking(move || unsafe {
-                let el = center_guard.as_ptr() as AXUIElementRef;
-                (
-                    crate::ax::bindings::element_screen_center(el),
-                    crate::ax::bindings::element_screen_rect(el),
-                )
-            })
-            .await
-            {
-                let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
-                crate::cursor::overlay::send_command(
-                    cursor_key.clone(),
-                    cursor_overlay::OverlayCommand::PinAbove(wid as u64),
-                );
-                crate::cursor::overlay::animate_cursor_to_target(
-                    cursor_key.clone(),
-                    screen_x,
-                    screen_y,
-                    target_rect,
-                )
-                .await;
-                self.state
-                    .cursor_registry
-                    .update_position(&cursor_key, screen_x, screen_y);
-            }
+            super::cursor_tools::position_element_cursor(&self.state, &args, wid, element).await;
         }
-        // Untargeted text still gives a named session visible feedback: its
-        // remembered position, or the window centre on the first action.
         if element_guard.is_none() && !used_pixel_focus {
             super::cursor_tools::position_keyboard_cursor(&self.state, &args, window_id, None)
                 .await;
@@ -399,7 +274,7 @@ impl Tool for TypeTextTool {
         // Chrome/Safari's "Save Password?" prompt, both of which open
         // helper windows. Wrap so callers see them in the result suffix
         // and the wildcard suppressor catches reflex activations.
-        let prior_front = apps::frontmost_pid();
+        let prior_front = focus_guard::prior_front();
         let snapshot = WindowChangeDetector::snapshot(prior_front);
 
         // Terminal-emulator short-circuit: when the target pid belongs
@@ -441,7 +316,7 @@ impl Tool for TypeTextTool {
         )
         .await;
 
-        let changes = super::finish_window_observation(snapshot).await;
+        let changes = snapshot.detect_async().await;
 
         // Unwrap the delivery envelope: a structured refusal means no
         // actuator ran and the caller gets the exact reason.
@@ -501,8 +376,7 @@ impl Tool for TypeTextTool {
                 let verified = verification.verified;
                 let untrusted_web_readback = verification.untrusted_web_readback;
                 let web_rung = advises_web_rung(untrusted_web_readback, is_terminal_target);
-                let electron_web_content =
-                    web_rung && crate::browser::electron_js::ElectronJs::is_electron(pid);
+                let electron_web_content = web_rung && crate::browser::is_electron(pid);
                 let (unconfirmed_note, foreground_next) =
                     unconfirmed_advice(path, is_terminal_target);
 
@@ -547,11 +421,7 @@ impl Tool for TypeTextTool {
                 } else {
                     ""
                 };
-                ToolResult::text(format!(
-                    "{mark} {char_count} char(s){detail}.{note}{commit_note}{}",
-                    changes.result_suffix()
-                ))
-                .with_structured({
+                changes.result(format!("{mark} {char_count} char(s){detail}.{note}{commit_note}"), {
                     // `effect` mirrors `verified`'s read-back tri-state: a TRUSTED
                     // positive read-back is "confirmed"; an unreadable/unchanged
                     // AXValue, a dropped CGEvent rung, or an Electron AX echo we
@@ -573,7 +443,7 @@ impl Tool for TypeTextTool {
                     }
                     if web_rung {
                         // Web-content AXValue read-back. A real browser TAB → the
-                        // `page` tool (drives the DOM via CDP) is the reliable rung;
+                        // browser_cdp route can reach the DOM directly.
                         // an embedded web view (Electron, no CDP) → the element px
                         // action. It's a renderer/DOM-focus problem, never a
                         // foreground one.
@@ -945,7 +815,7 @@ fn chromium_native_field_submit_refusal(
 }
 
 /// Default `delay_ms`. Zero selects batched key events (see
-/// `keyboard::type_text_batched`); a positive value keeps per-character pacing.
+/// `keyboard::type_text_while`); a positive value keeps per-character pacing.
 const DEFAULT_DELAY_MS: u64 = 0;
 
 /// Pace used to retype the undelivered tail when a batched send did not land.
@@ -1169,46 +1039,19 @@ fn ax_insert_progress(
     typed_progress(before, after, text, None)
 }
 
-/// Read the focused/target field's `AXValue`, for before/after read-back.
-/// Re-fetches the focused element each call when no explicit element is given
-/// (cheap, and focus is stable across our own keystrokes).
-fn read_axvalue(pid: i32, element_ptr_and_idx: Option<(usize, Option<usize>)>) -> Option<String> {
-    if let Some((ptr, _)) = element_ptr_and_idx {
-        unsafe { copy_string_attr(ptr as AXUIElementRef, "AXValue") }
-    } else if let Some(el) = unsafe { focused_element_of_pid(pid) } {
-        let v = unsafe { copy_string_attr(el, "AXValue") };
-        unsafe {
-            CFRelease(el as _);
-        }
-        v
-    } else {
-        None
-    }
-}
-
-/// Window-bound variant of [`read_axvalue`]: when no explicit element is
-/// addressed and a `window_id` is known, the focused element is used ONLY when
-/// its ancestry provably resolves to that exact window. A sibling window's
-/// focused field must never supply before/after evidence for the requested
-/// target — an unprovable focus reads as `None` (unverifiable), never as
-/// sibling data. Without a window the legacy pid-global read applies.
-fn read_axvalue_bound(
+/// Read the target field's `AXValue`, for before/after read-back. Without an
+/// addressed element the focused one is fetched again on each call (cheap, and
+/// focus is stable across our own keystrokes); with a `window_id` it counts
+/// ONLY when its ancestry provably resolves to that exact window. A sibling
+/// window's focused field must never supply before/after evidence for the
+/// requested target: an unprovable focus reads as `None` (unverifiable).
+fn read_axvalue(
     pid: i32,
     element_ptr_and_idx: Option<(usize, Option<usize>)>,
     window_id: Option<u32>,
 ) -> Option<String> {
-    if element_ptr_and_idx.is_some() {
-        return read_axvalue(pid, element_ptr_and_idx);
-    }
-    match window_id {
-        Some(wid) => unsafe {
-            let el = crate::ax::exact_target::focused_element_in_window(pid, wid)?;
-            let v = copy_string_attr(el, "AXValue");
-            CFRelease(el as _);
-            v
-        },
-        None => read_axvalue(pid, None),
-    }
+    let element = addressed_or_focused(pid, window_id, element_ptr_and_idx.map(|(ptr, _)| ptr))?;
+    unsafe { copy_string_attr(*element, "AXValue") }
 }
 
 /// True when the addressed (or focused) AX element sits inside a web-content
@@ -1217,8 +1060,8 @@ fn read_axvalue_bound(
 /// where an AX write is echoed back through `AXValue` while the renderer/DOM
 /// never observes it — so an AX read-back "confirm" there is a shim echo. A
 /// browser's OWN native chrome (address bar, toolbar) has no `AXWebArea`
-/// ancestor, so it stays trusted. Walks a bounded ancestor chain; each
-/// `AXParent` copy is released, and it stops at the window/app boundary.
+/// ancestor, so it stays trusted. Walks a bounded ancestor chain and stops at
+/// the window/app boundary.
 pub(super) fn target_in_web_area(
     pid: i32,
     element_ptr_and_idx: Option<(usize, Option<usize>)>,
@@ -1255,67 +1098,28 @@ pub(super) fn classify_target_web_area(
     element_ptr_and_idx: Option<(usize, Option<usize>)>,
     window_id: Option<u32>,
 ) -> WebAreaClassification {
-    use crate::ax::bindings::AXUIElementCopyAttributeValue;
-    use core_foundation::base::{CFTypeRef, TCFType};
-    use core_foundation::string::CFString;
-    unsafe {
-        // Start element: the addressed one (borrowed — do NOT release) or the
-        // focused element (owned — must release when done). A window-addressed
-        // request may only classify from the window's OWN focused element; a
-        // pid-global focused element can belong to a same-process sibling and
-        // sibling state must never vouch for the target. When window-bound
-        // reacquisition fails, fail closed: report web content (untrusted
-        // read-back) rather than trusting an unproven surface.
-        let (start, start_owned) = match element_ptr_and_idx {
-            Some((ptr, _)) => (ptr as AXUIElementRef, false),
-            None => match window_id {
-                Some(wid) => match crate::ax::exact_target::focused_element_in_window(pid, wid) {
-                    Some(el) => (el, true),
-                    None => return WebAreaClassification::WindowFocusUnavailable,
-                },
-                None => match focused_element_of_pid(pid) {
-                    Some(el) => (el, true),
-                    None => return WebAreaClassification::NonWebContent,
-                },
-            },
+    // A window-addressed request may only classify from the window's OWN focused
+    // element: a pid-global focused element can belong to a same-process
+    // sibling, and sibling state must never vouch for the target. When that
+    // fails, fail closed: report web content (untrusted read-back) rather than
+    // trusting an unproven surface.
+    let element_ptr = element_ptr_and_idx.map(|(ptr, _)| ptr);
+    let Some(start) = addressed_or_focused(pid, window_id, element_ptr) else {
+        return match window_id {
+            Some(_) => WebAreaClassification::WindowFocusUnavailable,
+            None => WebAreaClassification::NonWebContent,
         };
-        let parent_attr = CFString::new("AXParent");
-        let mut cur = start;
-        let mut cur_owned = start_owned;
-        let mut classification = WebAreaClassification::Incomplete;
-        for _ in 0..40 {
-            match copy_string_attr(cur, "AXRole").as_deref() {
-                Some("AXWebArea") => {
-                    classification = WebAreaClassification::WebContent;
-                    break;
-                }
-                // No web area lives above the window/app root — stop.
-                Some("AXWindow") | Some("AXApplication") => {
-                    classification = WebAreaClassification::NonWebContent;
-                    break;
-                }
-                None => break,
-                _ => {}
-            }
-            let mut parent: CFTypeRef = std::ptr::null_mut();
-            let err =
-                AXUIElementCopyAttributeValue(cur, parent_attr.as_concrete_TypeRef(), &mut parent);
-            if cur_owned {
-                CFRelease(cur as CFTypeRef);
-            }
-            if err != kAXErrorSuccess || parent.is_null() {
-                cur = std::ptr::null_mut();
-                cur_owned = false;
-                break;
-            }
-            cur = parent as AXUIElementRef;
-            cur_owned = true;
+    };
+    for node in unsafe { ancestry(*start, 40) } {
+        match unsafe { copy_string_attr(*node, "AXRole") }.as_deref() {
+            Some("AXWebArea") => return WebAreaClassification::WebContent,
+            // No web area lives above the window/app root — stop.
+            Some("AXWindow" | "AXApplication") => return WebAreaClassification::NonWebContent,
+            None => break,
+            _ => {}
         }
-        if cur_owned && !cur.is_null() {
-            CFRelease(cur as CFTypeRef);
-        }
-        classification
     }
+    WebAreaClassification::Incomplete
 }
 
 /// True when the window's own focused element is an editable field that sits
@@ -1324,18 +1128,13 @@ pub(super) fn classify_target_web_area(
 /// Conservative: unknown focus, a non-editable role, or any AX failure is
 /// `false`, so an unprobeable browser is never refused.
 pub(super) fn window_focus_is_browser_chrome_field(pid: i32, window_id: u32) -> bool {
-    unsafe {
-        let Some(el) = crate::ax::exact_target::focused_element_in_window(pid, window_id) else {
-            return false;
-        };
-        let role = copy_string_attr(el, "AXRole");
-        CFRelease(el as _);
-        if !matches!(
-            role.as_deref(),
-            Some("AXTextField") | Some("AXComboBox") | Some("AXSearchField")
-        ) {
-            return false;
-        }
+    let role = focused_element_in_window(pid, window_id)
+        .and_then(|element| unsafe { copy_string_attr(*element, "AXRole") });
+    if !matches!(
+        role.as_deref(),
+        Some("AXTextField" | "AXComboBox" | "AXSearchField")
+    ) {
+        return false;
     }
     matches!(
         classify_target_web_area(pid, None, Some(window_id)),
@@ -1347,14 +1146,14 @@ pub(super) fn window_focus_is_browser_chrome_field(pid: i32, window_id: u32) -> 
 /// typing rung must activate fully (see the browser branch of the rung).
 pub(super) fn is_browser_pid(pid: i32) -> bool {
     let bundle_id = apps::bundle_id_for_pid(pid).unwrap_or_default();
-    crate::browser::browser_js::BrowserJs::supports(&bundle_id) || is_chromium_identity(&bundle_id)
+    bundle_id == "com.apple.Safari" || is_chromium_identity(&bundle_id)
 }
 
 /// Whether `pid` runs a Chromium renderer: a Chrome-family browser or an
 /// Electron app.
 pub(super) fn is_chromium_embedder(pid: i32) -> bool {
     let bundle_id = apps::bundle_id_for_pid(pid).unwrap_or_default();
-    is_chromium_identity(&bundle_id) || crate::browser::electron_js::ElectronJs::is_electron(pid)
+    is_chromium_identity(&bundle_id) || crate::browser::is_electron(pid)
 }
 
 /// How the CGEvent rung packages text into synthetic Unicode keyboard events
@@ -1424,46 +1223,6 @@ pub(crate) fn is_chromium_identity(bundle_id: &str) -> bool {
 }
 
 const SELECTED_RANGE: &str = "AXSelectedTextRange";
-
-/// Copy an attribute's raw value (+1 retained), whatever its type.
-///
-/// # Safety
-///
-/// `element` must be a valid, live `AXUIElementRef`; the caller releases the
-/// returned value.
-unsafe fn copy_raw_attr(
-    element: AXUIElementRef,
-    name: &str,
-) -> Option<core_foundation::base::CFTypeRef> {
-    use core_foundation::{base::TCFType, string::CFString};
-    let attr = CFString::new(name);
-    let mut value: core_foundation::base::CFTypeRef = std::ptr::null();
-    let err = crate::ax::bindings::AXUIElementCopyAttributeValue(
-        element,
-        attr.as_concrete_TypeRef(),
-        &mut value,
-    );
-    (err == kAXErrorSuccess && !value.is_null()).then_some(value)
-}
-
-/// Set an attribute to a raw value previously read with [`copy_raw_attr`].
-///
-/// # Safety
-///
-/// `element` and `value` must be valid for the duration of the call.
-unsafe fn set_raw_attr(
-    element: AXUIElementRef,
-    name: &str,
-    value: core_foundation::base::CFTypeRef,
-) {
-    use core_foundation::{base::TCFType, string::CFString};
-    let attr = CFString::new(name);
-    let _ = crate::ax::bindings::AXUIElementSetAttributeValue(
-        element,
-        attr.as_concrete_TypeRef(),
-        value,
-    );
-}
 
 /// After an activation, wait until WindowServer has kept `window_id`'s
 /// process front for [`FRONT_SETTLE_STABLE`], bounded by
@@ -1630,7 +1389,7 @@ fn cgevent_type_verified(
         text,
         is_terminal_target,
         deadline,
-        || read_axvalue_bound(pid, element_ptr_and_idx, window_id),
+        || read_axvalue(pid, element_ptr_and_idx, window_id),
         || target_in_web_area(pid, element_ptr_and_idx, window_id),
     );
     // A batched send that a native field only partly took (an app that reads
@@ -1641,7 +1400,7 @@ fn cgevent_type_verified(
     if batched {
         let web = || target_in_web_area(pid, element_ptr_and_idx, window_id);
         if let Some(done) = retype_from(outcome, text.chars().count(), is_terminal_target, web) {
-            let after = read_axvalue_bound(pid, element_ptr_and_idx, window_id);
+            let after = read_axvalue(pid, element_ptr_and_idx, window_id);
             if !appends_prefix(before, after.as_deref(), text, done) {
                 return Ok((false, None));
             }
@@ -1663,7 +1422,7 @@ fn cgevent_type_verified(
                 text,
                 is_terminal_target,
                 deadline,
-                || read_axvalue_bound(pid, element_ptr_and_idx, window_id),
+                || read_axvalue(pid, element_ptr_and_idx, window_id),
                 || false,
             ));
         }
@@ -1948,7 +1707,7 @@ fn type_text_in_key_window(
             });
         }
     }
-    let before = read_axvalue_bound(pid, element_ptr_and_idx, window_id);
+    let before = read_axvalue(pid, element_ptr_and_idx, window_id);
 
     // --- Foreground rung: explicit agent request (skip AX/background ladder). ---
     if delivery_mode.is_foreground() {
@@ -2056,26 +1815,32 @@ fn type_text_in_key_window(
                 // then ask the previous app to take activation back. macOS may
                 // refuse that from a background process and leave the browser
                 // front, as it already did after a foreground omnibox Return.
-                let previous_pid = apps::frontmost_pid().filter(|previous| *previous != pid);
+                let previous_pid =
+                    crate::focus_guard::prior_front().filter(|previous| *previous != pid);
                 let remembered = match element_ptr_and_idx {
                     Some(_) => None,
-                    None => unsafe { crate::ax::exact_target::focused_element_in_window(pid, wid) },
+                    None => focused_element_in_window(pid, wid),
                 };
                 // The caret or selection (cmd+L selects the whole URL) is
                 // part of what activation resets: keep it too.
                 let selection = remembered
-                    .and_then(|element| unsafe { copy_raw_attr(element, SELECTED_RANGE) });
-                super::bring_to_front::activate_exact_window_blocking(pid, wid);
-                await_front_settled(pid, wid);
+                    .as_ref()
+                    .and_then(|element| unsafe { copy_range_attr(**element, SELECTED_RANGE) });
+                if !cua_driver_core::desktop_state::DesktopMode::foreground() {
+                    super::bring_to_front::activate_exact_window_blocking(pid, wid);
+                    await_front_settled(pid, wid);
+                }
                 let mut typed_delivery = (false, None);
                 let fronted = crate::input::skylight::with_foreground_assist_prepared(
                     pid as libc::pid_t,
                     wid,
                     || {
-                        if let Some(element) = remembered {
-                            let _ = crate::input::ax_actions::focus_element(element as usize);
-                            if let Some(selection) = selection {
-                                unsafe { set_raw_attr(element, SELECTED_RANGE, selection) };
+                        if let Some(element) = &remembered {
+                            let _ = crate::input::ax_actions::focus_element(**element as usize);
+                            if let Some((location, length)) = selection {
+                                unsafe {
+                                    set_range_attr(**element, SELECTED_RANGE, location, length)
+                                };
                             }
                         }
                         prepare_key_target(element_ptr_and_idx)
@@ -2087,14 +1852,6 @@ fn type_text_in_key_window(
                         Ok(())
                     },
                 );
-                unsafe {
-                    if let Some(selection) = selection {
-                        CFRelease(selection);
-                    }
-                    if let Some(element) = remembered {
-                        CFRelease(element as core_foundation::base::CFTypeRef);
-                    }
-                }
                 if let Some(previous_pid) = previous_pid {
                     super::bring_to_front::reactivate_application(previous_pid);
                 }
@@ -2180,16 +1937,8 @@ fn type_text_in_key_window(
     // Without an explicit element, a window-addressed request may only write
     // to the focused element when it provably belongs to the exact target
     // window — a sibling window's focused field is not the requested target.
-    let mut ax_target: Option<(AXUIElementRef, bool, Option<usize>)> = match element_ptr_and_idx {
-        Some((ptr, idx)) => Some((ptr as AXUIElementRef, /*owns=*/ false, idx)),
-        None => match window_id {
-            Some(wid) => unsafe { crate::ax::exact_target::focused_element_in_window(pid, wid) }
-                .map(|el| (el, /*owns=*/ true, None)),
-            None => {
-                unsafe { focused_element_of_pid(pid) }.map(|el| (el, /*owns=*/ true, None))
-            }
-        },
-    };
+    let mut ax_target =
+        addressed_or_focused(pid, window_id, element_ptr_and_idx.map(|(ptr, _)| ptr));
     // Untargeted background text goes to whatever the window has focused.
     // When that is not a text input (a Finder list, say), key events do not
     // type: they drive the view instead (Finder's type-to-select moved the
@@ -2201,20 +1950,16 @@ fn type_text_in_key_window(
         // go. They go to the service; the service's focus is what counts.
         let panel_takes_keys = crate::windows::PanelRoute::find(pid, window_id, true)
             .is_some_and(|route| panel_focus_may_take_text(route.recipient));
-        if panel_takes_keys {
-            if let Some((element, true, _)) = ax_target.take() {
-                unsafe { CFRelease(element as _) };
-            }
+        if panel_takes_keys && element_ptr_and_idx.is_none() {
+            ax_target = None;
         }
-        let accepts_text = if panel_takes_keys {
-            true
-        } else {
-            match ax_target {
-                Some((element, owns, _)) => unsafe {
+        let accepts_text = panel_takes_keys
+            || match ax_target.as_deref().copied() {
+                Some(element) => unsafe {
                     let role = copy_string_attr(element, "AXRole").unwrap_or_default();
                     if focused_accepts_text(element, &role) {
                         true
-                    } else if owns
+                    } else if element_ptr_and_idx.is_none()
                         && role == "AXWindow"
                         && canvas_window_accepts_keys(
                             key_window_confirmed,
@@ -2224,7 +1969,6 @@ fn type_text_in_key_window(
                     {
                         // The canvas has no AX insertion target. Keep the caret and
                         // take the same key route as a window with absent focus.
-                        CFRelease(element as _);
                         ax_target = None;
                         true
                     } else {
@@ -2236,12 +1980,8 @@ fn type_text_in_key_window(
                 // No focused element, but the window is the confirmed key window:
                 // post the keys to it, as press_key does.
                 None => unfocused_window_accepts_keys(key_window_confirmed, &bundle_id_of(pid)),
-            }
-        };
+            };
         if !accepts_text {
-            if let Some((element, true, _)) = ax_target {
-                unsafe { CFRelease(element as _) };
-            }
             return Ok(TypeTextDelivery::Refused(no_focused_text_input_refusal(
                 ax_target.is_some(),
             )));
@@ -2253,24 +1993,19 @@ fn type_text_in_key_window(
     // a selection in an edit field such as Calc's formula-bar input line, and
     // now and then on a plain insert (#7552). Keys posted to its window edit
     // the same field safely (#7186), so the AX write is skipped there.
-    let ax_insert_safe = ax_target.is_none()
-        || ax_selected_text_insert_is_safe(crate::input::pointer_toolkit::detect(pid));
-    let ax_target = match ax_target {
-        Some((element, owns, _)) if !ax_insert_safe => {
-            if owns {
-                unsafe { CFRelease(element as _) };
-            }
-            tracing::debug!(
-                "type_text: pid {pid} is LibreOffice (VCL); skipping the AXSelectedText \
-                 insert, which aborts it (#7552)"
-            );
-            None
-        }
-        target => target,
-    };
+    if ax_target.is_some()
+        && !ax_selected_text_insert_is_safe(crate::input::pointer_toolkit::detect(pid))
+    {
+        tracing::debug!(
+            "type_text: pid {pid} is LibreOffice (VCL); skipping the AXSelectedText insert, \
+             which aborts it (#7552)"
+        );
+        ax_target = None;
+    }
 
     let mut ax_attempt = AxAttempt::NotAttempted;
-    if let Some((element, owns, idx_opt)) = ax_target {
+    if let Some(element) = ax_target.as_deref().copied() {
+        let idx_opt = element_ptr_and_idx.and_then(|(_, idx)| idx);
         let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
         let title = unsafe { copy_string_attr(element, "AXTitle") }.unwrap_or_default();
         // The Return goes out as a pid-routed key, which a semantic-only
@@ -2350,11 +2085,6 @@ fn type_text_in_key_window(
             let _ = crate::input::ax_actions::focus_element(element as usize);
             crate::input::ax_actions::element_has_keyboard_focus(pid, element as usize)
         };
-        if owns {
-            unsafe {
-                CFRelease(element as _);
-            }
-        }
         if ax_progress == Some(TypedProgress::Complete) {
             let idx_str = idx_opt.map(|i| format!(" [{i}]")).unwrap_or_default();
             let submitted = match submit_body {
@@ -2501,27 +2231,13 @@ trait AxTextView {
     fn set_value(&self, text: &str) -> crate::ax::bindings::AXError;
 }
 
-/// A retained (or borrowed) AX element, released on drop when owned.
-struct AxElement {
-    element: AXUIElementRef,
-    owns: bool,
-}
-
-impl AxTextView for AxElement {
+impl AxTextView for Ax {
     fn value(&self) -> Option<String> {
-        unsafe { copy_string_attr(self.element, "AXValue") }
+        unsafe { copy_string_attr(**self, "AXValue") }
     }
 
     fn set_value(&self, text: &str) -> crate::ax::bindings::AXError {
-        unsafe { set_string_attr(self.element, "AXValue", text) }
-    }
-}
-
-impl Drop for AxElement {
-    fn drop(&mut self) {
-        if self.owns {
-            unsafe { CFRelease(self.element as _) };
-        }
+        unsafe { set_string_attr(**self, "AXValue", text) }
     }
 }
 
@@ -2552,18 +2268,11 @@ fn kitty_delivery(view: Option<&impl AxTextView>, text: &str) -> KittyDelivery {
     // expose a line that already held the text, so no read-back is awaited.
     let confirmable = err == crate::ax::bindings::kAXErrorSuccess
         && before.as_deref().is_some_and(|before| !before.is_empty());
-    let deadline = std::time::Instant::now() + AX_VALUE_ECHO_TIMEOUT;
     let landed = confirmable
-        && loop {
-            let after = view.value();
-            if ax_value_insert_landed(before.as_deref(), after.as_deref(), text) {
-                break true;
-            }
-            if std::time::Instant::now() >= deadline {
-                break false;
-            }
-            std::thread::sleep(DELIVERY_DRAIN_POLL_INTERVAL);
-        };
+        && poll_until(AX_VALUE_ECHO_TIMEOUT, DELIVERY_DRAIN_POLL_INTERVAL, || {
+            ax_value_insert_landed(before.as_deref(), view.value().as_deref(), text).then_some(())
+        })
+        .is_some();
     KittyDelivery::Ax(TypeTextOutcome {
         detail: " via AXValue (kitty commits it to the terminal as typed text)".to_string(),
         path: PATH_AX,
@@ -2605,74 +2314,35 @@ unsafe fn kitty_text_view(
     pid: i32,
     element_ptr_and_idx: Option<(usize, Option<usize>)>,
     window_id: Option<u32>,
-) -> Option<AxElement> {
-    use crate::ax::bindings::{
-        ax_get_window_id, copy_ax_windows_including, copy_children, AXUIElementCreateApplication,
-    };
+) -> Option<Ax> {
+    use crate::ax::bindings::{copy_children, window_of_app};
 
-    let owned = |element| AxElement {
-        element,
-        owns: true,
-    };
-    if let Some((ptr, _)) = element_ptr_and_idx {
-        return Some(AxElement {
-            element: ptr as AXUIElementRef,
-            owns: false,
-        });
-    }
-    if window_id.is_none() {
-        if let Some(element) = focused_element_of_pid(pid) {
-            return Some(owned(element));
+    if element_ptr_and_idx.is_some() || window_id.is_none() {
+        let element_ptr = element_ptr_and_idx.map(|(ptr, _)| ptr);
+        if let Some(element) = addressed_or_focused(pid, None, element_ptr) {
+            return Some(element);
         }
     }
     let window_id = window_id.or_else(|| app_window_id(pid))?;
-    let is_text_area = |element: AXUIElementRef| {
-        copy_string_attr(element, "AXRole").as_deref() == Some("AXTextArea")
-    };
-    if let Some(element) = crate::ax::exact_target::focused_element_in_window(pid, window_id) {
-        if is_text_area(element) {
-            return Some(owned(element));
-        }
-        CFRelease(element as _);
-    }
-    let app = AXUIElementCreateApplication(pid);
-    if app.is_null() {
-        return None;
-    }
-    let windows = copy_ax_windows_including(app, pid, window_id);
-    CFRelease(app as _);
-    let mut found = None;
-    for window in windows {
-        if found.is_none() && ax_get_window_id(window) == Some(window_id) {
-            for child in copy_children(window) {
-                if found.is_none() && is_text_area(child) {
-                    found = Some(child);
-                } else {
-                    CFRelease(child as _);
-                }
-            }
-        }
-        CFRelease(window as _);
-    }
-    found.map(owned)
+    let is_text_area =
+        |element: &Ax| copy_string_attr(**element, "AXRole").as_deref() == Some("AXTextArea");
+    focused_element_in_window(pid, window_id)
+        .filter(is_text_area)
+        .or_else(|| {
+            let window = window_of_app(*Ax::app(pid)?, pid, window_id)?;
+            copy_children(*window).into_iter().find(is_text_area)
+        })
 }
 
 /// `pid`'s focused window, else its main window: an app that is not active
 /// reports no focused element but still names these windows.
 unsafe fn app_window_id(pid: i32) -> Option<u32> {
-    use crate::ax::bindings::{ax_get_window_id, copy_element_attr, AXUIElementCreateApplication};
+    use crate::ax::bindings::{ax_get_window_id, copy_element_attr};
 
-    let app = AXUIElementCreateApplication(pid);
-    if app.is_null() {
-        return None;
-    }
-    let window = copy_element_attr(app, "AXFocusedWindow")
-        .or_else(|| copy_element_attr(app, "AXMainWindow"));
-    CFRelease(app as _);
-    let window = window?;
-    let window_id = ax_get_window_id(window);
-    CFRelease(window as _);
-    window_id
+    let app = Ax::app(pid)?;
+    let window = copy_element_attr(*app, "AXFocusedWindow")
+        .or_else(|| copy_element_attr(*app, "AXMainWindow"))?;
+    ax_get_window_id(*window)
 }
 
 /// Whether a focused element takes typed text: a text role, or any element
@@ -2681,11 +2351,7 @@ unsafe fn app_window_id(pid: i32) -> Option<u32> {
 /// # Safety
 /// `element` must be a live `AXUIElementRef`.
 unsafe fn focused_accepts_text(element: AXUIElementRef, role: &str) -> bool {
-    is_text_input_role(role)
-        || copy_raw_attr(element, SELECTED_RANGE).is_some_and(|range| {
-            CFRelease(range);
-            true
-        })
+    is_text_input_role(role) || copy_range_attr(element, SELECTED_RANGE).is_some()
 }
 
 /// The text before a final Return, when `text` is one line plus that Return
@@ -2710,29 +2376,10 @@ fn single_line_submit_body<'a>(role: &str, text: &'a str) -> Option<&'a str> {
 /// # Safety
 /// `element` must be a live `AXUIElementRef`.
 unsafe fn selected_range(element: AXUIElementRef) -> Option<(usize, usize)> {
-    use crate::ax::bindings::{kAXValueCFRangeType, AXValueGetValue, AXValueRef};
-    #[repr(C)]
-    struct CfRange {
-        location: isize,
-        length: isize,
-    }
-    let value = copy_raw_attr(element, SELECTED_RANGE)?;
-    let mut range = CfRange {
-        location: -1,
-        length: -1,
-    };
-    let ok = AXValueGetValue(
-        value as AXValueRef,
-        kAXValueCFRangeType,
-        &mut range as *mut CfRange as *mut std::ffi::c_void,
-    );
-    CFRelease(value);
-    if !ok {
-        return None;
-    }
+    let (location, length) = copy_range_attr(element, SELECTED_RANGE)?;
     Some((
-        usize::try_from(range.location).ok()?,
-        usize::try_from(range.length).ok()?,
+        usize::try_from(location).ok()?,
+        usize::try_from(length).ok()?,
     ))
 }
 
@@ -2822,17 +2469,13 @@ unsafe fn canvas_window_accepts_keys(
     let Ok(children) = crate::ax::bindings::copy_children_checked(window) else {
         return false;
     };
-    let accepts = canvas_accepts_keys(
+    canvas_accepts_keys(
         confirmed,
         bundle,
         children
             .iter()
-            .map(|&child| copy_string_attr(child, "AXSubrole")),
-    );
-    for child in children {
-        CFRelease(child as _);
-    }
-    accepts
+            .map(|child| copy_string_attr(**child, "AXSubrole")),
+    )
 }
 
 /// A window with no focused element takes keys only when it is the confirmed
@@ -2857,17 +2500,10 @@ fn editor_surface_accepts_keys(role: &str, bundle_id: &str) -> bool {
 /// text, or it reports no focus to judge by. Only a focus that is known not to
 /// take text (a file list, where keys would select by name) refuses.
 fn panel_focus_may_take_text(recipient: i32) -> bool {
-    unsafe {
-        match focused_element_of_pid(recipient) {
-            Some(element) => {
-                let role = copy_string_attr(element, "AXRole").unwrap_or_default();
-                let takes = focused_accepts_text(element, &role);
-                CFRelease(element as _);
-                takes
-            }
-            None => true,
-        }
-    }
+    crate::ax::bindings::focused_element_of_pid(recipient).is_none_or(|element| unsafe {
+        let role = copy_string_attr(*element, "AXRole").unwrap_or_default();
+        focused_accepts_text(*element, &role)
+    })
 }
 
 const NO_FOCUSED_TEXT_INPUT: &str = "no_focused_text_input";

@@ -232,37 +232,37 @@ fn tool_error_text(result: &ToolResult, fallback: &str) -> String {
 }
 
 pub struct VerifyStateTool {
+    def: ToolDef,
     provider: Arc<dyn ObservationProvider>,
 }
 
 impl VerifyStateTool {
     pub fn new(provider: Arc<dyn ObservationProvider>) -> Self {
-        Self { provider }
+        Self {
+            def: def(),
+            provider,
+        }
     }
 }
 
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| {
-        let contract = cua_driver_contract::tool_contract(VerifyStateInput::TOOL_NAME)
-            .expect("verify_state contract must be published");
-        ToolDef {
-            name: contract.name,
-            description: contract.description,
-            input_schema: contract.input_schema,
-            read_only: contract.annotations.read_only,
-            destructive: contract.annotations.destructive,
-            idempotent: contract.annotations.idempotent,
-            open_world: contract.annotations.open_world,
-        }
-    })
+fn def() -> ToolDef {
+    let contract = cua_driver_contract::tool_contract(VerifyStateInput::TOOL_NAME)
+        .expect("verify_state contract must be published");
+    ToolDef {
+        name: contract.name,
+        description: contract.description,
+        input_schema: contract.input_schema,
+        read_only: contract.annotations.read_only,
+        destructive: contract.annotations.destructive,
+        idempotent: contract.annotations.idempotent,
+        open_world: contract.annotations.open_world,
+    }
 }
 
 #[async_trait]
 impl Tool for VerifyStateTool {
     fn def(&self) -> &ToolDef {
-        def()
+        &self.def
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {

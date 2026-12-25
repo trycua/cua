@@ -219,7 +219,6 @@ impl ToolErrorClass {
             | "browser_consent_required"
             | "browser_consent_revoked"
             | "foreign_process_termination_denied"
-            | "unbounded_operation_requires_unrestricted"
             | "protected_resource_scope_invalid"
             | "protected_resource_scope_stale" => Self::AuthorizationRequired,
             "stale_element_token"
@@ -362,8 +361,6 @@ pub struct ToolCompletionObservation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolOperation {
     NotApplicable,
-    GetText,
-    QueryDom,
     BrowserBind,
     BrowserCdp,
     BrowserPrepareIsolated,
@@ -375,8 +372,6 @@ impl ToolOperation {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NotApplicable => "not_applicable",
-            Self::GetText => "get_text",
-            Self::QueryDom => "query_dom",
             Self::BrowserBind => "browser_bind",
             Self::BrowserCdp => "browser_cdp",
             Self::BrowserPrepareIsolated => "browser_prepare_isolated",
@@ -387,16 +382,7 @@ impl ToolOperation {
 }
 
 pub fn tool_operation(tool_name: &str, args: Option<&serde_json::Value>) -> ToolOperation {
-    let string_arg = |key: &str| {
-        args.and_then(|value| value.get(key))
-            .and_then(serde_json::Value::as_str)
-    };
     match tool_name {
-        "page" => match string_arg("action") {
-            Some("get_text") => ToolOperation::GetText,
-            Some("query_dom") => ToolOperation::QueryDom,
-            _ => ToolOperation::Other,
-        },
         "get_browser_state" => ToolOperation::BrowserBind,
         "browser_cdp" => ToolOperation::BrowserCdp,
         "browser_prepare" => {
@@ -424,10 +410,6 @@ pub fn tool_operation(tool_name: &str, args: Option<&serde_json::Value>) -> Tool
 /// per-call telemetry one definition without retaining selectors, text, URLs,
 /// or any other tool argument.
 pub fn is_computer_action(tool_name: &str) -> bool {
-    if tool_name == "page" {
-        // `page` only reads, so it is never a computer action.
-        return false;
-    }
     crate::tool::default_capabilities_for(tool_name)
         .iter()
         .any(|capability| {
@@ -1266,37 +1248,12 @@ mod observation_tests {
     }
 
     #[test]
-    fn page_operation_is_closed_and_retains_no_argument_content() {
-        for (action, expected) in [
-            ("get_text", ToolOperation::GetText),
-            ("query_dom", ToolOperation::QueryDom),
-            // Removed page actions classify as `Other`, never as a computer action.
-            ("execute_javascript", ToolOperation::Other),
-            ("click_element", ToolOperation::Other),
-            ("insert_text", ToolOperation::Other),
-            ("type_keystrokes", ToolOperation::Other),
-            ("enable_javascript_apple_events", ToolOperation::Other),
-            ("private-custom-action", ToolOperation::Other),
-        ] {
-            let args = serde_json::json!({
-                "action": action,
-                "selector": "private selector",
-                "script": "private script",
-                "text": "private typed text"
-            });
-            let operation = tool_operation("page", Some(&args));
-            assert_eq!(operation, expected);
-            let debug = format!("{operation:?}");
-            for forbidden in ["private selector", "private script", "private typed text"] {
-                assert!(!debug.contains(forbidden));
-            }
-        }
+    fn click_has_no_sub_operation() {
         assert_eq!(
             tool_operation("click", Some(&serde_json::json!({"action": "private"}))),
             ToolOperation::NotApplicable
         );
         assert!(is_computer_action("click"));
-        assert!(!is_computer_action("page"));
         assert!(!is_computer_action("get_window_state"));
     }
 

@@ -121,6 +121,12 @@ pub(crate) mod wayland_display;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod wayland_browser_cardinality;
 
+// Pure generic-Wayland foreign-toplevel PID correlation, systemd user unit
+// parsing, XDG desktop-entry Exec parsing, and capture ownership verification;
+// un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod foreign_toplevel_pid;
+
 // Pure generic wlroots foreign-toplevel target selection, ownership checks,
 // activation confirmation, and focus-restore decisions; un-gated so unit tests
 // run on every host.
@@ -135,10 +141,6 @@ pub mod desktop;
 pub mod kwin_registration;
 
 mod routes;
-
-// Pure AT-SPI role / X cursor name tables for presence cursor shapes; tested
-// on every host.
-pub mod pointer_shape_map;
 
 #[cfg(target_os = "linux")]
 pub mod pointer_shape;
@@ -324,13 +326,12 @@ pub fn register_tools_with_cursor_and_provider(
 ) -> ToolRegistry {
     #[cfg(target_os = "linux")]
     wayland::ensure_nested_session();
-    #[cfg(target_os = "linux")]
-    wayland::overlay::set_config(cfg.clone());
-    if cfg.enabled {
-        overlay::init(cfg.clone());
+    let cursor_overlay_enabled = cfg.enabled;
+    if cursor_overlay_enabled {
+        overlay::init(cfg);
         overlay::run_on_thread();
     }
-    tools::build_registry_with_provider(provider)
+    tools::build_registry_with_provider_and_overlay(provider, cursor_overlay_enabled)
 }
 
 /// Standalone daemon startup recovery. Keep this out of registry construction:

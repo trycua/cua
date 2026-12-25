@@ -1,87 +1,34 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use cua_driver_contract::TypeTextInput;
 use cua_driver_core::desktop_state::spawn_blocking;
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-    tool_args::parse_typed_projection,
-};
+use cua_driver_core::protocol::ToolResult;
 use serde_json::{json, Value};
-use std::sync::Arc;
 
 use super::impl_::{
-    element_target_rect, focus_by_pixel, focus_cached_element_for_foreground,
-    overlay_glide_to_target, pin_overlay_above, position_keyboard_cursor, resolve_cursor_key,
-    resolve_onscreen_point_with_scroll, ToolState,
+    element_target_rect, focus_cached_element_for_foreground, overlay_glide_to, pin_overlay_above,
+    position_keyboard_cursor, resolve_cursor_key, resolve_onscreen_point_with_scroll,
 };
 
-// ── type_text ─────────────────────────────────────────────────────────────────
-
-pub struct TypeTextTool {
-    pub(crate) state: Arc<ToolState>,
-}
-
-static TYPE_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-#[async_trait]
-impl Tool for TypeTextTool {
-    fn def(&self) -> &ToolDef {
-        TYPE_DEF.get_or_init(|| ToolDef {
-            name: "type_text".into(),
-            // Description ported from Swift `TypeTextTool.swift` with the
-            // Windows transport note.  Swift tries AXSetAttribute(kAXSelectedText)
-            // first, falls back to character-by-character CGEvent synthesis.
-            // Windows uses character-by-character PostMessage(WM_CHAR) to the
-            // window's focused child — there's no UIA equivalent of
-            // AXSelectedText wired up yet, so it's always the synthesis path.
-            description: "Insert text at the focused control, or supply element_token to replace the UIA value. Use \
-                press_key or hotkey for special keys. Background WM_CHAR works on legacy Win32 controls. \
-                Use a token for XAML targets that drop it. Native ConsoleHost on Windows ARM64 refuses \
-                synthesized text.\n\
-                \n\
-                Foreground input can replace the exact focused, writable, empty UIA Document when \
-                supported. This checks value and caret, but may lose formatting or undo history. A browser \
-                echo cannot prove renderer acceptance. After SetValue starts, inspect an unverifiable \
-                outcome before retrying. No automatic native replay.\n\
-                \n\
-                delay_ms=0 batches up to 16 UTF-16 units. A positive delay paces keys for autocomplete. \
-                Remaining text after partial acceptance is paced. UIA writes are atomic.".into(),
-            input_schema: json!({
-                "type":"object","required":["text"],"properties":{
-                    "session": cua_driver_core::tool_schema::session_schema(),
-                    "scope":{"type":"string","enum":["window","desktop"],"description":"Use desktop with no pid/window_id to type into the current foreground application."},
-                    "pid":{"type":"integer","description":"Target process ID."},
-                    "text":{"type":"string","description":"Text to insert at the focused element's cursor."},
-                    "literal":{"type":"boolean","description":"Type text exactly as given; by default a trailing run of unbalanced agent-protocol closing tags is dropped."},
-                    "window_id":{"type":"integer","description":"HWND of the target window. Omit when element_token is supplied (the token carries it)."},
-                    "element_token":{"type":"string","pattern":"^s[0-9a-f]{8}:[0-9]+$","description":"Target the exact UIA field from get_window_state. Insert at the TextPattern selection or caret. If neither can be read in a nonempty field, append and report unverifiable. Only a synchronous full-value match confirms the write. A stale or missing readback after SetValue is unverifiable. Read again before retrying."},
-                    "x":{"type":"number","description":"Window-local screenshot-pixel X of the field to type into — the element px action form. Pass x,y (no element_token) and the tool pixel-clicks there to establish real renderer focus, then types. Use for Chromium/Electron inputs the UIA/WM_CHAR path can't reach. Read straight off the get_window_state PNG, same convention as click."},
-                    "y":{"type":"number","description":"Window-local screenshot-pixel Y of the field (see x)."},
-                    "delay_ms":{"type":"integer","minimum":0,"maximum":200,"description":"Milliseconds between characters. Default 0 sends batched key events; a positive value sends one key per character with this pause."},
-                    "delivery_mode": crate::input::delivery::delivery_mode_schema()
-                },"additionalProperties":false
-            }),
-            read_only: false, destructive: true, idempotent: false, open_world: true,
-        })
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        use crate::input::delivery::{DeliveryMode, EventKind};
-        use cua_driver_core::tool_args::ArgsExt;
+impl super::backend::Native {
+    pub(super) async fn deliver_type_text(
+        &self,
+        input: cua_driver_core::os_backend::Input<Self, String>,
+    ) -> ToolResult {
+        let cua_driver_core::os_backend::Input {
+            args,
+            action,
+            desktop,
+            pid,
+            window_id,
+            element: resolved,
+            point,
+            delivery,
+        } = input;
+        let text = action;
+        use crate::input::delivery::EventKind;
         let cursor_key = resolve_cursor_key(&args);
-        if args.get("scope").and_then(Value::as_str) == Some("desktop")
-            && args.get("pid").is_none()
-            && args.get("window_id").is_none()
-        {
-            let input = match parse_typed_projection::<TypeTextInput>("type_text", &args) {
-                Ok(input) => input,
-                Err(result) => return result,
-            };
-            let text = cua_driver_core::text_sanitize::strip_unless_literal(&input.text, &args)
-                .into_owned();
+        if desktop {
             let hwnd = match crate::input::mouse::foreground_window() {
                 Ok(hwnd) => hwnd,
                 Err(error) => return ToolResult::error(error.to_string()),
@@ -111,95 +58,26 @@ impl Tool for TypeTextTool {
                 Err(error) => ToolResult::error(format!("desktop type task failed: {error}")),
             };
         }
-        let text_raw = match args.require_str("text") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        // Strip trailing agent-protocol closing tags before delivery —
-        // catches the case where an LLM hallucinated its own tool-
-        // invocation tags into the text param (see text_sanitize docs).
-        // Returns Cow::Borrowed on the no-match fast path so the common
-        // case is allocation-free.
-        let text =
-            cua_driver_core::text_sanitize::strip_unless_literal(&text_raw, &args).into_owned();
-        let raw_pid = match args.require_i64("pid") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let pid = raw_pid as u32;
-        let resolved = match self.state.snapshots.resolve(pid as i32, &args) {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
-        let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(args.opt_u64("window_id"));
+        use crate::input::delivery::DeliveryMode;
+        let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(window_id);
         if let Some(refusal) = super::impl_::refuse_if_disabled(pid, &admitted, "type_text").await {
             return refusal;
         }
-        let delivery = DeliveryMode::from_args(&args);
 
-        // ── px form: focus by pixel-click, then type into the focused element ──
-        // Pass x,y (no element_token) for an *element px action*: pixel-click the
-        // field to give the Chromium/Electron renderer the real keyboard focus the
-        // UIA/WM_CHAR path can't establish on its own, then fall through to the
-        // focused-window WM_CHAR path below (which lands once focused). Reuses
-        // ClickTool's exact coordinate translation + delivery_mode. Mirrors macOS.
-        let px_focus = {
-            let px = args.get("x").and_then(|v| v.as_f64());
-            let py = args.get("y").and_then(|v| v.as_f64());
-            if let (Some(cx), Some(cy)) = (px, py) {
-                if elem_idx.is_some() {
-                    return ToolResult::error(
-                        "Pass either element_token (ax) or x,y (px) to type_text, not both.",
-                    );
-                }
-                let from_zoom = args
-                    .get("from_zoom")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if let Err(e) = focus_by_pixel(
-                    &self.state,
-                    pid,
-                    hwnd_opt,
-                    cx,
-                    cy,
-                    delivery.is_foreground(),
-                    args.opt_str("session"),
-                    args.opt_str("_session_id"),
-                    from_zoom,
-                    false,
-                )
-                .await
-                {
-                    return e;
-                }
-                true
-            } else {
-                false
-            }
-        };
-
-        let _delay_ms = cua_driver_core::type_pacing::delay_from_args(&args);
-        let hwnd = match hwnd_opt {
-            Some(h) => h,
-            None => {
-                let windows = spawn_blocking({
-                    let admitted = admitted.clone();
-                    move || {
-                        let _admission = &admitted;
-                        crate::win32::list_windows(Some(pid))
-                    }
-                })
-                .await
-                .unwrap_or_default();
-                match windows.first() {
-                    Some(w) => w.hwnd,
-                    None => {
-                        return ToolResult::error(format!(
-                            "No windows found for pid {pid}. Provide window_id."
-                        ))
-                    }
-                }
-            }
+        let delay_ms = cua_driver_core::pacing::delay_from_args(&args);
+        let px_focus = point.is_some();
+        let hwnd = match super::impl_::keyboard_target(
+            self,
+            pid,
+            hwnd_opt,
+            point,
+            &args,
+            delivery.is_foreground(),
+        )
+        .await
+        {
+            Ok(hwnd) => hwnd,
+            Err(error) => return error,
         };
         if elem_idx.is_none() && delivery.is_background() && !px_focus {
             if let Some(refusal) =
@@ -219,13 +97,12 @@ impl Tool for TypeTextTool {
         if let Some(element) = admitted.as_ref() {
             let (cx, cy) = element.center;
             pin_overlay_above(&cursor_key, hwnd);
-            overlay_glide_to_target(
+            overlay_glide_to(
                 &cursor_key,
                 cx as f64,
                 cy as f64,
                 element_target_rect(Some(element), (0, 0)),
-            )
-            .await;
+            );
             if let Some(refusal) =
                 super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "type_text")
             {
@@ -233,7 +110,7 @@ impl Tool for TypeTextTool {
             }
             self.state
                 .cursor_registry
-                .update_position(&cursor_key, cx as f64, cy as f64);
+                .remember_position(&cursor_key, cx as f64, cy as f64);
         } else if args.get("x").and_then(Value::as_f64).is_none()
             || args.get("y").and_then(Value::as_f64).is_none()
         {
@@ -327,7 +204,6 @@ impl Tool for TypeTextTool {
                 None
             };
             let text_fg = text.clone();
-            let fg_delay_ms = _delay_ms;
             let r = spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
@@ -335,7 +211,7 @@ impl Tool for TypeTextTool {
                     crate::input::send_text_synthesized_paced_after_focus(
                         hwnd,
                         &text_fg,
-                        fg_delay_ms,
+                        delay_ms,
                         || {
                             if let Some((idx, point)) = focus_target {
                                 focus_cached_element_for_foreground(
@@ -353,7 +229,7 @@ impl Tool for TypeTextTool {
             .await;
             return match r {
                 Ok(Ok(())) => ToolResult::text(format!(
-                    "✅ Typed {text_len} char(s) on pid {raw_pid} via SendInput (delivery_mode:foreground)."
+                    "✅ Typed {text_len} char(s) on pid {pid} via SendInput (delivery_mode:foreground)."
                 ))
                 .with_structured(serde_json::json!({
                     "path": "key_events",
@@ -549,7 +425,7 @@ impl Tool for TypeTextTool {
                     )
                 };
                 return ToolResult::text(format!(
-                    "{mark} {text_len} char(s) on pid {raw_pid} via UIA ValuePattern \
+                    "{mark} {text_len} char(s) on pid {pid} via UIA ValuePattern \
                      (element_index=[{idx}]; verify: {verify}).{note}"
                 ))
                 .with_structured({
@@ -603,7 +479,6 @@ impl Tool for TypeTextTool {
         let text_for_post = text.clone();
         let verify_pid = pid;
         let verify_idx = elem_idx;
-        let delay_ms = _delay_ms;
         let targeted = elem_idx.is_some() || admitted.is_some() || px_focus;
         enum BackgroundTextOutcome {
             Refused(crate::unfocused_text::UntargetedTextRefusal, String),
@@ -697,10 +572,8 @@ impl Tool for TypeTextTool {
                         TailPlan::Retype(tail) => {
                             // A target that took only part of the batch gets
                             // the rest one paced key at a time.
-                            post_res = post(
-                                &tail,
-                                delay_ms.max(cua_driver_core::type_pacing::TAIL_DELAY_MS),
-                            );
+                            post_res =
+                                post(&tail, delay_ms.max(cua_driver_core::pacing::TAIL_DELAY_MS));
                             std::thread::sleep(std::time::Duration::from_millis(40));
                             after = read(verify_idx);
                         }
@@ -744,21 +617,21 @@ impl Tool for TypeTextTool {
                 // prove final state from a fresh snapshot before any retry.
                 match (&before, &after) {
                     (Some(_), Some(_)) if observed => ToolResult::text(format!(
-                        "📨 Sent {text_len} char(s) to pid {raw_pid} via PostMessage \
-                         ({_delay_ms}ms delay; the field now contains the \
+                        "📨 Sent {text_len} char(s) to pid {pid} via PostMessage \
+                         ({delay_ms}ms delay; the field now contains the \
                          requested text, but the insertion point is not known). Take a \
                          fresh snapshot to verify the intended final value before retrying."
                     ))
                     .with_structured(changed_contains_post_message_result(text_len)),
                     (Some(b), Some(a)) if b == a => ToolResult::text(format!(
-                        "📨 Sent {text_len} char(s) to pid {raw_pid} via PostMessage, but \
+                        "📨 Sent {text_len} char(s) to pid {pid} via PostMessage, but \
                          the focused field's value is unchanged: the text was dropped, or it \
                          replaced an identical selection. Take a fresh snapshot before \
                          retrying; if it did not land, retry with delivery_mode:\"foreground\"."
                     ))
                     .with_structured(unchanged_post_message_result(text_len)),
                     (Some(_), Some(_)) => ToolResult::text(format!(
-                        "📨 Sent {text_len} char(s) to pid {raw_pid} via PostMessage, but \
+                        "📨 Sent {text_len} char(s) to pid {pid} via PostMessage, but \
                          the focused field's value did not contain the requested text \
                          after dispatch — delivery was incomplete or dropped (e.g. a \
                          VCL/LibreOffice grid not in cell-edit mode). \
@@ -776,8 +649,8 @@ impl Tool for TypeTextTool {
                         },
                     })),
                     _ => ToolResult::text(format!(
-                        "📨 Sent {text_len} char(s) to pid {raw_pid} via PostMessage \
-                         ({_delay_ms}ms delay; not verified — could not read \
+                        "📨 Sent {text_len} char(s) to pid {pid} via PostMessage \
+                         ({delay_ms}ms delay; not verified — could not read \
                          the focused field back, e.g. the target isn't foreground or \
                          exposes no ValuePattern). If it didn't land, retry with \
                          delivery_mode:\"foreground\"."
@@ -1420,44 +1293,26 @@ fn read_cached_element_value(
 
 /// Read the currently-focused UIA element's `ValuePattern` value **iff it
 /// belongs to `expect_pid`**, for type_text read-back verification.
-/// Self-contained COM (STA) init/teardown so it can be called from a
-/// `spawn_blocking` worker. Returns `None` if UIA is unreachable, nothing is
+/// Returns `None` if UIA is unreachable, nothing is
 /// focused, the focused element is owned by a different process (e.g. the
 /// target is backgrounded and system focus is on the user's foreground app —
 /// we must NOT read that element's value), or the focused element exposes no
 /// `ValuePattern` (most rich-text/document surfaces). Callers treat `None` as
-/// "could not confirm" rather than failure. Mirrors the focused-element read in
-/// the `debug_window_info` tool.
+/// "could not confirm" rather than failure.
 fn read_focused_value_uia(expect_pid: u32) -> Option<String> {
     use windows::core::Interface;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED,
-    };
-    use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationValuePattern, UIA_ValuePatternId,
-    };
+    use windows::Win32::UI::Accessibility::{IUIAutomationValuePattern, UIA_ValuePatternId};
 
-    let coinit_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
-    let value = (|| -> Option<String> {
-        let uia: IUIAutomation =
-            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
-        let focused = unsafe { uia.GetFocusedElement() }.ok()?;
-        // Scope to the target: system focus may be on a different app when the
-        // target is backgrounded; reading that element would give a bogus verdict.
-        if unsafe { focused.CurrentProcessId() }.ok()? as u32 != expect_pid {
+    let read = crate::uia::nav::with_client(|client| unsafe {
+        let focused = client.automation.GetFocusedElement().ok()?;
+        if focused.CurrentProcessId().ok()? as u32 != expect_pid {
             return None;
         }
-        let pattern = unsafe { focused.GetCurrentPattern(UIA_ValuePatternId) }.ok()?;
-        let vp: IUIAutomationValuePattern = pattern.cast().ok()?;
-        Some(unsafe { vp.CurrentValue() }.ok()?.to_string())
-    })();
-    if coinit_ok {
-        unsafe {
-            CoUninitialize();
-        }
-    }
-    value
+        let pattern = focused.GetCurrentPattern(UIA_ValuePatternId).ok()?;
+        let pattern: IUIAutomationValuePattern = pattern.cast().ok()?;
+        Some(pattern.CurrentValue().ok()?.to_string())
+    });
+    read.ok().flatten()
 }
 
 #[cfg(test)]

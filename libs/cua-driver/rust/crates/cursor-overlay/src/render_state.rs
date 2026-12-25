@@ -13,8 +13,7 @@
 //! - [`RenderStateCore`] — the platform-agnostic animation and semantic state.
 //! - [`RenderStateCore::tick_motion`] — advances the planned
 //!   [`Trajectory`](crate::trajectory::Trajectory), click effects and the
-//!   idle fade on every platform; returns whether the cursor just arrived
-//!   (so the caller can fire arrival signals).
+//!   idle fade on every platform.
 //! - [`RenderStateCore::apply_command_base`] — the OverlayCommand match arms
 //!   that all three platforms implement identically (MoveTo / ClickPulse /
 //!   SetEnabled / SetMotion / SetTheme / semantic action events / PinAbove /
@@ -42,7 +41,7 @@ use crate::{
     BadgeMode, CompiledTheme, CursorAction, CursorConfig, CursorOptions, CursorVisualState,
     DeliveryModifier, MotionConfig, OverlayCommand, SessionBadgeInput, TargetModifier,
 };
-use cua_driver_core::agent_cursor::AgentCursorVisibility;
+use cua_driver_core::agent_cursor::{AgentCursorVisibility, AGENT_CURSOR_HIDDEN_ALPHA};
 use std::sync::Arc;
 
 pub const SESSION_BADGE_HOLD_SECS: f64 = 2.0;
@@ -283,6 +282,65 @@ impl RenderStateCore {
     }
 
     /// Screen-space bounds `[x, y, width, height]` (logical points, same
+    /// origin as `pos`) of the theme artwork painted this frame, including
+    /// stroke caps/joins and antialiasing slack. `None` when the cursor is not
+    /// revealed, off-workspace, or its active frame has no visible draw
+    /// commands.
+    pub fn theme_bounds(&self) -> Option<[f64; 4]> {
+        self.theme_bounds_with_scale(1.0)
+    }
+
+    /// Like [`Self::theme_bounds`], scaling the artwork footprint by
+    /// `visual_scale` relative to `self.pos`'s coordinate space.
+    pub fn theme_bounds_with_scale(&self, visual_scale: f32) -> Option<[f64; 4]> {
+        if !self.is_revealed()
+            || self.pinned_target_off_workspace
+            || !self.pos.0.is_finite()
+            || !self.pos.1.is_finite()
+            || !self.heading.is_finite()
+        {
+            return None;
+        }
+        let vs = sanitize_scale(visual_scale);
+        let (tip_x, tip_y) = crate::pointer_for_anchor(self.pos.0, self.pos.1, self.heading);
+        let heading = crate::trajectory::REST_HEADING + self.painted_rotation();
+        let float = self.float_offset();
+        let art_scale = vs * (1.0 - self.effect_frame().squish as f32);
+        let action = self.painted_action();
+        let idle_visual;
+        let visual = if action == self.visual.resolved_action {
+            &self.visual
+        } else {
+            idle_visual = CursorVisualState {
+                requested_action: action,
+                resolved_action: action,
+                ..self.visual.clone()
+            };
+            &idle_visual
+        };
+        let fallback;
+        let theme = match self.theme.as_deref() {
+            Some(theme) => theme,
+            None => {
+                fallback = crate::embedded_default_theme();
+                &*fallback
+            }
+        };
+        let [x0, y0, x1, y1] = crate::theme_artifact::compiled_theme_bounds(
+            theme,
+            visual,
+            tip_x,
+            tip_y,
+            heading as f32,
+            art_scale,
+            self.idle_alpha as f32,
+            float.dx,
+            float.dy,
+        )?;
+        Some([x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)])
+    }
+
+    /// Screen-space bounds `[x, y, width, height]` (logical points, same
     /// origin as `pos`) of the motion effects painted this frame: trail,
     /// glow, magnet and click ripple. `None` when no effect is visible.
     /// Platforms that repaint only a tile or dirty rect around the cursor
@@ -378,13 +436,22 @@ impl RenderStateCore {
     /// Whether the cursor currently paints pixels: user-visible, placed,
     /// and not fully idle-faded.
     pub fn is_revealed(&self) -> bool {
-        self.visible && self.placed && self.idle_alpha >= 0.004
+        self.visible && self.placed && self.idle_alpha >= AGENT_CURSOR_HIDDEN_ALPHA
     }
 
-    /// Whether an action should glide this cursor and wait for its arrival:
-    /// enabled at launch, not turned off at runtime, and placed. A cursor
-    /// turned off with `SetEnabled(false)` never animates, so an action never
-    /// waits for a glide nobody can see (#4276).
+    /// Whether these pixels are on a screen the person is looking at: the
+    /// cursor is on at launch too, its target is on their Space, and its
+    /// position is a real one.
+    pub fn is_shown(&self) -> bool {
+        self.cfg.enabled
+            && self.is_revealed()
+            && !self.pinned_target_off_workspace
+            && self.pos.0.is_finite()
+            && self.pos.1.is_finite()
+    }
+
+    /// Whether an action should glide this cursor: enabled at launch, not
+    /// turned off at runtime, and placed (#4276).
     pub fn animates(&self) -> bool {
         self.cfg.enabled && self.visible && self.placed
     }
@@ -554,6 +621,32 @@ impl RenderStateCore {
             || self.session_badge_needs_frame_tick()
             || self.has_resting_motion()
             || self.idle_fade_in_progress()
+    }
+
+    /// Time until a resting, non-floating multi-frame theme animation switches
+    /// to a frame with different draw commands, or `None` when none is active
+    /// (single-frame themes, animations whose frames are all identical, reduced
+    /// motion, never-hiding cursors, floating default cursors, or hidden/off-
+    /// workspace cursors).
+    pub fn next_theme_frame_wait(&self) -> Option<std::time::Duration> {
+        if !self.has_resting_motion()
+            || self.floats()
+            || self.visual.elapsed_secs >= crate::theme::MAX_VISUAL_ELAPSED_SECS
+        {
+            return None;
+        }
+        let action = self.painted_action();
+        let fallback;
+        let theme = match self.theme.as_deref() {
+            Some(theme) => theme,
+            None => {
+                fallback = crate::embedded_default_theme();
+                &*fallback
+            }
+        };
+        theme
+            .animation_for_action(action)?
+            .next_distinct_frame_wait(self.visual.elapsed_secs)
     }
 
     /// Time until the idle fade starts for a placed, visible, settled cursor,
@@ -878,9 +971,8 @@ impl RenderStateCore {
     /// planned trajectory, age click effects, and run the idle fade.
     ///
     /// Returns `true` on the tick the cursor arrives (the hotspot first
-    /// reaches the target), so the caller can fire the arrival oneshot that
-    /// unblocks `animate_cursor_to`. Any follow-through or settle keeps
-    /// playing after that, during the click.
+    /// reaches the target). Any follow-through or settle keeps playing after
+    /// that, during the click.
     pub fn tick_motion(&mut self, dt: f64) -> bool {
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let mut fire_arrival = false;
@@ -4486,5 +4578,116 @@ mod plain_cursor_tests {
             cursor.trajectory.is_some(),
             "active glide trajectory stays in flight"
         );
+    }
+
+    #[test]
+    fn next_theme_frame_wait_and_theme_bounds_cover_resting_custom_themes() {
+        use crate::{
+            CompiledAnimation, CompiledDrawCommand, CompiledFrame, CompiledGeometry, CompiledTheme,
+            CompiledTransform,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let make_frame = |color: [u8; 4], x: f32| CompiledFrame {
+            commands: vec![CompiledDrawCommand {
+                geometries: vec![CompiledGeometry::Rectangle {
+                    center: [x, 64.0],
+                    size: [20.0, 20.0],
+                    roundness: 2.0,
+                }],
+                transform: CompiledTransform::default(),
+                opacity: 1.0,
+                fill: Some(color),
+                stroke: None,
+            }],
+        };
+        let frame_a = make_frame([255, 0, 0, 255], 64.0);
+        let frame_b = make_frame([0, 255, 0, 255], 64.0);
+        let build_theme = |frames: Vec<CompiledFrame>| {
+            let animation = CompiledAnimation {
+                still_frame: 0,
+                frames,
+            };
+            Arc::new(CompiledTheme {
+                id: "com.example.cadence".into(),
+                name: "Cadence".into(),
+                version: "1.0.0".into(),
+                author: "Test".into(),
+                license: "MIT".into(),
+                profile: "cua-driver-development-v2".into(),
+                source_hash: [1; 32],
+                hotspot: [55, 30],
+                actions: BTreeMap::from([
+                    ("idle".into(), animation.clone()),
+                    ("click".into(), animation),
+                ]),
+            })
+        };
+
+        let mut cursor = core(CursorOptions::DEFAULT);
+        cursor.motion.idle_hide_ms = 15_000.0;
+
+        // Floating built-in default uses 60 fps float, not theme frame wait.
+        assert_eq!(cursor.next_theme_frame_wait(), None);
+
+        // Single-frame custom theme has no theme frame wait.
+        cursor.theme = Some(build_theme(vec![frame_a.clone()]));
+        assert_eq!(cursor.next_theme_frame_wait(), None);
+
+        // Multi-frame custom theme with identical frames also has no wait.
+        cursor.theme = Some(build_theme(vec![frame_a.clone(); 30]));
+        assert_eq!(cursor.next_theme_frame_wait(), None);
+
+        // Low-frequency custom theme (15 frames A, 15 frames B at 30 fps) waits ~0.5 s.
+        let mut slow_frames = vec![frame_a.clone(); 15];
+        slow_frames.extend(vec![frame_b.clone(); 15]);
+        cursor.theme = Some(build_theme(slow_frames));
+        cursor.visual.elapsed_secs = 0.0;
+        let wait = cursor
+            .next_theme_frame_wait()
+            .expect("distinct frames schedule wait");
+        assert!(
+            (wait.as_secs_f64() - 0.5).abs() < 1e-6,
+            "expected ~0.5s wait, got {wait:?}"
+        );
+
+        // Never-hiding, reduced-motion, off-workspace, hidden, and clamped clocks return None.
+        cursor.motion.idle_hide_ms = 0.0;
+        assert_eq!(cursor.next_theme_frame_wait(), None);
+        cursor.motion.idle_hide_ms = 15_000.0;
+        cursor.visual.reduced_motion = crate::ReducedMotion::On;
+        assert_eq!(cursor.next_theme_frame_wait(), None);
+        cursor.visual.reduced_motion = crate::ReducedMotion::Auto;
+        cursor.pinned_target_off_workspace = true;
+        assert_eq!(cursor.next_theme_frame_wait(), None);
+        cursor.pinned_target_off_workspace = false;
+        cursor.visual.elapsed_secs = crate::theme::MAX_VISUAL_ELAPSED_SECS;
+        assert_eq!(cursor.next_theme_frame_wait(), None);
+        cursor.visual.elapsed_secs = 0.0;
+        cursor.visible = false;
+        assert_eq!(cursor.next_theme_frame_wait(), None);
+        assert_eq!(cursor.theme_bounds(), None);
+
+        // Off-canvas custom artwork expands theme_bounds beyond 128x128 canvas.
+        cursor.visible = true;
+        cursor.theme = Some(build_theme(vec![make_frame([0, 0, 255, 255], 400.0)]));
+        let bounds = cursor.theme_bounds().expect("visible bounds");
+        let (tip_x, _) = crate::pointer_for_anchor(cursor.pos.0, cursor.pos.1, cursor.heading);
+        let expected_center_x = tip_x
+            + (400.0 - 55.0) * f64::from(crate::theme::DISPLAY_SIZE / crate::theme::CANVAS_SIZE);
+        assert!(
+            bounds[0] < expected_center_x && bounds[0] + bounds[2] > expected_center_x,
+            "bounds {bounds:?} must contain {expected_center_x}"
+        );
+        assert!(
+            bounds[2] < 30.0 && bounds[3] < 30.0,
+            "bounds {bounds:?} should stay tight around the 20x20 shape"
+        );
+        // 30 fps distinct animation waits ~1/30 s.
+        cursor.theme = Some(build_theme(vec![frame_a, frame_b]));
+        let fast = cursor.next_theme_frame_wait().unwrap();
+        assert!(fast >= Duration::from_millis(33) && fast <= Duration::from_millis(34));
     }
 }

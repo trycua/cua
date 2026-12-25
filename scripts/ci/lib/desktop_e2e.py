@@ -153,7 +153,14 @@ def transfer(mode, part, lanes):
     archive = Path(os.environ["RUNNER_TEMP"]) / f"desktop-{part}.tar"
     compressed = str(archive) + ".zst"
     if mode == "build":
-        if part == "driver":
+        if part == "driver" and os.environ.get("CUA_E2E_PR_DRIVER"):
+            # The PR action already built or verified this executable. Wrap it
+            # in the same run-specific bundle as every other desktop driver.
+            if (HOST != "win32" or os.environ["GITHUB_EVENT_NAME"] != "pull_request"
+                    or sha != os.environ["GITHUB_SHA"]
+                    or Path(os.environ["CUA_E2E_PR_DRIVER"]).resolve() != paths["cua-driver"]):
+                raise ValueError("unexpected prebuilt PR driver")
+        elif part == "driver":
             args = ["cargo", "build", "--release", "--locked", "-p", "cua-driver"]
             if "cua-cursor-theme" in paths:
                 args.extend(["-p", "cursor-theme-cli"])

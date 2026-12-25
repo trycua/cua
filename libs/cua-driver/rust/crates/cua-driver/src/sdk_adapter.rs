@@ -56,8 +56,8 @@ pub struct SdkAdapter {
     public_sessions: Arc<Mutex<PublicSessionState>>,
     runtime_prefix: String,
     runtime_scope: String,
-    _session_end_hook: cua_driver_core::session::SessionEndHookRegistration,
-    _session_revive_hook: cua_driver_core::session::SessionReviveHookRegistration,
+    _session_end_hook: cua_driver_core::session::HookRegistration,
+    _session_revive_hook: cua_driver_core::session::HookRegistration,
     session_lifecycle: tokio::sync::Mutex<()>,
 }
 

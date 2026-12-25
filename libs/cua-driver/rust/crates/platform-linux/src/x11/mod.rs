@@ -95,6 +95,9 @@ pub struct ClientListWatch(std::sync::atomic::AtomicU64);
 
 impl ClientListWatch {
     pub fn open() -> Option<Self> {
+        if cua_driver_core::desktop_state::DesktopMode::foreground() {
+            return None;
+        }
         crate::input::focus_guard::events::start().ok()?;
         Some(Self(
             cua_driver_core::desktop_state::desktop()

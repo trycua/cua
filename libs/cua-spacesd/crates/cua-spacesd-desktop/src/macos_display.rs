@@ -51,7 +51,7 @@ fn display(id: u32, primary: bool) -> Option<ProviderDisplay> {
 }
 
 /// Backing pixels per point, rounded to the nearest half (the same rule as
-/// cua-driver's `get_screen_size`).
+/// cua-driver's `get_desktop_state` display metadata).
 fn backing_scale(pixel_width: u32, point_width: f64) -> f64 {
     if pixel_width == 0 || point_width < 1.0 {
         return 1.0;

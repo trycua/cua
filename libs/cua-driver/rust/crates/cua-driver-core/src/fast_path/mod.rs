@@ -16,7 +16,6 @@
 //! - `on`: `guard`, plus a small delta in each action result and tree-only
 //!   re-reads unless a screenshot is asked for.
 
-pub mod change;
 pub mod classify;
 pub mod fingerprint;
 pub mod pixel;

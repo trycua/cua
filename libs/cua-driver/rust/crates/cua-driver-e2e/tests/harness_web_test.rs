@@ -329,9 +329,7 @@ fn wait_for_journal_value(journal: &FixtureJournal, id: &str, expected: &str) ->
 
 // ── element geometry from the accessibility tree ───────────────────────────
 //
-// The web hosts used to learn the Increment button position from the `page`
-// tool's DOM actions. Those are gone, so the position now comes from
-// `get_window_state`: every element row carries `screenshot_frame`, its
+// Each element in `get_window_state` carries `screenshot_frame`, its
 // rectangle in pixels of the screenshot returned by the same call, which is
 // the space window-local `x`/`y` clicks use.
 
@@ -405,15 +403,15 @@ fn assert_page_marker(driver: &mut McpDriver, pid: i64, wid: u64) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let page = driver.call(
-            "page",
-            serde_json::json!({ "pid": pid, "window_id": wid, "action": "get_text" }),
+            "get_window_state",
+            serde_json::json!({ "pid": pid, "window_id": wid, "include_screenshot": false }),
         );
         if page.text().contains("WEB_HARNESS_MARKER_v1") {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "page get_text never showed the marker: {:?}",
+            "window accessibility tree never showed the marker: {:?}",
             page.text()
         );
         std::thread::sleep(Duration::from_millis(250));
@@ -468,12 +466,12 @@ fn harness_webview_left_click_px_background() {
 
 #[test]
 #[ignore]
-fn harness_webview_page_tool() {
-    // `page get_text` still reads the page, and the Increment button found in
-    // the accessibility tree still moves the DOM counter.
+fn harness_webview_accessibility_marker() {
+    // Observe the page and find the Increment button through accessibility.
+    // The fixture journal independently verifies the DOM update.
     let case = native_background_case(
         "webview2",
-        "page_roundtrip",
+        "webview_accessibility",
         Targeting::Px,
         DriverRoute::Composite,
     );
@@ -497,10 +495,10 @@ fn harness_webview_page_tool() {
 
 #[test]
 #[ignore]
-fn harness_electron_page_tool() {
+fn harness_electron_accessibility_marker() {
     let case = native_background_case(
         "electron",
-        "page_execute",
+        "electron_accessibility",
         Targeting::Px,
         DriverRoute::Composite,
     );
@@ -520,8 +518,7 @@ fn harness_electron_page_tool() {
     );
 }
 
-/// Click the Increment button through its snapshot element token (the
-/// replacement for the removed `page click_element` selector click).
+/// Click the Increment button through its snapshot element token.
 #[test]
 #[ignore]
 fn harness_electron_click_element() {

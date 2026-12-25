@@ -1,8 +1,10 @@
-"""Run the selected TLC checks and retain a separate log for each manifest row."""
+"""Run the selected EveryState checks and retain a separate log for each manifest row."""
 
+import json
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -11,15 +13,24 @@ from pathlib import Path
 
 SKILL = Path(__file__).resolve().parents[1]
 CRATES = SKILL.parents[2] / "libs/cua-driver/rust/crates"
-# TLC 1.7.4 exits with 12 for a safety violation and 13 for liveness.
-INVARIANT = re.compile(r"Error: Invariant (\w+) is violated(?:\.| by the initial state:)")
-SUMMARY = "Model checking completed. No error has been found."
-TEMPORAL = "Error: Temporal properties were violated."
+
+
+def checker():
+    override = os.environ.get("EVERYSTATE")
+    path = shutil.which(override or "everystate")
+    if path:
+        return Path(path).absolute()
+    if override:
+        raise ValueError(f"EVERYSTATE is not executable: {override}")
+    cache = Path.home() / ".cache/zstack"
+    for path in sorted(cache.glob("everystate-*/bin/everystate"), reverse=True):
+        if path.is_file() and os.access(path, os.X_OK):
+            return path
+    raise ValueError("EveryState is required. Set EVERYSTATE or put everystate on PATH.")
 
 
 def rules(config, kind):
-    # TLC doesn't identify a violated temporal property. Require exactly one
-    # in the config, including continuation lines and repeated declarations.
+    # Include continuation lines and repeated declarations.
     fields = re.sub(r'\\\*[^\n]*|\(\*.*?\*\)|"(?:\\.|[^"\\])*"', " ", config, flags=re.S).split()
     collecting = False
     for field in fields:
@@ -49,29 +60,40 @@ def rules(config, kind):
             yield field
 
 
-def verdict(status, log, config):
-    if not re.search(r"^Finished in .+ at \([^)]+\)\s*\Z", log, re.M):
+def verdict(status, result, config):
+    if (
+        not isinstance(result, dict)
+        or type(result.get("distinct")) is not int
+        or result["distinct"] < 1
+    ):
         return None
-    outcomes = []
-    for line in log.splitlines():
-        if line == SUMMARY:
-            outcomes.append((0, "pass"))
-        elif match := INVARIANT.fullmatch(line):
-            if match[1] == "pass" or match[1] not in rules(config, {"INVARIANT", "INVARIANTS"}):
-                return None
-            outcomes.append((12, match[1]))
-        elif line == TEMPORAL:
-            names = list(rules(config, {"PROPERTY", "PROPERTIES"}))
-            if len(names) != 1 or names[0] == "pass":
-                return None
-            outcomes.append((13, names[0]))
-        elif line.startswith("Error:") and line not in {
-            "Error: The behavior up to this point is:",
-            "Error: The following behavior constitutes a counter-example:",
-        }:
-            return None
-    if len(outcomes) == 1 and outcomes[0][0] == status:
-        return outcomes[0][1]
+    outcome = (status, result.get("status"))
+    name = result.get("name")
+    trace = result.get("trace")
+    if (
+        outcome == (0, "ok")
+        and type(result.get("queue")) is int
+        and result["queue"] == 0
+        and not name
+        and not trace
+    ):
+        return "pass"
+    if (
+        not isinstance(trace, list)
+        or not trace
+        or name == "pass"
+        or not all(isinstance(step, dict) and isinstance(step.get("state"), dict) for step in trace)
+    ):
+        return None
+    if outcome == (12, "invariant") and name in rules(config, {"INVARIANT", "INVARIANTS"}):
+        return name
+    if outcome == (13, "liveness"):
+        # Older EveryState versions omit the name. Only infer it when unambiguous.
+        names = list(rules(config, {"PROPERTY", "PROPERTIES"}))
+        if name in names:
+            return name
+        if name is None and len(names) == 1 and names[0] != "pass":
+            return names[0]
     return None
 
 
@@ -95,7 +117,7 @@ def rows(selector):
 
 
 def run(command, directory, stream, timeout):
-    # JAVA can be a wrapper. Stop the whole process group on timeout.
+    # EVERYSTATE can be a wrapper. Stop the whole process group on timeout.
     with subprocess.Popen(
         command, cwd=directory, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True
     ) as process:
@@ -106,13 +128,12 @@ def run(command, directory, stream, timeout):
                 os.killpg(process.pid, signal.SIGKILL)
 
 
-def main(java, jar, selector):
-    if "/" in java:
-        java = os.path.abspath(java)
+def main(selector):
     try:
-        timeout = float(os.environ.get("TLC_SECONDS") or "300")
+        binary = checker()
+        timeout = float(os.environ.get("EVERYSTATE_SECONDS") or "300")
         if not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError("TLC_SECONDS must be positive")
+            raise ValueError("EVERYSTATE_SECONDS must be positive")
         selected = list(rows(selector))
     except ValueError as error:
         print(error, file=sys.stderr)
@@ -120,52 +141,30 @@ def main(java, jar, selector):
     if not selected:
         print(f"no row in models.tsv matches '{selector}'", file=sys.stderr)
         return 2
-    try:
-        if run([java, "-version"], None, subprocess.DEVNULL, 15):
-            print("Java 11+ is required (set JAVA=...)", file=sys.stderr)
-            return 2
-    except (subprocess.TimeoutExpired, OSError) as error:
-        print(f"Java startup failed: {error}", file=sys.stderr)
-        return 2
-    output = Path(tempfile.mkdtemp(prefix="cua-driver-tla.")).resolve()
+    output = Path(tempfile.mkdtemp(prefix="cua-driver-models.")).resolve()
     failed = False
     for number, spec, cfg, expected in selected:
-        key = f"{number}-{cfg.stem}"
-        log = output / f"{key}.out"
-        command = [
-            java,
-            "-XX:+UseParallelGC",
-            "-cp",
-            str(Path(jar).resolve()),
-            "tlc2.TLC",
-            "-workers",
-            "1",
-            "-metadir",
-            str(output / f"{key}.states"),
-            "-config",
-            cfg.name,
-            spec.name,
-        ]
+        log = output / f"{number}-{cfg.stem}.out"
+        command = [binary, "-json", "-workers", "1", "-config", cfg.name, spec.name]
         try:
             with log.open("wb") as stream:
                 config = cfg.read_text()
                 if not spec.is_file():
                     raise FileNotFoundError(spec)
                 status = run(command, spec.parent, stream, timeout)
-            text = log.read_text(errors="replace")
-            actual = verdict(status, text, config)
+            result = json.loads(log.read_bytes())
+            actual = verdict(status, result, config)
             detail = actual or f"inconclusive (exit {status})"
-        except (subprocess.TimeoutExpired, OSError) as error:
+        except (subprocess.TimeoutExpired, OSError, ValueError) as error:
             actual, detail = None, str(error)
             with log.open("a") as stream:
                 print(detail, file=stream)
         if actual == expected:
-            states = re.findall(r"(\d+) distinct states found", text)
-            print(f"ok    {cfg.name:36} {actual:16} {states[-1] if states else '?'} states ({log.name})")
+            print(f"ok    {cfg.name:36} {actual:16} {result['distinct']} states ({log.name})")
         else:
             print(f"FAIL  {cfg.name} expected {expected} got {detail} ({log})")
             failed = True
-    print(f"TLC output: {output}")
+    print(f"EveryState output: {output}")
     return int(failed)
 
 

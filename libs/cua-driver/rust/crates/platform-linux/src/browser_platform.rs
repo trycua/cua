@@ -13,19 +13,21 @@ use async_trait::async_trait;
 use cua_driver_core::browser::managed_policy::policy_forces_extensions;
 use cua_driver_core::browser::platform::{
     select_isolated_browser_executable, BrowserConsentOutcome, BrowserConsentRequest,
-    BrowserPlatform, ExistingProfileSetupOutcome, ExistingProfileSetupRequest, PrepareAction,
-    PrepareOutcome, PrepareRequest,
+    BrowserPlatform, ExistingProfileSetupRequest,
 };
 use cua_driver_core::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
 use cua_driver_core::browser::types::{
     BrowserClassification, BrowserEngineFamily, BrowserProcessRole, BrowserProduct,
-    EndpointOwnershipMethod, EndpointOwnershipProof, EndpointTransport, NativeOwnershipMethod,
-    NativeOwnershipProof, NativeTitleShape, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint,
-    Rect,
+    NativeOwnershipMethod, NativeOwnershipProof, NativeTitleShape, NativeWindowInfo, OwnedEndpoint,
+    ProcessFingerprint, Rect,
 };
 use cua_driver_core::browser::{
-    existing_profile_setup_descriptor, fetch_json_version_ws_url, is_electron_app_layout,
-    is_firefox, loopback_websocket_port, parse_devtools_active_port,
+    has_process_type, is_electron_app_layout, is_firefox, unique_profile, user_data_dir_arguments,
+};
+use cua_driver_core::browser::{
+    profile::{self, NativeProfile, ProfilePolicy},
+    setup::{self, PendingSetup},
+    BrowserSetupDescriptor,
 };
 
 #[derive(Clone, Default)]
@@ -98,22 +100,17 @@ fn hyprland_is_only_owned_window(
 fn run_existing_profile_cleanup<T: Send + 'static>(
     cleanup: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, BrowserRefusal> {
+    let dispatch = cua_driver_core::desktop_state::Dispatch::current();
     std::thread::Builder::new()
         .name("cua-browser-cleanup".into())
-        .spawn(cleanup)
+        .spawn(move || dispatch.run(cleanup))
         .map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not start exact browser cleanup: {error}"),
-            )
+            BrowserRefusal::route_unavailable(format!(
+                "could not start exact browser cleanup: {error}"
+            ))
         })?
         .join()
-        .map_err(|_| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                "exact browser cleanup worker panicked",
-            )
-        })
+        .map_err(|_| BrowserRefusal::route_unavailable("exact browser cleanup worker panicked"))
 }
 
 fn browser_product(identity: &str) -> BrowserProduct {
@@ -248,14 +245,6 @@ fn command_line_arguments(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
-fn has_process_type(arguments: &[String]) -> bool {
-    arguments.iter().any(|argument| {
-        argument
-            .strip_prefix("--type=")
-            .is_some_and(|kind| !kind.is_empty())
-    })
-}
-
 /// Recover argv from the single space-joined `/proc/<pid>/cmdline` record
 /// observed for Helium, which does not use the usual NUL delimiter.
 ///
@@ -304,22 +293,6 @@ fn packed_helium_process_type(bytes: &[u8]) -> bool {
     packed_helium_arguments(bytes).is_some_and(|arguments| has_process_type(&arguments))
 }
 
-fn user_data_dir_arguments(arguments: &[String]) -> Vec<PathBuf> {
-    let mut directories = Vec::new();
-    for (index, argument) in arguments.iter().enumerate() {
-        if let Some(path) = argument.strip_prefix("--user-data-dir=") {
-            if !path.is_empty() {
-                directories.push(PathBuf::from(path));
-            }
-        } else if argument == "--user-data-dir" {
-            if let Some(path) = arguments.get(index + 1).filter(|path| !path.is_empty()) {
-                directories.push(PathBuf::from(path));
-            }
-        }
-    }
-    directories
-}
-
 fn process_role_for_pid(pid: i64, product: BrowserProduct) -> BrowserProcessRole {
     let helper = std::fs::read(format!("/proc/{pid}/cmdline"))
         .ok()
@@ -327,25 +300,7 @@ fn process_role_for_pid(pid: i64, product: BrowserProduct) -> BrowserProcessRole
             has_process_type(&command_line_arguments(&bytes))
                 || (product == BrowserProduct::Helium && packed_helium_process_type(&bytes))
         });
-    if helper {
-        BrowserProcessRole::Helper
-    } else if product == BrowserProduct::Electron {
-        BrowserProcessRole::EmbeddedApplication
-    } else if matches!(
-        product,
-        BrowserProduct::GoogleChrome
-            | BrowserProduct::Chromium
-            | BrowserProduct::Helium
-            | BrowserProduct::MicrosoftEdge
-            | BrowserProduct::Brave
-            | BrowserProduct::Vivaldi
-            | BrowserProduct::Opera
-            | BrowserProduct::Arc
-    ) {
-        BrowserProcessRole::StandaloneConsumer
-    } else {
-        BrowserProcessRole::Unknown
-    }
+    product.process_role(helper)
 }
 
 fn parse_proc_net_loopback_listeners(text: &str) -> Vec<(u16, u64)> {
@@ -412,10 +367,9 @@ fn descendant_pids(root: i64, relationships: impl IntoIterator<Item = (i64, i64)
 
 fn process_family_pids(root: i64) -> Result<HashSet<i64>, BrowserRefusal> {
     if !std::path::Path::new(&format!("/proc/{root}")).exists() {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserBindingStale,
-            format!("browser process {root} is no longer available"),
-        ));
+        return Err(BrowserRefusal::binding_stale(format!(
+            "browser process {root} is no longer available"
+        )));
     }
     let relationships = std::fs::read_dir("/proc")
         .into_iter()
@@ -609,10 +563,7 @@ impl ProfileDirectory {
 
 fn user_data_dir_for_pid(pid: i64) -> Result<Option<ProfileDirectory>, BrowserRefusal> {
     let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).map_err(|_| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserBindingStale,
-            format!("browser process {pid} is no longer available"),
-        )
+        BrowserRefusal::binding_stale(format!("browser process {pid} is no longer available"))
     })?;
     let executable = std::fs::read_link(format!("/proc/{pid}/exe"))
         .ok()
@@ -634,32 +585,23 @@ fn user_data_dir_for_pid(pid: i64) -> Result<Option<ProfileDirectory>, BrowserRe
             candidate_is_unseparated = !directories.is_empty();
         }
     }
-    directories.sort();
-    directories.dedup();
-    let path = match directories.as_slice() {
-        [] => {
+    let path = match unique_profile(directories)? {
+        Some(path) => path,
+        None => {
             let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
             let Some(path) = default_user_data_dir(product, &environ) else {
                 return Ok(None);
             };
             path
         }
-        [path] => path.clone(),
-        _ => {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingAmbiguous,
-                "browser process has multiple distinct --user-data-dir arguments",
-            ))
-        }
     };
     let resolved = if path.is_absolute() {
         path
     } else {
         let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).map_err(|_| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
-                format!("browser process {pid} working directory is unavailable"),
-            )
+            BrowserRefusal::binding_stale(format!(
+                "browser process {pid} working directory is unavailable"
+            ))
         })?;
         cwd.join(path)
     };
@@ -678,56 +620,14 @@ fn user_data_dir_for_pid(pid: i64) -> Result<Option<ProfileDirectory>, BrowserRe
     Ok(Some(profile))
 }
 
-fn active_port_endpoint(pid: i64) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
-    let Some(user_data_dir) = user_data_dir_for_pid(pid)? else {
-        return Ok(None);
-    };
-    let text = match std::fs::read_to_string(user_data_dir.entry("DevToolsActivePort")) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not read the browser's DevToolsActivePort file: {error}"),
-            ))
-        }
-    };
-    let Some((port, path)) = parse_devtools_active_port(&text) else {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserEndpointOwnerMismatch,
-            "the browser's DevToolsActivePort file did not contain one exact browser endpoint",
-        ));
-    };
-    if !owns_ipv4_loopback_port(pid, port) && !loopback_ports_for_pid(pid)?.contains(&port) {
-        return Ok(None);
-    }
-    Ok(Some(OwnedEndpoint {
-        ws_url: format!("ws://127.0.0.1:{port}{path}"),
-        http_port: Some(port),
-        transport: EndpointTransport::DevToolsActivePort,
-        ownership: EndpointOwnershipProof {
-            method: EndpointOwnershipMethod::DevtoolsActivePortsFile,
-            owner_pid: pid,
-            listener_pid: None,
-            detail: Some(
-                "exact /proc argv profile port file plus loopback socket inode owner".to_owned(),
-            ),
-        },
-    }))
-}
-
 fn process_identity(pid: i64) -> Result<(u64, Option<String>), BrowserRefusal> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|_| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserBindingStale,
-            format!("browser process {pid} is no longer available"),
-        )
+        BrowserRefusal::binding_stale(format!("browser process {pid} is no longer available"))
     })?;
     let started = crate::proc_fs::process_start_time_from_stat(&stat).ok_or_else(|| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("could not parse process start time for pid {pid}"),
-        )
+        BrowserRefusal::route_unavailable(format!(
+            "could not parse process start time for pid {pid}"
+        ))
     })?;
     let executable = std::fs::read_link(format!("/proc/{pid}/exe"))
         .ok()
@@ -735,13 +635,76 @@ fn process_identity(pid: i64) -> Result<(u64, Option<String>), BrowserRefusal> {
     Ok((started, executable))
 }
 
-async fn browser_websocket_url(port: u16) -> Option<String> {
-    let url = fetch_json_version_ws_url(port).await?;
-    (loopback_websocket_port(&url) == Some(port)).then_some(url)
+#[async_trait]
+impl NativeProfile for LinuxBrowserPlatform {
+    fn policy(&self) -> ProfilePolicy {
+        ProfilePolicy {
+            file_proof: "exact /proc argv profile port file plus loopback socket inode owner",
+            listener_proof: "/proc owner plus /json/version",
+            exact_listener_pid: false,
+            setup_timeout: Duration::from_secs(6),
+            pre_enabled_listener: false,
+            prefer_port_file_for: Duration::ZERO,
+            restart_to_apply: true,
+        }
+    }
+
+    async fn port_file(
+        &self,
+        pid: i64,
+        _product: BrowserProduct,
+        _allow_relative: bool,
+    ) -> Result<Option<String>, BrowserRefusal> {
+        profile::inspect(move || {
+            let Some(dir) = user_data_dir_for_pid(pid)? else {
+                return Ok(None);
+            };
+            profile::read_port_file(&dir.entry("DevToolsActivePort"), profile::port_read_error)
+        })
+        .await
+    }
+
+    async fn ports(&self, pid: i64) -> Result<Vec<u16>, BrowserRefusal> {
+        profile::inspect(move || loopback_ports_for_pid(pid)).await
+    }
+
+    async fn owns(
+        &self,
+        pid: i64,
+        port: u16,
+        approved: Option<&str>,
+    ) -> Result<bool, BrowserRefusal> {
+        let ipv4 = approved.is_none_or(|url| url.starts_with("ws://127.0.0.1:"));
+        profile::inspect(move || {
+            if ipv4 && owns_ipv4_loopback_port(pid, port) {
+                return Ok(true);
+            }
+            loopback_ports_for_pid(pid).map(|ports| ports.contains(&port))
+        })
+        .await
+    }
+
+    async fn open_setup(
+        &self,
+        request: ExistingProfileSetupRequest,
+        descriptor: &'static BrowserSetupDescriptor,
+    ) -> Result<PendingSetup, BrowserRefusal> {
+        let pid = profile::native_pid(request.pid)?;
+        let window_id = request.window_id;
+        PendingSetup::open(request, descriptor, move || {
+            let ui = crate::browser_setup_ui::enable(pid, window_id, descriptor)?;
+            Ok(PendingSetup::new(ui.effects.clone(), ui))
+        })
+        .await
+    }
 }
 
 #[async_trait]
 impl BrowserPlatform for LinuxBrowserPlatform {
+    fn native_profile(&self) -> Option<&dyn NativeProfile> {
+        Some(self)
+    }
+
     fn isolated_browser_executable(&self) -> Result<String, BrowserRefusal> {
         for candidate in isolated_browser_candidates() {
             let Ok(executable) = select_isolated_browser_executable([candidate]) else {
@@ -751,9 +714,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                 return Ok(executable);
             }
         }
-        Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            "no root-owned, non-writable system Chromium executable is available for isolated launch",
+        Err(BrowserRefusal::route_unavailable("no root-owned, non-writable system Chromium executable is available for isolated launch",
         ))
     }
 
@@ -772,12 +733,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
     }
 
     async fn classify_browser(&self, pid: i64) -> Result<BrowserClassification, BrowserRefusal> {
-        let pid_u32 = u32::try_from(pid).map_err(|_| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                format!("pid {pid} is outside the Linux process-id range"),
-            )
-        })?;
+        let pid_u32 = profile::native_pid(pid)?;
         let (name, executable, electron_app) = tokio::task::spawn_blocking(move || {
             let name = crate::proc_fs::live_process_name(pid_u32)?;
             let executable = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
@@ -789,10 +745,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         .ok()
         .flatten()
         .ok_or_else(|| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
-                format!("browser process {pid} is no longer available"),
-            )
+            BrowserRefusal::binding_stale(format!("browser process {pid} is no longer available"))
         })?;
         let identity = executable
             .filter(|path| !path.is_empty())
@@ -804,21 +757,18 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         } else {
             browser_product(&identity)
         };
-        Ok(BrowserClassification {
-            is_browser: chromium || gecko,
-            engine: if chromium {
-                BrowserEngineFamily::Chromium
-            } else if gecko {
+        Ok(BrowserClassification::from_process(
+            &name,
+            product_kind,
+            process_role_for_pid(pid, product_kind),
+            chromium,
+            if gecko {
                 BrowserEngineFamily::Gecko
             } else {
                 BrowserEngineFamily::Unknown
             },
-            product_kind,
-            product: Some(name),
-            channel: None,
-            process_role: process_role_for_pid(pid, product_kind),
-            supports_cdp: chromium,
-        })
+            || None,
+        ))
     }
 
     async fn native_window(
@@ -829,12 +779,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         if let Some((window, _)) = x11_native_window(pid, window_id).await {
             return Ok(window);
         }
-        let pid_u32 = u32::try_from(pid).map_err(|_| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                format!("pid {pid} is outside the Linux process-id range"),
-            )
-        })?;
+        let pid_u32 = profile::native_pid(pid)?;
         if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
             if crate::wayland::hyprland::is_session() {
                 let (window, bounds) = tokio::task::spawn_blocking(move || {
@@ -844,14 +789,12 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                 .ok()
                 .flatten()
                 .ok_or_else(|| {
-                    BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRouteUnavailable,
+                    BrowserRefusal::route_unavailable(
                         "Hyprland could not attest the exact mapped browser window",
                     )
                 })?;
                 if !hyprland_identity_matches(pid_u32, window_id, window.pid, window.address) {
-                    return Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
+                    return Err(BrowserRefusal::wrong_target(
                         "Hyprland browser window does not match the requested pid and full address",
                     ));
                 }
@@ -889,16 +832,14 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                 .ok()
                 .and_then(Result::ok)
                 .ok_or_else(|| {
-                    BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRouteUnavailable,
+                    BrowserRefusal::route_unavailable(
                         "niri could not attest the exact browser window",
                     )
                 })?;
                 if window.pid != Some(pid_u32) {
-                    return Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
-                        format!("niri window {window_id} is not owned by pid {pid}"),
-                    ));
+                    return Err(BrowserRefusal::wrong_target(format!(
+                        "niri window {window_id} is not owned by pid {pid}"
+                    )));
                 }
                 // A placed window (floating, or tiled on niri#4711+) has an
                 // exact rectangle. An unplaced tiled window falls through to
@@ -926,12 +867,16 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     });
                 }
             }
-            if let Some(window) = crate::wayland::sway_ipc::window_for_id(window_id) {
+            if let Some(window) = crate::wayland::window_tree::by_id(window_id) {
+                use crate::wayland::window_tree::Surface;
+                let name = match window.surface {
+                    Surface::Sway { .. } => "Sway",
+                    Surface::Umbriel { .. } => "Umbriel",
+                };
                 if window.pid != pid_u32 {
-                    return Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
-                        format!("Sway window {window_id} is not owned by pid {pid}"),
-                    ));
+                    return Err(BrowserRefusal::wrong_target(format!(
+                        "{name} window {window_id} is not owned by pid {pid}"
+                    )));
                 }
                 return Ok(NativeWindowInfo {
                     pid,
@@ -947,33 +892,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     ownership: NativeOwnershipProof {
                         method: NativeOwnershipMethod::WindowServerOwner,
                         owner_pid: pid,
-                        detail: Some("Sway IPC pid and rect".to_owned()),
-                    },
-                    title_shape: NativeTitleShape::Full,
-                });
-            }
-            if let Some(window) = crate::wayland::umbriel_ipc::window_for_id(window_id) {
-                if window.pid != pid_u32 {
-                    return Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
-                        format!("Umbriel window {window_id} is not owned by pid {pid}"),
-                    ));
-                }
-                return Ok(NativeWindowInfo {
-                    pid,
-                    window_id,
-                    title: window.title,
-                    bounds: Rect::new(
-                        f64::from(window.x),
-                        f64::from(window.y),
-                        f64::from(window.width),
-                        f64::from(window.height),
-                    ),
-                    geometry_exact: true,
-                    ownership: NativeOwnershipProof {
-                        method: NativeOwnershipMethod::WindowServerOwner,
-                        owner_pid: pid,
-                        detail: Some("Umbriel IPC pid and rect".to_owned()),
+                        detail: Some(format!("{name} IPC pid and rect")),
                     },
                     title_shape: NativeTitleShape::Full,
                 });
@@ -1012,8 +931,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
             .ok()
             .flatten()
             .ok_or_else(|| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
+                BrowserRefusal::route_unavailable(
                     "the active Wayland compositor cannot prove this window's pid and geometry",
                 )
             })?;
@@ -1041,10 +959,9 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         }
 
         Err({
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
-                format!("X11 window {window_id} is not owned by pid {pid}"),
-            )
+            BrowserRefusal::binding_stale(format!(
+                "X11 window {window_id} is not owned by pid {pid}"
+            ))
         })
     }
 
@@ -1056,12 +973,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         if let Some((_, only)) = x11_native_window(pid, window_id).await {
             return Ok(Some(only));
         }
-        let pid_u32 = u32::try_from(pid).map_err(|_| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                format!("pid {pid} is outside the Linux process-id range"),
-            )
-        })?;
+        let pid_u32 = profile::native_pid(pid)?;
         if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
             if crate::wayland::hyprland::is_session() {
                 let windows = tokio::task::spawn_blocking(crate::wayland::hyprland::list_windows)
@@ -1069,8 +981,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     .ok()
                     .and_then(Result::ok)
                     .ok_or_else(|| {
-                        BrowserRefusal::new(
-                            BrowserRefusalCode::BrowserRouteUnavailable,
+                        BrowserRefusal::route_unavailable(
                             "Hyprland could not attest browser window cardinality",
                         )
                     })?;
@@ -1090,8 +1001,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     .ok()
                     .and_then(Result::ok)
                     .ok_or_else(|| {
-                        BrowserRefusal::new(
-                            BrowserRefusalCode::BrowserRouteUnavailable,
+                        BrowserRefusal::route_unavailable(
                             "niri could not attest browser window cardinality",
                         )
                     })?;
@@ -1101,15 +1011,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     .collect();
                 return Ok(Some(owned.len() == 1 && owned[0].id == window_id));
             }
-            if let Some(windows) = crate::wayland::umbriel_ipc::list_windows() {
-                let owned = windows
-                    .into_iter()
-                    .filter(|window| window.pid == pid_u32)
-                    .map(|window| window.id)
-                    .collect::<Vec<_>>();
-                return Ok(Some(owned.len() == 1 && owned[0] == window_id));
-            }
-            let Some(windows) = crate::wayland::sway_ipc::list_windows() else {
+            let Some(windows) = crate::wayland::window_tree::snapshot() else {
                 if let Some(owned) =
                     crate::wayland::shell_helper::trusted_window_ids_for_pid(pid_u32)
                 {
@@ -1130,10 +1032,9 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     })
                     .await
                     .map_err(|error| {
-                        BrowserRefusal::new(
-                            BrowserRefusalCode::BrowserRouteUnavailable,
-                            format!("could not enumerate cua-compositor browser windows: {error}"),
-                        )
+                        BrowserRefusal::route_unavailable(format!(
+                            "could not enumerate cua-compositor browser windows: {error}"
+                        ))
                     })?;
                     return Ok(Some(owned.len() == 1 && owned[0] == window_id));
                 }
@@ -1169,427 +1070,22 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         &self,
         pid: i64,
     ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
-        let ports = tokio::task::spawn_blocking(move || loopback_ports_for_pid(pid))
-            .await
-            .map_err(|error| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    format!("listener inspection task failed: {error}"),
-                )
-            })??;
-        for port in ports {
-            if let Some(ws_url) = browser_websocket_url(port).await {
-                return Ok(Some(OwnedEndpoint {
-                    ws_url,
-                    http_port: Some(port),
-                    transport: EndpointTransport::LegacyJsonVersion,
-                    ownership: EndpointOwnershipProof {
-                        method: EndpointOwnershipMethod::ListeningSocketPid,
-                        owner_pid: pid,
-                        listener_pid: None,
-                        detail: Some("/proc socket inode owner".to_owned()),
-                    },
-                }));
-            }
-        }
-        Ok(None)
-    }
-
-    async fn discover_existing_profile_endpoint(
-        &self,
-        pid: i64,
-    ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
-        if let Some(endpoint) = active_port_endpoint(pid)? {
-            return Ok(Some(endpoint));
-        }
-        // Helium's documented Linux boundary is its own PID-owned
-        // DevToolsActivePort file. Without it, refuse instead of accepting an
-        // arbitrary PID-owned listener through generic /json/version
-        // discovery. Classification is deliberately deferred to here so the
-        // ordinary Chrome/Edge path does not pay a full /proc enumeration.
-        if self.classify_browser(pid).await?.product_kind == BrowserProduct::Helium {
-            return Ok(None);
-        }
-        let ports = tokio::task::spawn_blocking(move || loopback_ports_for_pid(pid))
-            .await
-            .map_err(|error| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    format!("listener inspection task failed: {error}"),
-                )
-            })??;
-        let mut discovered = Vec::new();
-        for port in ports {
-            if let Some(ws_url) = browser_websocket_url(port).await {
-                discovered.push((port, ws_url));
-            }
-        }
-        match discovered.as_slice() {
-            [] => Ok(None),
-            [(port, ws_url)] => Ok(Some(OwnedEndpoint {
-                ws_url: ws_url.clone(),
-                http_port: Some(*port),
-                transport: EndpointTransport::LegacyJsonVersion,
-                ownership: EndpointOwnershipProof {
-                    method: EndpointOwnershipMethod::ListeningSocketPid,
-                    owner_pid: pid,
-                    listener_pid: None,
-                    detail: Some("/proc owner plus /json/version".to_owned()),
-                },
-            })),
-            _ => Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingAmbiguous,
-                "multiple browser-level DevTools endpoints are owned by the approved process",
-            )),
-        }
-    }
-
-    async fn reprove_existing_profile_endpoint(
-        &self,
-        pid: i64,
-        expected_ws_url: &str,
-    ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
-        let Some(port) = loopback_websocket_port(expected_ws_url) else {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserEndpointOwnerMismatch,
-                "the approved existing-profile endpoint is not loopback-only",
-            ));
-        };
-        if let Some(endpoint) = active_port_endpoint(pid)? {
-            if endpoint.ws_url != expected_ws_url {
-                return Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserEndpointOwnerMismatch,
-                    "the browser's exact DevTools endpoint changed after approval",
-                ));
-            }
-            return Ok(Some(endpoint));
-        }
-        if self.classify_browser(pid).await?.product_kind == BrowserProduct::Helium {
-            return Ok(None);
-        }
-        let ipv4 = expected_ws_url.starts_with("ws://127.0.0.1:");
-        let owned = tokio::task::spawn_blocking(move || {
-            if ipv4 && owns_ipv4_loopback_port(pid, port) {
-                return Ok(true);
-            }
-            // Chromium may also delegate the listener to a utility child.
-            loopback_ports_for_pid(pid).map(|ports| ports.contains(&port))
-        })
-        .await
-        .map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("listener inspection task failed: {error}"),
-            )
-        })??;
-        if !owned {
-            return Ok(None);
-        }
-        Ok(Some(OwnedEndpoint {
-            ws_url: expected_ws_url.to_owned(),
-            http_port: Some(port),
-            transport: EndpointTransport::LegacyJsonVersion,
-            ownership: EndpointOwnershipProof {
-                method: EndpointOwnershipMethod::ListeningSocketPid,
-                owner_pid: pid,
-                listener_pid: None,
-                detail: Some("/proc owner of exact approved endpoint".to_owned()),
-            },
-        }))
-    }
-
-    async fn setup_existing_profile_endpoint(
-        &self,
-        request: ExistingProfileSetupRequest,
-    ) -> Result<ExistingProfileSetupOutcome, BrowserRefusal> {
-        let descriptor = existing_profile_setup_descriptor(request.browser).ok_or_else(|| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!(
-                    "approved existing-profile setup is not implemented for {:?}",
-                    request.browser
-                ),
-            )
-        })?;
-        let pid_u32 = u32::try_from(request.pid).map_err(|_| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                "the approved browser pid is outside the Linux process-id range",
-            )
-        })?;
-        // Window cardinality is deliberately NOT a precondition here. Setup acts
-        // inside one named window, and `browser_setup_ui` proves that window's
-        // identity directly by resolving the native window to exactly one
-        // accessibility top-level before it matches or actuates any control. A
-        // process owning several windows is the ordinary case for a browser and
-        // says nothing about whether the driver can act precisely; refusing on
-        // it made the whole existing-profile route unreachable for most real
-        // sessions. Where identity genuinely cannot be established — a generic
-        // Wayland session with no compositor window list — that same proof fails
-        // and setup refuses with a reason that names the cause.
-        let window_id = request.window_id;
-        let listeners_before =
-            tokio::task::spawn_blocking(move || loopback_ports_for_pid(request.pid))
-                .await
-                .map_err(|error| {
-                    BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRouteUnavailable,
-                        format!("listener inspection task failed: {error}"),
-                    )
-                })??;
-        let handle = tokio::task::spawn_blocking(move || {
-            crate::browser_setup_ui::enable(pid_u32, window_id, descriptor)
-        })
-        .await
-        .map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!(
-                    "could not inspect {}'s remote-debugging setup UI: {error}",
-                    descriptor.product_name
-                ),
-            )
-        })??;
-        let opened_setup_page = handle.opened_setup_page;
-        let enabled_remote_debugging = handle.enabled_remote_debugging;
-        let focused_setup_address_field = handle.focused_setup_address_field;
-        let foregrounded_window = handle.foregrounded_window;
-        let injected_global_input = handle.injected_global_input;
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(6);
-        let endpoint_result = loop {
-            match active_port_endpoint(request.pid) {
-                Ok(Some(endpoint)) => break Ok(endpoint),
-                Ok(None) => {}
-                Err(error) => break Err(error),
-            }
-            let ports = match tokio::task::spawn_blocking(move || {
-                loopback_ports_for_pid(request.pid)
-            })
-            .await
-            {
-                Ok(Ok(ports)) => ports,
-                Ok(Err(error)) => break Err(error),
-                Err(error) => {
-                    break Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRouteUnavailable,
-                        format!("listener inspection task failed: {error}"),
-                    ))
-                }
-            };
-            let mut endpoints = Vec::new();
-            for port in &ports {
-                if let Some(ws_url) = browser_websocket_url(*port).await {
-                    endpoints.push((*port, ws_url, "/proc owner plus /json/version"));
-                }
-            }
-            if endpoints.is_empty() {
-                let correlated = ports
-                    .iter()
-                    .copied()
-                    .filter(|port| !listeners_before.contains(port))
-                    .collect::<Vec<_>>();
-                if let [port] = correlated.as_slice() {
-                    // Chromium's consent-gated server intentionally disables
-                    // `/json/*` discovery and accepts the stable browser route
-                    // without a UUID. The exact setup action plus the newly
-                    // PID-owned listener proves which approval server this is.
-                    endpoints.push((
-                        *port,
-                        format!("ws://127.0.0.1:{port}/devtools/browser"),
-                        "new PID-owned approval listener correlated with exact setup",
-                    ));
-                } else if correlated.len() > 1 {
-                    break Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserBindingAmbiguous,
-                        format!(
-                            "{} exposed multiple newly correlated PID-owned listeners",
-                            descriptor.product_name
-                        ),
-                    ));
-                }
-            }
-            match endpoints.as_slice() {
-                [(port, ws_url, detail)] => {
-                    break Ok(OwnedEndpoint {
-                        ws_url: ws_url.clone(),
-                        http_port: Some(*port),
-                        transport: EndpointTransport::LegacyJsonVersion,
-                        ownership: EndpointOwnershipProof {
-                            method: EndpointOwnershipMethod::ListeningSocketPid,
-                            owner_pid: request.pid,
-                            listener_pid: None,
-                            detail: Some((*detail).to_owned()),
-                        },
-                    })
-                }
-                [] if std::time::Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                [] => {
-                    break Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRequiresSetup,
-                        format!(
-                            "{} did not expose a uniquely PID-owned loopback endpoint after the exact setup action",
-                            descriptor.product_name
-                        ),
-                    ))
-                }
-                _ => {
-                    break Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserBindingAmbiguous,
-                        format!(
-                            "{} exposed multiple PID-owned endpoint candidates after the exact setup action",
-                            descriptor.product_name
-                        ),
-                    ))
-                }
-            }
-        };
-        let endpoint = match endpoint_result {
-            Ok(endpoint) => endpoint,
-            // The toggle took, but no endpoint appeared. That is Chromium's
-            // documented-by-behaviour semantics rather than a failure: "Allow
-            // remote debugging for this browser instance" persists a preference
-            // that the browser acts on at its NEXT launch — verified on Chrome
-            // 151 by enabling it and observing no listener for 25s, then a
-            // listener on 127.0.0.1 plus a DevToolsActivePort file immediately
-            // after a restart with no --remote-debugging-port flag.
-            //
-            // Rolling back here erased the setting moments before the restart
-            // that would activate it, so this path could never succeed. Keep the
-            // preference, close the temporary tab, and tell the caller the one
-            // thing it needs to do. The profile is armed, not broken.
-            Err(error)
-                if enabled_remote_debugging
-                    && error.code == BrowserRefusalCode::BrowserRequiresSetup =>
-            {
-                let closed = tokio::task::spawn_blocking(move || handle.close_for_success())
-                    .await
-                    .map_err(|join_error| {
-                        BrowserRefusal::new(
-                            BrowserRefusalCode::BrowserRouteUnavailable,
-                            format!("could not finish browser setup cleanup: {join_error}"),
-                        )
-                    })??;
-                return Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRequiresSetup,
-                    format!(
-                        "remote debugging is now enabled for this {} profile, but {} only opens \
-                         its debugging endpoint at startup. Restart the browser, then call \
-                         browser_prepare again — the setting persists and does not need to be \
-                         applied twice.",
-                        descriptor.product_name, descriptor.product_name
-                    ),
-                )
-                .with_detail(serde_json::json!({
-                    "restart_required": true,
-                    "remote_debugging_enabled": true,
-                    "setup_side_effects": {
-                        "opened_setup_page": opened_setup_page,
-                        "closed_setup_page": closed.unwrap_or(false),
-                        "enabled_remote_debugging": true,
-                        "restored_remote_debugging": false,
-                        "focused_setup_address_field": focused_setup_address_field,
-                        "foregrounded_window": foregrounded_window,
-                        "injected_global_input": injected_global_input,
-                    },
-                })));
-            }
-            Err(error) => {
-                let error = tokio::task::spawn_blocking(move || handle.abort(error))
-                    .await
-                    .map_err(|join_error| {
-                        BrowserRefusal::new(
-                            BrowserRefusalCode::BrowserRouteUnavailable,
-                            format!("could not roll back browser setup: {join_error}"),
-                        )
-                    })?;
-                return Err(error);
-            }
-        };
-        crate::browser_setup_ui::retain_pending(pid_u32, window_id, handle)?;
-
-        Ok(ExistingProfileSetupOutcome {
-            opened_setup_page,
-            closed_setup_page: false,
-            enabled_remote_debugging,
-            used_bounded_pixel_fallback: false,
-            focused_setup_address_field,
-            foregrounded_window,
-            injected_global_input,
-            endpoint: Some(endpoint),
-        })
-    }
-
-    async fn commit_existing_profile_setup(
-        &self,
-        request: ExistingProfileSetupRequest,
-    ) -> Result<bool, BrowserRefusal> {
-        let pid = u32::try_from(request.pid).map_err(|_| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                "the approved browser pid is outside the Linux process-id range",
-            )
-        })?;
-        tokio::task::spawn_blocking(move || {
-            crate::browser_setup_ui::commit_pending(pid, request.window_id)
-        })
-        .await
-        .map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not commit exact browser setup cleanup: {error}"),
-            )
-        })?
+        profile::first_listener(self, pid).await
     }
 
     fn cleanup_existing_profile_setup(
         &self,
         request: ExistingProfileSetupRequest,
     ) -> Result<bool, BrowserRefusal> {
-        let descriptor = existing_profile_setup_descriptor(request.browser).ok_or_else(|| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!(
-                    "existing-profile cleanup is not implemented for {:?}",
-                    request.browser
-                ),
-            )
-        })?;
-        let pid = u32::try_from(request.pid).map_err(|_| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                "the approved browser pid is outside the Linux process-id range",
-            )
-        })?;
+        let descriptor = request.descriptor()?;
+        let pid = profile::native_pid(request.pid)?;
         let window_id = request.window_id;
         run_existing_profile_cleanup(move || {
-            let dismissed_before = crate::browser_consent_ui::dismiss(pid, window_id)?;
-            let closed_setup_page = crate::browser_setup_ui::disable(pid, window_id, descriptor)?;
-            let dismissed_after = crate::browser_consent_ui::dismiss(pid, window_id)?;
-            Ok(dismissed_before || closed_setup_page || dismissed_after)
-        })?
-    }
-
-    async fn abort_existing_profile_setup(
-        &self,
-        request: ExistingProfileSetupRequest,
-        error: BrowserRefusal,
-    ) -> BrowserRefusal {
-        let Ok(pid) = u32::try_from(request.pid) else {
-            return error;
-        };
-        tokio::task::spawn_blocking(move || {
-            crate::browser_setup_ui::abort_pending(pid, request.window_id, error)
-        })
-        .await
-        .unwrap_or_else(|join_error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not roll back exact browser setup: {join_error}"),
+            setup::disable_and_dismiss(
+                || crate::browser_consent_ui::dismiss(pid, window_id),
+                || crate::browser_setup_ui::disable(pid, window_id, descriptor),
             )
-        })
+        })?
     }
 
     async fn dismiss_abandoned_existing_profile_consent(
@@ -1597,17 +1093,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         pid: i64,
         window_id: u64,
     ) -> Result<bool, BrowserRefusal> {
-        let Ok(pid) = u32::try_from(pid) else {
-            return Ok(false);
-        };
-        tokio::task::spawn_blocking(move || crate::browser_consent_ui::dismiss(pid, window_id))
-            .await
-            .unwrap_or_else(|join_error| {
-                Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    format!("could not close the abandoned browser consent prompt: {join_error}"),
-                ))
-            })
+        setup::dismiss_abandoned(pid, window_id, crate::browser_consent_ui::dismiss).await
     }
 
     async fn handle_existing_profile_consent(
@@ -1618,45 +1104,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
     }
 
     async fn process_fingerprint(&self, pid: i64) -> Result<ProcessFingerprint, BrowserRefusal> {
-        let (start_time, executable) = tokio::task::spawn_blocking(move || process_identity(pid))
-            .await
-            .map_err(|error| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    format!("process fingerprint task failed: {error}"),
-                )
-            })??;
-        Ok(ProcessFingerprint {
-            pid,
-            start_time: Some(start_time),
-            executable,
-        })
-    }
-
-    async fn prepare_endpoint(
-        &self,
-        request: PrepareRequest,
-    ) -> Result<PrepareOutcome, BrowserRefusal> {
-        let Some(pid) = request.pid else {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRequiresSetup,
-                "pid-free isolated launch is handled by shared core",
-            ));
-        };
-        if let Some(endpoint) = self.discover_owned_endpoint(pid).await? {
-            return Ok(PrepareOutcome {
-                action: PrepareAction::AlreadyPrepared,
-                prepared_pid: Some(endpoint.ownership.owner_pid),
-                endpoint: Some(endpoint),
-                message: "An owned loopback DevTools endpoint is already available.".to_owned(),
-                side_effects: Default::default(),
-                attachment: None,
-            });
-        }
-        Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRequiresSetup,
-            "No owned endpoint is available. Acting setup is handled by shared core only for a verified driver-owned isolated profile.",
-        ))
+        profile::fingerprint(pid, move || process_identity(pid)).await
     }
 }
 

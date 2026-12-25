@@ -2,8 +2,8 @@
 
 Raw `apt-get install` on a hosted runner hangs for the whole job timeout when
 the Ubuntu mirror serves packages slowly, with no message saying why. The
-apt-install action caches the .debs, caps each attempt at 5 minutes, retries
-3 times and prints why it failed. Use it instead of raw apt-get.
+apt-install action caches the .debs, bounds network and unpack steps
+separately and recovers interrupted installs. Use it instead of raw apt-get.
 
 A file may keep raw apt only if it is listed in ALLOWED with the reason. The
 count is a ceiling: lowering it is welcome, raising it needs a real reason.
@@ -116,7 +116,7 @@ class AptPolicy(unittest.TestCase):
                 bad.append(f"{rel}: {n} raw apt install line(s), {allowed} allowed")
         self.assertFalse(
             bad,
-            "Use ./.github/actions/apt-install (cached, 5 minute attempts, 3 retries, "
+            "Use ./.github/actions/apt-install (cached, bounded downloads, 3 attempts, "
             "clear error) instead of raw apt-get install, or add an ALLOWED entry "
             "with the reason:\n" + "\n".join(bad),
         )

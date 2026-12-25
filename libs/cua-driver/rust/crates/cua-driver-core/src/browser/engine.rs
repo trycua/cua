@@ -50,7 +50,7 @@ pub struct BrowserEngine {
     pub(crate) protected_resource_ownership: Arc<crate::consent::ProtectedResourceOwnershipStore>,
     mutation_gates: KeyedGates<(ProcessFingerprint, String)>,
     reconnect_gates: ReconnectGates,
-    session_end_hook: Mutex<Option<crate::session::SessionEndHookRegistration>>,
+    session_end_hook: Mutex<Option<crate::session::HookRegistration>>,
     weak_self: Weak<Self>,
 }
 
@@ -153,7 +153,7 @@ pub(super) fn unsupported_engine_refusal(
             "engine_route_unavailable",
         ),
     };
-    BrowserRefusal::new(BrowserRefusalCode::BrowserRouteUnavailable, message).with_detail(json!({
+    BrowserRefusal::route_unavailable(message).with_detail(json!({
         "operation": operation,
         "engine_family": classification.engine,
         "product": classification.product_kind,
@@ -749,7 +749,11 @@ impl BrowserEngine {
             }
             let reproved = match self
                 .platform
-                .reprove_existing_profile_endpoint(pid, &grant.endpoint_ws_url)
+                .reprove_existing_profile_endpoint(
+                    pid,
+                    grant.browser_product,
+                    &grant.endpoint_ws_url,
+                )
                 .await
             {
                 Ok(Some(endpoint)) if endpoint.ownership.owner_pid == pid => Ok(endpoint),
@@ -942,11 +946,12 @@ impl BrowserEngine {
     async fn existing_profile_endpoint(
         &self,
         pid: i64,
+        product: super::BrowserProduct,
         expected_ws_url: &str,
     ) -> Result<OwnedEndpoint, BrowserRefusal> {
         let endpoint = self
             .platform
-            .reprove_existing_profile_endpoint(pid, expected_ws_url)
+            .reprove_existing_profile_endpoint(pid, product, expected_ws_url)
             .await?
             .ok_or_else(|| {
                 refuse(
@@ -972,7 +977,7 @@ impl BrowserEngine {
         grant: &ExistingProfileGrant,
     ) -> Result<OwnedEndpoint, BrowserRefusal> {
         match self
-            .existing_profile_endpoint(grant.pid, &grant.endpoint_ws_url)
+            .existing_profile_endpoint(grant.pid, grant.browser_product, &grant.endpoint_ws_url)
             .await
         {
             Err(refusal) if endpoint_lost(&refusal) => Err(self

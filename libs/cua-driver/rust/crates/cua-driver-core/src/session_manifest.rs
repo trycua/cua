@@ -41,6 +41,8 @@ pub struct SessionManifest {
     ask: HashSet<String>,
     existing_profiles: HashSet<(i64, u64)>,
     existing_profile_kind: bool,
+    isolated_new_kind: bool,
+    isolated_named_kind: bool,
     browser_origins: HashSet<String>,
     applications: Vec<ApplicationGrant>,
     desktop_applications: HashSet<i64>,
@@ -129,29 +131,74 @@ impl SessionManifest {
     /// An allow-list entry for a tool never implies access to an undeclared
     /// browser process, native window, or origin.
     pub fn authorize_call(&self, tool: &str, args: &serde_json::Value) -> Result<(), String> {
+        self.authorize_call_with_internal_view(tool, args, false)
+    }
+
+    /// Like [`Self::authorize_call`], except `allow_internal_browser_view` may
+    /// only be set by the trusted in-process Rust entry point (never from wire
+    /// arguments) to permit packed `browser`'s pinned read-only `view.js`
+    /// snapshot. Downstream `browser_bound_input` and `BrowserEngine::authorize_origin`
+    /// checks still confine the live tab to `resources.browser.origins`.
+    pub(crate) fn authorize_call_with_internal_view(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+        allow_internal_browser_view: bool,
+    ) -> Result<(), String> {
         match tool {
-            "browser_prepare"
+            "browser_prepare" => {
                 if args
                     .pointer("/strategy/kind")
                     .and_then(serde_json::Value::as_str)
-                    == Some("existing_profile") =>
-            {
-                let pid = args
-                    .get("pid")
-                    .and_then(serde_json::Value::as_i64)
-                    .ok_or_else(|| "bounded existing-profile access requires pid".to_owned())?;
-                let window_id = args
-                    .get("window_id")
-                    .and_then(serde_json::Value::as_u64)
-                    .ok_or_else(|| {
-                        "bounded existing-profile access requires window_id".to_owned()
-                    })?;
-                if !self.existing_profile_kind
-                    && !self.existing_profiles.contains(&(pid, window_id))
+                    == Some("existing_profile")
                 {
-                    return Err(format!(
-                        "browser pid {pid} window {window_id} is outside the capability manifest"
-                    ));
+                    let pid = args
+                        .get("pid")
+                        .and_then(serde_json::Value::as_i64)
+                        .ok_or_else(|| "bounded existing-profile access requires pid".to_owned())?;
+                    let window_id = args
+                        .get("window_id")
+                        .and_then(serde_json::Value::as_u64)
+                        .ok_or_else(|| {
+                            "bounded existing-profile access requires window_id".to_owned()
+                        })?;
+                    if !self.existing_profile_kind
+                        && !self.existing_profiles.contains(&(pid, window_id))
+                    {
+                        return Err(format!(
+                            "browser pid {pid} window {window_id} is outside the capability manifest"
+                        ));
+                    }
+                }
+                let allow_launch = args
+                    .get("allow_launch")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
+                let profile = args.get("profile").filter(|value| !value.is_null());
+                if allow_launch || profile.is_some() {
+                    let mode = match profile {
+                        Some(profile) => profile
+                            .get("mode")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or_else(|| {
+                                "bounded isolated browser access requires profile.mode".to_owned()
+                            })?,
+                        None => "isolated_new",
+                    };
+                    let allowed = match mode {
+                        "isolated_new" => self.isolated_new_kind,
+                        "isolated_named" => self.isolated_named_kind,
+                        other => {
+                            return Err(format!(
+                                "browser profile mode '{other}' is outside the capability manifest"
+                            ));
+                        }
+                    };
+                    if !allowed {
+                        return Err(format!(
+                            "isolated browser profile mode '{mode}' is outside the capability manifest"
+                        ));
+                    }
                 }
             }
             "browser_cdp" if args["method"] == "Page.navigate" => {
@@ -162,6 +209,8 @@ impl SessionManifest {
                 self.authorize_browser_url(url)?;
             }
             // An origin ceiling cannot bound arbitrary page code or a history entry.
+            // Only the trusted, pinned read-only `view.js` snapshot may pass here;
+            // external callers and arbitrary expressions remain rejected.
             "browser_cdp"
                 if matches!(
                     args["method"].as_str(),
@@ -172,10 +221,15 @@ impl SessionManifest {
                     )
                 ) =>
             {
-                return Err(
-                    "the capability manifest cannot restrict this method to an approved origin"
-                        .into(),
-                )
+                let trusted_view = allow_internal_browser_view
+                    && args["method"] == "Runtime.evaluate"
+                    && crate::browser::is_internal_view_params(&args["params"]);
+                if !trusted_view {
+                    return Err(
+                        "the capability manifest cannot restrict this method to an approved origin"
+                            .into(),
+                    );
+                }
             }
             "launch_app" => self.authorize_launch(args)?,
             _ => {}
@@ -971,13 +1025,20 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
             );
         }
         let mut existing_profile_kind = false;
+        let mut isolated_new_kind = false;
+        let mut isolated_named_kind = false;
         for profile in raw_browser_profiles {
             match profile.kind.trim() {
-                "isolated" | "isolated_new" => {}
+                "isolated" => {
+                    isolated_new_kind = true;
+                    isolated_named_kind = true;
+                }
+                "isolated_new" => isolated_new_kind = true,
+                "isolated_named" => isolated_named_kind = true,
                 "existing_profile" => existing_profile_kind = true,
                 other => {
                     return Err(format!(
-                        "unsupported browser profile kind '{other}'; expected isolated or existing_profile"
+                        "unsupported browser profile kind '{other}'; expected isolated, isolated_new, isolated_named, or existing_profile"
                     ))
                 }
             }
@@ -1104,6 +1165,8 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
             ask,
             existing_profiles,
             existing_profile_kind,
+            isolated_new_kind,
+            isolated_named_kind,
             browser_origins,
             applications,
             desktop_applications,
@@ -1908,6 +1971,39 @@ allow:
                 &serde_json::json!({"method":"Runtime.evaluate"})
             )
             .is_err());
+        // Even an exact pinned view.js payload is rejected on the public path.
+        let view_call = serde_json::json!({
+            "method": "Runtime.evaluate",
+            "params": crate::browser::view_params(Some("Save")),
+            "_internal_browser_view": true,
+        });
+        assert!(manifest.authorize_call("browser_cdp", &view_call).is_err());
+        // Only the trusted internal view path admits the pinned read-only script.
+        manifest
+            .authorize_call_with_internal_view("browser_cdp", &view_call, true)
+            .unwrap();
+        // Even with the trusted flag, arbitrary JS and other methods stay blocked.
+        for blocked in [
+            serde_json::json!({
+                "method": "Runtime.evaluate",
+                "params": {"expression": "document.cookie", "returnByValue": true}
+            }),
+            serde_json::json!({
+                "method": "Runtime.callFunctionOn",
+                "params": {"functionDeclaration": "() => 1"}
+            }),
+            serde_json::json!({
+                "method": "Page.navigateToHistoryEntry",
+                "params": {"entryId": 1}
+            }),
+        ] {
+            assert!(
+                manifest
+                    .authorize_call_with_internal_view("browser_cdp", &blocked, true)
+                    .is_err(),
+                "{blocked}"
+            );
+        }
         manifest
             .authorize_browser_url("https://app.example.com/work?q=1")
             .unwrap();
@@ -2665,6 +2761,162 @@ resources:
                 "{adapter}/{kind}: different image"
             );
         }
+    }
+
+    #[cfg(feature = "yaml")]
+    #[test]
+    fn browser_profiles_gate_isolated_launches_by_mode() {
+        let with_profiles = |browser_yaml: &str| {
+            manifest(&format!(
+                r#"
+version: 3
+expires_after: 1h
+idle_timeout: 5m
+resources:
+  browser:
+{browser_yaml}
+allow:
+  tools: [browser_prepare]
+"#
+            ))
+            .unwrap()
+        };
+        let default_launch = serde_json::json!({"allow_launch": true});
+        let isolated_new =
+            serde_json::json!({"allow_launch": true, "profile": {"mode": "isolated_new"}});
+        let isolated_new_no_flag = serde_json::json!({"profile": {"mode": "isolated_new"}});
+        let isolated_named = serde_json::json!({
+            "allow_launch": true,
+            "profile": {"mode": "isolated_named", "name": "work"}
+        });
+        let isolated_named_no_flag =
+            serde_json::json!({"profile": {"mode": "isolated_named", "name": "work"}});
+        let existing = serde_json::json!({
+            "pid": 42,
+            "window_id": 7,
+            "strategy": {"kind": "existing_profile"}
+        });
+        let existing_with_nulls = serde_json::json!({
+            "pid": 42,
+            "window_id": 7,
+            "allow_launch": false,
+            "profile": null,
+            "strategy": {"kind": "existing_profile"}
+        });
+        let existing_plus_launch = serde_json::json!({
+            "pid": 42,
+            "window_id": 7,
+            "allow_launch": true,
+            "strategy": {"kind": "existing_profile"}
+        });
+        let probe_existing = serde_json::json!({"pid": 42});
+
+        // Existing profiles only (both exact window and kind) deny all isolated modes.
+        for block in [
+            "    existing_profiles: [{pid: 42, window_id: 7}]",
+            "    profiles:\n      - kind: existing_profile",
+        ] {
+            let loaded = with_profiles(block);
+            loaded.authorize_call("browser_prepare", &existing).unwrap();
+            loaded
+                .authorize_call("browser_prepare", &existing_with_nulls)
+                .unwrap();
+            loaded
+                .authorize_call("browser_prepare", &probe_existing)
+                .unwrap();
+            for denied in [
+                &default_launch,
+                &isolated_new,
+                &isolated_new_no_flag,
+                &isolated_named,
+                &isolated_named_no_flag,
+                &existing_plus_launch,
+            ] {
+                let err = loaded
+                    .authorize_call("browser_prepare", denied)
+                    .unwrap_err();
+                assert!(
+                    err.contains("outside the capability manifest"),
+                    "{block} / {denied}: {err}"
+                );
+            }
+        }
+
+        // `isolated_new` permits default + `isolated_new`, denies `isolated_named`.
+        let new_only = with_profiles("    profiles:\n      - kind: isolated_new");
+        new_only
+            .authorize_call("browser_prepare", &default_launch)
+            .unwrap();
+        new_only
+            .authorize_call("browser_prepare", &isolated_new)
+            .unwrap();
+        new_only
+            .authorize_call("browser_prepare", &isolated_new_no_flag)
+            .unwrap();
+        assert!(new_only
+            .authorize_call("browser_prepare", &isolated_named)
+            .is_err());
+        assert!(new_only
+            .authorize_call("browser_prepare", &isolated_named_no_flag)
+            .is_err());
+        assert!(new_only
+            .authorize_call("browser_prepare", &existing)
+            .is_err());
+
+        // `isolated_named` permits `isolated_named`, denies default + `isolated_new`.
+        let named_only = with_profiles("    profiles:\n      - kind: isolated_named");
+        named_only
+            .authorize_call("browser_prepare", &isolated_named)
+            .unwrap();
+        named_only
+            .authorize_call("browser_prepare", &isolated_named_no_flag)
+            .unwrap();
+        assert!(named_only
+            .authorize_call("browser_prepare", &default_launch)
+            .is_err());
+        assert!(named_only
+            .authorize_call("browser_prepare", &isolated_new)
+            .is_err());
+        assert!(named_only
+            .authorize_call("browser_prepare", &existing)
+            .is_err());
+
+        // `isolated` permits both `isolated_new` and `isolated_named`, still denies `existing_profile`.
+        let both = with_profiles("    profiles:\n      - kind: isolated");
+        both.authorize_call("browser_prepare", &default_launch)
+            .unwrap();
+        both.authorize_call("browser_prepare", &isolated_new)
+            .unwrap();
+        both.authorize_call("browser_prepare", &isolated_named)
+            .unwrap();
+        assert!(both.authorize_call("browser_prepare", &existing).is_err());
+
+        // Malformed or unknown profile modes fail closed even when `isolated` is granted.
+        for bad in [
+            serde_json::json!({"allow_launch": true, "profile": {}}),
+            serde_json::json!({"profile": "isolated_new"}),
+            serde_json::json!({"allow_launch": true, "profile": {"mode": "unknown"}}),
+        ] {
+            assert!(
+                both.authorize_call("browser_prepare", &bad).is_err(),
+                "{bad}"
+            );
+        }
+
+        // Unknown manifest profile kind is rejected at load time.
+        let err = manifest(
+            r#"
+version: 3
+resources:
+  browser:
+    profiles:
+      - kind: bogus
+allow:
+  tools: [browser_prepare]
+"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("unsupported browser profile kind"), "{err}");
     }
 
     #[test]

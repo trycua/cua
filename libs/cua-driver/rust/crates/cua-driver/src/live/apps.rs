@@ -228,9 +228,15 @@ impl Live {
                 spaces = " other_space apps have windows only on another Space. Select one to use it there; its picture can be out of date.";
             }
             if let Some(access) = browser {
-                if let Some(class) = os::browser(pid).await {
-                    row["browser"] = self.browser_hint(access, &class, pid, front, &app.front.1);
-                    hint = " Use browser for cdp=attached. For endpoint_required the app must already expose CDP. Otherwise use computer.";
+                if let Some((class, profile)) = os::browser_info(pid).await {
+                    row["browser"] = self
+                        .browser_hint(access, &class, profile.as_deref(), pid, front, &app.front.1)
+                        .await;
+                    hint = if access.can_launch_isolated() {
+                        " Use browser for cdp=attached or endpoint=open. For endpoint_required the app must already expose CDP. Use browser({\"profile\":\"isolated\"}) for a fresh browser, or otherwise use computer."
+                    } else {
+                        " Use browser for cdp=attached. For endpoint_required the app must already expose CDP. Otherwise use computer."
+                    };
                 }
             }
             visible.push(row);

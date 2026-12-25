@@ -373,6 +373,22 @@ impl DriverRuntime {
         .await
     }
 
+    pub(crate) async fn invoke_browser_view_from_trusted_adapter(
+        &self,
+        mut args: Value,
+    ) -> Option<CoreToolResult> {
+        let evidence =
+            cua_driver_core::tool::TrustedInvocationEvidence::extract_from_adapter_args(&mut args)
+                .with_internal_browser_view();
+        self.invoke_with_context_and_evidence(
+            "browser_cdp",
+            args,
+            self.compatibility_context.clone(),
+            evidence,
+        )
+        .await
+    }
+
     async fn invoke_with_context(
         &self,
         name: &str,

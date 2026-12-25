@@ -191,7 +191,10 @@ impl BrowserPrepareTool {
                 user's, and ends with the session (see lifecycle in the result). With pid, the \
                 copy uses that process's executable; without it, an installed Chrome, Edge, Brave \
                 or Chromium. An app that already offers a DevTools endpoint is reported as \
-                prepared with no side effects."
+                prepared with no side effects. When a window is already ready and uniquely bound \
+                (and get_browser_state is permitted), the result also includes target_id, \
+                window_id, and tabs so you can call browser_cdp directly without an extra \
+                get_browser_state call."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -321,13 +324,23 @@ impl Tool for BrowserPrepareTool {
             Err(PrepareError::Refusal(refusal)) => return refusal.to_tool_result(),
         };
         let launched = prepared.action == PrepareAction::LaunchedIsolatedBrowser;
-        let message = match prepared.action {
-            PrepareAction::AlreadyPrepared => "The app's DevTools endpoint is connected.",
-            PrepareAction::LaunchedIsolatedBrowser => {
+        let bound = prepared.target.is_some();
+        let message = match (prepared.action, bound) {
+            (PrepareAction::AlreadyPrepared, true) => {
+                "The app's DevTools endpoint is connected and bound. Use target_id and tabs with browser_cdp."
+            }
+            (PrepareAction::AlreadyPrepared, false) => "The app's DevTools endpoint is connected.",
+            (PrepareAction::LaunchedIsolatedBrowser, true) => {
+                "Launched a separate browser on a driver-owned profile and bound its window. Use target_id and tabs with browser_cdp."
+            }
+            (PrepareAction::LaunchedIsolatedBrowser, false) => {
                 "Launched a separate browser on a driver-owned profile. Find its window with \
                  list_windows, then bind it with get_browser_state."
             }
-            PrepareAction::AttachedExistingProfile => {
+            (PrepareAction::AttachedExistingProfile, true) => {
+                "Attached to the running browser and bound its window. Use target_id and tabs with browser_cdp."
+            }
+            (PrepareAction::AttachedExistingProfile, false) => {
                 "Attached to the running browser. Bind its window with get_browser_state."
             }
         };
@@ -342,6 +355,11 @@ impl Tool for BrowserPrepareTool {
                 "created_profile": prepared.created_profile,
             },
         });
+        if let Some(target) = prepared.target {
+            result["window_id"] = json!(target.window_id);
+            result["target_id"] = json!(target.id);
+            result["tabs"] = json!(target.tabs);
+        }
         if launched {
             let owner = caller.transport.as_deref().unwrap_or(&caller.session);
             let ttl = crate::session::DEFAULT_SESSION_IDLE_TTL;
@@ -401,6 +419,16 @@ impl BrowserCdpTool {
     }
 }
 
+/// Whether `raw` is an allowed navigation URL (`http://` or `https://` with a
+/// host, or `about:blank`, with no leading/trailing whitespace or control chars).
+pub fn is_valid_navigation_url(raw: &str) -> bool {
+    if raw != raw.trim() || raw.chars().any(char::is_control) {
+        return false;
+    }
+    let web = |url: url::Url| matches!(url.scheme(), "http" | "https") && url.has_host();
+    raw == "about:blank" || (raw.contains("://") && url::Url::parse(raw).is_ok_and(web))
+}
+
 fn validate_command(method: &str, params: &Value) -> Result<(), String> {
     if !CdpMethodPolicy::allows(method) {
         return Err(format!(
@@ -429,8 +457,7 @@ fn validate_command(method: &str, params: &Value) -> Result<(), String> {
             let raw = params["url"]
                 .as_str()
                 .ok_or("Page.navigate requires params.url")?;
-            let web = |url: url::Url| matches!(url.scheme(), "http" | "https") && url.has_host();
-            if raw == "about:blank" || raw.contains("://") && url::Url::parse(raw).is_ok_and(web) {
+            if is_valid_navigation_url(raw) {
                 Ok(())
             } else {
                 Err(

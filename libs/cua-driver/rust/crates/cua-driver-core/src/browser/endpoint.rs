@@ -100,6 +100,20 @@ fn profile_argument(args: &[String]) -> Option<PathBuf> {
     }
 }
 
+/// The profile directory `process` uses, from `--user-data-dir` if passed or
+/// the platform's default profile directory for a standalone consumer browser.
+/// Performs no filesystem I/O.
+pub fn profile_directory(
+    platform: &dyn BrowserPlatform,
+    process: &BrowserProcess,
+) -> Option<PathBuf> {
+    let class = &process.classification;
+    profile_argument(&process.args).or_else(|| {
+        (class.process_role == BrowserProcessRole::StandaloneConsumer)
+            .then(|| platform.default_profile(class.product_kind))?
+    })
+}
+
 /// Whether `process` offers a browser endpoint.
 pub(super) enum Endpoint {
     Open(String),
@@ -117,11 +131,7 @@ pub(super) async fn discover(
     process: &BrowserProcess,
 ) -> Endpoint {
     let ports = platform.listening_ports(pid).await;
-    let class = &process.classification;
-    let profile = profile_argument(&process.args).or_else(|| {
-        (class.process_role == BrowserProcessRole::StandaloneConsumer)
-            .then(|| platform.default_profile(class.product_kind))?
-    });
+    let profile = profile_directory(platform, process);
     // A browser whose endpoint a person turned on in its settings answers no
     // HTTP discovery, so its profile is the only place that names the URL.
     if let Some((port, url)) = profile.as_deref().and_then(active_port) {

@@ -5,11 +5,10 @@
 
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::{browser::view_params, image_utils::CapturedImage};
 use std::collections::HashSet;
 
 const OUTPUT_LIMIT: usize = 8_000;
-const VIEW: &str = include_str!("view.js");
 
 pub(super) struct LastView {
     tab: String,
@@ -133,6 +132,15 @@ impl Host<'_> {
         Ok(data)
     }
 
+    async fn internal_view_receipt(&self, query: Option<&str>) -> Result<Value> {
+        let mut args = self.binding()?.args()?;
+        args["method"] = json!("Runtime.evaluate");
+        args["params"] = view_params(query);
+        args["delivery_mode"] = json!(self.delivery());
+        let (data, _) = self.internal_view_call(args).await?;
+        Ok(data)
+    }
+
     fn tab_header(&self) -> Result<String> {
         let binding = self.binding()?;
         let mut parts = vec![format!("*{}", binding.tab_id)];
@@ -159,20 +167,7 @@ impl Host<'_> {
         let mut header = self.tab_header()?;
         let binding = self.binding()?;
         let tab = binding.tab()?;
-        let expression = format!(
-            "{VIEW}({})",
-            serde_json::to_string(query.unwrap_or_default())?
-        );
-        let eval = timeout(
-            Duration::from_secs(5),
-            self.cdp_receipt(
-                "Runtime.evaluate",
-                json!({
-                    "expression":expression, "returnByValue":true, "timeout":1500
-                }),
-            ),
-        )
-        .await;
+        let eval = timeout(Duration::from_secs(5), self.internal_view_receipt(query)).await;
         let receipt = match &eval {
             Ok(Ok(r)) => r,
             _ => &Value::Null,
@@ -204,6 +199,9 @@ impl Host<'_> {
         if let Ok(Err(error)) = &eval {
             if error_code(error) == Some("browser_action_unavailable") {
                 return Ok(format!("{header}\n{error}"));
+            }
+            if is_observe_blocking_error(error) {
+                bail!("{header} {error}");
             }
         }
         let mut lines = Vec::new();
@@ -301,9 +299,46 @@ impl Host<'_> {
     }
 }
 
+fn is_observe_blocking_error(error: &anyhow::Error) -> bool {
+    match error_code(error) {
+        Some(code) if code.starts_with("authorization_") => true,
+        Some(
+            "bounded_resource_outside_manifest"
+            | "browser_origin_outside_scope"
+            | "permission_denied",
+        ) => true,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observe_treats_authorization_refusals_as_blocking() {
+        for code in [
+            "authorization_required",
+            "authorization_declined",
+            "authorization_canceled",
+            "authorization_expired",
+            "bounded_resource_outside_manifest",
+            "browser_origin_outside_scope",
+            "permission_denied",
+        ] {
+            assert!(
+                is_observe_blocking_error(&binding::refusal(code, "blocked")),
+                "{code}"
+            );
+        }
+        for code in ["browser_action_unavailable", "command_failed"] {
+            assert!(
+                !is_observe_blocking_error(&binding::refusal(code, "non-blocking")),
+                "{code}"
+            );
+        }
+        assert!(!is_observe_blocking_error(&anyhow::anyhow!("plain")));
+    }
 
     fn view(tab: &str, url: &str, lines: &[&str]) -> LastView {
         LastView {

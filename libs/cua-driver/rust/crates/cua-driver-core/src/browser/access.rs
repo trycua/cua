@@ -56,11 +56,34 @@ impl Access {
         self.context.mode() == PermissionMode::Standard && !self.grant
     }
 
+    /// Whether policy and any active capability manifest permit launching a
+    /// driver-owned isolated browser and using it via packed `browser`.
+    pub fn can_launch_isolated(&self) -> bool {
+        self.prepare
+            && self.context.capability_manifest().is_none_or(|m| {
+                m.decision("browser_cdp") == ManifestDecision::Allow
+                    && m.decision("get_browser_state") == ManifestDecision::Allow
+            })
+            && authorize_tool_call_with_context(
+                "browser_prepare",
+                &json!({"allow_launch": true, "profile": {"mode": "isolated_new"}}),
+                &self.context,
+            )
+            .is_ok()
+    }
+
+    /// Whether an active capability manifest denies touching `path`.
+    pub fn path_denied(&self, path: &std::path::Path) -> bool {
+        self.context
+            .capability_manifest()
+            .is_some_and(|m| m.path_touches_denied(path))
+    }
+
     pub fn instructions(&self) -> &'static str {
         if self.prepare && self.needs_grant() {
-            "Select a PID with apps, then use computer. For browser.cdp=grant_required, the host must start the driver with --grant existing-profile to enable browser attachment."
+            "Select a PID with apps, then use computer. For browser.cdp=grant_required, the host must start the driver with --grant existing-profile to enable browser attachment, or pass profile:\"isolated\" to browser to launch a fresh isolated browser."
         } else {
-            "Check apps first. Use browser for browser.cdp=attached or endpoint_required. If browser reports that remote debugging is off, select a PID with apps, then use computer."
+            "Check apps first. Use browser for browser.cdp=attached or endpoint_required, or pass profile:\"isolated\" for a fresh isolated browser. If browser reports that remote debugging is off, select a PID with apps, then use computer."
         }
     }
 
@@ -185,6 +208,7 @@ mod tests {
             access.status(&class(identity), json!({"pid":42,"window_id":7}), false)
         };
         assert_eq!(status(&access, "/opt/google/chrome"), "grant_required");
+        assert!(access.can_launch_isolated());
         assert_eq!(status(&access, "/opt/electron"), "endpoint_required");
         access.grant = true;
         assert_eq!(status(&access, "/opt/google/chrome"), "endpoint_required");
@@ -194,6 +218,7 @@ mod tests {
             "unavailable"
         );
         access.prepare = false;
+        assert!(!access.can_launch_isolated());
         assert_eq!(status(&access, "/opt/google/chrome"), "unavailable");
     }
 
@@ -283,6 +308,60 @@ resources:
         assert!(packed_advice(&denied["refusal"])
             .unwrap()
             .contains("computer"));
+    }
+
+    #[test]
+    fn can_launch_isolated_reflects_manifest_browser_profiles() {
+        use PermissionMode::{Bounded, Standard, Unrestricted};
+        let ceiling = SessionModeCeiling::for_trusted_sessions(
+            [Standard, Bounded, Unrestricted],
+            true,
+            Duration::from_secs(3600),
+            Duration::from_secs(300),
+        )
+        .unwrap();
+        let registry = SessionAuthorizationRegistry::with_ceiling(ceiling);
+
+        for (browser_yaml, expected) in [
+            ("    existing_profiles: [{pid: 42, window_id: 7}]", false),
+            ("    profiles:\n      - kind: existing_profile", false),
+            ("    profiles:\n      - kind: isolated_named", false),
+            ("    profiles:\n      - kind: isolated_new", true),
+            ("    profiles:\n      - kind: isolated", true),
+        ] {
+            let file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+            std::fs::write(
+                file.path(),
+                format!(
+                    r#"
+version: 3
+expires_after: 1h
+idle_timeout: 5m
+allow:
+  tools: [get_browser_state, browser_prepare, browser_cdp]
+resources:
+  browser:
+{browser_yaml}
+"#
+                ),
+            )
+            .unwrap();
+            let manifest = Arc::new(load_manifest(file.path()).unwrap());
+            for mode in [Standard, Bounded, Unrestricted] {
+                let access = Access {
+                    context: registry
+                        .compatibility_context(mode, Some(manifest.clone()))
+                        .unwrap(),
+                    prepare: true,
+                    grant: false,
+                };
+                assert_eq!(
+                    access.can_launch_isolated(),
+                    expected,
+                    "mode={mode:?} browser={browser_yaml}"
+                );
+            }
+        }
     }
 
     #[test]

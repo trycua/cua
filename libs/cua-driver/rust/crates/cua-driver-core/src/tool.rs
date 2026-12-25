@@ -1215,6 +1215,11 @@ pub struct TrustedInvocationEvidence {
     /// [`ToolRegistry::invoke_with_native_window_pixels`]). Never read from
     /// arguments: only that in-process entry point sets it.
     native_window_pixels: bool,
+    /// The call is packed `browser`'s internal pinned read-only `view.js`
+    /// snapshot. Never read from arguments: only the trusted in-process Rust
+    /// adapter entry point sets it, and `SessionManifest` still verifies the
+    /// exact pinned script, read-only flags, and live tab origin.
+    internal_browser_view: bool,
 }
 
 impl TrustedInvocationEvidence {
@@ -1240,6 +1245,14 @@ impl TrustedInvocationEvidence {
         }
         crate::tool_args::sanitize_reserved_args(args);
         evidence
+    }
+
+    /// Mark trusted in-process evidence for packed `browser`'s pinned read-only
+    /// `view.js` snapshot. Never exposed on the wire or read from arguments.
+    #[doc(hidden)]
+    pub fn with_internal_browser_view(mut self) -> Self {
+        self.internal_browser_view = true;
+        self
     }
 
     /// Record the call's input origin for the cursor key it resolves to
@@ -1916,8 +1929,10 @@ impl ToolRegistry {
             let mut evidence = DISPATCH_TRUSTED_INVOCATION_EVIDENCE
                 .try_with(Clone::clone)
                 .unwrap_or_default();
-            // Only the outermost in-process call vouches for its pixels.
+            // Only the outermost in-process call vouches for its pixels or
+            // internal browser view snapshot.
             evidence.native_window_pixels = native_window_pixels;
+            evidence.internal_browser_view = false;
             crate::tool_args::sanitize_reserved_args(&mut args);
             if let Some(bound_session) = context.public_session() {
                 let Some(arguments) = args.as_object_mut() else {
@@ -2201,9 +2216,12 @@ impl ToolRegistry {
         // Transports may still reject earlier for defense in depth, but those
         // checks must remain side-effect free. Active consent/grant adapters
         // run only downstream of this boundary so a call cannot prompt twice.
-        if let Err(error) =
-            crate::authorization::authorize_tool_call_with_context(name, &args, context)
-        {
+        if let Err(error) = crate::authorization::authorize_tool_call_with_context_and_internal_view(
+            name,
+            &args,
+            context,
+            evidence.internal_browser_view,
+        ) {
             return permission_denied_result(error.to_string());
         }
 

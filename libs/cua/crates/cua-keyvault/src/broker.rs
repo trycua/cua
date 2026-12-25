@@ -3576,12 +3576,21 @@ impl Broker {
             }
             Ok(())
         })?;
-        for i in &req.items {
-            let mut e = ev("teleport.deliver", caller, "allow");
-            e.item = Some(i.clone());
-            e.target = Some(req.target.clone());
-            e.detail = authority.describe();
-            Self::audit(&mut st, e);
+        let events = req
+            .items
+            .iter()
+            .map(|i| {
+                let mut e = ev("teleport.deliver", caller, "allow");
+                e.item = Some(i.clone());
+                e.target = Some(req.target.clone());
+                e.detail = authority.describe();
+                e
+            })
+            .collect();
+        if let Some(v) = st.vault.as_mut()
+            && let Err(e) = v.audit_all(events)
+        {
+            tracing::warn!(error = %e, "keyvault audit append failed");
         }
         drop(st);
         if disabled_now {

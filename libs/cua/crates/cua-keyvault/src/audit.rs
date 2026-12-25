@@ -191,33 +191,51 @@ impl AuditLog {
 
     /// Appends an event. `key` is the audit MAC key (`None` while locked).
     pub fn append(&mut self, event: AuditEvent, key: Option<&SecretKey>) -> Result<AuditEntry> {
-        let seq = self.head.seq + 1;
+        let mut entries = self.append_all(vec![event], key)?;
+        Ok(entries.pop().expect("one entry per event"))
+    }
+
+    /// [`Self::append`] for several events, in order: one write and one sync,
+    /// and none of them when one is too large.
+    pub(crate) fn append_all(
+        &mut self,
+        events: Vec<AuditEvent>,
+        key: Option<&SecretKey>,
+    ) -> Result<Vec<AuditEntry>> {
         let ts_ms = crate::now_ms();
-        let prev = self.head.hash.clone();
         let authless = key.is_none();
-        let hash = entry_hash(seq, ts_ms, &event, &prev, authless);
-        let mac = key
-            .map(|k| hex::encode(k.mac(hash.as_bytes())))
-            .unwrap_or_default();
-        let entry = AuditEntry {
-            seq,
-            ts_ms,
-            event,
-            prev,
-            authless,
-            hash: hash.clone(),
-            mac,
-        };
-        let mut line = serde_json::to_vec(&entry).expect("serializable");
-        line.push(b'\n');
-        if line.len() > MAX_LINE_BYTES {
-            return Err(Error::Invalid("audit entry too large".into()));
+        let mut head = self.head.clone();
+        let mut lines = Vec::new();
+        let mut entries = Vec::with_capacity(events.len());
+        for event in events {
+            let (seq, prev) = (head.seq + 1, head.hash);
+            let hash = entry_hash(seq, ts_ms, &event, &prev, authless);
+            let mac = key
+                .map(|k| hex::encode(k.mac(hash.as_bytes())))
+                .unwrap_or_default();
+            let entry = AuditEntry {
+                seq,
+                ts_ms,
+                event,
+                prev,
+                authless,
+                hash: hash.clone(),
+                mac,
+            };
+            let start = lines.len();
+            serde_json::to_writer(&mut lines, &entry).expect("serializable");
+            lines.push(b'\n');
+            if lines.len() - start > MAX_LINE_BYTES {
+                return Err(Error::Invalid("audit entry too large".into()));
+            }
+            head = Head { seq, hash };
+            entries.push(entry);
         }
         let mut f = OpenOptions::new().append(true).open(&self.path)?;
-        f.write_all(&line)?;
+        f.write_all(&lines)?;
         f.sync_data()?;
-        self.head = Head { seq, hash };
-        Ok(entry)
+        self.head = head;
+        Ok(entries)
     }
 
     /// Reads the most recent `limit` entries (newest last).

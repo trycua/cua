@@ -832,12 +832,22 @@ impl Vault {
     /// Appends an audit event (MAC'd when unlocked) and re-anchors the head
     /// in the sealed metadata.
     pub fn audit(&mut self, event: AuditEvent) -> Result<AuditEntry> {
+        let mut entries = self.audit_all(vec![event])?;
+        Ok(entries.pop().expect("one entry per event"))
+    }
+
+    /// [`Self::audit`] for several events. The metadata holds the whole index
+    /// and is sealed again on every save, so they share one.
+    pub(crate) fn audit_all(&mut self, events: Vec<AuditEvent>) -> Result<Vec<AuditEntry>> {
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
         let key = self.keys.as_ref().map(|k| &k.audit);
-        let entry = self.audit.append(event, key)?;
+        let entries = self.audit.append_all(events, key)?;
         if self.keys.is_some() {
             self.save_meta()?;
         }
-        Ok(entry)
+        Ok(entries)
     }
 
     /// Recent audit entries.

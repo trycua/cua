@@ -378,6 +378,7 @@ fn post_hid_key(event: &CGEvent) {
         return;
     }
     event.post(core_graphics::event::CGEventTapLocation::HID);
+    super::order::KEY_OR_WHEEL.note();
 }
 
 /// Test seam for [`post_hid_key`]: while a [`hid_sink::Capture`] is live on
@@ -729,6 +730,7 @@ pub(super) fn post_keyboard_event(pid: i32, event: &CGEvent) {
     if !crate::input::skylight::post_to_pid(pid, event.as_ptr().cast()) {
         event.post_to_pid(pid);
     }
+    super::order::KEY_OR_WHEEL.note();
 }
 
 /// Test seam for [`post_keyboard_event`]: while a [`pid_sink::Capture`] is

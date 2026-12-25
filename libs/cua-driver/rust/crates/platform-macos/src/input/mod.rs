@@ -20,6 +20,7 @@ pub mod input_source;
 pub mod interactive;
 pub mod keyboard;
 pub mod mouse;
+pub(crate) mod order;
 pub mod pointer_toolkit;
 pub mod skylight;
 pub(crate) mod source;

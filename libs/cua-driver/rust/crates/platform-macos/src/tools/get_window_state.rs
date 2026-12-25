@@ -514,6 +514,11 @@ impl super::backend::Native {
                     pid,
                     u64::from(window_id),
                 ));
+        // Read nothing before a click that was just sent has been handled. The
+        // time limits below start after this.
+        crate::input::order::FAST_CLICK
+            .passed(crate::input::order::DISTANCE)
+            .await;
         // Start the screenshot grab before the tree walk so the two overlap:
         // ScreenCaptureKit and the accessibility walk use independent system
         // services, and the read otherwise pays for them one after the other.

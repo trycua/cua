@@ -465,7 +465,7 @@ fn format_pixel_click_message(
 
 /// Roles whose click means "put the caret here" rather than "activate". AppKit
 /// advertises no `AXPress` on any of them.
-fn is_text_entry_role(role: &str) -> bool {
+pub(crate) fn is_text_entry_role(role: &str) -> bool {
     matches!(
         role,
         "AXTextField"
@@ -790,8 +790,7 @@ pub(super) struct BackgroundPixelFocus {
     wid: u32,
     prior_front: Option<i32>,
     prior_key_wid: Option<u32>,
-    /// Whether the focus-without-raise recipe succeeded.
-    pub(super) without_raise: bool,
+    pub(super) activation: crate::input::mouse::BackgroundActivation,
 }
 
 impl BackgroundPixelFocus {
@@ -814,13 +813,13 @@ impl BackgroundPixelFocus {
             prior_key_wid: prior_front
                 .filter(|prior| *prior != pid)
                 .and_then(crate::input::skylight::key_window_of_pid),
-            without_raise: crate::input::mouse::prepare_background_pixel_click(pid, wid),
+            activation: crate::input::mouse::prepare_background_pixel_click(pid, wid),
         })
         .await
         .map_err(|error| {
             ToolResult::error(format!("Background activation task failed: {error}"))
         })?;
-        if !focus.without_raise && crate::input::skylight::windowserver_connection_invalid() {
+        if !focus.activation.posted && crate::input::skylight::windowserver_connection_invalid() {
             return Err(super::windowserver_connection_refusal(pid, Some(wid)));
         }
         crate::cursor::overlay::send_command(
@@ -835,7 +834,7 @@ impl BackgroundPixelFocus {
     /// The no-raise record can make NSWorkspace report the target as active
     /// even though its window never moved in z-order. Once the input has been
     /// queued, restore the prior app if the target is still reported
-    /// frontmost. Base this on observed state, not `without_raise`: the private
+    /// frontmost. Base this on observed state, not `activation`: the private
     /// recipe can report failure after partially activating the target, and the
     /// raw input can self-activate even when that recipe is unavailable. Do not
     /// overwrite a different app here; the wildcard suppression lease handles
@@ -850,7 +849,14 @@ impl BackgroundPixelFocus {
         let Some(user) = self.prior_front else {
             return;
         };
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // A target that confirmed its activation has made whatever change the
+        // focus record causes, so the frontmost app can be read right away.
+        // The next action keeps the distance this wait gave it.
+        if self.activation.confirmed {
+            crate::input::order::FAST_CLICK.note();
+        } else {
+            std::thread::sleep(crate::input::order::SETTLE);
+        }
         let reactivated =
             background_pixel_restore_pid(self.prior_front, self.pid, apps::frontmost_pid())
                 .is_some()
@@ -871,7 +877,7 @@ impl BackgroundPixelFocus {
         // their app (AppKit sends it didBecomeActive), which Bench v2 counted
         // as a disturbance after every background pixel click.
         let key_focus = crate::input::skylight::key_focus_pid();
-        if user_focus_needs_restore(reactivated, self.without_raise, key_focus, user)
+        if user_focus_needs_restore(reactivated, self.activation.posted, key_focus, user)
             && apps::frontmost_pid() == Some(user)
         {
             crate::input::skylight::restore_focus_after_without_raise(
@@ -1446,7 +1452,7 @@ impl super::backend::Native {
             }
             _ => None,
         };
-        let focus_without_raise = focus.as_ref().is_some_and(|focus| focus.without_raise);
+        let focus_without_raise = focus.as_ref().is_some_and(|focus| focus.activation.posted);
 
         // Pulse only after the activation settle so it visually coincides
         // with the real target click rather than the private focus prelude.
@@ -1561,6 +1567,12 @@ impl super::backend::Native {
                     self.state
                         .cursor_registry
                         .update_position(&cursor_key, x, y);
+                }
+                if let Some((wid, _)) = clicked
+                    .window
+                    .filter(|_| !fg && pointer == PointerButton::Left)
+                {
+                    crate::input::order::note_click(pid, wid, clicked.screen);
                 }
                 let target = if route == PixelClickRoute::ForegroundHid {
                     format!("at screen-point ({x:.0},{y:.0}) for pid {pid}")

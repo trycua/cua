@@ -9,7 +9,7 @@ mod bring_to_front;
 mod calc_cell;
 mod capture_binding;
 mod check_permissions;
-mod click;
+pub(crate) mod click;
 mod clipboard;
 mod cursor_tools;
 pub(crate) mod desktop_pointer_guard;
@@ -511,6 +511,7 @@ fn decide_background_window_action_blocking(
         decide_background_input_under_lock, BackgroundInputDecision, ElementAncestry,
         ExactWindowTarget,
     };
+    crate::input::order::FAST_CLICK.settle();
     let target = ExactWindowTarget { pid, window_id };
     let mut source = LiveFactSource::new(pid, window_id, element_ptr);
     let (facts, decision, _) = cua_driver_core::background_retry::decide_with_retry(
@@ -647,9 +648,13 @@ pub(crate) fn key_scope(
             if let Some(lease) = activation {
                 scope.hold_activation(lease);
             }
+            crate::input::order::await_field(pid, window_id);
             Ok(Some(scope))
         }
-        _ => Ok(None),
+        _ => {
+            crate::input::order::await_field(pid, window_id);
+            Ok(None)
+        }
     }
 }
 
@@ -662,6 +667,9 @@ pub(crate) async fn acquire_key_scope(
     foreground: bool,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
     let Some(wid) = window_id.filter(|_| !foreground) else {
+        let _ =
+            tokio::task::spawn_blocking(move || crate::input::order::await_field(pid, window_id))
+                .await;
         return Ok(None);
     };
     match tokio::task::spawn_blocking(move || key_scope_or_refusal(pid, wid)).await {

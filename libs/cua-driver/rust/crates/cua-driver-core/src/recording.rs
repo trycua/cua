@@ -886,7 +886,7 @@ impl RecordingSession {
         // An in-flight start_recording that lands after its owning session ended
         // (passed the dispatch gate, then the proxy died) must not create a
         // recording owned by a dead session — a leaked ffmpeg/SCStream. The
-        // teardown sites call `fire_session_end` (which marks ENDED_SESSIONS)
+        // teardown sites call `fire_session_end` (which marks the session ended)
         // BEFORE `stop(StopBy::Owner)`, so either the mark is already set and we bail
         // here, or we win the lock first and the reaper's later stop
         // reaps what we started. Anonymous starts (owner = None: CLI one-shot) are never gated.

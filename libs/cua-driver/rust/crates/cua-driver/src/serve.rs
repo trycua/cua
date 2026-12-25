@@ -1910,7 +1910,6 @@ pub fn run_serve_cmd(
         socket_lock,
     ));
     rt.shutdown_timeout(std::time::Duration::from_secs(30));
-    cua_driver_core::session_authorization::release_configured_registry_for_shutdown();
     cua_driver_core::session::release_process_state_for_shutdown();
     if let Err(e) = result {
         eprintln!("cua-driver serve error: {e}");

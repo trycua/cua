@@ -500,7 +500,7 @@ mod tests {
     fn every_child_space_tool_has_a_reviewed_risk_classification() {
         for t in TOOLS {
             assert_ne!(
-                cua_driver_core::authorization::advertised_risk_for(t).class,
+                cua_driver_core::authorization::advertised_risk_for(t),
                 cua_driver_core::authorization::RiskClass::Unclassified,
                 "{t} would be refused as unclassified"
             );

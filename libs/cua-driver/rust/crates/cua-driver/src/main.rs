@@ -124,16 +124,16 @@ fn configure_startup_permission_mode(
             "1",
         );
     }
+    // The environment is final now. This compiles the process policy from it,
+    // so nothing may read the mode or a policy earlier.
+    cua_driver_core::authorization::configure_launch_grants(grants).map_err(anyhow::Error::msg)?;
     let mode =
         cua_driver_core::authorization::configured_permission_mode().map_err(anyhow::Error::msg)?;
     if !grants.is_empty() && mode != cua_driver_core::authorization::PermissionMode::Standard {
         anyhow::bail!("--grant is valid only in standard permission mode");
     }
-    cua_driver_core::authorization::configure_launch_grants(grants).map_err(anyhow::Error::msg)?;
     cua_driver_core::authorization::validate_startup_authorization()?;
-    if cua_driver_core::authorization::configured_permission_mode()
-        .is_ok_and(|mode| mode == cua_driver_core::authorization::PermissionMode::Unrestricted)
-    {
+    if mode == cua_driver_core::authorization::PermissionMode::Unrestricted {
         eprintln!(
             "DANGER: Cua Driver is running in unrestricted mode. Runtime approval prompts are disabled; prompt injection or unintended input may act with every capability allowed by the built-in, managed, and user policy ceilings. Use only in a disposable or fully trusted environment."
         );

@@ -13,9 +13,8 @@ use cua_driver_core::{
     protocol::ToolResult as CoreToolResult,
     recording::StopBy,
     session_authorization::{
-        AuthenticatedActionConnection, DelegatedSessionRequest, EffectiveAuthorizationContext,
-        SessionAuthorizationError, SessionAuthorizationRegistry, SessionModeCeiling,
-        TrustedHostLease,
+        DelegatedSessionRequest, EffectiveAuthorizationContext, SessionAuthorizationError,
+        SessionAuthorizationRegistry, SessionModeCeiling,
     },
     session_manifest::SessionManifest,
     tool::ToolRegistry,
@@ -108,14 +107,14 @@ impl RuntimeOptions {
 
 pub(crate) struct RuntimeSession {
     runtime: Arc<DriverRuntime>,
-    authorization_registry: Arc<SessionAuthorizationRegistry>,
-    host: TrustedHostLease,
-    connection: AuthenticatedActionConnection,
     context: Arc<EffectiveAuthorizationContext>,
-    public_session: String,
 }
 
 impl RuntimeSession {
+    fn revoke(&self) {
+        self.runtime.authorization_registry.revoke(&self.context);
+    }
+
     pub(crate) async fn invoke(&self, name: &str, mut args: Value) -> Option<CoreToolResult> {
         if let Some(refusal) = self.runtime.permissions_pending_refusal() {
             return Some(refusal);
@@ -129,17 +128,14 @@ impl RuntimeSession {
         if arguments
             .get("session")
             .and_then(Value::as_str)
-            .is_some_and(|session| session != self.public_session)
+            .is_some_and(|session| Some(session) != self.context.public_session())
         {
             return Some(permission_denied_result(
                 "public session substitution does not match the bound authorization context"
                     .to_owned(),
             ));
         }
-        arguments.insert(
-            "session".to_owned(),
-            Value::String(self.public_session.clone()),
-        );
+        arguments.insert("session".to_owned(), self.context.public_session().into());
         let result = self
             .runtime
             .invoke_with_context(name, args, self.context.clone())
@@ -149,8 +145,7 @@ impl RuntimeSession {
                 .as_ref()
                 .is_some_and(|result| result.is_error != Some(true))
         {
-            self.authorization_registry
-                .revoke_connection(&self.connection);
+            self.revoke();
         }
         result
     }
@@ -158,9 +153,7 @@ impl RuntimeSession {
 
 impl Drop for RuntimeSession {
     fn drop(&mut self) {
-        self.authorization_registry
-            .revoke_connection(&self.connection);
-        self.authorization_registry.revoke_host(&self.host);
+        self.revoke();
     }
 }
 
@@ -463,7 +456,7 @@ impl DriverRuntime {
                 unix_ms: now_unix_ms(),
                 tool_name: name.to_owned(),
                 adapter_ids: adapters.clone(),
-                risk_class: risk.class.as_str().to_owned(),
+                risk_class: risk.as_str().to_owned(),
                 public_session: public_session.clone(),
                 refusal_code,
             });
@@ -515,23 +508,9 @@ impl DriverRuntime {
         if !self.is_running() {
             return Err(SessionAuthorizationError::RuntimeUnavailable);
         }
-        let public_session = request.public_session.clone();
-        let transport_session = request.transport_session.clone();
-        let (host, connection) = self.authorization_registry.trusted_in_process_binding();
-        self.authorization_registry
-            .bind_delegated_session(&host, &connection, request)?;
-        let context = self.authorization_registry.resolve_delegated(
-            &connection,
-            &public_session,
-            &transport_session,
-        )?;
         Ok(Arc::new(RuntimeSession {
             runtime: self.clone(),
-            authorization_registry: self.authorization_registry.clone(),
-            host,
-            connection,
-            context,
-            public_session,
+            context: self.authorization_registry.delegate(request)?,
         }))
     }
 }

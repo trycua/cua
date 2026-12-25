@@ -47,7 +47,7 @@ const STORE_PER_WINDOW: usize = 8;
 const STORE_TOTAL: usize = 32;
 /// A remembered snapshot stops being a valid `since` baseline after this long.
 const STORE_TTL: Duration = Duration::from_secs(15 * 60);
-/// Largest old-rows x new-rows product the line diff will compute.
+/// Largest old-rows x new-rows product for the full LCS table.
 const DIFF_CELL_LIMIT: usize = 6_000_000;
 /// A diff larger than this share (percent) of the full markdown is not worth
 /// it: return the full read instead.
@@ -1156,10 +1156,17 @@ fn diff_markdown(old_md: &str, new_md: &str) -> Result<DiffReport, DiffError> {
     let mut report = DiffReport::default();
     let mut dels: Vec<usize> = Vec::new();
     let mut inss: Vec<usize> = Vec::new();
-    // Unchanged rows whose index moved, grouped into runs of equal delta.
+    // Unchanged rows whose index moved, grouped into runs of equal delta. A
+    // run ends at an indexed old row that did not move by that delta.
     let mut run: Option<(u64, u64, i64)> = None;
+    let shift = |o: usize, n: usize| Some(new[n].index? as i64 - old[o].index? as i64);
 
-    let flush_hunk = |dels: &mut Vec<usize>, inss: &mut Vec<usize>, report: &mut DiffReport| {
+    let flush_hunk = |dels: &mut Vec<usize>,
+                      inss: &mut Vec<usize>,
+                      run: &mut Option<(u64, u64, i64)>,
+                      report: &mut DiffReport| {
+        let delta = run.map(|(_, _, delta)| delta);
+        let mut ends_run = false;
         let mut used = vec![false; dels.len()];
         for &i in inss.iter() {
             let pair = dels
@@ -1167,8 +1174,9 @@ fn diff_markdown(old_md: &str, new_md: &str) -> Result<DiffReport, DiffError> {
                 .enumerate()
                 .find(|(d, &o)| !used[*d] && old[o].identity == new[i].identity);
             match pair {
-                Some((d, _)) => {
+                Some((d, &o)) => {
                     used[d] = true;
+                    ends_run |= old[o].index.is_some() && shift(o, i) != delta;
                     report.changed.push(new[i].clone());
                 }
                 None => report.added.push(new[i].clone()),
@@ -1176,8 +1184,12 @@ fn diff_markdown(old_md: &str, new_md: &str) -> Result<DiffReport, DiffError> {
         }
         for (d, &o) in dels.iter().enumerate() {
             if !used[d] {
+                ends_run |= old[o].index.is_some();
                 report.removed.push(old[o].clone());
             }
+        }
+        if ends_run {
+            report.reindexed.extend(run.take());
         }
         dels.clear();
         inss.clear();
@@ -1188,30 +1200,22 @@ fn diff_markdown(old_md: &str, new_md: &str) -> Result<DiffReport, DiffError> {
             Op::Del(o) => dels.push(o),
             Op::Ins(n) => inss.push(n),
             Op::Equal(o, n) => {
-                flush_hunk(&mut dels, &mut inss, &mut report);
-                if let (Some(oi), Some(ni)) = (old[o].index, new[n].index) {
-                    let delta = ni as i64 - oi as i64;
-                    match (&mut run, delta) {
-                        (Some((_, last_old, d)), delta2) if *d == delta2 && delta2 != 0 => {
-                            *last_old = oi;
-                        }
+                flush_hunk(&mut dels, &mut inss, &mut run, &mut report);
+                if let Some(oi) = old[o].index {
+                    let delta = shift(o, n);
+                    match &mut run {
+                        Some((_, last_old, d)) if Some(*d) == delta => *last_old = oi,
                         _ => {
-                            if let Some(done) = run.take() {
-                                report.reindexed.push(done);
-                            }
-                            if delta != 0 {
-                                run = Some((oi, oi, delta));
-                            }
+                            report.reindexed.extend(run.take());
+                            run = delta.filter(|&d| d != 0).map(|d| (oi, oi, d));
                         }
                     }
                 }
             }
         }
     }
-    flush_hunk(&mut dels, &mut inss, &mut report);
-    if let Some(done) = run.take() {
-        report.reindexed.push(done);
-    }
+    flush_hunk(&mut dels, &mut inss, &mut run, &mut report);
+    report.reindexed.extend(run);
     Ok(report)
 }
 
@@ -1221,38 +1225,44 @@ enum Op {
     Ins(usize),
 }
 
+fn same_row(x: &Row, y: &Row) -> bool {
+    x.key == y.key && x.indent == y.indent
+}
+
 fn diff_ops(old: &[Row], new: &[Row]) -> Result<Vec<Op>, DiffError> {
     let mut prefix = 0;
-    while prefix < old.len()
-        && prefix < new.len()
-        && old[prefix].key == new[prefix].key
-        && old[prefix].indent == new[prefix].indent
-    {
+    while prefix < old.len() && prefix < new.len() && same_row(&old[prefix], &new[prefix]) {
         prefix += 1;
     }
     let mut suffix = 0;
     while suffix < old.len() - prefix
         && suffix < new.len() - prefix
-        && old[old.len() - 1 - suffix].key == new[new.len() - 1 - suffix].key
-        && old[old.len() - 1 - suffix].indent == new[new.len() - 1 - suffix].indent
+        && same_row(&old[old.len() - 1 - suffix], &new[new.len() - 1 - suffix])
     {
         suffix += 1;
     }
     let a = &old[prefix..old.len() - suffix];
     let b = &new[prefix..new.len() - suffix];
-    let (n, m) = (a.len(), b.len());
-    if n.saturating_mul(m) > DIFF_CELL_LIMIT {
-        return Err(DiffError::TooLarge);
-    }
-    let same = |x: &Row, y: &Row| x.key == y.key && x.indent == y.indent;
-
     let mut ops: Vec<Op> = (0..prefix).map(|i| Op::Equal(i, i)).collect();
+    if a.len().saturating_mul(b.len()) > DIFF_CELL_LIMIT {
+        sparse_diff(a, b, prefix, &mut ops)?;
+    } else {
+        table_diff(a, b, prefix, &mut ops);
+    }
+    for k in 0..suffix {
+        ops.push(Op::Equal(old.len() - suffix + k, new.len() - suffix + k));
+    }
+    Ok(ops)
+}
+
+fn table_diff(a: &[Row], b: &[Row], prefix: usize, ops: &mut Vec<Op>) {
+    let (n, m) = (a.len(), b.len());
     // dp[i][j] = LCS length of a[i..] and b[j..].
     let width = m + 1;
     let mut dp = vec![0u32; (n + 1) * width];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            dp[i * width + j] = if same(&a[i], &b[j]) {
+            dp[i * width + j] = if same_row(&a[i], &b[j]) {
                 dp[(i + 1) * width + j + 1] + 1
             } else {
                 dp[(i + 1) * width + j].max(dp[i * width + j + 1])
@@ -1261,7 +1271,7 @@ fn diff_ops(old: &[Row], new: &[Row]) -> Result<Vec<Op>, DiffError> {
     }
     let (mut i, mut j) = (0, 0);
     while i < n && j < m {
-        if same(&a[i], &b[j]) {
+        if same_row(&a[i], &b[j]) {
             ops.push(Op::Equal(prefix + i, prefix + j));
             i += 1;
             j += 1;
@@ -1281,10 +1291,65 @@ fn diff_ops(old: &[Row], new: &[Row]) -> Result<Vec<Op>, DiffError> {
         ops.push(Op::Ins(prefix + j));
         j += 1;
     }
-    for k in 0..suffix {
-        ops.push(Op::Equal(old.len() - suffix + k, new.len() - suffix + k));
+}
+
+// Myers on the unmatched middle. Keep only short paths and limit rescans
+// of repeated rows even when many diagonals have long matching runs.
+fn sparse_diff(a: &[Row], b: &[Row], prefix: usize, ops: &mut Vec<Op>) -> Result<(), DiffError> {
+    const LIMIT: usize = 32;
+    if a.len().abs_diff(b.len()) > LIMIT {
+        return Err(DiffError::TooLarge);
     }
-    Ok(ops)
+    let mut budget = 2 * (a.len() + b.len());
+    // reach[d][k] is the furthest old row after d edits, k of them deletions.
+    // The common prefix is already gone, so reach[0][0] is zero.
+    let mut reach = [[0usize; LIMIT + 1]; LIMIT + 1];
+    let advance = |d: usize, k: usize, prev: &[usize]| {
+        if k > 0 && (k == d || prev[k - 1] >= prev[k]) {
+            (prev[k - 1] + 1, true)
+        } else {
+            (prev[k], false)
+        }
+    };
+    for d in 1..=LIMIT {
+        for k in 0..=d {
+            let (mut i, _) = advance(d, k, &reach[d - 1]);
+            let mut j = i - k + (d - k);
+            while i < a.len() && j < b.len() {
+                budget = budget.checked_sub(1).ok_or(DiffError::TooLarge)?;
+                if !same_row(&a[i], &b[j]) {
+                    break;
+                }
+                i += 1;
+                j += 1;
+            }
+            reach[d][k] = i;
+            if (i, j) != (a.len(), b.len()) {
+                continue;
+            }
+
+            let mut k = k;
+            for step in (1..=d).rev() {
+                let (start, removed) = advance(step, k, &reach[step - 1]);
+                while i > start {
+                    i -= 1;
+                    j -= 1;
+                    ops.push(Op::Equal(prefix + i, prefix + j));
+                }
+                if removed {
+                    k -= 1;
+                    i -= 1;
+                    ops.push(Op::Del(prefix + i));
+                } else {
+                    j -= 1;
+                    ops.push(Op::Ins(prefix + j));
+                }
+            }
+            ops[prefix..].reverse();
+            return Ok(());
+        }
+    }
+    Err(DiffError::TooLarge)
 }
 
 impl DiffReport {
@@ -2235,6 +2300,136 @@ mod tests {
             assert_eq!(s3["elements"], json!([]), "{format}");
             assert_eq!(s3["returned_element_count"], 0, "{format}");
         }
+    }
+
+    #[test]
+    fn since_keeps_distant_edits_in_a_large_tree() {
+        let middle = "- AXStaticText = \"same\"\n".repeat(2498);
+        let tree = |value: &str| {
+            format!("- [0] AXTextField \"First\" = \"{value}\"\n{middle}- [1] AXTextField \"Last\" = \"{value}\"")
+        };
+        let window = ctx(7049);
+        let (mut content, mut state) = payload("s00000aa1", &tree("old"));
+        apply(&opts(json!({})), &window, &mut content, &mut state);
+        let (mut content, mut state) = payload("s00000aa2", &tree("new"));
+        apply(
+            &opts(json!({"since": "s00000aa1"})),
+            &window,
+            &mut content,
+            &mut state,
+        );
+        assert_eq!(state["since_status"], "diff");
+        assert_eq!(
+            state["diff_counts"],
+            json!({"added": 0, "changed": 2, "removed": 0})
+        );
+        assert!(state.get("tree_markdown").is_none());
+        let text = text_of(&content);
+        assert!(text.contains("~ [0] AXTextField \"First\" = \"new\""));
+        assert!(text.contains("~ [1] AXTextField \"Last\" = \"new\""));
+
+        let dense = "- AXStaticText = \"other\"\n".repeat(2500);
+        let (mut content, mut state) = payload("s00000aa3", &dense);
+        apply(
+            &opts(json!({"since": "s00000aa2"})),
+            &window,
+            &mut content,
+            &mut state,
+        );
+        assert_eq!(state["since_status"], "diff_too_large");
+        assert_eq!(state["tree_markdown"], dense);
+    }
+
+    #[test]
+    fn large_diff_reindexes_repeated_rows_between_an_insert_and_a_removal() {
+        let rows = |first: usize| {
+            (first..first + 2500)
+                .map(|i| format!("- [{i}] AXButton \"Open\"\n"))
+                .collect::<String>()
+        };
+        let old = format!(
+            "- AXGroup\n{}- [2500] AXButton \"Old\"\n- AXFooter",
+            rows(0)
+        );
+        let new = format!("- AXGroup\n- [0] AXButton \"New\"\n{}- AXFooter", rows(1));
+        let report = diff_markdown(&old, &new).unwrap();
+        assert_eq!(report.reindexed, vec![(0, 2499, 1)]);
+        assert_eq!(report.added[0].index, Some(0));
+        assert_eq!(report.removed[0].index, Some(2500));
+    }
+
+    #[test]
+    fn reindexed_ranges_skip_replaced_buttons() {
+        let buttons = |labels: Vec<usize>| {
+            labels
+                .into_iter()
+                .enumerate()
+                .map(|(i, label)| format!("- [{i}] AXButton \"Button {label}\"\n"))
+                .collect::<String>()
+        };
+        let old = buttons((0..2500).collect());
+        let mut labels: Vec<_> = (0..2499).collect();
+        labels[1250] = 3000;
+        labels.insert(0, 4000);
+        let report = diff_markdown(&old, &buttons(labels)).unwrap();
+        assert_eq!(report.reindexed, [(0, 1249, 1), (1251, 2498, 1)]);
+    }
+
+    #[test]
+    fn sparse_indices_shift_as_one_range() {
+        let rows = |shift: usize| {
+            (1..=30)
+                .map(|i| format!("- [{}] AXButton \"Button {i}\"\n", i * 10 + shift))
+                .collect::<String>()
+        };
+        let new = format!("- [5] AXButton \"New\"\n{}", rows(1));
+        let report = diff_markdown(&rows(0), &new).unwrap();
+        assert_eq!(report.reindexed, [(10, 300, 1)]);
+    }
+
+    #[test]
+    fn changed_values_with_the_same_shift_stay_in_one_range() {
+        let rows = |shift: usize, value: &str| {
+            (0..61)
+                .map(|i| match i % 2 {
+                    0 => format!("- [{}] AXButton \"Button {i}\"\n", i + shift),
+                    _ => format!(
+                        "- [{}] AXTextField \"Field {i}\" = \"{value}\"\n",
+                        i + shift
+                    ),
+                })
+                .collect::<String>()
+        };
+        let new = format!("- [0] AXButton \"New\"\n{}", rows(1, "new"));
+        let report = diff_markdown(&rows(0, "old"), &new).unwrap();
+        assert_eq!(report.changed.len(), 30);
+        assert_eq!(report.reindexed, [(0, 60, 1)]);
+    }
+
+    #[test]
+    fn reindexed_ranges_skip_swapped_changed_rows() {
+        let old = "- [0] AXButton \"Top\"\n- [1] AXTextField \"X\" = \"a\"\n- [2] AXTextField \"Y\" = \"a\"\n- [3] AXButton \"Bottom\"";
+        let new = "- [0] AXButton \"New\"\n- [1] AXButton \"Top\"\n- [2] AXTextField \"Y\" = \"b\"\n- [3] AXTextField \"X\" = \"b\"\n- [4] AXButton \"Bottom\"";
+        let report = diff_markdown(old, new).unwrap();
+        assert_eq!(report.changed.len(), 2);
+        assert_eq!(report.reindexed, [(0, 0, 1), (3, 3, 1)]);
+    }
+
+    #[test]
+    fn reindexed_ranges_skip_a_row_that_lost_its_index() {
+        let old = "- [0] AXButton \"Top\"\n- [1] AXButton \"Middle\"\n- [2] AXButton \"Bottom\"";
+        let new = "- [0] AXButton \"New\"\n- [1] AXButton \"Top\"\n- AXButton \"Middle\"\n- [3] AXButton \"Bottom\"";
+        let report = diff_markdown(old, new).unwrap();
+        assert_eq!(report.reindexed, [(0, 0, 1), (2, 2, 1)]);
+    }
+
+    #[test]
+    fn removing_an_unindexed_row_keeps_one_range() {
+        let old = "- [0] AXButton \"Top\"\n- AXStaticText = \"hint\"\n- [1] AXButton \"Bottom\"";
+        let new = "- [0] AXButton \"New\"\n- [1] AXButton \"Top\"\n- [2] AXButton \"Bottom\"";
+        let report = diff_markdown(old, new).unwrap();
+        assert_eq!(report.removed.len(), 1);
+        assert_eq!(report.reindexed, [(0, 1, 1)]);
     }
 
     #[test]

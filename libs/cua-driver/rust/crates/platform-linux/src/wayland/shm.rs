@@ -98,7 +98,7 @@ impl Buffer {
         ensure!(
             self.format == Format::Argb8888
                 && row > 0
-                && rgba.len() % row == 0
+                && rgba.len().is_multiple_of(row)
                 && x + width <= self.width
                 && y as usize + rgba.len() / row <= self.height as usize,
             "overlay pixel format or dimensions changed"

@@ -443,7 +443,7 @@ fn enumerate_records(require_capture: bool) -> anyhow::Result<Option<RawRecords>
     let mut state = State::default();
     queue.roundtrip(&mut state)?;
     if state.manager.is_none() {
-        return Err(super::ProtocolUnsupported("ext_foreign_toplevel_list_v1").into());
+        return Err(super::connection::ProtocolUnsupported("ext_foreign_toplevel_list_v1").into());
     }
     if require_capture && !state.capture_globals.iter().all(|advertised| *advertised) {
         return Ok(None);

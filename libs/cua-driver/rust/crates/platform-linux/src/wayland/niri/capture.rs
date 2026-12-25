@@ -102,7 +102,7 @@ pub(super) fn capture_plan_in(
         area: placed.area,
         scale,
         transform,
-        image: super::super::logical_output_size((mode.width, mode.height), transform),
+        image: super::super::capture::logical_output_size((mode.width, mode.height), transform),
     })
 }
 

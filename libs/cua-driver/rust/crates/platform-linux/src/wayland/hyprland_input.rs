@@ -75,7 +75,7 @@ pub(crate) fn text_actions(text: &str) -> Result<Vec<Action>> {
         .map(|byte| {
             let (keycode, shift) = match byte {
                 b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => (
-                    super::key_to_evdev(&(byte as char).to_string())
+                    super::text_keys::key_to_evdev(&(byte as char).to_string())
                         .context("unsupported text key")?,
                     byte.is_ascii_uppercase(),
                 ),
@@ -877,7 +877,7 @@ impl Action {
                 format!("CLICK {prefix} {x} {y} {button} {count}")
             }
             Self::Key { key, modifiers } => {
-                let keycode = super::key_to_evdev(key)
+                let keycode = super::text_keys::key_to_evdev(key)
                     .context("key has no evdev mapping; Unicode text is unsupported")?;
                 let mut mask = 0;
                 for modifier in modifiers {

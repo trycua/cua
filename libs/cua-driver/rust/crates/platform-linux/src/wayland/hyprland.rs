@@ -8,6 +8,7 @@
 
 use crate::wayland_display::WaylandCompositor::Hyprland;
 use anyhow::{bail, Context, Result};
+use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
@@ -144,7 +145,8 @@ impl DisplayMonitor {
         if !valid_dimensions(self.width, self.height) {
             bail!("invalid Hyprland display dimensions");
         }
-        let (width, height) = super::logical_output_size((self.width, self.height), self.transform);
+        let (width, height) =
+            super::capture::logical_output_size((self.width, self.height), self.transform);
         let logical_width = (f64::from(width) / self.scale).round();
         let logical_height = (f64::from(height) / self.scale).round();
         if !logical_width.is_finite()
@@ -710,7 +712,7 @@ fn pointer_space_from_monitors(
 /// The generic path is kept only once the layout is known to be a single
 /// output: if the monitor query fails, the capture fails too, rather than
 /// copying one output of what may be a multi-monitor desktop.
-pub(super) fn composite_desktop_capture() -> Option<Result<super::CapturedImage>> {
+pub(super) fn composite_desktop_capture() -> Option<Result<CapturedImage>> {
     let monitors: Vec<DisplayMonitor> = match query("j/monitors") {
         Ok(monitors) => monitors,
         Err(error) => return Some(Err(error)),
@@ -721,7 +723,7 @@ pub(super) fn composite_desktop_capture() -> Option<Result<super::CapturedImage>
     }
     Some(
         desktop_frame_from_monitors(&monitors)
-            .and_then(|frame| super::Backend::Hyprland.compose_display(&frame)),
+            .and_then(|frame| Backend::Hyprland.compose_display(&frame)),
     )
 }
 
@@ -755,7 +757,7 @@ pub(super) fn capture_output(name: &str) -> Result<image::RgbaImage> {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    crate::capture::pixels(super::CapturedImage::Png(out.stdout))
+    crate::capture::pixels(CapturedImage::Png(out.stdout))
 }
 
 /// wl_output transform of the single active output. Full-display screencopy
@@ -996,14 +998,14 @@ fn capture_target(windows: &[Window], address: u64, pid: Option<u32>) -> Result<
     Ok(target.clone())
 }
 
-pub(super) fn capture(address: u64, pid: Option<u32>) -> Result<super::RgbaFrame> {
+pub(super) fn capture(address: u64, pid: Option<u32>) -> Result<RgbaFrame> {
     let before = capture_target(&list_windows()?, address, pid)?;
     let pixels = super::hyprland_capture::capture_toplevel_frame(address, false)?;
     let after = capture_target(&list_windows()?, address, pid)?;
     if before != after {
         bail!("Hyprland target changed during capture; refresh the snapshot");
     }
-    super::fit_window(
+    super::capture::fit_window(
         pixels.into_rgba()?,
         (before.width, before.height),
         image::imageops::FilterType::Triangle,
@@ -1581,7 +1583,7 @@ mod tests {
             let layout =
                 pointer_layout_from_monitors(vec![scaled_monitor(mode_w, mode_h, scale)]).unwrap();
             let (origin_x, origin_y, extent_w, extent_h) =
-                super::super::select_virtual_pointer_space((mode_w, mode_h), Some(layout));
+                super::super::layout::select_virtual_pointer_space((mode_w, mode_h), Some(layout));
             let extent = (extent_w, extent_h);
             assert_eq!((origin_x, origin_y), (0, 0), "{mode_w}x{mode_h} @ {scale}");
             assert_eq!(extent, (frame_w, frame_h), "{mode_w}x{mode_h} @ {scale}");
@@ -1935,10 +1937,10 @@ mod tests {
         let frame = desktop_frame_from_monitors(&stacked_outputs()).unwrap();
         let layout = pointer_layout_from_monitors(stacked_outputs()).unwrap();
         let (origin_x, origin_y, extent_w, extent_h) =
-            super::super::select_virtual_pointer_space((1920, 1080), Some(layout));
+            super::super::layout::select_virtual_pointer_space((1920, 1080), Some(layout));
         for point in [(0, 0), (10, 80), (960, 1079), (960, 1080), (1919, 2159)] {
             let (layout_x, layout_y) = frame.to_layout(point.0, point.1);
-            let (abs_x, abs_y) = super::super::pointer_abs(
+            let (abs_x, abs_y) = super::super::pointer::pointer_abs(
                 origin_x, origin_y, extent_w, extent_h, layout_x, layout_y,
             );
             let landed = (
@@ -2046,10 +2048,10 @@ mod tests {
         // Virtual pointer round-trips frame points on both rotated and normal monitors.
         let layout = pointer_layout_from_monitors(monitors).unwrap();
         let (origin_x, origin_y, extent_w, extent_h) =
-            super::super::select_virtual_pointer_space((1920, 1080), Some(layout));
+            super::super::layout::select_virtual_pointer_space((1920, 1080), Some(layout));
         for point in [(0, 0), (764, 1401), (1824, 800), (3324, 1900)] {
             let (layout_x, layout_y) = frame.to_layout(point.0, point.1);
-            let (abs_x, abs_y) = super::super::pointer_abs(
+            let (abs_x, abs_y) = super::super::pointer::pointer_abs(
                 origin_x, origin_y, extent_w, extent_h, layout_x, layout_y,
             );
             let landed = (

@@ -266,6 +266,162 @@ pub(in crate::wayland) fn modifier_chords(map: &xkb::Keymap, group: u32) -> Vec<
     chords
 }
 
+/// Split a `keys` array into wtype-compatible modifier names and a single
+/// final key. Recognised modifier inputs: ctrl/control, alt, shift,
+/// super/meta/cmd/command/win/windows. The final key must be the one
+/// non-modifier in the list.
+pub(super) fn partition_modifiers(keys: &[String]) -> anyhow::Result<(Vec<String>, String)> {
+    let mut mods: Vec<String> = Vec::new();
+    let mut non_mods: Vec<String> = Vec::new();
+    for k in keys {
+        match k.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => mods.push("ctrl".into()),
+            "alt" => mods.push("alt".into()),
+            "shift" => mods.push("shift".into()),
+            "super" | "meta" | "cmd" | "command" | "win" | "windows" => mods.push("logo".into()),
+            _ => non_mods.push(k.clone()),
+        }
+    }
+    let final_key = non_mods
+        .last()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("hotkey requires at least one non-modifier key"))?;
+    Ok((mods, final_key))
+}
+
+/// The keysym of a chord's final key. A letter names its key whatever its
+/// case, as the virtual-keyboard chord route reads it: `ctrl+A` is `ctrl+a`,
+/// and Shift is held only when asked for.
+pub(super) fn chord_keysym(key: &str) -> String {
+    match key.as_bytes() {
+        [letter] if letter.is_ascii_alphabetic() => key.to_ascii_lowercase(),
+        _ => key_to_keysym(key),
+    }
+}
+
+/// Map cua key names to X keysym names that `wtype -k` understands. Unknown
+/// values pass through (single characters and valid keysym names work as-is).
+pub(super) fn key_to_keysym(key: &str) -> String {
+    match key.to_lowercase().as_str() {
+        "ctrl" | "control" => "Control_L",
+        "alt" => "Alt_L",
+        "shift" => "Shift_L",
+        "super" | "meta" | "cmd" | "command" | "win" | "windows" => "Super_L",
+        "enter" | "return" => "Return",
+        "tab" => "Tab",
+        "esc" | "escape" => "Escape",
+        "space" => "space",
+        "backspace" => "BackSpace",
+        "delete" | "del" => "Delete",
+        "up" => "Up",
+        "down" => "Down",
+        "left" => "Left",
+        "right" => "Right",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" | "page_up" => "Prior",
+        "pagedown" | "page_down" => "Next",
+        _ => return key.to_string(),
+    }
+    .to_string()
+}
+
+/// Map cua key names to Linux evdev keycodes for the libei `press_key` path
+/// (libei emulates raw evdev, not X keysyms). Mirrors [`key_to_keysym`] but
+/// emits `linux/input-event-codes.h` values. Returns `None` for keys with no
+/// known mapping so the caller can fail loudly.
+pub(super) fn key_to_evdev(key: &str) -> Option<u32> {
+    let code = match key.to_lowercase().as_str() {
+        "ctrl" | "control" => 29, // KEY_LEFTCTRL
+        "alt" => 56,              // KEY_LEFTALT
+        "shift" => 42,            // KEY_LEFTSHIFT
+        "super" | "meta" | "cmd" | "command" | "win" | "windows" => 125, // KEY_LEFTMETA
+
+        "enter" | "return" => 28,        // KEY_ENTER
+        "tab" => 15,                     // KEY_TAB
+        "esc" | "escape" => 1,           // KEY_ESC
+        "space" => 57,                   // KEY_SPACE
+        "backspace" => 14,               // KEY_BACKSPACE
+        "delete" | "del" => 111,         // KEY_DELETE
+        "up" => 103,                     // KEY_UP
+        "down" => 108,                   // KEY_DOWN
+        "left" => 105,                   // KEY_LEFT
+        "right" => 106,                  // KEY_RIGHT
+        "home" => 102,                   // KEY_HOME
+        "end" => 107,                    // KEY_END
+        "pageup" | "page_up" => 104,     // KEY_PAGEUP
+        "pagedown" | "page_down" => 109, // KEY_PAGEDOWN
+        // Raw evdev shortcuts need physical punctuation keys too (e.g. Ctrl+,).
+        // Shifted symbols require an explicit Shift modifier; mapping them to
+        // an unshifted key here would silently emit a different shortcut.
+        "-" | "minus" | "dash" => 12,            // KEY_MINUS
+        "=" | "equal" | "equals" => 13,          // KEY_EQUAL
+        "[" | "bracketleft" => 26,               // KEY_LEFTBRACE
+        "]" | "bracketright" => 27,              // KEY_RIGHTBRACE
+        ";" | "semicolon" => 39,                 // KEY_SEMICOLON
+        "'" | "apostrophe" | "quoteright" => 40, // KEY_APOSTROPHE
+        "`" | "grave" | "quoteleft" => 41,       // KEY_GRAVE
+        "\\" | "backslash" => 43,                // KEY_BACKSLASH
+        "," | "comma" => 51,                     // KEY_COMMA
+        "." | "period" | "dot" => 52,            // KEY_DOT
+        "/" | "slash" => 53,                     // KEY_SLASH
+        // Letters a-z. evdev codes follow the QWERTY scancode layout, not the
+        // alphabet, so each is listed explicitly (linux/input-event-codes.h).
+        "a" => 30, // KEY_A
+        "b" => 48, // KEY_B
+        "c" => 46, // KEY_C
+        "d" => 32, // KEY_D
+        "e" => 18, // KEY_E
+        "f" => 33, // KEY_F
+        "g" => 34, // KEY_G
+        "h" => 35, // KEY_H
+        "i" => 23, // KEY_I
+        "j" => 36, // KEY_J
+        "k" => 37, // KEY_K
+        "l" => 38, // KEY_L
+        "m" => 50, // KEY_M
+        "n" => 49, // KEY_N
+        "o" => 24, // KEY_O
+        "p" => 25, // KEY_P
+        "q" => 16, // KEY_Q
+        "r" => 19, // KEY_R
+        "s" => 31, // KEY_S
+        "t" => 20, // KEY_T
+        "u" => 22, // KEY_U
+        "v" => 47, // KEY_V
+        "w" => 17, // KEY_W
+        "x" => 45, // KEY_X
+        "y" => 21, // KEY_Y
+        "z" => 44, // KEY_Z
+        // Digits. KEY_1=2 .. KEY_9=10, KEY_0=11 (input-event-codes.h).
+        "1" => 2,  // KEY_1
+        "2" => 3,  // KEY_2
+        "3" => 4,  // KEY_3
+        "4" => 5,  // KEY_4
+        "5" => 6,  // KEY_5
+        "6" => 7,  // KEY_6
+        "7" => 8,  // KEY_7
+        "8" => 9,  // KEY_8
+        "9" => 10, // KEY_9
+        "0" => 11, // KEY_0
+        // Function keys. KEY_F1=59 .. KEY_F10=68, then KEY_F11=87, KEY_F12=88.
+        "f1" => 59,
+        "f2" => 60,
+        "f3" => 61,
+        "f4" => 62,
+        "f5" => 63,
+        "f6" => 64,
+        "f7" => 65,
+        "f8" => 66,
+        "f9" => 67,
+        "f10" => 68,
+        "f11" => 87,
+        "f12" => 88,
+        _ => return None,
+    };
+    Some(code)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,5 +461,57 @@ mod tests {
             .find(|entry| entry.starts_with("libxkbcommon.so.0 "))
             .expect("the test binary links libxkbcommon");
         assert!(!xkb.contains("Name: V_1.0.0 "), "{xkb}");
+    }
+
+    #[test]
+    fn a_chord_letter_names_its_key_in_either_case() {
+        assert_eq!(super::chord_keysym("A"), "a");
+        assert_eq!(super::chord_keysym("enter"), "Return");
+        assert_eq!(super::chord_keysym("F5"), "F5");
+    }
+
+    #[test]
+    fn punctuation_shortcuts_preserve_modifiers_without_implicit_shift() {
+        for (keys, expected_mods, physical_key) in [
+            (vec!["Ctrl", ","], vec!["ctrl"], evdev::Key::KEY_COMMA),
+            (vec!["Ctrl", "Comma"], vec!["ctrl"], evdev::Key::KEY_COMMA),
+            (vec!["Ctrl", "/"], vec!["ctrl"], evdev::Key::KEY_SLASH),
+            (
+                vec!["Ctrl", "Shift", "/"],
+                vec!["ctrl", "shift"],
+                evdev::Key::KEY_SLASH,
+            ),
+        ] {
+            let keys = keys.into_iter().map(String::from).collect::<Vec<_>>();
+            let (mods, key) = partition_modifiers(&keys).unwrap();
+            assert_eq!(mods, expected_mods);
+            assert_eq!(key_to_evdev(&key), Some(u32::from(physical_key.code())));
+        }
+
+        for shifted in ["?", ":", "+"] {
+            assert_eq!(key_to_evdev(shifted), None);
+        }
+    }
+
+    #[test]
+    fn standalone_modifiers_map_to_native_keyboard_keys() {
+        for (aliases, keysym, evdev) in [
+            (&["ctrl", "control"][..], "Control_L", 29),
+            (&["alt"][..], "Alt_L", 56),
+            (&["shift"][..], "Shift_L", 42),
+            (
+                &["super", "meta", "cmd", "command", "win", "windows"][..],
+                "Super_L",
+                125,
+            ),
+        ] {
+            for alias in aliases {
+                for key in [alias.to_string(), alias.to_uppercase()] {
+                    assert_eq!(key_to_keysym(&key), keysym, "wtype key {key}");
+                    assert_eq!(key_to_evdev(&key), Some(evdev), "libei key {key}");
+                }
+            }
+        }
+        assert_eq!(key_to_keysym("Super_R"), "Super_R");
     }
 }

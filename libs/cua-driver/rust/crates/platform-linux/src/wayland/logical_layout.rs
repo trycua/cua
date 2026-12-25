@@ -148,7 +148,7 @@ impl Dispatch<wl_output::WlOutput, usize> for Report {
                 height,
                 ..
             } => {
-                if super::is_current_output_mode(flags) {
+                if super::connection::is_current_output_mode(flags) {
                     rect.mode_width = width;
                     rect.mode_height = height;
                 }

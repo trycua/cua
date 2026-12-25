@@ -1185,7 +1185,7 @@ impl Dispatch<WlOutput, OutputData> for OverlayState {
                 width,
                 height,
                 ..
-            } if width > 0 && height > 0 && super::is_current_output_mode(flags) => {
+            } if width > 0 && height > 0 && super::connection::is_current_output_mode(flags) => {
                 state.topology_dirty |= output.mode_size != Some((width as u32, height as u32));
                 output.mode_size = Some((width as u32, height as u32));
             }

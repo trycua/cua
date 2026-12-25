@@ -147,7 +147,7 @@ fn send_key(
     keycode: u32,
     key_state: u32,
 ) -> anyhow::Result<()> {
-    req.admit(|| keyboard.key(super::event_time_ms(), keycode, key_state))?;
+    req.admit(|| keyboard.key(super::pointer::event_time_ms(), keycode, key_state))?;
     queue.roundtrip(state)?;
     req.pause(std::time::Duration::from_millis(4));
     Ok(())
@@ -186,7 +186,7 @@ fn hotkey_transitions(modifiers: &[String], key: &str) -> anyhow::Result<Vec<Key
         };
         modifier_keys.push((keycode, mask));
     }
-    let keycode = super::key_to_evdev(key)
+    let keycode = super::text_keys::key_to_evdev(key)
         .ok_or_else(|| anyhow::anyhow!("no evdev keycode mapping for key '{key}'"))?;
     let mut transitions = Vec::with_capacity(modifier_keys.len() * 2 + 2);
     for (modifier_key, mask) in &modifier_keys {

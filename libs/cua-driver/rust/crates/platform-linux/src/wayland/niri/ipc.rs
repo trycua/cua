@@ -450,7 +450,7 @@ impl IpcOutput {
             .current_mode
             .and_then(|index| self.modes.get(index))
             .with_context(|| format!("niri output {} has no current mode", self.name))?;
-        let (width, height) = super::super::logical_output_size(
+        let (width, height) = super::super::capture::logical_output_size(
             (mode.width, mode.height),
             transform_code(&logical.transform)?,
         );

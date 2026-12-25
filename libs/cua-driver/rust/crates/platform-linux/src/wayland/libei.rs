@@ -52,7 +52,7 @@ use super::text_keys::{
 };
 use crate::input::{action::Action, Request};
 
-pub use super::PointerButton as Button;
+pub use super::pointer::PointerButton as Button;
 
 /// One evdev keyboard state transition in a [`key_sequence`] request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -656,7 +656,7 @@ impl EisState {
     /// Mutter expects strictly increasing CLOCK_MONOTONIC microseconds
     /// within a connection, even for frames sent in the same microsecond.
     fn event_time_us(&self) -> u64 {
-        let next = super::monotonic_us().max(self.last_frame.get().saturating_add(1));
+        let next = super::pointer::monotonic_us().max(self.last_frame.get().saturating_add(1));
         self.last_frame.set(next);
         next
     }

@@ -104,7 +104,7 @@ impl<C: FnMut(Instant) -> Result<UnixStream>> PointerGate<C> {
         }
         let current =
             pointer_space_of(&self.ipc.query(Request::Outputs)?).map_err(input_unavailable)?;
-        super::super::pointer_space_holds(self.space, current)
+        super::super::pointer::pointer_space_holds(self.space, current)
     }
 }
 
@@ -130,11 +130,9 @@ pub fn prepare_target(
     points: &[AimedPoint],
 ) -> Result<Option<PointerGate>> {
     let (origin_x, origin_y, width, height) = space;
-    if let Some((x, y)) = points
-        .iter()
-        .map(|aimed| aimed.point)
-        .find(|&(x, y)| !super::super::pointer_reaches(origin_x, origin_y, width, height, x, y))
-    {
+    if let Some((x, y)) = points.iter().map(|aimed| aimed.point).find(|&(x, y)| {
+        !super::super::pointer::pointer_reaches(origin_x, origin_y, width, height, x, y)
+    }) {
         bail!("foreground_unavailable: point ({x}, {y}) is outside the niri pointer space");
     }
     let mut gate = PointerGate {

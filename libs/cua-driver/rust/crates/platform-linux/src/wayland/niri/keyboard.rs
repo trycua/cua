@@ -603,16 +603,16 @@ impl<'a> Keyboard<'a> {
         let handle = queue.handle();
         connection.display().get_registry(&handle, ());
         let mut state = State::default();
-        super::super::bounded_roundtrip(&connection, &mut queue, &mut state, deadline)?;
+        super::super::connection::bounded_roundtrip(&connection, &mut queue, &mut state, deadline)?;
         // The seats' names.
-        super::super::bounded_roundtrip(&connection, &mut queue, &mut state, deadline)?;
+        super::super::connection::bounded_roundtrip(&connection, &mut queue, &mut state, deadline)?;
         let seat = state.seats.selected().context("niri exposes no wl_seat")?;
         let manager = state
             .manager
             .clone()
             .context("niri exposes no zwp_virtual_keyboard_manager_v1")?;
         let wl_keyboard = seat.get_keyboard(&handle, ());
-        super::super::bounded_roundtrip(&connection, &mut queue, &mut state, deadline)?;
+        super::super::connection::bounded_roundtrip(&connection, &mut queue, &mut state, deadline)?;
         wl_keyboard.release();
         if let Some(error) = state.error.take() {
             bail!("{error}");
@@ -642,14 +642,14 @@ impl<'a> Keyboard<'a> {
         let deadline = Instant::now() + CLEANUP_CAP;
         for code in std::mem::take(&mut self.pressed) {
             self.device
-                .key(super::super::event_time_ms(), code, KEY_RELEASED);
+                .key(super::super::pointer::event_time_ms(), code, KEY_RELEASED);
         }
         if self.extended {
             self.device
                 .keymap(1, self.base.file.as_fd(), self.base.size);
         }
         self.device.modifiers(0, 0, 0, group);
-        let restored = super::super::bounded_roundtrip(
+        let restored = super::super::connection::bounded_roundtrip(
             &self.connection,
             &mut self.queue,
             &mut self.state,
@@ -682,14 +682,22 @@ impl Strokes for Keyboard<'_> {
         self.req
             .admit(|| {
                 device.modifiers(key.modifiers, 0, 0, key.group);
-                device.key(super::super::event_time_ms(), key.code, KEY_PRESSED);
-                device.key(super::super::event_time_ms(), key.code, KEY_RELEASED);
+                device.key(
+                    super::super::pointer::event_time_ms(),
+                    key.code,
+                    KEY_PRESSED,
+                );
+                device.key(
+                    super::super::pointer::event_time_ms(),
+                    key.code,
+                    KEY_RELEASED,
+                );
                 device.modifiers(0, 0, 0, group);
                 queue.flush()
             })?
             .context("flush to niri")?;
         self.pressed.push(key.code);
-        super::super::bounded_roundtrip(
+        super::super::connection::bounded_roundtrip(
             &self.connection,
             &mut self.queue,
             &mut self.state,
@@ -795,7 +803,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     }
 }
 
-wayland_client::delegate_dispatch!(State: [wl_callback::WlCallback: super::super::Answered] => super::super::Answered);
+wayland_client::delegate_dispatch!(State: [wl_callback::WlCallback: super::super::connection::Answered] => super::super::connection::Answered);
 
 wayland_client::delegate_noop!(State: ZwpVirtualKeyboardManagerV1);
 wayland_client::delegate_noop!(State: ZwpVirtualKeyboardV1);

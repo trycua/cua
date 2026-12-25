@@ -287,10 +287,10 @@ fn verified_capture(
     capture: impl FnOnce(std::time::Instant) -> crate::capture::WindowCaptureOutcome,
 ) -> VerifiedCaptureResult {
     use super::px_frame::{validate_capture_frame, PxFrameError};
-    let validate = |raw: anyhow::Result<crate::capture::CapturedImage>| {
+    let validate = |raw: anyhow::Result<crate::capture::CapturedImage>, native_size| {
         let (raw, w, h) = (|| -> anyhow::Result<_> {
             let raw = raw?;
-            let (w, h) = raw.dimensions()?;
+            let (w, h) = crate::capture::native_dimensions(&raw, native_size)?;
             Ok((raw, w, h))
         })()
         .map_err(|e| PxFrameError::CaptureUnavailable {
@@ -307,7 +307,7 @@ fn verified_capture(
             elapsed_ms: first.elapsed_ms,
             attempts: first.attempts,
         };
-        return match validate(first.result) {
+        return match validate(first.result, first.native_size) {
             Ok(frame) => (Ok(frame), trace),
             Err(
                 e @ (PxFrameError::WindowNotFound { .. } | PxFrameError::CaptureUnavailable { .. }),
@@ -346,7 +346,7 @@ fn verified_capture(
                         attempt.retake = true;
                         attempt
                     }));
-                match validate(retake.result) {
+                match validate(retake.result, retake.native_size) {
                     Ok(frame) => {
                         trace.backend = retake.backend;
                         (Ok(frame), trace)
@@ -366,7 +366,7 @@ fn verified_capture(
         elapsed_ms: first.elapsed_ms,
         attempts: first.attempts,
     };
-    match validate(first.result) {
+    match validate(first.result, first.native_size) {
         Ok(frame) => (Ok(frame), trace),
         Err(err) => {
             trace.backend = None;
@@ -556,7 +556,9 @@ fn resolve_capture_bounds(
                                 && pre.bounds.width > 0.0
                                 && pre.bounds.height > 0.0
                         }) {
-                            if let Ok((w, h)) = image.dimensions() {
+                            if let Ok((w, h)) =
+                                crate::capture::native_dimensions(image, outcome.native_size)
+                            {
                                 super::px_frame::validate_capture_frame(
                                     window_id,
                                     &pre.bounds,
@@ -1393,6 +1395,12 @@ impl super::backend::Native {
                 .session_config
                 .effective_max_image_dimension(session_id.as_deref(), &cfg)
         };
+        let max_dim = max_image_dimension.unwrap_or(effective_max_dim);
+        let capture_max_dim = if crate::fast_path_guard::needs_native_image() {
+            0
+        } else {
+            max_dim
+        };
         // Fast path `on`: re-reads skip the screenshot unless asked for one.
         let should_capture = should_capture
             && !(optional_capture
@@ -1418,6 +1426,7 @@ impl super::backend::Native {
                     deadline,
                     off_space,
                     preflight_for_capture,
+                    capture_max_dim,
                 )
             })
         });
@@ -1487,7 +1496,6 @@ impl super::backend::Native {
         // against. Skipped only when `include_screenshot:false` (and no
         // screenshot_out_file). With `screenshot_out_file` set, write to disk and
         // surface the path instead of embedding base64; otherwise embed base64.
-        let max_dim = max_image_dimension.unwrap_or(effective_max_dim);
         // Returns the exact delivered PNG bytes, optional file path, delivered
         // and native dimensions, the WindowServer bounds it was validated
         // against, and the raw capture's backing scale.
@@ -1504,6 +1512,7 @@ impl super::backend::Native {
                     Ok(Ok(outcome)) => outcome,
                     Ok(Err(error)) => crate::capture::WindowCaptureOutcome {
                         result: Err(anyhow::anyhow!(error)),
+                        native_size: None,
                         backend: None,
                         verified_window: None,
                         timed_out: false,
@@ -1514,6 +1523,7 @@ impl super::backend::Native {
                         result: Err(anyhow::anyhow!(
                             "window {window_id} capture timed out after {capture_timeout_ms} ms"
                         )),
+                        native_size: None,
                         backend: None,
                         verified_window: None,
                         timed_out: true,
@@ -1599,6 +1609,7 @@ impl super::backend::Native {
                                         deadline,
                                         off_space,
                                         capture_preflight,
+                                        capture_max_dim,
                                     )
                                 },
                             );
@@ -1610,8 +1621,8 @@ impl super::backend::Native {
                             // session, so a cancelled read cannot outlive session_end.
                             let guard_read =
                                 crate::fast_path_guard::read_image(pid, window_id, &raw, &bounds);
-                            // Resize and encode once from the raw pixels; the PNG bytes
-                            // are identical to the former encode-decode-resize round trip.
+                            // Encode once from the raw pixels, resizing first unless
+                            // ScreenCaptureKit already scaled them to this cap.
                             let encode_started = std::time::Instant::now();
                             let (png, w, h) = match raw.encode(max_dim, encoding) {
                                 Ok(encoded) => encoded,
@@ -2803,6 +2814,7 @@ mod tests {
     ) -> crate::capture::WindowCaptureOutcome {
         crate::capture::WindowCaptureOutcome {
             result: Ok(image),
+            native_size: None,
             backend: Some(backend),
             verified_window: None,
             timed_out: false,
@@ -2820,6 +2832,7 @@ mod tests {
     fn err_outcome(reason: &str, timed_out: bool, ms: u64) -> crate::capture::WindowCaptureOutcome {
         crate::capture::WindowCaptureOutcome {
             result: Err(anyhow::anyhow!("{reason}")),
+            native_size: None,
             backend: None,
             verified_window: None,
             timed_out,
@@ -2836,6 +2849,48 @@ mod tests {
                 detail: Some(reason.into()),
             }],
         }
+    }
+
+    /// Clicks map through the native size, so a frame the GPU already scaled
+    /// must report the same frame, size and scale as one the encoder resized.
+    #[test]
+    fn a_gpu_downscaled_capture_keeps_the_native_coordinate_frame() {
+        use crate::capture::{CaptureBackend, CapturedImage};
+        use cua_driver_core::image_utils::{capped_dimensions, RgbaFrame, ScreenshotEncoding};
+
+        const MAX_DIM: u32 = 156;
+        let bounds = crate::windows::WindowBounds {
+            x: 40.0,
+            y: 25.0,
+            width: 151.0,
+            height: 94.5,
+        };
+        let native = (302, 189);
+        let raw = |(width, height): (u32, u32)| {
+            CapturedImage::Rgba(RgbaFrame {
+                width,
+                height,
+                rgba: vec![255; (width * height * 4) as usize],
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let capture = |size, native_size| {
+            let outcome = crate::capture::WindowCaptureOutcome {
+                native_size,
+                ..ok_outcome(raw(size), CaptureBackend::Screencapturekit, 1)
+            };
+            let retake = |_: std::time::Instant| err_outcome("no retake expected", false, 1);
+            let (frame, _) = verified_capture(7, Some(outcome), &bounds, deadline, retake);
+            let (image, w, h, scale) = frame.expect("verified");
+            let (_, out_w, out_h) = image.encode(MAX_DIM, ScreenshotEncoding::Png).unwrap();
+            ((w, h), scale, (out_w, out_h))
+        };
+
+        let scaled = capped_dimensions(native.0, native.1, MAX_DIM);
+        assert_eq!(scaled, (156, 98));
+        let resized_by_encoder = capture(native, None);
+        assert_eq!(resized_by_encoder, (native, 2.0, scaled));
+        assert_eq!(capture(scaled, Some(native)), resized_by_encoder);
     }
 
     #[test]
@@ -4755,6 +4810,7 @@ mod post_capture_facts_tests {
         let budget = Duration::from_millis(500);
         let failed_prefetch = crate::capture::WindowCaptureOutcome {
             result: Err(anyhow::anyhow!("capture deadline expired")),
+            native_size: None,
             backend: None,
             verified_window: None,
             timed_out: true,
@@ -4769,6 +4825,7 @@ mod post_capture_facts_tests {
         };
         let ok_prefetch = crate::capture::WindowCaptureOutcome {
             result: Ok(CapturedImage::Png(vec![1, 2, 3])),
+            native_size: None,
             backend: Some(CaptureBackend::Screencapturekit),
             verified_window: None,
             timed_out: false,
@@ -4863,6 +4920,7 @@ mod post_capture_facts_tests {
                 height: 600,
                 rgba: vec![255; 800 * 600 * 4],
             })),
+            native_size: None,
             backend: Some(CaptureBackend::Screencapturekit),
             verified_window: Some(verified.clone()),
             timed_out: false,
@@ -4886,6 +4944,7 @@ mod post_capture_facts_tests {
                 height: 600,
                 rgba: vec![255; 800 * 600 * 4],
             })),
+            native_size: None,
             backend: Some(CaptureBackend::Skylight),
             verified_window: None,
             timed_out: false,
@@ -4915,6 +4974,7 @@ mod post_capture_facts_tests {
         };
         let skylight_ok = |image: CapturedImage| crate::capture::WindowCaptureOutcome {
             result: Ok(image),
+            native_size: None,
             backend: Some(CaptureBackend::Skylight),
             verified_window: None,
             timed_out: false,

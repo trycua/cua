@@ -69,6 +69,7 @@ pub(crate) use frame_status::frame_status;
 pub mod live;
 
 use cua_driver_core::capture_warmup::CaptureWarmup;
+use cua_driver_core::image_utils::capped_dimensions;
 pub use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
 use cua_driver_core::single_flight::{Refusal, SingleFlight, SingleFlightFlight, Unanswered};
 use objc2::rc::autoreleasepool;
@@ -309,6 +310,8 @@ pub struct CaptureAttempt {
 #[derive(Debug)]
 pub struct WindowCaptureOutcome {
     pub result: anyhow::Result<CapturedImage>,
+    /// See [`CapturedWindow::native_size`].
+    pub(crate) native_size: Option<(u32, u32)>,
     pub backend: Option<CaptureBackend>,
     pub(crate) verified_window: Option<crate::windows::WindowDescription>,
     pub timed_out: bool,
@@ -321,6 +324,10 @@ pub struct WindowCaptureOutcome {
 #[derive(Debug)]
 struct CapturedWindow {
     image: CapturedImage,
+    /// The window's full pixel size when ScreenCaptureKit already scaled
+    /// `image` down from it; `None` when `image` is at native size. Coordinate
+    /// frames are always derived from the native size.
+    native_size: Option<(u32, u32)>,
     verified_window: Option<crate::windows::WindowDescription>,
 }
 
@@ -328,9 +335,19 @@ impl CapturedWindow {
     const fn unverified(image: CapturedImage) -> Self {
         Self {
             image,
+            native_size: None,
             verified_window: None,
         }
     }
+}
+
+/// The native pixel size of a captured window (see
+/// [`CapturedWindow::native_size`]).
+pub(crate) fn native_dimensions(
+    image: &CapturedImage,
+    native_size: Option<(u32, u32)>,
+) -> anyhow::Result<(u32, u32)> {
+    native_size.map_or_else(|| image.dimensions(), Ok)
 }
 
 struct BackendAttemptError {
@@ -601,7 +618,9 @@ struct WindowCapturePlan {
     filter: screencapturekit::prelude::SCContentFilter,
     config: screencapturekit::prelude::SCStreamConfiguration,
     identity: WindowCaptureIdentity,
-    uses_display_crop: bool,
+    /// The window's display-local frame when `filter` is a display filter
+    /// cropped to it.
+    source_rect: Option<screencapturekit::cg::CGRect>,
 }
 
 /// Cheap WindowServer fingerprint used to reject a cached filter after a
@@ -1329,7 +1348,7 @@ fn build_window_capture_plan_inner(
         filter,
         config,
         identity: expected_identity,
-        uses_display_crop: source_rect.is_some(),
+        source_rect,
     }))
 }
 
@@ -1507,20 +1526,57 @@ fn window_capture_config_for_rect(
     }
 }
 
-/// Single-frame capture from an existing plan, kept as raw RGBA pixels.
+/// Configuration that has ScreenCaptureKit scale a window down to `max_dim`
+/// (`0`: no cap) on the GPU, or `None` to capture at native size.
+///
+/// The output size is the one [`CapturedImage::encode`] would resize to, and
+/// the exact source rect is stretched over all of it. So a pixel maps back to
+/// the window exactly as after that resize, with no letterbox from the rounded
+/// aspect ratio. A `desktopIndependentWindow:` filter names no source rect:
+/// ScreenCaptureKit picks the area it scales, which can include more than the
+/// window, so those frames stay native.
+fn downscaled_window_config(
+    native_size: (u32, u32),
+    source_rect: Option<screencapturekit::cg::CGRect>,
+    max_dim: u32,
+) -> Option<screencapturekit::prelude::SCStreamConfiguration> {
+    let source_rect = source_rect?;
+    let size = capped_dimensions(native_size.0, native_size.1, max_dim);
+    (size != native_size).then(|| {
+        window_capture_config_for_rect(size.0, size.1, Some(source_rect))
+            .with_preserves_aspect_ratio(false)
+    })
+}
+
+/// Single-frame capture from an existing plan, kept as raw RGBA pixels and
+/// scaled down to `max_dim` (`0`: native size) where the plan allows it.
 ///
 /// https://developer.apple.com/documentation/screencapturekit/scscreenshotmanager
 fn capture_window_from_plan(
     window_id: u32,
     plan: &WindowCapturePlan,
-) -> anyhow::Result<CapturedImage> {
+    max_dim: u32,
+) -> anyhow::Result<CapturedWindow> {
     use screencapturekit::screenshot_manager::SCScreenshotManager;
 
-    let image = SCScreenshotManager::capture_image(&plan.filter, &plan.config).map_err(|e| {
+    // The plan stays valid for every size: only the output configuration
+    // depends on `max_dim`, and it is built per capture.
+    let native_size = (plan.config.width(), plan.config.height());
+    let downscaled = downscaled_window_config(native_size, plan.source_rect, max_dim);
+    let config = downscaled.as_ref().unwrap_or(&plan.config);
+    let image = SCScreenshotManager::capture_image(&plan.filter, config).map_err(|e| {
         anyhow::anyhow!("SCScreenshotManager::capture_image failed for window {window_id}: {e}")
     })?;
 
-    cgimage_to_rgba(&image, &format!("window {window_id}")).map(CapturedImage::Rgba)
+    let frame = cgimage_to_rgba(&image, &format!("window {window_id}"))?;
+    // Vouch for the native size only when the frame came back as requested.
+    // Any other size is checked against the window bounds like a native frame.
+    let as_requested = (frame.width, frame.height) == (config.width(), config.height());
+    Ok(CapturedWindow {
+        image: CapturedImage::Rgba(frame),
+        native_size: (downscaled.is_some() && as_requested).then_some(native_size),
+        verified_window: None,
+    })
 }
 
 /// Read a ScreenCaptureKit `CGImage`'s RGBA pixels after checking its geometry.
@@ -1625,13 +1681,13 @@ fn cgimage_premultiplied_rgba(
 }
 
 enum CaptureIdentityValidation {
-    Matched(CapturedImage, Option<crate::windows::WindowDescription>),
+    Matched(CapturedWindow),
     Changed(WindowCaptureIdentity),
 }
 
 impl CaptureIdentityValidation {
     fn has_verified_pixels(&self) -> bool {
-        matches!(self, Self::Matched(image, _) if !image.is_empty() && !is_fully_transparent_image(image))
+        matches!(self, Self::Matched(window) if !window.image.is_empty() && !is_fully_transparent_image(&window.image))
     }
 }
 
@@ -1644,16 +1700,19 @@ fn capture_then_validate_identity<C, I>(
     current_identity: I,
 ) -> anyhow::Result<CaptureIdentityValidation>
 where
-    C: FnOnce() -> anyhow::Result<CapturedImage>,
+    C: FnOnce() -> anyhow::Result<CapturedWindow>,
     I: FnOnce() -> anyhow::Result<(
         Option<crate::windows::WindowDescription>,
         WindowCaptureIdentity,
     )>,
 {
-    let bytes = capture()?;
-    let (window, actual_identity) = current_identity()?;
+    let captured = capture()?;
+    let (verified_window, actual_identity) = current_identity()?;
     if actual_identity == expected_identity {
-        Ok(CaptureIdentityValidation::Matched(bytes, window))
+        Ok(CaptureIdentityValidation::Matched(CapturedWindow {
+            verified_window,
+            ..captured
+        }))
     } else {
         Ok(CaptureIdentityValidation::Changed(actual_identity))
     }
@@ -1683,8 +1742,8 @@ where
     F: FnOnce() -> anyhow::Result<CaptureIdentityValidation>,
 {
     match outcome {
-        CaptureIdentityValidation::Matched(ref image, _)
-            if uses_display_crop && is_fully_transparent_image(image) =>
+        CaptureIdentityValidation::Matched(ref window)
+            if uses_display_crop && is_fully_transparent_image(&window.image) =>
         {
             fallback()
         }
@@ -1695,10 +1754,11 @@ where
 fn capture_window_from_plan_validated(
     window_id: u32,
     plan: &WindowCapturePlan,
+    max_dim: u32,
 ) -> anyhow::Result<CaptureIdentityValidation> {
     let result = capture_then_validate_identity(
         plan.identity,
-        || capture_window_from_plan(window_id, plan),
+        || capture_window_from_plan(window_id, plan, max_dim),
         || {
             current_window_capture_description_and_identity(window_id, plan.identity.mode)
                 .map(|(info, identity)| (Some(info), identity))
@@ -1712,10 +1772,11 @@ fn capture_window_from_plan_validated(
 fn capture_snapshot_from_plan_validated(
     window_id: u32,
     plan: &std::sync::Arc<WindowCapturePlan>,
+    max_dim: u32,
     deadline: Instant,
 ) -> anyhow::Result<CaptureIdentityValidation> {
-    let outcome = capture_window_from_plan_validated(window_id, plan)?;
-    capture_with_transparent_fallback(plan.uses_display_crop, outcome, || {
+    let outcome = capture_window_from_plan_validated(window_id, plan, max_dim)?;
+    capture_with_transparent_fallback(plan.source_rect.is_some(), outcome, || {
         if remaining_budget(deadline).is_none() {
             anyhow::bail!(
                 "display-cropped capture of window {window_id} was fully transparent; \
@@ -1742,15 +1803,15 @@ fn capture_snapshot_from_plan_validated(
                  capture deadline expired before desktop-independent capture"
             );
         }
-        let fallback_outcome = capture_window_from_plan_validated(window_id, &fallback_plan)
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "display-cropped capture of window {window_id} was fully transparent; \
-                     desktop-independent fallback capture failed: {error:#}"
-                )
-            })?;
-        if let CaptureIdentityValidation::Matched(ref image, _) = fallback_outcome {
-            if !is_fully_transparent_image(image) {
+        let fallback = capture_window_from_plan_validated(window_id, &fallback_plan, max_dim);
+        let fallback_outcome = fallback.map_err(|error| {
+            anyhow::anyhow!(
+                "display-cropped capture of window {window_id} was fully transparent; \
+                 desktop-independent fallback capture failed: {error:#}"
+            )
+        })?;
+        if let CaptureIdentityValidation::Matched(ref window) = fallback_outcome {
+            if !is_fully_transparent_image(&window.image) {
                 let mut cache = lock_window_plan_cache();
                 cache.insert_at(
                     (window_id, WindowCaptureMode::Snapshot),
@@ -1781,6 +1842,7 @@ fn retry_after_identity_change(
     window_id: u32,
     stale_plan: &std::sync::Arc<WindowCapturePlan>,
     actual_identity: WindowCaptureIdentity,
+    max_dim: u32,
     deadline: Instant,
 ) -> anyhow::Result<CapturedWindow> {
     if remaining_budget(deadline).is_none() {
@@ -1801,11 +1863,8 @@ fn retry_after_identity_change(
         );
     }
 
-    match capture_snapshot_from_plan_validated(window_id, &rebuilt, deadline) {
-        Ok(CaptureIdentityValidation::Matched(image, verified_window)) => Ok(CapturedWindow {
-            image,
-            verified_window,
-        }),
+    match capture_snapshot_from_plan_validated(window_id, &rebuilt, max_dim, deadline) {
+        Ok(CaptureIdentityValidation::Matched(window)) => Ok(window),
         Ok(CaptureIdentityValidation::Changed(_)) => {
             evict_window_capture_plan(window_id, mode, &rebuilt);
             anyhow::bail!(
@@ -1829,6 +1888,7 @@ fn retry_after_identity_change(
 fn screenshot_window_bytes_sck_inner(
     window_id: u32,
     preflight: Option<crate::windows::WindowDescription>,
+    max_dim: u32,
     deadline: Instant,
 ) -> anyhow::Result<CapturedWindow> {
     let mode = WindowCaptureMode::Snapshot;
@@ -1847,18 +1907,14 @@ fn screenshot_window_bytes_sck_inner(
         if plan.identity != identity {
             evict_window_capture_plan(window_id, mode, &plan);
         } else {
-            match capture_snapshot_from_plan_validated(window_id, &plan, deadline) {
-                Ok(CaptureIdentityValidation::Matched(image, verified_window)) => {
-                    return Ok(CapturedWindow {
-                        image,
-                        verified_window,
-                    });
-                }
+            match capture_snapshot_from_plan_validated(window_id, &plan, max_dim, deadline) {
+                Ok(CaptureIdentityValidation::Matched(window)) => return Ok(window),
                 Ok(CaptureIdentityValidation::Changed(actual_identity)) => {
                     return retry_after_identity_change(
                         window_id,
                         &plan,
                         actual_identity,
+                        max_dim,
                         deadline,
                     );
                 }
@@ -1892,13 +1948,10 @@ fn screenshot_window_bytes_sck_inner(
                         );
                     }
 
-                    match capture_snapshot_from_plan_validated(window_id, &rebuilt, deadline) {
-                        Ok(CaptureIdentityValidation::Matched(image, verified_window)) => {
-                            return Ok(CapturedWindow {
-                                image,
-                                verified_window,
-                            });
-                        }
+                    match capture_snapshot_from_plan_validated(
+                        window_id, &rebuilt, max_dim, deadline,
+                    ) {
+                        Ok(CaptureIdentityValidation::Matched(window)) => return Ok(window),
                         Ok(CaptureIdentityValidation::Changed(_)) => {
                             evict_window_capture_plan(window_id, mode, &rebuilt);
                             return Err(anyhow::anyhow!(
@@ -1935,13 +1988,10 @@ fn screenshot_window_bytes_sck_inner(
             Instant::now(),
         );
     }
-    match capture_snapshot_from_plan_validated(window_id, &plan, deadline) {
-        Ok(CaptureIdentityValidation::Matched(image, verified_window)) => Ok(CapturedWindow {
-            image,
-            verified_window,
-        }),
+    match capture_snapshot_from_plan_validated(window_id, &plan, max_dim, deadline) {
+        Ok(CaptureIdentityValidation::Matched(window)) => Ok(window),
         Ok(CaptureIdentityValidation::Changed(actual_identity)) => {
-            retry_after_identity_change(window_id, &plan, actual_identity, deadline)
+            retry_after_identity_change(window_id, &plan, actual_identity, max_dim, deadline)
         }
         Err(error) => {
             evict_window_capture_plan(window_id, mode, &plan);
@@ -1980,6 +2030,7 @@ fn map_skylight_worker_error(error: NativeWorkerError) -> BackendAttemptError {
 fn screenshot_window_bytes_sck_within(
     window_id: u32,
     preflight: Option<crate::windows::WindowDescription>,
+    max_dim: u32,
     deadline: Instant,
 ) -> Result<CapturedWindow, BackendAttemptError> {
     let started = Instant::now();
@@ -1989,7 +2040,7 @@ fn screenshot_window_bytes_sck_within(
         "cua-sck-window-capture",
         "ScreenCaptureKit",
         timeout,
-        move || screenshot_window_bytes_sck_inner(window_id, preflight, deadline),
+        move || screenshot_window_bytes_sck_inner(window_id, preflight, max_dim, deadline),
     )
     .map_err(|error| map_sck_worker_error(window_id, error))?;
     CAPTURE_WARMUP.mark_ready(elapsed_ms(started));
@@ -2182,6 +2233,7 @@ pub fn screenshot_window_image(window_id: u32) -> anyhow::Result<CapturedImage> 
         Instant::now() + DEFAULT_WINDOW_CAPTURE_TIMEOUT,
         off_space,
         None,
+        0,
     )
     .result
 }
@@ -2319,6 +2371,7 @@ enum RaceWait {
 fn spawn_sck_window_worker(
     window_id: u32,
     preflight: Option<crate::windows::WindowDescription>,
+    max_dim: u32,
     deadline: Instant,
     sender: std::sync::mpsc::Sender<RaceEvent>,
 ) -> Result<SingleFlightFlight, BackendAttemptError> {
@@ -2342,7 +2395,7 @@ fn spawn_sck_window_worker(
             },
             move |_| {
                 autoreleasepool(|_| {
-                    screenshot_window_bytes_sck_inner(window_id, preflight, deadline)
+                    screenshot_window_bytes_sck_inner(window_id, preflight, max_dim, deadline)
                 })
             },
         )
@@ -2402,6 +2455,7 @@ fn failed_window_capture_outcome(
     };
     WindowCaptureOutcome {
         result: Err(anyhow::anyhow!(message)),
+        native_size: None,
         backend: None,
         verified_window: None,
         timed_out,
@@ -2449,6 +2503,7 @@ fn capture_on_space_hedged(
     window_id: u32,
     shell_disabled: bool,
     preflight: Option<crate::windows::WindowDescription>,
+    max_dim: u32,
     deadline: Instant,
 ) -> WindowCaptureOutcome {
     let started = Instant::now();
@@ -2473,7 +2528,9 @@ fn capture_on_space_hedged(
                 Err(_) => RaceWait::Timeout,
             },
         },
-        move |wid, full_deadline| spawn_sck_window_worker(wid, preflight, full_deadline, sck_tx),
+        move |wid, full_deadline| {
+            spawn_sck_window_worker(wid, preflight, max_dim, full_deadline, sck_tx)
+        },
         screenshot_window_bytes_shell_within,
         move |wid, _deadline| spawn_skylight_window_worker(wid, sky_tx),
     );
@@ -2603,6 +2660,7 @@ where
                 });
                 WindowCaptureOutcome {
                     result: Ok(captured.image),
+                    native_size: captured.native_size,
                     backend: Some(CaptureBackend::Skylight),
                     verified_window: captured.verified_window,
                     timed_out: false,
@@ -2680,6 +2738,7 @@ where
                         });
                         return WindowCaptureOutcome {
                             result: Ok(image),
+                            native_size: None,
                             backend: Some(CaptureBackend::Screencapture),
                             verified_window: None,
                             timed_out: false,
@@ -2748,6 +2807,7 @@ where
                     Ok(captured) if !captured.image.is_empty() => {
                         return WindowCaptureOutcome {
                             result: Ok(captured.image),
+                            native_size: captured.native_size,
                             backend: Some(CaptureBackend::Screencapturekit),
                             verified_window: captured.verified_window,
                             timed_out: false,
@@ -2897,6 +2957,7 @@ where
                         }
                         return WindowCaptureOutcome {
                             result: Ok(captured.image),
+                            native_size: captured.native_size,
                             backend: Some(CaptureBackend::Screencapturekit),
                             verified_window: captured.verified_window,
                             timed_out: false,
@@ -2938,6 +2999,7 @@ where
                         // deadline so the gate remains closed until it exits.
                         return WindowCaptureOutcome {
                             result: Ok(captured.image),
+                            native_size: captured.native_size,
                             backend: Some(CaptureBackend::Skylight),
                             verified_window: captured.verified_window,
                             timed_out: false,
@@ -3030,11 +3092,16 @@ where
 /// Callers pass `off_space` and any `preflight` `WindowDescription` from their
 /// preflight lookup so Space-membership IPC runs outside `deadline` and
 /// ScreenCaptureKit avoids a redundant pre-capture `describe_window` lookup.
+///
+/// `max_dim` (`0`: native size) is the long-edge cap the caller will encode
+/// with. ScreenCaptureKit may apply it on the GPU and then reports
+/// `native_size`; the fallbacks return native frames for the encoder to resize.
 pub(crate) fn screenshot_window_image_within(
     window_id: u32,
     deadline: Instant,
     off_space: bool,
     preflight: Option<crate::windows::WindowDescription>,
+    max_dim: u32,
 ) -> WindowCaptureOutcome {
     let started = Instant::now();
     let consent_timeout = remaining_budget(deadline).unwrap_or(Duration::ZERO);
@@ -3044,6 +3111,7 @@ pub(crate) fn screenshot_window_image_within(
         let ms = elapsed_ms(started);
         return WindowCaptureOutcome {
             result: Err(anyhow::anyhow!("{reason}")),
+            native_size: None,
             backend: None,
             verified_window: None,
             timed_out,
@@ -3070,13 +3138,13 @@ pub(crate) fn screenshot_window_image_within(
             shell_disabled,
             deadline,
             move |wid, attempt_deadline| {
-                screenshot_window_bytes_sck_within(wid, preflight.take(), attempt_deadline)
+                screenshot_window_bytes_sck_within(wid, preflight.take(), max_dim, attempt_deadline)
             },
             screenshot_window_bytes_shell_within,
             screenshot_window_bytes_skylight_within,
         )
     } else {
-        capture_on_space_hedged(window_id, shell_disabled, preflight, deadline)
+        capture_on_space_hedged(window_id, shell_disabled, preflight, max_dim, deadline)
     };
     outcome.elapsed_ms = elapsed_ms(started);
     outcome
@@ -3225,6 +3293,7 @@ where
                 });
                 return WindowCaptureOutcome {
                     result: Ok(captured.image),
+                    native_size: captured.native_size,
                     backend: Some(backend),
                     verified_window: captured.verified_window,
                     timed_out: false,
@@ -4904,45 +4973,37 @@ mod tests {
             height: 1,
             rgba: vec![10, 20, 30, 255],
         });
+        let matched = |image| CaptureIdentityValidation::Matched(CapturedWindow::unverified(image));
         assert!(is_fully_transparent_image(&transparent));
         assert!(!is_fully_transparent_image(&opaque));
-        assert!(
-            !CaptureIdentityValidation::Matched(transparent.clone(), None).has_verified_pixels()
-        );
-        assert!(CaptureIdentityValidation::Matched(opaque.clone(), None).has_verified_pixels());
-        assert!(!CaptureIdentityValidation::Matched(png(Vec::new()), None).has_verified_pixels());
+        assert!(!matched(transparent.clone()).has_verified_pixels());
+        assert!(matched(opaque.clone()).has_verified_pixels());
+        assert!(!matched(png(Vec::new())).has_verified_pixels());
 
         let fallback_calls = Cell::new(0u32);
-        let got = capture_with_transparent_fallback(
-            true,
-            CaptureIdentityValidation::Matched(transparent.clone(), None),
-            || {
-                fallback_calls.set(fallback_calls.get() + 1);
-                Ok(CaptureIdentityValidation::Matched(opaque.clone(), None))
-            },
-        )
+        let got = capture_with_transparent_fallback(true, matched(transparent.clone()), || {
+            fallback_calls.set(fallback_calls.get() + 1);
+            Ok(matched(opaque.clone()))
+        })
         .expect("fallback succeeds");
         assert_eq!(fallback_calls.get(), 1);
-        assert!(matches!(got, CaptureIdentityValidation::Matched(img, _) if img == opaque));
+        assert!(matches!(got, CaptureIdentityValidation::Matched(w) if w.image == opaque));
 
         // Opaque display-cropped frame does not invoke fallback.
-        let got_opaque = capture_with_transparent_fallback(
-            true,
-            CaptureIdentityValidation::Matched(opaque.clone(), None),
-            || panic!("opaque crop must not fall back"),
-        )
+        let got_opaque = capture_with_transparent_fallback(true, matched(opaque.clone()), || {
+            panic!("opaque crop must not fall back")
+        })
         .expect("opaque returned directly");
-        assert!(matches!(got_opaque, CaptureIdentityValidation::Matched(img, _) if img == opaque));
+        assert!(matches!(got_opaque, CaptureIdentityValidation::Matched(w) if w.image == opaque));
 
         // Already on desktopIndependentWindow: do not recurse on transparent frame.
-        let got_non_crop = capture_with_transparent_fallback(
-            false,
-            CaptureIdentityValidation::Matched(transparent.clone(), None),
-            || panic!("non-cropped plan must not fall back"),
-        )
-        .expect("non-cropped transparent returned directly");
+        let got_non_crop =
+            capture_with_transparent_fallback(false, matched(transparent.clone()), || {
+                panic!("non-cropped plan must not fall back")
+            })
+            .expect("non-cropped transparent returned directly");
         assert!(
-            matches!(got_non_crop, CaptureIdentityValidation::Matched(img, _) if img == transparent)
+            matches!(got_non_crop, CaptureIdentityValidation::Matched(w) if w.image == transparent)
         );
 
         // Identity change flows through to normal retry logic.
@@ -4984,6 +5045,120 @@ mod tests {
             ),
             (408.0, 163.0, 448.0, 144.0)
         );
+    }
+
+    /// The GPU downscale must land on the encoder's own output size and cover
+    /// it with exactly the window, or clicks aimed from the frame would drift.
+    #[test]
+    fn downscaled_window_config_matches_the_encoder_size_and_fills_it() {
+        use screencapturekit::cg::CGRect;
+        let crop = CGRect::new(40.0, 25.0, 151.0, 94.5);
+        let native = (302, 189);
+        for max_dim in [156, 100, 77] {
+            let config = downscaled_window_config(native, Some(crop), max_dim).expect("downscaled");
+            let size = (config.width(), config.height());
+            let frame = CapturedImage::Rgba(RgbaFrame {
+                width: native.0,
+                height: native.1,
+                rgba: vec![0x5a; native.0 as usize * native.1 as usize * 4],
+            });
+            let quality = cua_driver_core::image_utils::ScreenshotEncoding::Jpeg { quality: 1 };
+            let (_, w, h) = frame.encode(max_dim, quality).expect("encode");
+            assert_eq!(size, (w, h), "max_dim {max_dim}");
+            // A second cap at the same limit must leave the frame alone.
+            assert_eq!(capped_dimensions(size.0, size.1, max_dim), size);
+            let rect = config.source_rect();
+            assert_eq!(
+                (
+                    rect.origin.x,
+                    rect.origin.y,
+                    rect.size.width,
+                    rect.size.height
+                ),
+                (40.0, 25.0, 151.0, 94.5)
+            );
+            assert!(!config.shows_cursor());
+            assert!(!config.preserves_aspect_ratio(), "no letterbox");
+        }
+    }
+
+    #[test]
+    fn windows_that_fit_or_have_no_exact_source_rect_are_captured_natively() {
+        use screencapturekit::cg::CGRect;
+        let crop = Some(CGRect::new(0.0, 0.0, 700.0, 500.0));
+        assert!(downscaled_window_config((1400, 1000), crop, 0).is_none());
+        assert!(downscaled_window_config((1400, 1000), crop, 1400).is_none());
+        assert!(downscaled_window_config((1400, 1000), crop, 1568).is_none());
+        assert!(downscaled_window_config((1400, 1000), None, 800).is_none());
+    }
+
+    #[test]
+    fn native_dimensions_prefer_the_size_before_the_gpu_downscale() {
+        let image = CapturedImage::Rgba(RgbaFrame {
+            width: 2,
+            height: 1,
+            rgba: vec![255; 8],
+        });
+        assert_eq!(native_dimensions(&image, None).unwrap(), (2, 1));
+        assert_eq!(native_dimensions(&image, Some((4, 2))).unwrap(), (4, 2));
+        assert!(native_dimensions(&png(vec![1, 2, 3]), None).is_err());
+    }
+
+    /// Captures every window that ScreenCaptureKit can downscale both ways and
+    /// checks the two images line up: a shift of the GPU image by even one
+    /// pixel must match the resized native image worse than no shift.
+    #[test]
+    #[ignore = "needs a desktop session and the Screen Recording grant"]
+    fn gpu_downscale_lines_up_with_the_native_capture() {
+        const MAX_DIM: u32 = 700;
+        let capture = |id, max_dim| {
+            let deadline = Instant::now() + DEFAULT_WINDOW_CAPTURE_TIMEOUT;
+            screenshot_window_image_within(id, deadline, false, None, max_dim)
+        };
+        let mut compared = 0;
+        for window in crate::windows::visible_windows_without_spaces() {
+            let id = window.window_id;
+            let scaled = capture(id, MAX_DIM);
+            let Some(native_size) = scaled.native_size else {
+                eprintln!("window {id}: captured natively");
+                continue;
+            };
+            let CapturedImage::Rgba(gpu) = scaled.result.expect("scaled capture") else {
+                panic!("a downscaled frame holds raw pixels");
+            };
+            let native = capture(id, 0);
+            assert_eq!(native.native_size, None);
+            let native = native.result.expect("native capture");
+            if native.dimensions().expect("dimensions") != native_size {
+                continue; // Resized in between.
+            }
+            let encoding = cua_driver_core::image_utils::ScreenshotEncoding::Png;
+            let (png, w, h) = native.encode(MAX_DIM, encoding).expect("encode");
+            assert_eq!((w, h), (gpu.width, gpu.height), "window {id}");
+            let cpu = image::load_from_memory(&png).expect("decode").into_rgba8();
+            let difference = |dx: i64, dy: i64| -> f64 {
+                let (w, h) = (i64::from(w), i64::from(h));
+                let mut total = 0u64;
+                for y in 1..h - 1 {
+                    for x in 1..w - 1 {
+                        let at = (((y + dy) * w + x + dx) * 4) as usize;
+                        let want = cpu.get_pixel(x as u32, y as u32).0;
+                        total += (0..3)
+                            .map(|c| u64::from(gpu.rgba[at + c].abs_diff(want[c])))
+                            .sum::<u64>();
+                    }
+                }
+                total as f64 / (w * h) as f64
+            };
+            let aligned = difference(0, 0);
+            eprintln!("window {id}: {native_size:?} -> {w}x{h}, mean difference {aligned:.3}");
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let shifted = difference(dx, dy);
+                assert!(aligned <= shifted, "window {id} drifted by ({dx}, {dy})");
+            }
+            compared += 1;
+        }
+        assert!(compared > 0, "no window could be compared");
     }
 
     /// Regression for trycua/cua#5476: with the pointer outside the window,
@@ -5355,9 +5530,12 @@ mod tests {
             display,
         );
 
-        let outcome =
-            capture_then_validate_identity(before, || Ok(png(vec![1, 2, 3])), || Ok((None, after)))
-                .expect("capture and identity read succeed");
+        let outcome = capture_then_validate_identity(
+            before,
+            || Ok(CapturedWindow::unverified(png(vec![1, 2, 3]))),
+            || Ok((None, after)),
+        )
+        .expect("capture and identity read succeed");
 
         assert!(!outcome.has_verified_pixels());
         assert!(matches!(
@@ -6657,6 +6835,7 @@ mod tests {
                         clock.set(t0 + Duration::from_millis(3_800));
                         RaceWait::Event(RaceEvent::Sck(Ok(CapturedWindow {
                             image: png(b"sck-late".to_vec()),
+                            native_size: Some((3024, 1964)),
                             verified_window: Some(verified.clone()),
                         })))
                     }

@@ -220,13 +220,18 @@ fn show_sheet(
     );
 }
 
-/// Off screen and in no Space: either an AppKit-internal helper or a window
-/// retained briefly by WindowServer after closing, which can still keep its
-/// last `kCGWindowName` title. A window on another Space keeps a Space id, and
-/// a minimized or hidden window keeps a Space id or stays listed in
-/// `AXWindows` (#4525).
+/// Off screen and either in no Space or still reported on the active Space:
+/// an AppKit-internal helper or a window retained briefly by WindowServer after
+/// closing, which can still keep its last `kCGWindowName` title and active
+/// Space membership after leaving Accessibility. A window on another Space
+/// (`on_current_space == Some(false)`) or with an unresolved non-empty Space
+/// set (`on_current_space == None`) stays untouched without reading
+/// Accessibility, and a live minimized or hidden window on the active Space
+/// stays listed in Accessibility (#4525, #10359).
 fn is_unmapped_offscreen_candidate(window: &WindowInfo) -> bool {
-    !window.is_on_screen && window.space_ids.as_ref().is_none_or(Vec::is_empty)
+    !window.is_on_screen
+        && (window.space_ids.as_ref().is_none_or(Vec::is_empty)
+            || window.on_current_space == Some(true))
 }
 
 fn is_popup_shaped(window: &WindowInfo) -> bool {
@@ -569,6 +574,194 @@ mod tests {
             |_| None,
         );
         assert_eq!(no_spaces_windows.len(), 5);
+    }
+
+    #[test]
+    fn closed_offscreen_windows_on_current_space_are_dropped_while_live_ones_stay() {
+        let off_screen_on_space = |id, title, space| {
+            let mut w = window(id, false, title);
+            w.space_ids = Some(vec![space]);
+            w.current_space_id = Some(space);
+            w.on_current_space = Some(true);
+            w
+        };
+        let visible = window(20, true, "Active Tab");
+        let closed_titled = off_screen_on_space(21, "Closed Safari Page", 1);
+        let closed_untitled = off_screen_on_space(22, "", 1);
+        let mut closed_spanning = window(23, false, "Pinned Closed Page");
+        closed_spanning.space_ids = Some(vec![1, 4]);
+        closed_spanning.current_space_id = Some(1);
+        closed_spanning.on_current_space = Some(true);
+        let closed_secondary_display = off_screen_on_space(24, "Secondary Display Closed", 9);
+        let minimized = off_screen_on_space(25, "Minimized Window", 1);
+        let hidden = off_screen_on_space(26, "Hidden Window", 1);
+        let sheet = off_screen_on_space(27, "Save", 1);
+        let mut other_space = window(28, false, "Other Space");
+        other_space.space_ids = Some(vec![4]);
+        other_space.on_current_space = Some(false);
+        let mut unresolved_space = window(29, false, "Unresolved Space");
+        unresolved_space.space_ids = Some(vec![7]);
+        unresolved_space.current_space_id = None;
+        unresolved_space.on_current_space = None;
+
+        let list = || {
+            vec![
+                visible.clone(),
+                closed_titled.clone(),
+                closed_untitled.clone(),
+                closed_spanning.clone(),
+                closed_secondary_display.clone(),
+                minimized.clone(),
+                hidden.clone(),
+                sheet.clone(),
+                other_space.clone(),
+                unresolved_space.clone(),
+            ]
+        };
+
+        let mut windows = list();
+        let mut asked = 0;
+        classify_with(
+            &mut windows,
+            true,
+            |pid, _| {
+                assert_eq!(pid, APP);
+                asked += 1;
+                Some(ax(&[20, 25, 26], &[(20, &[27])]))
+            },
+            |_| None,
+        );
+        assert_eq!(asked, 1, "one Accessibility read per candidate pid");
+        assert_eq!(
+            kinds(&windows),
+            [
+                (27, WindowKind::ModalOrSheet),
+                (20, WindowKind::Normal),
+                (25, WindowKind::Normal),
+                (26, WindowKind::Normal),
+                (28, WindowKind::Normal),
+                (29, WindowKind::Normal),
+            ]
+        );
+
+        // Partial AX, missing AX, or unknown Space metadata all fail safe.
+        let mut partial = list();
+        classify_with(
+            &mut partial,
+            true,
+            |_, _| {
+                Some(AxWindows {
+                    complete: false,
+                    ..ax(&[20], &[])
+                })
+            },
+            |_| None,
+        );
+        assert_eq!(partial.len(), 10);
+
+        let mut no_ax = list();
+        classify_with(&mut no_ax, true, |_, _| None, |_| None);
+        assert_eq!(no_ax.len(), 10);
+
+        let mut no_spaces = list();
+        classify_with(
+            &mut no_spaces,
+            false,
+            |_, _| panic!("AX must not be read when Spaces are unknown"),
+            |_| None,
+        );
+        assert_eq!(no_spaces.len(), 10);
+    }
+
+    #[test]
+    fn closed_last_window_on_current_space_is_dropped_and_other_apps_stay() {
+        let mut safari_ghost = window(30, false, "Start Page");
+        safari_ghost.pid = 4001;
+        safari_ghost.app_name = "Safari".into();
+        safari_ghost.space_ids = Some(vec![1]);
+        safari_ghost.current_space_id = Some(1);
+        safari_ghost.on_current_space = Some(true);
+
+        let mut safari_only = vec![safari_ghost.clone()];
+        let mut asked = 0;
+        classify_with(
+            &mut safari_only,
+            true,
+            |pid, _| {
+                assert_eq!(pid, 4001);
+                asked += 1;
+                Some(ax(&[], &[]))
+            },
+            |_| None,
+        );
+        assert_eq!(asked, 1);
+        assert!(safari_only.is_empty());
+
+        // Visible windows stay even if complete AX returns empty, and apps
+        // without AX or without current-Space off-screen windows stay intact.
+        let mut non_ax_visible = window(31, true, "Canvas");
+        non_ax_visible.pid = 4002;
+        let mut non_ax_ghost = window(32, false, "Closed Popup");
+        non_ax_ghost.pid = 4002;
+        non_ax_ghost.space_ids = Some(vec![1]);
+        non_ax_ghost.on_current_space = Some(true);
+
+        let mut unavailable_ax_offscreen = window(33, false, "Helper");
+        unavailable_ax_offscreen.pid = 4003;
+        unavailable_ax_offscreen.space_ids = Some(vec![1]);
+        unavailable_ax_offscreen.on_current_space = Some(true);
+
+        let mut finder_other_space = window(34, false, "Documents");
+        finder_other_space.pid = 4004;
+        finder_other_space.app_name = "Finder".into();
+        finder_other_space.space_ids = Some(vec![2, 5]);
+        finder_other_space.on_current_space = Some(false);
+
+        let mut finder_unresolved = window(35, false, "Desktop");
+        finder_unresolved.pid = 4004;
+        finder_unresolved.app_name = "Finder".into();
+        finder_unresolved.space_ids = Some(vec![6]);
+        finder_unresolved.current_space_id = None;
+        finder_unresolved.on_current_space = None;
+
+        let mut visible_only = window(36, true, "Notes");
+        visible_only.pid = 4005;
+
+        let mut unfiltered = vec![
+            safari_ghost,
+            non_ax_visible,
+            non_ax_ghost,
+            unavailable_ax_offscreen,
+            finder_other_space,
+            finder_unresolved,
+            visible_only,
+        ];
+        let mut queried_pids = Vec::new();
+        classify_with(
+            &mut unfiltered,
+            true,
+            |pid, _| {
+                queried_pids.push(pid);
+                match pid {
+                    4001 | 4002 => Some(ax(&[], &[])),
+                    4003 => None,
+                    other => panic!("unexpected AX read for pid {other}"),
+                }
+            },
+            |_| None,
+        );
+        queried_pids.sort_unstable();
+        assert_eq!(queried_pids, [4001, 4002, 4003]);
+        assert_eq!(
+            kinds(&unfiltered),
+            [
+                (31, WindowKind::Normal),
+                (33, WindowKind::Normal),
+                (34, WindowKind::Normal),
+                (35, WindowKind::Normal),
+                (36, WindowKind::Normal),
+            ]
+        );
     }
 
     #[test]

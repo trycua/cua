@@ -5566,7 +5566,7 @@ fn format_diagnose_tcc_section(status: Option<&serde_json::Value>) -> String {
     let ax_scope_line = status
         .and_then(|value| value.get("accessibility_scope"))
         .and_then(serde_json::Value::as_str)
-        .map(|scope| format!("accessibility scope (all applications): {scope}\n"))
+        .map(|scope| format!("accessibility scope: {scope}\n"))
         .unwrap_or_default();
     let sr = display("screen_recording");
     let direct = status
@@ -7411,7 +7411,7 @@ mod tests {
             "{section}"
         );
         assert!(
-            section.contains("accessibility scope (all applications): per_app\n"),
+            section.contains("accessibility scope: per_app\n"),
             "{section}"
         );
 

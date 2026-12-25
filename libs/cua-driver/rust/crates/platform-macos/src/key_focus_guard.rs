@@ -68,10 +68,33 @@ pub fn target_window_above_front(target: i32, front: i32) -> bool {
     // Every layer, without the Space queries of `visible_windows`: this runs
     // while the raise is on screen, so it has to be quick. On-screen windows
     // only: the all-windows list did not show a Chromium raise.
-    let windows = crate::windows::on_screen_windows_any_layer();
-    target_above_front_in(&windows, target, front)
+    target_above_front_descriptions(&crate::windows::on_screen_descriptions(), target, front)
 }
 
+/// Same ordering check as [`target_above_front_in`] over a front-to-back
+/// on-screen [`crate::windows::WindowDescription`] slice (smaller index is
+/// frontmost).
+pub(crate) fn target_above_front_descriptions(
+    windows: &[crate::windows::WindowDescription],
+    target: i32,
+    front: i32,
+) -> bool {
+    let top = |pid: i32| {
+        windows.iter().position(|w| {
+            w.pid == pid
+                && w.layer == 0
+                && w.is_on_screen
+                && w.bounds.width > 1.0
+                && w.bounds.height > 1.0
+        })
+    };
+    match (top(target), top(front)) {
+        (Some(t), Some(f)) => t < f,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
 fn target_above_front_in(windows: &[crate::windows::WindowInfo], target: i32, front: i32) -> bool {
     let top = |pid: i32| {
         windows
@@ -128,16 +151,55 @@ fn activate_with_all_windows(front: i32) -> bool {
 /// menu. Nothing is raised when the app is frontmost or when no other app's
 /// window sits above `window_id`.
 pub fn menu_open_would_raise(pid: i32, window_id: u32) -> bool {
+    menu_open_would_raise_with_windows(pid, window_id, None)
+}
+
+/// Like [`menu_open_would_raise`], reusing or populating `windows` when a
+/// WindowServer snapshot is needed.
+pub(crate) fn menu_open_would_raise_with_windows(
+    pid: i32,
+    window_id: u32,
+    windows: Option<&mut crate::windows::OnScreenWindows>,
+) -> bool {
     if crate::apps::frontmost_pid() == Some(pid) {
         return false;
     }
-    window_below_another_app(
-        &crate::windows::on_screen_windows_any_layer(),
-        pid,
-        window_id,
-    )
+    match windows {
+        Some(cache) => {
+            window_below_another_app_descriptions(cache.get_or_capture(), pid, window_id)
+        }
+        None => window_below_another_app_descriptions(
+            &crate::windows::on_screen_descriptions(),
+            pid,
+            window_id,
+        ),
+    }
 }
 
+/// Same stacking check as [`window_below_another_app`] over a front-to-back
+/// on-screen [`crate::windows::WindowDescription`] slice (earlier entries are
+/// in front).
+pub(crate) fn window_below_another_app_descriptions(
+    windows: &[crate::windows::WindowDescription],
+    pid: i32,
+    window_id: u32,
+) -> bool {
+    let Some(target_pos) = windows
+        .iter()
+        .position(|w| w.window_id == window_id && w.pid == pid && w.is_on_screen)
+    else {
+        return false;
+    };
+    windows[..target_pos].iter().any(|w| {
+        w.pid != pid
+            && w.layer == 0
+            && w.is_on_screen
+            && w.bounds.width > 1.0
+            && w.bounds.height > 1.0
+    })
+}
+
+#[cfg(test)]
 fn window_below_another_app(
     windows: &[crate::windows::WindowInfo],
     pid: i32,
@@ -337,6 +399,41 @@ pub type Lease = OrderWatch;
 /// when there is no other frontmost app, or when the SPIs or the event tap are
 /// unavailable; the action then runs exactly as before.
 pub fn protect(target_pid: i32) -> Option<Lease> {
+    protect_with_windows(target_pid, None)
+}
+
+/// Choose the initial `FocusOps::raised` probe for `guard_order`.
+///
+/// When `windows` is already populated from an earlier check in the same
+/// pre-action preamble, reuse it without querying WindowServer again. When
+/// `None`, pass [`target_window_above_front`] so `guard_order` still skips the
+/// WindowServer read whenever it is already restoring `(target_pid, front)`.
+fn raised_probe(
+    windows: Option<&[crate::windows::WindowDescription]>,
+    target_pid: i32,
+    front: i32,
+) -> fn(i32, i32) -> bool {
+    fn already_raised(_: i32, _: i32) -> bool {
+        true
+    }
+    fn not_raised(_: i32, _: i32) -> bool {
+        false
+    }
+    match windows {
+        Some(snapshot) if target_above_front_descriptions(snapshot, target_pid, front) => {
+            already_raised
+        }
+        Some(_) => not_raised,
+        None => target_window_above_front,
+    }
+}
+
+/// Like [`protect`], reusing an already-captured front-to-back on-screen
+/// snapshot for the initial stacking-order check.
+pub(crate) fn protect_with_windows(
+    target_pid: i32,
+    windows: Option<&[crate::windows::WindowDescription]>,
+) -> Option<Lease> {
     if cua_driver_core::desktop_state::DesktopMode::foreground()
         || std::env::var_os("CUA_DRIVER_DISABLE_KEY_FOCUS_GUARD").is_some()
     {
@@ -365,7 +462,7 @@ pub fn protect(target_pid: i32) -> Option<Lease> {
         front,
         UndoWatch::arm(),
         FocusOps {
-            raised: target_window_above_front,
+            raised: raised_probe(windows, target_pid, front),
             revert: revert_now,
             restore: restore_front_if_raised,
         },
@@ -761,8 +858,80 @@ mod tests {
             &source[start..end]
         };
         let protect = body("protect");
-        for call in ["steal_key_focus", "calibrate", "release_target_theft"] {
-            assert!(!protect.contains(call), "protect() must not call {call}");
+        let protect_with_start = source
+            .find("pub(crate) fn protect_with_windows(")
+            .expect("protect_with_windows not found");
+        let protect_with_end = source[protect_with_start..]
+            .find("\n}\n")
+            .expect("end of protect_with_windows")
+            + protect_with_start;
+        let protect_with = &source[protect_with_start..protect_with_end];
+        for (name, fn_body) in [("protect", protect), ("protect_with_windows", protect_with)] {
+            for call in ["steal_key_focus", "calibrate", "release_target_theft"] {
+                assert!(!fn_body.contains(call), "{name}() must not call {call}");
+            }
         }
+    }
+
+    fn desc(
+        window_id: u32,
+        pid: i32,
+        layer: i32,
+        size: f64,
+        is_on_screen: bool,
+    ) -> crate::windows::WindowDescription {
+        crate::windows::WindowDescription {
+            window_id,
+            pid,
+            app_name: String::new(),
+            title: String::new(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: size,
+                height: size,
+            },
+            layer,
+            is_on_screen,
+            alpha: 1.0,
+        }
+    }
+
+    #[test]
+    fn description_ordering_matches_front_to_back_stacking() {
+        // Front-to-back order (index 0 is frontmost).
+        let raised = [
+            desc(1, 42, 0, 400.0, true),
+            desc(2, 7, 0, 400.0, true),
+            desc(3, 7, 0, 400.0, true),
+        ];
+        assert!(target_above_front_descriptions(&raised, 42, 7));
+        assert!(!window_below_another_app_descriptions(&raised, 42, 1));
+
+        let below = [desc(2, 7, 0, 400.0, true), desc(1, 42, 0, 400.0, true)];
+        assert!(!target_above_front_descriptions(&below, 42, 7));
+        assert!(window_below_another_app_descriptions(&below, 42, 1));
+
+        // Menus, 1x1 helpers, and off-screen windows do not count.
+        let ignored = [
+            desc(9, 42, 101, 200.0, true),
+            desc(8, 42, 0, 1.0, true),
+            desc(7, 42, 0, 400.0, false),
+            desc(4, 7, 25, 400.0, true),
+            desc(5, 7, 0, 400.0, true),
+            desc(6, 42, 0, 400.0, true),
+        ];
+        assert!(!target_above_front_descriptions(&ignored, 42, 7));
+        assert!(window_below_another_app_descriptions(&ignored, 42, 6));
+        assert!(!window_below_another_app_descriptions(&ignored, 42, 99));
+
+        // raised_probe returns precomputed fn when snapshot is present, and
+        // falls back to target_window_above_front when None.
+        assert!((raised_probe(Some(&raised), 42, 7))(42, 7));
+        assert!(!(raised_probe(Some(&below), 42, 7))(42, 7));
+        assert!(std::ptr::fn_addr_eq(
+            raised_probe(None, 42, 7),
+            target_window_above_front as fn(i32, i32) -> bool
+        ));
     }
 }

@@ -36,12 +36,17 @@ impl FocusGuard {
         }
     }
 
-    pub(crate) fn protect(target: i32, prior: Option<i32>, origin: &'static str) -> Self {
+    pub(crate) fn protect_with_windows(
+        target: i32,
+        prior: Option<i32>,
+        origin: &'static str,
+        windows: Option<&[crate::windows::WindowDescription]>,
+    ) -> Self {
         if DesktopMode::foreground() || prior == Some(target) {
             return Self::default();
         }
         let mut guard = Self::arm(target, prior, origin);
-        guard.key_focus = crate::key_focus_guard::protect(target);
+        guard.key_focus = crate::key_focus_guard::protect_with_windows(target, windows);
         guard
     }
 
@@ -63,6 +68,29 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = R>,
 {
+    with_focus_suppressed_with_windows(
+        target_pid,
+        prior_frontmost,
+        origin,
+        crate::windows::OnScreenWindows::default(),
+        f,
+    )
+    .await
+}
+
+/// Like [`with_focus_suppressed`], reusing a request-scoped pre-action
+/// on-screen window snapshot when checking initial stacking order.
+pub(crate) async fn with_focus_suppressed_with_windows<F, Fut, R>(
+    target_pid: Option<i32>,
+    prior_frontmost: Option<i32>,
+    origin: &'static str,
+    windows: crate::windows::OnScreenWindows,
+    f: F,
+) -> R
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = R>,
+{
     if DesktopMode::foreground() {
         return f().await;
     }
@@ -70,7 +98,7 @@ where
         Some(tp) if prior_frontmost != Some(tp) => {
             let mut guard = FocusGuard::arm(tp, prior_frontmost, origin);
             guard.key_focus = cua_driver_core::desktop_state::spawn_blocking(move || {
-                crate::key_focus_guard::protect(tp)
+                crate::key_focus_guard::protect_with_windows(tp, windows.as_deref())
             })
             .await
             .ok()

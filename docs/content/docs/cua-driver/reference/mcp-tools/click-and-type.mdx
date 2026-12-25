@@ -89,7 +89,7 @@ Try background first. Pixel clicks try UIA Invoke before PostMessage. If neither
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| <span id="click--windows--action"></span>`action` | `string` |  | Accessibility action for an element_token target. "expand" opens the element through UIA ExpandCollapsePattern, or clicks the dropdown half of an MSAA split button. Omit for the default invoke. |
+| <span id="click--windows--action"></span>`action` | `string` |  | Accessibility action for an element_token target. "select" invokes UIA SelectionItemPattern for a single left click without modifiers, "expand" or "collapse" invokes UIA ExpandCollapsePattern. For MSAA split buttons, "expand" clicks the dropdown half. Omit for the default invoke. |
 | <span id="click--windows--capture_id"></span>`capture_id` | `string` |  | Optional ID from get_window_state or get_desktop_state. When present, x and y are admitted against that exact capture and the ID is consumed before native dispatch. |
 | <span id="click--windows--count"></span>`count` | `integer` |  | Click count: 1 (single), 2 (double), 3 (triple). Default 1. Range: 1 to 3. |
 | <span id="click--windows--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` |  | Always try background first (default). UIA Invoke or PostMessage keeps the user's window in front. Only retry with foreground after background_unavailable or a verified no-op. Never infer this from the app type. Foreground activates the target for SendInput, then attempts to restore prior focus. |

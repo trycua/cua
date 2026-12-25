@@ -586,8 +586,12 @@ pub(crate) fn injects_input(tool: &str) -> bool {
 
 #[tonic::async_trait]
 impl cua_driver_core::server::ToolProvider for InputTools {
-    fn tools_list(&self) -> serde_json::Value {
-        self.inner.tools_list()
+    async fn tools_list(&self) -> serde_json::Value {
+        self.inner.tools_list().await
+    }
+
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        self.inner.admission_inventory()
     }
 
     async fn invoke_tool(

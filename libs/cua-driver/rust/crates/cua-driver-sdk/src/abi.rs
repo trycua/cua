@@ -807,12 +807,16 @@ pub unsafe extern "C" fn cua_driver_list_tools_json_v1(
 ) -> CuaDriverStatus {
     with_ffi_guard(out_error, || {
         let driver = required_handle(handle)?;
-        let tools = driver.runtime.tools_list().ok_or_else(|| {
-            AbiFailure::new(
-                CuaDriverStatus::Shutdown,
-                "the Cua Driver SDK has been shut down",
-            )
-        })?;
+        let tools = driver
+            .runtime
+            .tools_list()
+            .map_err(|error| AbiFailure::new(CuaDriverStatus::RuntimeUnavailable, error))?
+            .ok_or_else(|| {
+                AbiFailure::new(
+                    CuaDriverStatus::Shutdown,
+                    "the Cua Driver SDK has been shut down",
+                )
+            })?;
         let out_json = out_json.as_mut().ok_or_else(|| {
             AbiFailure::new(CuaDriverStatus::NullPointer, "out_json must not be null")
         })?;

@@ -67,16 +67,51 @@ mod snapshot_window_id_tests {
         );
         assert!(super::native_window_id(Some((1_u64 << 32) | 7)).is_err());
     }
+
+    #[test]
+    fn default_window_for_pid_in_picks_frontmost_visible_layer0_window_at_least_2x2() {
+        let desc = |window_id, pid, layer, is_on_screen, width, height| {
+            crate::windows::WindowDescription {
+                window_id,
+                pid,
+                app_name: "App".into(),
+                title: String::new(),
+                bounds: crate::windows::WindowBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width,
+                    height,
+                },
+                layer,
+                is_on_screen,
+                alpha: 1.0,
+            }
+        };
+        let windows = [
+            desc(1, 99, 0, true, 500.0, 400.0),
+            desc(2, 42, 8, true, 500.0, 400.0),
+            desc(3, 42, 0, false, 500.0, 400.0),
+            desc(4, 42, 0, true, 1.0, 400.0),
+            desc(5, 42, 0, true, 500.0, 1.0),
+            desc(6, 42, 0, true, 2.0, 2.0),
+            desc(7, 42, 0, true, 800.0, 600.0),
+        ];
+        assert_eq!(super::default_window_for_pid_in(&windows, 42), Some(6));
+        assert_eq!(super::default_window_for_pid_in(&windows, 7), None);
+    }
 }
 
 fn pid_window_target_candidates(pid: i64) -> Vec<WindowTargetCandidate> {
     let Ok(pid) = i32::try_from(pid) else {
         return Vec::new();
     };
-    let enumeration = crate::windows::all_windows_with_space_snapshot();
+    let enumeration = crate::windows::pid_layer0_windows_with_space_snapshot(pid);
     let mut windows = enumeration.windows;
-    windows.retain(|window| window.pid == pid);
-    crate::window_kind::classify(&mut windows, enumeration.current_space_id.is_some());
+    crate::window_kind::classify(
+        &mut windows,
+        enumeration.current_space_id.is_some(),
+        enumeration.all_descriptions.as_deref(),
+    );
     window_target_candidates_for_pid(windows, pid)
 }
 
@@ -489,14 +524,23 @@ pub(crate) fn windowserver_connection_refusal(
 /// frontmost on-screen window.
 pub(crate) fn default_window_for_pid(pid: i32) -> Option<u32> {
     let focused = crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| window.root);
-    focused.or_else(|| {
-        crate::windows::all_windows()
-            .into_iter()
-            .filter(|window| window.pid == pid && window.is_on_screen && window.layer == 0)
-            .filter(|window| window.bounds.width >= 2.0 && window.bounds.height >= 2.0)
-            .max_by_key(|window| window.z_index)
-            .map(|window| window.window_id)
-    })
+    focused.or_else(|| default_window_for_pid_in(&crate::windows::on_screen_descriptions(), pid))
+}
+
+fn default_window_for_pid_in(
+    windows: &[crate::windows::WindowDescription],
+    pid: i32,
+) -> Option<u32> {
+    windows
+        .iter()
+        .find(|window| {
+            window.pid == pid
+                && window.is_on_screen
+                && window.layer == 0
+                && window.bounds.width >= 2.0
+                && window.bounds.height >= 2.0
+        })
+        .map(|window| window.window_id)
 }
 
 /// The caller holds the desktop lane and retains any addressed element.
@@ -512,7 +556,7 @@ fn decide_background_window_action_blocking(
         ExactWindowTarget,
     };
     let target = ExactWindowTarget { pid, window_id };
-    let mut source = LiveFactSource::new(pid, window_id, element_ptr);
+    let mut source = LiveFactSource::for_action(pid, window_id, element_ptr, action, locked_input);
     let (facts, decision, _) = cua_driver_core::background_retry::decide_with_retry(
         &mut source,
         cua_driver_core::background_retry::RetryPolicy::DEFAULT,
@@ -553,6 +597,8 @@ pub(crate) struct LiveFactSource {
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
+    count_competing_keyboard: bool,
+    count_locked_siblings: bool,
     started: std::time::Instant,
 }
 
@@ -562,14 +608,40 @@ impl LiveFactSource {
             pid,
             window_id,
             element_ptr,
+            count_competing_keyboard: true,
+            count_locked_siblings: true,
             started: std::time::Instant::now(),
+        }
+    }
+
+    fn for_action(
+        pid: i32,
+        window_id: u32,
+        element_ptr: Option<usize>,
+        action: cua_driver_core::background_input::BackgroundAction,
+        locked_input: bool,
+    ) -> Self {
+        use cua_driver_core::background_input::BackgroundAction;
+        Self {
+            count_competing_keyboard: matches!(
+                action,
+                BackgroundAction::InsertText | BackgroundAction::GenericKey
+            ),
+            count_locked_siblings: locked_input,
+            ..Self::new(pid, window_id, element_ptr)
         }
     }
 }
 
 impl cua_driver_core::background_retry::FactSource for LiveFactSource {
     fn gather(&mut self) -> cua_driver_core::background_input::BackgroundTargetFacts {
-        crate::ax::exact_target::gather_background_facts(self.pid, self.window_id, self.element_ptr)
+        crate::ax::exact_target::gather_background_facts_for(
+            self.pid,
+            self.window_id,
+            self.element_ptr,
+            self.count_competing_keyboard,
+            self.count_locked_siblings,
+        )
     }
     fn elapsed(&mut self) -> std::time::Duration {
         self.started.elapsed()
@@ -700,20 +772,30 @@ pub(crate) fn key_scope_or_refusal(
 /// press is routed to `window_id` by number, so it would land on the window
 /// under the popup the caller sees. Foreground delivery is not checked: it
 /// goes through the HID tap and hits the surface on top.
-pub(crate) async fn refuse_point_under_own_popup(
+///
+/// Reuses or populates a request-scoped on-screen snapshot so subsequent
+/// pre-action checks avoid repeating `CGWindowListCopyWindowInfo`.
+pub(crate) async fn refuse_point_under_own_popup_with_windows(
     pid: i32,
     window_id: u32,
     x: f64,
     y: f64,
-) -> Result<(), cua_driver_core::protocol::ToolResult> {
-    let cover = tokio::task::spawn_blocking(move || {
-        crate::windows::same_app_surface_over(pid, window_id, x, y)
+    mut windows: crate::windows::OnScreenWindows,
+) -> Result<crate::windows::OnScreenWindows, cua_driver_core::protocol::ToolResult> {
+    let (cover, windows) = tokio::task::spawn_blocking(move || {
+        let cover = crate::windows::same_app_surface_over_in(
+            windows.get_or_capture(),
+            pid,
+            window_id,
+            x,
+            y,
+        );
+        (cover, windows)
     })
     .await
-    .ok()
-    .flatten();
+    .unwrap_or_else(|_| (None, crate::windows::OnScreenWindows::default()));
     let Some(cover) = cover else {
-        return Ok(());
+        return Ok(windows);
     };
     // The popup's own id may resolve to no AXWindow; name the window whose
     // tree holds its items (#7672).

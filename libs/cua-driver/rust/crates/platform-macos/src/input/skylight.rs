@@ -14,6 +14,8 @@
 use core_graphics::geometry::CGPoint;
 use cua_driver_core::desktop_state::{desktop, Dispatch, Mode, Window, Worker};
 use libc::pid_t;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{c_void, CStr};
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,6 +61,10 @@ symbols! {
     /// `(cid, selector, window ids)`, a +1 array of Space ids.
     fn copy_spaces_for_windows_fn(u32, i32, *const c_void) -> *mut c_void
         = c"SLSCopySpacesForWindows" | c"CGSCopySpacesForWindows";
+    /// `(cid)`, a +1 `CFArray` of per-display `CFDictionary` records describing
+    /// each managed display's identifier, current Space, and Space list.
+    fn copy_managed_display_spaces_fn(u32) -> *mut c_void
+        = c"SLSCopyManagedDisplaySpaces" | c"CGSCopyManagedDisplaySpaces";
     /// `(cid, window)`, a +1 display identifier string.
     fn copy_managed_display_for_window_fn(u32, u32) -> *mut c_void
         = c"SLSCopyManagedDisplayForWindow" | c"CGSCopyManagedDisplayForWindow";
@@ -219,12 +225,15 @@ fn restore_target(
 
 /// `pid`'s on-screen layer-0 windows, front to back.
 fn app_window_order(pid: pid_t) -> Vec<u32> {
-    let mut windows: Vec<_> = crate::windows::visible_windows()
-        .into_iter()
+    app_window_order_in(&crate::windows::on_screen_descriptions(), pid)
+}
+
+fn app_window_order_in(windows: &[crate::windows::WindowDescription], pid: pid_t) -> Vec<u32> {
+    windows
+        .iter()
         .filter(|w| w.pid == pid && w.layer == 0 && w.is_on_screen)
-        .collect();
-    windows.sort_by_key(|w| std::cmp::Reverse(w.z_index));
-    windows.into_iter().map(|w| w.window_id).collect()
+        .map(|w| w.window_id)
+        .collect()
 }
 
 impl WindowKeyScope {
@@ -615,24 +624,199 @@ fn nonzero_space_id(space_id: Option<u64>) -> Option<u64> {
     space_id.filter(|id| *id != 0)
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ManagedDisplaySpaces {
+    space_to_display_current_space: HashMap<u64, u64>,
+    display_current_space: HashMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpaceLookup {
+    SingleDisplay(u64),
+    MultiDisplay,
+    Unmapped,
+}
+
+fn parse_space_dict_id(
+    dict: &core_foundation::dictionary::CFDictionary<*const c_void, *const c_void>,
+    id64_key: *const c_void,
+    managed_space_id_key: *const c_void,
+    number_type: core_foundation::base::CFTypeID,
+) -> Option<u64> {
+    use core_foundation::{
+        base::{CFGetTypeID, TCFType},
+        number::CFNumber,
+    };
+
+    let value = dict
+        .find(id64_key)
+        .or_else(|| dict.find(managed_space_id_key))?;
+    let value = *value;
+    if value.is_null() || unsafe { CFGetTypeID(value) } != number_type {
+        return None;
+    }
+    let number = unsafe { CFNumber::wrap_under_get_rule(value as _) };
+    nonzero_space_id(u64::try_from(number.to_i64()?).ok())
+}
+
+/// Parse the `CFArray` returned by `SLSCopyManagedDisplaySpaces`.
+///
+/// Returns `None` if the value is null, not an array, or any display/Space
+/// entry is missing required fields, has an unexpected CoreFoundation type, or
+/// disagrees on a display's active Space. Callers then fail closed to per-window
+/// `SLSCopyManagedDisplayForWindow` + `SLSManagedDisplayGetCurrentSpace`.
+fn parse_managed_display_spaces(
+    raw: core_foundation::base::CFTypeRef,
+) -> Option<ManagedDisplaySpaces> {
+    use core_foundation::{
+        array::CFArray,
+        base::{CFGetTypeID, CFTypeRef, TCFType},
+        dictionary::CFDictionary,
+        number::CFNumber,
+        string::CFString,
+    };
+
+    let array_type = CFArray::<CFTypeRef>::type_id();
+    let dict_type = CFDictionary::<*const c_void, *const c_void>::type_id();
+    let string_type = CFString::type_id();
+    let number_type = CFNumber::type_id();
+
+    if raw.is_null() || unsafe { CFGetTypeID(raw) } != array_type {
+        return None;
+    }
+
+    let displays: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_get_rule(raw as _) };
+    let display_id_key = CFString::from_static_string("Display Identifier");
+    let current_space_key = CFString::from_static_string("Current Space");
+    let spaces_key = CFString::from_static_string("Spaces");
+    let id64_key = CFString::from_static_string("id64");
+    let managed_space_id_key = CFString::from_static_string("ManagedSpaceID");
+
+    let display_id_ref = display_id_key.as_concrete_TypeRef() as *const c_void;
+    let current_space_ref = current_space_key.as_concrete_TypeRef() as *const c_void;
+    let spaces_ref = spaces_key.as_concrete_TypeRef() as *const c_void;
+    let id64_ref = id64_key.as_concrete_TypeRef() as *const c_void;
+    let managed_space_id_ref = managed_space_id_key.as_concrete_TypeRef() as *const c_void;
+
+    let mut parsed = ManagedDisplaySpaces::default();
+    for entry in displays.iter() {
+        let entry = *entry;
+        if entry.is_null() || unsafe { CFGetTypeID(entry) } != dict_type {
+            return None;
+        }
+        let display_dict: CFDictionary<*const c_void, *const c_void> =
+            unsafe { CFDictionary::wrap_under_get_rule(entry as _) };
+
+        let id_ptr = *display_dict.find(display_id_ref)?;
+        if id_ptr.is_null() || unsafe { CFGetTypeID(id_ptr) } != string_type {
+            return None;
+        }
+        let display_id = unsafe { CFString::wrap_under_get_rule(id_ptr as _) }.to_string();
+        if display_id.is_empty() {
+            return None;
+        }
+
+        let current_ptr = *display_dict.find(current_space_ref)?;
+        if current_ptr.is_null() || unsafe { CFGetTypeID(current_ptr) } != dict_type {
+            return None;
+        }
+        let current_dict: CFDictionary<*const c_void, *const c_void> =
+            unsafe { CFDictionary::wrap_under_get_rule(current_ptr as _) };
+        let current_space =
+            parse_space_dict_id(&current_dict, id64_ref, managed_space_id_ref, number_type)?;
+
+        if parsed
+            .display_current_space
+            .insert(display_id, current_space)
+            .is_some_and(|prev| prev != current_space)
+        {
+            return None;
+        }
+
+        let spaces_ptr = *display_dict.find(spaces_ref)?;
+        if spaces_ptr.is_null() || unsafe { CFGetTypeID(spaces_ptr) } != array_type {
+            return None;
+        }
+        let spaces: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_get_rule(spaces_ptr as _) };
+        for space_entry in spaces.iter() {
+            let space_entry = *space_entry;
+            if space_entry.is_null() || unsafe { CFGetTypeID(space_entry) } != dict_type {
+                return None;
+            }
+            let space_dict: CFDictionary<*const c_void, *const c_void> =
+                unsafe { CFDictionary::wrap_under_get_rule(space_entry as _) };
+            let space_id =
+                parse_space_dict_id(&space_dict, id64_ref, managed_space_id_ref, number_type)?;
+            if parsed
+                .space_to_display_current_space
+                .insert(space_id, current_space)
+                .is_some_and(|prev| prev != current_space)
+            {
+                return None;
+            }
+        }
+    }
+
+    Some(parsed)
+}
+
+fn load_managed_display_spaces(connection_id: u32) -> ManagedDisplaySpaces {
+    use core_foundation::base::{CFType, TCFType};
+
+    let Some(copy_display_spaces) = copy_managed_display_spaces_fn() else {
+        return ManagedDisplaySpaces::default();
+    };
+    let raw_ptr = unsafe { copy_display_spaces(connection_id) };
+    if raw_ptr.is_null() {
+        return ManagedDisplaySpaces::default();
+    }
+    let owned = unsafe { CFType::wrap_under_create_rule(raw_ptr as _) };
+    parse_managed_display_spaces(owned.as_CFTypeRef()).unwrap_or_default()
+}
+
 /// A consistent WindowServer connection and active-Space snapshot for one
-/// enumeration. Space membership must be queried one window at a time:
+/// enumeration. Never stored across calls so Space switches, display hot-plugs,
+/// and Mission Control transitions are always read live.
+///
+/// Space membership is queried one window at a time because
 /// `SLSCopySpacesForWindows` returns the set union for its input window list,
-/// not a positionally aligned result.
+/// not a positionally aligned result. Managed display → Space mappings are read
+/// once per enumeration via `SLSCopyManagedDisplaySpaces`, avoiding two extra
+/// per-window SkyLight calls for windows confined to a single display.
 pub(crate) struct SpaceQuery {
     connection_id: u32,
     current_space_id: Option<u64>,
+    space_to_display_current_space: HashMap<u64, u64>,
+    snapshot_display_current_space: HashMap<String, u64>,
+    /// Per-enumeration fallback cache for `SLSManagedDisplayGetCurrentSpace`,
+    /// keyed by display identifier.
+    live_display_current_space: RefCell<HashMap<String, Option<u64>>>,
 }
 
 impl SpaceQuery {
     pub(crate) fn new() -> Option<Self> {
         let connection_id = main_connection_id()?;
+        let managed = load_managed_display_spaces(connection_id);
         Some(Self {
             connection_id,
             current_space_id: nonzero_space_id(
                 active_space_fn().map(|f| unsafe { f(connection_id) }),
             ),
+            space_to_display_current_space: managed.space_to_display_current_space,
+            snapshot_display_current_space: managed.display_current_space,
+            live_display_current_space: RefCell::new(HashMap::new()),
         })
+    }
+
+    #[cfg(test)]
+    fn from_managed_for_test(managed: ManagedDisplaySpaces) -> Self {
+        Self {
+            connection_id: 0,
+            current_space_id: None,
+            space_to_display_current_space: managed.space_to_display_current_space,
+            snapshot_display_current_space: managed.display_current_space,
+            live_display_current_space: RefCell::new(HashMap::new()),
+        }
     }
 
     pub(crate) fn current_space_id(&self) -> Option<u64> {
@@ -680,25 +864,93 @@ impl SpaceQuery {
         (!space_ids.is_empty()).then_some(space_ids)
     }
 
+    fn resolve_space_ids(&self, space_ids: &[u64]) -> SpaceLookup {
+        let mut resolved: Option<u64> = None;
+        let mut multi_display = false;
+        for &space_id in space_ids {
+            let Some(&current_space) = self.space_to_display_current_space.get(&space_id) else {
+                return SpaceLookup::Unmapped;
+            };
+            match resolved {
+                None => resolved = Some(current_space),
+                Some(existing) if existing != current_space => multi_display = true,
+                Some(_) => {}
+            }
+        }
+        if multi_display {
+            SpaceLookup::MultiDisplay
+        } else {
+            resolved.map_or(SpaceLookup::Unmapped, SpaceLookup::SingleDisplay)
+        }
+    }
+
+    fn current_space_for_window_with<D>(
+        &self,
+        space_ids: &[u64],
+        display_for_window: impl FnOnce() -> Option<(String, D)>,
+        current_space_for_display: impl FnOnce(&D) -> Option<u64>,
+    ) -> Option<u64> {
+        let lookup = self.resolve_space_ids(space_ids);
+        if let SpaceLookup::SingleDisplay(current_space) = lookup {
+            return Some(current_space);
+        }
+        let (display_id, display_handle) = display_for_window()?;
+        if let Some(&cached) = self.live_display_current_space.borrow().get(&display_id) {
+            return cached;
+        }
+        if lookup == SpaceLookup::MultiDisplay {
+            if let Some(&snapshot_space) = self.snapshot_display_current_space.get(&display_id) {
+                return Some(snapshot_space);
+            }
+        }
+        let live_space = nonzero_space_id(current_space_for_display(&display_handle));
+        self.live_display_current_space
+            .borrow_mut()
+            .insert(display_id, live_space);
+        live_space
+    }
+
     /// Return the active Space on the display WindowServer associates with
     /// `window_id`. This avoids comparing every window against the main
     /// display's active Space when displays use independent Spaces.
-    pub(crate) fn current_space_for_window(&self, window_id: u32) -> Option<u64> {
-        use core_foundation::{base::TCFType, string::CFString};
+    ///
+    /// Resolves directly from the single-enumeration display-Space map when all
+    /// `space_ids` belong to the same display; otherwise fails closed to
+    /// `SLSCopyManagedDisplayForWindow` and `SLSManagedDisplayGetCurrentSpace`
+    /// (cached per display identifier for this enumeration).
+    pub(crate) fn current_space_for_window(
+        &self,
+        window_id: u32,
+        space_ids: &[u64],
+    ) -> Option<u64> {
+        use core_foundation::{
+            base::{CFGetTypeID, CFType, TCFType},
+            string::CFString,
+        };
 
-        let copy_display = copy_managed_display_for_window_fn()?;
-        let get_current_space = managed_display_get_current_space_fn()?;
-        let display_ptr = unsafe { copy_display(self.connection_id, window_id) };
-        if display_ptr.is_null() {
-            return None;
-        }
-        let display = unsafe { CFString::wrap_under_create_rule(display_ptr as _) };
-        nonzero_space_id(Some(unsafe {
-            get_current_space(
-                self.connection_id,
-                display.as_concrete_TypeRef() as *const c_void,
-            )
-        }))
+        self.current_space_for_window_with(
+            space_ids,
+            || {
+                let copy_display = copy_managed_display_for_window_fn()?;
+                let display_ptr = unsafe { copy_display(self.connection_id, window_id) };
+                if display_ptr.is_null() {
+                    return None;
+                }
+                let owned = unsafe { CFType::wrap_under_create_rule(display_ptr as _) };
+                if unsafe { CFGetTypeID(owned.as_CFTypeRef()) } != CFString::type_id() {
+                    return None;
+                }
+                let display_id =
+                    unsafe { CFString::wrap_under_get_rule(owned.as_CFTypeRef() as _) }.to_string();
+                Some((display_id, owned))
+            },
+            |display_handle| {
+                let get_current_space = managed_display_get_current_space_fn()?;
+                Some(unsafe {
+                    get_current_space(self.connection_id, display_handle.as_CFTypeRef())
+                })
+            },
+        )
     }
 }
 
@@ -924,16 +1176,25 @@ impl Drop for InAppActivation {
 /// The CGWindowID of `pid`'s key window: its `AXFocusedWindow`, else its
 /// frontmost on-screen layer-0 window.
 pub fn key_window_of_pid(pid: pid_t) -> Option<u32> {
+    key_window_of_pid_with_windows(pid, None)
+}
+
+/// Like [`key_window_of_pid`], reusing a front-to-back on-screen snapshot when
+/// `AXFocusedWindow` is absent.
+pub(crate) fn key_window_of_pid_with_windows(
+    pid: pid_t,
+    on_screen: Option<&[crate::windows::WindowDescription]>,
+) -> Option<u32> {
     use crate::ax::bindings::{ax_get_window_id, copy_element_attr, Ax};
     let focused = Ax::app(pid)
         .and_then(|app| unsafe { copy_element_attr(*app, "AXFocusedWindow") })
         .and_then(|window| unsafe { ax_get_window_id(*window) });
-    focused.or_else(|| {
-        crate::windows::visible_windows()
-            .into_iter()
-            .filter(|w| w.pid == pid && w.layer == 0 && w.is_on_screen)
-            .max_by_key(|w| w.z_index)
-            .map(|w| w.window_id)
+    focused.or_else(|| match on_screen {
+        Some(windows) => crate::windows::frontmost_visible_layer0_window_id(windows, pid),
+        None => crate::windows::frontmost_visible_layer0_window_id(
+            &crate::windows::on_screen_descriptions(),
+            pid,
+        ),
     })
 }
 
@@ -1849,6 +2110,276 @@ mod tests {
             super::window_at_point_below(f64::NEG_INFINITY, 0.0, 42),
             None
         );
+    }
+
+    #[test]
+    fn parse_managed_display_spaces_reads_valid_maps_and_rejects_malformed_inputs() {
+        use core_foundation::{
+            array::CFArray,
+            base::{CFType, TCFType},
+            dictionary::CFDictionary,
+            number::CFNumber,
+            string::CFString,
+        };
+
+        let space_dict = |key: &str, id: i64| -> CFType {
+            CFDictionary::from_CFType_pairs(&[(
+                CFString::new(key).as_CFType(),
+                CFNumber::from(id).as_CFType(),
+            )])
+            .as_CFType()
+        };
+        let display_dict = |id: &str, current: CFType, spaces: Vec<CFType>| -> CFType {
+            let spaces_arr = CFArray::from_CFTypes(&spaces);
+            CFDictionary::from_CFType_pairs(&[
+                (
+                    CFString::new("Display Identifier").as_CFType(),
+                    CFString::new(id).as_CFType(),
+                ),
+                (CFString::new("Current Space").as_CFType(), current),
+                (CFString::new("Spaces").as_CFType(), spaces_arr.as_CFType()),
+            ])
+            .as_CFType()
+        };
+        let wrap_displays = |items: &[CFType]| -> CFArray<CFType> { CFArray::from_CFTypes(items) };
+
+        // Valid multi-display array, including ManagedSpaceID fallback when id64 is absent.
+        let disp_a = display_dict(
+            "UUID-A",
+            space_dict("id64", 1),
+            vec![space_dict("id64", 1), space_dict("ManagedSpaceID", 2)],
+        );
+        let disp_b = display_dict(
+            "UUID-B",
+            space_dict("ManagedSpaceID", 3),
+            vec![space_dict("id64", 3), space_dict("id64", 4)],
+        );
+        let valid = wrap_displays(&[disp_a.clone(), disp_b.clone()]);
+        let parsed = parse_managed_display_spaces(valid.as_CFTypeRef()).expect("valid map");
+        assert_eq!(
+            parsed.space_to_display_current_space,
+            HashMap::from([(1, 1), (2, 1), (3, 3), (4, 3)])
+        );
+        assert_eq!(
+            parsed.display_current_space,
+            HashMap::from([("UUID-A".to_owned(), 1), ("UUID-B".to_owned(), 3)])
+        );
+
+        // Empty array parses to empty maps (every lookup falls back).
+        let empty = wrap_displays(&[]);
+        assert_eq!(
+            parse_managed_display_spaces(empty.as_CFTypeRef()),
+            Some(ManagedDisplaySpaces::default())
+        );
+
+        // Null and wrong root type fail closed.
+        assert_eq!(parse_managed_display_spaces(std::ptr::null()), None);
+        let not_array = CFString::new("oops");
+        assert_eq!(parse_managed_display_spaces(not_array.as_CFTypeRef()), None);
+
+        // Malformed entries fail closed.
+        let corrupt_id64 = CFDictionary::from_CFType_pairs(&[
+            (
+                CFString::new("id64").as_CFType(),
+                CFString::new("bad").as_CFType(),
+            ),
+            (
+                CFString::new("ManagedSpaceID").as_CFType(),
+                CFNumber::from(1i64).as_CFType(),
+            ),
+        ])
+        .as_CFType();
+        let bad_cases = [
+            wrap_displays(&[CFString::new("not-a-dict").as_CFType()]),
+            wrap_displays(&[display_dict(
+                "",
+                space_dict("id64", 1),
+                vec![space_dict("id64", 1)],
+            )]),
+            wrap_displays(&[display_dict(
+                "UUID-A",
+                space_dict("id64", 0),
+                vec![space_dict("id64", 1)],
+            )]),
+            wrap_displays(&[display_dict(
+                "UUID-A",
+                space_dict("id64", -1),
+                vec![space_dict("id64", 1)],
+            )]),
+            wrap_displays(&[display_dict(
+                "UUID-A",
+                corrupt_id64,
+                vec![space_dict("id64", 1)],
+            )]),
+            wrap_displays(&[display_dict(
+                "UUID-A",
+                space_dict("id64", 1),
+                vec![space_dict("id64", 0)],
+            )]),
+            // Conflicting duplicate display identifier.
+            wrap_displays(&[
+                disp_a.clone(),
+                display_dict("UUID-A", space_dict("id64", 9), vec![space_dict("id64", 9)]),
+            ]),
+            // Same space ID mapped under two displays with different current Spaces.
+            wrap_displays(&[
+                disp_a,
+                display_dict("UUID-B", space_dict("id64", 3), vec![space_dict("id64", 2)]),
+            ]),
+        ];
+        for bad in bad_cases {
+            assert_eq!(parse_managed_display_spaces(bad.as_CFTypeRef()), None);
+        }
+    }
+
+    #[test]
+    fn space_query_maps_single_display_and_fails_closed_for_multi_display_or_missing() {
+        let managed = ManagedDisplaySpaces {
+            space_to_display_current_space: HashMap::from([(1, 1), (2, 1), (3, 3), (4, 3)]),
+            display_current_space: HashMap::from([
+                ("UUID-A".to_owned(), 1),
+                ("UUID-B".to_owned(), 3),
+            ]),
+        };
+        let query = SpaceQuery::from_managed_for_test(managed);
+
+        // Single-display and multi-display independent Spaces resolve with 0 fallback calls.
+        assert_eq!(
+            query.current_space_for_window_with(
+                &[2],
+                || panic!("must not query display for single-display Space"),
+                |_: &()| panic!("must not query live display Space"),
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            query.current_space_for_window_with(
+                &[1, 2],
+                || panic!("must not query display for same-display Spaces"),
+                |_: &()| panic!("must not query live display Space"),
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            query.current_space_for_window_with(
+                &[4],
+                || panic!("must not query display for secondary-display Space"),
+                |_: &()| panic!("must not query live display Space"),
+            ),
+            Some(3)
+        );
+
+        // Sticky window spanning displays resolves display then uses snapshot without live IPC.
+        let mut display_calls = 0usize;
+        assert_eq!(
+            query.current_space_for_window_with(
+                &[2, 4],
+                || {
+                    display_calls += 1;
+                    Some(("UUID-B".to_owned(), ()))
+                },
+                |_: &()| panic!("sticky window with known Spaces must reuse snapshot display map"),
+            ),
+            Some(3)
+        );
+        assert_eq!(display_calls, 1);
+
+        // Spanning window that also contains an unmapped Space fails closed to live IPC
+        // instead of trusting the snapshot, then caches the live result per display UUID.
+        let mut live_calls = 0usize;
+        assert_eq!(
+            query.current_space_for_window_with(
+                &[2, 99, 4],
+                || Some(("UUID-A".to_owned(), ())),
+                |_: &()| {
+                    live_calls += 1;
+                    Some(99)
+                },
+            ),
+            Some(99)
+        );
+        assert_eq!(live_calls, 1);
+
+        // Subsequent unmapped lookup on the same display reuses the per-enumeration live cache.
+        assert_eq!(
+            query.current_space_for_window_with(
+                &[100],
+                || Some(("UUID-A".to_owned(), ())),
+                |_: &()| panic!("live display Space must be cached within one SpaceQuery"),
+            ),
+            Some(99)
+        );
+
+        // Empty slice and missing/malformed snapshot fall back and cache 0/None per display UUID.
+        let empty_query = SpaceQuery::from_managed_for_test(ManagedDisplaySpaces::default());
+        let mut empty_live_calls = 0usize;
+        assert_eq!(
+            empty_query.current_space_for_window_with(
+                &[],
+                || Some(("Main".to_owned(), ())),
+                |_: &()| {
+                    empty_live_calls += 1;
+                    Some(0)
+                },
+            ),
+            None
+        );
+        assert_eq!(empty_live_calls, 1);
+        assert_eq!(
+            empty_query.current_space_for_window_with(
+                &[1],
+                || Some(("Main".to_owned(), ())),
+                |_: &()| panic!("cached None/0 must not re-query within one SpaceQuery"),
+            ),
+            None
+        );
+        assert_eq!(
+            empty_query.current_space_for_window_with(
+                &[1],
+                || None::<(String, ())>,
+                |_: &()| panic!("missing display must return None without querying current Space"),
+            ),
+            None
+        );
+
+        // A new SpaceQuery starts with a fresh cache (no cross-enumeration sharing).
+        let fresh_query = SpaceQuery::from_managed_for_test(ManagedDisplaySpaces::default());
+        assert_eq!(
+            fresh_query.current_space_for_window_with(
+                &[1],
+                || Some(("Main".to_owned(), ())),
+                |_: &()| Some(7),
+            ),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn app_window_order_in_preserves_front_to_back_layer0_on_screen_windows() {
+        let desc = |window_id, pid, layer, is_on_screen| crate::windows::WindowDescription {
+            window_id,
+            pid,
+            app_name: "App".into(),
+            title: String::new(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer,
+            is_on_screen,
+            alpha: 1.0,
+        };
+        let windows = [
+            desc(10, 99, 0, true),
+            desc(11, 42, 3, true),
+            desc(12, 42, 0, false),
+            desc(13, 42, 0, true),
+            desc(14, 42, 0, true),
+        ];
+        assert_eq!(app_window_order_in(&windows, 42), vec![13, 14]);
+        assert!(app_window_order_in(&windows, 7).is_empty());
     }
 }
 

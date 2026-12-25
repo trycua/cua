@@ -91,15 +91,7 @@ impl SdkAdapter {
     }
 
     pub async fn load(driver: Arc<CuaDriver>) -> anyhow::Result<Arc<Self>> {
-        let tools_json = driver
-            .list_tools_json()
-            .await
-            .map_err(|error| anyhow::anyhow!("load SDK tool inventory: {error}"))?;
-        let tools_list: Value = serde_json::from_str(&tools_json)
-            .map_err(|error| anyhow::anyhow!("parse SDK tool inventory: {error}"))?;
-        if !tools_list.get("tools").is_some_and(Value::is_array) {
-            anyhow::bail!("SDK tool inventory omitted tools array");
-        }
+        let tools_list = fetch_tools_list(&driver).await?;
         let runtime_prefix = driver.runtime_scope_prefix().ok_or_else(|| {
             anyhow::anyhow!("SDK adapter requires a directly owned embedded runtime")
         })?;
@@ -156,8 +148,17 @@ impl SdkAdapter {
         &self.tools_list
     }
 
-    pub fn tools_list(&self) -> Value {
-        let mut list = self.tools_list.clone();
+    pub async fn tools_list(&self) -> Value {
+        let mut list = match fetch_tools_list(&self.driver).await {
+            Ok(list) => list,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "live SDK tool listing failed; falling back to cached startup inventory"
+                );
+                self.tools_list.clone()
+            }
+        };
         if let Some(tools) = list.get_mut("tools").and_then(Value::as_array_mut) {
             if let Some(tool) = tools
                 .iter_mut()
@@ -197,8 +198,8 @@ impl SdkAdapter {
     }
 
     /// Legacy daemon inventory shape consumed by released socket clients.
-    pub fn daemon_tools_list(&self) -> Value {
-        daemon_tools_list_from(&self.tools_list())
+    pub async fn daemon_tools_list(&self) -> Value {
+        daemon_tools_list_from(&self.tools_list().await)
     }
 
     pub async fn invoke_raw(&self, name: &str, arguments: Value) -> Result<Value, String> {
@@ -444,6 +445,19 @@ impl SdkAdapter {
     }
 }
 
+async fn fetch_tools_list(driver: &CuaDriver) -> anyhow::Result<Value> {
+    let tools_json = driver
+        .list_tools_json()
+        .await
+        .map_err(|error| anyhow::anyhow!("load SDK tool inventory: {error}"))?;
+    let tools_list: Value = serde_json::from_str(&tools_json)
+        .map_err(|error| anyhow::anyhow!("parse SDK tool inventory: {error}"))?;
+    if !tools_list.get("tools").is_some_and(Value::is_array) {
+        anyhow::bail!("SDK tool inventory omitted tools array");
+    }
+    Ok(tools_list)
+}
+
 fn daemon_tools_list_from(tools_list: &Value) -> Value {
     let tools = tools_list
             .get("tools")
@@ -487,8 +501,8 @@ impl ToolProvider for SdkAdapter {
         std::borrow::Cow::Borrowed(self.inventory())
     }
 
-    fn tools_list(&self) -> Value {
-        self.tools_list()
+    async fn tools_list(&self) -> Value {
+        SdkAdapter::tools_list(self).await
     }
 
     fn is_known_tool(&self, name: &str) -> bool {
@@ -759,5 +773,109 @@ mod tests {
 
         sdk.end_session(session).await.expect("end session");
         sdk.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn tools_list_reflects_live_perception_availability_without_recreating_adapter() {
+        use cua_driver_core::perception_client::{
+            PerceptionClient, PerceptionClientHandle, PerceptionClientResolver,
+            PerceptionWorkerConfig, ResolutionDeferred,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        static INSTALLED: AtomicBool = AtomicBool::new(false);
+        static RESOLUTIONS: AtomicUsize = AtomicUsize::new(0);
+
+        struct ToggleResolver;
+
+        impl PerceptionClientResolver for ToggleResolver {
+            fn fingerprint(&self) -> String {
+                INSTALLED.load(Ordering::SeqCst).to_string()
+            }
+
+            fn resolve(&self) -> Result<PerceptionClient, ResolutionDeferred> {
+                RESOLUTIONS.fetch_add(1, Ordering::SeqCst);
+                if INSTALLED.load(Ordering::SeqCst) {
+                    Ok(PerceptionClient::new(PerceptionWorkerConfig::new(
+                        "/definitely/not/a/perception-worker",
+                    ))
+                    .unwrap())
+                } else {
+                    Ok(PerceptionClient::unavailable())
+                }
+            }
+        }
+
+        fn register_toggle_perception(registry: &mut cua_driver_core::tool::ToolRegistry) {
+            registry
+                .register_perception_tool(PerceptionClientHandle::live(Arc::new(ToggleResolver)));
+        }
+
+        let _runtime_guard = crate::test_runtime_lock().lock().await;
+        INSTALLED.store(false, Ordering::SeqCst);
+        RESOLUTIONS.store(0, Ordering::SeqCst);
+
+        let driver =
+            cua_driver_sdk::CuaDriver::create_for_host(cua_driver_sdk::DriverHostOptions {
+                cursor: cursor_overlay::CursorConfig {
+                    enabled: false,
+                    ..cursor_overlay::CursorConfig::default()
+                },
+                host_owns_permission_ux: false,
+                host_bundle_id: None,
+                prepare_desktop_environment: false,
+                register_host_tools: Some(register_toggle_perception),
+                authorization_host: None,
+                activity_observer: None,
+            });
+        let sdk = SdkAdapter::load(driver).await.expect("SDK adapter");
+        let perception_description = |listed: &Value| {
+            listed["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == "parse_visual_regions")
+                .expect("parse_visual_regions is listed")["description"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let missing = perception_description(&sdk.tools_list().await);
+        assert!(missing.starts_with("Not available now:"), "{missing}");
+        let missing_daemon = perception_description(&sdk.daemon_tools_list().await);
+        assert_eq!(missing_daemon, missing);
+        let resolutions_before_admission = RESOLUTIONS.load(Ordering::SeqCst);
+        let admission = ToolProvider::admission_inventory(sdk.as_ref());
+        assert!(matches!(admission, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(
+            RESOLUTIONS.load(Ordering::SeqCst),
+            resolutions_before_admission,
+            "admission_inventory must remain synchronous and zero-I/O"
+        );
+
+        INSTALLED.store(true, Ordering::SeqCst);
+        let installed = perception_description(&sdk.tools_list().await);
+        assert!(
+            !installed.contains("Not available now"),
+            "SdkAdapter::tools_list must reflect newly installed perception: {installed}"
+        );
+        assert_eq!(
+            perception_description(&sdk.daemon_tools_list().await),
+            installed
+        );
+
+        INSTALLED.store(false, Ordering::SeqCst);
+        let removed = perception_description(&sdk.tools_list().await);
+        assert!(
+            removed.starts_with("Not available now:"),
+            "SdkAdapter::tools_list must reflect removed perception: {removed}"
+        );
+
+        // Once the driver shuts down, live fetch fails and falls back to the
+        // cached startup snapshot cleanly.
+        sdk.shutdown().await.expect("shutdown");
+        let fallback = perception_description(&sdk.tools_list().await);
+        assert_eq!(fallback, missing);
     }
 }

@@ -51,6 +51,10 @@ pub struct WindowInfo {
 pub(crate) struct WindowEnumeration {
     pub(crate) windows: Vec<WindowInfo>,
     pub(crate) current_space_id: Option<u64>,
+    /// Unfiltered `kCGWindowListExcludeDesktopElements` descriptions captured in
+    /// the same `CGWindowListCopyWindowInfo` call when requested and
+    /// `kCGWindowListOptionOnScreenOnly` was not set.
+    pub(crate) all_descriptions: Option<Vec<WindowDescription>>,
 }
 
 // ── CGWindow option flags ─────────────────────────────────────────────────────
@@ -124,16 +128,10 @@ pub(crate) fn describe_window(window_id: u32) -> Option<WindowDescription> {
     if window.layer >= 0 {
         return Some(window);
     }
-    enumerate_windows(
-        kCGWindowListExcludeDesktopElements,
-        LayerFilter::AnyLayer,
-        Some(window.pid),
-        false,
-    )
-    .windows
-    .iter()
-    .any(|listed| listed.window_id == window_id)
-    .then_some(window)
+    descriptions(kCGWindowListExcludeDesktopElements)
+        .iter()
+        .any(|listed| listed.window_id == window_id)
+        .then_some(window)
 }
 
 /// Enumerate all windows (including off-screen).
@@ -184,17 +182,30 @@ fn visible_layer0(spaces: bool) -> WindowEnumeration {
     )
 }
 
+pub(crate) fn pid_layer0_windows_with_space_snapshot(pid: i32) -> WindowEnumeration {
+    enumerate_windows_inner(
+        kCGWindowListExcludeDesktopElements,
+        LayerFilter::ZeroOnly,
+        Some(pid),
+        true,
+        false,
+        true,
+    )
+}
+
 pub(crate) fn pid_windows_with_space_snapshot(pid: i32, on_screen_only: bool) -> WindowEnumeration {
     let on_screen = if on_screen_only {
         kCGWindowListOptionOnScreenOnly
     } else {
         0
     };
-    enumerate_windows(
+    enumerate_windows_inner(
         on_screen | kCGWindowListExcludeDesktopElements,
         LayerFilter::AnyLayer,
         Some(pid),
         true,
+        true,
+        !on_screen_only,
     )
 }
 
@@ -230,21 +241,6 @@ fn has_listed_on_screen_window(windows: &[WindowDescription], pid: i32) -> bool 
     })
 }
 
-/// On-screen windows of every app on every layer, front to back, without the
-/// Space snapshot. Use this, not [`all_windows_any_layer`], to compare two
-/// apps' window order: the all-windows list (off-screen windows included) did
-/// not follow a raise in Bench v2 (a Chromium window raised over the user's
-/// window still read as behind it), while the on-screen list does.
-pub(crate) fn on_screen_windows_any_layer() -> Vec<WindowInfo> {
-    enumerate_windows(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
-        LayerFilter::AnyLayer,
-        None,
-        false,
-    )
-    .windows
-}
-
 /// The popup or menu of `pid` drawn over `target` at screen point `(x, y)`,
 /// if one is.
 ///
@@ -255,13 +251,16 @@ pub(crate) fn on_screen_windows_any_layer() -> Vec<WindowInfo> {
 /// top (Chrome's omnibox dropdown, a context menu), and the click goes to the
 /// window underneath it instead (issue #4242). Such a surface is untitled or
 /// above the normal window layer.
-pub(crate) fn same_app_surface_over(
+/// [`same_app_surface_over_in`] resolves the popup or menu of `pid` drawn over
+/// `target` at screen point `(x, y)` from an already-captured front-to-back
+/// on-screen window list.
+pub(crate) fn same_app_surface_over_in(
+    windows: &[WindowDescription],
     pid: i32,
     target: u32,
     x: f64,
     y: f64,
 ) -> Option<WindowDescription> {
-    let windows = on_screen_descriptions();
     let probe = PopupProbe {
         pid,
         target,
@@ -270,9 +269,9 @@ pub(crate) fn same_app_surface_over(
         has_graphic_access: crate::session::has_graphic_access(),
     };
     resolve_surface_over(
-        &windows,
+        windows,
         probe,
-        || appkit_mouse_hit(&windows, pid, target, x, y),
+        || appkit_mouse_hit(windows, pid, target, x, y),
         |below| crate::input::skylight::window_at_point_below(x, y, below),
     )
 }
@@ -431,9 +430,57 @@ fn appkit_mouse_hit_on_main(
     .cloned()
 }
 
+/// Request-scoped, lazily captured front-to-back snapshot of every on-screen
+/// window (`kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements`).
+///
+/// Shared across strictly contiguous pre-action checks inside a single tool
+/// invocation so each check avoids repeating `CGWindowListCopyWindowInfo`.
+/// Never stored across calls or reused after any sleep, activation, or input
+/// dispatch.
+#[derive(Clone, Default)]
+pub(crate) struct OnScreenWindows(Option<std::sync::Arc<[WindowDescription]>>);
+
+impl OnScreenWindows {
+    /// Return the captured slice without querying WindowServer.
+    pub(crate) fn as_deref(&self) -> Option<&[WindowDescription]> {
+        self.0.as_deref()
+    }
+
+    /// Return the captured slice, invoking `capture` once if empty.
+    pub(crate) fn get_or_capture_with(
+        &mut self,
+        capture: impl FnOnce() -> Vec<WindowDescription>,
+    ) -> &[WindowDescription] {
+        self.0
+            .get_or_insert_with(|| std::sync::Arc::from(capture().into_boxed_slice()))
+    }
+
+    /// Return the captured slice, querying WindowServer once if empty.
+    pub(crate) fn get_or_capture(&mut self) -> &[WindowDescription] {
+        self.get_or_capture_with(on_screen_descriptions)
+    }
+
+    /// Discard any captured snapshot before a sleeping or mutating step.
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
 /// Every on-screen window, front to back, as WindowServer describes it.
-fn on_screen_descriptions() -> Vec<WindowDescription> {
+pub(crate) fn on_screen_descriptions() -> Vec<WindowDescription> {
     descriptions(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements)
+}
+
+/// Frontmost on-screen layer-0 window id of `pid` from a front-to-back
+/// on-screen description list.
+pub(crate) fn frontmost_visible_layer0_window_id(
+    windows: &[WindowDescription],
+    pid: i32,
+) -> Option<u32> {
+    windows
+        .iter()
+        .find(|w| w.pid == pid && w.layer == 0 && w.is_on_screen)
+        .map(|w| w.window_id)
 }
 
 /// Every window `options` selects, as WindowServer describes it.
@@ -653,7 +700,16 @@ const INDICATOR_HEIGHT: std::ops::RangeInclusive<f64> = 12.0..=40.0;
 /// its bounds. Every window is described, whatever `list_windows` was asked
 /// to filter, because the service's window belongs to another process.
 pub(crate) fn window_sharing_indicator_ids() -> std::collections::HashSet<u32> {
-    sharing_indicators_in(&descriptions(kCGWindowListExcludeDesktopElements), |pid| {
+    window_sharing_indicator_ids_in(&descriptions(kCGWindowListExcludeDesktopElements))
+}
+
+/// [`window_sharing_indicator_ids`] over an already-fetched unfiltered
+/// `kCGWindowListExcludeDesktopElements` snapshot (every layer and owner,
+/// including off-screen windows).
+pub(crate) fn window_sharing_indicator_ids_in(
+    windows: &[WindowDescription],
+) -> std::collections::HashSet<u32> {
+    sharing_indicators_in(windows, |pid| {
         executable_for_pid(pid).as_deref() == Some(THEME_WIDGET_SERVICE_PATH)
     })
 }
@@ -685,6 +741,10 @@ fn sharing_indicators_in(
 }
 
 pub(crate) fn is_indicator_shaped(window: &WindowInfo) -> bool {
+    indicator_shaped(window.layer, &window.bounds)
+}
+
+pub(crate) fn is_description_indicator_shaped(window: &WindowDescription) -> bool {
     indicator_shaped(window.layer, &window.bounds)
 }
 
@@ -786,11 +846,13 @@ pub(crate) fn listed_windows_with_space_snapshot(on_screen_only: bool) -> Window
     } else {
         0
     };
-    enumerate_windows(
+    enumerate_windows_inner(
         on_screen | kCGWindowListExcludeDesktopElements,
         LayerFilter::ZeroAndModalPanels,
         None,
         true,
+        true,
+        !on_screen_only,
     )
 }
 
@@ -929,6 +991,25 @@ fn enumerate_windows(
     pid_filter: Option<i32>,
     spaces: bool,
 ) -> WindowEnumeration {
+    enumerate_windows_inner(options, layers, pid_filter, spaces, true, false)
+}
+
+fn should_fetch_live_z_order(options: u32, live_z_order: bool) -> bool {
+    live_z_order && options & kCGWindowListOptionOnScreenOnly == 0
+}
+
+fn should_retain_all_descriptions(options: u32, retain_all_descriptions: bool) -> bool {
+    retain_all_descriptions && options == kCGWindowListExcludeDesktopElements
+}
+
+fn enumerate_windows_inner(
+    options: u32,
+    layers: LayerFilter,
+    pid_filter: Option<i32>,
+    spaces: bool,
+    live_z_order: bool,
+    retain_all_descriptions: bool,
+) -> WindowEnumeration {
     use core_foundation::{
         array::CFArray,
         base::{CFTypeRef, TCFType},
@@ -946,17 +1027,29 @@ fn enumerate_windows(
         return WindowEnumeration {
             windows: vec![],
             current_space_id,
+            all_descriptions: None,
         };
     }
 
     let raw: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(raw_ref as _) };
     let mut results = Vec::new();
+    let mut all_descriptions = should_retain_all_descriptions(options, retain_all_descriptions)
+        .then(|| Vec::with_capacity(raw.len() as usize));
 
     for item in raw.iter() {
         let Some(description) = parse_description(*item) else {
             continue;
         };
-        if !layers.admits(&description) {
+        let admitted = layers.admits(&description)
+            && pid_filter.is_none_or(|wanted| wanted == description.pid);
+        if let Some(all) = &mut all_descriptions {
+            if admitted {
+                all.push(description.clone());
+            } else {
+                all.push(description);
+                continue;
+            }
+        } else if !admitted {
             continue;
         }
         let WindowDescription {
@@ -969,10 +1062,6 @@ fn enumerate_windows(
             is_on_screen,
             ..
         } = description;
-
-        if pid_filter.is_some_and(|wanted| wanted != pid) {
-            continue;
-        }
 
         results.push(WindowInfo {
             window_id,
@@ -990,20 +1079,22 @@ fn enumerate_windows(
         });
     }
 
-    let live_front_to_back = if options & kCGWindowListOptionOnScreenOnly == 0 {
-        on_screen_window_ids(options)
-    } else {
-        results.iter().map(|w| w.window_id).collect()
-    };
-    apply_live_z_order(&mut results, &live_front_to_back);
-    normalize_z_indices(&mut results);
+    if live_z_order {
+        let live_front_to_back = if should_fetch_live_z_order(options, live_z_order) {
+            on_screen_window_ids(options)
+        } else {
+            results.iter().map(|w| w.window_id).collect()
+        };
+        apply_live_z_order(&mut results, &live_front_to_back);
+        normalize_z_indices(&mut results);
+    }
 
     if let Some(query) = &space_query {
         for window in &mut results {
             let space_ids = query.window_space_ids(window.window_id);
             let display_space_id = space_ids
-                .as_ref()
-                .and_then(|_| query.current_space_for_window(window.window_id));
+                .as_deref()
+                .and_then(|ids| query.current_space_for_window(window.window_id, ids));
             apply_window_space_metadata(window, space_ids, display_space_id);
         }
     }
@@ -1011,22 +1102,82 @@ fn enumerate_windows(
     WindowEnumeration {
         windows: results,
         current_space_id,
+        all_descriptions,
     }
+}
+
+/// Parse only `kCGWindowNumber` from one CGWindowList entry, matching
+/// `parse_description(item).map(|window| window.window_id)` without reading
+/// titles, owner names, or bounds.
+fn parse_window_id(
+    item: core_foundation::base::CFTypeRef,
+    dict_type: core_foundation::base::CFTypeID,
+    number_type: core_foundation::base::CFTypeID,
+    window_number_key: *const std::os::raw::c_void,
+) -> Option<u32> {
+    use core_foundation::{
+        base::{CFGetTypeID, TCFType},
+        dictionary::CFDictionary,
+        number::CFNumber,
+    };
+    use std::os::raw::c_void;
+
+    if item.is_null() || unsafe { CFGetTypeID(item) } != dict_type {
+        return None;
+    }
+    let dict: CFDictionary<*const c_void, *const c_void> =
+        unsafe { CFDictionary::wrap_under_get_rule(item as _) };
+    let window_id = dict
+        .find(window_number_key)
+        .and_then(|v| unsafe {
+            let v = *v;
+            if !v.is_null() && CFGetTypeID(v) == number_type {
+                CFNumber::wrap_under_get_rule(v as _).to_i64()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0) as u32;
+    Some(window_id)
+}
+
+fn window_ids_from_array(
+    raw: &core_foundation::array::CFArray<core_foundation::base::CFTypeRef>,
+) -> Vec<u32> {
+    use core_foundation::{
+        base::TCFType, dictionary::CFDictionary, number::CFNumber, string::CFString,
+    };
+    use std::os::raw::c_void;
+
+    let dict_type = CFDictionary::<*const c_void, *const c_void>::type_id();
+    let number_type = CFNumber::type_id();
+    let key = CFString::from_static_string("kCGWindowNumber");
+    let key_ref = key.as_concrete_TypeRef() as *const c_void;
+    let mut ids = Vec::with_capacity(raw.len() as usize);
+    for item in raw.iter() {
+        if let Some(id) = parse_window_id(*item, dict_type, number_type, key_ref) {
+            ids.push(id);
+        }
+    }
+    ids
 }
 
 /// Window ids from one on-screen pass, front to back. Unlike the all-windows
 /// list, this order follows a raise (#3471).
 fn on_screen_window_ids(options: u32) -> Vec<u32> {
-    enumerate_windows(
-        options | kCGWindowListOptionOnScreenOnly,
-        LayerFilter::AnyLayer,
-        None,
-        false,
-    )
-    .windows
-    .into_iter()
-    .map(|window| window.window_id)
-    .collect()
+    use core_foundation::{
+        array::CFArray,
+        base::{CFTypeRef, TCFType},
+    };
+
+    let raw_ref = unsafe {
+        CGWindowListCopyWindowInfo(options | kCGWindowListOptionOnScreenOnly, kCGNullWindowID)
+    };
+    if raw_ref.is_null() {
+        return Vec::new();
+    }
+    let raw: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(raw_ref as _) };
+    window_ids_from_array(&raw)
 }
 
 /// Rank windows by their place in the live on-screen order. A window missing
@@ -1144,8 +1295,8 @@ pub(crate) fn on_current_space_for_description(window: &WindowDescription) -> Op
     let query = crate::input::skylight::SpaceQuery::new()?;
     let space_ids = query.window_space_ids(window.window_id);
     let display_space_id = space_ids
-        .as_ref()
-        .and_then(|_| query.current_space_for_window(window.window_id));
+        .as_deref()
+        .and_then(|ids| query.current_space_for_window(window.window_id, ids));
     window_on_current_space(space_ids.as_deref(), display_space_id)
 }
 
@@ -1356,7 +1507,10 @@ const MENU_WINDOW_LAYER: i32 = 101;
 /// The ids of the menu windows `pid` has on screen; `None` when
 /// WindowServer's window list could not be read (unknown, never "no menu").
 pub(crate) fn menu_window_ids(pid: i32) -> Option<Vec<u32>> {
-    let windows = all_windows_any_layer();
+    menu_window_ids_in(&descriptions(kCGWindowListExcludeDesktopElements), pid)
+}
+
+fn menu_window_ids_in(windows: &[WindowDescription], pid: i32) -> Option<Vec<u32>> {
     (!windows.is_empty()).then(|| {
         windows
             .iter()
@@ -2394,5 +2548,217 @@ mod tests {
             &[desc(100, MODAL_PANEL_LAYER, true, 1.0, 400.0, 300.0)],
             100,
         ));
+    }
+
+    #[test]
+    fn on_screen_windows_captures_once_and_re_captures_after_clear() {
+        let mut cache = OnScreenWindows::default();
+        assert!(cache.as_deref().is_none());
+
+        let mut calls = 0usize;
+        let first_ptr = {
+            let slice = cache.get_or_capture_with(|| {
+                calls += 1;
+                vec![cover_window(10, 42, 0, 1.0, 0.0)]
+            });
+            assert_eq!(slice.len(), 1);
+            slice.as_ptr()
+        };
+        assert_eq!(calls, 1);
+
+        let second_ptr = cache
+            .get_or_capture_with(|| panic!("second read must reuse the cached snapshot"))
+            .as_ptr();
+        assert_eq!(first_ptr, second_ptr);
+        assert_eq!(cache.as_deref().expect("cached").len(), 1);
+
+        // Clearing before a mutating or sleeping step forces a fresh read.
+        cache.clear();
+        assert!(cache.as_deref().is_none());
+        let refreshed = cache.get_or_capture_with(|| {
+            calls += 1;
+            vec![
+                cover_window(10, 42, 0, 1.0, 0.0),
+                cover_window(11, 42, 0, 1.0, 200.0),
+            ]
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(refreshed.len(), 2);
+    }
+
+    #[test]
+    fn frontmost_visible_layer0_window_id_picks_first_on_screen_layer0() {
+        let mut off_screen = cover_window(1, 42, 0, 1.0, 0.0);
+        off_screen.is_on_screen = false;
+        let windows = vec![
+            cover_window(2, 99, 0, 1.0, 0.0),
+            cover_window(3, 42, 101, 1.0, 0.0),
+            off_screen,
+            cover_window(4, 42, 0, 1.0, 0.0),
+            cover_window(5, 42, 0, 1.0, 0.0),
+        ];
+        assert_eq!(frontmost_visible_layer0_window_id(&windows, 42), Some(4));
+        assert_eq!(frontmost_visible_layer0_window_id(&windows, 7), None);
+    }
+
+    #[test]
+    fn menu_window_ids_in_filters_on_screen_menus_and_treats_empty_as_unknown() {
+        assert_eq!(menu_window_ids_in(&[], 42), None);
+        let mut off_screen_menu = cover_window(12, 42, MENU_WINDOW_LAYER, 1.0, 0.0);
+        off_screen_menu.is_on_screen = false;
+        let windows = vec![
+            cover_window(10, 42, 0, 1.0, 0.0),
+            cover_window(11, 42, MENU_WINDOW_LAYER, 1.0, 0.0),
+            off_screen_menu,
+            cover_window(13, 99, MENU_WINDOW_LAYER, 1.0, 0.0),
+        ];
+        assert_eq!(menu_window_ids_in(&windows, 42), Some(vec![11]));
+        assert_eq!(menu_window_ids_in(&windows, 7), Some(vec![]));
+    }
+
+    #[test]
+    fn should_fetch_live_z_order_only_for_ordered_all_window_queries() {
+        assert!(should_fetch_live_z_order(
+            kCGWindowListExcludeDesktopElements,
+            true
+        ));
+        assert!(!should_fetch_live_z_order(
+            kCGWindowListExcludeDesktopElements,
+            false
+        ));
+        assert!(!should_fetch_live_z_order(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            true
+        ));
+    }
+
+    #[test]
+    fn shared_on_screen_snapshot_reused_for_popup_occlusion_detection() {
+        let mut cache = OnScreenWindows::default();
+        let mut calls = 0usize;
+        let popup = cover_window(50, 42, 101, 1.0, 0.0);
+        let target = WindowDescription {
+            title: "Main".into(),
+            ..cover_window(10, 42, 0, 1.0, 0.0)
+        };
+        let capture = || {
+            calls += 1;
+            vec![popup.clone(), target.clone()]
+        };
+
+        let first = resolve_surface_over(
+            cache.get_or_capture_with(capture),
+            PopupProbe {
+                pid: 42,
+                target: 10,
+                x: 50.0,
+                y: 50.0,
+                has_graphic_access: false,
+            },
+            || None,
+            |_| None,
+        );
+        assert_eq!(first.map(|w| w.window_id), Some(50));
+
+        // Second check against the same snapshot does not recapture.
+        let second = resolve_surface_over(
+            cache.get_or_capture_with(|| panic!("must reuse shared snapshot")),
+            PopupProbe {
+                pid: 42,
+                target: 10,
+                x: 50.0,
+                y: 50.0,
+                has_graphic_access: false,
+            },
+            || None,
+            |_| None,
+        );
+        assert_eq!(second.map(|w| w.window_id), Some(50));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn window_ids_from_array_matches_parse_description_order_and_edge_cases() {
+        use core_foundation::{
+            array::CFArray,
+            base::{CFTypeRef, TCFType},
+            dictionary::CFDictionary,
+            number::CFNumber,
+            string::CFString,
+        };
+        use std::os::raw::c_void;
+
+        let valid_first = CFDictionary::from_CFType_pairs(&[
+            (
+                CFString::new("kCGWindowNumber").as_CFType(),
+                CFNumber::from(42i64).as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowName").as_CFType(),
+                CFString::new("Front").as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowOwnerName").as_CFType(),
+                CFString::new("App").as_CFType(),
+            ),
+        ]);
+        let missing_number = CFDictionary::from_CFType_pairs(&[(
+            CFString::new("kCGWindowName").as_CFType(),
+            CFString::new("NoId").as_CFType(),
+        )]);
+        let wrong_number_type = CFDictionary::from_CFType_pairs(&[(
+            CFString::new("kCGWindowNumber").as_CFType(),
+            CFString::new("not-a-number").as_CFType(),
+        )]);
+        let valid_last = CFDictionary::from_CFType_pairs(&[(
+            CFString::new("kCGWindowNumber").as_CFType(),
+            CFNumber::from(9001i64).as_CFType(),
+        )]);
+        let non_dict = CFString::new("unexpected");
+
+        let refs = [
+            valid_first.as_CFTypeRef(),
+            non_dict.as_CFTypeRef(),
+            missing_number.as_CFTypeRef(),
+            wrong_number_type.as_CFTypeRef(),
+            valid_last.as_CFTypeRef(),
+        ];
+        let raw = CFArray::<CFTypeRef>::from_copyable(&refs);
+        let expected: Vec<u32> = raw
+            .iter()
+            .filter_map(|item| parse_description(*item).map(|window| window.window_id))
+            .collect();
+        assert_eq!(expected, vec![42, 0, 0, 9001]);
+        assert_eq!(window_ids_from_array(&raw), expected);
+
+        let dict_type = CFDictionary::<*const c_void, *const c_void>::type_id();
+        let number_type = CFNumber::type_id();
+        let key = CFString::from_static_string("kCGWindowNumber");
+        assert_eq!(
+            parse_window_id(
+                std::ptr::null(),
+                dict_type,
+                number_type,
+                key.as_concrete_TypeRef() as *const c_void,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn should_retain_all_descriptions_only_for_unfiltered_non_on_screen_pass() {
+        assert!(should_retain_all_descriptions(
+            kCGWindowListExcludeDesktopElements,
+            true
+        ));
+        assert!(!should_retain_all_descriptions(
+            kCGWindowListExcludeDesktopElements,
+            false
+        ));
+        assert!(!should_retain_all_descriptions(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            true
+        ));
+        assert!(!should_retain_all_descriptions(0, true));
     }
 }

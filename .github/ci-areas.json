@@ -115,6 +115,7 @@
     "ci-test-scripts.yml",
     "ci-ts-cursor-motion.yml",
     "clawhub-cua-driver.yml",
+    "docs-compile-lanes.yml",
     "docs-driver-first-run-smoke.yml",
     "docs-page-tests.yml",
     "e2e-cua-sdk.yml",

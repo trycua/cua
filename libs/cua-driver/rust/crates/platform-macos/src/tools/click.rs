@@ -813,20 +813,21 @@ impl BackgroundPixelFocus {
     /// raising or restacking it. Chromium gates and remote-HID proxies such as
     /// iPhone Mirroring require that. The focus record can disturb overlay
     /// ordering, so the agent cursor is pinned above the window again.
-    pub(super) async fn enter(
+    pub(super) async fn enter_with_windows(
         undo: cua_driver_core::desktop_state::UndoWatch,
         (pid, wid): (i32, u32),
         prior_front: Option<i32>,
         cursor_key: &str,
+        on_screen: crate::windows::OnScreenWindows,
     ) -> Result<Self, ToolResult> {
         let focus = spawn_blocking(move || Self {
             undo,
             pid,
             wid,
             prior_front,
-            prior_key_wid: prior_front
-                .filter(|prior| *prior != pid)
-                .and_then(crate::input::skylight::key_window_of_pid),
+            prior_key_wid: prior_front.filter(|prior| *prior != pid).and_then(|prior| {
+                crate::input::skylight::key_window_of_pid_with_windows(prior, on_screen.as_deref())
+            }),
             without_raise: crate::input::mouse::prepare_background_pixel_click(pid, wid),
         })
         .await
@@ -1305,21 +1306,35 @@ impl super::backend::Native {
         if let Some(wid) = window_id.filter(|_| Dispatch::draw_cursor()) {
             overlay(cursor_overlay::OverlayCommand::PinAbove(wid.into()));
         }
+        let mut pre_click_windows = crate::windows::OnScreenWindows::default();
+
         // A background pixel click that opens a popup's menu or a context
         // menu raises its window (see the element path above).
         if let Some(select_wid) = window_id.filter(|_| !delivery_mode.is_foreground()) {
             let context = button == "right";
-            let refusal = spawn_blocking(move || unsafe {
-                let element = element_at_screen_position(pid, x, y)?;
-                crate::ax::exact_target::element_window_id(*element)
-                    .filter(|window| window.is(select_wid))?;
-                super::menu_raise::background_menu_refusal(pid, select_wid, None, *element, context)
+            let mut windows = std::mem::take(&mut pre_click_windows);
+            let outcome = spawn_blocking(move || unsafe {
+                let refusal = element_at_screen_position(pid, x, y).and_then(|element| {
+                    crate::ax::exact_target::element_window_id(*element)
+                        .filter(|window| window.is(select_wid))?;
+                    super::menu_raise::background_menu_refusal_with_windows(
+                        pid,
+                        select_wid,
+                        None,
+                        *element,
+                        context,
+                        Some(&mut windows),
+                    )
+                });
+                (refusal, windows)
             })
             .await
-            .ok()
-            .flatten();
-            if let Some(refusal) = refusal {
-                return refusal;
+            .ok();
+            if let Some((refusal, windows)) = outcome {
+                if let Some(refusal) = refusal {
+                    return refusal;
+                }
+                pre_click_windows = windows;
             }
         }
         // Animate the visual cursor to the click point and wait for it to
@@ -1364,14 +1379,19 @@ impl super::backend::Native {
                         // observation wait.
                         let prior_front = focus_guard::prior_front();
                         hit_test_prior_front = prior_front;
-                        let snapshot = WindowChangeDetector::snapshot(prior_front);
+                        let snapshot = WindowChangeDetector::snapshot_with_windows(
+                            prior_front,
+                            &mut pre_click_windows,
+                        );
                         let watch_page = watches_page_after_press();
                         let press =
                             move || dispatch_hit_test_target(pid, target, focus_only, watch_page);
-                        let dispatched = focus_guard::with_focus_suppressed(
+                        let guard_windows = pre_click_windows.clone();
+                        let dispatched = focus_guard::with_focus_suppressed_with_windows(
                             Some(pid),
                             prior_front,
                             "click.px_hit_test",
+                            guard_windows,
                             || spawn_blocking(press),
                         )
                         .await;
@@ -1382,10 +1402,21 @@ impl super::backend::Native {
                             overlay(cursor_overlay::OverlayCommand::ClickPulse { x, y });
                             return result;
                         }
+                        // The AX dispatch attempt may have mutated window state
+                        // before falling through to the routed pixel path.
+                        pre_click_windows.clear();
                         dispatched.err()
                     }
-                    Ok(None) => None,
-                    Err(error) => Some(error),
+                    Ok(None) => {
+                        // Re-read on-screen windows after a cross-process AX probe
+                        // miss so popup occlusion cannot see stale state.
+                        pre_click_windows.clear();
+                        None
+                    }
+                    Err(error) => {
+                        pre_click_windows.clear();
+                        Some(error)
+                    }
                 };
             if focus_only {
                 return ToolResult::error(match failure {
@@ -1403,9 +1434,18 @@ impl super::backend::Native {
         // The AX hit-test above presses a popup's own element when AX puts
         // it in this window (Chrome's omnibox rows). A routed event cannot.
         if let Some(wid) = window_id.filter(|_| !fg) {
-            if let Err(refusal) = super::refuse_point_under_own_popup(pid, wid, x, y).await {
-                return refusal;
-            }
+            pre_click_windows = match super::refuse_point_under_own_popup_with_windows(
+                pid,
+                wid,
+                x,
+                y,
+                pre_click_windows,
+            )
+            .await
+            {
+                Ok(windows) => windows,
+                Err(refusal) => return refusal,
+            };
         }
         // Background delivery cannot satisfy a toolkit that reads the
         // hardware pointer; refuse before any activation or dispatch.
@@ -1429,12 +1469,21 @@ impl super::backend::Native {
             effective_prior_front(hit_test_prior_front, focus_guard::prior_front(), pid);
         let undo = cua_driver_core::desktop_state::UndoWatch::arm();
         let snapshot = match activation_policy {
-            PixelActivationPolicy::SuppressTarget => WindowChangeDetector::snapshot(prior_front),
+            PixelActivationPolicy::SuppressTarget => {
+                WindowChangeDetector::snapshot_with_windows(prior_front, &mut pre_click_windows)
+            }
             PixelActivationPolicy::AllowTargetWithoutRaise => {
-                WindowChangeDetector::snapshot_allowing_activation(prior_front, pid)
+                WindowChangeDetector::snapshot_allowing_activation_with_windows(
+                    prior_front,
+                    pid,
+                    &mut pre_click_windows,
+                )
             }
             PixelActivationPolicy::ForegroundAssist => {
-                WindowChangeDetector::snapshot_without_suppression(prior_front)
+                WindowChangeDetector::snapshot_without_suppression_with_windows(
+                    prior_front,
+                    &mut pre_click_windows,
+                )
             }
         };
 
@@ -1443,15 +1492,25 @@ impl super::backend::Native {
         let _key_focus = if fg {
             None
         } else {
-            spawn_blocking(move || crate::key_focus_guard::protect(pid))
-                .await
-                .ok()
-                .flatten()
+            let guard_windows = pre_click_windows.clone();
+            spawn_blocking(move || {
+                crate::key_focus_guard::protect_with_windows(pid, guard_windows.as_deref())
+            })
+            .await
+            .ok()
+            .flatten()
         };
 
         let focus = match window_id {
             Some(wid) if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise => {
-                match BackgroundPixelFocus::enter(undo, (pid, wid), prior_front, &cursor_key).await
+                match BackgroundPixelFocus::enter_with_windows(
+                    undo,
+                    (pid, wid),
+                    prior_front,
+                    &cursor_key,
+                    pre_click_windows.clone(),
+                )
+                .await
                 {
                     Ok(focus) => Some(focus),
                     Err(refusal) => return refusal,
@@ -1459,6 +1518,11 @@ impl super::backend::Native {
             }
             _ => None,
         };
+        if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
+            // Focus-without-raise may post activation records and sleep to let
+            // AppKit settle; drop the pre-activation snapshot immediately.
+            pre_click_windows.clear();
+        }
         let focus_without_raise = focus.as_ref().is_some_and(|focus| focus.without_raise);
 
         // Pulse only after the activation settle so it visually coincides
@@ -1546,10 +1610,11 @@ impl super::backend::Native {
             };
             (result.map(|()| clicked.get()), occlusion)
         };
-        let result = focus_guard::with_focus_suppressed(
+        let result = focus_guard::with_focus_suppressed_with_windows(
             (activation_policy == PixelActivationPolicy::SuppressTarget).then_some(pid),
             prior_front,
             "click.pixel",
+            pre_click_windows,
             || spawn_blocking(deliver),
         )
         .await;
@@ -1920,14 +1985,16 @@ impl ElementClick {
         } else {
             false
         };
+        let mut pre_click_windows = crate::windows::OnScreenWindows::default();
         if !self.foreground && matches!(self.action.as_str(), "press" | "show_menu") {
-            if let Some(refusal) = super::menu_raise::background_menu_refusal_for_role(
+            if let Some(refusal) = super::menu_raise::background_menu_refusal_for_role_with_windows(
                 pid,
                 wid,
                 Some(idx),
                 element,
                 &target.identity.role,
                 self.action == "show_menu",
+                Some(&mut pre_click_windows),
             ) {
                 return Err(refusal);
             }
@@ -2000,10 +2067,17 @@ impl ElementClick {
         let snapshot = if self.foreground {
             WindowChangeDetector::snapshot_without_suppression(prior)
         } else {
-            WindowChangeDetector::snapshot(prior)
+            WindowChangeDetector::snapshot_with_windows(prior, &mut pre_click_windows)
         };
-        let guard = (!self.foreground)
-            .then(|| focus_guard::FocusGuard::protect(pid, prior, "click.AXPress"));
+        let guard = (!self.foreground).then(|| {
+            focus_guard::FocusGuard::protect_with_windows(
+                pid,
+                prior,
+                "click.AXPress",
+                pre_click_windows.as_deref(),
+            )
+        });
+        drop(pre_click_windows);
         let result = self.dispatch(target, prior).map(|(outcome, fronted)| {
             let suspicion = outcome.noop_suspicion();
             (outcome, suspicion, fronted)
@@ -4393,5 +4467,160 @@ mod tests {
             resolve(4, Some((50.0, 250.0))),
             Err(LinkPointRefusal::OutsideWindow { window_id: 7, .. })
         ));
+    }
+
+    #[test]
+    fn pre_click_snapshot_reuses_single_capture_and_keeps_structured_refusals() {
+        use cua_driver_core::background_input::{
+            decide_background_input, BackgroundInputDecision, BackgroundTargetFacts,
+            ElementAncestry, ExactWindowTarget, WindowServerOwnership,
+        };
+
+        let make_desc = |window_id, pid, layer, title: &str| crate::windows::WindowDescription {
+            window_id,
+            pid,
+            app_name: "App".into(),
+            title: title.into(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+
+        let mut cache = crate::windows::OnScreenWindows::default();
+        let mut captures = 0usize;
+        let first_slice = cache.get_or_capture_with(|| {
+            captures += 1;
+            vec![make_desc(1, 10, 0, "Front"), make_desc(2, 42, 0, "Target")]
+        });
+        assert!(crate::key_focus_guard::window_below_another_app_descriptions(first_slice, 42, 2));
+        let reused = cache.as_deref().expect("snapshot remains cached");
+        assert!(!crate::key_focus_guard::target_above_front_descriptions(
+            reused, 42, 10
+        ));
+        assert_eq!(
+            crate::windows::frontmost_visible_layer0_window_id(reused, 10),
+            Some(1)
+        );
+        assert_eq!(captures, 1);
+
+        // Clearing across a sleeping/mutating boundary forces a fresh capture.
+        cache.clear();
+        let refreshed = cache.get_or_capture_with(|| {
+            captures += 1;
+            vec![make_desc(9, 42, 101, ""), make_desc(2, 42, 0, "Target")]
+        });
+        assert_eq!(captures, 2);
+
+        // Structured refusal for same-app popup occlusion from shared snapshot.
+        let popup_refusal =
+            crate::tools::own_popup_refusal(42, 2, 50.0, 50.0, &refreshed[0], Some(2));
+        let popup_body = popup_refusal
+            .structured_content
+            .expect("structured refusal");
+        assert_eq!(popup_body["code"], "target_occluded");
+        assert_eq!(popup_body["effect"], "refused");
+        assert_eq!(popup_body["covering_window"], 9);
+
+        // Structured refusal for off-Space background target.
+        let off_space_facts = BackgroundTargetFacts {
+            window_server: WindowServerOwnership::SamePid,
+            ax_window_present: false,
+            target_minimized: None,
+            app_hidden: Some(false),
+            competing_keyboard_destinations: 0,
+            element: ElementAncestry::NotAddressed,
+            screen_locked: false,
+            locked_on_screen_siblings: None,
+            app_unresponsive: false,
+        };
+        let BackgroundInputDecision::Refuse(refusal) = decide_background_input(
+            ExactWindowTarget {
+                pid: 42,
+                window_id: 2,
+            },
+            &off_space_facts,
+            BackgroundAction::WindowPointer,
+        ) else {
+            panic!("off-Space target must refuse");
+        };
+        let off_space_body = crate::tools::background_refusal_result(42, 2, &refusal)
+            .structured_content
+            .expect("structured refusal");
+        assert_eq!(off_space_body["code"], "off_space_or_ax_unresolved");
+        assert_eq!(off_space_body["effect"], "refused");
+
+        // Structured refusal for missing window on px_frame resolution.
+        let px_missing_body = crate::tools::px_frame::refusal(
+            &crate::tools::px_frame::PxFrameError::WindowNotFound { window_id: 2 },
+        )
+        .structured_content
+        .expect("structured refusal");
+        assert_eq!(px_missing_body["code"], "px_window_not_found");
+
+        // Structured refusal for missing / foreign-PID / occluded foreground targets.
+        let mut fast_path = None;
+        let missing_err: anyhow::Error = crate::input::skylight::check_window_owner_from(
+            42,
+            2,
+            crate::windows::WindowOwner::Unknown,
+        )
+        .unwrap_err()
+        .into();
+        let missing_body = pixel_delivery_error_result(
+            &missing_err,
+            PixelClickRoute::ForegroundHid,
+            "click",
+            Some(2),
+            &mut fast_path,
+        )
+        .structured_content
+        .expect("structured refusal");
+        assert_eq!(missing_body["code"], "window_not_found");
+
+        let mismatch_err: anyhow::Error = crate::input::skylight::check_window_owner_from(
+            42,
+            2,
+            crate::windows::WindowOwner::ForeignPid {
+                owner_pid: 99,
+                owner_app_name: "Other".into(),
+            },
+        )
+        .unwrap_err()
+        .into();
+        let mismatch_body = pixel_delivery_error_result(
+            &mismatch_err,
+            PixelClickRoute::ForegroundHid,
+            "click",
+            Some(2),
+            &mut fast_path,
+        )
+        .structured_content
+        .expect("structured refusal");
+        assert_eq!(mismatch_body["code"], "window_pid_mismatch");
+
+        let occluded_err: anyhow::Error = crate::fast_path_guard::Occluded::for_test(
+            42,
+            2,
+            "another window covers the point",
+            1.5,
+        )
+        .into();
+        let occluded_body = pixel_delivery_error_result(
+            &occluded_err,
+            PixelClickRoute::ForegroundHid,
+            "click",
+            Some(2),
+            &mut fast_path,
+        )
+        .structured_content
+        .expect("structured refusal");
+        assert_eq!(occluded_body["reason"], "occluded");
+        assert_eq!(occluded_body["effect"], "refused");
     }
 }

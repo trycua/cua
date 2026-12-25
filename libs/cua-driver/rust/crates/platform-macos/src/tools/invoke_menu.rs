@@ -310,8 +310,9 @@ fn live_frontmost_pid(pid: i32, window_id: u32) -> Option<i32> {
 }
 
 fn live_frontmost_app() -> Option<i32> {
-    crate::windows::visible_windows()
+    crate::windows::on_screen_descriptions()
         .into_iter()
+        .filter(|window| window.layer == 0)
         .find(|window| {
             crate::input::skylight::front_process_matches(window.pid, window.window_id)
                 == Some(true)

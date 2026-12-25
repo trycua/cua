@@ -235,8 +235,12 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ToolProvider for Sessions {
-        fn tools_list(&self) -> Value {
-            json!({"tools": []})
+        async fn tools_list(&self) -> Value {
+            self.admission_inventory().into_owned()
+        }
+
+        fn admission_inventory(&self) -> std::borrow::Cow<'_, Value> {
+            std::borrow::Cow::Owned(json!({"tools": []}))
         }
 
         async fn invoke_tool(&self, _name: &str, arguments: Value) -> Result<Value, String> {

@@ -181,14 +181,17 @@ impl super::backend::Native {
         // in Chromium-based apps; the AXPopUpButton path also AXPresses a
         // child option which can trigger app activation in some setups.
         let prior_front = focus_guard::prior_front();
-        let snapshot = WindowChangeDetector::snapshot(prior_front);
+        let mut pre_set_windows = crate::windows::OnScreenWindows::default();
+        let snapshot =
+            WindowChangeDetector::snapshot_with_windows(prior_front, &mut pre_set_windows);
         let undone_before = crate::key_focus_guard::undone();
         let value_for_refusal = value.clone();
 
-        let result = focus_guard::with_focus_suppressed(
+        let result = focus_guard::with_focus_suppressed_with_windows(
             Some(pid),
             prior_front,
             "set_value.AXValue",
+            pre_set_windows,
             || async move {
                 cua_driver_core::desktop_state::spawn_blocking(move || {
                     let key_scope = take_key_window(pid, window_id, &plan)?;
@@ -334,12 +337,14 @@ async fn calc_set_value(
         Err(refusal) => return refusal,
     };
     let prior_front = focus_guard::prior_front();
-    let snapshot = WindowChangeDetector::snapshot(prior_front);
+    let mut pre_calc_windows = crate::windows::OnScreenWindows::default();
+    let snapshot = WindowChangeDetector::snapshot_with_windows(prior_front, &mut pre_calc_windows);
     let typed_address = address.clone();
-    let result = focus_guard::with_focus_suppressed(
+    let result = focus_guard::with_focus_suppressed_with_windows(
         Some(pid),
         prior_front,
         "set_value.calc_cell",
+        pre_calc_windows,
         || async move {
             cua_driver_core::desktop_state::spawn_blocking(move || {
                 super::calc_cell::go_to_and_type(pid, &typed_address, text.as_deref())?;
@@ -1640,6 +1645,24 @@ fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32) {
     }
 }
 
+/// `kCGPopUpMenuWindowLevel` (matches `windows::MENU_WINDOW_LAYER`).
+const MENU_WINDOW_LAYER: i32 = 101;
+
+/// On-screen menu window ids of `pid` from an already-captured on-screen
+/// window list; `None` when the list is empty (unknown, never "no menu").
+fn on_screen_menu_window_ids(
+    windows: &[crate::windows::WindowDescription],
+    pid: i32,
+) -> Option<Vec<u32>> {
+    (!windows.is_empty()).then(|| {
+        windows
+            .iter()
+            .filter(|w| w.pid == pid && w.is_on_screen && w.layer == MENU_WINDOW_LAYER)
+            .map(|w| w.window_id)
+            .collect()
+    })
+}
+
 /// Which WindowServer menu windows must disappear before a popup selection is
 /// considered dismissed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1956,11 +1979,12 @@ impl std::error::Error for PopupMenuWouldRaise {}
 /// open a popup menu that raises the window: a Chromium `<select>` always
 /// (its window stays raised), any other popup button while another app's
 /// window covers its window. A Chromium page-drawn dropdown is never refused.
-pub(super) fn background_popup_open_refusal(
+pub(super) fn background_popup_open_refusal_with_windows(
     pid: i32,
     window_id: u32,
     element_index: Option<usize>,
     element: AXUIElementRef,
+    windows: Option<&mut crate::windows::OnScreenWindows>,
 ) -> Option<cua_driver_core::protocol::ToolResult> {
     if is_chromium_web_popup(pid, window_id, element) {
         // A page-drawn dropdown opens its list in the page, which raises no
@@ -1968,7 +1992,8 @@ pub(super) fn background_popup_open_refusal(
         return popup_has_menu_children(element)
             .then(|| chromium_select_open_refusal(pid, window_id, element_index, element));
     }
-    if popup_menu_is_open(element) || !crate::key_focus_guard::menu_open_would_raise(pid, window_id)
+    if popup_menu_is_open(element)
+        || !crate::key_focus_guard::menu_open_would_raise_with_windows(pid, window_id, windows)
     {
         return None;
     }
@@ -2449,12 +2474,20 @@ fn select_popup_option(
         // the items as soon as they appear: the menu, and with it the key
         // focus it holds, stays open for the shortest time.
         let already_open = popup_menu_is_open(element);
+        let mut pre_popup_windows = crate::windows::OnScreenWindows::default();
         // Opening the menu of a background app raises the popup's window over
         // the user's window until the guard puts it back, a frame or two
         // later. Choose the item by typing its title into the closed popup
         // instead; when AppKit does not take it, leave the popup as it is
         // and say why.
-        if !already_open && crate::key_focus_guard::menu_open_would_raise(pid, window_id) {
+        if !already_open
+            && crate::key_focus_guard::menu_open_would_raise_with_windows(
+                pid,
+                window_id,
+                Some(&mut pre_popup_windows),
+            )
+        {
+            drop(pre_popup_windows);
             let mut type_select = None;
             if !super::type_text::is_chromium_embedder(pid) {
                 match select_appkit_popup_by_type_select(
@@ -2490,9 +2523,13 @@ fn select_popup_option(
             // Unreadable now counts every later menu window as this call's, so
             // dismissal is never claimed while a menu window stays on screen.
             menu_watch = Some(MenuWindowWatch::OpenedSince(
-                crate::windows::menu_window_ids(pid).unwrap_or_default(),
+                on_screen_menu_window_ids(pre_popup_windows.get_or_capture(), pid)
+                    .unwrap_or_default(),
             ));
+            drop(pre_popup_windows);
             opening = Some(OpeningPress::start(element));
+        } else {
+            drop(pre_popup_windows);
         }
         let deadline = std::time::Instant::now() + POPUP_OPEN_TIMEOUT;
         let mut last_seen: Vec<(String, String)> = Vec::new();
@@ -4117,5 +4154,68 @@ mod tests {
         )
         .expect("activation reported");
         assert_eq!(report["app_activated"], true);
+    }
+
+    #[test]
+    fn on_screen_menu_window_ids_reuses_shared_popup_snapshot() {
+        use super::{on_screen_menu_window_ids, MENU_WINDOW_LAYER};
+        let make_desc = |window_id, pid, layer, is_on_screen| crate::windows::WindowDescription {
+            window_id,
+            pid,
+            app_name: "App".into(),
+            title: String::new(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 300.0,
+                height: 200.0,
+            },
+            layer,
+            is_on_screen,
+            alpha: 1.0,
+        };
+        assert_eq!(on_screen_menu_window_ids(&[], 42), None);
+
+        let mut cache = crate::windows::OnScreenWindows::default();
+        let mut captures = 0usize;
+        let first = cache.get_or_capture_with(|| {
+            captures += 1;
+            vec![
+                make_desc(1, 42, 0, true),
+                make_desc(2, 42, MENU_WINDOW_LAYER, true),
+                make_desc(3, 42, MENU_WINDOW_LAYER, false),
+                make_desc(4, 99, MENU_WINDOW_LAYER, true),
+            ]
+        });
+        assert!(!crate::key_focus_guard::window_below_another_app_descriptions(first, 42, 1));
+        assert_eq!(
+            on_screen_menu_window_ids(
+                cache.get_or_capture_with(|| panic!("must reuse popup snapshot")),
+                42
+            ),
+            Some(vec![2])
+        );
+        assert_eq!(
+            on_screen_menu_window_ids(cache.as_deref().expect("cached"), 7),
+            Some(vec![])
+        );
+        assert_eq!(captures, 1);
+
+        // Clearing forces a fresh capture (e.g. after a mutating step).
+        cache.clear();
+        assert_eq!(
+            on_screen_menu_window_ids(
+                cache.get_or_capture_with(|| {
+                    captures += 1;
+                    vec![
+                        make_desc(1, 42, 0, true),
+                        make_desc(5, 42, MENU_WINDOW_LAYER, true),
+                    ]
+                }),
+                42
+            ),
+            Some(vec![5])
+        );
+        assert_eq!(captures, 2);
     }
 }

@@ -1402,7 +1402,14 @@ impl CuaDriver {
     /// Canonical tool inventory for MCP and other protocol adapters.
     pub async fn list_tools_json(&self) -> Result<String, DriverError> {
         let result = match &self.backend {
-            DriverBackend::Embedded(runtime) => runtime.tools_list()?,
+            DriverBackend::Embedded(runtime) => {
+                let runtime = runtime.clone();
+                tokio::task::spawn_blocking(move || runtime.tools_list())
+                    .await
+                    .map_err(|error| DriverError::Protocol {
+                        reason: format!("list task failed: {error}"),
+                    })??
+            }
             DriverBackend::PrivateWorker(worker) => worker.list_tools().await?,
             DriverBackend::Remote(remote) => remote.list_tools().await?,
             DriverBackend::Daemon(daemon) => {

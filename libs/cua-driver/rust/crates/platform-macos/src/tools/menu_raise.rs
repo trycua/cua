@@ -116,16 +116,26 @@ pub(super) fn refusal(
 /// [`user_activity::WAIT_BOUND`]. `None`: go ahead (the menu raises nothing, or
 /// the user is idle). `Some`: the user stayed busy, so nothing is sent and the
 /// caller returns this `user_busy` result.
-fn defer_menu_button(
+fn defer_menu_button_with_windows(
     pid: i32,
     window_id: u32,
     element_index: Option<usize>,
     element: AXUIElementRef,
+    mut windows: Option<&mut crate::windows::OnScreenWindows>,
 ) -> Option<ToolResult> {
     if super::set_value::popup_menu_is_open(element)
-        || !crate::key_focus_guard::menu_open_would_raise(pid, window_id)
+        || !crate::key_focus_guard::menu_open_would_raise_with_windows(
+            pid,
+            window_id,
+            windows.as_deref_mut(),
+        )
     {
         return None;
+    }
+    // Waiting for user idle can span seconds; drop any cached pre-action
+    // snapshot so downstream checks observe fresh window state afterwards.
+    if let Some(cache) = windows {
+        cache.clear();
     }
     let policy = user_activity::Policy::DEFAULT;
     match user_activity::wait_until_idle(&policy, crate::focus_guard::user_activity) {
@@ -154,32 +164,46 @@ pub(super) fn describe(element_index: Option<usize>, role: &str, label: &str) ->
 /// that would open a menu raising `window_id` over another app's window: the
 /// menu of a popup button, or the context menu of an element that advertises
 /// `AXShowMenu`. `context` is true for a right-click or show-menu.
-pub(super) fn background_menu_refusal(
+pub(super) fn background_menu_refusal_with_windows(
     pid: i32,
     window_id: u32,
     element_index: Option<usize>,
     element: AXUIElementRef,
     context: bool,
+    windows: Option<&mut crate::windows::OnScreenWindows>,
 ) -> Option<ToolResult> {
     let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
-    background_menu_refusal_for_role(pid, window_id, element_index, element, &role, context)
+    background_menu_refusal_for_role_with_windows(
+        pid,
+        window_id,
+        element_index,
+        element,
+        &role,
+        context,
+        windows,
+    )
 }
 
-pub(super) fn background_menu_refusal_for_role(
+pub(super) fn background_menu_refusal_for_role_with_windows(
     pid: i32,
     window_id: u32,
     element_index: Option<usize>,
     element: AXUIElementRef,
     role: &str,
     context: bool,
+    mut windows: Option<&mut crate::windows::OnScreenWindows>,
 ) -> Option<ToolResult> {
     if role == "AXMenuButton" {
-        return defer_menu_button(pid, window_id, element_index, element);
+        return defer_menu_button_with_windows(pid, window_id, element_index, element, windows);
     }
     if role == "AXPopUpButton" {
-        if let Some(refusal) =
-            super::set_value::background_popup_open_refusal(pid, window_id, element_index, element)
-        {
+        if let Some(refusal) = super::set_value::background_popup_open_refusal_with_windows(
+            pid,
+            window_id,
+            element_index,
+            element,
+            windows.as_deref_mut(),
+        ) {
             return Some(refusal);
         }
     }
@@ -198,7 +222,7 @@ pub(super) fn background_menu_refusal_for_role(
         || !unsafe { copy_action_names(element) }
             .iter()
             .any(|action| action == "AXShowMenu")
-        || !crate::key_focus_guard::menu_open_would_raise(pid, window_id)
+        || !crate::key_focus_guard::menu_open_would_raise_with_windows(pid, window_id, windows)
     {
         return None;
     }

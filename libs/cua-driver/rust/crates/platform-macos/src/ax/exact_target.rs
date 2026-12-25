@@ -689,6 +689,19 @@ pub fn gather_background_facts(
     window_id: u32,
     element_ptr: Option<usize>,
 ) -> BackgroundTargetFacts {
+    gather_background_facts_for(pid, window_id, element_ptr, true, true)
+}
+
+/// Like [`gather_background_facts`], skipping sibling-keyboard and
+/// locked-screen sibling enumerations when the caller's decision does not
+/// inspect them (for example pointer and semantic AX actions).
+pub(crate) fn gather_background_facts_for(
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    count_competing_keyboard: bool,
+    count_locked_siblings: bool,
+) -> BackgroundTargetFacts {
     super::responsiveness::install_default_messaging_timeout();
     let window_server = match resolve_window_owner(pid, window_id) {
         WindowOwner::SamePid => WindowServerOwnership::SamePid,
@@ -743,20 +756,24 @@ pub fn gather_background_facts(
     let target = records.iter().find(|record| record.window_id == ax_target);
     let target_is_key =
         target.is_some() && focused_window_id.is_some_and(|focused| focused.is(window_id));
-    let competing_keyboard_destinations = competing_destinations_or_unproven(
-        count_competing_keyboard_destinations(
-            pid,
-            ax_target,
-            ax_mapped_window_rows(&records, ax_target),
-            &records,
+    let competing_keyboard_destinations = if count_competing_keyboard {
+        competing_destinations_or_unproven(
+            count_competing_keyboard_destinations(
+                pid,
+                ax_target,
+                ax_mapped_window_rows(&records, ax_target),
+                &records,
+                target_is_key,
+            ),
+            all_windows_read,
             target_is_key,
-        ),
-        all_windows_read,
-        target_is_key,
-    );
+        )
+    } else {
+        0
+    };
 
     let screen_locked = crate::session::screen_locked();
-    let locked_on_screen_siblings = if screen_locked {
+    let locked_on_screen_siblings = if screen_locked && count_locked_siblings {
         locked_on_screen_siblings(
             window_id,
             crate::windows::pid_on_screen_windows_any_layer(pid),

@@ -33,7 +33,11 @@ pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, ToolResult> {
             cua_driver_core::tool_args::app_filter_matches(&filter, &names, bundle_id.as_deref())
         });
     }
-    crate::window_kind::classify(&mut windows, current_space_id.is_some());
+    crate::window_kind::classify(
+        &mut windows,
+        current_space_id.is_some(),
+        enumeration.all_descriptions.as_deref(),
+    );
     crate::windows::normalize_z_indices(&mut windows);
 
     Ok(WindowList {

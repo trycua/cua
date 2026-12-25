@@ -23,7 +23,7 @@ use cua_driver_core::{
 
 use crate::apps;
 use crate::focus_steal;
-use crate::windows::{self, WindowInfo};
+use crate::windows::{self, OnScreenWindows, WindowDescription, WindowInfo};
 use cua_driver_core::desktop_state::SuppressionLease;
 
 /// One window that appeared between `snapshot()` and `detect()`.
@@ -209,11 +209,15 @@ fn window_summaries(windows: &[WindowEvent]) -> String {
         .join("; ")
 }
 
-/// Returns true when a window belongs to this cua-driver process, including
+/// Returns true when `pid` belongs to this cua-driver process, including
 /// transient UI such as the agent cursor overlay. Those windows are internal
 /// implementation details rather than action-triggered application windows.
+fn is_daemon_pid(pid: i32) -> bool {
+    pid == std::process::id() as i32
+}
+
 fn is_daemon_window(window: &WindowInfo) -> bool {
-    window.pid == std::process::id() as i32
+    is_daemon_pid(window.pid)
 }
 
 #[cfg(test)]
@@ -250,11 +254,29 @@ impl WindowChangeDetector {
         Self::capture(prior_front, true, None)
     }
 
+    /// Like [`Self::snapshot`], reusing or lazily populating a request-scoped
+    /// pre-action on-screen snapshot instead of repeating `CGWindowListCopyWindowInfo`.
+    pub(crate) fn snapshot_with_windows(
+        prior_front: Option<i32>,
+        windows: &mut OnScreenWindows,
+    ) -> Snapshot {
+        Self::capture_with(prior_front, true, None, Some(windows))
+    }
+
     /// Capture the same before-state without arming reactive focus suppression.
     /// Foreground delivery owns its temporary activation and restoration, so a
     /// wildcard lease would race the target while the action is settling.
     pub fn snapshot_without_suppression(prior_front: Option<i32>) -> Snapshot {
         Self::capture(prior_front, false, None)
+    }
+
+    /// Like [`Self::snapshot_without_suppression`], reusing or lazily
+    /// populating `windows`.
+    pub(crate) fn snapshot_without_suppression_with_windows(
+        prior_front: Option<i32>,
+        windows: &mut OnScreenWindows,
+    ) -> Snapshot {
+        Self::capture_with(prior_front, false, None, Some(windows))
     }
 
     /// Capture the before-state and suppress cross-app activations while
@@ -268,26 +290,49 @@ impl WindowChangeDetector {
         Self::capture(prior_front, true, Some(allowed_pid))
     }
 
+    /// Like [`Self::snapshot_allowing_activation`], reusing or lazily
+    /// populating `windows`.
+    pub(crate) fn snapshot_allowing_activation_with_windows(
+        prior_front: Option<i32>,
+        allowed_pid: i32,
+        windows: &mut OnScreenWindows,
+    ) -> Snapshot {
+        Self::capture_with(prior_front, true, Some(allowed_pid), Some(windows))
+    }
+
     fn capture(
         prior_front: Option<i32>,
         suppress_focus: bool,
         allowed_pid: Option<i32>,
     ) -> Snapshot {
-        if cua_driver_core::desktop_state::DesktopMode::foreground() {
-            let mut snapshot = Self::capture_from(HashSet::new(), None, false, None);
-            if matches!(snapshot.plan, MacReport::Wait(_)) {
-                snapshot.baseline(&host_windows(), None);
-            }
-            return snapshot;
-        }
-        // A new action supersedes the previous action's suppression lease.
-        desktop().end_detached();
-        let mut snapshot =
-            Self::capture_from(HashSet::new(), prior_front, suppress_focus, allowed_pid);
-        let previous = Dispatch::current().previous_open();
-        if previous.is_some() || matches!(snapshot.plan, MacReport::Sample | MacReport::Wait(_)) {
-            snapshot.baseline(&host_windows(), previous);
-        }
+        Self::capture_with(prior_front, suppress_focus, allowed_pid, None)
+    }
+
+    fn capture_with(
+        prior_front: Option<i32>,
+        suppress_focus: bool,
+        allowed_pid: Option<i32>,
+        windows: Option<&mut OnScreenWindows>,
+    ) -> Snapshot {
+        let mut owned = OnScreenWindows::default();
+        let cache = windows.unwrap_or(&mut owned);
+        let foreground_mode = cua_driver_core::desktop_state::DesktopMode::foreground();
+        let (mut snapshot, previous) = if foreground_mode {
+            (Self::capture_from(HashSet::new(), None, false, None), None)
+        } else {
+            // A new action supersedes the previous action's suppression lease.
+            desktop().end_detached();
+            (
+                Self::capture_from(HashSet::new(), prior_front, suppress_focus, allowed_pid),
+                Dispatch::current().previous_open(),
+            )
+        };
+        snapshot.populate_baseline(
+            foreground_mode,
+            previous,
+            cache,
+            windows::on_screen_descriptions,
+        );
         snapshot
     }
 
@@ -325,6 +370,46 @@ impl WindowChangeDetector {
 }
 
 impl Snapshot {
+    fn populate_baseline(
+        &mut self,
+        foreground_mode: bool,
+        previous: Option<Window>,
+        windows: &mut OnScreenWindows,
+        capture: impl FnOnce() -> Vec<WindowDescription>,
+    ) {
+        let needs_baseline = if foreground_mode {
+            matches!(self.plan, MacReport::Wait(_))
+        } else {
+            previous.is_some() || matches!(self.plan, MacReport::Sample | MacReport::Wait(_))
+        };
+        if needs_baseline {
+            self.baseline_descriptions(windows.get_or_capture_with(capture), previous);
+        }
+    }
+
+    fn baseline_descriptions(&mut self, windows: &[WindowDescription], previous: Option<Window>) {
+        let layer0 = || windows.iter().filter(|w| w.layer == 0);
+        if matches!(self.plan, MacReport::Sample | MacReport::Wait(_)) {
+            self.window_ids.extend(layer0().map(|w| w.window_id));
+        }
+        if let Some(prev) = previous {
+            self.earlier = layer0()
+                .filter(|w| {
+                    w.pid as u32 == prev.pid
+                        && u64::from(w.window_id) == prev.id
+                        && !is_daemon_pid(w.pid)
+                })
+                .map(|w| WindowEvent {
+                    window_id: w.window_id,
+                    pid: w.pid,
+                    app_name: w.app_name.clone(),
+                    title: w.title.clone(),
+                })
+                .collect();
+        }
+    }
+
+    #[cfg(test)]
     fn baseline(&mut self, windows: &[WindowInfo], previous: Option<Window>) {
         if matches!(self.plan, MacReport::Sample | MacReport::Wait(_)) {
             self.window_ids.extend(windows.iter().map(|w| w.window_id));
@@ -439,9 +524,32 @@ impl Snapshot {
     }
 }
 
+/// Filter raw on-screen window descriptions to layer-0 entries without
+/// building z-index maps or sorting.
+fn layer0_host_windows(descriptions: Vec<WindowDescription>) -> Vec<WindowInfo> {
+    descriptions
+        .into_iter()
+        .filter(|w| w.layer == 0)
+        .map(|w| WindowInfo {
+            window_id: w.window_id,
+            pid: w.pid,
+            app_name: w.app_name,
+            title: w.title,
+            bounds: w.bounds,
+            layer: w.layer,
+            z_index: None,
+            is_on_screen: w.is_on_screen,
+            current_space_id: None,
+            on_current_space: None,
+            space_ids: None,
+            kind: Default::default(),
+        })
+        .collect()
+}
+
 /// The host's visible layer-0 windows.
 fn host_windows() -> Vec<WindowInfo> {
-    windows::visible_windows_without_spaces()
+    layer0_host_windows(windows::on_screen_descriptions())
 }
 
 /// Sample visible layer-0 windows and the frontmost pid.
@@ -978,5 +1086,194 @@ mod tests {
         assert!(desktop().has_detached());
         desktop().end_detached();
         assert!(!desktop().has_detached());
+    }
+
+    fn desc(
+        window_id: u32,
+        pid: i32,
+        layer: i32,
+        app_name: &str,
+        title: &str,
+    ) -> WindowDescription {
+        WindowDescription {
+            window_id,
+            pid,
+            app_name: app_name.to_owned(),
+            title: title.to_owned(),
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer,
+            is_on_screen: true,
+            alpha: 1.0,
+        }
+    }
+
+    fn snapshot_with_plan(plan: MacReport, prior_front: Option<i32>) -> Snapshot {
+        Snapshot {
+            plan,
+            ..WindowChangeDetector::capture_from(HashSet::new(), prior_front, false, None)
+        }
+    }
+
+    #[test]
+    fn pre_click_baseline_reuses_shared_snapshot_and_skips_when_unneeded() {
+        let daemon_pid = std::process::id() as i32;
+        let sample_windows = || {
+            vec![
+                desc(1, 7, 0, "App", "Main"),
+                desc(2, 7, 0, "App", "Save"),
+                desc(3, 7, 101, "App", "Menu"),
+                desc(4, daemon_pid, 0, "Cua Driver", ""),
+            ]
+        };
+
+        // Disabled and Deferred without a pending late notice skip capture.
+        let mut cache = OnScreenWindows::default();
+        for plan in [MacReport::Disabled, MacReport::Deferred] {
+            let mut snap = snapshot_with_plan(plan, Some(7));
+            snap.populate_baseline(false, None, &mut cache, || {
+                panic!("plan {plan:?} with no previous notice must not capture")
+            });
+            assert!(snap.window_ids.is_empty());
+            assert!(cache.as_deref().is_none());
+        }
+
+        // Foreground mode skips capture unless Wait is requested.
+        let mut snap = snapshot_with_plan(MacReport::Sample, Some(7));
+        snap.populate_baseline(true, Some(Window { pid: 7, id: 2 }), &mut cache, || {
+            panic!("foreground Sample must not capture")
+        });
+        assert!(cache.as_deref().is_none());
+
+        // First Sample baseline captures once and filters to layer-0 entries.
+        let mut captures = 0usize;
+        let mut snap = snapshot_with_plan(MacReport::Sample, Some(7));
+        snap.populate_baseline(false, Some(Window { pid: 7, id: 2 }), &mut cache, || {
+            captures += 1;
+            sample_windows()
+        });
+        assert_eq!(captures, 1);
+        assert!(snap.window_ids.contains(&1));
+        assert!(snap.window_ids.contains(&2));
+        assert!(
+            !snap.window_ids.contains(&3),
+            "non-layer-0 must be excluded"
+        );
+        assert_eq!(snap.earlier.len(), 1);
+        assert_eq!(snap.earlier[0].window_id, 2);
+
+        // Subsequent snapshot reusing the same cache performs zero captures.
+        let mut second = snapshot_with_plan(MacReport::Wait(Duration::from_millis(50)), Some(7));
+        second.populate_baseline(false, Some(Window { pid: 7, id: 3 }), &mut cache, || {
+            panic!("must reuse populated OnScreenWindows")
+        });
+        assert!(second.window_ids.contains(&1));
+        assert!(second.window_ids.contains(&2));
+        assert!(second.earlier.is_empty(), "non-layer-0 previous is ignored");
+
+        // Daemon window as previous open notice is excluded.
+        let mut third = snapshot_with_plan(MacReport::Deferred, Some(7));
+        third.populate_baseline(
+            false,
+            Some(Window {
+                pid: daemon_pid as u32,
+                id: 4,
+            }),
+            &mut cache,
+            || panic!("must reuse populated OnScreenWindows"),
+        );
+        assert!(third.earlier.is_empty());
+        assert!(third.window_ids.is_empty());
+        assert_eq!(captures, 1);
+    }
+
+    #[test]
+    fn post_click_detect_reads_fresh_snapshot_for_opened_closed_resized_and_moved() {
+        let _serial = lock(&TAIL_TEST_LOCK);
+        desktop().end_detached();
+        let daemon_pid = std::process::id() as i32;
+
+        let make_seeded = || {
+            let mut cache = OnScreenWindows::default();
+            let mut captures = 0usize;
+            let mut snap = snapshot_with_plan(MacReport::Sample, Some(7));
+            snap.populate_baseline(false, None, &mut cache, || {
+                captures += 1;
+                vec![
+                    desc(1, 7, 0, "App", "Main"),
+                    desc(2, 7, 0, "App", "Secondary"),
+                ]
+            });
+            assert_eq!(captures, 1);
+            snap
+        };
+
+        // Closed window + resized/moved existing window + daemon window: no false opens.
+        let mut moved_resized = win(1, 7, "App", "Main");
+        moved_resized.bounds = WindowBounds {
+            x: 120.0,
+            y: 80.0,
+            width: 900.0,
+            height: 700.0,
+        };
+        let mut post_reads = 0usize;
+        let unchanged = make_seeded().report(Duration::from_secs(1), MacReport::Sample, || {
+            post_reads += 1;
+            (
+                vec![moved_resized.clone(), win(99, daemon_pid, "Cua Driver", "")],
+                Some(7),
+            )
+        });
+        assert_eq!(post_reads, 1, "post-click detect must take a fresh read");
+        assert!(unchanged.new_windows.is_empty());
+        assert!(!unchanged.foreground_changed);
+        desktop().end_detached();
+
+        // Closing window 2 while opening replacement window 3 + changing frontmost.
+        let mut post_reads = 0usize;
+        let opened = make_seeded().report(Duration::from_secs(1), MacReport::Sample, || {
+            post_reads += 1;
+            (
+                vec![moved_resized.clone(), win(3, 8, "Other", "Dialog")],
+                Some(8),
+            )
+        });
+        assert_eq!(post_reads, 1);
+        assert!(opened.foreground_changed);
+        assert_eq!(opened.new_windows.len(), 1);
+        assert_eq!(opened.new_windows[0].window_id, 3);
+        assert_eq!(opened.new_windows[0].app_name, "Other");
+        assert_eq!(opened.new_windows[0].title, "Dialog");
+        desktop().end_detached();
+    }
+
+    #[test]
+    fn layer0_host_windows_matches_layer0_filter_without_z_index() {
+        let mut off_screen = desc(5, 9, 0, "Hidden", "Off");
+        off_screen.is_on_screen = false;
+        let filtered = layer0_host_windows(vec![
+            desc(1, 7, 101, "App", "Menu"),
+            desc(2, 7, 0, "App", "Main"),
+            desc(3, 8, -1, "Desktop", "Wallpaper"),
+            desc(4, 8, 25, "Status", "Bar"),
+            off_screen,
+            desc(6, 9, 0, "Editor", "Doc"),
+        ]);
+        let ids: Vec<u32> = filtered.iter().map(|w| w.window_id).collect();
+        assert_eq!(ids, vec![2, 5, 6]);
+        assert_eq!(filtered[0].pid, 7);
+        assert_eq!(filtered[0].app_name, "App");
+        assert_eq!(filtered[0].title, "Main");
+        assert_eq!(filtered[0].layer, 0);
+        assert!(filtered[0].z_index.is_none());
+        assert!(filtered[0].current_space_id.is_none());
+        assert!(filtered[0].on_current_space.is_none());
+        assert!(filtered[0].space_ids.is_none());
+        assert!(!filtered[1].is_on_screen);
+        assert_eq!(filtered[2].title, "Doc");
     }
 }

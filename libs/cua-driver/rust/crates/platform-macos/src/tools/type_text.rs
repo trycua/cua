@@ -1066,7 +1066,7 @@ pub(super) fn is_browser_pid(pid: i32) -> bool {
 /// Electron app.
 pub(super) fn is_chromium_embedder(pid: i32) -> bool {
     let bundle_id = apps::bundle_id_for_pid(pid).unwrap_or_default();
-    is_chromium_identity(&bundle_id) || crate::browser::is_electron(pid)
+    crate::browser::platform::is_chromium("", &bundle_id) || crate::browser::is_electron(pid)
 }
 
 /// How the CGEvent rung packages text into synthetic Unicode keyboard events

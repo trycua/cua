@@ -5,17 +5,13 @@
 
 use async_trait::async_trait;
 use cua_driver_core::browser::{
-    BrowserClassification, BrowserPlatform, BrowserProcess, BrowserProduct, BrowserRefusal,
-    NativeWindow, ProcessFingerprint, Rect,
+    BrowserClassification, BrowserPlatform, BrowserProcess, BrowserProduct, NativeWindow,
+    ProcessFingerprint, Rect,
 };
 use std::path::PathBuf;
 
 #[derive(Clone, Default)]
 pub struct LinuxBrowserPlatform;
-
-fn gone(pid: i64) -> BrowserRefusal {
-    BrowserRefusal::binding_stale(format!("process {pid} is no longer available"))
-}
 
 /// Some Chromium builds join their arguments with spaces. Only a switch
 /// marks where one of those starts, so a path may still hold spaces.
@@ -80,34 +76,32 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         Some(config.join(name))
     }
 
-    async fn process(&self, pid: i64) -> Result<BrowserProcess, BrowserRefusal> {
-        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).map_err(|_| gone(pid))?;
+    async fn process(&self, pid: i64) -> Option<BrowserProcess> {
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
         let args = arguments(&cmdline);
         // Another user's executable is unreadable, but its name is not.
         let executable = std::fs::read_link(format!("/proc/{pid}/exe"))
             .ok()
-            .or_else(|| args.first().map(PathBuf::from))
-            .ok_or_else(|| gone(pid))?;
-        Ok(BrowserProcess {
+            .or_else(|| args.first().map(PathBuf::from))?;
+        Some(BrowserProcess {
             classification: BrowserClassification::of_executable(&executable, &args),
             args,
         })
     }
 
-    async fn process_fingerprint(&self, pid: i64) -> Result<ProcessFingerprint, BrowserRefusal> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|_| gone(pid))?;
-        let start_time = crate::proc_fs::process_start_time_from_stat(&stat);
-        Ok(ProcessFingerprint {
+    async fn process_fingerprint(&self, pid: i64) -> Option<ProcessFingerprint> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        Some(ProcessFingerprint {
             pid,
-            start_time: Some(start_time.ok_or_else(|| gone(pid))?),
+            start_time: Some(crate::proc_fs::process_start_time_from_stat(&stat)?),
             executable: std::fs::read_link(format!("/proc/{pid}/exe"))
                 .ok()
                 .map(|path| path.to_string_lossy().into_owned()),
         })
     }
 
-    async fn windows(&self, pid: i64) -> Result<Vec<NativeWindow>, BrowserRefusal> {
-        let owner = u32::try_from(pid).map_err(|_| gone(pid))?;
+    async fn windows(&self, pid: i64) -> Option<Vec<NativeWindow>> {
+        let owner = u32::try_from(pid).ok()?;
         let list = move || {
             let windows = crate::wayland::list_windows_dispatch(Some(owner)).into_iter();
             let windows = windows.map(|window| NativeWindow {
@@ -122,7 +116,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
             });
             windows.collect()
         };
-        Ok(tokio::task::spawn_blocking(list).await.unwrap_or_default())
+        Some(tokio::task::spawn_blocking(list).await.unwrap_or_default())
     }
 
     async fn listening_ports(&self, pid: i64) -> Vec<u16> {
@@ -202,6 +196,6 @@ mod tests {
         assert!(LinuxBrowserPlatform
             .process_fingerprint(i64::MAX)
             .await
-            .is_err());
+            .is_none());
     }
 }

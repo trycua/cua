@@ -8,8 +8,8 @@ use crate::standard_user_token::OwnedHandle;
 use async_trait::async_trait;
 use cua_driver_core::browser::platform::BrowserChild;
 use cua_driver_core::browser::{
-    BrowserClassification, BrowserPlatform, BrowserProcess, BrowserProduct, BrowserRefusal,
-    NativeWindow, ProcessFingerprint, Rect,
+    BrowserClassification, BrowserPlatform, BrowserProcess, BrowserProduct, NativeWindow,
+    ProcessFingerprint, Rect,
 };
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -32,10 +32,6 @@ const LAUNCH_GUARD: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Default)]
 pub struct WindowsBrowserPlatform;
-
-fn gone(pid: i64) -> BrowserRefusal {
-    BrowserRefusal::binding_stale(format!("process {pid} is no longer available"))
-}
 
 struct Child(OwnedHandle);
 
@@ -132,31 +128,29 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         Some(root.join(name).join("User Data"))
     }
 
-    async fn process(&self, pid: i64) -> Result<BrowserProcess, BrowserRefusal> {
-        let target = u32::try_from(pid).map_err(|_| gone(pid))?;
-        let (name, path) =
-            crate::win32::apps::process_name_and_path(target).ok_or_else(|| gone(pid))?;
+    async fn process(&self, pid: i64) -> Option<BrowserProcess> {
+        let target = u32::try_from(pid).ok()?;
+        let (name, path) = crate::win32::apps::process_name_and_path(target)?;
         let args = crate::win32::apps::process_arguments(target).unwrap_or_default();
         let executable = PathBuf::from(path.unwrap_or(name));
-        Ok(BrowserProcess {
+        Some(BrowserProcess {
             classification: BrowserClassification::of_executable(&executable, &args),
             args,
         })
     }
 
-    async fn process_fingerprint(&self, pid: i64) -> Result<ProcessFingerprint, BrowserRefusal> {
-        let target = u32::try_from(pid).map_err(|_| gone(pid))?;
+    async fn process_fingerprint(&self, pid: i64) -> Option<ProcessFingerprint> {
+        let target = u32::try_from(pid).ok()?;
         // SAFETY: opening a process by id takes no pointers.
         let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, target) };
-        let process = OwnedHandle::new(process.map_err(|_| gone(pid))?);
+        let process = OwnedHandle::new(process.ok()?);
         let mut times = [FILETIME::default(); 4];
         let [created, exited, kernel, user] = &mut times;
         // SAFETY: the handle is owned and the four times outlive the call.
-        unsafe { GetProcessTimes(process.raw(), created, exited, kernel, user) }
-            .map_err(|_| gone(pid))?;
+        unsafe { GetProcessTimes(process.raw(), created, exited, kernel, user) }.ok()?;
         let path = crate::win32::apps::image_path(process.raw(), &mut vec![0; 32_768])
             .map(String::from_utf16_lossy);
-        Ok(ProcessFingerprint {
+        Some(ProcessFingerprint {
             pid,
             start_time: Some(
                 u64::from(times[0].dwHighDateTime) << 32 | u64::from(times[0].dwLowDateTime),
@@ -169,20 +163,18 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         })
     }
 
-    async fn windows(&self, pid: i64) -> Result<Vec<NativeWindow>, BrowserRefusal> {
-        let target = u32::try_from(pid).map_err(|_| gone(pid))?;
+    async fn windows(&self, pid: i64) -> Option<Vec<NativeWindow>> {
+        let target = u32::try_from(pid).ok()?;
         let list = move || crate::win32::list_windows(Some(target));
         let windows = tokio::task::spawn_blocking(list).await.unwrap_or_default();
-        Ok(windows
-            .into_iter()
-            .filter_map(|window| {
-                Some(NativeWindow {
-                    bounds: bounds(window.hwnd)?,
-                    id: window.hwnd,
-                    title: window.title,
-                })
+        let native = |window: crate::win32::WindowInfo| {
+            Some(NativeWindow {
+                bounds: bounds(window.hwnd)?,
+                id: window.hwnd,
+                title: window.title,
             })
-            .collect())
+        };
+        Some(windows.into_iter().filter_map(native).collect())
     }
 
     async fn listening_ports(&self, pid: i64) -> Vec<u16> {

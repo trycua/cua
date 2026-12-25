@@ -1156,10 +1156,17 @@ fn diff_markdown(old_md: &str, new_md: &str) -> Result<DiffReport, DiffError> {
     let mut report = DiffReport::default();
     let mut dels: Vec<usize> = Vec::new();
     let mut inss: Vec<usize> = Vec::new();
-    // Unchanged rows whose index moved, grouped into runs of equal delta.
+    // Unchanged rows whose index moved, grouped into runs of equal delta. A
+    // run ends at an indexed old row that did not move by that delta.
     let mut run: Option<(u64, u64, i64)> = None;
+    let shift = |o: usize, n: usize| Some(new[n].index? as i64 - old[o].index? as i64);
 
-    let flush_hunk = |dels: &mut Vec<usize>, inss: &mut Vec<usize>, report: &mut DiffReport| {
+    let flush_hunk = |dels: &mut Vec<usize>,
+                      inss: &mut Vec<usize>,
+                      run: &mut Option<(u64, u64, i64)>,
+                      report: &mut DiffReport| {
+        let delta = run.map(|(_, _, delta)| delta);
+        let mut ends_run = false;
         let mut used = vec![false; dels.len()];
         for &i in inss.iter() {
             let pair = dels
@@ -1167,8 +1174,9 @@ fn diff_markdown(old_md: &str, new_md: &str) -> Result<DiffReport, DiffError> {
                 .enumerate()
                 .find(|(d, &o)| !used[*d] && old[o].identity == new[i].identity);
             match pair {
-                Some((d, _)) => {
+                Some((d, &o)) => {
                     used[d] = true;
+                    ends_run |= old[o].index.is_some() && shift(o, i) != delta;
                     report.changed.push(new[i].clone());
                 }
                 None => report.added.push(new[i].clone()),
@@ -1176,8 +1184,12 @@ fn diff_markdown(old_md: &str, new_md: &str) -> Result<DiffReport, DiffError> {
         }
         for (d, &o) in dels.iter().enumerate() {
             if !used[d] {
+                ends_run |= old[o].index.is_some();
                 report.removed.push(old[o].clone());
             }
+        }
+        if ends_run {
+            report.reindexed.extend(run.take());
         }
         dels.clear();
         inss.clear();
@@ -1188,34 +1200,22 @@ fn diff_markdown(old_md: &str, new_md: &str) -> Result<DiffReport, DiffError> {
             Op::Del(o) => dels.push(o),
             Op::Ins(n) => inss.push(n),
             Op::Equal(o, n) => {
-                flush_hunk(&mut dels, &mut inss, &mut report);
-                if let (Some(oi), Some(ni)) = (old[o].index, new[n].index) {
-                    let delta = ni as i64 - oi as i64;
-                    match (&mut run, delta) {
-                        (Some((_, last_old, d)), delta2)
-                            if *d == delta2
-                                && delta2 != 0
-                                && last_old.checked_add(1) == Some(oi) =>
-                        {
-                            *last_old = oi;
-                        }
+                flush_hunk(&mut dels, &mut inss, &mut run, &mut report);
+                if let Some(oi) = old[o].index {
+                    let delta = shift(o, n);
+                    match &mut run {
+                        Some((_, last_old, d)) if Some(*d) == delta => *last_old = oi,
                         _ => {
-                            if let Some(done) = run.take() {
-                                report.reindexed.push(done);
-                            }
-                            if delta != 0 {
-                                run = Some((oi, oi, delta));
-                            }
+                            report.reindexed.extend(run.take());
+                            run = delta.filter(|&d| d != 0).map(|d| (oi, oi, d));
                         }
                     }
                 }
             }
         }
     }
-    flush_hunk(&mut dels, &mut inss, &mut report);
-    if let Some(done) = run.take() {
-        report.reindexed.push(done);
-    }
+    flush_hunk(&mut dels, &mut inss, &mut run, &mut report);
+    report.reindexed.extend(run);
     Ok(report)
 }
 

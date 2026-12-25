@@ -645,21 +645,21 @@ fn current_main_display_id() -> u32 {
 }
 
 fn display_point_pixel_scale(display: &core_graphics::display::CGDisplay) -> f32 {
-    let Some(mode) = display.display_mode() else {
-        return 1.0;
-    };
+    known_display_scale(display).unwrap_or(1.0)
+}
+
+/// The display mode's pixels per point, or `None` when WindowServer does not
+/// report a usable mode.
+fn known_display_scale(display: &core_graphics::display::CGDisplay) -> Option<f32> {
+    let mode = display.display_mode()?;
     let point_width = mode.width();
     let pixel_width = mode.pixel_width();
     if point_width == 0 || pixel_width == 0 {
-        return 1.0;
+        return None;
     }
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     let ratio = (pixel_width as f64 / point_width as f64) as f32;
-    if ratio.is_finite() && ratio > 0.0 {
-        ratio
-    } else {
-        1.0
-    }
+    (ratio.is_finite() && ratio > 0.0).then_some(ratio)
 }
 
 fn display_candidate_from_id_and_frame(
@@ -1778,6 +1778,90 @@ fn screenshot_window_bytes_sck_within(
     })?;
     capture_warmup().mark_ready_if_not_already(elapsed_ms(started));
     Ok(image)
+}
+
+/// Work out the native pixel size and scale (exactly 1.0 or 2.0) a capture of
+/// `window` would have, without taking one.
+///
+/// `None` means "take the capture": the window is one whose capture size does
+/// not follow from its bounds with certainty, or a capture would be refused
+/// for a missing consent or Screen Recording grant. The capture then answers,
+/// with its own error where it has one. Checks run cheapest first.
+pub(crate) fn computed_window_size(
+    window: &crate::windows::WindowDescription,
+) -> Option<((u32, u32), f64)> {
+    let size = computed_window_size_in(
+        window,
+        &active_display_candidates(),
+        current_main_display_id(),
+        |display_id| known_display_scale(&core_graphics::display::CGDisplay::new(display_id)),
+    )?;
+    // Attached sheets and child windows, and Open/Save panels, are the
+    // surfaces a capture has shown as something other than their bounds
+    // (#2237, #9254).
+    let certain = window_size_is_certain(
+        || crate::input::skylight::query_window_parent(window.window_id),
+        || crate::windows::on_current_space_for_description(window),
+        || crate::windows::is_open_save_panel(window),
+        || refuse_without_direct_capture_consent().is_ok(),
+        crate::permissions::status::screen_recording_granted,
+    );
+    certain.then_some(size)
+}
+
+fn window_size_is_certain(
+    query_parent: impl FnOnce() -> Option<Option<u32>>,
+    on_current_space: impl FnOnce() -> Option<bool>,
+    is_open_save_panel: impl FnOnce() -> bool,
+    has_direct_capture_consent: impl FnOnce() -> bool,
+    screen_recording_granted: impl FnOnce() -> bool,
+) -> bool {
+    query_parent() == Some(None)
+        && on_current_space() != Some(false)
+        && !is_open_save_panel()
+        && has_direct_capture_consent()
+        && screen_recording_granted()
+}
+
+/// The size the display-cropped snapshot plan would request for `window`
+/// ([`build_window_capture_plan_inner`]): same display choice, same rounding.
+///
+/// `None` unless that plan certainly applies: a visible normal-level window,
+/// wholly inside the only display it touches, whose mode reports exactly 1x or
+/// 2x. Alerts and panels (other layers) are left to the capture.
+fn computed_window_size_in(
+    window: &crate::windows::WindowDescription,
+    displays: &[DisplayCandidate],
+    main_display_id: u32,
+    known_scale: impl Fn(u32) -> Option<f32>,
+) -> Option<((u32, u32), f64)> {
+    if window.layer != 0 || window.alpha <= 0.0 {
+        return None;
+    }
+    let bounds = &window.bounds;
+    let frame = screencapturekit::cg::CGRect::new(bounds.x, bounds.y, bounds.width, bounds.height);
+    let (index, _) = select_display_crop(
+        WindowCaptureMode::Snapshot,
+        window.is_on_screen,
+        frame,
+        displays,
+        main_display_id,
+    )?;
+    if displays
+        .iter()
+        .filter(|display| rects_intersect(frame, display.frame))
+        .count()
+        != 1
+    {
+        return None;
+    }
+    let scale = f64::from(known_scale(displays[index].display_id)?);
+    if scale != 1.0 && scale != 2.0 {
+        return None;
+    }
+    let width = rounded_pixel_dim(bounds.width * scale, "width").ok()?;
+    let height = rounded_pixel_dim(bounds.height * scale, "height").ok()?;
+    Some(((width, height), scale))
 }
 
 /// Capture a window by its `window_id` (CGWindowID).
@@ -3271,6 +3355,228 @@ mod tests {
         assert_eq!(native.expect("native capture"), vec![1]);
         let tool = display_capture_with(false, || Ok(vec![2]), || panic!("tool path expected"));
         assert_eq!(tool.expect("tool capture"), vec![2]);
+    }
+
+    fn described(x: f64, y: f64, width: f64, height: f64) -> crate::windows::WindowDescription {
+        crate::windows::WindowDescription {
+            window_id: 7,
+            pid: 42,
+            app_name: String::new(),
+            title: String::new(),
+            bounds: crate::windows::WindowBounds {
+                x,
+                y,
+                width,
+                height,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        }
+    }
+
+    /// A 2x main display with a 1x display on its left.
+    fn mixed_scale_displays() -> [DisplayCandidate; 2] {
+        let display = |display_id, x, width, height, scale: f32| DisplayCandidate {
+            display_id,
+            frame: screencapturekit::cg::CGRect::new(x, 0.0, width, height),
+            scale_bits: scale_to_bits(scale),
+            is_mirrored: false,
+        };
+        [
+            display(1, 0.0, 1512.0, 982.0, 2.0),
+            display(2, -2560.0, 2560.0, 1440.0, 1.0),
+        ]
+    }
+
+    fn compute(window: &crate::windows::WindowDescription) -> Option<(u32, u32, f64)> {
+        computed_window_size_in(window, &mixed_scale_displays(), 1, |id| {
+            Some(if id == 1 { 2.0 } else { 1.0 })
+        })
+        .map(|((width, height), scale)| (width, height, scale))
+    }
+
+    #[test]
+    fn computed_frame_uses_the_scale_of_the_display_holding_the_window() {
+        assert_eq!(
+            compute(&described(20.0, 30.0, 900.0, 682.0)),
+            Some((1800, 1364, 2.0))
+        );
+        assert_eq!(
+            compute(&described(-2000.0, 30.0, 900.0, 682.0)),
+            Some((900, 682, 1.0))
+        );
+    }
+
+    /// Rounding after scaling, like the capture plan: 100.25 pt is 201 px at
+    /// 2x (200.5 rounds up), not 200.
+    #[test]
+    fn computed_frame_rounds_fractional_bounds_like_the_capture_plan() {
+        assert_eq!(
+            compute(&described(10.5, 10.5, 100.25, 60.2)),
+            Some((201, 120, 2.0))
+        );
+        assert_eq!(
+            compute(&described(-100.5, 10.5, 90.5, 60.4)),
+            Some((91, 60, 1.0))
+        );
+    }
+
+    #[test]
+    fn windows_whose_capture_size_is_uncertain_are_left_to_the_capture() {
+        let base = described(20.0, 30.0, 300.0, 200.0);
+        assert!(compute(&base).is_some());
+
+        let straddling = described(-150.0, 30.0, 300.0, 200.0);
+        let past_the_edge = described(1400.0, 30.0, 300.0, 200.0);
+        let no_bounds = described(0.0, 0.0, 0.0, 0.0);
+        let nan_bounds = described(20.0, 30.0, f64::NAN, 200.0);
+        let inf_bounds = described(20.0, 30.0, 300.0, f64::INFINITY);
+        let mut off_screen = base.clone();
+        off_screen.is_on_screen = false;
+        let mut modal_panel = base.clone();
+        modal_panel.layer = 8;
+        let mut below_normal = base.clone();
+        below_normal.layer = -1;
+        let mut transparent = base.clone();
+        transparent.alpha = 0.0;
+        let mut negative_alpha = base.clone();
+        negative_alpha.alpha = -0.1;
+        for window in [
+            straddling,
+            past_the_edge,
+            no_bounds,
+            nan_bounds,
+            inf_bounds,
+            off_screen,
+            modal_panel,
+            below_normal,
+            transparent,
+            negative_alpha,
+        ] {
+            assert_eq!(compute(&window), None, "{window:?}");
+        }
+
+        // Empty display list, no usable display mode, a scale other than 1x or
+        // 2x, and a second display over the same area (mirrored/overlapping).
+        assert_eq!(computed_window_size_in(&base, &[], 1, |_| Some(2.0)), None);
+        let displays = mixed_scale_displays();
+        for scale in [None, Some(1.5), Some(3.0)] {
+            assert_eq!(
+                computed_window_size_in(&base, &displays, 1, |_| scale),
+                None
+            );
+        }
+        let mut mirrored = displays;
+        mirrored[1].frame = displays[0].frame;
+        assert_eq!(
+            computed_window_size_in(&base, &mirrored, 1, |_| Some(2.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn window_size_certainty_gates_fail_closed_and_short_circuit() {
+        let base = described(20.0, 30.0, 300.0, 200.0);
+        let resolved = |certain: bool| certain.then_some(compute(&base)).flatten();
+
+        // Confirmed top-level window on the active Space (or unreadable Space),
+        // not an Open/Save panel, with consent and Screen Recording granted.
+        assert_eq!(
+            resolved(window_size_is_certain(
+                || Some(None),
+                || Some(true),
+                || false,
+                || true,
+                || true,
+            )),
+            Some((600, 400, 2.0))
+        );
+        assert_eq!(
+            resolved(window_size_is_certain(
+                || Some(None),
+                || None,
+                || false,
+                || true,
+                || true,
+            )),
+            Some((600, 400, 2.0))
+        );
+
+        // Attached sheet / child window or unavailable parent query fails closed
+        // before running Space, panel, consent, or Screen Recording checks.
+        for parent in [Some(Some(99)), None] {
+            assert!(!window_size_is_certain(
+                || parent,
+                || panic!("Space check should short-circuit for parent {parent:?}"),
+                || panic!("panel check should short-circuit"),
+                || panic!("consent check should short-circuit"),
+                || panic!("Screen Recording check should short-circuit"),
+            ));
+        }
+
+        // Off-Space window fails closed before scanning panels or checking TCC.
+        assert!(!window_size_is_certain(
+            || Some(None),
+            || Some(false),
+            || panic!("panel check should short-circuit when off-Space"),
+            || panic!("consent check should short-circuit when off-Space"),
+            || panic!("Screen Recording check should short-circuit when off-Space"),
+        ));
+
+        // Open/Save panel fails closed before checking consent or TCC.
+        assert!(!window_size_is_certain(
+            || Some(None),
+            || Some(true),
+            || true,
+            || panic!("consent check should short-circuit for Open/Save panel"),
+            || panic!("Screen Recording check should short-circuit for Open/Save panel"),
+        ));
+
+        // Missing direct-capture consent or Screen Recording grant fails closed.
+        assert!(!window_size_is_certain(
+            || Some(None),
+            || Some(true),
+            || false,
+            || false,
+            || panic!("Screen Recording check should short-circuit without consent"),
+        ));
+        assert!(!window_size_is_certain(
+            || Some(None),
+            || Some(true),
+            || false,
+            || true,
+            || false,
+        ));
+    }
+
+    /// Reads the size of every window on screen both ways. It captures, sends
+    /// no input, and prints ids and sizes only.
+    #[test]
+    #[ignore = "needs a desktop session and the Screen Recording grant"]
+    fn computed_frames_match_real_captures() {
+        let mut compared = 0;
+        for window in crate::windows::visible_windows_without_spaces() {
+            let id = window.window_id;
+            let Some(described) = crate::windows::describe_window(id) else {
+                continue;
+            };
+            let Some((computed, scale)) = computed_window_size(&described) else {
+                eprintln!("window {id}: left to the capture");
+                continue;
+            };
+            let captured = screenshot_window_image(id)
+                .and_then(|image| image.dimensions())
+                .expect("capture");
+            // A window resized in between proves nothing either way.
+            if crate::windows::window_bounds_by_id(id).as_ref() != Some(&described.bounds) {
+                continue;
+            }
+            eprintln!("window {id}: {captured:?} at {scale}x");
+            assert_eq!(computed, captured, "window {id}");
+            compared += 1;
+        }
+        assert!(compared > 0, "no window could be compared");
     }
 
     fn png(bytes: Vec<u8>) -> CapturedImage {

@@ -1417,11 +1417,40 @@ pub(crate) fn panel_key_recipient(pid: i32, window: u32) -> Option<i32> {
         if unsafe { responsibility_get_pid_responsible_for_pid(candidate) } != pid {
             return false;
         }
-        executable_for_pid(candidate).is_some_and(|path| {
-            path.starts_with("/System/Library/")
-                && path.contains("/com.apple.appkit.xpc.openAndSavePanelService.xpc/")
-        })
+        is_open_save_panel_service(candidate)
     })
+}
+
+/// Whether `pid` is AppKit's Open and Save Panel Service.
+fn is_open_save_panel_service(pid: i32) -> bool {
+    executable_for_pid(pid).is_some_and(|path| {
+        path.starts_with("/System/Library/")
+            && path.contains("/com.apple.appkit.xpc.openAndSavePanelService.xpc/")
+    })
+}
+
+/// Whether `window` is an Open or Save panel: owned by AppKit's panel service,
+/// or an app's own panel frame, which the service shadows with a window of the
+/// same bounds. That window is never on screen, so this reads the full
+/// non-desktop list in a single pass without allocating `WindowInfo` rows or
+/// running a second on-screen scan for live z-order.
+pub(crate) fn is_open_save_panel(window: &WindowDescription) -> bool {
+    is_open_save_panel_in(
+        &descriptions(kCGWindowListExcludeDesktopElements),
+        window,
+        is_open_save_panel_service,
+    )
+}
+
+fn is_open_save_panel_in(
+    windows: &[WindowDescription],
+    window: &WindowDescription,
+    is_panel_service: impl Fn(i32) -> bool,
+) -> bool {
+    is_panel_service(window.pid)
+        || windows.iter().any(|other| {
+            other.pid != window.pid && other.bounds == window.bounds && is_panel_service(other.pid)
+        })
 }
 
 /// Where the keys for a sheet of `pid` really go: the Open and Save Panel
@@ -2481,6 +2510,52 @@ mod tests {
         other.window_id = 20686;
         windows.push(other);
         assert_eq!(panel_key_recipient_in(&windows, 800, 20684, |_| true), None);
+    }
+
+    #[test]
+    fn a_window_the_panel_service_shadows_is_an_open_save_panel() {
+        const APP: i32 = 10;
+        const SERVICE: i32 = 20;
+        let service = |pid| pid == SERVICE;
+        let target = cover_window(1, APP, 0, 1.0, 0.0);
+        let mut shadow = WindowDescription {
+            app_name: "Open and Save Panel Service".into(),
+            // WindowServer omits the on-screen flag on the panel service's shadow window.
+            is_on_screen: false,
+            ..cover_window(2, SERVICE, 0, 1.0, 0.0)
+        };
+        assert!(is_open_save_panel_in(&[shadow.clone()], &target, service));
+
+        // Raw descriptions keep non-layer-0 windows; a higher-layer panel service
+        // shadow at the same bounds still fails closed.
+        shadow.layer = MODAL_PANEL_LAYER;
+        assert!(is_open_save_panel_in(&[shadow.clone()], &target, service));
+        shadow.layer = 0;
+
+        // Same-PID siblings sharing the bounds do not mark the window as a panel.
+        let same_pid = cover_window(3, APP, 0, 1.0, 0.0);
+        assert!(!is_open_save_panel_in(&[same_pid], &target, service));
+
+        // Unmatched bounds do not match and never probe `is_panel_service`.
+        shadow.bounds.x += 1.0;
+        let probed = std::cell::RefCell::new(Vec::new());
+        assert!(!is_open_save_panel_in(&[shadow.clone()], &target, |pid| {
+            probed.borrow_mut().push(pid);
+            pid == SERVICE
+        }));
+        assert_eq!(probed.into_inner(), vec![APP]);
+
+        // Other apps' windows of the same bounds do not match.
+        shadow.bounds.x -= 1.0;
+        shadow.pid = 30;
+        assert!(!is_open_save_panel_in(&[shadow], &target, service));
+
+        // The service's own window needs no shadow.
+        let owned = WindowDescription {
+            pid: SERVICE,
+            ..target
+        };
+        assert!(is_open_save_panel_in(&[], &owned, service));
     }
 
     #[test]

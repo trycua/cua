@@ -558,6 +558,43 @@ mod tests {
     }
 
     #[test]
+    fn poll_readback_guarded_keeps_partial_progress_when_focus_is_lost() {
+        let before = ReadbackValue::Complete(String::new());
+        let mut host = FakeReadbackHost::new(Duration::from_millis(200));
+        host.reads = VecDeque::from([
+            (before.clone(), Duration::from_millis(2)),
+            (
+                ReadbackValue::Complete("wx".into()),
+                Duration::from_millis(2),
+            ),
+            // Would confirm, but focus is gone before this read.
+            (
+                ReadbackValue::Complete("wxy".into()),
+                Duration::from_millis(2),
+            ),
+        ]);
+        host.focus = VecDeque::from([
+            (true, Duration::from_millis(1)),
+            (false, Duration::from_millis(1)),
+        ]);
+
+        let out = poll_readback_guarded("wxy", &before, &mut host);
+        assert_eq!(
+            out,
+            GuardedReadback {
+                verdict: ReadbackVerdict::Mismatch {
+                    seen: "wx".into(),
+                    unchanged: false,
+                },
+                focus_lost: true,
+            }
+        );
+        assert_eq!(host.read_calls, 2);
+        assert_eq!(host.focus_calls, 2);
+        assert_eq!(host.sleeps, vec![KEY_READBACK_INTERVAL]);
+    }
+
+    #[test]
     fn poll_readback_guarded_reports_mismatch_when_focus_held_until_budget() {
         let before = ReadbackValue::Complete("base:A0-".into());
         let mut host = FakeReadbackHost::new(Duration::from_millis(30));

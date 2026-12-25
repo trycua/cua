@@ -6,13 +6,20 @@
 
 #[cfg(feature = "portal-input")]
 use super::activation::activate_window_for_input;
+use super::compositor::{owner, WaylandCompositor};
 use super::compositor_peer::session;
-use super::connection::State;
+use super::connection::{
+    attested, bounded_roundtrip, sync_by, wayland_connection, State, ATTESTED_POINTER_TIMEOUT,
+};
 use super::cua_compositor::{
     inject_drag_desktop, inject_scroll_desktop, inject_send, is_inject_mode,
 };
 use super::foreign_toplevel::matching_handle;
-use super::layout::{desktop_layout, DesktopInputSpace};
+use super::frame::DesktopSnapshot;
+use super::gate::{self, AimedPoint, InputGate, PointerTarget};
+use super::layout::{
+    logical_desktop_layout, select_virtual_pointer_space, virtual_pointer_space, DesktopInputSpace,
+};
 #[cfg(feature = "portal-input")]
 use super::libei;
 #[cfg(feature = "portal-input")]
@@ -24,7 +31,8 @@ use crate::input::Request;
 use crate::routes::{CursorReadout, CursorReadoutRoute, DesktopDrag, DesktopPointerRoute, Outcome};
 use cua_driver_core::action_record::ActionTransport;
 use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
-use wayland_client::{Connection, Proxy as _};
+use wayland_client::protocol::wl_seat::WlSeat;
+use wayland_client::Connection;
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
 /// Linux evdev BTN_LEFT — the button code the virtual-pointer protocol expects.
@@ -32,17 +40,16 @@ const BTN_LEFT: u32 = 0x110;
 
 // ── Input session helper ─────────────────────────────────────────────────────
 
-/// Sentinel substring carried by the `open_vptr_session` error when the
+/// Sentinel substring carried by the `open_vptr_session_in` error when the
 /// compositor exposes no `zwlr_virtual_pointer_manager_v1` (KWin/Plasma,
 /// Mutter/GNOME). The input dispatch matches on this to decide whether the
 /// libei/portal fallback ([`libei`]) can recover the call. Kept as a string
 /// marker (rather than a typed error) so the existing `anyhow::Result`
 /// signatures of every input fn are unchanged. See #1982.
-const NO_VPTR_MARKER: &str = "no-zwlr-virtual-pointer";
+pub const NO_VPTR_MARKER: &str = "no-zwlr-virtual-pointer";
 
-#[cfg(feature = "portal-input")]
 /// True when `err` is the "compositor has no wlroots virtual-pointer" failure
-/// from [`open_vptr_session`] — i.e. the point where a non-wlroots compositor
+/// from [`open_vptr_session_in`] — i.e. the point where a non-wlroots compositor
 /// needs the libei fallback rather than a hard error.
 fn is_no_vptr(err: &anyhow::Error) -> bool {
     err.to_string().contains(NO_VPTR_MARKER)
@@ -58,7 +65,28 @@ fn with_libei_fallback<T>(
     f: impl FnOnce() -> anyhow::Result<T>,
     #[cfg(feature = "portal-input")] fallback: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    match virtual_pointer_outcome(f()) {
+    libei_recovery(
+        attested_name(),
+        f,
+        #[cfg(feature = "portal-input")]
+        fallback,
+    )
+}
+
+/// The compositor every connection of this session is proven to reach.
+fn attested_name() -> Option<&'static str> {
+    owner()?.attests_connections()
+}
+
+/// [`with_libei_fallback`] for a session whose connections are (or are not)
+/// `attested`. libei finds its own EIS socket or portal, which nothing ties to
+/// the attested compositor, so there the failure is refused instead.
+fn libei_recovery<T>(
+    attested: Option<&str>,
+    f: impl FnOnce() -> anyhow::Result<T>,
+    #[cfg(feature = "portal-input")] fallback: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    match virtual_pointer_outcome(attested, f()) {
         Outcome::Done(value) => Ok(value),
         Outcome::Refused(error) => Err(error),
         #[cfg(feature = "portal-input")]
@@ -70,43 +98,53 @@ fn with_libei_fallback<T>(
 
 /// A virtual-pointer result as a route outcome: a compositor without the
 /// virtual pointer passes on to libei in a `portal-input` build, and is
-/// refused without the feature.
-fn virtual_pointer_outcome<T>(result: anyhow::Result<T>) -> Outcome<T> {
-    match result {
+/// refused under an attested one or without the feature.
+fn virtual_pointer_outcome<T>(attested: Option<&str>, result: anyhow::Result<T>) -> Outcome<T> {
+    match (attested, result) {
+        (Some(name), Err(e)) if is_no_vptr(&e) => {
+            Outcome::Refused(refuse_libei(name, &e.to_string()))
+        }
         #[cfg(feature = "portal-input")]
-        Err(e) if is_no_vptr(&e) => {
+        (None, Err(e)) if is_no_vptr(&e) => {
             tracing::info!(
                 "wlroots virtual-pointer unavailable ({e}); falling back to libei/portal"
             );
             Outcome::NotApplicable
         }
-        result => result.into(),
+        (_, result) => result.into(),
     }
 }
 
 /// Live virtual-pointer session: connection + queue + the bound objects every
-/// pointer op (click, scroll, drag) needs. Returned by [`open_vptr_session`].
-struct VptrSession {
-    conn: Connection,
+/// pointer op (click, scroll, drag) needs. Returned by [`open_vptr_session_in`].
+pub struct VptrSession {
+    pub conn: Connection,
     queue: wayland_client::EventQueue<State>,
     state: State,
-    vptr: ZwlrVirtualPointerV1,
-    /// `motion_absolute` extent: the logical size of the first output, which
-    /// is the one capture shows.
-    output_w: u32,
-    output_h: u32,
+    pub seat: WlSeat,
+    pub vptr: ZwlrVirtualPointerV1,
+    /// `motion_absolute` extent, in the same frame as caller coordinates.
+    /// See [`virtual_pointer_space`].
+    pub output_w: u32,
+    pub output_h: u32,
+    /// Layout position of pointer-space (0, 0). Callers pass layout
+    /// coordinates; [`VptrSession::abs`] converts them for `motion_absolute`.
+    pub origin_x: i32,
+    pub origin_y: i32,
+    /// On an attested connection, the deadline every round trip is bounded by.
+    deadline: Option<std::time::Instant>,
     /// Buttons pressed and not released yet: dropping the session releases
     /// them, whatever stopped the action.
     held: Vec<u32>,
-    /// Destroyed by [`VptrSession::finish`].
+    /// Destroyed by [`VptrSession::finish`], or handed on by
+    /// [`VptrSession::keep`].
     done: bool,
 }
 
 impl VptrSession {
     /// Wait until the compositor has handled every request sent so far.
     fn sync(&mut self) -> anyhow::Result<()> {
-        self.queue.roundtrip(&mut self.state)?;
-        Ok(())
+        sync_by(&self.conn, &mut self.queue, &mut self.state, self.deadline)
     }
 
     /// Send pointer events, unless the tool call this action serves is over
@@ -159,15 +197,47 @@ impl VptrSession {
         self.sync()
     }
 
-    /// Output point -> clamped `motion_absolute` coordinates.
-    fn abs(&self, x: i32, y: i32) -> (u32, u32) {
-        pointer_abs(self.output_w, self.output_h, x, y)
+    /// Layout point -> clamped `motion_absolute` coordinates.
+    pub fn abs(&self, x: i32, y: i32) -> (u32, u32) {
+        pointer_abs(
+            self.origin_x,
+            self.origin_y,
+            self.output_w,
+            self.output_h,
+            x,
+            y,
+        )
     }
 }
 
-fn pointer_abs(w: u32, h: u32, x: i32, y: i32) -> (u32, u32) {
-    let clamp = |v: i32, extent: u32| v.clamp(0, (extent as i32).saturating_sub(1)) as u32;
-    (clamp(x, w), clamp(y, h))
+pub(crate) fn pointer_abs(
+    origin_x: i32,
+    origin_y: i32,
+    w: u32,
+    h: u32,
+    x: i32,
+    y: i32,
+) -> (u32, u32) {
+    (
+        x.saturating_sub(origin_x)
+            .clamp(0, (w as i32).saturating_sub(1)) as u32,
+        y.saturating_sub(origin_y)
+            .clamp(0, (h as i32).saturating_sub(1)) as u32,
+    )
+}
+
+/// Whether `motion_absolute` reaches layout point `(x, y)` itself rather
+/// than a point [`pointer_abs`] clamped it to.
+pub(super) fn pointer_reaches(
+    origin_x: i32,
+    origin_y: i32,
+    w: u32,
+    h: u32,
+    x: i32,
+    y: i32,
+) -> bool {
+    let (px, py) = pointer_abs(origin_x, origin_y, w, h, x, y);
+    (origin_x + px as i32, origin_y + py as i32) == (x, y)
 }
 
 impl VptrSession {
@@ -184,7 +254,8 @@ impl VptrSession {
 }
 
 impl Drop for VptrSession {
-    /// An action that stopped early still releases what it pressed.
+    /// An action that stopped early still releases what it pressed, on a
+    /// short deadline of its own on an attested connection.
     fn drop(&mut self) {
         if self.done {
             return;
@@ -195,7 +266,15 @@ impl Drop for VptrSession {
             self.vptr.frame();
         }
         self.vptr.destroy();
-        let _ = self.conn.flush();
+        let _ = match self.deadline {
+            Some(_) => bounded_roundtrip(
+                &self.conn,
+                &mut self.queue,
+                &mut self.state,
+                std::time::Instant::now() + cua_driver_core::desktop_state::foreground::CLEANUP_CAP,
+            ),
+            None => self.conn.flush().map_err(Into::into),
+        };
     }
 }
 
@@ -208,23 +287,39 @@ fn approach_pixel(px: u32, extent: u32) -> u32 {
     }
 }
 
-/// Open a virtual-pointer session, on a window when `activate_window_id` names
-/// one.
-fn open_vptr_session(activate_window_id: Option<u64>) -> anyhow::Result<VptrSession> {
-    open_vptr_session_on(Connection::connect_to_env()?, activate_window_id)
+/// Open a virtual-pointer session, sized from `snapshot` when a desktop action
+/// was addressed in one.
+fn open_vptr_session_in(
+    req: Request<'_>,
+    activate_window_id: Option<u64>,
+    snapshot: Option<&DesktopSnapshot>,
+) -> anyhow::Result<VptrSession> {
+    let conn = wayland_connection(attested())?;
+    open_vptr_session_on(req, conn, owner(), activate_window_id, snapshot)
 }
 
 fn open_vptr_session_on(
+    req: Request<'_>,
     conn: Connection,
+    owner: Option<&'static dyn WaylandCompositor>,
     activate_window_id: Option<u64>,
+    snapshot: Option<&DesktopSnapshot>,
 ) -> anyhow::Result<VptrSession> {
+    let deadline = owner
+        .and_then(WaylandCompositor::attests_connections)
+        .map(|_| {
+            req.action.map_or_else(
+                || std::time::Instant::now() + ATTESTED_POINTER_TIMEOUT,
+                |action| action.deadline(),
+            )
+        });
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
 
     let mut state = State::default();
     for _ in 0..5 {
-        queue.roundtrip(&mut state)?;
+        sync_by(&conn, &mut queue, &mut state, deadline)?;
     }
 
     // Evaluate the virtual-pointer / NO_VPTR_MARKER path FIRST: on compositors
@@ -233,7 +328,10 @@ fn open_vptr_session_on(
     // `with_libei_fallback` re-routes through libei/portal. Requiring
     // foreign-toplevel up front would mask the marker and leave the libei
     // fallback dead. See #1982.
-    let mgr = state.vptr_manager.clone().ok_or_else(|| {
+    // An armed input gate sees only libei input, so the virtual pointer
+    // stands down while there is one.
+    let vptr_manager = state.vptr_manager.clone().filter(|_| req.gate.is_none());
+    let mgr = vptr_manager.ok_or_else(|| {
         if PORTAL_INPUT_ENABLED {
             // The caller (via `with_libei_fallback`) recognises NO_VPTR_MARKER
             // and re-routes the op through the libei/portal backend, which DOES
@@ -257,9 +355,10 @@ fn open_vptr_session_on(
         }
     })?;
 
+    let owned = owner.is_some_and(WaylandCompositor::raises_for_pointer);
     // foreign-toplevel is only needed to activate a specific window before
     // synthesising input; require it only when a caller actually asks for that.
-    if activate_window_id.is_some() && state.manager.is_none() {
+    if activate_window_id.is_some() && !owned && state.manager.is_none() {
         anyhow::bail!("compositor does not expose zwlr_foreign_toplevel_manager_v1");
     }
 
@@ -268,28 +367,34 @@ fn open_vptr_session_on(
     })?;
 
     if let Some(id) = activate_window_id {
-        let handle = matching_handle(&state, id)
-            .ok_or_else(|| anyhow::anyhow!("no native Wayland toplevel for window_id {id}"))?;
-        handle.activate(&seat);
-        queue.roundtrip(&mut state)?;
+        if let Some(owner) = owner.filter(|_| owned) {
+            owner.raise_for_pointer(id)?;
+        } else {
+            let handle = matching_handle(&state, id)
+                .ok_or_else(|| anyhow::anyhow!("no native Wayland toplevel for window_id {id}"))?;
+            handle.activate(&seat);
+            sync_by(&conn, &mut queue, &mut state, deadline)?;
+        }
     }
 
-    // Unmapped, absolute motion spans every output, while capture shows the
-    // first one: map the pointer to the output its coordinates are read from.
-    let vptr = match &state.output {
-        Some(output) if mgr.version() >= 2 => {
-            mgr.create_virtual_pointer_with_output(Some(&seat), Some(output), &qh, ())
+    let vptr = mgr.create_virtual_pointer(Some(&seat), &qh, ());
+    let (origin_x, origin_y, output_w, output_h) = match snapshot {
+        Some(snapshot) => {
+            select_virtual_pointer_space((state.output_w, state.output_h), snapshot.pointer)
         }
-        _ => mgr.create_virtual_pointer(Some(&seat), &qh, ()),
+        None => virtual_pointer_space((state.output_w, state.output_h))?,
     };
-    let (output_w, output_h) = (state.output_w.max(1), state.output_h.max(1));
     Ok(VptrSession {
         conn,
         queue,
         state,
+        seat,
         vptr,
         output_w,
         output_h,
+        origin_x,
+        origin_y,
+        deadline,
         held: Vec::new(),
         done: false,
     })
@@ -341,17 +446,18 @@ pub(super) fn event_time_ms() -> u32 {
 /// virtual-pointer path.
 /// If that path is unavailable and libei needs a potentially blocking portal
 /// readiness wait, re-enter the exact foreground guard *after* readiness so
-/// ownership and focus are freshly verified immediately before the actual libei
-/// dispatch.
+/// KWin/GNOME/Sway ownership and focus are freshly verified immediately before
+/// the actual libei dispatch.
 #[cfg(feature = "portal-input")]
 pub fn click_focused(
     req: Request<'_>,
-    (x, y): (i32, i32),
+    at: AimedPoint,
     count: u32,
     button: u8,
 ) -> anyhow::Result<()> {
+    let (x, y) = at.point;
     with_libei_fallback(
-        || click_vptr(req, (x, y), count, button, true),
+        || click_vptr(req, None, at, count, button, None),
         || {
             libei::wait_pointer_ready()?;
             if let Some(target) = req.target {
@@ -371,46 +477,158 @@ pub fn click_focused(
 #[cfg(not(feature = "portal-input"))]
 pub fn click_focused(
     req: Request<'_>,
-    at: (i32, i32),
+    at: AimedPoint,
     count: u32,
     button: u8,
 ) -> anyhow::Result<()> {
-    click_vptr(req, at, count, button, true)
+    click_vptr(req, None, at, count, button, None)
 }
 
-/// wlroots virtual-pointer implementation of a click at an output point. A
-/// window click at `(0, 0)` means the output centre; a desktop click there is
-/// a real pixel of the screenshot, so it does not set `centre_origin`.
+/// Deliver the `count` events of one gesture, the presses of a click train
+/// or the ticks of a scroll, rechecking right before each one. `between`
+/// separates two events (a pause, and any motion that re-aims the pointer)
+/// and runs before the recheck, so nothing waits between the check and the
+/// event. A first press can close its target or open another window over
+/// the point, so the next press would reach whatever is there now: it stops
+/// instead. A refusal after an event landed says how many did, without the
+/// `foreground_unavailable` prefix that would report no effect.
+fn gated_events<S>(
+    sess: &mut S,
+    count: u32,
+    (gesture, events): (&str, &str),
+    mut between: impl FnMut(&mut S) -> anyhow::Result<()>,
+    mut recheck: impl FnMut(&S) -> anyhow::Result<()>,
+    mut deliver: impl FnMut(&mut S, u32) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let count = count.max(1);
+    for i in 0..count {
+        if i > 0 {
+            between(sess)?;
+        }
+        if let Err(refusal) = recheck(sess) {
+            if i == 0 {
+                return Err(refusal);
+            }
+            anyhow::bail!("{gesture} stopped after {i} of {count} {events}: {refusal}");
+        }
+        deliver(sess, i)?;
+    }
+    Ok(())
+}
+
+/// Move a pressed button through `path`, rechecking right before each motion.
+/// The layout or the pointer space can change while the button is held (an
+/// output rescaled by the press), and the rest of the path would then land
+/// elsewhere: a refusal releases the button where the pointer is and says how
+/// far the drag got. The press went out, so it never reads as no effect.
+fn held_motions<S>(
+    sess: &mut S,
+    path: impl ExactSizeIterator<Item = (u32, u32)>,
+    mut recheck: impl FnMut(&S) -> anyhow::Result<()>,
+    mut motion: impl FnMut(&mut S, (u32, u32)) -> anyhow::Result<()>,
+    release: impl FnOnce(&mut S) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let total = path.len();
+    for (i, point) in path.enumerate() {
+        if let Err(refusal) = recheck(sess) {
+            match release(sess) {
+                Ok(()) => anyhow::bail!(
+                    "drag stopped after {i} of {total} motions, and the button was released: {refusal}"
+                ),
+                Err(error) => anyhow::bail!(
+                    "drag stopped after {i} of {total} motions, and releasing the button failed ({error:#}): {refusal}"
+                ),
+            }
+        }
+        motion(sess, point)?;
+    }
+    Ok(())
+}
+
+/// The legacy wlroots route sends a click at `(0, 0)` to the output centre.
+/// On a compositor whose IPC reports its layout, callers address that layout,
+/// where `(0, 0)` is a real point (a window or bar at the top-left corner).
+fn centres_origin_click(x: i32, y: i32, layout_addressed: bool) -> bool {
+    x == 0 && y == 0 && !layout_addressed
+}
+
+/// Admit the action's pointer input on a compositor that can check it: input
+/// addressed to a window, by id or by an outer foreground target, proves each
+/// layout point lands on that window and then activates it. Desktop-scope
+/// input names no window. Recheck with [`gate::holds`] before each event.
+fn pointer_gate(
+    req: Request<'_>,
+    window_id: Option<u64>,
+    desktop: Option<&DesktopInputSpace>,
+    sess: &VptrSession,
+    points: &[AimedPoint],
+) -> anyhow::Result<Option<Box<dyn InputGate>>> {
+    let Some(owner) = owner() else {
+        return Ok(None);
+    };
+    let window_id = window_id.or_else(|| {
+        req.target
+            .filter(|_| desktop.is_none())
+            .map(|window| window.id)
+    });
+    let target = match (window_id, desktop) {
+        (Some(id), _) => PointerTarget::Window(id),
+        (None, Some(_)) => PointerTarget::Desktop,
+        (None, None) => PointerTarget::Unaddressed,
+    };
+    let space = (sess.origin_x, sess.origin_y, sess.output_w, sess.output_h);
+    owner.pointer_gate(req, target, space, points)
+}
+
+/// wlroots virtual-pointer implementation of [`click`]. Falls back to libei via
+/// [`with_libei_fallback`] when the compositor exposes no virtual-pointer.
 fn click_vptr(
     req: Request<'_>,
-    (x, y): (i32, i32),
+    window_id: Option<u64>,
+    at: AimedPoint,
     count: u32,
     button: u8,
-    centre_origin: bool,
+    desktop: Option<&DesktopInputSpace>,
 ) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session(None)?;
+    let mut sess = open_vptr_session_in(req, window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
     req.pause(std::time::Duration::from_millis(40));
-    let (px, py) = if centre_origin && (x, y) == (0, 0) {
-        (sess.output_w / 2, sess.output_h / 2)
+    let (w, h) = (sess.output_w, sess.output_h);
+    let (x, y) = at.point;
+    let centre = centres_origin_click(x, y, owner().is_some());
+    let (px, py) = if centre {
+        (w / 2, h / 2)
     } else {
         sess.abs(x, y)
     };
+    let aimed = if centre {
+        (sess.origin_x + px as i32, sess.origin_y + py as i32).into()
+    } else {
+        at
+    };
+    let gate = pointer_gate(req, window_id, desktop, &sess, &[aimed])?;
     let btn = evdev_pointer_button(button);
     sess.point_at(req, px, py)?;
     req.pause(std::time::Duration::from_millis(15));
-    for i in 0..count.max(1) {
-        if i > 0 {
+    gated_events(
+        &mut sess,
+        count,
+        ("click", "presses"),
+        |sess| {
             req.pause(std::time::Duration::from_millis(80));
             sess.motion(req, px, py)?;
             req.pause(std::time::Duration::from_millis(15));
-        }
-        sess.press(req, btn)?;
-        req.pause(std::time::Duration::from_millis(20));
-        sess.release(btn)?;
-    }
+            Ok(())
+        },
+        |_| gate::holds(gate.as_deref(), req),
+        |sess, _| {
+            sess.press(req, btn)?;
+            req.pause(std::time::Duration::from_millis(20));
+            sess.release(btn)
+        },
+    )?;
     // Keep the synthetic-cursor registry in sync with the warp we just
     // performed so a subsequent pointer metadata read reflects reality.
-    record_synth_cursor(px as i32, py as i32);
+    record_synth_cursor(sess.origin_x + px as i32, sess.origin_y + py as i32);
     sess.finish()
 }
 
@@ -433,22 +651,25 @@ pub fn scroll(
 pub fn scroll_at(
     req: Request<'_>,
     window_id: u64,
-    point: Option<(i32, i32)>,
+    point: Option<AimedPoint>,
     direction: &str,
     amount: u32,
 ) -> anyhow::Result<()> {
-    with_libei_fallback(
-        || scroll_vptr(req, Some(window_id), point, direction, amount),
-        #[cfg(feature = "portal-input")]
-        || {
-            libei::wait_scroll_ready()?;
-            activate_window_for_input(req, window_id)?;
-            if let Some((x, y)) = point {
-                libei_move_absolute(req, x, y)?;
-            }
-            libei_scroll(req, direction, amount)
-        },
-    )
+    let direction = direction.to_string();
+    gate::bound(req, Some(window_id), |req| {
+        with_libei_fallback(
+            || scroll_vptr(req, Some(window_id), point, &direction, amount, None),
+            #[cfg(feature = "portal-input")]
+            || {
+                libei::wait_scroll_ready()?;
+                activate_window_for_input(req, window_id)?;
+                if let Some(AimedPoint { point: (x, y), .. }) = point {
+                    libei_move_absolute(req, x, y)?;
+                }
+                libei_scroll(req, &direction, amount)
+            },
+        )
+    })
 }
 
 /// The `wl_pointer` axis and the sign of one wheel detent in `direction`.
@@ -466,30 +687,51 @@ pub(super) fn wheel(direction: &str) -> anyhow::Result<(Axis, i32)> {
 fn scroll_vptr(
     req: Request<'_>,
     window_id: Option<u64>,
-    point: Option<(i32, i32)>,
+    point: Option<AimedPoint>,
     direction: &str,
     amount: u32,
+    desktop: Option<&DesktopInputSpace>,
 ) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session(window_id)?;
-    if let Some((x, y)) = point {
-        let (px, py) = sess.abs(x, y);
+    // A window scroll without a point aims at the window's centre where the
+    // compositor can place it, so the wheel provably reaches the window rather
+    // than whatever is under the pointer.
+    let point = match (point, window_id, owner()) {
+        (None, Some(id), Some(owner)) => match owner.aim(id, None) {
+            Outcome::Done(centre) => Some(centre),
+            Outcome::Refused(error) => return Err(error),
+            Outcome::NotApplicable => None,
+        },
+        (point, ..) => point,
+    };
+    let mut sess = open_vptr_session_in(req, window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
+    let mut gate = None;
+    if let Some(aimed) = point {
+        let (px, py) = sess.abs(aimed.point.0, aimed.point.1);
+        gate = pointer_gate(req, window_id, desktop, &sess, &[aimed])?;
         sess.point_at(req, px, py)?;
-        record_synth_cursor(px as i32, py as i32);
+        record_synth_cursor(sess.origin_x + px as i32, sess.origin_y + py as i32);
         req.pause(std::time::Duration::from_millis(15));
     }
     let (axis, sign) = wheel(direction)?;
     // axis_discrete: `value` is logical units (the wayland-rs wrapper
     // converts to wl_fixed internally); `discrete` is the tick count.
     let value: f64 = (sign as f64) * 10.0;
-    for i in 0..amount.max(1) {
-        if i > 0 {
+    gated_events(
+        &mut sess,
+        amount,
+        ("scroll", "ticks"),
+        |_| {
             req.pause(std::time::Duration::from_millis(25));
-        }
-        sess.send(req, |vptr| {
-            vptr.axis_source(AxisSource::Wheel);
-            vptr.axis_discrete(event_time_ms(), axis, value, sign);
-        })?;
-    }
+            Ok(())
+        },
+        |_| gate::holds(gate.as_deref(), req),
+        |sess, _| {
+            sess.send(req, |vptr| {
+                vptr.axis_source(AxisSource::Wheel);
+                vptr.axis_discrete(event_time_ms(), axis, value, sign);
+            })
+        },
+    )?;
     sess.finish()
 }
 
@@ -506,6 +748,15 @@ impl CursorReadoutRoute {
     /// Read the pointer on this route. An error carries the whole message.
     pub(crate) fn read(self) -> anyhow::Result<CursorReadout> {
         match self {
+            // The synthetic registry holds layout coordinates, not the
+            // desktop frame, so a failed compositor query is an error.
+            CursorReadoutRoute::Compositor(route) => route
+                .compositor()
+                .map_or(Outcome::NotApplicable, |compositor| {
+                    compositor.cursor_position()
+                })
+                .map(|(x, y)| CursorReadout::Compositor(x, y))
+                .unwrap_or_refuse(|| anyhow::anyhow!("{route:?} does not report the pointer")),
             // Native Wayland has no protocol for clients to query the real
             // global cursor position, so report the synthetic registry that
             // records every `motion_absolute` this process emits.
@@ -513,11 +764,11 @@ impl CursorReadoutRoute {
                 // The registry holds layout coordinates; a KWin or Mutter
                 // desktop frame can start elsewhere, and agents read this in
                 // that frame.
-                let frame = desktop_layout()
+                let frame = logical_desktop_layout()
                     .map_err(|e| anyhow::anyhow!("Could not read the desktop layout: {e:#}"))?
                     .map(|l| l.frame);
                 let in_frame =
-                    |(x, y): (i32, i32)| frame.as_ref().map_or((x, y), |f| f.to_local(x, y));
+                    |(x, y): (i32, i32)| frame.as_ref().map_or((x, y), |f| f.from_layout(x, y));
                 Ok(CursorReadout::Unsupported {
                     last_synthetic: last_synth_cursor_pos().map(in_frame),
                 })
@@ -540,11 +791,18 @@ fn x11_pointer_position() -> anyhow::Result<(i32, i32)> {
     Ok((reply.root_x as i32, reply.root_y as i32))
 }
 
-fn move_cursor_absolute_vptr(req: Request<'_>, x: i32, y: i32) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session(None)?;
+fn move_cursor_absolute_vptr(
+    req: Request<'_>,
+    window_id: Option<u64>,
+    x: i32,
+    y: i32,
+    desktop: Option<&DesktopInputSpace>,
+) -> anyhow::Result<()> {
+    let mut sess = open_vptr_session_in(req, window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
     let (px, py) = sess.abs(x, y);
+    pointer_gate(req, window_id, desktop, &sess, &[(x, y).into()])?;
     sess.motion(req, px, py)?;
-    record_synth_cursor(px as i32, py as i32);
+    record_synth_cursor(sess.origin_x + px as i32, sess.origin_y + py as i32);
     sess.finish()
 }
 
@@ -556,23 +814,25 @@ fn move_cursor_absolute_vptr(req: Request<'_>, x: i32, y: i32) -> anyhow::Result
 pub fn drag(
     req: Request<'_>,
     window_id: u64,
-    from: (i32, i32),
-    to: (i32, i32),
+    from: AimedPoint,
+    to: AimedPoint,
     steps: u32,
     duration_ms: u64,
     button: u8,
 ) -> anyhow::Result<()> {
     #[cfg(not(feature = "portal-input"))]
     let _ = duration_ms;
-    with_libei_fallback(
-        || drag_vptr(req, Some(window_id), from, to, steps, button),
-        #[cfg(feature = "portal-input")]
-        || {
-            libei::wait_pointer_ready()?;
-            activate_window_for_input(req, window_id)?;
-            libei_drag(req, from, to, steps, duration_ms, button)
-        },
-    )
+    gate::bound(req, Some(window_id), |req| {
+        with_libei_fallback(
+            || drag_vptr(req, Some(window_id), from, to, steps, button, None),
+            #[cfg(feature = "portal-input")]
+            || {
+                libei::wait_pointer_ready()?;
+                activate_window_for_input(req, window_id)?;
+                libei_drag(req, from.point, to.point, steps, duration_ms, button)
+            },
+        )
+    })
 }
 
 /// The most intermediate motions a drag sends: the `steps` maximum the drag
@@ -606,28 +866,41 @@ fn drag_path(
 fn drag_vptr(
     req: Request<'_>,
     window_id: Option<u64>,
-    from: (i32, i32),
-    to: (i32, i32),
+    from: AimedPoint,
+    to: AimedPoint,
     steps: u32,
     button: u8,
+    desktop: Option<&DesktopInputSpace>,
 ) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session(window_id)?;
+    let mut sess = open_vptr_session_in(req, window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
     req.pause(std::time::Duration::from_millis(40));
     let (w, h) = (sess.output_w, sess.output_h);
     let btn = evdev_pointer_button(button);
-    let clamp_xy = |x: i32, y: i32| pointer_abs(w, h, x, y);
-    let (fx, fy) = clamp_xy(from.0, from.1);
-    let (tx, ty) = clamp_xy(to.0, to.1);
+    let (origin_x, origin_y) = (sess.origin_x, sess.origin_y);
+    let clamp_xy = |x: i32, y: i32| pointer_abs(origin_x, origin_y, w, h, x, y);
+    let ((from_x, from_y), (to_x, to_y)) = (from.point, to.point);
+    let (fx, fy) = clamp_xy(from_x, from_y);
+    let (tx, ty) = clamp_xy(to_x, to_y);
+    let gate = pointer_gate(req, window_id, desktop, &sess, &[from, to])?;
     sess.motion(req, fx, fy)?;
     req.pause(std::time::Duration::from_millis(15));
+    gate::holds(gate.as_deref(), req)?;
     sess.press(req, btn)?;
-    for (x, y) in drag_path(from, to, steps, (tx, ty), clamp_xy) {
-        sess.motion(req, x, y)?;
-        req.pause(std::time::Duration::from_millis(8));
-    }
+    let path = drag_path((from_x, from_y), (to_x, to_y), steps, (tx, ty), clamp_xy);
+    held_motions(
+        &mut sess,
+        path,
+        |_| gate::holds(gate.as_deref(), req),
+        |sess, (x, y)| {
+            sess.motion(req, x, y)?;
+            req.pause(std::time::Duration::from_millis(8));
+            Ok(())
+        },
+        |sess| sess.release(btn),
+    )?;
     // Sync the synthetic-cursor registry with the drag endpoint so a
     // subsequent pointer metadata read reports where we left the pointer.
-    record_synth_cursor(tx as i32, ty as i32);
+    record_synth_cursor(origin_x + tx as i32, origin_y + ty as i32);
     sess.release(btn)?;
     sess.finish()
 }
@@ -657,7 +930,10 @@ impl DesktopPointerRoute {
                     Ok(point) => point,
                     Err(error) => return Outcome::Refused(error),
                 };
-                virtual_pointer_outcome(click_vptr(req, (x, y), count as u32, button, false))
+                virtual_pointer_outcome(
+                    attested_name(),
+                    click_vptr(req, None, (x, y).into(), count as u32, button, Some(space)),
+                )
             }
             #[cfg(feature = "portal-input")]
             DesktopPointerRoute::Libei => space
@@ -693,7 +969,17 @@ impl DesktopPointerRoute {
                     Ok(point) => point,
                     Err(error) => return Outcome::Refused(error),
                 };
-                virtual_pointer_outcome(scroll_vptr(req, None, Some((x, y)), direction, ticks))
+                virtual_pointer_outcome(
+                    attested_name(),
+                    scroll_vptr(
+                        req,
+                        None,
+                        Some((x, y).into()),
+                        direction,
+                        ticks,
+                        Some(space),
+                    ),
+                )
             }
             #[cfg(feature = "portal-input")]
             DesktopPointerRoute::Libei => space
@@ -751,7 +1037,18 @@ impl DesktopPointerRoute {
                     Ok(points) => points,
                     Err(error) => return Outcome::Refused(error),
                 };
-                virtual_pointer_outcome(drag_vptr(req, None, from, to, steps as u32, button))
+                virtual_pointer_outcome(
+                    attested_name(),
+                    drag_vptr(
+                        req,
+                        None,
+                        from.into(),
+                        to.into(),
+                        steps as u32,
+                        button,
+                        Some(space),
+                    ),
+                )
             }
             #[cfg(feature = "portal-input")]
             DesktopPointerRoute::Libei => layout()
@@ -791,7 +1088,8 @@ impl DesktopPointerRoute {
                     Err(error) => return Outcome::Refused(error),
                 };
                 virtual_pointer_outcome(
-                    move_cursor_absolute_vptr(req, x, y)
+                    attested_name(),
+                    move_cursor_absolute_vptr(req, None, x, y, Some(space))
                         .map(|()| ActionTransport::LinuxWaylandVirtualPointer),
                 )
             }
@@ -808,9 +1106,129 @@ impl DesktopPointerRoute {
     }
 }
 
+/// Input goes only to the attested compositor `name`: a failed attested route
+/// is refused, keeping its detail, rather than recovered.
+fn refuse_libei(name: &str, detail: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "foreground_unavailable: {}; under {name} the libei/portal fallback is refused because it is not attested",
+        detail.trim_end()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A point past the pointer space is clamped onto another pixel; the
+    /// niri gate must see that rather than admit the clamped point.
+    #[test]
+    fn clamped_points_are_not_reached() {
+        // The lane's 1280x720 logical output at scale 1.5.
+        assert!(pointer_reaches(0, 0, 1280, 720, 100, 719));
+        assert!(!pointer_reaches(0, 0, 1280, 720, 100, 750));
+        assert!(!pointer_reaches(0, 0, 1280, 720, -1, 10));
+        assert!(pointer_reaches(-100, 0, 2773, 1080, -100, 0));
+    }
+
+    #[test]
+    fn niri_never_recovers_input_through_libei() {
+        let pointed: anyhow::Result<()> = libei_recovery(
+            Some("niri"),
+            || anyhow::bail!("{}: none bound", NO_VPTR_MARKER),
+            #[cfg(feature = "portal-input")]
+            || panic!("libei must not run under niri"),
+        );
+        assert_eq!(
+            pointed.unwrap_err().to_string(),
+            format!(
+                "foreground_unavailable: {}: none bound; under niri the libei/portal fallback is refused because it is not attested",
+                NO_VPTR_MARKER
+            )
+        );
+    }
+
+    #[test]
+    fn a_gesture_stops_at_the_first_refused_event_and_reports_the_partial_effect() {
+        // The first press of a double click closes the target window, which
+        // uncovers another one under the point: the second press must not
+        // reach it, and the error must not read as "nothing was delivered".
+        let mut target_open = true;
+        let mut delivered = 0;
+        let stopped = gated_events(
+            &mut target_open,
+            2,
+            ("click", "presses"),
+            |_| Ok(()),
+            |open| {
+                anyhow::ensure!(*open, "foreground_unavailable: layout changed");
+                Ok(())
+            },
+            |open, _| {
+                delivered += 1;
+                *open = false;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(delivered, 1);
+        assert_eq!(
+            stopped.to_string(),
+            "click stopped after 1 of 2 presses: foreground_unavailable: layout changed"
+        );
+        assert_eq!(crate::input::foreground::error_code(&stopped), None);
+
+        // A refusal before the first event still means no effect.
+        let mut delivered = 0;
+        let refused = gated_events(
+            &mut (),
+            5,
+            ("scroll", "ticks"),
+            |_| Ok(()),
+            |_| anyhow::bail!("foreground_unavailable: layout changed"),
+            |_, _| {
+                delivered += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(delivered, 0);
+        assert_eq!(
+            crate::input::foreground::error_code(&refused),
+            Some(crate::input::foreground::CODE_UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn a_target_that_closes_while_the_pointer_re_aims_gets_no_further_press() {
+        // The first press makes the target close itself a moment later,
+        // while the pause and motion before the second press run: the check
+        // must see that, not the state from before the gap.
+        let mut target_open = true;
+        let mut presses = 0;
+        let stopped = gated_events(
+            &mut target_open,
+            3,
+            ("click", "presses"),
+            |open| {
+                *open = false;
+                Ok(())
+            },
+            |open| {
+                anyhow::ensure!(*open, "foreground_unavailable: niri window 7 closed");
+                Ok(())
+            },
+            |_, _| {
+                presses += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(presses, 1);
+        assert_eq!(
+            stopped.to_string(),
+            "click stopped after 1 of 3 presses: foreground_unavailable: niri window 7 closed"
+        );
+    }
 
     #[test]
     fn a_drag_sends_at_most_the_advertised_steps_and_ends_on_its_endpoint() {
@@ -840,6 +1258,46 @@ mod tests {
         assert_eq!(aimed, [(-1, -1), (max, min)]);
     }
 
+    #[test]
+    fn a_drag_whose_layout_changes_mid_path_releases_and_reports_how_far_it_got() {
+        // The press rescales the output: the remaining motions would land
+        // elsewhere, so the drag releases the button instead of finishing.
+        #[derive(Default)]
+        struct Held {
+            moved: Vec<(u32, u32)>,
+            released: bool,
+        }
+        let mut held = Held::default();
+        let stopped = held_motions(
+            &mut held,
+            [(10, 10), (20, 10), (30, 10)].into_iter(),
+            |held| {
+                anyhow::ensure!(
+                    held.moved.len() < 2,
+                    "foreground_unavailable: the niri pointer space changed"
+                );
+                Ok(())
+            },
+            |held, point| {
+                held.moved.push(point);
+                Ok(())
+            },
+            |held| {
+                held.released = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(held.moved, [(10, 10), (20, 10)]);
+        assert!(held.released);
+        assert_eq!(
+            stopped.to_string(),
+            "drag stopped after 2 of 3 motions, and the button was released: \
+             foreground_unavailable: the niri pointer space changed"
+        );
+        assert_eq!(crate::input::foreground::error_code(&stopped), None);
+    }
+
     /// The pointer always moves before a desktop click or scroll, even when
     /// it already sits on the target pixel (corners and 1-pixel outputs too).
     #[test]
@@ -855,6 +1313,7 @@ mod tests {
         use std::os::unix::net::UnixStream;
 
         use super::super::super::connection::is_current_output_mode;
+        use super::super::super::frame::DesktopFrame;
         use super::super::*;
         use wayland_client::protocol::wl_output;
         use wayland_client::WEnum;
@@ -871,7 +1330,6 @@ mod tests {
 
         #[derive(Debug, PartialEq, Eq)]
         enum VptrReq {
-            CreatedOnPrimaryOutput(bool),
             MotionAbsolute {
                 x: u32,
                 y: u32,
@@ -1026,11 +1484,8 @@ mod tests {
                             _ => {}
                         }
                     }
-                    (obj, 2) if obj == vptr_mgr => {
-                        recorded.push(VptrReq::CreatedOnPrimaryOutput(
-                            word(&req, 3) == primary_output,
-                        ));
-                        vptr = word(&req, 4);
+                    (obj, 0) if obj == vptr_mgr => {
+                        vptr = word(&req, 3);
                     }
                     (obj, 1) if obj == vptr => {
                         recorded.push(VptrReq::MotionAbsolute {
@@ -1050,6 +1505,20 @@ mod tests {
                     (obj, 8) if obj == vptr => recorded.push(VptrReq::Destroy),
                     _ => {}
                 }
+            }
+        }
+
+        fn snapshot_without_pointer() -> DesktopSnapshot {
+            DesktopSnapshot {
+                frame: DesktopFrame {
+                    x: 0,
+                    y: 0,
+                    width: 1366,
+                    height: 768,
+                    scale: 1.0,
+                    outputs: Vec::new(),
+                },
+                pointer: None,
             }
         }
 
@@ -1073,7 +1542,15 @@ mod tests {
             let (client, server) = UnixStream::pair().unwrap();
             let compositor = std::thread::spawn(move || serve(server, outputs, Vec::new()));
             let conn = Connection::from_socket(client).unwrap();
-            let mut sess = open_vptr_session_on(conn, None).unwrap();
+            let snap = snapshot_without_pointer();
+            let mut sess = open_vptr_session_on(
+                crate::input::Request::default(),
+                conn,
+                None,
+                None,
+                Some(&snap),
+            )
+            .unwrap();
             assert_eq!((sess.output_w, sess.output_h), (1366, 768));
             assert_eq!(sess.abs(1078, 252), (1078, 252));
             assert_eq!(sess.abs(1208, 452), (1208, 452));
@@ -1091,7 +1568,6 @@ mod tests {
             assert_eq!(
                 recorded,
                 vec![
-                    VptrReq::CreatedOnPrimaryOutput(true),
                     VptrReq::MotionAbsolute {
                         x: 1077,
                         y: 252,
@@ -1137,7 +1613,15 @@ mod tests {
             let (client, server) = UnixStream::pair().unwrap();
             let compositor = std::thread::spawn(move || serve(server, outputs, late_modes));
             let conn = Connection::from_socket(client).unwrap();
-            let mut sess = open_vptr_session_on(conn, None).unwrap();
+            let snap = snapshot_without_pointer();
+            let mut sess = open_vptr_session_on(
+                crate::input::Request::default(),
+                conn,
+                None,
+                None,
+                Some(&snap),
+            )
+            .unwrap();
             assert_eq!((sess.output_w, sess.output_h), (768, 1366));
 
             sess.sync().unwrap();
@@ -1163,13 +1647,27 @@ mod tests {
             let (client, server) = UnixStream::pair().unwrap();
             let compositor = std::thread::spawn(move || serve(server, outputs, Vec::new()));
             let conn = Connection::from_socket(client).unwrap();
-            let sess = open_vptr_session_on(conn, None).unwrap();
+            let snap = snapshot_without_pointer();
+            let sess = open_vptr_session_on(
+                crate::input::Request::default(),
+                conn,
+                None,
+                None,
+                Some(&snap),
+            )
+            .unwrap();
             assert_eq!((sess.output_w, sess.output_h), (1366, 768));
             assert_eq!(sess.state.output_transform, 0);
             assert_eq!(sess.state.output_name.as_deref(), Some("eDP-1"));
+            let names: Vec<_> = sess
+                .state
+                .outputs
+                .iter()
+                .map(|(_, name)| name.as_deref())
+                .collect();
+            assert_eq!(names, vec![Some("eDP-1"), Some("HDMI-1")]);
             sess.finish().unwrap();
-            let recorded = compositor.join().unwrap();
-            assert_eq!(recorded[0], VptrReq::CreatedOnPrimaryOutput(true));
+            compositor.join().unwrap();
         }
 
         #[test]

@@ -14,7 +14,8 @@ that either app received isolated input.
 
 The maintainer selects `scripts/ci/linux/run-rust-e2e.sh`, running its complete
 `all` suite in the prepared native Hyprland desktop at the exact candidate
-SHA, as the canonical regression gate.
+SHA, as the canonical regression gate. See the
+[test-harnesses guide](../../docs/test-harnesses-guide.md#hyprland-validation-decision-2026-09-07).
 Keep its required cells and evidence checks intact. Ordinary GTK, Electron,
 and Tauri fixtures are outside the production v3 package qualification gate;
 their refusals do not prove delivered plugin input. No admission widening,

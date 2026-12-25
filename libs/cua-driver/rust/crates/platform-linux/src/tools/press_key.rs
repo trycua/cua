@@ -12,6 +12,11 @@ use super::impl_::{
     unavailable_qt_shortcut_background, unavailable_wayland_focused_input_background,
     unavailable_webkit_keyboard_background, wm_chord_background, KeyRoute,
 };
+use super::seat_input;
+use crate::wayland::agent_seat::{
+    Action,
+    DeliveryRoute::{Background, Foreground},
+};
 
 /// True when `key` names the Enter key in the shared X keysym vocabulary
 /// (`key_name_to_keysym`). The terminal pty short-circuit below applies to
@@ -44,7 +49,7 @@ fn press_key_wayland_foreground_uses_target_foreground_after_background_refusal(
     use crate::interaction::{foreground_policy, RestoreMode};
 
     assert_eq!(
-        foreground_policy(Desktop::Wayland(Compositor::Standard)).key,
+        foreground_policy(Desktop::Wayland(Compositor::Other)).key,
         RestoreMode::RestorePrevious
     );
     let source = include_str!("press_key.rs");
@@ -122,6 +127,7 @@ impl super::backend::Native {
         let (combo_mods, key) = split_key_combo(&key);
         let mut mods = modifiers;
         mods.extend(combo_mods);
+        let xid_opt = window_id;
         let (pid, xid) = match super::impl_::keyboard_window(pid, window_id).await {
             Ok(target) => target,
             Err(refusal) => return refusal,
@@ -136,6 +142,28 @@ impl super::backend::Native {
         // background path (the focus-click already handled fronting when fg). Pass x,y
         // (no element_token) for Chromium/Electron surfaces the AX path can't focus.
 
+        let seat = seat_input::route(delivery);
+        if seat == Some(Background) {
+            if xid_opt.is_none() {
+                return seat_input::refusal(
+                    Background,
+                    "an exact window_id is required for isolated keys",
+                );
+            }
+            if resolved_element_index.is_some() || point.is_some() {
+                return seat_input::refusal(
+                    Background,
+                    "isolated keys address the exact top-level; first click the child explicitly",
+                );
+            }
+            position_named_session_keyboard_cursor(&self.state, &call, pid, xid, None, None, false)
+                .await;
+            let action = Action::Key {
+                key,
+                modifiers: mods,
+            };
+            return seat_input::send_action(&call, pid, xid, Background, action).await;
+        }
         if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
             return refusal;
         }
@@ -154,6 +182,34 @@ impl super::backend::Native {
         }
         if let Some(refusal) = unavailable_qt_shortcut_background(pid, xid, &mods, delivery) {
             return refusal;
+        }
+
+        if seat == Some(Foreground) {
+            if xid_opt.is_none() {
+                return seat_input::refusal(Foreground, "an exact window_id is required");
+            }
+            let action = match seat_input::chord(key, mods) {
+                Ok(action) => action,
+                Err(error) => return error,
+            };
+            if let Err(error) =
+                seat_input::focus(&self.state, &call, pid, xid, token.clone(), point).await
+            {
+                return error;
+            }
+            if point.is_none() {
+                position_named_session_keyboard_cursor(
+                    &self.state,
+                    &call,
+                    pid,
+                    xid,
+                    token.clone(),
+                    None,
+                    false,
+                )
+                .await;
+            }
+            return seat_input::send_action(&call, pid, xid, Foreground, action).await;
         }
 
         position_named_session_keyboard_cursor(

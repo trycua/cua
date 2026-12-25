@@ -52,6 +52,17 @@ fn megapixel_long_edge_cap(w: u32, h: u32, max_pixels: u64) -> Option<u32> {
     Some(edge)
 }
 
+/// The pid's topmost window when a compositor that binds input to its windows
+/// listed it. Other compositors, and one that doesn't let this executable
+/// enumerate, keep the existing choice.
+fn listed_topmost_window(pid: u32) -> Option<u64> {
+    if !crate::wayland::gate::possible() {
+        return None;
+    }
+    super::impl_::pid_fallback_window_resolver()(i64::from(pid))
+        .filter(|window| crate::wayland::gate::required(*window))
+}
+
 /// The window a pid-only read means when the input resolver chose none.
 #[derive(Debug, PartialEq)]
 enum PidRead {
@@ -651,13 +662,17 @@ impl super::backend::Native {
         let explicit_max_image_dimension = max_image_dimension.is_some();
         let max_dim = max_image_dimension
             .unwrap_or_else(|| self.state.config.read().unwrap().max_image_dimension);
-        // `window_id` omitted: the open popup menu of this pid when one is
-        // mapped (a context menu the caller wants to read), else its focused /
-        // dialog / active / largest window.
+        // `window_id` omitted: on KWin the pid's topmost window, else the open
+        // popup menu of this pid when one is mapped (a context menu the caller
+        // wants to read), else its focused / dialog / active / largest window.
         let xid = match window_id {
             Some(v) => v,
             None => {
                 let chosen = tokio::task::spawn_blocking(move || {
+                    // A KWin handle first: X11's popup and focus reads can't choose among them.
+                    if let Some(window) = listed_topmost_window(pid) {
+                        return PidRead::Window(window);
+                    }
                     if let Some(popup) = X11::open().ok().and_then(|x| {
                         x.popup_windows()
                             .into_iter()
@@ -810,7 +825,7 @@ impl super::backend::Native {
                 None
             };
             let binds_window = tree_result.as_ref().is_some_and(|tree| {
-                crate::atspi::snapshot_binds_window(xid, tree.window_scoped, tree.trusted)
+                crate::atspi::snapshot_binds_window(pid, xid, tree.window_scoped, tree.trusted)
             });
             // Bounds and element indices come from the same captured AT-SPI
             // traversal. Joining two live walks by ordinal mis-associated
@@ -848,7 +863,17 @@ impl super::backend::Native {
             .filter(|((w, h), _)| *w != 0 && *h != 0)
             .map(|((w, h), scale)| WindowGeometry::new((f64::from(w), f64::from(h)), scale));
             let screenshot = if should_capture {
-                let captured = if overlays.covers_window {
+                // A screenshot-only read with a size cap (a live preview) asks
+                // the compositor to downscale where it can, and keeps the
+                // window's full size for frame_scale.
+                let preview = if !want_tree && max_dim > 0 && crate::wayland::is_wayland() {
+                    crate::wayland::preview_window(xid, pid, max_dim)
+                } else {
+                    None
+                };
+                let captured = if let Some((png, width, height)) = preview {
+                    Ok((CapturedImage::Png(png), Some((width, height)), None))
+                } else if overlays.covers_window {
                     cua_driver_core::screen_lock::capture_with_lock_preserving_fallback(
                         || {
                             overlays
@@ -866,13 +891,18 @@ impl super::backend::Native {
                                 .capture_window_image_with_overlay_report(xid, Some(pid))
                         },
                     )
+                    .map(|(image, report)| (image, None, report))
                 } else {
                     crate::desktop::desktop()
                         .capture_window_image_with_overlay_report(xid, Some(pid))
+                        .map(|(image, report)| (image, None, report))
                 };
                 match captured {
-                    Ok((raw, report)) => {
-                        let (orig_w, orig_h) = raw.dimensions()?;
+                    Ok((raw, original_size, report)) => {
+                        let (orig_w, orig_h) = match original_size {
+                            Some(size) => size,
+                            None => raw.dimensions()?,
+                        };
                         // X11 can resize pixels directly. Only the final PNG
                         // is delivered and published as an action frame.
                         let (png, w, h) = raw.encode(max_dim, ScreenshotEncoding::Png)?;
@@ -923,6 +953,7 @@ impl super::backend::Native {
                     }
                     Err(error)
                         if crate::wayland::is_surface_identity_unproven(&error)
+                            || error.is::<crate::wayland::WindowMinimized>()
                             || cua_driver_core::screen_lock::is_screen_locked_error(&error) =>
                     {
                         screenshot_error = Some(error);
@@ -1299,6 +1330,11 @@ fn describe_tree_source(
     timeout_ms: u64,
     header: &mut String,
 ) -> Option<String> {
+    // A withheld tree has no application-wide rows to warn about.
+    if let Some(reason) = tr.withheld() {
+        header.push_str(&format!("⚠️ {reason}\n"));
+        return Some(reason.to_owned());
+    }
     if tr.truncated {
         header.push_str(&cua_driver_core::walk_budget::truncation_note(
             tr.truncation_reason.as_deref(),
@@ -1340,6 +1376,14 @@ fn window_capture_error(xid: u64, error: &anyhow::Error) -> Value {
     if cua_driver_core::screen_lock::is_screen_locked_error(error) {
         return cua_driver_core::screen_lock::window_screenshot_error_payload(xid, error);
     }
+    if error.is::<crate::wayland::WindowMinimized>() {
+        return json!({
+            "code": "window_minimized",
+            "window_id": xid,
+            "reason": error.to_string(),
+            "suggestion": "Read the accessibility tree with include_screenshot:false or restore the window before taking a screenshot."
+        });
+    }
     json!({
         "code": "surface_identity_unproven",
         "window_id": xid,
@@ -1352,6 +1396,20 @@ fn window_capture_error(xid: u64, error: &anyhow::Error) -> Value {
 mod get_window_state_actions_tests {
     use super::*;
     use crate::atspi::AtspiNode;
+
+    #[test]
+    fn withheld_kwin_tree_preserves_reason_without_bounds_retry() {
+        let tree = crate::atspi::AtspiTreeResult::kwin_unavailable(std::time::Duration::ZERO);
+        let mut header = String::new();
+        let reason = describe_tree_source(&tree, false, 500, &mut header).unwrap();
+        assert!(tree.bounds_complete);
+        assert!(reason.starts_with("atspi_window_unscoped:"));
+        assert_eq!(Some(&reason), tree.degraded_reason.as_ref());
+        assert_eq!(header, format!("⚠️ {reason}\n"));
+        assert!(!header.contains("application-scoped"));
+        assert!(!header.contains("bounds phase ran out of time"));
+        assert!(!header.contains("Retry"));
+    }
 
     #[test]
     fn an_unanswered_walk_keeps_its_reason_without_a_matched_window() {
@@ -1563,7 +1621,7 @@ mod window_capture_dimension_tests {
     }
 
     #[test]
-    fn window_capture_error_reports_screen_locked_separately_from_wayland() {
+    fn window_capture_error_reports_screen_locked_separately_from_minimized_and_wayland() {
         let locked = cua_driver_core::screen_lock::admit(
             cua_driver_core::screen_lock::LockScope::Capture,
             &cua_driver_core::screen_lock::LockState::Locked("org.gnome.ScreenSaver active".into()),
@@ -1577,6 +1635,11 @@ mod window_capture_dimension_tests {
             .as_str()
             .is_some_and(|r| r.contains("org.gnome.ScreenSaver")));
 
+        let minimized = anyhow::Error::new(crate::wayland::WindowMinimized);
+        assert_eq!(
+            super::window_capture_error(99, &minimized)["code"],
+            "window_minimized"
+        );
         let unproven = anyhow::anyhow!("surface identity unproven");
         assert_eq!(
             super::window_capture_error(99, &unproven)["code"],

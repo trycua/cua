@@ -6,8 +6,9 @@
 //! Windows and Hyprland interactive batches are folded into whole gestures
 //! with the shared [`GestureFolder`] and passed to the existing cua-driver
 //! tools (`click`, `drag`, `scroll`, `press_key`, `type_text`). Hyprland tools
-//! use virtual pointer/keyboard input; Windows tools use their qualified native
-//! delivery routes. This adapter does not inject input itself.
+//! use virtual pointer/keyboard input and plugin seats for background windows;
+//! Windows tools use their qualified native delivery routes. This adapter
+//! does not inject input itself.
 //!
 //! Addressing follows the one-shot action path: a window gets `pid`,
 //! `window_id` and window-local capture pixels with the session's delivery

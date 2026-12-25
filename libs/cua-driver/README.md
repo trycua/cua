@@ -71,17 +71,22 @@ runtime-neutral agent boundary.
 ### Embedded Wayland sessions
 
 The embedded launcher passes `NIRI_SOCKET`, `SWAYSOCK` and
-`HYPRLAND_INSTANCE_SIGNATURE` to the driver when present. The driver reads them
-only to tell whether the session is locked and to sample the pointer while
-recording. Windows, capture and input use standard Wayland protocols, the
-desktop portal or the nested `cua-compositor`, never a compositor's own IPC.
+`HYPRLAND_INSTANCE_SIGNATURE` to the driver when present. With native Wayland
+enabled and no `NIRI_SOCKET`, the driver checks for niri's IPC socket in
+`XDG_RUNTIME_DIR` using the display name and the process ID serving
+`WAYLAND_DISPLAY`. An explicit socket takes precedence. Before using niri or
+Hyprland IPC, the driver verifies that the IPC socket and `WAYLAND_DISPLAY`
+belong to the same compositor process so a stale or inherited
+`HYPRLAND_INSTANCE_SIGNATURE` does not hijack another Wayland compositor. When
+listing windows, an attested niri session takes precedence over Hyprland.
 
 On Linux, `list_windows` reports an error whenever the active window-enumeration
-backend fails, including Wayland foreign-toplevel protocols, the AT-SPI or
-XWayland fallback when those protocols are absent, and X11 (for example when
-`DISPLAY` is unset or unreachable). A successful response with `windows: []`
-means the backend succeeded and the desktop is empty or no windows matched the
-filters.
+backend fails, including Wayland compositor IPC (such as niri, Hyprland, Sway or
+Umbriel), verified GNOME Shell or KWin helpers, Wayland foreign-toplevel
+protocols, the AT-SPI or XWayland fallback when those protocols are absent, and
+X11 (for example when `DISPLAY` is unset or unreachable). A successful response
+with `windows: []` means the backend succeeded and the desktop is empty or no
+windows matched the filters.
 
 ## Permission modes
 

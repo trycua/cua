@@ -13,15 +13,14 @@ use super::impl_::{
     unavailable_synthetic_pointer_background, unavailable_wayland_focused_input_background,
     unavailable_webkit_background, window_local_to_screen, window_screen_center,
 };
+use super::seat_input;
+use crate::wayland::agent_seat::{self, DeliveryRoute::Background};
 
-/// Wheel detents for one `by: "page"` of compositor scrolling: the documented
-/// 3-detent approximation, not an exact viewport.
-const PAGE_WHEEL_DETENTS: usize = 3;
-
-/// Wheel detents for a compositor scroll.
-fn wheel_ticks(amount: usize, by: cua_driver_contract::ScrollBy) -> u32 {
+/// Wheel detents for a compositor scroll: one per line, and per page as many
+/// as the compositor takes for one.
+fn wheel_ticks(amount: usize, by: cua_driver_contract::ScrollBy, page_detents: usize) -> u32 {
     let detents = match by {
-        cua_driver_contract::ScrollBy::Page => amount * PAGE_WHEEL_DETENTS,
+        cua_driver_contract::ScrollBy::Page => amount * page_detents,
         cua_driver_contract::ScrollBy::Line => amount,
     };
     detents as u32
@@ -29,12 +28,16 @@ fn wheel_ticks(amount: usize, by: cua_driver_contract::ScrollBy) -> u32 {
 
 #[cfg(test)]
 #[test]
-fn a_page_scroll_sends_more_than_one_detent_per_page() {
-    // `by: "page"` once sent `amount` detents, the same as lines: two pages
-    // moved a WebKitGTK scroller 80 px, less than its 128 px viewport.
+fn a_niri_page_scroll_sends_more_than_one_detent_per_page() {
+    // `by: "page"` used to send `amount` detents, the same as lines: two
+    // pages moved a WebKitGTK scroller 80 px under niri, less than its
+    // 128 px viewport.
     use cua_driver_contract::ScrollBy;
-    assert_eq!(wheel_ticks(2, ScrollBy::Line), 2);
-    assert_eq!(wheel_ticks(2, ScrollBy::Page), 6);
+    let niri = crate::wayland::agent_seat::PAGE_WHEEL_DETENTS;
+    assert_eq!(wheel_ticks(2, ScrollBy::Line, niri), 2);
+    assert_eq!(wheel_ticks(2, ScrollBy::Page, niri), 2 * niri as u32);
+    // Sway, KWin and GNOME keep their earlier page scroll.
+    assert_eq!(wheel_ticks(2, ScrollBy::Page, 1), 2);
 }
 
 /// Pixel scroll shares click and drag's refusal order: an unsupported native
@@ -214,7 +217,7 @@ impl super::backend::Native {
             let x = x.round() as i32;
             let y = y.round() as i32;
 
-            let ticks = wheel_ticks(amount, by);
+            let ticks = wheel_ticks(amount, by, crate::wayland::compositor::page_detents());
             let wayland = crate::wayland::is_wayland();
             let path = if wayland { "wayland_desktop" } else { "xtest" };
             let space = match desktop_input_space().await {
@@ -268,6 +271,7 @@ impl super::backend::Native {
             Ok(target) => target,
             Err(error) => return error,
         };
+        let seat = seat_input::route(delivery);
         let pixel_target = match point {
             Some((x, y)) if call.desktop_frame => {
                 // Desktop-frame pixels (from get_desktop_state) against a named
@@ -287,7 +291,9 @@ impl super::backend::Native {
                 // Apply the same buffer-to-window ratio as click/drag before
                 // positioning either the agent cursor or the input device.
                 // An unsupported native background delivery refuses first.
-                let native_refusal = unavailable_wayland_focused_input_background(delivery, true);
+                let native_refusal = (seat != Some(Background))
+                    .then(|| unavailable_wayland_focused_input_background(delivery, true))
+                    .flatten();
                 let ratio = match coordinate_scroll_scale(native_refusal, || {
                     screenshot_scale(&self.state, &call, pid, Some(xid))
                 }) {
@@ -354,9 +360,45 @@ impl super::backend::Native {
         }
         // The AT-SPI element route above is focus-free, as click's is; the
         // Chromium refusal guards only the raw pointer and wheel input below.
-        if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
-            return refusal;
+        if seat != Some(Background) {
+            if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
+                return refusal;
+            }
         }
+        // `by: "page"` is the documented 3-detent approximation, not an exact
+        // viewport; large requests become several wheel packets.
+        if let Some(route) = seat {
+            if xid_opt.is_none() {
+                return seat_input::refusal(
+                    route,
+                    "an exact window_id or window-bound element token is required",
+                );
+            }
+            let element = token.clone();
+            let locate = move || match element {
+                Some(element) => resolve_element_local_coords(pid, &element, Some(xid))
+                    .map(|(_, x, y)| Some((x, y))),
+                None => Ok(pixel_target),
+            };
+            if route == Background {
+                let scroll = move || agent_seat::Input::scroll(locate()?, direction, amount, by);
+                return seat_input::send(&call, pid, xid, route, scroll).await;
+            }
+            let point = match cua_driver_core::desktop_state::spawn_blocking(locate).await {
+                Ok(Ok(point)) => point,
+                _ => {
+                    return seat_input::refusal(
+                        route,
+                        "could not resolve exact element coordinates",
+                    )
+                }
+            };
+            return match agent_seat::Input::scroll(point, direction, amount, by) {
+                Ok(input) => seat_input::send(&call, pid, xid, route, move || Ok(input)).await,
+                Err(error) => seat_input::refusal(route, error.to_string()),
+            };
+        }
+
         if crate::wayland::is_inject_mode() {
             let Some((x, y)) = pixel_target else {
                 return crate::input::delivery::background_unavailable_error(
@@ -416,15 +458,18 @@ impl super::backend::Native {
                 }
                 (None, None) => None,
             };
-            let output_point = local_point.map(|(x, y)| {
-                crate::wayland::window_local_to_output(xid, x.round() as i32, y.round() as i32)
-            });
-            let ticks = wheel_ticks(amount, by);
+            let output_point = match local_point
+                .map(|(x, y)| {
+                    crate::wayland::window_local_to_output(xid, x.round() as i32, y.round() as i32)
+                })
+                .transpose()
+            {
+                Ok(point) => point,
+                Err(error) => return input_error_result(error),
+            };
+            let ticks = wheel_ticks(amount, by, crate::wayland::compositor::page_detents());
             let result =
                 spawn_blocking_bounded("scroll", foreground_budget(ticks as usize), move |req| {
-                    if output_point.is_some() {
-                        crate::wayland::ensure_window_placed(xid)?;
-                    }
                     crate::interaction::with_target_foreground(
                         req,
                         pid,
@@ -439,7 +484,7 @@ impl super::backend::Native {
                     "Scrolled {direction} {ticks} ticks (delivery_mode=foreground)."
                 ))
                 .with_structured(json!({ "verified": false, "delivery_mode": "foreground" })),
-                Ok(Err(error)) => input_error_result(error),
+                Ok(Err(error)) => ToolResult::error(error.to_string()),
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             };
         }

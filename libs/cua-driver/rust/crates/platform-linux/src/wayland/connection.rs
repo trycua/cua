@@ -4,6 +4,7 @@
 //! One Wayland client connection: the registry state every wlroots operation
 //! shares, bounded round trips, and the globals the health report probes.
 
+use super::compositor::{owner, WaylandCompositor};
 use super::geometry::logical_output_size;
 use super::primary_seat;
 use std::collections::HashMap;
@@ -57,9 +58,10 @@ pub(super) struct State {
     // button press at the output centre (over the just-activated window).
     pub(super) vptr_manager: Option<ZwlrVirtualPointerManagerV1>,
     pub(super) output: Option<WlOutput>,
-    pub(super) output_count: usize,
-    /// wl_output v4 name of `output`, the output screencopy copies and the
-    /// virtual pointer is mapped to.
+    /// Every advertised output and its wl_output v4 name, so a niri window
+    /// capture can copy the output the window is on instead of only the first.
+    pub(super) outputs: Vec<(WlOutput, Option<String>)>,
+    /// wl_output v4 name of `output`, the output screencopy copies.
     pub(super) output_name: Option<String>,
     // Logical (post-transform) output size: virtual-pointer absolute motion
     // maps onto the output's logical box, so rotated outputs swap axes.
@@ -75,10 +77,14 @@ pub(super) struct State {
 
 wayland_client::delegate_dispatch!(State: [WlCallback: Answered] => Answered);
 
-// ── Bounded waits ────────────────────────────────────────────────────────────
+// ── Bounded waits on an attested connection ──────────────────────────────────
 
-/// How long one bounded round trip may take.
-const ROUNDTRIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long one round trip with an attested compositor may take.
+const ATTESTED_ROUNDTRIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// An attested pointer action's deadline when its worker serves no tool call
+/// with one (see [`crate::input::action`]).
+pub(super) const ATTESTED_POINTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// The connection may still be usable after a timeout.
 #[derive(Debug)]
@@ -86,7 +92,7 @@ pub(super) struct RoundTripTimedOut;
 
 impl std::fmt::Display for RoundTripTimedOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the compositor did not answer a Wayland round trip in time")
+        f.write_str("niri did not answer a Wayland round trip in time")
     }
 }
 
@@ -179,7 +185,7 @@ pub(super) fn poll_until<S: 'static>(
 }
 
 /// Send `wl_display.sync` and dispatch until it is answered or `deadline`
-/// (at most [`ROUNDTRIP_TIMEOUT`] away) passes. `EventQueue::roundtrip`
+/// (at most [`ATTESTED_ROUNDTRIP_TIMEOUT`] away) passes. `EventQueue::roundtrip`
 /// blocks until the compositor answers, so a stalled one would hang the
 /// call and leave a pressed button held.
 pub(super) fn bounded_roundtrip<D>(
@@ -191,7 +197,7 @@ pub(super) fn bounded_roundtrip<D>(
 where
     D: Dispatch<WlCallback, Answered> + 'static,
 {
-    let deadline = deadline.min(std::time::Instant::now() + ROUNDTRIP_TIMEOUT);
+    let deadline = deadline.min(std::time::Instant::now() + ATTESTED_ROUNDTRIP_TIMEOUT);
     let answered = Answered::default();
     connection.display().sync(&queue.handle(), answered.clone());
     if !poll_until(queue, state, deadline, |_| {
@@ -202,17 +208,35 @@ where
     Ok(())
 }
 
-/// Size of the session's only output, `None` when it has several.
-pub(super) fn sole_output_size() -> anyhow::Result<Option<(u32, u32)>> {
-    let conn = Connection::connect_to_env()?;
-    let mut queue = conn.new_event_queue::<State>();
-    conn.display().get_registry(&queue.handle(), ());
-    let mut state = State::default();
-    let deadline = std::time::Instant::now() + ROUNDTRIP_TIMEOUT;
-    for _ in 0..2 {
-        bounded_roundtrip(&conn, &mut queue, &mut state, deadline)?;
+/// A round trip bounded by `deadline` on an attested connection; elsewhere
+/// the blocking one.
+pub(super) fn sync_by<S: Dispatch<WlCallback, Answered> + 'static>(
+    connection: &Connection,
+    queue: &mut wayland_client::EventQueue<S>,
+    state: &mut S,
+    deadline: Option<std::time::Instant>,
+) -> anyhow::Result<()> {
+    match deadline {
+        Some(deadline) => bounded_roundtrip(connection, queue, state, deadline),
+        None => queue.roundtrip(state).map(drop).map_err(Into::into),
     }
-    Ok((state.output_count == 1).then_some((state.output_w, state.output_h)))
+}
+
+/// The session's compositor when it attests its connections.
+pub(super) fn attested() -> Option<&'static dyn WaylandCompositor> {
+    owner().filter(|owner| owner.attests_connections().is_some())
+}
+
+/// The Wayland connection for capture or pointer input: a socket connected
+/// within a deadline and proven to reach the recognised compositor when it is
+/// `attested`.
+pub(super) fn wayland_connection(
+    attested: Option<&'static dyn WaylandCompositor>,
+) -> anyhow::Result<Connection> {
+    match attested {
+        Some(compositor) => compositor.connect(),
+        None => Ok(Connection::connect_to_env()?),
+    }
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -248,7 +272,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 ));
             } else if interface == WlOutput::interface().name {
                 let out = registry.bind::<WlOutput, _, _>(name, version.min(4), qh, ());
-                state.output_count += 1;
+                state.outputs.push((out.clone(), None));
                 if state.output.is_none() {
                     state.output = Some(out);
                 }
@@ -301,6 +325,19 @@ impl Dispatch<WlOutput, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let wl_output::Event::Name { name } = &event {
+            if let Some(entry) = state
+                .outputs
+                .iter_mut()
+                .find(|(handle, _)| handle == output)
+            {
+                entry.1 = Some(name.clone());
+            }
+            if state.output.as_ref() == Some(output) {
+                state.output_name = Some(name.clone());
+            }
+            return;
+        }
         if state.output.as_ref() != Some(output) {
             return;
         }
@@ -310,7 +347,6 @@ impl Dispatch<WlOutput, ()> for State {
         // are reported in the panel's native orientation; the geometry
         // transform turns them into the logical frame input coordinates use.
         match event {
-            wl_output::Event::Name { name } => state.output_name = Some(name),
             wl_output::Event::Mode {
                 flags,
                 width,
@@ -528,7 +564,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_compositor_that_stops_answering_ends_the_round_trip_at_its_deadline() {
+    fn a_niri_that_stops_answering_ends_the_round_trip_at_its_deadline() {
         // A compositor end that reads nothing and answers nothing.
         let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
         let connection = wayland_client::Connection::from_socket(client).unwrap();
@@ -544,7 +580,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             stalled.to_string(),
-            "the compositor did not answer a Wayland round trip in time"
+            "niri did not answer a Wayland round trip in time"
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }

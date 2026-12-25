@@ -1,22 +1,30 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Window enumeration, and `zwlr_foreign_toplevel_manager_v1` sessions.
+//! Window enumeration, and `zwlr_foreign_toplevel_manager_v1` sessions for the
+//! compositors without an IPC of their own.
 
-use super::compositor::FOCUS_CONFIRM_CAP;
+use super::capture::{capture_output, oriented_output, surface_identity_unproven};
+use super::compositor::{Body, Focused, Listing, WaylandCompositor, FOCUS_CONFIRM_CAP};
 use super::compositor_peer::session;
 use super::connection::{bounded_roundtrip, ProtocolUnsupported, RoundTripTimedOut, State};
 use super::cua_compositor::is_inject_mode;
-use super::ext_toplevel;
+use super::geometry::{crop_to_rect, Rect};
 use super::identity::windows as ids;
 use super::identity::{identity_for, remember_identity};
 use super::identity::{listed_pid_ownership, remember_listed_windows};
 use super::windows::{
     enrich_native_windows, fallback_windows, foreign_windows, undecorated_native_title,
-    wayland_atspi_windows, Protocol,
+    wayland_atspi_windows,
 };
+use super::{ext_toplevel, window_tree};
+use crate::capture::pixels;
 use crate::input::Request;
+use crate::routes::{Backend, Outcome};
+use crate::wlr_foreign_toplevel::SavePlan;
 use crate::x11::WindowInfo;
+use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
+use std::collections::HashSet;
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{Connection, Proxy as _};
 use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1;
@@ -43,10 +51,15 @@ pub(super) fn matching_handle(state: &State, id: u64) -> Option<ZwlrForeignTople
 
 /// Enumerate native Wayland toplevels via wlr-foreign-toplevel-management.
 /// `xid` begins as the foreign-toplevel handle's connection-scoped protocol id.
-/// The dispatcher replaces it with a stable AT-SPI identity when available. pid is unknown (not exposed by the protocol); geometry is 0
+/// The dispatcher replaces it with a stable compositor or AT-SPI identity when
+/// available. pid is unknown (not exposed by the protocol); geometry is 0
 /// (the protocol does not surface position/size). app_id is folded into the
 /// title (`"<title> [<app_id>]"`) so callers matching on either still match.
-fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
+/// A window of `sway_windows` with the same title or app id supplies its
+/// stable id, process and geometry.
+pub(super) fn list_windows_with_sway(
+    sway_windows: &[window_tree::Window],
+) -> anyhow::Result<Vec<WindowInfo>> {
     let conn = Connection::connect_to_env()?;
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
@@ -63,10 +76,52 @@ fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
         queue.roundtrip(&mut state)?;
     }
 
-    for (&id, toplevel) in state.toplevels.iter().filter(|(_, tl)| !tl.closed) {
-        remember_identity(u64::from(id), toplevel);
+    let mut used_sway_ids = HashSet::new();
+    let mut out = Vec::new();
+    for (id, tl) in &state.toplevels {
+        if tl.closed {
+            continue;
+        }
+        let title = if tl.app_id.is_empty() {
+            tl.title.clone()
+        } else {
+            format!("{} [{}]", tl.title, tl.app_id)
+        };
+        let sway = sway_windows
+            .iter()
+            .find(|window| {
+                !used_sway_ids.contains(&window.id)
+                    && !tl.title.is_empty()
+                    && window.title == tl.title
+            })
+            .or_else(|| {
+                sway_windows.iter().find(|window| {
+                    !used_sway_ids.contains(&window.id)
+                        && !tl.app_id.is_empty()
+                        && window.app_id == tl.app_id
+                })
+            });
+        let stable_id = sway.map(|window| window.id).unwrap_or(*id as u64);
+        if let Some(window) = sway {
+            used_sway_ids.insert(window.id);
+        }
+        if sway.is_none() {
+            remember_identity(stable_id, tl);
+        }
+        out.push(WindowInfo {
+            xid: stable_id,
+            pid: sway.map(|window| window.pid),
+            app_name: tl.app_id.clone(),
+            title,
+            is_on_screen: sway.map(|window| window.visible).unwrap_or(true),
+            z_index: None,
+            x: sway.map(|window| window.x).unwrap_or(0),
+            y: sway.map(|window| window.y).unwrap_or(0),
+            width: sway.map(|window| window.width).unwrap_or(0),
+            height: sway.map(|window| window.height).unwrap_or(0),
+        });
     }
-    Ok(wlr_windows_from_state(&state))
+    Ok(out)
 }
 
 fn wlr_roundtrip(
@@ -212,7 +267,8 @@ enum ConfirmOutcome {
 }
 
 /// Live `zwlr_foreign_toplevel_manager_v1` connection held across one
-/// [`crate::interaction::with_target_foreground`] transaction.
+/// [`crate::interaction::with_target_foreground`] transaction on a generic
+/// wlroots compositor (such as `labwc`) with no dedicated IPC adapter.
 ///
 /// Keeping a single connection alive keeps the server-assigned `protocol_id`s
 /// for both the target and previously active toplevels valid from save through
@@ -426,10 +482,73 @@ impl ForeignToplevelSession {
     }
 }
 
+/// The generic wlroots protocols as a [`WaylandCompositor`]: toplevels and
+/// focus over `zwlr_foreign_toplevel_manager_v1`, pixels over screencopy.
+pub(super) struct Adapter;
+
+impl WaylandCompositor for Adapter {
+    fn detect(&self) -> bool {
+        super::is_wayland()
+    }
+
+    fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
+        generic_windows(pid).map(|windows| (windows, None)).into()
+    }
+
+    fn activate(&self, req: Request<'_>, id: u64, _pid: Option<u32>) -> Outcome<()> {
+        match activate(req, id) {
+            Ok(true) => Outcome::Done(()),
+            Ok(false) => Outcome::NotApplicable,
+            Err(error) => Outcome::Refused(error),
+        }
+    }
+
+    fn with_focus(
+        &self,
+        req: Request<'_>,
+        target: cua_driver_core::desktop_state::Window,
+        body: &mut Body<'_>,
+    ) -> Outcome<Focused> {
+        let confirm = || req.deadline(FOCUS_CONFIRM_CAP);
+        let mut session = match ForeignToplevelSession::open(target.pid, target.id, confirm()) {
+            Ok(Some(session)) => session,
+            Ok(None) => return Outcome::NotApplicable,
+            Err(error) => return Outcome::Refused(error),
+        };
+        crate::interaction::transaction(
+            req,
+            &mut session,
+            |session| match session.save(confirm())? {
+                SavePlan::AlreadyFocused => Ok(None),
+                SavePlan::NeedsActivation { prior } => Ok(Some(prior)),
+            },
+            |session, _| session.focus(confirm()),
+            body,
+            |session, prior, cleanup| session.restore(prior, cleanup),
+        )
+        .map(|()| Focused::Ran)
+        .into()
+    }
+
+    fn capture_window(&self, id: u64, _pid: Option<u32>) -> Outcome<CapturedImage> {
+        crop_attested_window(id, attested_window_crop, || {
+            crate::desktop::desktop()
+                .capture_display()
+                .map(|(image, _)| image)
+        })
+        .map(CapturedImage::Rgba)
+        .into()
+    }
+
+    fn capture_display(&self) -> Outcome<CapturedImage> {
+        oriented_output(capture_output())
+    }
+}
+
 /// Ask the compositor to activate the toplevel `id` names and wait for it to
 /// say so. `false` when the protocol, a seat or the toplevel is missing, or
 /// the activation was not confirmed.
-pub(super) fn activate(req: Request<'_>, id: u64) -> anyhow::Result<bool> {
+fn activate(req: Request<'_>, id: u64) -> anyhow::Result<bool> {
     let conn = Connection::connect_to_env()?;
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
@@ -456,10 +575,9 @@ pub(super) fn activate(req: Request<'_>, id: u64) -> anyhow::Result<bool> {
     })
 }
 
-/// Toplevels from the wlr protocol, else the ext one, else AT-SPI and X11.
-pub(super) fn generic_windows(pid: Option<u32>) -> anyhow::Result<Vec<WindowInfo>> {
-    match list_windows() {
-        Ok(ws) if !ws.is_empty() => Ok(foreign_windows(ws, pid, Protocol::Wlr)),
+fn generic_windows(pid: Option<u32>) -> anyhow::Result<Vec<WindowInfo>> {
+    match list_windows_with_sway(&[]) {
+        Ok(ws) if !ws.is_empty() => Ok(foreign_windows(ws, pid, Backend::Wlr)),
         Ok(_) => {
             // An empty supported list is still a successful observation.
             let ws = ext_toplevel::list_windows().unwrap_or_else(|error| {
@@ -468,10 +586,10 @@ pub(super) fn generic_windows(pid: Option<u32>) -> anyhow::Result<Vec<WindowInfo
                 );
                 Vec::new()
             });
-            Ok(foreign_windows(ws, pid, Protocol::Ext))
+            Ok(foreign_windows(ws, pid, Backend::Ext))
         }
         Err(wlr) if wlr.is::<ProtocolUnsupported>() => match ext_toplevel::list_windows() {
-            Ok(ws) => Ok(foreign_windows(ws, pid, Protocol::Ext)),
+            Ok(ws) => Ok(foreign_windows(ws, pid, Backend::Ext)),
             Err(ext) => {
                 let error =
                     anyhow::anyhow!("wlr provider failed ({wlr}); ext provider failed ({ext})");
@@ -485,8 +603,73 @@ pub(super) fn generic_windows(pid: Option<u32>) -> anyhow::Result<Vec<WindowInfo
     }
 }
 
+fn attested_crop(
+    xid: u64,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    visible: bool,
+) -> anyhow::Result<Rect> {
+    if !visible {
+        return Err(surface_identity_unproven(
+            xid,
+            "the compositor reports the surface is not visible on the active workspace",
+        ));
+    }
+    if width == 0 || height == 0 {
+        return Err(surface_identity_unproven(
+            xid,
+            "the compositor reports empty surface geometry",
+        ));
+    }
+    Ok(Rect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+/// Resolve a crop only from compositor-owned metadata that also proves the
+/// surface is present on the currently rendered workspace. X11 geometry and
+/// AT-SPI bounds are intentionally insufficient: an off-workspace XWayland
+/// window retains both while the output contains another application's pixels.
+fn attested_window_crop(xid: u64) -> anyhow::Result<Rect> {
+    if let Some(window) = window_tree::by_id(xid) {
+        return attested_crop(
+            xid,
+            window.x,
+            window.y,
+            window.width,
+            window.height,
+            window.visible,
+        );
+    }
+    Err(surface_identity_unproven(
+        xid,
+        "no compositor-attested window geometry is available",
+    ))
+}
+
+/// Crop the display capture to the window's compositor-attested geometry,
+/// failing closed before any capture when the geometry is unproven.
+fn crop_attested_window(
+    xid: u64,
+    wayland_crop: impl FnOnce(u64) -> anyhow::Result<Rect>,
+    display_capture: impl FnOnce() -> anyhow::Result<CapturedImage>,
+) -> anyhow::Result<RgbaFrame> {
+    let crop = wayland_crop(xid)?;
+    crop_to_rect(
+        pixels(display_capture()?)?,
+        crop,
+        &format!("Wayland window {xid}"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::capture::is_surface_identity_unproven;
     use super::super::connection::Toplevel;
     use super::super::identity::window_was_listed_for_pid;
     use super::*;
@@ -532,5 +715,56 @@ mod tests {
         assert_eq!(identity.title, "New Tab");
         assert_eq!(identity.app_id, "chromium");
         assert!(!window_was_listed_for_pid(pid, window_id));
+    }
+
+    #[test]
+    fn unproven_wayland_geometry_fails_closed_before_capture() {
+        let display_called = std::cell::Cell::new(false);
+        let error = crop_attested_window(
+            0x2962,
+            |xid| {
+                Err(surface_identity_unproven(
+                    xid,
+                    "fixture surface is off-workspace",
+                ))
+            },
+            || {
+                display_called.set(true);
+                Ok(CapturedImage::Png(vec![9, 9, 9]))
+            },
+        )
+        .expect_err("Wayland output pixels cannot prove a window surface");
+
+        assert!(is_surface_identity_unproven(&error));
+        assert!(error.to_string().contains("window 10594"));
+        assert!(!display_called.get());
+    }
+
+    #[test]
+    fn compositor_attested_visible_wayland_surface_keeps_window_capture() {
+        let source = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            8,
+            6,
+            image::Rgba([20, 40, 60, 255]),
+        ));
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        source
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .expect("encode fixture PNG");
+        let cropped = crop_attested_window(
+            42,
+            |_| {
+                Ok(Rect {
+                    x: 2,
+                    y: 1,
+                    width: 3,
+                    height: 4,
+                })
+            },
+            || Ok(CapturedImage::Png(encoded.into_inner())),
+        )
+        .expect("visible compositor-attested Wayland surface should capture");
+        assert_eq!((cropped.width, cropped.height), (3, 4));
+        assert_eq!(cropped.rgba, [20, 40, 60, 255].repeat(12));
     }
 }

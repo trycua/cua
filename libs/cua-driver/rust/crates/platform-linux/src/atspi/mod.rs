@@ -185,7 +185,7 @@ pub struct AtspiTreeResult {
     /// carry no frame even though they exist.
     pub bounds_complete: bool,
     /// Set when the walk finished but deliberately published no frames
-    /// (the window scope could not be proven).
+    /// (compositor identity unproven, or niri client-side decoration margins).
     /// `bounds_complete` can still be true; element_token actions still work.
     pub frame_suppressed: Option<String>,
     /// True when a Chromium/Electron AT-SPI wake or initial `DocumentWeb`
@@ -202,6 +202,26 @@ pub struct AtspiTreeResult {
 pub const DEFAULT_WALK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 impl AtspiTreeResult {
+    pub(crate) fn kwin_unavailable(elapsed: std::time::Duration) -> Self {
+        Self {
+            degraded_reason: Some(
+                "atspi_window_unscoped: could not match a unique KWin accessibility frame".into(),
+            ),
+            // Withholding the tree is not a bounds timeout.
+            bounds_complete: true,
+            elapsed_ms: elapsed.as_millis(),
+            ..Self::default()
+        }
+    }
+
+    /// Why the window's tree was withheld, if it was. Its missing nodes then
+    /// say nothing about what the window shows.
+    pub(crate) fn withheld(&self) -> Option<&str> {
+        self.degraded_reason
+            .as_deref()
+            .filter(|reason| reason.starts_with("atspi_window_unscoped:"))
+    }
+
     /// `max_elements` caps a `query` read's matching rows, as the walk
     /// counted them; the filter cuts any the walk could not count in time
     /// (an unlabelled control's "of M" total) and says the tree was cut.
@@ -264,12 +284,16 @@ pub(crate) fn walk_tree_for_recording(
     xid: u64,
     timeout: std::time::Duration,
 ) -> AtspiTreeResult {
+    let started = std::time::Instant::now();
     if let Ok(Some(walked)) =
         native::walk_tree_bounded_with_timeout(pid, xid, None, None, None, timeout)
     {
         if !walked.rows.is_empty() {
             return AtspiTreeResult::from_walked(walked, None, None);
         }
+    }
+    if crate::wayland::kwin_capture::listed(xid) {
+        return AtspiTreeResult::kwin_unavailable(started.elapsed());
     }
     walk_via_x11_properties(xid, None)
 }
@@ -303,8 +327,8 @@ fn root_only(tree: &native::WalkedTree) -> bool {
 }
 
 /// Whether to return this walk rather than try again. An empty walk never
-/// settles, not even on the last attempt: it means that no frame matched the
-/// window, which a cold bridge may not have published yet.
+/// settles, not even on the last attempt: on KWin it means that no frame
+/// matched the window, which a cold bridge may not have published yet.
 fn walk_settled(tree: &native::WalkedTree, is_last: bool) -> bool {
     !tree.rows.is_empty() && (!root_only(tree) || tree.truncation.is_some() || is_last)
 }
@@ -332,6 +356,11 @@ pub fn walk_tree_bounded_within(
     const MAX_ATTEMPTS: usize = 4;
     const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(150);
     let started = std::time::Instant::now();
+    let kwin = crate::wayland::kwin_capture::listed(xid);
+    // A popup never matches a frame, so there is nothing to wait for.
+    if crate::wayland::kwin_capture::popup_owner(xid).is_some() {
+        return AtspiTreeResult::kwin_unavailable(started.elapsed());
+    }
     let mut native_failure = None;
     let mut last_partial: Option<native::WalkedTree> = None;
     for attempt in 0..MAX_ATTEMPTS {
@@ -375,6 +404,12 @@ pub fn walk_tree_bounded_within(
         if !walked.rows.is_empty() || walked.truncation.is_some() {
             let mut result = AtspiTreeResult::from_walked(walked, query, max_elements);
             if result.nodes.is_empty() {
+                if kwin {
+                    result.trusted = false;
+                    result.degraded_reason =
+                        Some(unanswered_reason(result.truncation_reason.as_deref()));
+                    return result;
+                }
                 // Nothing came back in time: the X11 property tree is the
                 // best discovery aid, but say WHY it is all we have.
                 let mut fallback = walk_via_x11_properties(xid, query);
@@ -389,6 +424,9 @@ pub fn walk_tree_bounded_within(
         }
     }
 
+    if kwin {
+        return AtspiTreeResult::kwin_unavailable(started.elapsed());
+    }
     // Fallback: X11 window properties as minimal tree.
     let mut fallback = walk_via_x11_properties(xid, query);
     fallback.elapsed_ms = started.elapsed().as_millis();
@@ -827,8 +865,8 @@ pub use native::{is_window_membership_unproven, require_window_element, WindowEl
 
 /// Whether `get_window_state` may bind this snapshot's elements to window
 /// `xid` as element tokens. See [`native::snapshot_binds_window_for`].
-pub fn snapshot_binds_window(xid: u64, window_scoped: bool, trusted: bool) -> bool {
-    native::snapshot_binds_window_for(xid, window_scoped, trusted)
+pub fn snapshot_binds_window(pid: u32, xid: u64, window_scoped: bool, trusted: bool) -> bool {
+    native::snapshot_binds_window_for(pid, xid, window_scoped, trusted)
 }
 
 /// The element an element token names, carried from token resolution to the
@@ -839,8 +877,8 @@ pub struct TokenElement {
     /// Position in the token's snapshot, for messages and re-resolution.
     pub index: usize,
     pub observed: cache::CachedElement,
-    /// Where no window proof applies (X11, compositors other than GNOME
-    /// Shell), an action whose observed object fails re-resolves
+    /// Where no window proof applies (X11, Hyprland, compositors without a
+    /// GNOME Shell), an action whose observed object fails re-resolves
     /// `index` in a fresh application walk, as before. After a window proof
     /// it never does, so a gone object is a stale token.
     pub may_reresolve: bool,
@@ -913,6 +951,48 @@ pub(crate) fn verify_typed(
     text: &str,
 ) -> cua_driver_core::typed_text::ReadbackVerdict {
     native::verify_typed_ref(&written.object_ref, text, &written.before)
+}
+
+pub(crate) fn window_frame(
+    pid: u32,
+    xid: u64,
+    budget: std::time::Duration,
+) -> Option<native::ObjectRef> {
+    native::resolve_kwin_frame_ref(pid, xid, budget)
+}
+
+pub(crate) fn probe_frame_focus(
+    frame: &native::ObjectRef,
+    budget: std::time::Duration,
+) -> crate::kwin_input_ready::ClientFocus {
+    native::probe_kwin_frame_focus(frame, budget)
+}
+
+pub(crate) fn sync_frame(frame: &native::ObjectRef, budget: std::time::Duration) {
+    native::sync_kwin_frame(frame, budget);
+}
+
+pub(crate) fn snapshot_focused_editable_in_frame(
+    frame: &native::ObjectRef,
+    text: &str,
+    budget: std::time::Duration,
+) -> Option<WrittenEditable> {
+    native::snapshot_focused_editable_in_frame(frame, text, budget)
+}
+
+pub(crate) fn snapshot_token_editable(
+    token: &TokenElement,
+    text: &str,
+    budget: std::time::Duration,
+) -> Option<WrittenEditable> {
+    native::snapshot_editable_ref(token.object().ok()?, text, budget)
+}
+
+pub(crate) fn read_readback_ref(
+    object_ref: &native::ObjectRef,
+    budget: std::time::Duration,
+) -> cua_driver_core::typed_text::ReadbackValue {
+    native::read_readback_ref(object_ref, budget)
 }
 
 /// Return the exact option label when a selection was made. The match
@@ -1181,7 +1261,7 @@ mod budget_tests {
     }
 
     #[test]
-    fn a_walk_without_a_matching_frame_is_never_the_answer() {
+    fn a_walk_without_a_matching_kwin_frame_is_never_the_answer() {
         let mut tree = walked(None);
         assert!(walk_settled(&tree, false));
         tree.nodes.truncate(1);
@@ -1196,15 +1276,28 @@ mod budget_tests {
     }
 
     #[test]
+    fn a_kwin_popup_is_withheld_without_retrying() {
+        let popup = crate::wayland::kwin_capture::register_popup("unwalked-popup", "main");
+        let tree =
+            walk_tree_bounded_within(u32::MAX, popup, None, None, None, DEFAULT_WALK_TIMEOUT);
+        // Retrying would sleep through three backoffs.
+        assert!(tree.elapsed_ms < 450);
+        assert!(tree
+            .degraded_reason
+            .unwrap()
+            .starts_with("atspi_window_unscoped:"));
+    }
+
+    #[test]
     fn suppressed_frames_are_reported_separately_from_incomplete_bounds() {
         let mut tree = walked(None);
         tree.bounds_complete = true;
-        tree.bounds_suppressed = Some("unproven window scope".into());
+        tree.bounds_suppressed = Some("client-side decoration margins".into());
         let result = AtspiTreeResult::from_walked(tree, None, None);
         assert!(result.bounds_complete);
         assert_eq!(
             result.frame_suppressed.as_deref(),
-            Some("unproven window scope")
+            Some("client-side decoration margins")
         );
     }
 
@@ -1376,7 +1469,7 @@ mod token_dispatch_tests {
     }
 
     #[test]
-    fn stale_window_token_cannot_cross_into_the_first_application_window() {
+    fn stale_kwin_token_cannot_cross_into_the_first_application_window() {
         // A precedes B in the application walk, but B was first in its snapshot.
         let (a, b) = (0, 1);
         let belongs = |element, frame: Option<usize>| {

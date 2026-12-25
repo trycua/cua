@@ -256,12 +256,13 @@ def test_docs_files_that_are_not_pages_skip(path):
         "libs/cua-driver/rust/crates/cua-driver-core/src/lib.rs",
         "libs/cua-driver/rust/crates/cua-driver-core/src/mcp_skills.rs",
         "libs/cua-driver/rust/crates/cua-driver-sdk/Cargo.toml",
-        "libs/cua-driver/rust/crates/platform-linux/src/wayland/libei.rs",
+        "libs/cua-driver/rust/crates/platform-linux/src/wayland/shell_helper.rs",
         "libs/cua-driver/rust/crates/platform-macos/Cargo.toml",
         "libs/cua-driver/rust/crates/platform-windows/Cargo.toml",
         "libs/cua-driver/rust/Cargo.toml",
         "libs/cua-driver/rust/Skills/cua-driver/SKILL.md",
         "libs/cua-driver/rust/include/cua_driver_abi.h",
+        "libs/cua-driver/wayland-helper/winrects@cua/extension.js",
         "tests/e2e/cua-sdk/run.py",
         "tests/e2e/cua-sdk/rust/Cargo.lock",
         "tests/e2e/browse/server.py",
@@ -381,6 +382,7 @@ def test_driver_closure_is_listed():
     [
         "libs/cua-driver/rust/Skills/cua-driver",
         "libs/cua-driver/rust/include",
+        "libs/cua-driver/wayland-helper/winrects@cua",
     ],
 )
 def test_compile_time_includes_exist(directory):

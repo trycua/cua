@@ -123,4 +123,9 @@ impl OsBackend for Native {
     async fn menu(&self, menu: Menu) -> ToolResult {
         super::invoke_menu::menu(menu).await
     }
+    fn independent_drag(&self) -> bool {
+        // The native synthetic seat refuses if unavailable. It cannot fall
+        // back to primary-seat input after admission.
+        crate::wayland::agent_seat::serves_session()
+    }
 }

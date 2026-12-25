@@ -34,10 +34,12 @@ pub async fn activation_verified(data: &serde_json::Value, pid: u32, id: u64) ->
     {
         use platform_linux::{wayland, x11};
         if wayland::is_wayland() {
-            let target = cua_driver_core::desktop_state::Window { pid, id };
-            return tokio::task::spawn_blocking(move || wayland::holds_focus(target))
-                .await
-                .unwrap_or(false);
+            return tokio::task::spawn_blocking(move || {
+                wayland::hyprland::is_session()
+                    && wayland::hyprland::target_is_active(id, Some(pid)).unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
         }
         data["window_id"] == id
             && tokio::task::spawn_blocking(move || x11::focused_window_among(&[id]) == Some(id))

@@ -44,9 +44,12 @@ use std::time::{Duration, Instant};
 use crate::wayland::xkb;
 use crossbeam_channel::{bounded, Receiver, Sender};
 
+use super::kwin_keystate::{lock_keys, LockKeys};
 use super::portal::RestoreToken;
-use super::text_keys::{refused, text_sym, with_line_feeds};
-use super::xkb::{chromium_receives, find_key, modifier_chords, xkb1, Xkb1, EVDEV_OFFSET};
+use super::text_keys::{
+    chromium_receives, find_key, modifier_chords, refused, text_sym, with_line_feeds, xkb1, Xkb1,
+    EVDEV_OFFSET,
+};
 use crate::input::{action::Action, Request};
 
 pub use super::pointer::PointerButton as Button;
@@ -68,13 +71,14 @@ enum Cmd {
     },
     TypeText {
         text: String,
-        /// Whether an X11 app has or may have keyboard focus. Read by the
-        /// caller, so a slow answer can't stall the worker.
-        x11_focus: bool,
+        desktop: DesktopFacts,
         ticket: Arc<TextTicket>,
         /// The tool call this text serves: nothing goes out once it is over.
         action: Option<Arc<Action>>,
-        reply: Sender<anyhow::Result<()>>,
+        /// One-time Shift probe press emitted while this command waited for
+        /// keyboard settlement, counted alongside the text's own presses.
+        probe_presses: u64,
+        reply: Sender<anyhow::Result<u64>>,
     },
     Shutdown,
 }
@@ -197,10 +201,10 @@ impl TextTicket {
 
 /// Wait for a text's reply. `wait` is how long the worker may go without moving.
 fn wait_for_text(
-    rx: &Receiver<anyhow::Result<()>>,
+    rx: &Receiver<anyhow::Result<u64>>,
     ticket: &TextTicket,
     wait: Duration,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     let mut seen = ticket.progress();
     loop {
         match rx.recv_timeout(wait) {
@@ -225,9 +229,10 @@ fn wait_for_text(
     }
 }
 
-/// The name this process gives its libei client, which compositors put on the
-/// devices they create for it.
-fn client_name() -> String {
+/// The name this process gives its libei client. KWin prefixes every device
+/// it creates for the client with it, which is how the KWin input gate tells
+/// this process's devices from any other program's (see `kwin_gate`).
+pub fn client_name() -> String {
     format!("cua-driver {}", std::process::id())
 }
 
@@ -278,31 +283,83 @@ pub fn move_absolute(x: f64, y: f64) -> anyhow::Result<()> {
 /// nothing typed. It goes as key presses on the active layout, or through
 /// `ei_text` (libei 1.6+) when that is the only way and no X11 app has focus.
 /// Returns once all of it has been sent and acknowledged, however long that takes.
-pub fn type_text(req: Request<'_>, text: &str) -> anyhow::Result<()> {
-    ensure_started()?;
-    send_text(req, tx()?, text, x11_app_may_have_focus(), REPLY_WAIT)
+pub fn type_text(text: &str) -> anyhow::Result<()> {
+    type_text_counted(Request::default(), text).map(drop)
 }
 
+/// Like [`type_text`], returning the number of keyboard `Press` events emitted
+/// (including any one-time Shift probe triggered by this call, excluding
+/// `ei_text` UTF-8 commits).
+pub(super) fn type_text_counted(req: Request<'_>, text: &str) -> anyhow::Result<u64> {
+    ensure_started()?;
+    send_text_counted(req, tx()?, text, DesktopFacts::read(req), REPLY_WAIT)
+}
+
+#[cfg(test)]
 fn send_text(
+    worker: &Sender<Cmd>,
+    text: &str,
+    desktop: DesktopFacts,
+    wait: Duration,
+) -> anyhow::Result<()> {
+    send_text_counted(Request::default(), worker, text, desktop, wait).map(drop)
+}
+
+fn send_text_counted(
     req: Request<'_>,
     worker: &Sender<Cmd>,
     text: &str,
-    x11_focus: bool,
+    desktop: DesktopFacts,
     wait: Duration,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     let (tx_r, rx_r) = bounded(1);
     let ticket = Arc::new(TextTicket::default());
     worker
         .send(Cmd::TypeText {
             text: text.to_string(),
-            x11_focus,
+            desktop,
             ticket: ticket.clone(),
             action: req.action.cloned(),
+            probe_presses: 0,
             reply: tx_r,
         })
         .map_err(|e| anyhow::anyhow!("libei worker channel closed: {e}"))?;
     wait_for_text(&rx_r, &ticket, wait)
 }
+
+/// What decides how a text goes out that EIS doesn't say, read by the caller so a
+/// slow answer can't stall the worker.
+#[derive(Clone, Copy, Debug, Default)]
+struct DesktopFacts {
+    /// Whether an X11 app has or may have keyboard focus.
+    x11_app_may_have_focus: bool,
+    /// The active layout, from the compositor itself.
+    active_layout: Option<u32>,
+    /// The lock keys, from the compositor itself, when it says.
+    lock_keys: Option<LockKeys>,
+    /// Whether a KWin input gate binds this input to one window. The gate sees
+    /// only events that pass KWin's input filters, and KWin hands `ei_text`'s
+    /// text to the input method outside them, so text must go as keys.
+    window_bound: bool,
+}
+
+impl DesktopFacts {
+    fn read(req: Request<'_>) -> Self {
+        let keyboard_known = EIS_REPORTS_KEYBOARD.load(Ordering::Acquire);
+        Self {
+            x11_app_may_have_focus: x11_app_may_have_focus(),
+            active_layout: (!keyboard_known)
+                .then(super::kwin_helper::active_layout)
+                .flatten(),
+            lock_keys: (!keyboard_known).then(lock_keys).flatten(),
+            window_bound: req.gate.is_some(),
+        }
+    }
+}
+
+/// Set once EIS has reported the keyboard's state, which it then keeps current,
+/// so a caller needn't ask the compositor.
+static EIS_REPORTS_KEYBOARD: AtomicBool = AtomicBool::new(false);
 
 /// The time the worker spends between the parts of `text`, at most, for sizing
 /// the budget of the tool call that types it.
@@ -503,11 +560,13 @@ fn run_calloop(context: reis::ei::Context, rx: Receiver<Cmd>) -> anyhow::Result<
         // stale ones out. Per-command (not one global gate) so a keyboard-only
         // session doesn't make keyboard commands wait 20s for a pointer device.
         // Input stays in order, so nothing starts while a text is going out.
-        if pending
-            .iter()
-            .any(|(cmd, _)| matches!(cmd, Cmd::TypeText { ticket, .. } if !ticket.is_abandoned()))
+        if let Some((Cmd::TypeText { probe_presses, .. }, _)) = pending
+            .iter_mut()
+            .find(|(cmd, _)| matches!(cmd, Cmd::TypeText { ticket, .. } if !ticket.is_abandoned()))
         {
-            state.probe_keyboard();
+            if state.probe_keyboard() {
+                *probe_presses = probe_presses.saturating_add(1);
+            }
         }
         if !pending.is_empty() {
             let mut still = Vec::with_capacity(pending.len());
@@ -797,6 +856,7 @@ impl EisState {
                     locked,
                     group,
                 });
+                EIS_REPORTS_KEYBOARD.store(true, Ordering::Release);
             }
             _ => {}
         }
@@ -851,12 +911,13 @@ impl EisState {
         let (event, action, reply) = match cmd {
             Cmd::TypeText {
                 text,
-                x11_focus,
+                desktop,
                 ticket,
                 action,
+                probe_presses,
                 reply,
             } => {
-                self.start_text(&text, x11_focus, ticket, action, reply);
+                self.start_text(&text, desktop, ticket, action, probe_presses, reply);
                 return;
             }
             Cmd::Input {
@@ -1055,19 +1116,29 @@ impl EisState {
     /// Before the first text, tap Shift: a no-op in any app, but a change, so KWin
     /// 6.8 reports the keyboard's layout and locks. EIS acknowledges the tap after
     /// any such report. A compositor that says nothing by then never will.
-    fn probe_keyboard(&mut self) {
+    ///
+    /// Returns `true` when this call emitted the one-time Shift tap.
+    fn probe_keyboard(&mut self) -> bool {
         const SHIFT: u32 = 42;
         match &self.keyboard_probe {
-            KeyboardProbe::Sent(_, sent) if sent.elapsed() >= ACK_WAIT => {
-                self.keyboard_probe = KeyboardProbe::Finished;
+            KeyboardProbe::Finished => false,
+            KeyboardProbe::Sent(_, sent) => {
+                if sent.elapsed() >= ACK_WAIT {
+                    self.keyboard_probe = KeyboardProbe::Finished;
+                }
+                false
             }
             KeyboardProbe::NotSent if self.keyboard.is_some() => {
                 self.keyboard_probe = KeyboardProbe::Finished;
+                false
             }
             KeyboardProbe::NotSent if self.device_is_settled() => {
-                self.keyboard_probe = self.tap_shift(SHIFT);
+                let probe = self.tap_shift(SHIFT);
+                let sent = matches!(probe, KeyboardProbe::Sent(..));
+                self.keyboard_probe = probe;
+                sent
             }
-            _ => {}
+            KeyboardProbe::NotSent => false,
         }
     }
 
@@ -1118,20 +1189,22 @@ impl EisState {
     fn start_text(
         &mut self,
         text: &str,
-        x11_focus: bool,
+        desktop: DesktopFacts,
         ticket: Arc<TextTicket>,
         action: Option<Arc<Action>>,
-        reply: Sender<anyhow::Result<()>>,
+        probe_presses: u64,
+        reply: Sender<anyhow::Result<u64>>,
     ) {
         if !ticket.begin() {
             let _ = reply.send(Err(refused(NOT_READY)));
             return;
         }
-        match self.text_route(text, x11_focus) {
+        match self.text_route(text, desktop) {
             Ok((steps, settle)) => {
                 self.text_job = Some(TextJob {
                     total: steps.iter().map(TextStep::chars).sum(),
                     done: 0,
+                    presses: probe_presses,
                     steps: steps.into(),
                     settle,
                     next_step_at: Instant::now(),
@@ -1156,17 +1229,27 @@ impl EisState {
     /// swap, which takes time between them; KWin turns a line feed into the
     /// `Linefeed` key that most apps ignore; and X11 apps lose what the layout
     /// lacks. So it is for text the keys can't type, into an app that isn't X11.
-    fn text_route(&self, text: &str, x11_focus: bool) -> anyhow::Result<(Vec<TextStep>, Duration)> {
+    fn text_route(
+        &self,
+        text: &str,
+        desktop: DesktopFacts,
+    ) -> anyhow::Result<(Vec<TextStep>, Duration)> {
         let xkb = xkb1()?;
         let text = with_line_feeds(text);
         for ch in text.chars() {
             text_sym(xkb, ch)?;
         }
         if self.device_with_interface("ei_keyboard").is_none() {
-            if x11_focus {
+            if desktop.x11_app_may_have_focus {
                 return Err(refused(
                     "the compositor offers no keyboard, and an X11 app may have focus and \
                      lose text it gets another way",
+                ));
+            }
+            if desktop.window_bound {
+                return Err(refused(
+                    "the compositor offers no keyboard, and the text it takes another way \
+                     would bypass KWin's input gate that binds it to the target window",
                 ));
             }
             if text.contains('\n') {
@@ -1177,11 +1260,11 @@ impl EisState {
             return Ok((vec![TextStep::Utf8(text.into_owned())], Duration::ZERO));
         }
         let ei_text = self.device_with_interface("ei_text").is_some();
-        let keys_only = !ei_text || x11_focus;
+        let keys_only = !ei_text || desktop.x11_app_may_have_focus || desktop.window_bound;
         if keys_only || text.contains('\n') {
             // Return is a key too, so a line break needs a keyboard state keys can trust.
             let (map, keyboard) = match &self.keymap {
-                Some(map) => (map, keyboard_now(self.keyboard)?),
+                Some(map) => (map, keyboard_now(self.keyboard, desktop, map)?),
                 None => return Err(refused("the compositor announced no keyboard layout")),
             };
             match plan_keys(xkb, &text, map, keyboard) {
@@ -1207,7 +1290,7 @@ impl EisState {
         match self.drive_text(&mut job) {
             Ok(false) => self.text_job = Some(job),
             Ok(true) => {
-                let _ = job.reply.send(Ok(()));
+                let _ = job.reply.send(Ok(job.presses));
             }
             Err(error) => {
                 let error = job.stopped(error);
@@ -1219,7 +1302,7 @@ impl EisState {
     /// True once all of the text has gone out and been acknowledged.
     fn drive_text(&self, job: &mut TextJob) -> anyhow::Result<bool> {
         anyhow::ensure!(!job.ticket.is_abandoned(), "the caller stopped waiting");
-        if let Some((_, sent, _)) = &job.unacknowledged {
+        if let Some((_, sent, _, _)) = &job.unacknowledged {
             anyhow::ensure!(sent.elapsed() < ACK_WAIT, NOT_ACKNOWLEDGED);
             return Ok(false);
         }
@@ -1234,8 +1317,9 @@ impl EisState {
             None => self.send_text_step(step)?,
         };
         let chars = step.chars();
+        let presses = step.presses();
         job.steps.pop_front();
-        job.unacknowledged = Some((callback, Instant::now(), chars));
+        job.unacknowledged = Some((callback, Instant::now(), chars, presses));
         Ok(false)
     }
 
@@ -1385,6 +1469,19 @@ impl TextStep {
             TextStep::Keys(keys) => keys.len(),
         }
     }
+
+    /// Number of keyboard `Press` transitions this step emits (matching the
+    /// press-only counting in KWin's input gate).
+    fn presses(&self) -> u64 {
+        match self {
+            TextStep::Utf8(_) => 0,
+            TextStep::Return => 1,
+            TextStep::Keys(keys) => keys
+                .iter()
+                .map(|key| (key.modifiers.len() as u64).saturating_add(1))
+                .sum(),
+        }
+    }
 }
 
 struct TextJob {
@@ -1392,22 +1489,24 @@ struct TextJob {
     settle: Duration,
     total: usize,
     done: usize,
+    presses: u64,
     next_step_at: Instant,
-    /// The step EIS has not acknowledged: its callback, when it went, and its
-    /// characters.
-    unacknowledged: Option<(reis::ei::Callback, Instant, usize)>,
+    /// The step EIS has not acknowledged: its callback, when it went, its
+    /// characters, and its keyboard press count.
+    unacknowledged: Option<(reis::ei::Callback, Instant, usize, u64)>,
     ticket: Arc<TextTicket>,
     action: Option<Arc<Action>>,
-    reply: Sender<anyhow::Result<()>>,
+    reply: Sender<anyhow::Result<u64>>,
 }
 
 impl TextJob {
     fn acknowledge(&mut self, callback: &reis::ei::Callback) {
-        if let Some((_, _, chars)) = self
+        if let Some((_, _, chars, presses)) = self
             .unacknowledged
-            .take_if(|(waiting_for, _, _)| waiting_for == callback)
+            .take_if(|(waiting_for, _, _, _)| waiting_for == callback)
         {
             self.done += chars;
+            self.presses = self.presses.saturating_add(presses);
             self.next_step_at = Instant::now() + self.settle;
             self.ticket.advance();
         }
@@ -1415,13 +1514,13 @@ impl TextJob {
 
     /// `error` as the caller should see it. A stop before anything went out keeps
     /// its code; a later one says how far it got, without the code that means no
-    /// effect.
+    /// effect, as niri's keyboard does.
     fn stopped(&self, error: anyhow::Error) -> anyhow::Error {
         let (done, total) = (self.done, self.total);
         match &self.unacknowledged {
             None if done == 0 => error,
             None => anyhow::anyhow!("type_text stopped after {done} of {total} characters: {error:#}"),
-            Some((_, _, chars)) => anyhow::anyhow!(
+            Some((_, _, chars, _)) => anyhow::anyhow!(
                 "type_text stopped after {done} of {total} characters, and the next {chars} may have gone out: {error:#}"
             ),
         }
@@ -1449,21 +1548,53 @@ struct KeyboardState {
     group: u32,
 }
 
-/// The keyboard's state right now, as EIS last said. Without a word on the
-/// layout and the locks any guess can type wrong letters, so that is refused. So
-/// is a held or latched modifier key, since a held Shift turns `a` into `A`, `1`
-/// into `!` and Return into Shift+Return.
-fn keyboard_now(reported: Option<KeyboardState>) -> anyhow::Result<KeyboardState> {
-    let keyboard = reported.ok_or_else(|| refused(KEYBOARD_UNREPORTED))?;
-    if keyboard.depressed | keyboard.latched != 0 {
+/// The keyboard's state right now: what EIS last said or, when it has said
+/// nothing, what the compositor said when asked. A keymap with several layouts and
+/// no word on which is active is refused, since any guess can type wrong letters.
+/// So is a held or latched modifier key, or no word on them, since a held Shift
+/// turns `a` into `A`, `1` into `!` and Return into Shift+Return.
+fn keyboard_now(
+    reported: Option<KeyboardState>,
+    desktop: DesktopFacts,
+    map: &xkb::Keymap,
+) -> anyhow::Result<KeyboardState> {
+    if let Some(keyboard) = reported {
+        if keyboard.depressed | keyboard.latched != 0 {
+            return Err(refused(MODIFIER_HELD));
+        }
+        return Ok(keyboard);
+    }
+    let group = match desktop.active_layout {
+        Some(group) => group,
+        None if map.num_layouts() <= 1 => 0,
+        None => {
+            return Err(refused(format!(
+                "the keymap has {} layouts and the compositor doesn't say which is active",
+                map.num_layouts()
+            )))
+        }
+    };
+    let locks = desktop.lock_keys.ok_or_else(|| {
+        refused(
+            "the compositor doesn't say which lock and modifier keys are on, so keys could \
+             type something else; on KDE Plasma 6.3 to 6.5, `cua-driver kwin-capture on` lets \
+             the driver read them",
+        )
+    })?;
+    if locks.modifier_held {
         return Err(refused(MODIFIER_HELD));
     }
-    Ok(keyboard)
+    let lock_mask = |on: bool, name: &str| match on {
+        true => 1_u32.checked_shl(map.mod_get_index(name)).unwrap_or(0),
+        false => 0,
+    };
+    Ok(KeyboardState {
+        group,
+        locked: lock_mask(locks.caps, xkb::MOD_NAME_CAPS) | lock_mask(locks.num, xkb::MOD_NAME_NUM),
+        ..KeyboardState::default()
+    })
 }
 
-const KEYBOARD_UNREPORTED: &str =
-    "the compositor doesn't say which layout, lock and modifier keys are on, so keys could type \
-     something else";
 const MODIFIER_HELD: &str =
     "a modifier key is held or latched, so keys would not type what they say";
 
@@ -1651,7 +1782,7 @@ pub(super) mod local_eis {
 
     const DEVICES: [(&str, &[u32]); 2] = [("wide", &[0, 3840]), ("far", &[10_000])];
     /// A real keymap: `us` is layout 0 and `de` is layout 1, with AltGr.
-    const KEYMAP: &str = include_str!("../../tests/fixtures/us-de.xkb");
+    const KEYMAP: &str = include_str!("../../tests/fixtures/niri-us-de.xkb");
 
     type Log = Arc<Mutex<Vec<Emitted>>>;
 
@@ -2131,8 +2262,15 @@ mod typing_route_tests {
     const DE: u32 = 1;
     const WAIT: Duration = REPLY_WAIT;
 
-    fn send(text: &str, x11_focus: bool) -> anyhow::Result<()> {
-        send_text(Request::default(), tx()?, text, x11_focus, WAIT)
+    fn facts(x11_app_may_have_focus: bool) -> DesktopFacts {
+        DesktopFacts {
+            x11_app_may_have_focus,
+            ..DesktopFacts::default()
+        }
+    }
+
+    fn send(text: &str, x11_app_may_have_focus: bool) -> anyhow::Result<()> {
+        send_text(tx()?, text, facts(x11_app_may_have_focus), WAIT)
     }
 
     fn tap(code: u32) -> [Emitted; 2] {
@@ -2280,6 +2418,24 @@ mod typing_route_tests {
              set_value on the element, or clipboard_write and then hotkey ctrl+v; nothing was typed"
         );
         assert_eq!(events, []);
+    }
+
+    #[test]
+    fn text_bound_to_a_window_goes_as_keys_never_through_ei_text() {
+        let bound = DesktopFacts {
+            window_bound: true,
+            ..DesktopFacts::default()
+        };
+        let send_bound = |text: &str| send_text(tx()?, text, bound, WAIT);
+        let (results, events) = record(|| (send_bound("ab"), send_bound("añ")));
+        results.0.unwrap();
+        assert_eq!(
+            results.1.unwrap_err().to_string(),
+            "foreground_unavailable: the active keyboard layout has no key for \"ñ\". Use \
+             set_value on the element, or clipboard_write and then hotkey ctrl+v; nothing was typed"
+        );
+        const B: u32 = 48;
+        assert_eq!(events, [tap(A), tap(B)].concat());
     }
 
     #[test]
@@ -2439,13 +2595,14 @@ mod typing_route_tests {
             let typing = thread::spawn({
                 let action = action.clone();
                 move || {
-                    send_text(
+                    send_text_counted(
                         Request::new(&action),
                         tx()?,
                         "🙂\n🙂\n🙂\n🙂\n🙂\n🙂",
-                        false,
+                        facts(false),
                         WAIT,
                     )
+                    .map(drop)
                 }
             });
             thread::sleep(PART_SETTLE);
@@ -2519,9 +2676,10 @@ mod typing_route_tests {
             tx().unwrap()
                 .send(Cmd::TypeText {
                     text: "a".into(),
-                    x11_focus: true,
+                    desktop: facts(true),
                     ticket,
                     action: None,
+                    probe_presses: 0,
                     reply,
                 })
                 .unwrap();
@@ -2539,10 +2697,9 @@ mod typing_route_tests {
         let (result, events) = record(|| {
             control(Control::Wedge(true));
             let result = send_text(
-                Request::default(),
                 tx().unwrap(),
                 "🙂\n🙂",
-                false,
+                facts(false),
                 Duration::from_millis(100),
             );
             control(Control::Wedge(false));
@@ -2576,10 +2733,10 @@ mod typing_route_tests {
                     ticket.advance();
                     thread::sleep(STEP / 2);
                 }
-                reply.send(Ok(())).unwrap();
+                reply.send(Ok(3)).unwrap();
             }
         });
-        wait_for_text(&rx, &ticket, STEP * 2).unwrap();
+        assert_eq!(wait_for_text(&rx, &ticket, STEP * 2).unwrap(), 3);
         worker.join().unwrap();
 
         // Stuck after starting: the caller stops it, and says it may be partial.
@@ -2604,25 +2761,113 @@ mod typing_route_tests {
     }
 
     /// The keys a compositor that reports nothing gets for `text`.
-    fn on_silent_compositor(local: &LocalEis, text: &str) -> (anyhow::Result<()>, Vec<Emitted>) {
-        let result = send_text(Request::default(), &local.tx, text, true, WAIT);
+    fn on_silent_compositor(
+        local: &LocalEis,
+        text: &str,
+        desktop: DesktopFacts,
+    ) -> (anyhow::Result<()>, Vec<Emitted>) {
+        let result = send_text(&local.tx, text, desktop, WAIT);
         let events = std::mem::take(&mut *local.log.lock().unwrap());
         (result, events)
     }
 
     #[test]
-    fn with_the_key_states_unknown_no_key_goes_out() {
+    fn a_compositor_that_reports_nothing_is_asked_directly() {
         const SHIFT: u32 = 42;
         let local = LocalEis::start(None);
+        let de = DesktopFacts {
+            x11_app_may_have_focus: true,
+            active_layout: Some(DE),
+            lock_keys: Some(LockKeys::default()),
+            window_bound: false,
+        };
+
         // The first text taps Shift, once, to see if the compositor reports it.
+        let (result, events) = on_silent_compositor(&local, "y", de);
+        result.unwrap();
+        assert_eq!(events, [tap(SHIFT), tap(Z)].concat());
+        let (result, events) = on_silent_compositor(&local, "y", de);
+        result.unwrap();
+        assert_eq!(events, tap(Z));
+
+        let caps = DesktopFacts {
+            lock_keys: Some(LockKeys {
+                caps: true,
+                ..LockKeys::default()
+            }),
+            ..de
+        };
+        let (result, events) = on_silent_compositor(&local, "z", caps);
+        result.unwrap();
+        assert_eq!(events, held(SHIFT, Y));
+
+        let (result, events) = on_silent_compositor(&local, "y", facts(true));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "foreground_unavailable: the keymap has 2 layouts and the compositor doesn't say \
+             which is active; nothing was typed"
+        );
+        assert_eq!(events, []);
+    }
+
+    #[test]
+    fn first_text_count_includes_one_time_shift_probe_and_later_calls_do_not() {
+        const SHIFT: u32 = 42;
+        let local = LocalEis::start(None);
+        let de = DesktopFacts {
+            x11_app_may_have_focus: true,
+            active_layout: Some(DE),
+            lock_keys: Some(LockKeys::default()),
+            window_bound: true,
+        };
+
+        let first = send_text_counted(Request::default(), &local.tx, "y", de, WAIT).unwrap();
+        let first_events = std::mem::take(&mut *local.log.lock().unwrap());
+        assert_eq!(first_events, [tap(SHIFT), tap(Z)].concat());
+        assert_eq!(first, 2);
+
+        let second = send_text_counted(Request::default(), &local.tx, "y", de, WAIT).unwrap();
+        let second_events = std::mem::take(&mut *local.log.lock().unwrap());
+        assert_eq!(second_events, tap(Z));
+        assert_eq!(second, 1);
+    }
+
+    #[test]
+    fn with_the_key_states_unknown_or_a_modifier_held_no_key_goes_out() {
+        const SHIFT: u32 = 42;
+        let local = LocalEis::start(None);
+        let unknown = DesktopFacts {
+            x11_app_may_have_focus: true,
+            active_layout: Some(0),
+            lock_keys: None,
+            window_bound: false,
+        };
+
+        // A held Shift would turn digits into symbols too, so nothing goes out.
         for (text, probe) in [("a", tap(SHIFT).to_vec()), ("1 2\n", vec![])] {
-            let (result, events) = on_silent_compositor(&local, text);
+            let (result, events) = on_silent_compositor(&local, text, unknown);
             assert_eq!(
                 result.unwrap_err().to_string(),
-                format!("foreground_unavailable: {KEYBOARD_UNREPORTED}; nothing was typed")
+                "foreground_unavailable: the compositor doesn't say which lock and modifier keys \
+                 are on, so keys could type something else; on KDE Plasma 6.3 to 6.5, \
+                 `cua-driver kwin-capture on` lets the driver read them; nothing was typed"
             );
             assert_eq!(events, probe);
         }
+
+        let held = DesktopFacts {
+            lock_keys: Some(LockKeys {
+                modifier_held: true,
+                ..LockKeys::default()
+            }),
+            ..unknown
+        };
+        let (result, events) = on_silent_compositor(&local, "1", held);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("foreground_unavailable: {MODIFIER_HELD}; nothing was typed")
+        );
+        assert_eq!(events, []);
     }
 
     #[test]
@@ -2632,7 +2877,7 @@ mod typing_route_tests {
             group: DE,
             ..KeyboardState::default()
         }));
-        let (result, events) = on_silent_compositor(&local, "y");
+        let (result, events) = on_silent_compositor(&local, "y", facts(true));
         result.unwrap();
         assert_eq!(events, [tap(SHIFT), tap(Z)].concat());
     }
@@ -2711,6 +2956,14 @@ mod key_plan_tests {
 
     const LEFT_SHIFT: u32 = 42;
     const RIGHT_ALT: u32 = 100;
+
+    #[test]
+    fn text_step_counts_keyboard_presses_including_modifiers() {
+        let keys = vec![key(19, &[LEFT_SHIFT]), key(4, &[]), key(12, &[])];
+        assert_eq!(TextStep::Keys(keys).presses(), 4);
+        assert_eq!(TextStep::Return.presses(), 1);
+        assert_eq!(TextStep::Utf8("abc".into()).presses(), 0);
+    }
 
     #[test]
     fn levels_are_read_from_the_keymap_not_guessed() {

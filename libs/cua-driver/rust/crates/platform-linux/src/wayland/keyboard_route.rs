@@ -5,22 +5,25 @@
 //! route that really sent the keys instead of assuming one.
 
 use super::activation::activate_window_for_input;
+use super::gate;
 #[cfg(feature = "portal-input")]
 use super::libei;
 #[cfg(feature = "portal-input")]
 use super::libei_input::{libei_hotkey, libei_press_key, libei_type_text};
 use super::text_keys::{key_to_keysym, partition_modifiers, Modifier};
-use super::{cua_compositor, text_keys, virtual_keyboard};
+use super::{text_keys, virtual_keyboard};
 use crate::input::Request;
 use crate::routes::{first_route, keyboard_routes, KeyboardRoute, Outcome};
 
 /// A route Wayland keyboard input can go out on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyboardVia {
+    /// niri's own keymap, over its IPC.
+    Niri,
     /// The wlroots virtual keyboard (`zwp_virtual_keyboard_v1`), directly or
     /// through `wtype`.
     VirtualKeyboard,
-    /// libei, through its EIS socket or the RemoteDesktop portal.
+    /// libei, through the RemoteDesktop portal or KWin's EIS.
     Libei,
     /// The nested cua-compositor's control socket.
     Compositor,
@@ -30,6 +33,7 @@ impl KeyboardVia {
     /// The route as a reply names it.
     pub fn label(self) -> &'static str {
         match self {
+            Self::Niri => "niri's keyboard",
             Self::VirtualKeyboard => "Wayland virtual-keyboard",
             Self::Libei => "libei",
             Self::Compositor => "cua-compositor",
@@ -48,14 +52,16 @@ pub(super) enum Keyboard<'a> {
 
 impl Keyboard<'_> {
     pub(super) fn send(self, req: Request<'_>, window: Option<u64>) -> anyhow::Result<KeyboardVia> {
-        if let Some(id) = window {
-            activate_window_for_input(req, id)?;
-        }
-        first_route(
-            "keyboard",
-            keyboard_routes(crate::desktop::desktop()),
-            |route| self.try_route(req, route, window),
-        )
+        gate::bound(req, window, |req| {
+            if let Some(id) = window {
+                activate_window_for_input(req, id)?;
+            }
+            first_route(
+                "keyboard",
+                keyboard_routes(crate::desktop::desktop()),
+                |route| self.try_route(req, route, window),
+            )
+        })
     }
 
     fn try_route(
@@ -64,9 +70,14 @@ impl Keyboard<'_> {
         route: KeyboardRoute,
         window: Option<u64>,
     ) -> Outcome<KeyboardVia> {
+        use KeyboardRoute::*;
         match route {
-            KeyboardRoute::CuaCompositor => cua_compositor::send_keys(req, window, self),
-            KeyboardRoute::VirtualKeyboard => {
+            Compositor(route) => route
+                .compositor()
+                .map_or(Outcome::NotApplicable, |compositor| {
+                    compositor.send_keys(req, window, self)
+                }),
+            VirtualKeyboard if req.gate.is_none() => {
                 if let Self::Chord(keys) = self {
                     let (mods, key) = match partition_modifiers(keys) {
                         Ok(chord) => chord,
@@ -78,26 +89,31 @@ impl Keyboard<'_> {
                 }
                 Outcome::NotApplicable
             }
-            KeyboardRoute::Wtype => self.wtype(req, window).into(),
+            Wtype => self.wtype(req, window).into(),
+            _ => Outcome::NotApplicable,
         }
     }
 
-    /// `wtype`, else libei. Re-confirm the target after portal readiness, which
-    /// can take long enough for focus to change.
+    /// An armed input gate only sees libei events. Re-confirm the target after
+    /// portal readiness, which can take long enough for focus to change.
     fn wtype(self, req: Request<'_>, window: Option<u64>) -> anyhow::Result<KeyboardVia> {
-        let mut cmd = std::process::Command::new("wtype");
-        match self {
-            Self::Text(text) => cmd.args(["-k", "Shift_L", "--", text]),
-            Self::Key(key) => cmd.args(["-k", "Shift_L", "-k", &key_to_keysym(key)]),
-            Self::Chord(keys) => {
-                let (mods, key) = partition_modifiers(keys)?;
-                cmd.args(wtype_hotkey_args(&mods, &key_to_keysym(&key)))
+        let result = if req.gate.is_some() {
+            Err(std::io::Error::other("KWin input goes through libei"))
+        } else {
+            let mut cmd = std::process::Command::new("wtype");
+            match self {
+                Self::Text(text) => cmd.args(["-k", "Shift_L", "--", text]),
+                Self::Key(key) => cmd.args(["-k", "Shift_L", "-k", &key_to_keysym(key)]),
+                Self::Chord(keys) => {
+                    let (mods, key) = partition_modifiers(keys)?;
+                    cmd.args(wtype_hotkey_args(&mods, &key_to_keysym(&key)))
+                }
             }
-        }
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-        let child = req.admit(|| cmd.spawn())?;
-        let result = child.and_then(|child| child.wait_with_output());
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+            let child = req.admit(|| cmd.spawn())?;
+            child.and_then(|child| child.wait_with_output())
+        };
         let error = match result {
             Ok(out) if out.status.success() => return Ok(KeyboardVia::VirtualKeyboard),
             Ok(out) => anyhow::anyhow!("wtype failed: {}", String::from_utf8_lossy(&out.stderr)),
@@ -232,6 +248,7 @@ mod tests {
     fn the_reply_only_names_a_route_that_sent_input() {
         assert_eq!(via(None), "");
         assert_eq!(via(Some(KeyboardVia::Libei)), " (via libei)");
+        assert_eq!(via(Some(KeyboardVia::Niri)), " (via niri's keyboard)");
     }
 
     /// Paced text is refused whole, as unpaced text is, so a retry can't type

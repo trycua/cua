@@ -15,6 +15,12 @@ use super::impl_::{
     unavailable_synthetic_pointer_background, unavailable_wayland_focused_input_background,
     unavailable_webkit_background, window_local_to_screen, PointerRoute,
 };
+use super::seat_input;
+use crate::wayland::agent_seat::{
+    self, Action,
+    DeliveryRoute::{Background, Foreground},
+};
+
 #[cfg(test)]
 #[test]
 fn coordinate_drag_keeps_wayland_background_refusal_ahead_of_screenshot_context() {
@@ -237,26 +243,31 @@ impl super::backend::Native {
                 return refusal;
             }
         }
+        let seat = seat_input::route(delivery);
         let gtk3_drag = !delivery.is_foreground()
             && modifiers.is_empty()
             && button_str == "left"
             && crate::input::gtk3_drag_available()
             && crate::input::targeted::synthetic_input_ignored_by(pid) == Some("GTK3");
-        if crate::wayland::is_wayland() && !modifiers.is_empty() {
-            return wayland_modified_drag_refusal();
-        }
-        if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
-            return refusal;
-        }
-        if let Some(refusal) = unavailable_webkit_background(pid, delivery) {
-            return refusal;
-        }
-        if !gtk3_drag {
-            if let Some(refusal) = unavailable_synthetic_pointer_background(pid, delivery) {
+        let native_refusal = if seat != Some(Background) {
+            if crate::wayland::is_wayland() && !modifiers.is_empty() {
+                return wayland_modified_drag_refusal();
+            }
+            if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
                 return refusal;
             }
-        }
-        let native_refusal = unavailable_wayland_focused_input_background(delivery, true);
+            if let Some(refusal) = unavailable_webkit_background(pid, delivery) {
+                return refusal;
+            }
+            if !gtk3_drag {
+                if let Some(refusal) = unavailable_synthetic_pointer_background(pid, delivery) {
+                    return refusal;
+                }
+            }
+            unavailable_wayland_focused_input_background(delivery, true)
+        } else {
+            None
+        };
 
         let desktop_frame = call.desktop_frame;
         let scale = match coordinate_scale(native_refusal, || {
@@ -292,18 +303,96 @@ impl super::backend::Native {
             }
         }
 
+        if let Some(route) = seat {
+            if button_str != "left" || !modifiers.is_empty() {
+                return seat_input::refusal(
+                    route,
+                    match route {
+                        Foreground => "foreground drag supports only an unmodified left button",
+                        Background => "isolated drag supports only an unmodified left button",
+                    },
+                );
+            }
+            if route == Foreground {
+                if let Some(refusal) = seat_input::foreground_unavailable() {
+                    return refusal;
+                }
+            }
+            let owner = call.named_cursor().map(str::to_owned);
+            let on_screen = |x: f64, y: f64| {
+                crate::wayland::window_local_to_output(xid, x.round() as i32, y.round() as i32)
+                    .map(|aimed| (f64::from(aimed.point.0), f64::from(aimed.point.1)))
+            };
+            let points = on_screen(from_x, from_y)
+                .and_then(|from| on_screen(to_x, to_y).map(|to| (from, to)));
+            let (from, to) = match points {
+                Ok(points) => points,
+                Err(error) => return input_error_result(error),
+            };
+            let drag = Action::Drag {
+                from: (from_x, from_y),
+                to: (to_x, to_y),
+                duration_ms,
+            };
+            let (started, acknowledged) = tokio::sync::oneshot::channel();
+            let (_cancellation, mut dispatch) =
+                match seat_input::spawn(&call, route, move |cancel| {
+                    agent_seat::execute(
+                        owner,
+                        (pid, xid),
+                        drag.into(),
+                        route,
+                        Some(started),
+                        cancel,
+                    )
+                }) {
+                    Ok(dispatch) => dispatch,
+                    Err(refusal) => return refusal,
+                };
+            // Do not animate a drag that was refused. The compositor starts
+            // the overlay clock only after accepting and pressing the button.
+            let acknowledged = acknowledged.await.is_ok();
+            let result = if acknowledged {
+                overlay_snap_to_for(&cursor_id, from.0, from.1, None);
+                tokio::select! {
+                    result = &mut dispatch => result,
+                    () = track_overlay_drag_for(cursor_id.clone(), from, to, duration_ms, steps) => {
+                        dispatch.await
+                    }
+                }
+            } else {
+                dispatch.await
+            };
+            return seat_input::finished(route, result, acknowledged);
+        }
+
         crate::overlay::send_command_for(
             cursor_id.clone(),
             cursor_overlay::OverlayCommand::PinAbove(xid),
         );
-        let wayland_points = crate::wayland::is_wayland().then(|| {
-            let output = |x: f64, y: f64| {
-                crate::wayland::window_local_to_output(xid, x.round() as i32, y.round() as i32)
-            };
-            (output(from_x, from_y), output(to_x, to_y))
-        });
+        let wayland_points = match crate::wayland::is_wayland()
+            .then(|| {
+                crate::wayland::window_local_to_output(
+                    xid,
+                    from_x.round() as i32,
+                    from_y.round() as i32,
+                )
+                .and_then(|from| {
+                    crate::wayland::window_local_to_output(
+                        xid,
+                        to_x.round() as i32,
+                        to_y.round() as i32,
+                    )
+                    .map(|to| (from, to))
+                })
+            })
+            .transpose()
+        {
+            Ok(points) => points,
+            Err(error) => return input_error_result(error),
+        };
         let screen_from = if let Some((from, _)) = wayland_points {
-            Some((f64::from(from.0), f64::from(from.1)))
+            Some((from.point.0 as f64, from.point.1 as f64))
         } else {
             cua_driver_core::desktop_state::spawn_blocking(move || {
                 window_local_to_screen(xid, from_x, from_y)
@@ -329,9 +418,15 @@ impl super::backend::Native {
         // Native Wayland: emit press + interpolated motion + release as one
         // virtual-pointer (wlroots) or libei (GNOME/KDE) sequence, output-relative
         // coords. Returns early so we don't fall into the X11 XSendEvent loop below.
-        if let Some((from_output, to_output)) = wayland_points {
+        if crate::wayland::is_wayland() {
             let steps_u32 = steps as u32;
             let inject = crate::wayland::is_inject_mode();
+            let (from_aimed, to_aimed) = wayland_points.unwrap_or_else(|| {
+                (
+                    (from_x.round() as i32, from_y.round() as i32).into(),
+                    (to_x.round() as i32, to_y.round() as i32).into(),
+                )
+            });
             let drag_result = spawn_blocking_bounded(
                 "drag",
                 foreground_budget(steps) + std::time::Duration::from_millis(duration_ms),
@@ -346,7 +441,6 @@ impl super::backend::Native {
                             button,
                         );
                     }
-                    crate::wayland::ensure_window_placed(xid)?;
                     crate::interaction::with_target_foreground(
                         req,
                         pid,
@@ -356,8 +450,8 @@ impl super::backend::Native {
                             crate::wayland::drag(
                                 req,
                                 xid,
-                                from_output,
-                                to_output,
+                                from_aimed,
+                                to_aimed,
                                 steps_u32,
                                 duration_ms,
                                 button,
@@ -367,7 +461,7 @@ impl super::backend::Native {
                 },
             );
             let ((from_output_x, from_output_y), (to_output_x, to_output_y)) =
-                (from_output, to_output);
+                (from_aimed.point, to_aimed.point);
             let visual_drag = track_overlay_drag_for(
                 cursor_id.clone(),
                 (f64::from(from_output_x), f64::from(from_output_y)),

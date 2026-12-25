@@ -487,17 +487,25 @@ impl super::backend::Native {
                     s
                 })
             }
-            Ok(Err(e)) => crate::security_prompt::tool_result(&e)
-                .or_else(|| super::key_focus_unconfirmed_error(&e))
-                .or_else(|| {
-                    window_id.and_then(|wid| {
-                        super::element_disabled_error(pid, wid, &e, delivery_mode.is_foreground())
-                    })
-                })
-                .unwrap_or_else(|| ToolResult::error(format!("type_text failed: {e}"))),
+            Ok(Err(e)) => delivery_failed(pid, window_id, delivery_mode.is_foreground(), e),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }
+}
+
+fn delivery_failed(
+    pid: i32,
+    window_id: Option<u32>,
+    foreground: bool,
+    error: anyhow::Error,
+) -> ToolResult {
+    crate::security_prompt::tool_result(&error)
+        .or_else(|| crate::input::skylight::foreground_target_tool_result(&error))
+        .or_else(|| super::key_focus_unconfirmed_error(&error))
+        .or_else(|| {
+            window_id.and_then(|wid| super::element_disabled_error(pid, wid, &error, foreground))
+        })
+        .unwrap_or_else(|| ToolResult::error(format!("type_text failed: {error}")))
 }
 
 // ── Blocking implementation ───────────────────────────────────────────────────
@@ -3737,6 +3745,64 @@ mod tests {
             assert!(key_forwarder_delivery_error(Some(forwarder), true, Some(7)).is_none());
         }
         assert!(key_forwarder_delivery_error(None, false, None).is_none());
+    }
+
+    #[test]
+    fn foreground_hid_type_text_maps_dead_and_mismatched_windows_to_structured_refusals() {
+        let pid = std::process::id() as libc::pid_t;
+        let start = std::time::Instant::now();
+        let err = crate::input::skylight::with_foreground_hid_activation_prepared(
+            pid,
+            0,
+            || panic!("must not prepare typing on a closed window"),
+            || panic!("must not dispatch typing to a closed window"),
+        )
+        .unwrap_err();
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "dead window must fail fast without waiting for focus settle"
+        );
+        let failure = delivery_failed(pid, Some(0), true, err);
+        assert_eq!(failure.is_error, Some(true));
+        let structured = failure.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], "window_not_found");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["dispatched"], false);
+        assert_eq!(structured["pid"], pid);
+        assert_eq!(structured["window_id"], 0);
+        assert_eq!(
+            structured["message"],
+            "window_id 0 is closed, stale, or unknown"
+        );
+
+        let mismatch = delivery_failed(
+            42,
+            Some(122),
+            true,
+            crate::input::skylight::check_window_owner_from(
+                42,
+                122,
+                crate::windows::WindowOwner::ForeignPid {
+                    owner_pid: 99,
+                    owner_app_name: "Browser".into(),
+                },
+            )
+            .unwrap_err()
+            .into(),
+        );
+        assert_eq!(mismatch.is_error, Some(true));
+        let mismatch_structured = mismatch.structured_content.expect("structured refusal");
+        assert_eq!(mismatch_structured["code"], "window_pid_mismatch");
+        assert_eq!(mismatch_structured["effect"], "refused");
+        assert_eq!(mismatch_structured["dispatched"], false);
+        assert_eq!(mismatch_structured["pid"], 42);
+        assert_eq!(mismatch_structured["window_id"], 122);
+        assert_eq!(mismatch_structured["owner_pid"], 99);
+        assert_eq!(mismatch_structured["owner_app_name"], "Browser");
+
+        let other = delivery_failed(42, Some(7), true, anyhow::anyhow!("window never focused"));
+        assert_eq!(other.is_error, Some(true));
+        assert!(other.structured_content.is_none());
     }
 
     fn reads_until_settled(

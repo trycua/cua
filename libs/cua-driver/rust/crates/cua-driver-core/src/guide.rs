@@ -478,6 +478,21 @@ mod tests {
     }
 
     #[test]
+    fn drag_topic_mentions_drag_and_cdp_mouse_events_on_every_platform() {
+        for platform in Platform::ALL {
+            let guide = guide_for("drag", platform).unwrap();
+            assert!(
+                guide.text.contains("`drag`"),
+                "drag guide missing `drag` on {platform:?}"
+            );
+            assert!(
+                guide.text.contains("Input.dispatchMouseEvent"),
+                "drag guide missing Input.dispatchMouseEvent on {platform:?}"
+            );
+        }
+    }
+
+    #[test]
     fn topics_return_the_guidance_an_agent_needs() {
         let overview = guide_for("overview", Platform::Linux).unwrap().text;
         assert!(overview.contains("## Efficient loop"));

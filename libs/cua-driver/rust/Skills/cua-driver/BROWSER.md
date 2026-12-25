@@ -85,7 +85,7 @@ browser_cdp '{"session":"run-1","target_id":"bt-1","tab_id":"tab-1","method":"Ru
 
 ### Drag within a page
 
-Use the same tab and viewport CSS coordinates throughout. Send `Input.dispatchMouseEvent` with `type: "mousePressed"`, `button: "left"`, and `buttons: 1` at the source, `mouseMoved` with `buttons: 1` along the path, then `mouseReleased` with `button: "left"` and `buttons: 0` at the destination. Read the page to confirm the drop; if a step fails, check the tab before retrying. Tab commands stop at the viewport.
+Inside a web page, use CDP pointer events rather than desktop `drag`, keeping the same tab and viewport CSS coordinates throughout. Send `Input.dispatchMouseEvent` with `type: "mousePressed"`, `button: "left"`, and `buttons: 1` at the source, `mouseMoved` with `buttons: 1` along the path, then `mouseReleased` with `button: "left"` and `buttons: 0` at the destination. Read the page to confirm the drop; if a step fails, check the tab before retrying. Tab commands stop at the viewport; for a drop into another window, check the native `drag` tool's platform limits and verify the destination.
 
 ### Electron apps
 

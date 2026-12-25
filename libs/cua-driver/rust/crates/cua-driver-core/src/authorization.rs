@@ -21,6 +21,23 @@ pub const RISK_METADATA_VERSION: &str = "1";
 
 static LAUNCH_GRANTS: OnceLock<BTreeSet<String>> = OnceLock::new();
 
+/// Validate and canonicalize one trusted launch grant flag value.
+pub fn normalize_launch_grant(grant: &str) -> Result<&'static str, String> {
+    match grant.trim() {
+        "existing-profile" | "existing_profile" => Ok("existing_profile"),
+        "" => Err("launch grant cannot be empty".to_owned()),
+        other => Err(format!("unknown launch grant '{other}'")),
+    }
+}
+
+/// Format a canonical launch grant name as its CLI `--grant` value.
+pub fn launch_grant_cli_name(grant: &str) -> &str {
+    match grant {
+        "existing_profile" => "existing-profile",
+        other => other,
+    }
+}
+
 /// Install immutable launcher grants before the action runtime is created.
 ///
 /// These grants are process-local trusted configuration. They are never read
@@ -28,13 +45,7 @@ static LAUNCH_GRANTS: OnceLock<BTreeSet<String>> = OnceLock::new();
 pub fn configure_launch_grants(grants: &[String]) -> Result<(), String> {
     let mut normalized = BTreeSet::new();
     for grant in grants {
-        match grant.trim() {
-            "existing-profile" | "existing_profile" => {
-                normalized.insert("existing_profile".to_owned());
-            }
-            "" => return Err("launch grant cannot be empty".to_owned()),
-            other => return Err(format!("unknown launch grant '{other}'")),
-        }
+        normalized.insert(normalize_launch_grant(grant)?.to_owned());
     }
     LAUNCH_GRANTS
         .set(normalized)
@@ -45,6 +56,29 @@ pub fn launch_grant_enabled(grant: &str) -> bool {
     LAUNCH_GRANTS
         .get()
         .is_some_and(|grants| grants.contains(grant))
+}
+
+/// Canonical names of every immutable launch grant active in this process.
+pub fn active_launch_grants() -> Vec<String> {
+    LAUNCH_GRANTS
+        .get()
+        .map(|grants| grants.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Extract canonical active launch grants from an `authorization_status` JSON
+/// payload. Returns `None` when the field is absent or malformed (for example,
+/// from an older daemon) so callers can fail closed.
+pub fn launch_grants_from_status(status: &Value) -> Option<BTreeSet<String>> {
+    let entries = status.get("launch_grants")?.as_array()?;
+    let mut grants = BTreeSet::new();
+    for entry in entries {
+        let raw = entry.as_str()?;
+        if let Ok(canonical) = normalize_launch_grant(raw) {
+            grants.insert(canonical.to_owned());
+        }
+    }
+    Some(grants)
 }
 
 /// Reviewed risk attached to a typed tool operation. `Unclassified` is a
@@ -1256,6 +1290,7 @@ pub fn status_json_with_provider(authorization_host: Option<&'static str>) -> se
         "enforcement_adapters": enforcement_adapter_inventory_json(),
         "authorization_host": authorization_host,
         "authorization_host_assurance": authorization_host_assurance,
+        "launch_grants": active_launch_grants(),
         "capability_manifest_configured": crate::session_manifest::capability_manifest_configured(),
         "capability_manifest_approved_at_startup": crate::session_manifest::capability_manifest_approved(),
         "capability_manifest_valid": capability_manifest.is_ok(),
@@ -1928,5 +1963,16 @@ mod tests {
             status["daemon_authorization_ceiling"]["allowed_modes"],
             serde_json::json!(["standard"])
         );
+        assert_eq!(status["launch_grants"], serde_json::json!([]));
+        assert_eq!(
+            launch_grants_from_status(&serde_json::json!({"launch_grants": ["existing-profile"]})),
+            Some(BTreeSet::from(["existing_profile".to_owned()]))
+        );
+        assert_eq!(launch_grants_from_status(&serde_json::json!({})), None);
+        assert_eq!(
+            normalize_launch_grant("existing-profile"),
+            Ok("existing_profile")
+        );
+        assert!(normalize_launch_grant("unknown").is_err());
     }
 }

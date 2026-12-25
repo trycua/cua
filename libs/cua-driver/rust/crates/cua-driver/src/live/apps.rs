@@ -48,7 +48,7 @@ pub(super) type Entry = (Option<i64>, u64, String);
 pub(super) struct App {
     pub name: String,
     // Every window is on another macOS Space.
-    other_space: bool,
+    pub(super) other_space: bool,
     pub windows: Vec<Entry>,
     // The frontmost window's stacking rank and title.
     pub front: (i64, String),
@@ -187,7 +187,10 @@ impl Live {
         (usable && self.driver.target.verify().is_ok()).then_some(self.driver.target.pid)
     }
 
-    async fn list(&self, browser: Option<&browser::Access>) -> Result<String> {
+    /// Apps with usable windows on screen plus, on platforms with Spaces, apps
+    /// whose windows live only on another Space. Shared by `apps` and `browser`
+    /// so `browser` never rejects a window `apps` just advertised.
+    pub(super) async fn listed(&self) -> Result<BTreeMap<u32, App>> {
         let mut apps = self.visible().await?;
         if os::SPACES {
             let reply = invoke(&self.driver, "list_windows", json!({})).await?;
@@ -196,6 +199,11 @@ impl Live {
                 apps.entry(pid).or_insert(app);
             }
         }
+        Ok(apps)
+    }
+
+    async fn list(&self, browser: Option<&browser::Access>) -> Result<String> {
+        let apps = self.listed().await?;
         let mut rows: Vec<_> = apps.iter().collect();
         rows.sort_by(|a, b| b.1.front.0.cmp(&a.1.front.0).then(a.0.cmp(b.0)));
         let mut visible = Vec::new();

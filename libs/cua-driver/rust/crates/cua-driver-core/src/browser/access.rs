@@ -99,13 +99,22 @@ impl Access {
 }
 
 // The full registry can suggest launching an isolated copy of an Electron
-// app. The packed tool only attaches to the window the actor selected.
+// app. The packed tool only attaches to the window the actor selected, and
+// skips a redundant `browser_prepare` call when the runtime already reported
+// that existing-profile attachment is gated off.
 pub fn needs_profile_setup(data: &Value) -> bool {
     let refusal = &data["refusal"];
     matches!(
         refusal["code"].as_str(),
         Some("browser_requires_setup" | "browser_consent_required")
-    ) && refusal["detail"]["reason"] != "embedded_application_endpoint_closed"
+    ) && !matches!(
+        refusal["detail"]["reason"].as_str(),
+        Some(
+            "embedded_application_endpoint_closed"
+                | "launch_grant_required"
+                | "existing_profile_not_authorized"
+        )
+    )
 }
 
 // Full-registry refusals may recommend tools and arguments that the packed
@@ -118,8 +127,21 @@ pub fn packed_advice(refusal: &Value) -> Option<String> {
              to restart the app with --remote-debugging-port=0 before retrying."
         }
         Some("launch_grant_required") if detail["launch_grant"] == "existing-profile" => {
-            "Use apps to select this browser and control it with computer. To allow profile \
-             attachment, the host must restart the driver with --grant existing-profile."
+            return Some(match detail["settings_page"].as_str() {
+                Some(page) => format!(
+                    "Use apps to select this browser and control it with computer. To allow \
+                     profile attachment, the host must restart the driver with \
+                     --grant existing-profile and the user must turn remote debugging on at {page}."
+                ),
+                None => "Use apps to select this browser and control it with computer. To allow \
+                         profile attachment, the host must restart the driver with \
+                         --grant existing-profile."
+                    .to_owned(),
+            });
+        }
+        Some("existing_profile_not_authorized") => {
+            "This browser profile is not authorized by the current host policy or capability \
+             manifest. Use apps to select this browser and control it with computer."
         }
         Some("remote_debugging_off") => {
             let page = detail["settings_page"].as_str()?;
@@ -233,6 +255,34 @@ resources:
             "browser_consent_required",
             ""
         )));
+        assert!(!needs_profile_setup(&refusal(
+            "browser_consent_required",
+            "launch_grant_required"
+        )));
+        assert!(!needs_profile_setup(&refusal(
+            "browser_consent_required",
+            "existing_profile_not_authorized"
+        )));
+        let missing_grant = json!({"detail":{
+            "reason":"launch_grant_required",
+            "launch_grant":"existing-profile",
+            "settings_page":"chrome://inspect/#remote-debugging"
+        }});
+        let advice = packed_advice(&missing_grant).unwrap();
+        assert!(advice.contains("--grant existing-profile"), "{advice}");
+        assert!(
+            advice.contains("chrome://inspect/#remote-debugging"),
+            "{advice}"
+        );
+        assert!(advice.contains("computer"), "{advice}");
+        assert!(!advice.contains("browser_prepare"), "{advice}");
+        let denied = refusal(
+            "browser_consent_required",
+            "existing_profile_not_authorized",
+        );
+        assert!(packed_advice(&denied["refusal"])
+            .unwrap()
+            .contains("computer"));
     }
 
     #[test]

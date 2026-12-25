@@ -33,6 +33,8 @@ type MockPage = (&'static str, &'static str, Option<(i64, Rect)>);
 
 struct Browser {
     pages: Vec<MockPage>,
+    /// Optional `document.visibilityState === 'visible'` answers keyed by target id.
+    visible: std::collections::HashMap<&'static str, bool>,
     /// Like Electron, answers no window queries.
     embedded: bool,
     url: String,
@@ -100,6 +102,13 @@ fn answer(browser: &Mutex<Browser>, method: &str, session: Option<&str>, p: &Val
                 .with_events(vec![event("Page.javascriptDialogClosed", json!({}))])
         }
         "Runtime.evaluate" => match p["expression"].as_str().unwrap() {
+            "document.visibilityState === 'visible'" => {
+                let target = session.and_then(|s| s.strip_prefix("s-"));
+                match target.and_then(|id| b.visible.get(id).copied()) {
+                    Some(visible) => MockReply::ok(json!({"result":{"value":visible}})),
+                    None => MockReply::ok(json!({"result":{"value":"unknown"}})),
+                }
+            }
             "location.href = '/next'" => {
                 MockReply::err(-32000, "Inspected target navigated or closed").with_events(vec![
                     event("Page.frameNavigated", json!({"frame":{"id":"next"}})),
@@ -139,7 +148,9 @@ fn answer(browser: &Mutex<Browser>, method: &str, session: Option<&str>, p: &Val
             b.url = p["url"].as_str().unwrap().into();
             MockReply::ok(json!({"frameId":"f"}))
         }
-        "Target.setAutoAttach" | "Page.enable" | "Input.insertText" => MockReply::ok(json!({})),
+        "Target.setAutoAttach" | "Target.detachFromTarget" | "Page.enable" | "Input.insertText" => {
+            MockReply::ok(json!({}))
+        }
         _ => MockReply::method_not_found(method),
     }
 }
@@ -278,6 +289,7 @@ async fn fixture(identity: &'static str, set: impl FnOnce(&mut Os, &mut Host)) -
     });
     let browser = Arc::new(Mutex::new(Browser {
         pages: vec![("a", "Alpha", Some((1, AT))), ("b", "Beta", Some((1, AT)))],
+        visible: std::collections::HashMap::new(),
         embedded: identity == "electron",
         url: "https://a.test/inbox?token=secret".into(),
         pdf: false,
@@ -996,11 +1008,9 @@ struct Bounded {
 
 impl Bounded {
     fn new(f: &Fixture) -> Self {
-        use crate::authorization::PermissionMode::Bounded;
-        use crate::session_authorization::{SessionAuthorizationRegistry, SessionModeCeiling};
-        use std::time::Duration;
-        let file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
-        let manifest = r#"
+        Self::with_manifest(
+            f,
+            r#"
 version: 3
 expires_after: 1h
 idle_timeout: 5m
@@ -1010,7 +1020,15 @@ resources:
     origins: ["https://a.test"]
 allow:
   tools: [get_browser_state, browser_prepare, browser_cdp]
-"#;
+"#,
+        )
+    }
+
+    fn with_manifest(f: &Fixture, manifest: &str) -> Self {
+        use crate::authorization::PermissionMode::Bounded;
+        use crate::session_authorization::{SessionAuthorizationRegistry, SessionModeCeiling};
+        use std::time::Duration;
+        let file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
         std::fs::write(file.path(), manifest).unwrap();
         let manifest = crate::session_manifest::load_manifest(file.path()).unwrap();
         let (hour, idle) = (Duration::from_secs(3600), Duration::from_secs(300));
@@ -1099,4 +1117,215 @@ async fn a_tab_that_left_its_origins_while_a_command_waited_is_refused() {
     let (refused, ()) = tokio::join!(bounded.call("browser_cdp", read.clone()), navigate);
     assert_eq!(refused["refusal"]["code"], "browser_origin_outside_scope");
     assert_eq!(f.calls("Accessibility.getFullAXTree"), 0);
+}
+
+#[tokio::test]
+async fn malformed_existing_profile_arguments_return_invalid_arguments() {
+    let f = fixture(CHROME, |_, _| {}).await;
+    let existing = json!({"kind":"existing_profile"});
+    for request in [
+        json!({"pid":PID, "strategy":existing}),
+        json!({"window_id":7, "strategy":existing}),
+        json!({"pid":PID, "window_id":"7", "strategy":existing}),
+        json!({"pid":PID, "window_id":7, "allow_launch":true, "strategy":existing}),
+        json!({"pid":PID, "window_id":7, "profile":{"mode":"isolated_new"}, "strategy":existing}),
+        json!({"pid":PID, "window_id":7, "strategy":"existing_profile"}),
+        json!({"pid":PID, "window_id":7, "strategy":{"kind":"existing_profile", "extra":1}}),
+    ] {
+        let mut args = json!({"session": session("bad-existing")});
+        args.as_object_mut()
+            .unwrap()
+            .extend(request.as_object().unwrap().clone());
+        let raw = BrowserPrepareTool::new(f.engine.clone()).invoke(args).await;
+        assert_eq!(raw.is_error, Some(true), "{request}");
+        let reply = data(&raw);
+        assert_eq!(reply["code"], "invalid_arguments", "{request}: {reply}");
+        assert!(reply["refusal"].is_null(), "{request}: {reply}");
+    }
+    assert_eq!(f.server.accepted_connections(), 0);
+}
+
+#[tokio::test]
+async fn not_attached_without_grant_is_gate_aware_and_omits_existing_profile_next_call() {
+    let f = fixture("Microsoft Edge com.microsoft.edgemac", |_, _| {}).await;
+    let engine = BrowserEngine::new(f.os.clone());
+    let run = session("no-grant");
+    let refused = data(
+        &GetBrowserStateTool::new(engine)
+            .invoke(json!({"pid":PID, "window_id":7, "session":run}))
+            .await,
+    );
+    let refusal = &refused["refusal"];
+    assert_eq!(refusal["code"], "browser_consent_required", "{refused}");
+    let detail = &refusal["detail"];
+    assert_eq!(detail["reason"], "launch_grant_required", "{refused}");
+    assert_eq!(detail["launch_grant"], "existing-profile");
+    assert_eq!(detail["settings_page"], "edge://inspect/#remote-debugging");
+    assert!(
+        detail.get("next_call").is_none(),
+        "must not tell agents next_call: existing_profile without grant: {detail}"
+    );
+    let message = refusal["message"].as_str().unwrap();
+    for expected in [
+        "--grant existing-profile",
+        "embedding authorization host",
+        "edge://inspect/#remote-debugging",
+        "isolated_new",
+        "computer",
+    ] {
+        assert!(message.contains(expected), "{expected} missing: {message}");
+    }
+    let alternatives = detail["alternatives"].as_array().unwrap();
+    assert_eq!(alternatives.len(), 2);
+    assert_eq!(
+        alternatives[0]["arguments"]["profile"]["mode"],
+        "isolated_new"
+    );
+    assert_eq!(alternatives[1]["tool"], "get_window_state");
+    assert_eq!(f.server.accepted_connections(), 0);
+}
+
+#[tokio::test]
+async fn not_attached_outside_bounded_manifest_omits_existing_profile_next_call() {
+    let f = fixture(CHROME, |os, _| {
+        os.windows.lock().unwrap().push(NativeWindow {
+            id: 8,
+            title: "Other - Browser".into(),
+            bounds: AT,
+        });
+    })
+    .await;
+    // Allow observing window 8 via desktop.windows while limiting existing_profiles to window 7.
+    let bounded = Bounded::with_manifest(
+        &f,
+        r#"
+version: 3
+expires_after: 1h
+idle_timeout: 5m
+resources:
+  desktop:
+    windows: [{pid: 41, window_id: 8}]
+  browser:
+    existing_profiles: [{pid: 41, window_id: 7}]
+allow:
+  tools: [get_browser_state, browser_prepare]
+"#,
+    );
+    let refused = bounded
+        .call("get_browser_state", json!({"pid":PID, "window_id":8}))
+        .await;
+    let detail = &refused["refusal"]["detail"];
+    assert_eq!(
+        refused["refusal"]["code"], "browser_consent_required",
+        "{refused}"
+    );
+    assert_eq!(
+        detail["reason"], "existing_profile_not_authorized",
+        "{refused}"
+    );
+    assert!(detail.get("next_call").is_none(), "{detail}");
+}
+
+#[tokio::test]
+async fn same_bounds_windows_bind_by_visible_tab_instead_of_background_tab() {
+    let f = fixture(CHROME, |os, _| {
+        os.windows.lock().unwrap()[0].title = "Inbox - Google Chrome".into();
+        let mut browser = os.browser.lock().unwrap();
+        browser.pages = vec![
+            ("a1", "Inbox", Some((1, AT))),
+            ("a2", "Notes", Some((1, AT))),
+            ("b1", "Inbox", Some((2, AT))),
+            ("b2", "Docs", Some((2, AT))),
+        ];
+        browser.visible.insert("a1", true);
+        browser.visible.insert("a2", false);
+        browser.visible.insert("b1", false);
+        browser.visible.insert("b2", true);
+    })
+    .await;
+    let run = session("same-bounds");
+    assert_eq!(f.attach(&run).await["status"], "ok");
+    let state = f.state(&run).await;
+    assert_eq!(state["status"], "ok", "{state}");
+    let titles: Vec<_> = state["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tab| tab["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, ["Inbox", "Notes"]);
+    assert_eq!(state["tabs"][0]["active"], true);
+    assert_eq!(state["tabs"][1]["active"], false);
+    // Only the two title-matching tabs needed probing, and both detached cleanly.
+    assert_eq!(f.calls("Target.attachToTarget"), 2);
+    assert_eq!(f.calls("Target.detachFromTarget"), 2);
+}
+
+#[tokio::test]
+async fn duplicate_tab_titles_in_one_window_resolve_active_tab_by_visibility() {
+    let f = fixture(CHROME, |os, _| {
+        os.windows.lock().unwrap()[0].title = "Inbox - Google Chrome".into();
+        let mut browser = os.browser.lock().unwrap();
+        browser.pages = vec![
+            ("a1", "Inbox", Some((1, AT))),
+            ("a2", "Inbox", Some((1, AT))),
+        ];
+        browser.visible.insert("a1", false);
+        browser.visible.insert("a2", true);
+    })
+    .await;
+    let run = session("dup-title");
+    assert_eq!(f.attach(&run).await["status"], "ok");
+    let state = f.state(&run).await;
+    assert_eq!(state["status"], "ok", "{state}");
+    assert_eq!(state["tabs"][0]["active"], false);
+    assert_eq!(state["tabs"][1]["active"], true);
+    assert_eq!(f.calls("Target.attachToTarget"), 2);
+    assert_eq!(f.calls("Target.detachFromTarget"), 2);
+}
+
+#[tokio::test]
+async fn bounded_manifest_skips_visibility_probing_on_same_bounds_windows() {
+    let f = fixture(CHROME, |os, _| {
+        os.windows.lock().unwrap()[0].title = "Inbox - Google Chrome".into();
+        let mut browser = os.browser.lock().unwrap();
+        browser.pages = vec![
+            ("a1", "Inbox", Some((1, AT))),
+            ("a2", "Notes", Some((1, AT))),
+            ("b1", "Inbox", Some((2, AT))),
+            ("b2", "Docs", Some((2, AT))),
+        ];
+        browser.visible.insert("a1", true);
+        browser.visible.insert("a2", false);
+        browser.visible.insert("b1", false);
+        browser.visible.insert("b2", true);
+    })
+    .await;
+    let bounded = Bounded::new(&f);
+    let attached = bounded.prepare(7).await;
+    assert_eq!(attached["status"], "ok", "{attached}");
+
+    let state = bounded
+        .call("get_browser_state", json!({"pid":PID, "window_id":7}))
+        .await;
+    assert_eq!(
+        state["refusal"]["code"], "browser_binding_ambiguous",
+        "{state}"
+    );
+    assert_eq!(f.calls("Target.attachToTarget"), 0);
+    assert_eq!(f.calls("Runtime.evaluate"), 0);
+
+    // Duplicate tab titles in a single window also skip visibility probing and leave active null.
+    f.browser.lock().unwrap().pages = vec![
+        ("a1", "Inbox", Some((1, AT))),
+        ("a2", "Inbox", Some((1, AT))),
+    ];
+    let state = bounded
+        .call("get_browser_state", json!({"pid":PID, "window_id":7}))
+        .await;
+    assert_eq!(state["status"], "ok", "{state}");
+    assert!(state["tabs"][0]["active"].is_null(), "{state}");
+    assert!(state["tabs"][1]["active"].is_null(), "{state}");
+    assert_eq!(f.calls("Target.attachToTarget"), 0);
+    assert_eq!(f.calls("Runtime.evaluate"), 0);
 }

@@ -961,6 +961,19 @@ fn browser_consent_required(c: &Ctx) -> RecoveryHint {
         )
         .call(c.attach_browser());
     }
+    if matches!(
+        reason,
+        Some("launch_grant_required" | "existing_profile_not_authorized")
+    ) {
+        let message = if reason == Some("launch_grant_required") {
+            "Existing-profile attachment needs --grant existing-profile. Restart the driver with \
+             that grant, launch an isolated browser, or read the page with get_window_state."
+        } else {
+            "Existing-profile attachment is not authorized for this window. Launch an isolated \
+             browser or read the page with get_window_state instead."
+        };
+        return RecoveryHint::new(message).call(c.read_window());
+    }
     if c.tool == "browser_prepare" {
         return RecoveryHint::new(
             "Attaching to this browser needs authorization from the user or the host. Retrying will not \

@@ -477,6 +477,17 @@ impl PointInvokeOutcome {
 }
 
 pub(crate) fn try_invoke_in_window_at_point(hwnd: isize, sx: i32, sy: i32) -> PointInvokeOutcome {
+    if hwnd == 0 {
+        return PointInvokeOutcome::Unavailable;
+    }
+    // Skip before taking the UIA gate or starting COM: walking a higher-integrity
+    // window's tree can crash uiautomationcore.dll (#3656). Return `Miss` (not
+    // `Unavailable`) so `tools::click` does not claim the effect is unknown and
+    // falls through to PostMessage, which refuses a confirmed higher level.
+    if let Some(refusal) = crate::input::uia_walk_blocked_by_uipi(hwnd as u64) {
+        tracing::debug!(target: "click", "skipping UIA hit-test invoke: {refusal}");
+        return PointInvokeOutcome::Miss;
+    }
     PointInvokeOutcome::from_worker(run_uia_with_deadline_cancelable(
         "window hit-test invoke",
         SUBTREE_OP_TIMEOUT,
@@ -670,6 +681,15 @@ fn try_invoke_in_window_at_point_unbounded(
 /// This helper keeps that routing narrow by requiring an advertised
 /// AcceleratorKey match before invoking anything.
 pub fn try_invoke_accelerator_in_window(hwnd: isize, combo: &str) -> anyhow::Result<(bool, usize)> {
+    if hwnd == 0 {
+        bail!("invalid target hwnd 0");
+    }
+    // Refuse before taking the UIA gate or starting COM: walking a higher-integrity
+    // window's tree can crash uiautomationcore.dll (#3656). Returning the
+    // refusal as an error avoids falsely reporting an empty scan or unknown effect.
+    if let Some(refusal) = crate::input::uia_walk_blocked_by_uipi(hwnd as u64) {
+        bail!("{refusal}");
+    }
     let combo = combo.to_owned();
     run_uia_with_deadline_cancelable(
         "accelerator invoke",

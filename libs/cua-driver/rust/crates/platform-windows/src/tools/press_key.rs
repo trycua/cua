@@ -36,6 +36,18 @@ fn xaml_background_unavailable(hwnd: u64, keys: &str, cause: &str) -> ToolResult
     )
 }
 
+/// Explicit UIPI refusal when a background XAML accelerator cannot walk or
+/// reach a higher-integrity target. Unlike [`xaml_background_unavailable`],
+/// this omits the `foreground` escalation because UIPI blocks `SendInput` too.
+fn xaml_uipi_blocked(hwnd: u64, refusal: String) -> ToolResult {
+    ToolResult::error(refusal).with_structured(json!({
+        "code": "background_uipi_blocked",
+        "effect": "refused",
+        "window_id": hwnd,
+        "event_kind": crate::input::delivery::EventKind::KeyCombo.name(),
+    }))
+}
+
 /// Pixel-focused background chords cannot update `GetKeyState` and cannot be
 /// safely routed as window-level shortcuts. This does not depend on
 /// `has_chromium_descendant`. Unmodified pixel-focused keystrokes still flow to
@@ -230,11 +242,18 @@ impl super::backend::Native {
                          action may sit behind a closed menu"
                     ),
                 ),
-                Ok(Err(e)) => xaml_background_unavailable(
-                    hwnd,
-                    &key_display_for_result,
-                    &format!("the UIA accelerator route failed: {e}"),
-                ),
+                Ok(Err(e)) => {
+                    let message = e.to_string();
+                    if message.starts_with(crate::input::UIA_UIPI_BLOCKED) {
+                        xaml_uipi_blocked(hwnd, message)
+                    } else {
+                        xaml_background_unavailable(
+                            hwnd,
+                            &key_display_for_result,
+                            &format!("the UIA accelerator route failed: {message}"),
+                        )
+                    }
+                }
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }
@@ -524,6 +543,22 @@ mod tests {
         assert_eq!(structured["event_kind"], "key_combo");
         assert_eq!(structured["escalation"]["recommended"], "foreground");
         assert_eq!(structured["cause"], "no element matches");
+    }
+
+    #[test]
+    fn xaml_uipi_refusal_reports_refused_without_foreground_escalation() {
+        let refusal = format!(
+            "{}: window 0x10 (pid 42) blocked",
+            crate::input::UIA_UIPI_BLOCKED
+        );
+        let result = super::xaml_uipi_blocked(0x10, refusal);
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], "background_uipi_blocked");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["window_id"], 0x10);
+        assert_eq!(structured["event_kind"], "key_combo");
+        assert!(structured.get("escalation").is_none());
     }
 
     #[test]

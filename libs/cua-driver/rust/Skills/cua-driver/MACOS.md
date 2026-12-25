@@ -183,6 +183,9 @@ When a cua-driver call surprises you, diagnose cua-driver first:
   (`no change since …; focused element is …` names the focused row on macOS)
   and `tree_format:"elements"` for structured rows. `full_output:true` restores
   the old payload (both forms, `_note`, `background_input`, 2 000 nodes).
+  A native table, list or outline shows only its rows in view, and a closing
+  line counts the rest: pass `query` to search every row, `full_output:true` to
+  list them, or scroll.
 - **Empty `tree_markdown`?** `get_window_state` returns **both** the
   AX tree and a screenshot by default. On a surface without AX support
   (such as a canvas), the tree is empty and the response carries

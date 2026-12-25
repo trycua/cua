@@ -15,7 +15,7 @@
 //! - AXStaticText with no title/value is omitted.
 //! - Tree is walked depth-first; element_index is assigned in DFS order.
 
-use super::batch::{copy_string_attrs, NodeAttr, NodeAttributes};
+use super::batch::{copy_rows, copy_string_attrs, NodeAttr, NodeAttributes};
 use super::bindings::*;
 use super::launch::{is_still_launching, LaunchStep, LaunchWait};
 use super::menu_reads::{children_read_for, is_native_menu_subtree_root, may_read_children};
@@ -443,7 +443,7 @@ pub(crate) fn walk_native_chrome_bounded(
     window_id: u32,
     max_elements: usize,
 ) -> TreeWalkResult {
-    walk_tree_with_web_content(
+    walk_tree_reaching(
         pid,
         Some((
             window_id,
@@ -452,7 +452,10 @@ pub(crate) fn walk_native_chrome_bounded(
         None,
         DEFAULT_MAX_DEPTH,
         WalkBudget::nodes_only(max_elements),
-        false,
+        Reach {
+            web_content: false,
+            ..Reach::default()
+        },
     )
 }
 
@@ -468,16 +471,36 @@ pub fn walk_tree_budgeted(
     budget: WalkBudget,
 ) -> TreeWalkResult {
     let window = window_id.map(|id| (id, crate::windows::resolve_window_owner(pid, id)));
-    walk_tree_with_web_content(pid, window, query, max_depth, budget, true)
+    walk_tree_reaching(pid, window, query, max_depth, budget, Reach::default())
 }
 
-pub(crate) fn walk_tree_with_web_content(
+/// How far into a window a walk goes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Reach {
+    /// Enter web documents, not only the app's own chrome.
+    pub(crate) web_content: bool,
+    /// List every row of a native table, list or outline. Without it only the
+    /// rows in view are walked: each of the others costs round trips of its
+    /// own, and a long table keeps thousands of them out of sight.
+    pub(crate) every_row: bool,
+}
+
+impl Default for Reach {
+    fn default() -> Self {
+        Self {
+            web_content: true,
+            every_row: true,
+        }
+    }
+}
+
+pub(crate) fn walk_tree_reaching(
     pid: i32,
     window: Option<(u32, crate::windows::WindowOwner)>,
     query: Option<&str>,
     max_depth: usize,
     mut budget: WalkBudget,
-    include_web_content: bool,
+    reach: Reach,
 ) -> TreeWalkResult {
     let (window_id, mut first_owner) = window.unzip();
     super::responsiveness::install_default_messaging_timeout();
@@ -486,6 +509,7 @@ pub(crate) fn walk_tree_with_web_content(
     let mut window_scope: Option<WindowScope> = None;
     let mut ax_enumeration: Option<AXEnumerationSummary> = None;
     let launch_wait_ms;
+    let mut rows_out_of_view = 0;
 
     unsafe {
         let Some(app) = Ax::app_within(pid, AX_MESSAGING_TIMEOUT_SECONDS) else {
@@ -625,7 +649,7 @@ pub(crate) fn walk_tree_with_web_content(
         // A hidden or covered Chromium window holds back the page changes of
         // the last action until it is asked something; ask first so the walk
         // reads the page as it is now.
-        if include_web_content && super::enablement::chromium_web_process(pid) {
+        if reach.web_content && super::enablement::chromium_web_process(pid) {
             for child in walk_these.iter().take(MAX_WEB_FLUSH_WINDOWS) {
                 if copy_string_attr(**child, "AXRole").as_deref() == Some("AXWindow") {
                     super::enablement::flush_pending_web_updates(pid, **child);
@@ -652,7 +676,8 @@ pub(crate) fn walk_tree_with_web_content(
                 false,
                 false,
                 &mut tree,
-                include_web_content,
+                reach,
+                &mut rows_out_of_view,
             );
         }
     }
@@ -663,6 +688,10 @@ pub(crate) fn walk_tree_with_web_content(
     if let Some(note) = walk.note() {
         tree_markdown.push('\n');
         tree_markdown.push_str(&note);
+    }
+    if rows_out_of_view > 0 {
+        tree_markdown.push('\n');
+        tree_markdown.push_str(&rows_out_of_view_note(rows_out_of_view));
     }
 
     TreeWalkResult {
@@ -875,6 +904,39 @@ fn child_walk_depth(role: &str, walk_depth: usize) -> usize {
     child_depths(0, walk_depth, is_layout_container(role)).1
 }
 
+/// The children of a table, list or outline without the rows that are out of
+/// view, and how many those were. Headers, columns and anything else that is
+/// not a row stay, in the order the application listed them. A container that
+/// reports no row in view keeps them all: it may not track visibility.
+fn children_in_view<T: Eq + std::hash::Hash>(
+    mut children: Vec<T>,
+    rows: Vec<T>,
+    visible: &[T],
+) -> (Vec<T>, usize) {
+    if visible.is_empty() {
+        return (children, 0);
+    }
+    let mut hidden: std::collections::HashSet<T> = rows.into_iter().collect();
+    for row in visible {
+        hidden.remove(row);
+    }
+    let listed = children.len();
+    children.retain(|child| !hidden.contains(child));
+    let left_out = listed - children.len();
+    (children, left_out)
+}
+
+fn has_rows(role: &str) -> bool {
+    matches!(role, "AXTable" | "AXList" | "AXOutline")
+}
+
+fn rows_out_of_view_note(count: usize) -> String {
+    format!(
+        "{count} row(s) scrolled out of view are not listed. Pass query to search every row, \
+         full_output:true to list them all, or scroll."
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_element(
     element: &Ax,
@@ -884,7 +946,8 @@ unsafe fn walk_element(
     in_native_menu: bool,
     in_web_content: bool,
     tree: &mut Walk<'_, AXNode>,
-    include_web_content: bool,
+    reach: Reach,
+    rows_out_of_view: &mut usize,
 ) {
     if !tree.enter(depth, walk_depth) {
         return;
@@ -919,7 +982,7 @@ unsafe fn walk_element(
     // `role="menuitem"` maps to AXMenuItem but is NOT a native AppKit menu,
     // so its children must always be read inside web content.
     let in_web_content = in_web_content || is_web_content_role(&role);
-    if in_web_content && !include_web_content {
+    if in_web_content && !reach.web_content {
         return;
     }
 
@@ -975,7 +1038,7 @@ unsafe fn walk_element(
         tree.budget.stop_for_app_unresponsive();
         return;
     }
-    let (children, children_timed_out) = if reads_children {
+    let (mut children, children_timed_out) = if reads_children {
         attrs.children_of(**element)
     } else {
         (Vec::new(), false)
@@ -984,6 +1047,15 @@ unsafe fn walk_element(
         tree.budget.stop_for_app_unresponsive();
     }
     drop(attrs);
+    // A web table's rows are all laid out, and its "visible" ones are all of
+    // them, so only native containers are worth asking.
+    if !reach.every_row && !in_web_content && has_rows(&role) && !children.is_empty() {
+        if let Some((rows, visible)) = copy_rows(**element) {
+            let left_out;
+            (children, left_out) = children_in_view(children, rows, &visible);
+            *rows_out_of_view += left_out;
+        }
+    }
     let shares = SiblingShares::reserve(tree.budget, in_web_content, children.len());
     for (position, child) in children.into_iter().enumerate() {
         tree.budget.release(shares.of(position));
@@ -995,7 +1067,8 @@ unsafe fn walk_element(
             in_native_menu,
             in_web_content,
             tree,
-            include_web_content,
+            reach,
+            rows_out_of_view,
         );
     }
 }
@@ -1237,6 +1310,66 @@ mod tests {
                 mapped_window_count: 1,
             }
         );
+    }
+
+    #[test]
+    fn a_long_table_lists_its_header_columns_and_the_rows_in_view() {
+        // An NSTableView's children: every row, then its columns and header.
+        let rows: Vec<u32> = (0..5_000).collect();
+        let children: Vec<u32> = rows.iter().copied().chain([9_001, 9_002, 9_100]).collect();
+        let visible: Vec<u32> = (4_200..4_220).collect();
+        let (listed, left_out) = children_in_view(children, rows, &visible);
+        let expected: Vec<u32> = visible.into_iter().chain([9_001, 9_002, 9_100]).collect();
+        assert_eq!(listed, expected);
+        assert_eq!(left_out, 4_980);
+    }
+
+    #[test]
+    fn a_container_that_tracks_no_visible_rows_keeps_every_child() {
+        let children = vec![1, 2, 3, 90];
+        assert_eq!(
+            children_in_view(children.clone(), vec![1, 2, 3], &[]),
+            (children.clone(), 0)
+        );
+        // Everything in view: nothing is left out and the order is unchanged.
+        assert_eq!(
+            children_in_view(children.clone(), vec![1, 2, 3], &[3, 1, 2]),
+            (children.clone(), 0)
+        );
+        // Rows nested below the children (an outline's own hierarchy) are not
+        // children, so they are neither listed here nor counted.
+        assert_eq!(
+            children_in_view(children, vec![1, 2, 3, 4, 5], &[1]),
+            (vec![1, 90], 2)
+        );
+    }
+
+    #[test]
+    fn only_tables_lists_and_outlines_are_asked_for_their_rows() {
+        for role in ["AXTable", "AXList", "AXOutline"] {
+            assert!(has_rows(role), "{role}");
+        }
+        for role in [
+            "AXRow",
+            "AXCell",
+            "AXGroup",
+            "AXScrollArea",
+            "AXWebArea",
+            "AXBrowser",
+        ] {
+            assert!(!has_rows(role), "{role}");
+        }
+    }
+
+    #[test]
+    fn rows_left_out_are_announced_with_the_ways_to_reach_them() {
+        let note = rows_out_of_view_note(4_980);
+        assert!(note.starts_with("4980 row(s)"), "{note}");
+        for remedy in ["query", "full_output:true", "scroll"] {
+            assert!(note.contains(remedy), "{note}");
+        }
+        // Reads that search or check never leave a row out.
+        assert!(Reach::default().every_row && Reach::default().web_content);
     }
 
     #[test]

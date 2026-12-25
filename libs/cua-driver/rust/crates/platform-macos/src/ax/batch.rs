@@ -381,6 +381,26 @@ pub(crate) unsafe fn copy_string_attrs<const N: usize>(
     }
 }
 
+/// The `AXRows` of a table, list or outline and its `AXVisibleRows`, in one
+/// round trip; `None` when it does not publish both.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn copy_rows(element: AXUIElementRef) -> Option<(Vec<Ax>, Vec<Ax>)> {
+    let names = CFArray::from_CFTypes(&["AXRows", "AXVisibleRows"].map(CFString::new));
+    let Reply::Values(values) = copy_multiple(element, &names) else {
+        return None;
+    };
+    let rows = |index| {
+        let value = *values.get(index)?;
+        (!value.is_null())
+            .then(|| elements_of(&CFType::wrap_under_get_rule(value)))
+            .flatten()
+    };
+    Some((rows(0)?, rows(1)?))
+}
+
 /// Whether an AXError in a batched reply means the read failed, as opposed to
 /// the element having no such attribute or no value for it.
 fn is_failed_read(error: AXError) -> bool {

@@ -252,6 +252,7 @@ impl super::backend::Native {
                 None,
                 prior_front,
                 "drag.CGEvent",
+                None,
                 || async move {
                     spawn_blocking(move || -> anyhow::Result<BackgroundDrag> {
                         let modifiers: Vec<&str> = mods_owned.iter().map(String::as_str).collect();

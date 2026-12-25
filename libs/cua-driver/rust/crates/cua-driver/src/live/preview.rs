@@ -8,13 +8,21 @@
 
 use cua_driver_core::protocol::{Request, Response};
 use serde_json::{json, Value};
-#[cfg(test)]
 use std::sync::Arc;
 use tokio::{sync::watch, time::Instant};
 
 pub(super) const URI: &str = "cua://live/preview";
 
-pub type Frame = cua_driver_core::desktop_state::FrameHandle<Value>;
+/// An immutable frame. Its sequence is local to this stream and grants no
+/// authority to act.
+#[derive(Clone)]
+pub struct Frame {
+    pub window: u64,
+    pub sequence: u64,
+    pub repaints: u64,
+    pub at: std::time::Instant,
+    pub payload: Arc<Value>,
+}
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Demand {

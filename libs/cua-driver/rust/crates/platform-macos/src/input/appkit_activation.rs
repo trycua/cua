@@ -33,8 +33,9 @@
 //! actions of a burst and posts the deactivation when the burst goes quiet,
 //! so the app is never left believing it is active.
 
-use cua_driver_core::desktop_state::app_activation::{
-    ActivationLease, Activations, AppActivation, NotActivated,
+use cua_driver_core::desktop_state::{
+    desktop,
+    foreground::{ActivationLease, AppActivation, NotActivated},
 };
 use std::time::Duration;
 
@@ -45,10 +46,6 @@ const SUBTYPE_ACTIVATED: i16 = 1;
 /// `NSEventSubtypeApplicationDeactivated`.
 const SUBTYPE_DEACTIVATED: i16 = 2;
 struct AppKit;
-
-/// The one app this process holds AppKit-active, without raising it or taking
-/// the user's focus.
-static ACTIVATIONS: Activations = Activations::new(&AppKit);
 
 impl AppActivation for AppKit {
     fn post(&self, pid: i32, window_id: u32, active: bool) {
@@ -69,8 +66,8 @@ impl AppActivation for AppKit {
 /// activation. When it cannot be confirmed no input may be sent, because GDK
 /// would activate itself and raise the app.
 pub fn hold_active(pid: i32, window_id: u32) -> Result<ActivationLease, String> {
-    ACTIVATIONS
-        .acquire(pid, window_id)
+    desktop()
+        .hold_active(&AppKit, pid, window_id)
         .map_err(|error| match error {
             NotActivated::Busy => format!(
                 "pid {pid} could not be made active: another app's background input \

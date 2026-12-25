@@ -5,11 +5,13 @@
 //! deadline worker owns restoration, including on cancellation and unwind.
 //! No focus token comes from arguments, session labels or a preview frame.
 
-use super::{desktop, BackgroundMachine, DesktopMode, Dispatch, Event, Window};
+use super::machine::{isolated, unpoisoned, DesktopSnapshot, State};
+use super::{desktop, DesktopMode, DesktopState, Dispatch, Event, Window};
 use crate::tool::DesktopLease;
 use anyhow::{bail, ensure, Result};
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const MAX_BORROW_DURATION: Duration = Duration::from_secs(2);
@@ -23,6 +25,7 @@ const MAPPING_GUARD: Duration = Duration::from_millis(900);
 // This observation owns no input lane. Its budget starts at the prior event.
 const HANDOFF_GRACE: Duration = Duration::from_millis(100);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+const VALIDATE_LIMIT: Duration = Duration::from_millis(50);
 
 /// What a protected action did with the user's focus. Direct foreground
 /// actions never need a loan.
@@ -45,35 +48,57 @@ enum Phase {
 }
 
 /// Why a loan ends when another window takes the focus.
-pub(super) const FOCUS_MOVED: &str = "focus moved away from the guarded window";
+const FOCUS_MOVED: &str = "focus moved away from the guarded window";
 
+/// One request, whose loan this is.
 #[derive(Default)]
-pub(in crate::desktop_state) struct Owner {
-    // A direct request never attaches to the focus lane. Finishing it seals
-    // the slot with None so a late blocking task cannot acquire a loan.
-    lane: OnceLock<Option<&'static BackgroundMachine>>,
+pub(super) struct Owner {
+    /// Whether the request uses the isolated desktop. A direct one never
+    /// does: its end seals this with `false`, so a late blocking task cannot
+    /// acquire a loan.
+    attached: OnceLock<bool>,
     stopped: OnceLock<&'static str>,
     failure: OnceLock<FocusCleanupError>,
 }
 
 impl Owner {
+    /// Refuse further input once the request was stopped.
+    fn go(&self) -> Result<()> {
+        match self.stopped.get() {
+            Some(why) => bail!("input interrupted: {why}"),
+            None => Ok(()),
+        }
+    }
+
+    fn stop(&self, why: &'static str) {
+        self.stopped.get_or_init(|| why);
+    }
+
+    fn is_attached(&self) -> bool {
+        self.attached.get() == Some(&true)
+    }
+
+    /// Read or change this request's loan, if it holds one.
+    fn with_loan<T>(self: &Arc<Self>, f: impl FnOnce(&mut Loan) -> T) -> Option<T> {
+        if !self.is_attached() {
+            return None;
+        }
+        desktop().lock().loan_of(self).map(f)
+    }
+
     fn check(self: &Arc<Self>, mode: DesktopMode) -> Result<()> {
         if mode == DesktopMode::Background {
-            if let Some(Some(hub)) = self.lane.get() {
-                if let Some(loan) = hub
-                    .lock()
-                    .loan
-                    .as_mut()
-                    .filter(|l| Arc::ptr_eq(self, &l.owner))
-                {
-                    loan.check_worker(Instant::now());
-                }
-            }
+            self.with_loan(|loan| loan.check_worker(Instant::now()));
         }
-        if let Some(why) = self.stopped.get() {
-            bail!("input interrupted: {why}");
+        self.go()
+    }
+
+    /// Take the loan back, unless it only watches for a late reaction.
+    fn release(self: &Arc<Self>) {
+        let live = |loan: &mut Loan| loan.live().then(|| loan.revoke("request interrupted"));
+        if self.with_loan(live).flatten().is_some() {
+            desktop().notify();
         }
-        Ok(())
     }
 }
 
@@ -101,7 +126,7 @@ pub enum Release {
 
 /// A second, one-shot readback for an owned dialog after handback. Only
 /// an adapter that can check modality, parentage and user activity opts in.
-pub type OnDialog = Box<dyn FnOnce(Window) -> Result<()> + Send>;
+pub(super) type OnDialog = Box<dyn FnOnce(Window) -> Result<()> + Send>;
 type Restore = Box<dyn FnOnce(Release) -> Result<Option<OnDialog>> + Send>;
 
 pub(super) struct Loan {
@@ -123,7 +148,27 @@ pub(super) struct Loan {
     release: Release,
 }
 
+impl State {
+    fn loan_of(&mut self, owner: &Arc<Owner>) -> Option<&mut Loan> {
+        self.loan.as_mut().filter(|l| l.is_of(owner))
+    }
+}
+
 impl Loan {
+    fn is_of(&self, owner: &Arc<Owner>) -> bool {
+        Arc::ptr_eq(owner, &self.owner)
+    }
+
+    /// Not merely watching for a late reaction.
+    fn live(&self) -> bool {
+        !matches!(self.phase, Phase::Watching(_))
+    }
+
+    /// No native call of the worker, nor a release it still owes, is running.
+    fn idle(&self) -> bool {
+        !self.busy && self.releases == 0
+    }
+
     fn deadline(&self) -> Option<Instant> {
         if let Phase::Watching(end) = self.phase {
             return Some(end);
@@ -142,7 +187,7 @@ impl Loan {
         if self.release == Release::Request {
             self.release = Release::Interrupted;
         }
-        self.owner.stopped.get_or_init(|| why);
+        self.owner.stop(why);
         self.yield_focus();
     }
 
@@ -178,7 +223,7 @@ impl Loan {
     // Fold in notifications from the native readback through the end of
     // its callback. Missing prior evidence or a journal gap disarms the
     // guard. A selection in that gap must never be followed by a restore.
-    fn watch_handback(&mut self, state: &super::State, before: u64, check: OnDialog) -> bool {
+    fn watch_handback(&mut self, state: &State, before: u64, check: OnDialog) -> bool {
         if self.mode != Mode::Borrowed
             || (self.owner.stopped.get().is_none() && self.release != Release::Interrupted)
             || self.prior.pid == 0
@@ -187,10 +232,7 @@ impl Loan {
         {
             return false;
         }
-        let mut events = state
-            .changes
-            .iter()
-            .skip_while(|(epoch, _, _)| *epoch <= before);
+        let mut events = state.changes.iter().skip_while(|change| change.0 <= before);
         let Some(&(_, at, _)) = events.find(|(_, _, e)| *e == Event::Focus(self.prior)) else {
             return false;
         };
@@ -208,102 +250,114 @@ impl Loan {
     }
 
     pub(super) fn observe(&mut self, event: Event, epoch: u64) {
-        // The first dialog can still be waiting for native readback.
-        // Preserve a switch even if it is over by the next snapshot.
-        if let Release::LateModal(dialog) = self.release {
-            let retire = match event {
-                Event::Focus(w) => w != Window::default() && w != dialog,
-                Event::Close(w) => [self.prior, self.target, dialog]
-                    .iter()
-                    .any(|id| id.matches_notice(w)),
-                Event::Disconnected | Event::Menu(_, true) => true,
-                _ => false,
-            };
-            if retire {
-                self.release = Release::Interrupted;
+        match (self.release, self.phase) {
+            (Release::LateModal(dialog), _) => self.observe_dialog(dialog, event),
+            (_, Phase::Draining | Phase::Restoring) => {}
+            (_, Phase::Watching(end)) => self.observe_late(end, event),
+            (_, Phase::Acquiring | Phase::Holding) => self.observe_held(event, epoch),
+        }
+    }
+
+    // The first dialog can still be waiting for native readback.
+    // Preserve a switch even if it is over by the next snapshot.
+    fn observe_dialog(&mut self, dialog: Window, event: Event) {
+        let retire = match event {
+            Event::Focus(w) => w != Window::default() && w != dialog,
+            Event::Close(w) => [self.prior, self.target, dialog]
+                .iter()
+                .any(|id| id.matches_notice(w)),
+            Event::Disconnected | Event::Menu(_, true) => true,
+            _ => false,
+        };
+        if retire {
+            self.release = Release::Interrupted;
+        }
+    }
+
+    fn observe_late(&mut self, end: Instant, event: Event) {
+        let now = Instant::now();
+        if now >= end {
+            return;
+        }
+        let own = |w: Window| w.pid != 0 && w.pid == self.target.pid;
+        let dialog = self.mode == Mode::Borrowed;
+        match event {
+            Event::Open(w) | Event::Modal(w) if own(w) && self.mode == Mode::Background => {
+                self.phase = Phase::Watching(self.last_input + MAPPING_GUARD);
             }
-            return;
-        }
-        if matches!(self.phase, Phase::Draining | Phase::Restoring) {
-            return;
-        }
-        let target = self.target;
-        let own = |w: Window| w.pid != 0 && w.pid == target.pid;
-        if let Phase::Watching(end) = self.phase {
-            let now = Instant::now();
-            match event {
-                _ if now >= end => {}
-                Event::Open(w) | Event::Modal(w) if own(w) && self.mode == Mode::Background => {
-                    self.phase = Phase::Watching(self.last_input + MAPPING_GUARD);
-                }
-                Event::Focus(w) if w != self.prior && w != Window::default() => {
-                    let dialog = self.mode == Mode::Borrowed;
-                    if own(w)
-                        && self.prior.pid != w.pid
-                        && (!dialog || (w.id != 0 && w.id != target.id))
-                    {
-                        // If a successor holds the lane, its action wins.
-                        if let Some(lease) = DesktopLease::try_claim() {
-                            if dialog {
-                                self.release = Release::LateModal(w);
-                            }
-                            self.call = Some(lease);
-                            self.phase = Phase::Draining;
-                            return;
+            Event::Focus(w) if w != self.prior && w != Window::default() => {
+                let answer = own(w)
+                    && self.prior.pid != w.pid
+                    && (!dialog || (w.id != 0 && w.id != self.target.id));
+                // If a successor holds the lane, its action wins.
+                self.phase = match answer.then(DesktopLease::try_claim).flatten() {
+                    Some(lease) => {
+                        if dialog {
+                            self.release = Release::LateModal(w);
                         }
+                        self.call = Some(lease);
+                        Phase::Draining
                     }
-                    self.phase = Phase::Watching(now);
-                }
-                Event::Disconnected => self.phase = Phase::Watching(now),
-                _ => {}
+                    None => Phase::Watching(now),
+                };
             }
-            return;
+            Event::Disconnected => self.phase = Phase::Watching(now),
+            _ => {}
         }
+    }
+
+    fn observe_held(&mut self, event: Event, epoch: u64) {
+        let (target, prior) = (self.target, self.prior);
         // A missing PID cannot hide a menu or modal on the guarded
         // native id. This test can only veto input, never grant it.
-        let affects_target = |w: Window| own(w) || (w.id != 0 && w.id == target.id);
-        let unchanged = self.ticket + 1 == epoch;
+        let affects_target =
+            |w: Window| (w.pid != 0 && w.pid == target.pid) || (w.id != 0 && w.id == target.id);
         match event {
-            Event::Disconnected => self.revoke("desktop event stream disconnected"),
-            Event::Modal(w) if affects_target(w) => self.revoke("target opened a modal window"),
-            Event::Menu(w, true) if affects_target(w) => self.revoke("target opened a menu"),
+            Event::Disconnected => return self.revoke("desktop event stream disconnected"),
+            Event::Modal(w) if affects_target(w) => {
+                return self.revoke("target opened a modal window")
+            }
+            Event::Menu(w, true) if affects_target(w) => {
+                return self.revoke("target opened a menu")
+            }
             Event::Close(w) if w.id == target.id => {
                 self.release = Release::Interrupted;
-                self.yield_focus();
-            }
-            Event::Focus(w) if w != Window::default() => {
-                let expected = if self.mode == Mode::Background {
-                    self.prior
-                } else {
-                    target
-                };
-                let matches = |want: Window| {
-                    (w.id == 0 || w.id == want.id)
-                        && (w.pid == 0 || want.pid == 0 || w.pid == want.pid)
-                };
-                if !matches(expected) && !(self.phase == Phase::Acquiring && matches(self.prior)) {
-                    tracing::warn!(
-                        ?w,
-                        ?expected,
-                        prior = ?self.prior,
-                        mode = ?self.mode,
-                        phase = ?self.phase,
-                        "revoking focus loan: focus moved away from guarded window"
-                    );
-                    self.revoke(FOCUS_MOVED);
-                } else if unchanged {
-                    self.ticket = epoch;
-                }
+                return self.yield_focus();
             }
             // A cleared selection, an unassigned modal/menu or a changed
             // surface needs another native proof before input. A later
             // focus notification cannot repair this ticket.
-            Event::Focus(_) => {}
-            Event::Modal(w) | Event::Menu(w, true) if w.pid == 0 => {}
-            Event::Configure(w) if w.id == target.id => {}
-            Event::Open(w) if affects_target(w) => {}
-            _ if unchanged => self.ticket = epoch,
+            Event::Focus(w) if w == Window::default() => return,
+            Event::Modal(w) | Event::Menu(w, true) if w.pid == 0 => return,
+            Event::Configure(w) if w.id == target.id => return,
+            Event::Open(w) if affects_target(w) => return,
+            Event::Focus(w) => {
+                let matches = |want: Window| {
+                    (w.id == 0 || w.id == want.id)
+                        && (w.pid == 0 || want.pid == 0 || w.pid == want.pid)
+                };
+                let (mode, phase) = (self.mode, self.phase);
+                let expected = if mode == Mode::Background {
+                    prior
+                } else {
+                    target
+                };
+                if !matches(expected) && !(phase == Phase::Acquiring && matches(prior)) {
+                    tracing::warn!(
+                        ?w,
+                        ?expected,
+                        ?prior,
+                        ?mode,
+                        ?phase,
+                        "revoking focus loan: focus moved away from guarded window"
+                    );
+                    return self.revoke(FOCUS_MOVED);
+                }
+            }
             _ => {}
+        }
+        if self.ticket + 1 == epoch {
+            self.ticket = epoch;
         }
     }
 }
@@ -317,28 +371,17 @@ impl Dispatch {
         let Some(owner) = &self.owner else {
             return Ok(None);
         };
-        if let Some(why) = owner.stopped.get() {
-            bail!("input interrupted: {why}");
-        }
-        let Some(super::Isolation::Isolated(hub)) = owner
-            .lane
-            .get()
-            .copied()
-            .flatten()
-            .map(BackgroundMachine::isolation)
-        else {
+        owner.go()?;
+        let Some(desktop) = isolated().filter(|_| owner.is_attached()) else {
             return Ok(None);
         };
         let limit = tokio::time::Instant::now() + DRAIN_TIMEOUT;
         loop {
-            let changed = hub.wake.notified();
+            let changed = desktop.wake.notified();
             {
-                let mut state = hub.lock();
-                if let Some(why) = owner.stopped.get() {
-                    bail!("input interrupted: {why}");
-                }
-                let Some(loan) = state.loan.as_mut().filter(|l| Arc::ptr_eq(owner, &l.owner))
-                else {
+                let mut state = desktop.lock();
+                owner.go()?;
+                let Some(loan) = state.loan_of(owner) else {
                     return Ok(None);
                 };
                 loan.expire(Instant::now());
@@ -347,15 +390,12 @@ impl Dispatch {
                     && loan.target == target
                     && foreground == (loan.mode != Mode::Background)
                 {
-                    ensure!(
-                        !loan.busy && loan.releases == 0,
-                        "a native worker is still running"
-                    );
+                    ensure!(loan.idle(), "a native worker is still running");
                     return Ok(loan.call.clone());
                 }
                 // A target or mode handoff must release the preceding one first.
                 loan.yield_focus();
-                hub.changed.notify_all();
+                desktop.changed.notify_all();
             }
             tokio::time::timeout_at(limit, changed)
                 .await
@@ -363,17 +403,11 @@ impl Dispatch {
         }
     }
 
-    /// Why this request may send no more input, once it may not.
-    pub(super) fn stopped(&self) -> Option<&'static str> {
-        self.owner.as_ref()?.stopped.get().copied()
-    }
-
     pub fn interrupt(&self, why: &'static str) {
         if let Some(owner) = &self.owner {
-            owner.stopped.get_or_init(|| why);
-            if let Some(hub) = owner.lane.get_or_init(|| None) {
-                hub.release(owner);
-            }
+            owner.stop(why);
+            owner.attached.get_or_init(|| false);
+            owner.release();
         }
     }
 
@@ -382,57 +416,45 @@ impl Dispatch {
     /// responsibility for focus, errors are terminal for its owner.
     pub(crate) fn action_failed(&self) {
         if let Some(owner) = &self.owner {
-            if let Some(Some(hub)) = owner.lane.get() {
-                hub.release(owner);
-            }
+            owner.release();
         }
     }
 
     /// Transfer a required key/button release into a recovery worker.
     /// Cancellation can revoke input but cannot abandon this obligation.
     pub fn pending_release(&self) -> Option<PendingRelease> {
+        let owe = |loan: &mut Loan| {
+            loan.releases += usize::from(loan.busy);
+            loan.busy.then_some(PendingRelease(()))
+        };
+        self.owner.as_ref()?.with_loan(owe)?
+    }
+
+    /// This request's loan on the isolated desktop. The foreground route has
+    /// none.
+    fn on_loan<T>(&self, f: impl FnOnce(&mut Loan) -> T) -> Option<T> {
         let owner = self.owner.as_ref()?;
-        let mut state = owner.lane.get()?.as_ref()?.lock();
-        let loan = state
-            .loan
-            .as_mut()
-            .filter(|l| l.busy && Arc::ptr_eq(&l.owner, owner))?;
-        loan.releases += 1;
-        Some(PendingRelease(()))
+        (self.mode == DesktopMode::Background).then(|| owner.with_loan(f))?
     }
 
     /// A native adapter can share its original save/restore transaction
     /// across calls. This observation never substitutes for validation.
     pub fn focus_guard(&self) -> Option<(Mode, Window)> {
-        if self.mode == DesktopMode::Foreground {
-            return None;
-        }
-        let owner = self.owner.as_ref()?;
-        desktop()
-            .lock()
-            .loan
-            .as_ref()
-            .filter(|l| Arc::ptr_eq(owner, &l.owner))
-            .map(|l| (l.mode, l.target))
+        self.on_loan(|loan| (loan.mode, loan.target))
     }
 
     /// True when an enclosing worker in this dispatch is actively holding a
     /// validated foreground guard on `target_id` (e.g. an element-focus click
     /// fallback running inside an already-guarded foreground keyboard call).
     pub fn has_active_foreground_worker(&self, target_id: u64) -> bool {
-        let Some(owner) = self.owner.as_ref() else {
-            return false;
+        let holds = |loan: &mut Loan| {
+            loan.busy
+                && loan.phase == Phase::Holding
+                && loan.mode != Mode::Background
+                && loan.target.id == target_id
         };
-        let Some(Some(hub)) = owner.lane.get() else {
-            return false;
-        };
-        hub.lock().loan.as_ref().is_some_and(|l| {
-            Arc::ptr_eq(owner, &l.owner)
-                && l.busy
-                && l.phase == Phase::Holding
-                && l.mode != Mode::Background
-                && l.target.id == target_id
-        })
+        let owner = self.owner.as_ref();
+        owner.and_then(|owner| owner.with_loan(holds)) == Some(true)
     }
 
     /// Check cancellation without extending the native input idle deadline.
@@ -443,25 +465,18 @@ impl Dispatch {
             .map_or(Ok(()), |owner| owner.check(self.mode))
     }
 
+    fn stopped(&self) -> Option<&'static str> {
+        self.owner.as_ref()?.stopped.get().copied()
+    }
+
     /// Optional reads and activation attempts share the hard input budget.
     /// Native releases and restore readback have independent cleanup bounds.
     pub fn limit(&self, deadline: Instant) -> Instant {
-        let Some(owner) = &self.owner else {
-            return deadline;
-        };
-        if owner.stopped.get().is_some() {
+        if self.stopped().is_some() {
             return Instant::now().min(deadline);
         }
-        if self.mode == DesktopMode::Foreground {
-            return deadline;
-        }
-        desktop()
-            .lock()
-            .loan
-            .as_ref()
-            .filter(|l| Arc::ptr_eq(owner, &l.owner))
-            .and_then(Loan::deadline)
-            .map_or(deadline, |end| end.min(deadline))
+        let end = self.on_loan(|loan| loan.deadline()).flatten();
+        end.map_or(deadline, |end| end.min(deadline))
     }
 
     /// Admission of a native send, immediately before handing it to the OS.
@@ -471,63 +486,97 @@ impl Dispatch {
     }
 
     fn permit(&self, sending: bool) -> Result<()> {
-        if self.mode == DesktopMode::Foreground {
-            return self.check();
-        }
         let Some(owner) = &self.owner else {
             return Ok(());
         };
-        let hub = desktop();
-        let mut state = hub.lock();
-        let epoch = state.view.epoch;
-        let now = Instant::now();
-        let state = &mut *state;
-        if let Some(loan) = state.loan.as_mut().filter(|l| Arc::ptr_eq(owner, &l.owner)) {
-            loan.check_worker(now);
-            if loan.phase != Phase::Holding || !loan.busy {
-                loan.revoke("no checked worker owns the desktop");
-            } else if loan.ticket != epoch {
-                let ticket = loan.ticket;
-                let recent: Vec<_> = state
-                    .changes
-                    .iter()
-                    .filter(|(ev_epoch, _, _)| *ev_epoch > ticket)
-                    .map(|(ev_epoch, _, event)| (*ev_epoch, *event))
-                    .collect();
-                tracing::warn!(
-                    ticket,
-                    epoch,
-                    target = ?loan.target,
-                    prior = ?loan.prior,
-                    mode = ?loan.mode,
-                    ?recent,
-                    "revoking focus loan: desktop changed after target validation"
-                );
-                loan.revoke("desktop changed after target validation");
+        if self.mode == DesktopMode::Background && owner.is_attached() {
+            let state = &mut *desktop().lock();
+            if let Some(loan) = state.loan.as_mut().filter(|l| l.is_of(owner)) {
+                let now = Instant::now();
+                loan.check_worker(now);
+                let (ticket, epoch) = (loan.ticket, state.view.epoch);
+                if loan.phase != Phase::Holding || !loan.busy {
+                    loan.revoke("no checked worker owns the desktop");
+                } else if ticket != epoch {
+                    let recent: Vec<_> = state.changes.iter().filter(|c| c.0 > ticket).collect();
+                    tracing::warn!(
+                        ticket,
+                        epoch,
+                        target = ?loan.target,
+                        prior = ?loan.prior,
+                        mode = ?loan.mode,
+                        ?recent,
+                        "revoking focus loan: desktop changed after target validation"
+                    );
+                    loan.revoke("desktop changed after target validation");
+                }
+                if sending && owner.stopped.get().is_none() {
+                    loan.last_input = now;
+                }
+                desktop().changed.notify_all();
             }
-            if sending && owner.stopped.get().is_none() {
-                loan.last_input = now;
-            }
-            hub.changed.notify_all();
         }
-        if let Some(why) = owner.stopped.get() {
-            bail!("input interrupted: {why}");
-        }
-        Ok(())
+        owner.go()
     }
+
+    /// Admit press `index` of one double or triple click on `target`. `live`
+    /// reads whether the target can still take the press and which window is
+    /// in front.
+    ///
+    /// The first press can make the target activate itself (a web view hosted
+    /// in a native window does). The loan ends then, as it must for a new
+    /// action, but the rest of the same burst still lands on the window it was
+    /// aimed at. Any other interruption (request cancellation, a closed
+    /// target, an opened modal or menu, a switch to a third window) aborts it.
+    pub fn admit_press(
+        &self,
+        index: usize,
+        target: u64,
+        prior: u64,
+        live: impl FnOnce() -> (bool, u64),
+    ) -> Result<()> {
+        let Err(error) = self.admit() else {
+            return Ok(());
+        };
+        if index == 0 {
+            return Err(error);
+        }
+        let (alive, front) = live();
+        let seen = desktop().snapshot();
+        if self_activated(self.stopped(), alive, front, &seen, target, prior) {
+            return Ok(());
+        }
+        tracing::warn!(index, alive, front, ?seen, target, prior, %error, "aborting the rest of a click burst");
+        Err(error)
+    }
+}
+
+/// Whether the loan ended only because the target itself announced focus,
+/// whether or not it also took the live front from `prior`.
+fn self_activated(
+    stopped: Option<&str>,
+    alive: bool,
+    front: u64,
+    seen: &DesktopSnapshot,
+    target: u64,
+    prior: u64,
+) -> bool {
+    let allowed = |id: u64| id != 0 && (id == target || id == prior);
+    stopped == Some(FOCUS_MOVED)
+        && alive
+        && allowed(front)
+        && seen.menu.is_none()
+        && seen.focus.is_some_and(|w| allowed(w.id))
 }
 
 #[must_use]
 pub struct PendingRelease(());
 impl Drop for PendingRelease {
     fn drop(&mut self) {
-        let hub = desktop();
-        hub.lock()
-            .loan
-            .as_mut()
-            .expect("release retains loan")
-            .releases -= 1;
-        hub.changed.notify_all();
+        let mut state = desktop().lock();
+        let loan = state.loan.as_mut().expect("release retains loan");
+        loan.releases -= 1;
+        desktop().changed.notify_all();
     }
 }
 
@@ -541,59 +590,19 @@ impl Drop for Cancel {
 /// Bind direct actions, run_steps, QuickJS and a live plan to the same
 /// request. Nested tools and SDK operations never open a second owner.
 pub async fn request<F: Future>(future: F) -> Result<F::Output> {
-    if Dispatch::current().owner.is_some() {
+    let mut context = Dispatch::current();
+    if context.owner.is_some() {
         return Ok(future.await);
     }
     let owner = Arc::new(Owner::default());
-    let context = Dispatch {
-        owner: Some(owner.clone()),
-        ..Dispatch::current()
-    };
+    context.owner = Some(owner.clone());
     let _cancel = Cancel(context.clone());
-    let result = context.clone().scope(future).await;
-    if let Some(hub) = owner.lane.get_or_init(|| None) {
-        hub.finish(&owner);
-        hub.drain(&owner).await?;
+    let result = context.scope(future).await;
+    if *owner.attached.get_or_init(|| false) {
+        desktop().finish(&owner);
+        desktop().drain(&owner).await?;
     }
     Ok(result)
-}
-
-impl BackgroundMachine {
-    /// Join only the revoked worker that was still draining when the
-    /// caller disconnected. A subsequent request cannot extend this wait.
-    pub async fn drain_cancelled(&self) -> Result<()> {
-        let current = self
-            .lock()
-            .loan
-            .as_ref()
-            .filter(|l| l.owner.stopped.get().is_some() && !matches!(l.phase, Phase::Watching(_)))
-            .map(|l| l.owner.clone());
-        if let Some(owner) = current {
-            self.drain(&owner).await?;
-        }
-        Ok(())
-    }
-
-    async fn drain(&self, owner: &Arc<Owner>) -> Result<()> {
-        let end = tokio::time::Instant::now() + DRAIN_TIMEOUT;
-        loop {
-            let changed = self.wake.notified();
-            if !self.lock().loan.as_ref().is_some_and(|l| {
-                Arc::ptr_eq(&l.owner, owner) && !matches!(l.phase, Phase::Watching(_))
-            }) {
-                break;
-            }
-            // A wedged native call retains the lane. Never admit a
-            // successor or claim a successful restore on timeout.
-            tokio::time::timeout_at(end, changed)
-                .await
-                .map_err(|_| FocusCleanupError::Pending)?;
-        }
-        if let Some(error) = owner.failure.get() {
-            return Err(error.clone().into());
-        }
-        Ok(())
-    }
 }
 
 /// Covers the actual worker, including any native drain or compensation.
@@ -612,43 +621,38 @@ impl Worker {
         mode: Mode,
         restore: impl FnOnce(Release) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
-        Self::begin_with_modal_guard(target, prior, mode, move |reason| {
-            restore(reason).map(|()| None)
-        })
+        let restore = |reason| restore(reason).map(|()| None);
+        Self::begin_with_modal_guard(target, prior, mode, restore)
     }
 
     /// Return a follow-up check only after a positive native handback.
     /// No active loan or new input can be created by that check.
-    pub fn begin_with_modal_guard(
+    pub(super) fn begin_with_modal_guard(
         target: Window,
         prior: Window,
         mode: Mode,
         restore: impl FnOnce(Release) -> Result<Option<OnDialog>> + Send + 'static,
     ) -> Result<Self> {
         let context = Dispatch::current();
-        let single = context.owner.is_none();
         if context.mode == DesktopMode::Foreground {
             return Self::direct();
         }
+        let single = context.owner.is_none();
         let owner = context.owner.unwrap_or_default();
-        let hub = owner
-            .lane
-            .get_or_init(|| Some(desktop()))
-            .ok_or_else(|| anyhow::anyhow!("input interrupted: request ended"))?;
-        hub.ensure_timer()?;
-        let mut state = hub.lock();
-        if let Some(why) = owner.stopped.get() {
-            bail!("input interrupted: {why}");
-        }
+        let attached = *owner.attached.get_or_init(|| true);
+        ensure!(attached, "input interrupted: request ended");
+        let desktop = desktop();
+        let mut state = desktop.lock();
+        desktop.ensure_timer(&mut state)?;
+        owner.go()?;
         let first = state.loan.is_none();
-        let epoch = state.view.epoch;
+        let ticket = state.view.epoch;
         let now = Instant::now();
-        if let Some(loan) = state.loan.as_mut() {
+        if let Some(loan) = &mut state.loan {
             loan.expire(now);
             ensure!(
-                Arc::ptr_eq(&owner, &loan.owner)
-                    && !loan.busy
-                    && loan.releases == 0
+                loan.is_of(&owner)
+                    && loan.idle()
                     && loan.phase == Phase::Holding
                     && loan.target == target
                     && (mode == Mode::Background) == (loan.mode == Mode::Background),
@@ -656,29 +660,29 @@ impl Worker {
             );
             if mode == Mode::Background && loan.prior != prior {
                 loan.revoke("the original background focus changed");
-                hub.notify();
+                desktop.notify();
                 bail!("input interrupted: the original background focus changed");
             }
             loan.busy = true;
         } else {
-            hub.enter();
+            desktop.enter();
             state.loan = Some(Loan {
                 owner: owner.clone(),
+                call: context.call,
                 target,
                 prior,
                 mode,
-                call: context.call,
                 phase: Phase::Acquiring,
+                busy: true,
+                releases: 0,
                 started: now,
                 last_input: now,
                 ended: now,
-                ticket: epoch,
-                busy: true,
-                releases: 0,
+                ticket,
                 restore: Some(Box::new(restore)),
                 release: Release::Request,
             });
-            hub.changed.notify_all();
+            desktop.changed.notify_all();
         }
         Ok(Self {
             owner,
@@ -736,8 +740,7 @@ impl Worker {
     /// returns. In that case reactivating the prior app would redirect it.
     pub fn leave_focus(&self, reason: &'static str) {
         if self.mode == DesktopMode::Foreground {
-            self.owner.stopped.get_or_init(|| reason);
-            return;
+            return self.owner.stop(reason);
         }
         let mut state = desktop().lock();
         let loan = state.loan.as_mut().expect("worker retains loan");
@@ -752,12 +755,12 @@ impl Worker {
         if self.mode == DesktopMode::Foreground {
             return read();
         }
-        let end = Instant::now() + Duration::from_millis(50);
+        let end = Instant::now() + VALIDATE_LIMIT;
         loop {
             let epoch = desktop().snapshot().epoch;
             read()?;
             match self.checked(epoch) {
-                Err(_) if self.owner.stopped.get().is_none() && Instant::now() < end => continue,
+                Err(_) if self.owner.stopped.get().is_none() && Instant::now() < end => {}
                 result => return result,
             }
         }
@@ -766,25 +769,19 @@ impl Worker {
     /// Catch a loss between the native read and sending, even if focus came
     /// back in the meantime. A fresh read can replace a stale geometry proof.
     fn checked(&self, epoch: u64) -> Result<()> {
-        let hub = desktop();
-        let mut state = hub.lock();
+        let mut state = desktop().lock();
         let current = state.view.epoch;
         let loan = state.loan.as_mut().expect("the worker owns a loan");
         let now = Instant::now();
         loan.check_worker(now);
-        if let Some(why) = self.owner.stopped.get() {
-            bail!("input interrupted: {why}");
-        }
+        self.owner.go()?;
         ensure!(epoch == current, "desktop changed during native validation");
-        let acquired = loan.phase == Phase::Acquiring;
-        if acquired {
+        if loan.phase == Phase::Acquiring {
             loan.last_input = now;
+            desktop().changed.notify_all();
         }
         loan.phase = Phase::Holding;
         loan.ticket = epoch;
-        if acquired {
-            hub.changed.notify_all();
-        }
         Ok(())
     }
 }
@@ -794,36 +791,79 @@ impl Drop for Worker {
         if self.mode == DesktopMode::Foreground {
             return;
         }
-        let hub = desktop();
-        let mut state = hub.lock();
+        let desktop = desktop();
+        let mut state = desktop.lock();
         let loan = state.loan.as_mut().expect("drain before release");
         loan.busy = false;
         loan.ended = Instant::now();
         if loan.mode == Mode::Background {
-            loan.last_input = Instant::now();
+            loan.last_input = loan.ended;
         }
         if loan.phase == Phase::Acquiring || std::thread::panicking() {
             loan.revoke("native action failed");
         } else if self.single {
             loan.yield_focus();
         }
-        hub.notify();
+        desktop.notify();
         // Non-registry callers have no outer request to join cleanup.
         if self.single {
-            drop(
-                hub.changed
-                    .wait_timeout_while(state, DRAIN_TIMEOUT, |s| {
-                        s.loan
-                            .as_ref()
-                            .is_some_and(|l| Arc::ptr_eq(&self.owner, &l.owner))
-                    })
-                    .unwrap_or_else(|p| p.into_inner()),
-            );
+            let restored = |s: &mut State| s.loan_of(&self.owner).is_some();
+            let cleanup = desktop
+                .changed
+                .wait_timeout_while(state, DRAIN_TIMEOUT, restored);
+            drop(unpoisoned(cleanup));
         }
     }
 }
 
-impl BackgroundMachine {
+/// A successor that just acquired the lane wins over a passive handback,
+/// whether it will borrow focus again or leave the target in front.
+pub(crate) fn acquired() {
+    if let Some(desktop) = isolated() {
+        desktop.supersede();
+    }
+}
+
+impl DesktopState {
+    fn supersede(&self) {
+        let mut state = self.lock();
+        if state.loan.as_ref().is_some_and(|loan| !loan.live()) {
+            state.loan = None;
+            self.notify();
+        }
+    }
+
+    /// Join only the revoked worker that was still draining when the
+    /// caller disconnected. A subsequent request cannot extend this wait.
+    pub async fn drain_cancelled(&self) -> Result<()> {
+        let stopped = |l: &&Loan| l.live() && l.owner.stopped.get().is_some();
+        let owner = |l: &Loan| l.owner.clone();
+        let current = self.lock().loan.as_ref().filter(stopped).map(owner);
+        match current {
+            Some(owner) => self.drain(&owner).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn drain(&self, owner: &Arc<Owner>) -> Result<()> {
+        let end = tokio::time::Instant::now() + DRAIN_TIMEOUT;
+        loop {
+            let changed = self.wake.notified();
+            if !self.lock().loan_of(owner).is_some_and(|loan| loan.live()) {
+                break;
+            }
+            // A wedged native call retains the lane. Never admit a
+            // successor or claim a successful restore on timeout.
+            tokio::time::timeout_at(end, changed)
+                .await
+                .map_err(|_| FocusCleanupError::Pending)?;
+        }
+        match owner.failure.get() {
+            Some(error) => Err(error.clone().into()),
+            None => Ok(()),
+        }
+    }
+
     /// Status of a single post-handback correction. An empty selection
     /// requires another notification. A switch retires the claim for good.
     pub fn late_dialog_selected(&self, dialog: Window) -> Option<bool> {
@@ -834,23 +874,13 @@ impl BackgroundMachine {
         state.view.focus.map(|focused| focused == dialog)
     }
 
-    #[cfg(test)]
-    fn borrowed(&self) -> bool {
-        self.lock()
-            .loan
-            .as_ref()
-            .is_some_and(|l| l.mode == Mode::Borrowed && !matches!(l.phase, Phase::Watching(_)))
-    }
-
     /// Compare a platform's idle clock against our own input when deciding
     /// whether a foreground selection belongs to the user during cleanup.
     /// Includes active guards, whose cleanup can also race an app switch.
     pub fn last_foreground_input(&self) -> Option<Instant> {
-        self.lock()
-            .loan
-            .as_ref()
-            .filter(|l| l.mode != Mode::Background)
-            .map(|l| l.last_input)
+        let state = self.lock();
+        let loan = state.loan.as_ref()?;
+        (loan.mode != Mode::Background).then_some(loan.last_input)
     }
 
     /// Final native popup checks share the loan's input clock. A toolkit
@@ -858,134 +888,98 @@ impl BackgroundMachine {
     /// either hard deadline. Only the current worker or its restore callback
     /// can use this while it holds the desktop lane.
     pub fn guard_until(&self, interval: Duration) -> Instant {
-        let state = self.lock();
-        state
-            .loan
-            .as_ref()
-            .and_then(|l| {
-                (l.mode == Mode::Borrowed).then(|| {
-                    (l.last_input + interval.min(MAX_IDLE_GAP)).min(l.started + MAX_BORROW_DURATION)
-                })
-            })
-            .unwrap_or_else(Instant::now)
-    }
-
-    pub(super) fn supersede(&self) {
-        let mut state = self.lock();
-        if state
-            .loan
-            .as_ref()
-            .is_some_and(|l| matches!(l.phase, Phase::Watching(_)))
-        {
-            state.loan = None;
-            self.notify();
+        match &self.lock().loan {
+            Some(loan) if loan.mode == Mode::Borrowed => (loan.last_input
+                + interval.min(MAX_IDLE_GAP))
+            .min(loan.started + MAX_BORROW_DURATION),
+            _ => Instant::now(),
         }
     }
 
     fn finish(&self, owner: &Arc<Owner>) {
         let mut state = self.lock();
-        owner.stopped.get_or_init(|| "request ended");
-        if let Some(loan) = state.loan.as_mut().filter(|l| Arc::ptr_eq(&l.owner, owner)) {
-            if matches!(loan.phase, Phase::Watching(_)) {
-                return;
-            }
-            if loan.mode == Mode::Background
-                && !loan.busy
-                && loan.releases == 0
-                && loan.phase == Phase::Holding
-            {
-                loan.watch(loan.last_input + PASSIVE_GUARD);
-            } else {
-                loan.yield_focus();
-            }
-            self.notify();
+        owner.stop("request ended");
+        let Some(loan) = state.loan_of(owner).filter(|loan| loan.live()) else {
+            return;
+        };
+        if loan.mode == Mode::Background && loan.idle() && loan.phase == Phase::Holding {
+            loan.watch(loan.last_input + PASSIVE_GUARD);
+        } else {
+            loan.yield_focus();
         }
+        self.notify();
     }
 
-    fn release(&self, owner: &Arc<Owner>) {
-        if let Some(loan) = self
-            .lock()
-            .loan
-            .as_mut()
-            .filter(|l| Arc::ptr_eq(&l.owner, owner) && !matches!(l.phase, Phase::Watching(_)))
-        {
-            loan.revoke("request interrupted");
-            self.notify();
+    fn ensure_timer(&'static self, state: &mut State) -> Result<()> {
+        if !state.timer {
+            let timer = std::thread::Builder::new().name("cua-focus".into());
+            timer.spawn(move || self.timer())?;
+            state.timer = true;
         }
-    }
-
-    fn ensure_timer(&'static self) -> Result<()> {
-        static STARTED: OnceLock<Result<(), String>> = OnceLock::new();
-        STARTED
-            .get_or_init(|| {
-                std::thread::Builder::new()
-                    .name("cua-focus".into())
-                    .spawn(move || self.timer())
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            })
-            .clone()
-            .map_err(anyhow::Error::msg)
+        Ok(())
     }
 
     fn timer(&self) {
         let mut state = self.lock();
         loop {
-            if let Some(loan) = state.loan.as_mut() {
-                if matches!(loan.phase, Phase::Watching(end) if Instant::now() >= end) {
-                    state.loan = None;
-                    self.notify();
-                    continue;
-                }
-                loan.expire(Instant::now());
-                if loan.phase == Phase::Draining && !loan.busy && loan.releases == 0 {
-                    loan.phase = Phase::Restoring;
-                    let restore = loan.restore.take();
-                    let release = loan.release;
-                    let before = state.view.epoch;
-                    drop(state);
-                    // A native callback can itself wait on desktop events.
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        restore.map_or(Ok(None), |f| f(release))
-                    }))
-                    .map_err(|_| FocusCleanupError::Panicked)
-                    .and_then(|result| {
-                        result.map_err(|e| FocusCleanupError::Restore(e.to_string()))
-                    });
-                    state = self.lock();
-                    let mut finished = state.loan.take().unwrap();
-                    match result {
-                        Ok(Some(check)) => {
-                            if finished.watch_handback(&state, before, check) {
-                                state.loan = Some(finished);
-                            }
+            let now = Instant::now();
+            let due = match &mut state.loan {
+                None => None,
+                Some(loan) => {
+                    loan.expire(now);
+                    match loan.phase {
+                        Phase::Watching(end) if now >= end => {
+                            state.loan = None;
+                            self.notify();
+                            continue;
                         }
-                        Ok(None) => {}
-                        Err(error) => {
-                            let _ = finished.owner.failure.set(error);
-                            let _ = finished
-                                .owner
-                                .stopped
-                                .set("prior focus could not be restored");
+                        Phase::Draining if loan.idle() => {
+                            state = self.restore(state);
+                            self.notify();
+                            continue;
                         }
-                    }
-                    self.notify();
-                    continue;
-                }
-                if loan.phase != Phase::Draining {
-                    if let Some(end) = loan.deadline() {
-                        let left = end.saturating_duration_since(Instant::now());
-                        state = self
-                            .changed
-                            .wait_timeout(state, left)
-                            .unwrap_or_else(|p| p.into_inner())
-                            .0;
-                        continue;
+                        Phase::Draining => None,
+                        _ => loan.deadline(),
                     }
                 }
-            }
-            state = self.changed.wait(state).unwrap_or_else(|p| p.into_inner());
+            };
+            state = match due {
+                Some(end) => {
+                    let left = end.saturating_duration_since(now);
+                    unpoisoned(self.changed.wait_timeout(state, left)).0
+                }
+                None => unpoisoned(self.changed.wait(state)),
+            };
         }
+    }
+
+    /// Give focus back outside the lock: a native callback can itself wait on
+    /// desktop events.
+    fn restore<'a>(&'a self, mut state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        let before = state.view.epoch;
+        let loan = state.loan.as_mut().expect("a loan drains");
+        loan.phase = Phase::Restoring;
+        let (restore, release) = (loan.restore.take(), loan.release);
+        drop(state);
+        let restored = catch_unwind(AssertUnwindSafe(|| {
+            restore.map_or(Ok(None), |restore| restore(release))
+        }));
+        let mut state = self.lock();
+        let mut loan = state.loan.take().expect("a restoring loan stays");
+        let error = match restored {
+            Ok(Ok(Some(check))) => {
+                if loan.watch_handback(&state, before, check) {
+                    state.loan = Some(loan);
+                }
+                return state;
+            }
+            Ok(Ok(None)) => return state,
+            Ok(Err(error)) => FocusCleanupError::Restore(error.to_string()),
+            Err(_) => FocusCleanupError::Panicked,
+        };
+        let _ = loan.owner.failure.set(error);
+        loan.owner.stop("prior focus could not be restored");
+        state
     }
 }
 
@@ -1003,7 +997,7 @@ mod tests {
         let dispatch = DesktopMode::Foreground
             .scope(request(async {
                 let dispatch = Dispatch::current();
-                assert!(dispatch.background_machine().is_none());
+                assert_eq!(dispatch.mode, DesktopMode::Foreground);
                 dispatch.start_view(TARGET);
                 let worker = Worker::begin(TARGET, PRIOR, Mode::Borrowed, |_| {
                     panic!("direct input must not restore")
@@ -1024,7 +1018,7 @@ mod tests {
                         Dispatch::current().admit()
                     })
                     .unwrap();
-                assert!(dispatch.owner.as_ref().unwrap().lane.get().is_none());
+                assert!(dispatch.owner.as_ref().unwrap().attached.get().is_none());
                 assert!(
                     DesktopMode::prior::<Window>(|| panic!("unexpected foreground probe"))
                         .is_none()
@@ -1062,7 +1056,7 @@ mod tests {
                 assert!(spawn_blocking(DesktopMode::foreground).await.unwrap());
                 let isolated =
                     direct.for_tool("click", &serde_json::json!({"delivery_mode":"background"}));
-                assert!(isolated.background_machine().is_some());
+                assert_eq!(isolated.mode, DesktopMode::Background);
                 isolated
                     .scope(async {
                         assert_eq!(
@@ -1076,6 +1070,12 @@ mod tests {
             })
             .await;
         assert_eq!(DesktopMode::current(), DesktopMode::Background);
+    }
+
+    fn borrowed(hub: &DesktopState) -> bool {
+        let state = hub.lock();
+        let live = |l: &Loan| l.mode == Mode::Borrowed && l.live();
+        state.loan.as_ref().is_some_and(live)
     }
 
     #[test]
@@ -1177,7 +1177,7 @@ mod tests {
 
     #[test]
     fn a_closed_target_interrupts_its_loan_but_not_the_request() {
-        let hub = BackgroundMachine::default();
+        let hub = DesktopState::default();
         let held = loan(Instant::now());
         let owner = held.owner.clone();
         hub.lock().loan = Some(held);
@@ -1194,7 +1194,7 @@ mod tests {
 
     #[test]
     fn repaint_is_only_a_wake_and_unrelated_events_cannot_refresh_stale_proof() {
-        let hub = BackgroundMachine::default();
+        let hub = DesktopState::default();
         hub.lock().loan = Some(loan(Instant::now()));
         hub.publish(Event::Paint(TARGET.id));
         hub.publish(Event::Cursor);
@@ -1225,7 +1225,7 @@ mod tests {
 
     #[test]
     fn matching_focus_requires_new_native_evidence() {
-        let hub = BackgroundMachine::default();
+        let hub = DesktopState::default();
         hub.publish(Event::Focus(PRIOR));
         assert!(!hub.confirm(Instant::now(), || false));
         let mut samples = 0;
@@ -1244,7 +1244,7 @@ mod tests {
 
     #[test]
     fn confirmation_filters_preexisting_and_wrong_notifications() {
-        let hub = BackgroundMachine::default();
+        let hub = DesktopState::default();
         hub.publish(Event::Focus(PRIOR));
         let before = hub.snapshot();
         for event in [Event::Paint(PRIOR.id), Event::Focus(TARGET)] {
@@ -1272,7 +1272,7 @@ mod tests {
     #[test]
     fn passive_guard_cannot_follow_a_user_or_reclaim_a_superseded_lane() {
         let start = Instant::now();
-        let hub = BackgroundMachine::default();
+        let hub = DesktopState::default();
         let mut passive = loan(start);
         passive.mode = Mode::Background;
         let owner = passive.owner.clone();
@@ -1306,7 +1306,7 @@ mod tests {
 
     #[test]
     fn handback_replays_selection_and_never_renews_from_a_later_mapping() {
-        let hub = BackgroundMachine::default();
+        let hub = DesktopState::default();
         let mut held = loan(Instant::now());
         let owner = held.owner.clone();
         let check = || -> OnDialog { Box::new(|_| panic!("retired check ran")) };
@@ -1324,7 +1324,7 @@ mod tests {
         hub.lock().loan = Some(held);
         hub.publish(Event::Open(TARGET));
         hub.finish(&owner);
-        assert!(!hub.borrowed());
+        assert!(!borrowed(&hub));
         assert_eq!(
             hub.lock().loan.as_ref().unwrap().phase,
             Phase::Watching(event_time + HANDOFF_GRACE)
@@ -1347,7 +1347,7 @@ mod tests {
 
     #[test]
     fn a_cleared_selection_can_settle_but_cannot_confirm_a_late_dialog() {
-        let hub = BackgroundMachine::default();
+        let hub = DesktopState::default();
         let dialog = Window { id: 9, ..TARGET };
         let mut held = loan(Instant::now());
         held.phase = Phase::Restoring;
@@ -1363,7 +1363,7 @@ mod tests {
 
     #[test]
     fn a_retired_correction_stays_retired_on_return_to_the_same_dialog() {
-        let hub = BackgroundMachine::default();
+        let hub = DesktopState::default();
         let dialog = Window { id: 9, ..TARGET };
         for event in [
             Event::Focus(PRIOR),
@@ -1387,7 +1387,7 @@ mod tests {
 
     #[test]
     fn final_popup_guard_never_restarts_a_clock() {
-        let hub = BackgroundMachine::default();
+        let hub = DesktopState::default();
         let start = Instant::now();
         let mut held = loan(start);
         let limit = start + MAX_BORROW_DURATION;
@@ -1607,7 +1607,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn pending_release_is_not_a_drained_restore_error() {
-        let hub = BackgroundMachine::default();
+        let hub = DesktopState::default();
         let mut held = loan(Instant::now());
         held.phase = Phase::Draining;
         held.releases = 1;
@@ -1619,5 +1619,46 @@ mod tests {
             Some(FocusCleanupError::Pending)
         ));
         assert_eq!(hub.lock().loan.as_ref().unwrap().releases, 1);
+    }
+
+    #[test]
+    fn self_activated_followup_only_allows_guarded_target_focus_loss() {
+        const THIRD: u64 = 300;
+        let moved = Some(FOCUS_MOVED);
+        let follows = |stopped, alive, front, focus: u64, menu: bool| {
+            let window = |id| Window { pid: 0, id };
+            let seen = DesktopSnapshot {
+                focus: (focus != 0).then(|| window(focus)),
+                menu: menu.then(|| window(TARGET.id)),
+                ..Default::default()
+            };
+            self_activated(stopped, alive, front, &seen, TARGET.id, PRIOR.id)
+        };
+        let (target, prior) = (TARGET.id, PRIOR.id);
+        assert!(follows(moved, true, target, target, false));
+        assert!(
+            follows(moved, true, prior, target, false),
+            "the prior kept the live front while the target announced itself"
+        );
+        for (alive, front, focus, menu, why) in [
+            (true, THIRD, target, false, "a third window in front"),
+            (true, prior, THIRD, false, "a third window with the focus"),
+            (true, 0, target, false, "no window in front"),
+            (true, target, 0, false, "no window with the focus"),
+            (false, target, target, false, "a closed or covered target"),
+            (true, target, target, true, "an open menu"),
+        ] {
+            assert!(!follows(moved, alive, front, focus, menu), "{why}");
+        }
+        for other in [
+            Some("request interrupted"),
+            Some("target opened a modal window"),
+            Some("target opened a menu"),
+            Some("target closed"),
+            Some("desktop event stream disconnected"),
+            None,
+        ] {
+            assert!(!follows(other, true, target, target, false), "{other:?}");
+        }
     }
 }

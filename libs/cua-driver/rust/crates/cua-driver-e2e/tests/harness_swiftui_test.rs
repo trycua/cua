@@ -398,7 +398,7 @@ fn harness_swiftui_set_value_background() {
 /// the user's window. Opening a menu in an app that is not frontmost makes
 /// WindowServer order the menu's window group to the front; the key-focus guard
 /// puts the user's window back on its next 20 ms order poll
-/// (`ORDER_POLL` in core's `desktop_state/background/order.rs`), so the raise is
+/// (`ORDER_POLL` in core's `desktop_state/undo.rs`), so the raise is
 /// a frame or two. 100 ms is that poll plus the restore and this sampler's own
 /// period, and far below a raise that is never put back, which still fails the
 /// z-order oracle. Only this AXMenuButton cell tolerates a raise at all; every

@@ -635,7 +635,7 @@ impl super::backend::Native {
             WindowChangeDetector::snapshot_with_windows(prior_front, &mut pre_key_windows);
         let prompt = call.prompt;
 
-        let result = KEY_FOCUS.suppressed_over(
+        let result = KEY_FOCUS.suppressed(
             (!fg).then_some(pid),
             prior_front,
             "press_key.CGEvent",

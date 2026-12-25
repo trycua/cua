@@ -2632,6 +2632,7 @@ async fn resize_native_window(
             Some(pid),
             guard.prior(),
             "rcdp.window_geometry",
+            None,
             || async move {
                 tokio::task::spawn_blocking(move || {
                     macos_geometry::resize_window_by_id(

@@ -280,7 +280,6 @@ async fn protect_launch(
     wildcard: Option<cua_driver_core::desktop_state::SuppressionLease>,
     slow: bool,
 ) -> bool {
-    use cua_driver_core::desktop_state::Decision;
     use std::time::Duration;
     // Overlap the leases so no notification slips between them.
     let lease = crate::key_focus_guard::KEY_FOCUS.suppress(
@@ -297,7 +296,7 @@ async fn protect_launch(
     for _ in 0..5 {
         if !watch.is_armed()
             || crate::apps::frontmost_pid() != Some(pid)
-            || watch.decide(crate::hid_activity::user_switched_recently) == Decision::Leave
+            || !watch.may_undo(crate::hid_activity::user_switched_recently)
         {
             break;
         }

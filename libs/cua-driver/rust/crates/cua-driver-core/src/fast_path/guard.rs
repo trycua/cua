@@ -358,7 +358,7 @@ pub fn ensure_uncovered(
 ) -> anyhow::Result<Option<Value>> {
     let dispatch = Dispatch::current();
     let deadline = dispatch.limit(Instant::now() + RAISE_SETTLE);
-    let wait = |until| desktop().next_change(until);
+    let wait = |until| desktop().changed_after(desktop().snapshot().epoch, until);
     uncovered_by(mode(), target, deadline, || dispatch.check(), probe, wait)
 }
 

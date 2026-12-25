@@ -293,7 +293,7 @@ impl super::backend::Native {
         let prompt = call.prompt;
         let native_guard = element_guard.clone();
         let result = KEY_FOCUS
-            .suppressed_over(
+            .suppressed(
                 (!delivery_mode.is_foreground()).then_some(pid),
                 prior_front,
                 "type_text.AXSelectedText",

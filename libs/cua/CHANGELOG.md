@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.35.4](https://github.com/trycua/cua/compare/cua-sdk-v0.35.3...cua-sdk-v0.35.4) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua:** secure container starts probe the engine host once, and the RL-rollout guard times cold creates ([#9149](https://github.com/trycua/cua/issues/9149)) ([7f42da4](https://github.com/trycua/cua/commit/7f42da4161e167e36430207ccea0d4be9284438c)), closes [#7624](https://github.com/trycua/cua/issues/7624)
+
 ## [0.35.3](https://github.com/trycua/cua/compare/cua-sdk-v0.35.2...cua-sdk-v0.35.3) (2026-12-25)
 
 

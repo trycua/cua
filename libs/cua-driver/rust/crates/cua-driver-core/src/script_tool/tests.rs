@@ -17,12 +17,14 @@ use crate::{
 
 type Calls = Arc<Mutex<Vec<(String, Value)>>>;
 type Pacings = Arc<Mutex<Vec<(String, crate::pacing::StepPacing)>>>;
+type Windows = Arc<Mutex<Vec<Value>>>;
 
-/// Fake app: pid 42, window 7, a "Name" field and a "Save" button.
+/// Fake app: defaults to pid 42, window 7, a "Name" field and a "Save" button.
 struct Fake {
     def: ToolDef,
     calls: Calls,
     pacings: Pacings,
+    windows: Windows,
 }
 
 #[async_trait]
@@ -42,11 +44,13 @@ impl Tool for Fake {
             .unwrap()
             .push((name.clone(), args.clone()));
         match name.as_str() {
-            "list_windows" => ToolResult::text("windows").with_structured(json!({"windows": [{
-                "pid": 42, "window_id": 7, "app_name": "Notes", "title": "Draft",
-                "z_index": 1, "is_on_screen": true,
-                "bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0}
-            }]})),
+            "list_windows" => {
+                let mut windows = self.windows.lock().unwrap().clone();
+                if let Some(pid) = args.get("pid").and_then(Value::as_i64) {
+                    windows.retain(|window| window["pid"].as_i64() == Some(pid));
+                }
+                ToolResult::text("windows").with_structured(json!({"windows": windows}))
+            }
             "list_apps" => ToolResult::text("apps").with_structured(json!({"apps": [
                 {"pid": 42, "name": "Notes", "bundle_id": "com.example.notes", "running": true, "active": true}
             ]})),
@@ -71,12 +75,18 @@ struct Harness {
     registry: Arc<ToolRegistry>,
     calls: Calls,
     pacings: Pacings,
+    windows: Windows,
 }
 
 impl Harness {
     fn new() -> Self {
         let calls: Calls = Arc::default();
         let pacings: Pacings = Arc::default();
+        let windows: Windows = Arc::new(Mutex::new(vec![json!({
+            "pid": 42, "window_id": 7, "app_name": "Notes", "title": "Draft",
+            "z_index": 1, "is_on_screen": true,
+            "bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0}
+        })]));
         let mut registry = ToolRegistry::new();
         for name in crate::batch_tools::BATCHABLE_TOOLS
             .iter()
@@ -96,6 +106,7 @@ impl Harness {
                 },
                 calls: calls.clone(),
                 pacings: pacings.clone(),
+                windows: windows.clone(),
             }));
         }
         registry.register_session_tools();
@@ -106,6 +117,7 @@ impl Harness {
             registry,
             calls,
             pacings,
+            windows,
         }
     }
 
@@ -587,4 +599,81 @@ async fn script_actions_are_paced_as_batched_steps_and_reads_are_not() {
         "reads keep their own timing: {:?}",
         of("get_window_state")
     );
+}
+
+#[tokio::test]
+async fn script_actions_refuse_ambiguous_app_or_title_and_resolve_app_with_window_id() {
+    let harness = Harness::new();
+    *harness.windows.lock().unwrap() = vec![
+        json!({
+            "pid": 42, "window_id": 7, "app_name": "Notes", "title": "Draft 1",
+            "z_index": 1, "is_on_screen": true,
+            "bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0}
+        }),
+        json!({
+            "pid": 42, "window_id": 8, "app_name": "Notes", "title": "Draft 2",
+            "z_index": 2, "is_on_screen": true,
+            "bounds": {"x": 100.0, "y": 100.0, "width": 800.0, "height": 600.0}
+        }),
+    ];
+
+    for script in [
+        "await cua.call('press_key', {app: 'Notes', key: 'a'});",
+        "await cua.call('press_key', {app: 'Notes', window: 'Draft', key: 'a'});",
+        "await cua.call('press_key', {pid: 42, window: 'Draft', key: 'a'});",
+    ] {
+        let result = harness.run(script).await;
+        assert_eq!(result.is_error, Some(true), "{script}");
+        assert_eq!(
+            structured(&result)["error"]["code"],
+            "ambiguous_window",
+            "{script}: {}",
+            text(&result)
+        );
+    }
+    assert!(harness.calls("press_key").is_empty());
+
+    // Passing `app` + `window_id` without `pid` resolves `pid` via Locator::window
+    // instead of skipping lookup and forwarding a pid-less action.
+    let result = harness
+        .run("await cua.call('click', {app: 'Notes', window_id: 7, x: 10, y: 20});")
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let click = &harness.calls("click")[0];
+    assert_eq!(
+        (click["pid"].as_i64(), click["window_id"].as_u64()),
+        (Some(42), Some(7))
+    );
+    assert!(click.get("app").is_none());
+
+    // When `app` + `window_id` still matches two PIDs, it refuses as ambiguous.
+    harness.windows.lock().unwrap().push(json!({
+        "pid": 43, "window_id": 7, "app_name": "Notes", "title": "Other",
+        "z_index": 3, "is_on_screen": true,
+        "bounds": {"x": 200.0, "y": 200.0, "width": 800.0, "height": 600.0}
+    }));
+    let result = harness
+        .run("await cua.call('press_key', {app: 'Notes', window_id: 7, key: 'a'});")
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(
+        structured(&result)["error"]["code"],
+        "ambiguous_window",
+        "{}",
+        text(&result)
+    );
+    assert!(harness.calls("press_key").is_empty());
+
+    // An `app` + `window_id` that does not exist fails with `window_not_found`.
+    let result = harness
+        .run("await cua.call('press_key', {app: 'Notes', window_id: 99, key: 'a'});")
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(
+        structured(&result)["error"]["code"],
+        "window_not_found",
+        "{}",
+        text(&result)
+    );
+    assert!(harness.calls("press_key").is_empty());
 }

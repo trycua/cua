@@ -165,9 +165,10 @@ fn def() -> ToolDef {
             Ambiguous matches list candidates. Narrow the name or set `nth` (zero-based). Steps \
             inherit the window. With `app` alone, on-screen windows are searched topmost first so \
             a dialog on top is found by its own controls. When the element is in more than one \
-            window, or a step with no element names an app whose windows belong to more than one \
-            process, the step fails with code `ambiguous_window` and lists each window's pid, \
-            window_id and title instead of picking one; add `window` or pid and window_id.\n\
+            window, or a step with no element matches more than one on-screen window (except a \
+            same-process transient dialog over its owner for `app` alone), the step fails with \
+            code `ambiguous_window` and lists each window's pid, window_id and title instead of \
+            picking one; add `window` or pid and window_id.\n\
             \n\
             `wait_for` polls before the action and `expect` after it (10 s max per check). `text` \
             includes static rows. `gone:true` waits for disappearance.\n\
@@ -582,6 +583,7 @@ impl Plan {
                 app: None,
                 title: None,
                 on_screen: true,
+                transient_for: None,
             }),
             _ => None,
         };
@@ -894,6 +896,7 @@ async fn run_step(
                 app: None,
                 title: None,
                 on_screen: true,
+                transient_for: None,
             });
         } else if let Some(window) = token_window(registry, &args) {
             // A token-only step: its snapshot names the window later steps
@@ -1157,6 +1160,7 @@ fn typed_target_window(args: &Value) -> Option<Window> {
         app: None,
         title: None,
         on_screen: true,
+        transient_for: None,
     })
 }
 
@@ -1169,6 +1173,7 @@ fn token_window(registry: &ToolRegistry, args: &Value) -> Option<Window> {
         app: None,
         title: None,
         on_screen: true,
+        transient_for: None,
     })
 }
 
@@ -1280,6 +1285,7 @@ impl Recovery {
                     app: None,
                     title: None,
                     on_screen: true,
+                    transient_for: None,
                 },
                 screenshot: false,
                 why: format!(

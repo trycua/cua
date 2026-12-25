@@ -84,7 +84,7 @@ impl WindowSpec {
     }
 
     /// A spec that names one exact window needs no lookup.
-    fn exact(&self) -> Option<(i64, u64)> {
+    pub(crate) fn exact(&self) -> Option<(i64, u64)> {
         match (self.pid, self.window_id, &self.app, &self.title) {
             (Some(pid), Some(window_id), None, None) => Some((pid, window_id)),
             _ => None,
@@ -357,6 +357,8 @@ pub(crate) struct Window {
     pub app: Option<String>,
     pub title: Option<String>,
     pub on_screen: bool,
+    /// The window this one is a transient dialog of, when `list_windows` reports it.
+    pub transient_for: Option<u64>,
 }
 
 impl Window {
@@ -453,6 +455,70 @@ pub(crate) struct Checked {
     pub waited: Duration,
 }
 
+/// Error returned by an internal tool call inside [`Locator`].
+struct CallError {
+    code: Option<String>,
+    message: String,
+}
+
+impl CallError {
+    /// Whether the failure reports that the target window no longer exists
+    /// (closed mid-lookup), rather than a permission refusal, owner mismatch,
+    /// or other read failure that must not be skipped or retried blindly.
+    fn is_window_gone(&self) -> bool {
+        if let Some(code) = self.code.as_deref() {
+            return matches!(
+                code,
+                "not_found"
+                    | "window_closed"
+                    | "window_not_found"
+                    | "window_id_not_found"
+                    | "window_target_not_found"
+                    | "px_window_not_found"
+            );
+        }
+        // Linux and Windows `get_window_state` currently report missing
+        // windows as plain text without a structured `code`.
+        let lower = self.message.to_ascii_lowercase();
+        lower.contains("is stale or no longer running")
+            || lower.contains("no window with window_id")
+            || lower.contains("is not a live window")
+    }
+}
+
+/// Whether a `list_windows` entry is an eligible target window rather than an
+/// auxiliary surface (such as a sharing indicator or passive popup).
+fn is_target_window(window: &Value) -> bool {
+    cua_driver_contract::WindowKind::from_tag(window.get("kind").and_then(Value::as_str))
+        .is_target()
+}
+
+/// Whether `windows` (ordered frontmost first) forms a single same-process
+/// window with a transient dialog chain stacked directly above it: every
+/// window belongs to the same pid, and following `transient_for` from the
+/// frontmost window visits every window in the slice without cycles, ending
+/// at the single owner (`transient_for: None`).
+fn is_single_owner_dialog_stack(windows: &[Window]) -> bool {
+    let Some(first) = windows.first() else {
+        return false;
+    };
+    if windows.iter().any(|window| window.pid != first.pid) {
+        return false;
+    }
+    let mut visited = std::collections::HashSet::with_capacity(windows.len());
+    let mut current = first;
+    while visited.insert(current.window_id) {
+        let Some(owner_id) = current.transient_for else {
+            break;
+        };
+        let Some(owner) = windows.iter().find(|window| window.window_id == owner_id) else {
+            return false;
+        };
+        current = owner;
+    }
+    visited.len() == windows.len() && current.transient_for.is_none()
+}
+
 /// Window and element lookup through the registry.
 pub(crate) struct Locator<'a> {
     registry: &'a ToolRegistry,
@@ -491,21 +557,41 @@ impl<'a> Locator<'a> {
         args
     }
 
-    async fn call(&self, tool: &str, args: Value) -> Result<Value, String> {
+    async fn call_raw(&self, tool: &str, args: Value) -> Result<Value, CallError> {
         let result = self.registry.invoke(tool, self.with_session(args)).await;
         if result.is_error == Some(true) {
-            return Err(format!("{tool}: {}", first_text(&result)));
+            let code = result
+                .structured_content
+                .as_ref()
+                .and_then(|value| {
+                    value
+                        .get("code")
+                        .or_else(|| value.pointer("/refusal/code"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::to_owned);
+            return Err(CallError {
+                code,
+                message: format!("{tool}: {}", first_text(&result)),
+            });
         }
         Ok(result.structured_content.unwrap_or(Value::Null))
     }
 
+    async fn call(&self, tool: &str, args: Value) -> Result<Value, String> {
+        self.call_raw(tool, args)
+            .await
+            .map_err(|error| error.message)
+    }
+
     /// Resolve a spec to the one window an action without an element
-    /// selector goes to: the frontmost matching window, so a dialog that
-    /// opens on top gets the keys. A spec that names the window by `app` or
-    /// `window` title must not match windows of more than one process
-    /// (on-screen ones counted first): that fails with `ambiguous_window`
-    /// and the candidates, so input never lands in another instance's
-    /// document because it happened to be on top.
+    /// selector goes to. A spec that names `window` (title substring) must
+    /// match a single window (on-screen ones counted first), regardless of
+    /// pid. A spec that names `app` alone must also match a single window,
+    /// unless all matching windows form a single same-process transient
+    /// dialog chain stacked above its owner (when `list_windows` reports
+    /// `transient_for`), in which case the frontmost dialog wins. Otherwise
+    /// it fails with `ambiguous_window` and lists the candidates.
     pub async fn window(&self, spec: &WindowSpec) -> Result<Window, Miss> {
         if let Some((pid, window_id)) = spec.exact() {
             return Ok(Window {
@@ -514,6 +600,7 @@ impl<'a> Locator<'a> {
                 app: None,
                 title: None,
                 on_screen: true,
+                transient_for: None,
             });
         }
         let mut windows = self.listed_windows(spec).await?;
@@ -521,8 +608,9 @@ impl<'a> Locator<'a> {
             if windows.iter().any(|window| window.on_screen) {
                 windows.retain(|window| window.on_screen);
             }
-            let pid = windows[0].pid;
-            if windows.iter().any(|window| window.pid != pid) {
+            if windows.len() > 1
+                && (spec.title.is_some() || !is_single_owner_dialog_stack(&windows))
+            {
                 return Err(ambiguous_window(spec, "the step", &windows));
             }
         }
@@ -561,6 +649,7 @@ impl<'a> Locator<'a> {
         let mut candidates: Vec<&Value> = windows
             .iter()
             .filter(|window| window.get("pid").and_then(Value::as_i64).is_some())
+            .filter(|window| spec.window_id.is_some() || is_target_window(window))
             .collect();
         if let Some(app) = &spec.app {
             let by_name: Vec<&Value> = candidates
@@ -585,6 +674,7 @@ impl<'a> Locator<'a> {
             if candidates.is_empty() {
                 let mut apps: Vec<&str> = windows
                     .iter()
+                    .filter(|window| spec.window_id.is_some() || is_target_window(window))
                     .filter_map(|window| window.get("app_name").and_then(Value::as_str))
                     .collect();
                 apps.sort_unstable();
@@ -665,6 +755,7 @@ impl<'a> Locator<'a> {
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 on_screen: window.get("is_on_screen").and_then(Value::as_bool) != Some(false),
+                transient_for: window.get("transient_for").and_then(Value::as_u64),
             })
             .collect())
     }
@@ -737,7 +828,7 @@ impl<'a> Locator<'a> {
             }
         }
         let mut state = self
-            .call(
+            .call_raw(
                 "get_window_state",
                 json!({
                     "pid": window.pid,
@@ -747,7 +838,14 @@ impl<'a> Locator<'a> {
                 }),
             )
             .await
-            .map_err(|error| Miss::new("read_failed", error).in_window(window))?;
+            .map_err(|error| {
+                let code = if error.is_window_gone() {
+                    "window_not_found"
+                } else {
+                    "read_failed"
+                };
+                Miss::new(code, error.message).in_window(window)
+            })?;
         // Full trees can contain thousands of rows. Move the two fields
         // the locator consumes instead of cloning the entire projection.
         let elements = match state.get_mut("elements").map(Value::take) {
@@ -813,25 +911,34 @@ impl<'a> Locator<'a> {
     /// matches are the useful ones.
     async fn find_once(&self, spec: &WindowSpec, element: &ElementSpec) -> Result<Found, Miss> {
         let windows = self.search_windows(spec).await?;
-        // (search order, outcome) of the first hit and the first refusal.
-        let mut found: Option<(usize, Found)> = None;
-        let mut first_refusal: Option<(usize, Miss)> = None;
+        let mut found: Option<Found> = None;
+        let mut refusal: Option<Miss> = None;
         let mut holding: Vec<Window> = Vec::new();
         let mut best_miss: Option<(usize, Miss)> = None;
-        for (order, window) in windows.iter().enumerate() {
-            let read = self.read(window).await?;
+        let mut gone_miss: Option<Miss> = None;
+        let mut searched = 0usize;
+        for window in &windows {
+            let read = match self.read(window).await {
+                Ok(read) => read,
+                Err(miss) if windows.len() > 1 && miss.code == "window_not_found" => {
+                    gone_miss.get_or_insert(miss);
+                    continue;
+                }
+                Err(mut miss) if spec.exact().is_some() && miss.code == "window_not_found" => {
+                    miss.code = "read_failed";
+                    return Err(miss);
+                }
+                Err(miss) => return Err(miss),
+            };
+            searched += 1;
             match pick(&read, element) {
                 Ok(hit) => {
                     holding.push(window.clone());
-                    found.get_or_insert((order, hit));
+                    found.get_or_insert(hit);
                 }
-                Err(miss) if miss.code == "ambiguous" => {
+                Err(miss) if matches!(miss.code, "ambiguous" | "not_addressable") => {
                     holding.push(window.clone());
-                    first_refusal.get_or_insert((order, miss.in_window(window)));
-                }
-                Err(miss) if miss.code == "not_addressable" => {
-                    holding.push(window.clone());
-                    first_refusal.get_or_insert((order, miss.in_window(window)));
+                    refusal.get_or_insert(miss.in_window(window));
                 }
                 Err(miss) => {
                     let size = read.elements.len();
@@ -844,20 +951,17 @@ impl<'a> Locator<'a> {
         if holding.len() > 1 {
             return Err(ambiguous_window(spec, &element.describe(), &holding));
         }
-        // A refusal in a window searched before the hit's wins.
-        match (first_refusal, found) {
-            (Some((refused, miss)), Some((hit, _))) if refused < hit => return Err(miss),
-            (_, Some((_, hit))) => return Ok(hit),
-            (Some((_, miss)), None) => return Err(miss),
-            (None, None) => {}
+        if let Some(hit) = found {
+            return Ok(hit);
         }
-        let (_, mut miss) = best_miss.expect("search_windows is never empty");
-        if windows.len() > 1 {
-            miss.message = format!(
-                "{} (searched {} windows of the app)",
-                miss.message,
-                windows.len()
-            );
+        if let Some(miss) = refusal {
+            return Err(miss);
+        }
+        let Some((_, mut miss)) = best_miss else {
+            return Err(gone_miss.expect("search_windows is never empty"));
+        };
+        if searched > 1 {
+            miss.message = format!("{} (searched {searched} windows of the app)", miss.message);
         }
         Err(miss)
     }
@@ -890,6 +994,10 @@ impl<'a> Locator<'a> {
                 // A window that closed between the lookup and the read has
                 // no elements left.
                 Err(_) if check.gone => continue,
+                Err(mut miss) if spec.exact().is_some() && miss.code == "window_not_found" => {
+                    miss.code = "read_failed";
+                    return Err(miss);
+                }
                 Err(miss) => return Err(miss),
             };
             match evaluate(check, &read) {
@@ -1740,6 +1848,7 @@ mod tests {
                 app: Some("Demo".into()),
                 title: Some("Doc".into()),
                 on_screen: true,
+                transient_for: None,
             },
             elements,
             markdown: markdown.to_owned(),
@@ -2084,5 +2193,106 @@ mod tests {
         assert_eq!(window.pid, Some(3));
         assert_eq!(element.name.as_deref(), Some("Go"));
         assert_eq!(args.keys().collect::<Vec<_>>(), ["count", "pid"]);
+    }
+
+    #[test]
+    fn single_owner_dialog_stack_requires_one_acyclic_same_pid_chain() {
+        let win = |pid, window_id, transient_for| Window {
+            pid,
+            window_id,
+            app: Some("Demo".into()),
+            title: Some(format!("W{window_id}")),
+            on_screen: true,
+            transient_for,
+        };
+        assert!(!is_single_owner_dialog_stack(&[]));
+        // Single dialog over owner and nested dialog over dialog.
+        assert!(is_single_owner_dialog_stack(&[
+            win(42, 8, Some(7)),
+            win(42, 7, None),
+        ]));
+        assert!(is_single_owner_dialog_stack(&[
+            win(42, 9, Some(8)),
+            win(42, 8, Some(7)),
+            win(42, 7, None),
+        ]));
+        // Two independent documents, even with a dialog on one.
+        assert!(!is_single_owner_dialog_stack(&[
+            win(42, 8, None),
+            win(42, 7, None),
+        ]));
+        assert!(!is_single_owner_dialog_stack(&[
+            win(42, 8, Some(7)),
+            win(42, 7, None),
+            win(42, 10, None),
+        ]));
+        // Two sibling dialogs above one owner.
+        assert!(!is_single_owner_dialog_stack(&[
+            win(42, 9, Some(7)),
+            win(42, 8, Some(7)),
+            win(42, 7, None),
+        ]));
+        // Owner in front of a modeless dialog.
+        assert!(!is_single_owner_dialog_stack(&[
+            win(42, 7, None),
+            win(42, 8, Some(7)),
+        ]));
+        // Cycles, self-references, dangling owners, and cross-pid chains.
+        assert!(!is_single_owner_dialog_stack(&[
+            win(42, 8, Some(8)),
+            win(42, 7, None),
+        ]));
+        assert!(!is_single_owner_dialog_stack(&[
+            win(42, 8, Some(7)),
+            win(42, 7, Some(8)),
+        ]));
+        assert!(!is_single_owner_dialog_stack(&[
+            win(42, 8, Some(99)),
+            win(42, 7, None),
+        ]));
+        assert!(!is_single_owner_dialog_stack(&[
+            win(43, 8, Some(7)),
+            win(42, 7, None),
+        ]));
+    }
+
+    #[test]
+    fn call_error_classifies_only_gone_windows_as_retryable() {
+        let with_code = |code: &str, message: &str| CallError {
+            code: Some(code.to_owned()),
+            message: message.to_owned(),
+        };
+        let plain = |message: &str| CallError {
+            code: None,
+            message: message.to_owned(),
+        };
+        for code in [
+            "not_found",
+            "window_closed",
+            "window_not_found",
+            "window_id_not_found",
+            "window_target_not_found",
+            "px_window_not_found",
+        ] {
+            assert!(with_code(code, "gone").is_window_gone(), "{code}");
+        }
+        assert!(plain("get_window_state: Window target pid 42, window_id 8 is stale or no longer running; refresh list_windows.").is_window_gone());
+        assert!(plain("get_window_state: No window with window_id 8 exists.").is_window_gone());
+        assert!(
+            plain("get_window_state: window_id 8 is not a live window (closed)").is_window_gone()
+        );
+
+        for code in [
+            "permission_denied",
+            "window_owner_pid_mismatch",
+            "ambiguous_window_target",
+            "window_target_resolution_failed",
+        ] {
+            assert!(
+                !with_code(code, "window_id 8 is not a live window").is_window_gone(),
+                "structured code {code} must not fall back to plain-text matching"
+            );
+        }
+        assert!(!plain("get_window_state: AX tree walk failed: timeout").is_window_gone());
     }
 }

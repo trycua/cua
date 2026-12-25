@@ -661,13 +661,14 @@ impl<'a> Api<'a> {
                 json!(found.token().unwrap_or_default()),
             );
             target = Some(json!({"window": found.window.to_json(), "element": found.describe()}));
-        } else if window.window_id.is_none()
-            && (window.pid.is_some() || window.app.is_some() || window.title.is_some())
+        } else if !window.is_empty()
+            && window.exact().is_none()
             && !args.contains_key("element_token")
         {
-            // Pixel and focus targets act on the app's frontmost window;
-            // an app or title matching windows of several processes is
-            // refused as ambiguous.
+            // Pixel and focus targets resolve any non-exact window spec; an
+            // `app` or `window` selector matching more than one candidate
+            // window (other than a same-process transient dialog over its owner
+            // for `app` alone) is refused as ambiguous.
             let resolved = self
                 .locator
                 .window(&window)

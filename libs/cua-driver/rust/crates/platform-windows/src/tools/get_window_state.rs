@@ -148,26 +148,41 @@ mod get_window_state_actions_tests {
     fn uipi_degradation_does_not_recommend_pixel_clicks() {
         let mut structured = json!({});
         let refusal = "uia_uipi_blocked: window 0x10 (pid 42) runs at High integrity";
-        apply_uipi_degradation(&mut structured, refusal);
+        apply_uia_refusal(&mut structured, refusal, true);
         assert_eq!(structured["degraded"], true);
         assert_eq!(structured["degraded_reason"], refusal);
         assert_eq!(structured["escalation"]["recommended"], "elevate");
-        assert_ne!(structured["escalation"]["recommended"], "px");
         let reason = structured["escalation"]["reason"].as_str().unwrap();
-        assert!(reason.contains("screenshot"), "{reason}");
-        assert!(reason.contains("elevated"), "{reason}");
+        assert!(
+            reason.contains("the screenshot in this response"),
+            "{reason}"
+        );
         assert!(reason.contains("non-elevated"), "{reason}");
-        assert!(!reason.contains("act by pixel"), "{reason}");
+        assert!(!reason.contains("Act by pixel"), "{reason}");
     }
 
     #[test]
     fn an_unknown_integrity_level_recommends_a_pixel_action() {
         let mut structured = json!({});
         let refusal = "uia_integrity_unknown: window 0x10 (pid 42) denied access";
-        apply_uipi_degradation(&mut structured, refusal);
+        apply_uia_refusal(&mut structured, refusal, true);
         assert_eq!(structured["degraded"], true);
         assert_eq!(structured["degraded_reason"], refusal);
         assert_eq!(structured["escalation"]["recommended"], "px");
+    }
+
+    #[test]
+    fn a_refused_tree_only_read_does_not_point_at_a_missing_screenshot() {
+        for refusal in ["uia_uipi_blocked: x", "uia_integrity_unknown: x"] {
+            let mut structured = json!({});
+            apply_uia_refusal(&mut structured, refusal, false);
+            let reason = structured["escalation"]["reason"].as_str().unwrap();
+            assert!(
+                !reason.contains("the screenshot in this response"),
+                "{reason}"
+            );
+            assert!(reason.contains("a new screenshot"), "{reason}");
+        }
     }
 }
 
@@ -220,26 +235,34 @@ async fn read_window<T, I>(
 /// (`PostMessage` / `SendInput`), so direct callers to observe the screenshot
 /// and run Cua Driver elevated (or use a non-elevated instance). When the level
 /// is unknown, input may work, so the next step is a pixel action.
-fn apply_uipi_degradation(structured: &mut serde_json::Value, refusal: &str) {
+fn apply_uia_refusal(structured: &mut serde_json::Value, refusal: &str, has_screenshot: bool) {
+    let screenshot = if has_screenshot {
+        "the screenshot in this response"
+    } else {
+        "a new screenshot (this response has none)"
+    };
+    let (recommended, reason) = if refusal.starts_with(crate::input::UIA_UIPI_BLOCKED) {
+        (
+            "elevate",
+            format!(
+                "observation-only: UIPI blocks UI Automation and input (including pixel \
+                 clicks, PostMessage, and SendInput) against this window at Cua Driver's \
+                 current integrity level. Observe {screenshot}, run Cua Driver elevated to \
+                 interact with it, or interact with a non-elevated instance of the app."
+            ),
+        )
+    } else {
+        (
+            "px",
+            format!(
+                "the target's integrity level is unknown, so its UI Automation tree was not \
+                 read. Act by pixel (x,y) off {screenshot} and check the effect afterwards."
+            ),
+        )
+    };
     structured["degraded"] = json!(true);
     structured["degraded_reason"] = json!(refusal);
-    if !refusal.starts_with(crate::input::UIA_UIPI_BLOCKED) {
-        structured["escalation"] = json!({
-            "recommended": "px",
-            "reason": "the target's integrity level is unknown, so its UI Automation tree was \
-                       not read. Act by pixel (x,y) off the screenshot in this response and \
-                       check the effect in a new one."
-        });
-        return;
-    }
-    structured["escalation"] = json!({
-        "recommended": "elevate",
-        "reason": "observation-only: UIPI blocks UI Automation and input \
-                   (including pixel clicks, PostMessage, and SendInput) against \
-                   this window at Cua Driver's current integrity level. Observe \
-                   the returned screenshot, run Cua Driver elevated to interact \
-                   with it, or interact with a non-elevated instance of the app."
-    });
+    structured["escalation"] = json!({ "recommended": recommended, "reason": reason });
 }
 
 impl super::backend::Native {
@@ -322,32 +345,9 @@ impl super::backend::Native {
         // the budget
         // the response carries an empty tree flagged `truncated` instead of an
         // error, and the screenshot below still comes back.
-        // A window above the Driver's integrity level, or whose level is denied
-        // to it, is never walked: UIPI blocks its tree, and the walk has crashed uiautomationcore.dll
-        // inside the Driver (#3656). The screenshot below still comes back.
-        let uipi_refusal = if want_tree {
-            crate::input::uia_walk_blocked_by_uipi(hwnd)
-        } else {
-            None
-        };
-        let walk_refusal = uipi_refusal.clone();
         let walk = async move {
             if !want_tree {
                 return Ok(None);
-            }
-            if let Some(refusal) = walk_refusal {
-                let tree = crate::uia::UiaTreeResult {
-                    tree_markdown: refusal,
-                    nodes: Vec::new(),
-                    elements_complete: false,
-                };
-                let payload = crate::uia::snapshot::UiaSnapshot::from_nodes(
-                    &mut [],
-                    crate::uia::snapshot::SnapshotKind::Uia,
-                );
-                let walk = cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements)
-                    .outcome();
-                return Ok(Some((tree, payload, walk, false)));
             }
             let started = std::time::Instant::now();
             let limit = std::time::Duration::from_millis(timeout_ms) + UIA_WALK_BACKSTOP_GRACE;
@@ -484,6 +484,9 @@ impl super::backend::Native {
                     frame_input,
                 );
                 if let Some((tr, walk, chromium_occluded)) = walked {
+                    let uia_refusal = (tr.nodes.is_empty()
+                        && crate::input::is_uia_walk_refusal(&tr.tree_markdown))
+                    .then(|| tr.tree_markdown.clone());
                     let is_msaa = tr.nodes.iter().any(|node| node.msaa_role.is_some());
                     let mut tree = Projection::new(
                         tr.nodes.iter().map(crate::uia::UiaNode::row),
@@ -530,8 +533,8 @@ impl super::backend::Native {
                     // UIA tree means element_index has nothing to bind to, so the
                     // deliberate move is an element px action — read the screenshot
                     // already in this response and click by pixel (x,y).
-                    if let Some(refusal) = uipi_refusal.as_deref() {
-                        apply_uipi_degradation(&mut structured, refusal);
+                    if let Some(refusal) = uia_refusal {
+                        apply_uia_refusal(&mut structured, &refusal, screenshot_opt.is_some());
                     } else if is_msaa {
                         structured["degraded"] = json!(true);
                         structured["degraded_reason"] = json!(

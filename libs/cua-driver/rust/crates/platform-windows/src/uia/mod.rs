@@ -344,6 +344,23 @@ pub(crate) fn walk_window_state(
     unsafe { walk_tree_unsafe(hwnd, query, max_depth, budget, Some(pid)) }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum TreeReader {
+    Msaa,
+    Uia,
+    Refused(String),
+}
+
+/// Refuse only a UIA walk: walking a higher-integrity window's tree has crashed
+/// uiautomationcore.dll inside the Driver (#3656). A window read through MSAA
+/// never enters that DLL's walk, so it needs no integrity check.
+fn tree_reader(msaa: bool, refusal: impl FnOnce() -> Option<String>) -> TreeReader {
+    if msaa {
+        return TreeReader::Msaa;
+    }
+    refusal().map_or(TreeReader::Uia, TreeReader::Refused)
+}
+
 unsafe fn walk_tree_unsafe(
     hwnd: u64,
     query: Option<&str>,
@@ -354,11 +371,6 @@ unsafe fn walk_tree_unsafe(
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
-    // Refuse before any UIA call: walking a higher-integrity window's tree
-    // has crashed uiautomationcore.dll inside the Driver (#3656).
-    if let Some(refusal) = crate::input::uia_walk_blocked_by_uipi(hwnd) {
-        return unread_tree(refusal);
-    }
     let hwnd_win = HWND(hwnd as *mut _);
     // Layered + noactivate + toolwindow overlays (the Wails floating ball in
     // #5783) have been seen to crash uiautomationcore.dll during the subtree
@@ -385,8 +397,14 @@ unsafe fn walk_tree_unsafe(
     // The UIA pattern dispatches we lose for SALFRAME (Toggle / Select /
     // ExpandCollapse) only matter for WinUI3 controls, which VCL doesn't
     // host. Net win.
-    if floating_overlay || crate::win32::combo::class_name(hwnd as isize).starts_with("SAL") {
-        return crate::msaa::walk_msaa_tree_budgeted(hwnd, query, max_depth, budget);
+    let msaa =
+        floating_overlay || crate::win32::combo::class_name(hwnd as isize).starts_with("SAL");
+    match tree_reader(msaa, || crate::input::uia_walk_blocked_by_uipi(hwnd)) {
+        TreeReader::Msaa => {
+            return crate::msaa::walk_msaa_tree_budgeted(hwnd, query, max_depth, budget)
+        }
+        TreeReader::Refused(refusal) => return unread_tree(refusal),
+        TreeReader::Uia => {}
     }
 
     nav::with_client(|client| walk_client(client, hwnd_win, query, max_depth, budget, popup_pid))
@@ -1038,6 +1056,17 @@ pub(crate) fn format_node_line(node: &UiaNode) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_uia_refusal_does_not_stop_an_msaa_read() {
+        let refused = || Some("uia_integrity_unknown: denied".to_owned());
+        assert_eq!(tree_reader(true, refused), TreeReader::Msaa);
+        assert_eq!(
+            tree_reader(false, refused),
+            TreeReader::Refused("uia_integrity_unknown: denied".into())
+        );
+        assert_eq!(tree_reader(false, || None), TreeReader::Uia);
+    }
 
     #[test]
     fn desktop_fallback_excludes_other_frames_in_the_same_host_process() {

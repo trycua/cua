@@ -267,6 +267,11 @@ pub fn uia_walk_blocked_by_uipi(hwnd: u64) -> Option<String> {
     higher_integrity_owner(hwnd).map(|gap| uia_walk_refusal(hwnd, gap))
 }
 
+/// Whether an unread tree's text is a [`uia_walk_blocked_by_uipi`] refusal.
+pub fn is_uia_walk_refusal(text: &str) -> bool {
+    text.starts_with(UIA_UIPI_BLOCKED) || text.starts_with(UIA_INTEGRITY_UNKNOWN)
+}
+
 fn uia_walk_refusal(hwnd: u64, gap: IntegrityGap) -> String {
     match gap {
         IntegrityGap::Higher {
@@ -277,7 +282,7 @@ fn uia_walk_refusal(hwnd: u64, gap: IntegrityGap) -> String {
             "{UIA_UIPI_BLOCKED}: window 0x{hwnd:x} (pid {pid}) runs at {} integrity and \
              Cua Driver runs at {} integrity, so UIPI blocks its UI Automation tree and \
              input (including pixel clicks, PostMessage, and SendInput). Cua Driver did \
-             not walk it. Observe the returned screenshot, run Cua Driver elevated (at the \
+             not walk it. Observe it by screenshot, run Cua Driver elevated (at the \
              target's integrity level) to interact with it, or use a non-elevated instance \
              of the app.",
             il_name(target_rid),
@@ -469,6 +474,7 @@ mod integrity_tests {
             "{uia}"
         );
         assert!(uia.contains("Input is not refused"), "{uia}");
+        assert!(is_uia_walk_refusal(&uia));
         assert_eq!(post_message_refusal(0x4321, denied), None);
 
         let higher = IntegrityGap::Higher {

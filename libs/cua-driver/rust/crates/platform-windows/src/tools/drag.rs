@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::foreground_error::foreground_input_error;
 use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::protocol::ToolResult;
 use serde_json::json;
@@ -250,21 +251,7 @@ impl super::backend::Native {
                      from screen ({sx_from},{sy_from}) → ({sx_to},{sy_to}) \
                      in {duration_ms}ms / {steps} steps (delivery_mode:foreground)."
                 )),
-                Ok(Err(e)) => {
-                    let message = e.to_string();
-                    if message.starts_with("foreground_unavailable:") {
-                        // Nothing was sent; give callers the structured code
-                        // and its recovery hint rather than bare text.
-                        ToolResult::error(message).with_structured(json!({
-                            "code": "foreground_unavailable",
-                            "effect": "refused",
-                            "pid": pid,
-                            "window_id": hwnd,
-                        }))
-                    } else {
-                        ToolResult::error(message)
-                    }
-                }
+                Ok(Err(e)) => foreground_input_error(e, hwnd),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }

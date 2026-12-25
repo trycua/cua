@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::foreground_error::foreground_input_error;
 use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::protocol::ToolResult;
 use serde_json::{json, Value};
@@ -165,7 +166,7 @@ impl super::backend::Native {
                     "scope": "desktop", "path": "SendInput", "key": key_display,
                     "effect": "unverifiable"
                 })),
-                Ok(Err(error)) => crate::typing_turn::foreground_input_error(error),
+                Ok(Err(error)) => foreground_input_error(error, hwnd),
                 Err(error) => ToolResult::error(format!("desktop key task failed: {error}")),
             };
         }
@@ -389,7 +390,7 @@ impl super::backend::Native {
                 Ok(Ok(())) => ToolResult::text(format!(
                     "✅ Sent {key_display} via SendInput on pid {pid} (delivery_mode:foreground)."
                 )),
-                Ok(Err(e)) => crate::typing_turn::foreground_input_error(e),
+                Ok(Err(e)) => foreground_input_error(e, hwnd),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }

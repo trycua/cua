@@ -900,8 +900,8 @@ where
         .err()
         .map(|error| format!("; UIA SetFocus failed: {error}"))
         .unwrap_or_default();
-    anyhow::bail!(
-        "foreground_unavailable: Windows did not confirm keyboard focus on exact UIA element \
+    crate::foreground_error::refuse_foreground!(
+        "Windows did not confirm keyboard focus on exact UIA element \
          [{element_index}] in HWND 0x{hwnd:x}{detail}; no keyboard input was sent"
     )
 }

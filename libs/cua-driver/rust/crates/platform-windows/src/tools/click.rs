@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::foreground_error::foreground_input_error;
 use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{action_record::ActionTransport, protocol::ToolResult};
 use serde_json::{json, Value};
@@ -654,7 +655,7 @@ impl super::backend::Native {
                     // SendInput dispatched but is not driver-verifiable (no read-back).
                     .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" }))
                 }
-                Ok(Err(e)) => ToolResult::error(e.to_string()),
+                Ok(Err(e)) => foreground_input_error(e, hwnd_u),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }
@@ -871,7 +872,7 @@ impl super::backend::Native {
                     .with_structured(
                         json!({ "path": "msaa", "verified": false, "effect": "unverifiable" }),
                     ),
-                    Ok(Err(e)) => ToolResult::error(e.to_string()),
+                    Ok(Err(e)) => foreground_input_error(e, hwnd),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -1036,7 +1037,7 @@ impl super::backend::Native {
                         "✅ Performed SendInput click on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
                     ))
                     .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" })),
-                    Ok(Err(e)) => ToolResult::error(e.to_string()),
+                    Ok(Err(e)) => foreground_input_error(e, hwnd),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -1332,7 +1333,7 @@ impl super::backend::Native {
                         ))
                         .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" }))
                     }
-                    Ok(Err(e)) => ToolResult::error(e.to_string()),
+                    Ok(Err(e)) => foreground_input_error(e, hwnd),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }

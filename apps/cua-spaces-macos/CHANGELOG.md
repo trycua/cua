@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.45.5](https://github.com/trycua/cua/compare/cua-spaces-v0.45.4...cua-spaces-v0.45.5) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-daemon-core:** cut a long error to fit in a status ([#9203](https://github.com/trycua/cua/issues/9203)) ([41f2453](https://github.com/trycua/cua/commit/41f2453a5d93a39080f6f35cf0d21223403d64a7))
+
 ## [0.45.4](https://github.com/trycua/cua/compare/cua-spaces-v0.45.3...cua-spaces-v0.45.4) (2026-12-25)
 
 

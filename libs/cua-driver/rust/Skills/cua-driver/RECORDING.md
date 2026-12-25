@@ -53,9 +53,9 @@ assuming the convenience command supports every raw-tool argument.
   responsible runtime's grant. Permission status is not proof of live capture.
 - Windows video uses ffmpeg `gdigrab`; the runtime must be in the interactive
   desktop session.
-- Linux X11 video uses ffmpeg `x11grab`. Native Wayland routes by compositor:
-  GNOME uses the trusted Shell helper frames, wlroots compositors use
-  `wf-recorder`, and compositors without wlr-screencopy (KDE/KWin) use the
+- Linux X11 video uses ffmpeg `x11grab`. Native Wayland routes by protocol:
+  those with wlr-screencopy (Sway and other wlroots compositors) use
+  `wf-recorder`, and the rest (GNOME, KDE) use the
   xdg-desktop-portal ScreenCast, which needs a `portal-capture` build, the
   PipeWire client library (`libpipewire-0.3-0`), and a one-time monitor grant
   in the portal dialog; see [LINUX.md](LINUX.md).
@@ -96,12 +96,10 @@ Each action writes to `turn-NNNNN/` (five-digit zero-padded counter):
   `evidence.json` records `click.source_image` and the `click_source` capture
   status. The original before/after images and state remain intact.
   **Both addressing modes are covered:** explicit
-  `x, y` clicks use the platform's recording-coordinate mapping, and
+  `x, y` clicks are drawn where they were given, and
   `element_token`-addressed clicks resolve to the element's center
   via the live AX/UIA cache, then convert to the retained image's coordinate
-  space. Native Hyprland recording retains the output image, so both kinds of
-  marker use output coordinates. Pixel markers also account for the target
-  window's origin and any snapshot resize. Absent for non-click tools.
+  space. Absent for non-click tools.
   It is also absent, and explicitly
   classified as not applicable, when the driver refuses a click before target
   resolution; no input was aimed in that case. A successful plain macOS AX,

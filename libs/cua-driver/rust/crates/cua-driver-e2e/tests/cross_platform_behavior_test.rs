@@ -1176,15 +1176,6 @@ fn run_pointer_action(
         response.text()
     );
     assert_fixture_contains(fixture, expected_marker);
-    if action == "left_click" {
-        assert_native_hyprland_semantic_route(
-            fixture,
-            "left_click",
-            addressing,
-            delivery,
-            &response,
-        );
-    }
     delivered_observation()
 }
 
@@ -1717,7 +1708,6 @@ fn run_scroll_action(fixture: &mut Fixture, addressing: &str, delivery: &str) ->
         response.text(),
         response.raw
     );
-    assert_native_hyprland_semantic_route(fixture, "scroll", addressing, delivery, &response);
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         if fixture_scroll_reached_viewport(&fixture.journal.snapshot()) {
@@ -1795,7 +1785,6 @@ fn run_child_window_action(fixture: &mut Fixture, addressing: &str, delivery: &s
         response.text()
     );
     assert_fixture_contains(fixture, "child_windows=1");
-    assert_native_hyprland_semantic_route(fixture, "child_window", addressing, delivery, &response);
     delivered_observation()
 }
 
@@ -1860,91 +1849,7 @@ fn linux_real_pointer_input_available() -> bool {
     false
 }
 
-fn native_hyprland_semantic_input_available() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        // AT-SPI does not need an input-plugin socket. DISPLAY can coexist
-        // with native Wayland for XWayland clients in the same desktop.
-        platform_linux::wayland::is_wayland() && platform_linux::wayland::hyprland::is_session()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
-}
-
-fn native_hyprland_semantic_case(
-    available: bool,
-    host: &str,
-    action: &str,
-    targeting: Targeting,
-    delivery: Delivery,
-) -> bool {
-    // These fixture controls have proven focus-free AT-SPI actions. Do not
-    // extend this to other PX targets merely because they accept a click.
-    available
-        && delivery == Delivery::Background
-        && matches!(
-            (host, action, targeting),
-            ("electron" | "tauri", "left_click", Targeting::Px)
-                | ("electron" | "tauri", "child_window", Targeting::Px)
-                | ("electron", "scroll", Targeting::Ax)
-        )
-}
-
-fn assert_native_hyprland_semantic_route(
-    fixture: &Fixture,
-    action: &str,
-    addressing: &str,
-    delivery: &str,
-    response: &ToolResponse,
-) {
-    let targeting = match addressing {
-        "ax" => Targeting::Ax,
-        "px" => Targeting::Px,
-        _ => Targeting::NotApplicable,
-    };
-    if delivery == "background"
-        && native_hyprland_semantic_case(
-            native_hyprland_semantic_input_available(),
-            fixture.name,
-            action,
-            targeting,
-            Delivery::Background,
-        )
-    {
-        assert_eq!(
-            response.action_route(),
-            Some("accessibility"),
-            "{}",
-            response.raw
-        );
-        assert_eq!(
-            response.action_delivery_mode(),
-            Some("background"),
-            "{}",
-            response.raw
-        );
-    }
-}
-
 fn shared_case(spec: &HostSpec, action: &str, addressing: &str, delivery: &str) -> CaseSpec {
-    shared_case_with_native_hyprland(
-        spec,
-        action,
-        addressing,
-        delivery,
-        native_hyprland_semantic_input_available(),
-    )
-}
-
-fn shared_case_with_native_hyprland(
-    spec: &HostSpec,
-    action: &str,
-    addressing: &str,
-    delivery: &str,
-    native_hyprland: bool,
-) -> CaseSpec {
     let targeting = match addressing {
         "ax" => Targeting::Ax,
         "px" => Targeting::Px,
@@ -1957,15 +1862,12 @@ fn shared_case_with_native_hyprland(
     };
     let scenario = format!("{action}_{addressing}_{delivery}");
     let cell_id = format!("{}-{}-{scenario}", std::env::consts::OS, spec.name).replace('_', "-");
-    let native_semantic =
-        native_hyprland_semantic_case(native_hyprland, spec.name, action, targeting, delivery_kind);
     let linux_x11 = cfg!(target_os = "linux")
         && std::env::var_os("CUA_INJECT_SOCKET").is_none()
         && cua_driver_testkit::e2e::DisplayServer::current()
             == cua_driver_testkit::e2e::DisplayServer::X11;
-    let expected_refusals = if native_semantic {
-        Vec::new()
-    } else if cfg!(target_os = "windows") && delivery_kind == Delivery::Background {
+    let expected_refusals = if cfg!(target_os = "windows") && delivery_kind == Delivery::Background
+    {
         match (spec.name, action, targeting) {
             ("electron", "right_click" | "double_click" | "drag", _) => {
                 vec![RefusalCode::BackgroundOccluded]
@@ -2083,12 +1985,11 @@ fn shared_case_with_native_hyprland(
         delivery_kind,
     )
     .unwrap_or_else(|error| panic!("{error}"));
-    if native_semantic
-        || (linux_x11
-            && spec.name == "electron"
-            && targeting == Targeting::Px
-            && delivery_kind == Delivery::Background
-            && matches!(action, "left_click" | "child_window"))
+    if linux_x11
+        && spec.name == "electron"
+        && targeting == Targeting::Px
+        && delivery_kind == Delivery::Background
+        && matches!(action, "left_click" | "child_window")
     {
         route = cua_driver_testkit::e2e::DriverRoute::LinuxAtSpiAction;
     } else if cfg!(target_os = "windows")
@@ -2123,63 +2024,6 @@ fn shared_case_with_native_hyprland(
         case.expecting_refusal(expected_refusals)
     } else {
         case
-    }
-}
-
-#[test]
-fn native_hyprland_semantic_declarations_require_delivery_and_all_background_oracles() {
-    use cua_driver_testkit::e2e::{ContractExpectation, DriverRoute};
-
-    for (host, action, addressing) in [
-        ("electron", "left_click", "px"),
-        ("tauri", "left_click", "px"),
-        ("electron", "child_window", "px"),
-        ("tauri", "child_window", "px"),
-        ("electron", "scroll", "ax"),
-    ] {
-        let spec = HostSpec {
-            name: host,
-            path: PathBuf::new(),
-            args: Vec::new(),
-            title: "test",
-        };
-        let case = shared_case_with_native_hyprland(&spec, action, addressing, "background", true);
-        assert_eq!(case.expected_behavior, ContractExpectation::Deliver);
-        assert_eq!(case.driver_route, DriverRoute::LinuxAtSpiAction);
-        for oracle in [
-            OracleKind::FixtureState,
-            OracleKind::Focus,
-            OracleKind::ZOrder,
-            OracleKind::NoLeakedInput,
-        ] {
-            assert!(case.oracles.contains(&oracle), "missing {oracle:?}");
-        }
-        let targeting = if addressing == "ax" {
-            Targeting::Ax
-        } else {
-            Targeting::Px
-        };
-        assert!(
-            !native_hyprland_semantic_case(false, host, action, targeting, Delivery::Background),
-            "{host}/{action}: semantic route without native Hyprland input"
-        );
-        assert!(
-            !native_hyprland_semantic_case(true, host, action, targeting, Delivery::Foreground),
-            "{host}/{action}: foreground delivery must not take the semantic route"
-        );
-    }
-    // Accepting a click is not proof of a focus-free AT-SPI action.
-    for (host, action, targeting) in [
-        ("electron", "right_click", Targeting::Px),
-        ("tauri", "scroll", Targeting::Ax),
-        ("electron", "left_click", Targeting::Ax),
-        ("wkwebview", "left_click", Targeting::Px),
-        ("webview2", "child_window", Targeting::Px),
-    ] {
-        assert!(
-            !native_hyprland_semantic_case(true, host, action, targeting, Delivery::Background),
-            "{host}/{action}/{targeting:?} is not a proven semantic cell"
-        );
     }
 }
 
@@ -2407,8 +2251,6 @@ fn embedded_browser_case(spec: &HostSpec) -> CaseSpec {
     }
 }
 
-/// The niri harness uses floating windows, whose exact placement and PID
-/// the browser route can attest. Require the full Electron round trip there too.
 fn embedded_browser_refusal(spec: &HostSpec) -> Option<RefusalCode> {
     (spec.name != "electron").then_some(RefusalCode::BrowserRouteUnavailable)
 }

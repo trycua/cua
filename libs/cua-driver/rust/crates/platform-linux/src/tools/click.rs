@@ -5,26 +5,20 @@ use cua_driver_core::protocol::ToolResult;
 use serde_json::json;
 
 use super::impl_::{
-    apply_foreground_report, atspi_click_outcome_unknown, atspi_outcome_unknown,
-    attach_focus_guard, capture_admission_error, checked_element_local_coords, coordinate_scale,
+    apply_foreground_report, atspi_click_outcome_unknown, attach_focus_guard,
+    capture_admission_error, checked_element_local_coords, coordinate_scale,
     desktop_click_awaits_cursor_arrival, desktop_frame_unmapped, desktop_input_space,
     desktop_to_window_local, element_is_menu_role, element_needs_real_click, element_screen_center,
     foreground_budget, foreground_structured, input_error_result,
     keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs,
     non_ax_escalation, note_action_still_running, parse_mouse_button, prepare_desktop_click_cursor,
     prove_token_element, push_evidence, refuse_if_disabled, resolve_cursor_key,
-    resolve_element_local_coords, reveal_pointer_action_for, reveal_pointer_action_target_for,
-    screenshot_scale, spawn_blocking_bounded, synthetic_pointer_is_dropped,
-    unavailable_chromium_background, unavailable_wayland_focused_input_background,
-    window_local_to_screen, window_scope_unproven_refusal, with_pixel_points, x11_background_click,
-    x11_pixel_click_no_focus_steal, AimedPoint, PointerRoute, ToolState,
+    reveal_pointer_action_for, reveal_pointer_action_target_for, screenshot_scale,
+    spawn_blocking_bounded, synthetic_pointer_is_dropped, unavailable_chromium_background,
+    unavailable_wayland_focused_input_background, window_local_to_screen,
+    window_scope_unproven_refusal, with_pixel_points, x11_background_click,
+    x11_pixel_click_no_focus_steal, PointerRoute, ToolState,
 };
-use super::seat_input;
-use crate::wayland::agent_seat::{
-    self, Action,
-    DeliveryRoute::{Background, Foreground},
-};
-
 #[cfg(test)]
 use super::impl_::{stale_observed_element, token_element_for};
 
@@ -471,17 +465,6 @@ fn element_ax_timeout(idx: usize) -> ToolResult {
     }))
 }
 
-fn foreground_ax_click_unknown(pid: u32, idx: usize) -> ToolResult {
-    atspi_outcome_unknown(
-        format!(
-            "click: AT-SPI activation outcome is unknown for element [{idx}] (pid {pid}); refresh state before another action."
-        ),
-        cua_driver_core::action_record::ActionTransport::LinuxAtSpiAction,
-        crate::input::delivery::DeliveryMode::Foreground,
-        None,
-    )
-}
-
 #[cfg(test)]
 #[test]
 fn element_ax_guard_skips_native_wayland_and_foreground() {
@@ -554,25 +537,6 @@ async fn recoverable_element_ax_miss_preserves_dispatch_deadline() {
     })
     .await
     .unwrap();
-}
-
-#[cfg(test)]
-#[test]
-fn foreground_ax_click_error_does_not_claim_delivery_or_request_replay() {
-    let result = foreground_ax_click_unknown(123, 4);
-    assert_eq!(result.is_error, Some(true));
-    let wire = serde_json::to_value(&result).unwrap();
-    assert_eq!(wire["isError"], true);
-    let public = &wire["structuredContent"];
-    assert_eq!(
-        *public,
-        serde_json::to_value(result.action_record.unwrap().public_result().unwrap()).unwrap()
-    );
-    assert_eq!(public["effect"], "unverifiable");
-    assert_eq!(public["route"], "accessibility");
-    assert_eq!(public["delivery"]["mode"], "unknown");
-    assert!(public.get("escalation").is_none());
-    assert!(public["delivery"].get("delivered_count").is_none());
 }
 
 #[cfg(test)]
@@ -1170,9 +1134,7 @@ impl super::backend::Native {
             let (overlay_x, overlay_y) = space.to_layout(sx, sy);
             let arrival = prepare_desktop_click_cursor(
                 desktop_click_awaits_cursor_arrival(
-                    crate::wayland::is_wayland()
-                        && crate::overlay::wayland_overlay_backend()
-                            == crate::overlay::WaylandOverlayBackend::LayerShell,
+                    crate::wayland::is_wayland() && crate::wayland::overlay::available(),
                     crate::overlay::draws_cursor(&cursor_id),
                 ),
                 async {
@@ -1255,7 +1217,6 @@ impl super::backend::Native {
                 return refusal;
             }
         }
-        let seat = seat_input::route(delivery);
         let window_id_resolved = window_id;
         let token = match prove_token_element(pid, &resolved, "click").await {
             Ok(token) => token,
@@ -1325,14 +1286,6 @@ impl super::backend::Native {
 
             // Chromium can execute a genuine AT-SPI action without focus. Try
             // that route before applying its background synthetic-input gate.
-            // Plain Hyprland foreground clicks also retain semantic activation
-            // for offscreen controls; other pointer gestures need raw input.
-            if seat == Some(Foreground) && window_id_resolved.is_none() {
-                return seat_input::refusal(
-                    Foreground,
-                    "an exact window_id or window-bound element token is required",
-                );
-            }
             // An AT-SPI action can open a menu or press a button, but it cannot
             // give an entry / spin button / slider the widget focus a following
             // type_text needs (GIMP spin scales, VS Code settings inputs). With
@@ -1461,11 +1414,6 @@ impl super::backend::Native {
                             "effect": "none",
                         }));
                     }
-                    // AT-SPI errors can arrive after dispatch. Do not introduce a
-                    // primary-seat replay when its semantic outcome is uncertain.
-                    Err(_) if seat == Some(Foreground) => {
-                        return foreground_ax_click_unknown(pid, idx)
-                    }
                     // A doAction that failed after it was sent may have clicked: a
                     // pointer click on top of it would click twice.
                     Err(error) if crate::atspi::input_may_have_landed(&error) => {
@@ -1480,44 +1428,6 @@ impl super::backend::Native {
                 if let Err(error) = cua_driver_core::desktop_state::Dispatch::current().check() {
                     return input_error_result(error);
                 }
-            }
-            if let Some(route) = seat {
-                if !modifiers.is_empty() {
-                    return seat_input::refusal(
-                        route,
-                        match route {
-                            Foreground => "modified clicks are unsupported",
-                            Background => {
-                                "modified element clicks are unavailable on native Wayland: \
-                                 isolated input does not carry pointer modifier state"
-                            }
-                        },
-                    );
-                }
-                let Some(xid) = window_id_resolved else {
-                    return seat_input::refusal(
-                        route,
-                        "an exact window_id or window-bound element token is required",
-                    );
-                };
-                let click = move || {
-                    resolve_element_local_coords(pid, &token, Some(xid)).map(|(_, x, y)| {
-                        Action::Click {
-                            x,
-                            y,
-                            button: u32::from(button),
-                            count,
-                        }
-                    })
-                };
-                if route == Background {
-                    let click = move || click().map(agent_seat::Input::from);
-                    return seat_input::send(&call, pid, xid, route, click).await;
-                }
-                return match cua_driver_core::desktop_state::spawn_blocking(click).await {
-                    Ok(Ok(click)) => seat_input::send_action(&call, pid, xid, route, click).await,
-                    _ => seat_input::refusal(route, "could not resolve exact element coordinates"),
-                };
             }
             if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
                 return refusal;
@@ -1591,10 +1501,7 @@ impl super::backend::Native {
         // action of the control under a plain left click still lands: that
         // route tries it first and refuses only on a miss.
         let plain_left = button == 1 && count == 1 && modifiers.is_empty();
-        let chromium_atspi_only = match (seat != Some(Background))
-            .then(|| unavailable_chromium_background(pid, delivery))
-            .flatten()
-        {
+        let chromium_atspi_only = match unavailable_chromium_background(pid, delivery) {
             Some(refusal) if crate::wayland::is_wayland() || !plain_left => return refusal,
             refusal => refusal.is_some(),
         };
@@ -1613,9 +1520,7 @@ impl super::backend::Native {
             )
             .with_structured(json!({ "code": "invalid_arguments" }));
         }
-        let native_refusal = (seat != Some(Background))
-            .then(|| unavailable_wayland_focused_input_background(delivery, true))
-            .flatten();
+        let native_refusal = unavailable_wayland_focused_input_background(delivery, true);
         // The screenshot point the capture was bound to, before it is mapped.
         let capture_point = (x, y);
         if desktop_frame {
@@ -1689,17 +1594,15 @@ impl super::backend::Native {
         // always window-local screenshot pixels; native Wayland translates
         // through compositor/AT-SPI geometry while X11 uses XTranslateCoordinates.
         let wayland_output_point = if crate::wayland::is_wayland() {
-            match crate::wayland::window_local_to_output(xid, x.round() as i32, y.round() as i32) {
-                Ok(point) => Some(point),
-                Err(error) => return input_error_result(error),
-            }
+            Some(crate::wayland::window_local_to_output(
+                xid,
+                x.round() as i32,
+                y.round() as i32,
+            ))
         } else {
             None
         };
-        let glide_target = if let Some(AimedPoint {
-            point: (sx, sy), ..
-        }) = wayland_output_point
-        {
+        let glide_target = if let Some((sx, sy)) = wayland_output_point {
             Some((sx as f64, sy as f64))
         } else {
             cua_driver_core::desktop_state::spawn_blocking(move || {
@@ -1716,59 +1619,7 @@ impl super::backend::Native {
         let (xi, yi) = (x as i32, y as i32);
         let pixel_screen_point =
             glide_target.map(|(sx, sy)| (sx.round() as i32, sy.round() as i32));
-        let aimed = wayland_output_point.unwrap_or_else(|| (xi, yi).into());
-        let (output_x, output_y) = aimed.point;
-        if let Some(route) = seat {
-            if !modifiers.is_empty() {
-                return seat_input::refusal(
-                    route,
-                    match route {
-                        Foreground => "modified clicks are unsupported",
-                        Background => "modified clicks are unsupported by isolated input",
-                    },
-                );
-            }
-            if route == Foreground && window_id_resolved.is_none() {
-                return seat_input::refusal(route, "an exact window_id is required");
-            }
-            if route == Background && button == 1 && count == 1 {
-                let semantic = cua_driver_core::desktop_state::spawn_blocking(move || {
-                    crate::atspi::perform_action_at_screen_point(
-                        crate::input::Request::default(),
-                        pid,
-                        xid,
-                        output_x,
-                        output_y,
-                    )
-                })
-                .await;
-                match &semantic {
-                    Ok(Ok(Some(_))) => {
-                        return ToolResult::text("Dispatched AT-SPI click.").with_structured(
-                            json!({
-                                "path": "wayland_atspi", "verified": false, "effect": "unverifiable"
-                            }),
-                        );
-                    }
-                    // Sent and failed: an isolated pointer click would click twice.
-                    Ok(Err(error)) if crate::atspi::input_may_have_landed(error) => {
-                        return atspi_click_outcome_unknown(
-                            &format!("the point ({x:.1}, {y:.1})"),
-                            delivery,
-                            error,
-                        );
-                    }
-                    _ => {}
-                }
-            }
-            let click = Action::Click {
-                x,
-                y,
-                button: u32::from(button),
-                count,
-            };
-            return seat_input::send_action(&call, pid, xid, route, click).await;
-        }
+        let (output_x, output_y) = wayland_output_point.unwrap_or((xi, yi));
         let cursor_id_for_task = cursor_id.clone();
         let modifiers_for_task = modifiers.clone();
         // delivery_mode: background (default) = no-focus-steal injection;
@@ -1814,6 +1665,7 @@ impl super::backend::Native {
                     if !delivery.is_foreground() {
                         return Ok(("background_unavailable", None, None, None));
                     }
+                    crate::wayland::ensure_window_placed(xid)?;
                     // Native Wayland: focus+raise the target toplevel
                     // (foreign-toplevel `activate`), then drive `count` virtual-pointer
                     // button events. Wayland injection routes to the compositor focus.
@@ -1822,7 +1674,14 @@ impl super::backend::Native {
                         pid,
                         xid,
                         crate::interaction::session_policy().click,
-                        |req| crate::wayland::click_focused(req, aimed, count as u32, button),
+                        |req| {
+                            crate::wayland::click_focused(
+                                req,
+                                (output_x, output_y),
+                                count as u32,
+                                button,
+                            )
+                        },
                     )?;
                     return Ok(("wayland_activate", None, None, None));
                 }

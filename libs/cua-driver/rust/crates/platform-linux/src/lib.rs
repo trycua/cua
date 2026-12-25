@@ -123,11 +123,6 @@ pub(crate) mod wlr_foreign_toplevel;
 
 pub mod desktop;
 
-// Pure KWin desktop-entry registration diagnostics; un-gated so their unit
-// tests run on every host.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub mod kwin_registration;
-
 mod routes;
 
 #[cfg(target_os = "linux")]
@@ -170,12 +165,6 @@ mod screen_lock;
 // un-gated so its unit tests run on every host.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod x11_focus_ready;
-
-// Pure KWin Wayland foreground keyboard readiness, gate-verdict, and
-// focus-guarded read-back state machines; un-gated so unit tests run on every
-// host.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) mod kwin_input_ready;
 
 #[cfg(target_os = "linux")]
 pub mod xauth;

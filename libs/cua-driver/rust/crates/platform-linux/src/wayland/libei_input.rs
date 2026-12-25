@@ -4,7 +4,6 @@
 //! Pointer and keyboard calls that go out through libei.
 
 use super::connection::State;
-use super::gate::{expect_presses, passed};
 use super::libei;
 use super::pointer::{record_synth_cursor, wheel, PointerButton};
 use super::text_keys::{chord, key_to_evdev, Modifier};
@@ -139,31 +138,28 @@ pub(super) fn libei_type_text(req: Request<'_>, text: &str) -> anyhow::Result<()
     if text.is_empty() {
         return Ok(());
     }
-    let baseline = passed(req);
-    libei::type_text_counted(req, text).map(|presses| expect_presses(req, baseline, presses))
+    libei::type_text(req, text)
 }
 
 pub(super) fn libei_press_key(req: Request<'_>, key: &str) -> anyhow::Result<()> {
     let keycode = key_to_evdev(key)
         .ok_or_else(|| anyhow::anyhow!("no evdev keycode mapping for key '{key}' (libei path)"))?;
-    let baseline = passed(req);
     libei::Input::Keys(vec![
         libei::KeyTransition::Press(keycode),
         libei::KeyTransition::Release(keycode),
     ])
     .send(req)
-    .inspect(|()| expect_presses(req, baseline, 1))
 }
 
 fn libei_hotkey_transitions(
     mods: &[Modifier],
     key: &str,
-) -> anyhow::Result<(Vec<libei::KeyTransition>, u64)> {
+) -> anyhow::Result<Vec<libei::KeyTransition>> {
     use libei::KeyTransition::{Press, Release};
 
     let code = key_to_evdev(key)
         .ok_or_else(|| anyhow::anyhow!("no evdev keycode mapping for key '{key}' (libei path)"))?;
-    let transitions: Vec<_> = chord(mods, code)
+    Ok(chord(mods, code)
         .into_iter()
         .map(|key| {
             if key.pressed {
@@ -172,17 +168,11 @@ fn libei_hotkey_transitions(
                 Release(key.code)
             }
         })
-        .collect();
-    let presses = transitions.len() as u64 / 2;
-    Ok((transitions, presses))
+        .collect())
 }
 
 pub(super) fn libei_hotkey(req: Request<'_>, mods: &[Modifier], key: &str) -> anyhow::Result<()> {
-    let (transitions, presses) = libei_hotkey_transitions(mods, key)?;
-    let baseline = passed(req);
-    libei::Input::Keys(transitions)
-        .send(req)
-        .inspect(|()| expect_presses(req, baseline, presses))
+    libei::Input::Keys(libei_hotkey_transitions(mods, key)?).send(req)
 }
 
 #[cfg(test)]
@@ -301,12 +291,11 @@ mod tests {
             .map(String::from)
             .collect();
         let (mods, key) = partition_modifiers(&keys).unwrap();
-        let (transitions, presses) = libei_hotkey_transitions(&mods, &key).unwrap();
+        let transitions = libei_hotkey_transitions(&mods, &key).unwrap();
         assert_eq!(
             transitions,
             vec![Press(29), Press(46), Release(46), Release(29)]
         );
-        assert_eq!(presses, 2);
 
         let ordered_keys: Vec<String> = [
             "ctrl", "shift", "control", "alt", "shift", "super", "meta", "c",
@@ -315,7 +304,7 @@ mod tests {
         .map(String::from)
         .collect();
         let (mods, key) = partition_modifiers(&ordered_keys).unwrap();
-        let (transitions, presses) = libei_hotkey_transitions(&mods, &key).unwrap();
+        let transitions = libei_hotkey_transitions(&mods, &key).unwrap();
         assert_eq!(
             transitions,
             vec![
@@ -331,14 +320,12 @@ mod tests {
                 Release(29),
             ]
         );
-        assert_eq!(presses, 5);
 
         let dup_final_mods = [Modifier::Ctrl, Modifier::Shift, Modifier::Ctrl];
-        let (transitions, presses) = libei_hotkey_transitions(&dup_final_mods, "ctrl").unwrap();
+        let transitions = libei_hotkey_transitions(&dup_final_mods, "ctrl").unwrap();
         assert_eq!(
             transitions,
             vec![Press(42), Press(29), Release(29), Release(42)]
         );
-        assert_eq!(presses, 2);
     }
 }

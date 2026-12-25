@@ -77,12 +77,15 @@ pub(crate) fn probe() -> Result<(), OverlayUnavailableReason> {
     })
 }
 
-/// Probe once so a queued command is never mistaken for a usable layer-shell
-/// backend. This lets an older compositor helper remain a real fallback when
-/// the compositor does not advertise `zwlr_layer_shell_v1`, `wl_compositor`,
-/// `wl_shm`, or an active `wl_output`.
+/// Whether agent cursors can be drawn, probing on the first call so a queued
+/// command is never mistaken for a usable layer-shell backend.
 pub fn available() -> bool {
     probe().is_ok()
+}
+
+/// [`available`] without probing: false until the first probe.
+pub(crate) fn probed_available() -> bool {
+    LAYER_SHELL_PROBE.get() == Some(&Ok(()))
 }
 
 /// Complete only after the owning cursor's arrival buffer receives a compositor
@@ -90,13 +93,9 @@ pub fn available() -> bool {
 pub async fn animate_and_wait(key: CursorKey, x: f64, y: f64) -> anyhow::Result<()> {
     // A human-origin session draws no cursor (its client draws the person's
     // own), so there is no glide to wait for and nothing to enable or move.
-    if !overlay::draws_cursor(&key)
-        || !overlay::configured()
-        || overlay::wayland_overlay_backend() != overlay::WaylandOverlayBackend::LayerShell
-    {
+    if !overlay::draws_cursor(&key) || !overlay::configured() || !available() {
         return Ok(());
     }
-    anyhow::ensure!(available(), "Wayland arrival renderer unavailable");
     let (done, arrived) = tokio::sync::oneshot::channel();
     let arrival = Arc::new(ArrivalFrame::new(key, done));
     // Cancellation also destroys a pending callback while the owner thread is
@@ -676,7 +675,6 @@ fn wait_for_renderer_command(
         let mut guard = render.lock().unwrap();
         let map = guard.as_mut()?;
         match command {
-            Command::ShellEnabled { .. } => continue,
             Command::Arrival(ref arrival) => {
                 if arrival.frame.is_pending() && !map.ended.contains(&arrival.frame.key) {
                     return Some(command);

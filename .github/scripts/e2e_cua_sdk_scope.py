@@ -75,7 +75,6 @@ PATHS = (
     "libs/cua-driver/rust/Cargo.toml",
     "libs/cua-driver/rust/Skills/**",  # include_str! in cua-driver-core
     "libs/cua-driver/rust/include/**",  # include_str! in cua-driver-sdk
-    "libs/cua-driver/wayland-helper/**",  # include_str! in platform-linux
     "tests/e2e/cua-sdk/**",
     # The browse-the-web scenario's MCP client session.
     "tests/e2e/browse/**",

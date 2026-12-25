@@ -41,9 +41,8 @@ fn start_recording_def() -> ToolDef {
             Optional recording.mp4 captures the main display (H.264, 30 fps). macOS 15+ uses \
             ScreenCaptureKit under the daemon's Screen Recording grant without system audio. macOS 26 \
             may show a one-time direct capture prompt. See `cua-driver permissions grant`. Windows and \
-            X11 require ffmpeg. Wayland uses the trusted GNOME helper, wf-recorder on wlroots or a \
-            user-granted portal monitor (portal-capture build and ffmpeg). Video failure leaves turn \
-            capture running. Check last_error.\n\
+            X11 require ffmpeg. Wayland uses wf-recorder on wlroots or a user-granted portal monitor \
+            (portal-capture build and ffmpeg). Video failure leaves turn capture running. Check last_error.\n\
             \n\
             Call stop_recording to finalize video. Disconnect stops capture and daemon restart \
             disables recording."

@@ -22,10 +22,6 @@ use ashpd::desktop::screenshot::Screenshot;
 use ashpd::desktop::ResponseError;
 use ashpd::PortalError;
 
-use super::compositor::WaylandCompositor;
-use crate::routes::Outcome;
-use cua_driver_core::image_utils::CapturedImage;
-
 /// Deadline for the whole portal Screenshot request, connection included.
 /// Much longer than [`super::portal::PROBE_TIMEOUT`] because a person may
 /// have to answer a first-use consent dialog; without it an unanswered
@@ -190,19 +186,6 @@ pub fn probe_portal() -> anyhow::Result<bool> {
         "org.freedesktop.portal.Desktop",
         super::portal::PROBE_TIMEOUT,
     )
-}
-
-/// The desktop portal as a [`WaylandCompositor`]: consented screenshots only.
-pub(super) struct Adapter;
-
-impl WaylandCompositor for Adapter {
-    fn detect(&self) -> bool {
-        super::is_wayland()
-    }
-
-    fn capture_display(&self) -> Outcome<CapturedImage> {
-        Outcome::optional(screenshot_via_portal()).map(CapturedImage::Png)
-    }
 }
 
 #[cfg(test)]

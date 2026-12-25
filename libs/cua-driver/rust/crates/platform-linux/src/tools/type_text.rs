@@ -8,15 +8,11 @@ use serde_json::json;
 use serde_json::Value;
 use std::fs;
 
-use crate::type_text_readback::{
-    type_text_key_events_verdict_result, type_text_structured, type_text_verdict_result,
-    AxTypeContext,
-};
-use crate::wayland::gate::{self, InputGate};
+use crate::type_text_readback::{type_text_structured, type_text_verdict_result, AxTypeContext};
 
 use super::impl_::{
-    announce_keyboard_target, atspi_text_outcome_unknown, atspi_up, atspi_write,
-    attach_focus_guard, background_keyboard_refusal, background_virtual_text, focus_by_pixel,
+    atspi_text_outcome_unknown, atspi_up, atspi_write, attach_focus_guard,
+    background_keyboard_refusal, background_virtual_text, focus_by_pixel,
     focus_nested_inject_target, foreground_structured, inject_terminal_input, input_error_result,
     is_chromium_embedder, is_popup_keyboard_grab, is_terminal_process, is_webkitgtk_embedder,
     keys_refused_for_focused_app_while_action_runs, position_named_session_keyboard_cursor,
@@ -24,11 +20,6 @@ use super::impl_::{
     stale_observed_element, text_typing_budget, unavailable_chromium_background,
     unavailable_wayland_focused_input_background, unavailable_webkit_keyboard_background,
     with_cleanup_warning, KeyRoute,
-};
-use super::seat_input;
-use crate::wayland::agent_seat::{
-    DeliveryRoute::{Background, Foreground},
-    Input,
 };
 
 /// What the Qt5 synthetic-focus workaround did: the AT-SPI write's own
@@ -145,103 +136,6 @@ fn paced_extra(chars: usize, pacing: crate::input::TypePacing) -> std::time::Dur
     std::time::Duration::from_millis(pacing.delay_ms.saturating_mul(chars as u64))
 }
 
-fn bounded_step(req: crate::input::Request<'_>, cap: std::time::Duration) -> std::time::Duration {
-    req.deadline(cap)
-        .saturating_duration_since(std::time::Instant::now())
-}
-
-struct GatedReadbackHost<'a> {
-    req: crate::input::Request<'a>,
-    gate: &'a dyn InputGate,
-    object_ref: &'a crate::atspi::native::ObjectRef,
-    deadline: std::time::Instant,
-}
-
-impl cua_driver_core::typed_text::ReadbackHost for GatedReadbackHost<'_> {
-    fn remaining(&mut self) -> std::time::Duration {
-        self.deadline
-            .saturating_duration_since(std::time::Instant::now())
-    }
-
-    fn read(&mut self, timeout: std::time::Duration) -> cua_driver_core::typed_text::ReadbackValue {
-        crate::atspi::read_readback_ref(self.object_ref, timeout)
-    }
-
-    fn still_focused(&mut self, timeout: std::time::Duration) -> bool {
-        self.gate
-            .keeps_keyboard(self.req, timeout.min(gate::CLIENT_PROBE_STEP_TIMEOUT))
-    }
-
-    fn sleep(&mut self, duration: std::time::Duration) {
-        std::thread::sleep(duration);
-    }
-}
-
-/// The accessible frame of a window that takes keys only inside its input
-/// gate. Resolved before activation, so the shared focus tracker is subscribed
-/// before the compositor sends the focus event.
-fn gated_frame(
-    req: crate::input::Request<'_>,
-    pid: u32,
-    window_id: u64,
-) -> Option<crate::atspi::native::ObjectRef> {
-    crate::atspi::window_frame(
-        pid,
-        window_id,
-        bounded_step(req, gate::FRAME_RESOLVE_BUDGET),
-    )
-}
-
-/// Wait for a gated keystroke sequence to be observed by the input gate and
-/// (when a writable editable was snapshotted before typing) reflected in
-/// AT-SPI while the window still holds focus, before the prior window is
-/// restored.
-fn verify_gated_typing(
-    req: crate::input::Request<'_>,
-    window_id: u64,
-    text: &str,
-    target: Option<&crate::atspi::WrittenEditable>,
-    frame: Option<&crate::atspi::native::ObjectRef>,
-) -> anyhow::Result<ReadbackVerdict> {
-    use cua_driver_core::typed_text::poll_readback_guarded;
-    use gate::{
-        format_focus_lost_after_send, GateDrain, KEY_READBACK_BUDGET, POST_SEND_SYNC_TIMEOUT,
-    };
-    let gate = gate::armed(req, window_id)?;
-    match gate.drain(req) {
-        GateDrain::Ready => {}
-        GateDrain::Dropped | GateDrain::Incomplete => {
-            // The gate is disarmed right after this body returns and reports
-            // `input_interrupted` or `input_unverified` itself.
-            return Ok(ReadbackVerdict::Unverifiable);
-        }
-    }
-    if let Some(written) = target {
-        let mut host = GatedReadbackHost {
-            req,
-            gate,
-            object_ref: &written.object_ref,
-            deadline: req.deadline(KEY_READBACK_BUDGET),
-        };
-        let guarded = poll_readback_guarded(text, &written.before, &mut host);
-        if guarded.focus_lost && !matches!(guarded.verdict, ReadbackVerdict::Confirmed { .. }) {
-            anyhow::bail!(
-                "{}",
-                format_focus_lost_after_send(window_id, text.chars().count())
-            );
-        }
-        return Ok(guarded.verdict);
-    }
-    // No readable editable was snapshotted (for example an empty window,
-    // password field, or terminal). When the window is registered on AT-SPI,
-    // perform one bounded state query so the client's main loop completes a
-    // round-trip before focus is restored, without a blind sleep.
-    if let Some(frame) = frame {
-        crate::atspi::sync_frame(frame, bounded_step(req, POST_SEND_SYNC_TIMEOUT));
-    }
-    Ok(ReadbackVerdict::Unverifiable)
-}
-
 /// Poll the written AT-SPI accessible briefly (so async toolkits such as
 /// Firefox/Gecko e10s can post their updated text cache) and build an honest
 /// `ToolResult` from the read-back verdict. Chromium embedders skip trusting
@@ -289,33 +183,12 @@ fn is_qt5_process(pid: u32) -> bool {
 
 #[cfg(test)]
 #[test]
-fn type_text_routes_isolated_background_before_generic_wayland_refusal() {
-    let source = include_str!("type_text.rs");
-    let invoke = source
-        .rsplit_once("pub(super) async fn deliver_type_text(")
-        .unwrap()
-        .1;
-    let isolated = invoke
-        .find("seat == Some(Background)")
-        .expect("type_text must select agent-seat background delivery");
-    let generic = invoke
-        .find("unavailable_wayland_focused_input_background")
-        .expect("type_text must retain the generic Wayland refusal");
-    assert!(
-        isolated < generic,
-        "the plugin route must run before the generic focused-input refusal"
-    );
-    assert!(invoke.contains("Input::text(&text, Background)"));
-}
-
-#[cfg(test)]
-#[test]
 fn type_text_wayland_foreground_uses_target_foreground_after_background_refusal() {
     use crate::desktop::{Compositor, Desktop};
     use crate::interaction::{foreground_policy, RestoreMode};
 
     assert_eq!(
-        foreground_policy(Desktop::Wayland(Compositor::Other)).typing,
+        foreground_policy(Desktop::Wayland(Compositor::Standard)).typing,
         RestoreMode::RestorePrevious
     );
     let source = include_str!("type_text.rs");
@@ -387,7 +260,6 @@ impl super::backend::Native {
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             };
         }
-        let xid_opt = window_id;
         let (pid, xid) = match super::impl_::keyboard_window(pid, window_id).await {
             Ok(target) => target,
             Err(refusal) => return refusal,
@@ -400,22 +272,6 @@ impl super::backend::Native {
             return refusal;
         }
 
-        let seat = seat_input::route(delivery);
-        if seat == Some(Background) && resolved_elem_idx.is_none() && point.is_none() {
-            if xid_opt.is_none() {
-                return seat_input::refusal(
-                    Background,
-                    "an exact window_id is required for isolated text",
-                );
-            }
-            let input = match Input::text(&text, Background) {
-                Ok(input) => input,
-                Err(error) => return seat_input::refusal(Background, error.to_string()),
-            };
-            position_named_session_keyboard_cursor(&self.state, &call, pid, xid, None, None, true)
-                .await;
-            return seat_input::send(&call, pid, xid, Background, move || Ok(input)).await;
-        }
         if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
             return refusal;
         }
@@ -423,81 +279,6 @@ impl super::backend::Native {
             if let Some(refusal) = unavailable_wayland_focused_input_background(delivery, true) {
                 return refusal;
             }
-        }
-
-        if seat == Some(Foreground) {
-            if xid_opt.is_none() {
-                return seat_input::refusal(Foreground, "an exact window_id is required");
-            }
-            // Native editables retain their verifiable, addressed AT-SPI route.
-            if !is_chromium_embedder(pid) && !is_webkitgtk_embedder(pid) {
-                if let Some(element) = token.clone() {
-                    let idx = element.index;
-                    let text_ax = text.clone();
-                    let written = cua_driver_core::desktop_state::spawn_blocking(move || {
-                        crate::atspi::type_into_token_target(
-                            crate::input::Request::default(),
-                            pid,
-                            &element,
-                            &text_ax,
-                        )
-                    })
-                    .await;
-                    // Sent and failed: typing keys on top would type twice.
-                    if let Ok(Err(error)) = &written {
-                        if crate::atspi::input_may_have_landed(error) {
-                            return atspi_text_outcome_unknown(delivery, error);
-                        }
-                    }
-                    if let Ok(Ok(written)) = written {
-                        position_named_session_keyboard_cursor(
-                            &self.state,
-                            &call,
-                            pid,
-                            xid,
-                            token.clone(),
-                            None,
-                            true,
-                        )
-                        .await;
-                        return type_text_ax_result_verified(
-                            pid,
-                            Some(idx),
-                            written,
-                            &text,
-                            "via targeted AT-SPI",
-                            delivery.is_foreground(),
-                        )
-                        .await;
-                    }
-                }
-            }
-            let input = match Input::text(&text, Foreground) {
-                Ok(input) => input,
-                Err(error) => return seat_input::refusal(Foreground, error.to_string()),
-            };
-            if let Err(error) =
-                seat_input::focus(&self.state, &call, pid, xid, token.clone(), point).await
-            {
-                return error;
-            }
-            if call.named_cursor().is_some() {
-                if point.is_none() {
-                    position_named_session_keyboard_cursor(
-                        &self.state,
-                        &call,
-                        pid,
-                        xid,
-                        token.clone(),
-                        None,
-                        true,
-                    )
-                    .await;
-                }
-            } else {
-                announce_keyboard_target(&call, pid, xid, token.clone(), point).await;
-            }
-            return seat_input::send(&call, pid, xid, Foreground, move || Ok(input)).await;
         }
 
         position_named_session_keyboard_cursor(
@@ -626,9 +407,8 @@ impl super::backend::Native {
                     "type_text",
                     text_typing_budget(&text_w) + paced_extra(text_w.chars().count(), pacing),
                     move |req| {
-                        let gated = gate::required(xid);
-                        let frame = gated.then(|| gated_frame(req, pid, xid)).flatten();
-                        crate::interaction::with_target_foreground(req,
+                        crate::interaction::with_target_foreground(
+                            req,
                             pid,
                             xid,
                             crate::interaction::session_policy().typing,
@@ -638,34 +418,22 @@ impl super::backend::Native {
                                         "AT-SPI Component.GrabFocus returned false for element {idx}"
                                     );
                                 }
-                                if gated {
-                                    let gate = gate::armed(req, xid)?;
-                                    gate.confirm_keyboard_ready(req, frame.as_ref())?;
-                                    gate.holds(req)?;
-                                }
-                                let route = wayland_focused_paced(req, &text_w, pacing)?;
-                                if gated && !text_w.is_empty() {
-                                    let verdict =
-                                        verify_gated_typing(req, xid, &text_w, None, frame.as_ref())?;
-                                    return Ok((route, Some(verdict)));
-                                }
-                                Ok((route, None))
+                                wayland_focused_paced(req, &text_w, pacing)
                             },
                         )
                     },
                 )
                 .await;
                 return match result {
-                    Ok(Ok((route, Some(verdict)))) => type_text_key_events_verdict_result(
-                        text_len,
-                        &crate::wayland::keyboard_route::via(route),
-                        verdict,
-                    ),
-                    Ok(Ok((route, None))) => ToolResult::text(format!(
+                    Ok(Ok(route)) => ToolResult::text(format!(
                         "Typed {text_len} character(s){}.",
                         crate::wayland::keyboard_route::via(route)
                     ))
-                    .with_structured(type_text_structured("key_events", text_len, false)),
+                    .with_structured(type_text_structured(
+                        "key_events",
+                        text_len,
+                        false,
+                    )),
                     Ok(Err(error)) => stale_observed_element("type_text", idx, &error)
                         .unwrap_or_else(|| input_error_result(error)),
                     Err(error) => ToolResult::error(format!("Task error: {error}")),
@@ -737,13 +505,10 @@ impl super::backend::Native {
             }
             let text_w = text.clone();
             let element = token.clone();
-            let chromium_or_webkit = is_chromium_embedder(pid) || is_webkitgtk_embedder(pid);
             let result = spawn_blocking_bounded(
                 "type_text",
                 text_typing_budget(&text_w) + paced_extra(text_w.chars().count(), pacing),
                 move |req| {
-                    let gated = gate::required(xid);
-                    let frame = gated.then(|| gated_frame(req, pid, xid)).flatten();
                     crate::interaction::with_target_foreground(
                         req,
                         pid,
@@ -758,55 +523,14 @@ impl super::backend::Native {
                                     );
                                 }
                             }
-                            if gated {
-                                gate::armed(req, xid)?
-                                    .confirm_keyboard_ready(req, frame.as_ref())?;
-                            }
-                            let readback_target = if gated
-                                && !chromium_or_webkit
-                                && cua_driver_core::typed_text::supports_key_readback(&text_w)
-                            {
-                                let budget = bounded_step(req, gate::FOCUS_SNAPSHOT_BUDGET);
-                                match &element {
-                                    Some(element) => crate::atspi::snapshot_token_editable(
-                                        element, &text_w, budget,
-                                    ),
-                                    None => frame.as_ref().and_then(|frame| {
-                                        crate::atspi::snapshot_focused_editable_in_frame(
-                                            frame, &text_w, budget,
-                                        )
-                                    }),
-                                }
-                            } else {
-                                None
-                            };
-                            if gated {
-                                gate::armed(req, xid)?.holds(req)?;
-                            }
-                            let route = wayland_focused_paced(req, &text_w, pacing)?;
-                            if gated && !text_w.is_empty() {
-                                let verdict = verify_gated_typing(
-                                    req,
-                                    xid,
-                                    &text_w,
-                                    readback_target.as_ref(),
-                                    frame.as_ref(),
-                                )?;
-                                return Ok((route, Some(verdict)));
-                            }
-                            Ok((route, None))
+                            wayland_focused_paced(req, &text_w, pacing)
                         },
                     )
                 },
             )
             .await;
             return match result {
-                Ok(Ok((route, Some(verdict)))) => type_text_key_events_verdict_result(
-                    text_len,
-                    &crate::wayland::keyboard_route::via(route),
-                    verdict,
-                ),
-                Ok(Ok((route, None))) => ToolResult::text(format!(
+                Ok(Ok(route)) => ToolResult::text(format!(
                     "Typed {text_len} character(s){}.",
                     crate::wayland::keyboard_route::via(route)
                 ))

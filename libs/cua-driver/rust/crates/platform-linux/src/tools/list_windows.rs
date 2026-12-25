@@ -11,9 +11,8 @@ use super::impl_::window_record_json;
 use crate::x11::WindowInfo;
 
 /// Apply the tool's filters, then rank the surviving stacked windows `0..n`
-/// in their stacking order. Backends number before these filters (KWin and
-/// the shell helper report raw stacking values), so ranking first would leave
-/// gaps.
+/// in their stacking order. Backends number before these filters, so ranking
+/// first would leave gaps.
 fn retain_listed(
     windows: &mut Vec<WindowInfo>,
     on_screen_only: bool,
@@ -44,7 +43,7 @@ use cua_driver_core::os_backend::{WindowFilter, WindowList};
 pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, ToolResult> {
     let filter_pid = filter.pid;
     let on_screen_only = filter.on_screen_only;
-    let (mut windows, kwin_note) = crate::wayland::list_windows_checked_with_note(filter_pid)
+    let mut windows = crate::wayland::list_windows_checked(filter_pid)
         .map_err(|error| ToolResult::error(format!("{error:#}")))?;
     let none_listed = windows.is_empty();
     retain_listed(
@@ -60,7 +59,6 @@ pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, ToolResult> {
     if none_listed {
         notes.extend(filter_pid.and_then(crate::atspi::unlisted_window_note));
     }
-    notes.extend(kwin_note);
     Ok(WindowList {
         records: windows.iter().map(window_record_json).collect(),
         notes,
@@ -175,8 +173,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reports_wayland_display_error_when_hyprland_has_no_wayland_display() {
-        const CHILD: &str = "CUA_TEST_LIST_WINDOWS_HYPRLAND_NO_WAYLAND";
+    async fn reports_wayland_display_error_without_a_wayland_display() {
+        const CHILD: &str = "CUA_TEST_LIST_WINDOWS_NO_WAYLAND";
         if std::env::var_os(CHILD).is_some() {
             let result = crate::tools::impl_::ToolState::new()
                 .tool(cua_driver_core::os_backend::Operation::ListWindows)
@@ -189,7 +187,7 @@ mod tests {
                 .unwrap()
                 .to_owned();
             assert!(
-                text.contains("Hyprland window enumeration unavailable")
+                text.contains("Wayland window enumeration unavailable")
                     && text.contains("WAYLAND_DISPLAY"),
                 "{text}"
             );
@@ -200,13 +198,13 @@ mod tests {
         child
             .args([
                 "--exact",
-                "tools::list_windows::tests::reports_wayland_display_error_when_hyprland_has_no_wayland_display",
+                "tools::list_windows::tests::reports_wayland_display_error_without_a_wayland_display",
             ])
             .env_clear()
             .env("HOME", dir.path())
             .env("XDG_RUNTIME_DIR", dir.path())
             .env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")
-            .env("HYPRLAND_INSTANCE_SIGNATURE", "test_sig")
+            .env("XDG_SESSION_TYPE", "wayland")
             .env(CHILD, "1");
         if let Some(ld_library_path) = std::env::var_os("LD_LIBRARY_PATH") {
             child.env("LD_LIBRARY_PATH", ld_library_path);

@@ -31,11 +31,6 @@ opaque at the centre and fading to nothing at its edge. It moves, floats and
 turns with the arrow and has no click effect. Turn it off with
 `cua-driver config set cursor.halo off`.
 
-On GNOME, where the Shell helper draws the cursor inside the compositor, the
-helper plays the same planned path with the same float, halo and rotation
-(helper v11 and later). An older helper glides straight to the target
-without them.
-
 ### Extras
 
 Apart from the float and the halo, everything beyond the plain arrow is off by
@@ -66,8 +61,7 @@ to every cursor at once:
 
 - `minimal` (default): only the session name, and only while the human pointer
   hovers over the cursor or while two or more agent cursors are on screen.
-  Nothing shows while the cursor moves. The GNOME Shell helper draws one
-  cursor and has no hover, so under `minimal` it shows no badge.
+  Nothing shows while the cursor moves.
 - `verbose`: the earlier badge, described below, plus a short chip for each key
   combo (such as ⌘C). The chip waits about 0.1 seconds, holds for half a
   second and fades out, about one second in all. It plays once its action has

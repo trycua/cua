@@ -72,9 +72,7 @@ need unrelated illustrations. A maintainable asset system uses:
     focused, with `focus_outcome: "menu_open"` and a sentence in the result,
     since giving the focus back would close the menu. On Wayland,
     right clicks, `set_value`, double clicks, `scroll`, and `drag` leave the
-    target focused (niri restores the last three), and the Hyprland
-    foreground extension never restores
-    ([action support](action-support.md)). The Wayland restore does not
+    target focused. The Wayland restore does not
     detect a menu: a `press_key` that opens one gives the focus
     back, and the menu closes.
 

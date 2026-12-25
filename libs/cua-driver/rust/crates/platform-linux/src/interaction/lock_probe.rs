@@ -43,12 +43,15 @@ enum SessionBusTarget {
 /// screensaver or live probe fails or times out.
 pub fn locked() -> LockState {
     use crate::desktop::{Compositor, Desktop};
-    let desktop = crate::desktop::desktop().attested();
-    if matches!(
-        desktop,
-        Desktop::Wayland(Compositor::Injected | Compositor::Hyprland | Compositor::Niri)
-    ) || std::env::var_os("SWAYSOCK").is_some()
-    {
+    let desktop = crate::desktop::desktop();
+    // These compositors report no lock state of their own.
+    let without_state = desktop == Desktop::Wayland(Compositor::Injected)
+        || std::env::var_os("SWAYSOCK").is_some()
+        || (matches!(desktop, Desktop::Wayland(_))
+            && ["HYPRLAND_INSTANCE_SIGNATURE", "NIRI_SOCKET"]
+                .into_iter()
+                .any(|name| env_var_nonempty(name).is_some()));
+    if without_state {
         return LockState::Unavailable("this compositor reports no lock state".into());
     }
 

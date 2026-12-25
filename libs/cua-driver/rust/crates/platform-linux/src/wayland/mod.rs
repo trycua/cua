@@ -10,11 +10,12 @@
 //! fallback), and synthesises pointer / scroll / drag input via
 //! `zwlr_virtual_pointer_v1`. Window-scoped screenshots copy the toplevel
 //! itself where `ext_foreign_toplevel_image_capture_source_manager_v1` names
-//! it; otherwise they use output crops only for visible, compositor-attested
-//! surfaces and return a typed identity error.
+//! it, and return a typed identity error otherwise.
+//!
+//! Three backends serve a session ([`compositor`]): the driver's own nested
+//! compositor, those `ext-*` / `wlr-*` protocols, and the desktop portal.
 
 mod activation;
-pub(crate) mod agent_seat;
 mod capture;
 pub(crate) mod compositor;
 mod compositor_peer;
@@ -26,21 +27,9 @@ pub mod ext_screencopy;
 pub mod ext_toplevel;
 mod foreign_toplevel;
 mod frame;
-pub(crate) mod gate;
 mod geometry;
-pub mod hyprland;
-pub mod hyprland_capture;
-mod hyprland_compatibility;
-pub mod hyprland_input;
 mod identity;
 pub mod keyboard_route;
-mod kwin;
-pub mod kwin_access;
-pub mod kwin_capture;
-mod kwin_gate;
-pub mod kwin_helper;
-#[cfg(feature = "portal-input")]
-mod kwin_keystate;
 mod layout;
 // RemoteDesktop/libei input is portable and ships in release binaries.
 #[cfg(feature = "portal-input")]
@@ -52,7 +41,6 @@ mod libei_input;
 #[cfg(feature = "portal-capture")]
 pub(crate) mod libpipewire;
 pub(crate) mod logical_layout;
-pub mod niri;
 pub mod overlay;
 mod pointer;
 pub(crate) mod portal;
@@ -62,14 +50,12 @@ pub mod portal_screenshot;
 mod primary_seat;
 #[cfg(any(feature = "portal-input", test))]
 mod region_route;
-pub mod shell_helper;
 mod shm;
-pub mod sway_ipc;
 mod text_keys;
-pub mod umbriel_ipc;
 mod virtual_keyboard;
-pub(crate) mod window_tree;
 mod windows;
+// Every route checks text against it; only libei reads a compositor's keymap.
+#[cfg_attr(not(feature = "portal-input"), allow(dead_code))]
 mod xkb;
 
 pub use crate::desktop::ENABLE_WAYLAND_ENV;
@@ -77,7 +63,7 @@ pub use activation::{
     activate_window, activate_window_for_input, activate_window_for_input_target,
 };
 pub use capture::{is_surface_identity_unproven, SurfaceIdentityUnproven};
-pub(crate) use capture::{preview_window, WindowMinimized};
+pub use compositor::holds_focus;
 pub use connection::{probe_managers, WaylandManagers};
 pub(crate) use cua_compositor::inject_target_for_window;
 pub use cua_compositor::{
@@ -85,8 +71,6 @@ pub use cua_compositor::{
     inject_press_key, inject_scroll, inject_socket_path, inject_type_text, is_inject_mode,
     InjectDrag,
 };
-pub use gate::AimedPoint;
-pub(crate) use identity::without_popups;
 pub use identity::{
     observed_window_origin, remember_observed_window_origins, window_was_listed_for_pid,
 };
@@ -95,19 +79,17 @@ pub use keyboard_route::{
     hotkey, hotkey_focused, press_key_focused, type_text_focused, type_text_focused_paced,
 };
 pub use layout::DesktopInputSpace;
-pub(crate) use layout::{desktop_layout, ipc_layout, screen_report};
+pub(crate) use layout::{desktop_layout, screen_report};
 pub use pointer::{
     click_focused, drag, evdev_pointer_button, last_synth_cursor_pos, scroll, scroll_at,
-    PointerButton, VptrSession, NO_VPTR_MARKER,
+    PointerButton,
 };
 pub(crate) use text_keys::NOTHING_TYPED;
 pub use windows::{
-    app_id_for_window, list_windows_checked, list_windows_dispatch, window_geometry,
-    window_local_to_output, wm_class_dispatch,
+    app_id_for_window, ensure_window_placed, list_windows_checked, list_windows_dispatch,
+    window_geometry, window_local_to_output, wm_class_dispatch, WindowPositionUnproven,
 };
-pub(crate) use windows::{
-    focused_pid, list_windows_checked_with_note, window_for_recording, window_pid,
-};
+pub(crate) use windows::{focused_pid, window_for_recording, window_pid};
 
 /// Whether the GNOME/KDE RemoteDesktop + libei input backend is compiled in.
 pub const PORTAL_INPUT_ENABLED: bool = cfg!(feature = "portal-input");

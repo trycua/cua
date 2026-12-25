@@ -188,9 +188,8 @@ impl Operation {
                     partial.\n\n`@(cx,cy) WxH` and screenshot_frame use the delivered image's pixels for clicks and \
                     hovers. `frame` uses screen coordinates. frame_scale reports resizing (default cap 1568 px and \
                     1.15 MP). On Wayland, surface_identity_unproven omits the image when the surface cannot be \
-                    identified. window_minimized omits stale KWin images. screen_locked omits stale images while the \
-                    session screen is locked.\n\nFor an open context menu or popover, read the click result's \
-                    `popup.window_id` to get its item tokens. These windows are absent from list_windows.",
+                    identified. screen_locked omits stale images while the session screen is locked.\n\nFor an open \
+                    context menu or popover, read the click result's `popup.window_id` to get its item tokens. These windows are absent from list_windows.",
                 Windows => "Read the UIA tree and screenshot of one HWND. window_id must belong to pid. No other window is \
                     substituted. Read before element actions and use `<snapshot_id>:N` as the element_token for row \
                     [N]. A new tree replaces this session's tokens for that window. Use `since:\"latest\"` for \
@@ -267,9 +266,8 @@ impl Operation {
                     multiple calls, such as a remote desktop session, or when repeated action-scoped activation \
                     prevents the remote surface from accepting input. X11: EWMH _NET_ACTIVE_WINDOW activation (the \
                     `wmctrl -a` equivalent, with proper timestamp handling to beat focus-stealing prevention). \
-                    Wayland: activates through a target-addressable compositor adapter (wlroots foreign-toplevel or \
-                    the GNOME Shell helper) and refuses when the compositor offers no safe adapter. Matches the \
-                    macOS / Windows bring_to_front rung.",
+                    Wayland: activates through the wlroots foreign-toplevel protocol and refuses when the \
+                    compositor does not offer it. Matches the macOS / Windows bring_to_front rung.",
                 Windows => "Activate `pid`'s window (or `window_id` if specified) -- bring it to the OS foreground. \
                     \n\n**This deliberately breaks the no-foreground contract.** It is not part of the normal input \
                     ladder. For an ordinary `background_unavailable` response, retry only the refused action with \

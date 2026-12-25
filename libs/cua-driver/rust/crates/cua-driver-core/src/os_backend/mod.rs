@@ -25,7 +25,6 @@ use crate::{
     browser::platform::BrowserPlatform,
     call::Call,
     clipboard::{register_clipboard_tools, ClipboardBackend},
-    delivery::DeliveryMode,
     expectation::{ToolObservationProvider, VerifyStateTool},
     protocol::ToolResult,
     security_prompt::PromptInput,
@@ -108,11 +107,6 @@ pub trait OsBackend: Clone + Send + Sync + 'static {
     async fn press_key(&self, input: Input<Self, Key>) -> ToolResult;
     async fn type_text(&self, input: Input<Self, Text>) -> ToolResult;
     async fn set_value(&self, input: Input<Self, String>) -> ToolResult;
-
-    /// Whether a background window drag can run beside other input.
-    fn independent_drag(&self) -> bool {
-        false
-    }
 }
 
 pub struct DesktopTool<B> {
@@ -218,13 +212,6 @@ impl<B: OsBackend> Tool for DesktopTool<B> {
     fn def(&self) -> &ToolDef {
         self.definition
             .get_or_init(|| self.operation.definition(B::PLATFORM))
-    }
-
-    fn has_independent_input_lane(&self, args: &Value) -> bool {
-        self.operation == Operation::Drag
-            && args["scope"] != "desktop"
-            && DeliveryMode::from_args(args).is_background()
-            && self.backend.independent_drag()
     }
 
     async fn protected_resource_scope(

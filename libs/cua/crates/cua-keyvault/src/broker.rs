@@ -3556,7 +3556,14 @@ impl Broker {
         let mut st = self.state.lock().await;
         let disabled_now = Self::settings(&st).map(|s| s.disabled).unwrap_or(true);
         let v = Self::vault_mut(&mut st)?;
-        v.update_meta(|m| {
+        let events = req.items.iter().map(|i| {
+            let mut e = ev("teleport.deliver", caller, "allow");
+            e.item = Some(i.clone());
+            e.target = Some(req.target.clone());
+            e.detail = authority.describe();
+            e
+        });
+        let recorded = v.record_delivery(events, |m| {
             for (provider, ids, o, superseded) in &delivered {
                 for d in &mut m.deliveries {
                     if superseded.iter().any(|s| s.import_id == d.import_id) {
@@ -3574,23 +3581,13 @@ impl Broker {
                     wiped: false,
                 });
             }
-            Ok(())
-        })?;
-        let events = req.items.iter().map(|i| {
-            let mut e = ev("teleport.deliver", caller, "allow");
-            e.item = Some(i.clone());
-            e.target = Some(req.target.clone());
-            e.detail = authority.describe();
-            e
         });
-        if let Err(e) = v.audit_all(events) {
-            tracing::warn!(error = %e, "keyvault audit head save failed");
-        }
         drop(st);
         if disabled_now {
             let _ = self.wipe_where(caller, |d| d.target == req.target).await;
             return Err(Error::Disabled);
         }
+        recorded?;
         Ok(outcome)
     }
 

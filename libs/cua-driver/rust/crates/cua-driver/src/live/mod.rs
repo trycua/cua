@@ -233,26 +233,18 @@ struct Live {
 // macOS can attribute the capture indicator and passive autocomplete
 // popups to the app. Only skip positively classified auxiliary surfaces.
 fn auxiliary_window(w: &Value) -> bool {
-    use cua_driver_contract::{WINDOW_KIND_PASSIVE_POPUP, WINDOW_KIND_SHARING_INDICATOR};
-    matches!(
-        w["kind"].as_str(),
-        Some(WINDOW_KIND_SHARING_INDICATOR | WINDOW_KIND_PASSIVE_POPUP)
-    )
+    !cua_driver_contract::WindowKind::from_tag(w["kind"].as_str()).is_target()
 }
 
 fn authorized_windows(data: &Value, pid: u32) -> Result<(Windows, Option<u64>)> {
     let mut windows = Windows::new();
     let mut stack = BTreeMap::new();
-    for w in data["windows"].as_array().context("invalid window list")? {
-        if w["pid"] != pid || w["is_on_screen"] == false || auxiliary_window(w) {
-            continue;
-        }
-        if let Some(id) = w["window_id"].as_u64().filter(|id| *id != 0) {
-            let title = w["title"].as_str().unwrap_or_default();
-            windows.insert(id, json!({"title":title,"bounds":w["bounds"]}));
-            if let Some(rank) = w["z_index"].as_i64() {
-                stack.insert(rank, id);
-            }
+    for w in apps::usable(data)?.remove(&pid).unwrap_or_default() {
+        let id = w["window_id"].as_u64().unwrap_or(0);
+        let title = w["title"].as_str().unwrap_or_default();
+        windows.insert(id, json!({"title":title,"bounds":w["bounds"]}));
+        if let Some(rank) = w["z_index"].as_i64() {
+            stack.insert(rank, id);
         }
     }
     ensure!(!windows.is_empty(), "authorized app has no visible windows");
@@ -426,15 +418,13 @@ fn frame_check(actions: &[program::Action], i: usize) -> Option<FrameCheck> {
         && actions[..i].iter().all(|a| matches!(a, Action::Expect(_)))
         && actions.iter().any(Action::uses_pixels)
     {
-        // A scroll needs the same surface and dimensions, but content can
-        // move under the pointer. Check every static target even if the plan
-        // starts with a scroll. Drags and mixed plans need the full frame.
+        // Check every planned point, even if the plan starts with a scroll.
+        // A plan that also types or uses rows needs the full frame.
         let points = actions
             .iter()
-            .filter(|a| !matches!(a, Action::Expect(_) | Action::Scroll(_)))
-            .map(Action::static_point)
+            .map(Action::check_points)
             .collect::<Option<Vec<_>>>();
-        Some(points.map_or(FrameCheck::Anchor, FrameCheck::Points))
+        Some(points.map_or(FrameCheck::Anchor, |p| FrameCheck::Points(p.concat())))
     } else if action.uses_pixels() || action.is_text_block() {
         Some(FrameCheck::Surface)
     } else {
@@ -506,15 +496,11 @@ impl Live {
     }
 
     async fn discover(&self, log: &mut Journal) -> Result<(Windows, Option<u64>)> {
-        let r = call(
-            &self.driver,
-            "list_windows",
-            json!({"pid":self.driver.target.pid,"on_screen_only":true}),
-        )
-        .await?;
-        ensure!(!r.is_error, "window discovery failed: {}", r.text);
-        let data = structured(&r)?;
-        let (windows, front) = authorized_windows(&data, self.driver.target.pid)?;
+        let pid = self.driver.target.pid;
+        self.driver.target.verify()?;
+        let data = self.driver.windows_of(pid).await?;
+        self.driver.target.verify()?;
+        let (windows, front) = authorized_windows(&data, pid)?;
         if !self.windows.is_empty() && self.windows != windows {
             log.windows_changed();
         }
@@ -1602,7 +1588,7 @@ mod tests {
         let turn: Turn = serde_json::from_value(json!({"actions":[
             {"expect":"Ready"}, {"right_click":[1,2]}, {"double_click":{"point":[3,4]}},
             {"scroll":{"x":5,"y":6,"direction":"up","amount":1}}, {"hover":[7,8]},
-            {"drag":[1,2,3,4]}
+            {"drag":[1,2,3,4]}, {"key":"tab"}
         ]}))
         .unwrap();
         assert_eq!(
@@ -1617,7 +1603,15 @@ mod tests {
             frame_check(&turn.actions[3..5], 0),
             Some(FrameCheck::Points(vec![[7, 8]]))
         );
-        assert_eq!(frame_check(&turn.actions, 1), Some(FrameCheck::Anchor));
+        // A drag is checked at both ends, alone or among other points.
+        assert_eq!(
+            frame_check(&turn.actions[5..6], 0),
+            Some(FrameCheck::Points(vec![[1, 2], [3, 4]]))
+        );
+        assert_eq!(
+            frame_check(&turn.actions[4..6], 0),
+            Some(FrameCheck::Points(vec![[7, 8], [1, 2], [3, 4]]))
+        );
         assert_eq!(frame_check(&turn.actions[5..], 0), Some(FrameCheck::Anchor));
     }
 
@@ -1891,7 +1885,7 @@ mod tests {
             "pid":5,"window_id":3,"layer":0,"bounds":{"width":52,"height":20}
         }));
         let pending = authorized_windows(&data, 5).unwrap().0;
-        data["windows"][2]["kind"] = cua_driver_contract::WINDOW_KIND_SHARING_INDICATOR.into();
+        data["windows"][2]["kind"] = "window_sharing_indicator".into();
         let classified = authorized_windows(&data, 5).unwrap().0;
         let mut snapshots = [pending.clone(), pending, classified].into_iter();
         let active = startup_windows(&original, async || Ok(snapshots.next().unwrap()))

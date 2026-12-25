@@ -8,11 +8,10 @@ use cua_driver_core::{
     browser::platform::BrowserPlatform,
     os_backend::{
         ActivateWindow, AppList, Click, CursorCommand, DesktopImage, Drag, FrameReadback, Hover,
-        Input, Key, Launch, Menu, OsBackend, Scroll, WindowFilter, WindowList, WindowRead,
+        Input, Key, Launch, Menu, OsBackend, Scroll, Text, WindowFilter, WindowList, WindowRead,
     },
     protocol::ToolResult,
 };
-use serde_json::Value;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -43,8 +42,12 @@ impl OsBackend for Native {
     fn snapshots(&self) -> &cua_driver_core::snapshot_store::SnapshotStore<Self::Snapshot> {
         &self.state.snapshots
     }
-    fn target_pid(&self, args: &Value) -> Result<u32, ToolResult> {
-        super::target_pid(&self.state, args).map(|pid| pid as u32)
+    fn admit_pid(
+        &self,
+        pid: u32,
+        prompt: cua_driver_core::security_prompt::PromptInput,
+    ) -> Result<(), ToolResult> {
+        crate::security_prompt::refuse_pid(prompt, pid as i32)
     }
     fn processes(&self) -> &dyn BrowserPlatform {
         &crate::browser::MacOsBrowserPlatform
@@ -63,7 +66,7 @@ impl OsBackend for Native {
     async fn press_key(&self, input: Input<Self, Key>) -> ToolResult {
         self.deliver_press_key(input).await
     }
-    async fn type_text(&self, input: Input<Self, String>) -> ToolResult {
+    async fn type_text(&self, input: Input<Self, Text>) -> ToolResult {
         self.deliver_type_text(input).await
     }
     async fn scroll(&self, input: Input<Self, Scroll>) -> ToolResult {
@@ -85,14 +88,14 @@ impl OsBackend for Native {
     }
     fn publish_desktop(
         &self,
-        args: &Value,
+        call: &cua_driver_core::call::Call,
         png: Vec<u8>,
         encoded: (u32, u32),
         native: (u32, u32),
     ) -> Result<Option<String>, ToolResult> {
         self.state
             .capture_bindings
-            .publish_desktop(args, png, encoded, native)
+            .publish_desktop(call, png, encoded, native)
             .map(Some)
     }
     async fn display_info(&self) -> ToolResult {
@@ -139,7 +142,7 @@ impl OsBackend for Native {
     async fn menu(&self, menu: Menu) -> ToolResult {
         super::invoke_menu::menu(menu).await
     }
-    fn default_menu_window(&self, args: &mut Value) {
-        super::default_window_for_pid(args);
+    fn default_window(&self, pid: u32) -> Option<u64> {
+        super::default_window_for_pid(i32::try_from(pid).ok()?).map(u64::from)
     }
 }

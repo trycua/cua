@@ -8,11 +8,10 @@ use cua_driver_core::{
     browser::platform::BrowserPlatform,
     os_backend::{
         ActivateWindow, AppList, Click, CursorCommand, DesktopImage, Drag, FrameReadback, Hover,
-        Input, Key, Launch, Menu, OsBackend, Scroll, WindowFilter, WindowList, WindowRead,
+        Input, Key, Launch, Menu, OsBackend, Scroll, Text, WindowFilter, WindowList, WindowRead,
     },
     protocol::ToolResult,
 };
-use serde_json::Value;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -60,7 +59,7 @@ impl OsBackend for Native {
     async fn press_key(&self, input: Input<Self, Key>) -> ToolResult {
         self.deliver_press_key(input).await
     }
-    async fn type_text(&self, input: Input<Self, String>) -> ToolResult {
+    async fn type_text(&self, input: Input<Self, Text>) -> ToolResult {
         self.deliver_type_text(input).await
     }
     async fn scroll(&self, input: Input<Self, Scroll>) -> ToolResult {
@@ -82,14 +81,14 @@ impl OsBackend for Native {
     }
     fn publish_desktop(
         &self,
-        args: &Value,
+        call: &cua_driver_core::call::Call,
         png: Vec<u8>,
         encoded: (u32, u32),
         native: (u32, u32),
     ) -> Result<Option<String>, ToolResult> {
         crate::capture_action_frame::publish_desktop(
             &self.state.capture_service,
-            args,
+            call,
             &png,
             encoded,
             native,
@@ -124,12 +123,9 @@ impl OsBackend for Native {
     async fn menu(&self, menu: Menu) -> ToolResult {
         super::invoke_menu::menu(menu).await
     }
-    fn independent_drag(&self, args: &Value) -> bool {
+    fn independent_drag(&self) -> bool {
         // The native synthetic seat refuses if unavailable. It cannot fall
         // back to primary-seat input after admission.
-        args["scope"] != "desktop"
-            && !cua_driver_core::delivery::DeliveryMode::from_args(args).is_foreground()
-            && crate::wayland::is_wayland()
-            && crate::wayland::hyprland::is_session()
+        crate::wayland::is_wayland() && crate::wayland::hyprland::is_session()
     }
 }

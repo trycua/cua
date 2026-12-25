@@ -16,10 +16,10 @@
 \* The unattached fallback (no queue attachment, 40 ms settle) has no read
 \* signal and is not modelled.
 \*
-\* Check with TLC (tla2tools.jar), from this directory:
-\*   java -cp tla2tools.jar tlc2.TLC -config windows_typing.cfg windows_typing.tla
+\* Check with EveryState:
+\*   everystate -config windows_typing.cfg windows_typing.tla
 \*     the rule in typing_turn.rs: every invariant holds
-\*   java -cp tla2tools.jar tlc2.TLC -config windows_typing_always.cfg windows_typing.tla
+\*   everystate -config windows_typing_always.cfg windows_typing.tla
 \*     the old rule (restore on every exit): NoLateKeystroke fails on a stall
 EXTENDS Naturals
 CONSTANTS N,           \* events the turn will insert

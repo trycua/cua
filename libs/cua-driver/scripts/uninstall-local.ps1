@@ -249,6 +249,7 @@ if (Test-Path -LiteralPath $LocalHomeMarker) {
         ".installation_recorded", ".telemetry_enabled", ".telemetry_id",
         ".telemetry_identity.lock", ".telemetry_install_channel",
         ".telemetry_lifecycle.lock", ".telemetry_retry_after",
+        ".telemetry_rollup.lock", "telemetry_rollup.json",
         ".tcc-signing-identity", "config.json",
         "serve.err.log", "serve.out.log", "version_check.json"
     )) {

@@ -29,7 +29,7 @@
 //! so the app is never left believing it is active.
 
 use cua_driver_core::desktop_state::{desktop, Dispatch};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// `NSEventTypeAppKitDefined`.
@@ -102,23 +102,17 @@ struct Table {
     generation: u64,
 }
 
+static TABLE: Mutex<Table> = Mutex::new(Table {
+    pid: None,
+    window_id: 0,
+    phase: Phase::Idle,
+    holders: 0,
+    generation: 0,
+});
 static CHANGED: Condvar = Condvar::new();
 
-fn table() -> &'static Mutex<Table> {
-    static TABLE: OnceLock<Mutex<Table>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        Mutex::new(Table {
-            pid: None,
-            window_id: 0,
-            phase: Phase::Idle,
-            holders: 0,
-            generation: 0,
-        })
-    })
-}
-
 fn lock() -> std::sync::MutexGuard<'static, Table> {
-    table().lock().unwrap_or_else(|e| e.into_inner())
+    TABLE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// How long an acquirer waits for another pid's actions or another
@@ -284,16 +278,8 @@ fn post_appkit_event(pid: i32, window_id: u32, subtype: i16) {
 fn post_appkit_event(_pid: i32, _window_id: u32, _subtype: i16) {}
 
 fn ax_frontmost(pid: i32) -> Option<bool> {
-    use crate::ax::bindings::{copy_bool_attr, AXUIElementCreateApplication};
-    unsafe {
-        let app = AXUIElementCreateApplication(pid);
-        if app.is_null() {
-            return None;
-        }
-        let value = copy_bool_attr(app, "AXFrontmost");
-        core_foundation::base::CFRelease(app as core_foundation::base::CFTypeRef);
-        value
-    }
+    let app = crate::ax::bindings::Ax::app(pid)?;
+    unsafe { crate::ax::bindings::copy_bool_attr(*app, "AXFrontmost") }
 }
 
 /// Mouse event kinds the GDK route builds.

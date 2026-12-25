@@ -34,7 +34,7 @@ mod type_text;
 
 use cua_driver_core::config_tools::{DriverConfig, SessionConfigRegistry};
 use cua_driver_core::{
-    tool::{Tool, ToolRegistry},
+    tool::{handler, Tool, ToolRegistry},
     window_target::{PidOnlyWindowTargetGuard, WindowTargetCandidate, WindowTargetCandidates},
 };
 use std::sync::Arc;
@@ -76,7 +76,7 @@ fn pid_window_target_candidates(pid: i64) -> Vec<WindowTargetCandidate> {
     let enumeration = crate::windows::all_windows_with_space_snapshot();
     let mut windows = enumeration.windows;
     windows.retain(|window| window.pid == pid);
-    crate::windows::retain_ax_reachable(&mut windows, enumeration.current_space_id);
+    crate::window_kind::classify(&mut windows, enumeration.current_space_id.is_some());
     window_target_candidates_for_pid(windows, pid)
 }
 
@@ -102,6 +102,10 @@ fn window_target_candidates_for_pid(
         .into_iter()
         .filter(|window| window.pid == pid)
         .collect();
+    // A popup or an indicator is never what a call without a window means.
+    if windows.iter().any(|window| window.kind.is_target()) {
+        windows.retain(|window| window.kind.is_target());
+    }
     // Only visible windows compete. When none is visible (the app is hidden,
     // its only window is minimized or on another Space) keep them all, so a
     // single real window still resolves and several still refuse.
@@ -143,6 +147,7 @@ mod pid_window_target_tests {
             current_space_id: None,
             on_current_space: None,
             space_ids: None,
+            kind: Default::default(),
         }
     }
 
@@ -193,6 +198,27 @@ mod pid_window_target_tests {
         assert!(matches!(
             resolve_pid_window_target(candidates),
             PidWindowTargetResolution::Resolved(window) if window.window_id == 7
+        ));
+    }
+
+    #[test]
+    fn auxiliary_windows_do_not_make_a_document_ambiguous() {
+        use cua_driver_contract::WindowKind::{ModalOrSheet, SharingIndicator, TransientPopup};
+        let resolve = |kind| {
+            let mut other = window(9, 42);
+            other.kind = kind;
+            let candidates = window_target_candidates_for_pid([other, window(7, 42)], 42);
+            resolve_pid_window_target(candidates)
+        };
+        for kind in [SharingIndicator, TransientPopup] {
+            assert!(matches!(
+                resolve(kind),
+                PidWindowTargetResolution::Resolved(window) if window.window_id == 7
+            ));
+        }
+        assert!(matches!(
+            resolve(ModalOrSheet),
+            PidWindowTargetResolution::Ambiguous(_)
         ));
     }
 
@@ -262,7 +288,9 @@ pub use check_permissions::{
 
 #[cfg(test)]
 pub(crate) use check_permissions::consent_evidence_store_for_identity;
-pub(crate) use check_permissions::driver_daemon_direct_capture_evidence_store;
+pub(crate) use check_permissions::{
+    driver_daemon_direct_capture_evidence_store, embedded_host_is_responsible,
+};
 pub(crate) use health_report::current_bundle_identifier as main_bundle_identifier;
 pub(crate) use health_report::sw_vers_product_version as macos_product_version;
 
@@ -457,93 +485,21 @@ pub(crate) fn windowserver_connection_refusal(
     )
 }
 
-/// Exclusive per-process ownership of one background mutation. Callers must
-/// keep this value alive through actuator dispatch, focus restoration, and
-/// target-bound verification.
 /// The window a pid-only call means: the app's focused window, else its
-/// frontmost on-screen window. Fills `window_id` for tools that need one
-/// when the caller named only the app's pid.
-pub(crate) fn default_window_for_pid(args: &mut serde_json::Value) {
-    let Some(object) = args.as_object_mut() else {
-        return;
-    };
-    if object
-        .get("window_id")
-        .is_some_and(|value| !value.is_null())
-    {
-        return;
-    }
-    let Some(pid) = object
-        .get("pid")
-        .and_then(serde_json::Value::as_i64)
-        .and_then(|pid| i32::try_from(pid).ok())
-    else {
-        return;
-    };
+/// frontmost on-screen window.
+pub(crate) fn default_window_for_pid(pid: i32) -> Option<u32> {
     let focused = crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| window.root);
-    let window_id = focused.or_else(|| {
+    focused.or_else(|| {
         crate::windows::all_windows()
             .into_iter()
             .filter(|window| window.pid == pid && window.is_on_screen && window.layer == 0)
             .filter(|window| window.bounds.width >= 2.0 && window.bounds.height >= 2.0)
             .max_by_key(|window| window.z_index)
             .map(|window| window.window_id)
-    });
-    if let Some(window_id) = window_id {
-        object.insert("window_id".into(), serde_json::json!(window_id));
-    }
-}
-
-pub(crate) struct BackgroundMutationLease {
-    pid: i32,
-    _guard: tokio::sync::OwnedMutexGuard<()>,
-}
-
-impl BackgroundMutationLease {
-    /// Revalidate another actuator class while retaining the same per-PID
-    /// lease. This supports explicit ladders without deadlocking by attempting
-    /// to reacquire the coordinator recursively.
-    pub(crate) async fn gate_again(
-        &self,
-        window_id: u32,
-        element_ptr: Option<usize>,
-        action: cua_driver_core::background_input::BackgroundAction,
-    ) -> Result<(), cua_driver_core::protocol::ToolResult> {
-        decide_background_window_action(self.pid, window_id, element_ptr, action, false)
-            .await
-            .map(|_| ())
-    }
-}
-
-/// Decides one background action; `Ok(true)` when it runs under a lock because
-/// the caller passed `locked_input`.
-async fn decide_background_window_action(
-    pid: i32,
-    window_id: u32,
-    element_ptr: Option<usize>,
-    action: cua_driver_core::background_input::BackgroundAction,
-    locked_input: bool,
-) -> Result<bool, cua_driver_core::protocol::ToolResult> {
-    let element_guard =
-        element_ptr.map(|ptr| unsafe { crate::ax::snapshot::RetainedElement::retain(ptr) });
-    tokio::task::spawn_blocking(move || {
-        decide_background_window_action_blocking(
-            pid,
-            window_id,
-            element_guard.as_ref().map(|guard| guard.as_ptr()),
-            action,
-            locked_input,
-        )
     })
-    .await
-    .map_err(|error| {
-        cua_driver_core::protocol::ToolResult::error(format!(
-            "Could not gather exact-target facts for pid {pid} window {window_id}: {error}"
-        ))
-    })?
 }
 
-/// The caller holds the mutation lease and retains any addressed element.
+/// The caller holds the desktop lane and retains any addressed element.
 fn decide_background_window_action_blocking(
     pid: i32,
     window_id: u32,
@@ -871,34 +827,47 @@ mod own_popup_refusal_tests {
 /// key window: no key is sent, none could be proven to reach it.
 pub(crate) const WINDOW_NOT_KEY: &str = "window_not_key";
 
-/// Acquire the per-PID mutation coordinator, gather fresh exact-target facts,
-/// and ask the pure core for one background decision. `element_ptr` must stay
-/// retained by the caller until the returned lease is dropped.
+/// Gather fresh exact-target facts and ask the pure core for one background
+/// decision. The desktop lane the call holds keeps any other action from
+/// changing them before it acts.
 pub(crate) async fn gate_background_window_action(
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
     action: cua_driver_core::background_input::BackgroundAction,
-) -> Result<BackgroundMutationLease, cua_driver_core::protocol::ToolResult> {
-    let lease = acquire_background_mutation(pid).await;
-    lease.gate_again(window_id, element_ptr, action).await?;
-    Ok(lease)
+) -> Result<(), cua_driver_core::protocol::ToolResult> {
+    gate_background_keys(pid, window_id, element_ptr, action, false)
+        .await
+        .map(|_| ())
 }
 
 /// [`gate_background_window_action`] for pid-routed keys. With `locked_input`
-/// a locked session lets them through; the returned flag says it was locked,
-/// so the caller skips the key-window records the lock leaves unconfirmable.
+/// a locked session lets them through; `Ok(true)` says it was locked, so the
+/// caller skips the key-window records the lock leaves unconfirmable.
 pub(crate) async fn gate_background_keys(
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
     action: cua_driver_core::background_input::BackgroundAction,
     locked_input: bool,
-) -> Result<(BackgroundMutationLease, bool), cua_driver_core::protocol::ToolResult> {
-    let lease = acquire_background_mutation(pid).await;
-    let under_lock =
-        decide_background_window_action(pid, window_id, element_ptr, action, locked_input).await?;
-    Ok((lease, under_lock))
+) -> Result<bool, cua_driver_core::protocol::ToolResult> {
+    let element_guard =
+        element_ptr.map(|ptr| unsafe { crate::ax::snapshot::RetainedElement::retain(ptr) });
+    tokio::task::spawn_blocking(move || {
+        decide_background_window_action_blocking(
+            pid,
+            window_id,
+            element_guard.as_ref().map(|guard| guard.as_ptr()),
+            action,
+            locked_input,
+        )
+    })
+    .await
+    .map_err(|error| {
+        cua_driver_core::protocol::ToolResult::error(format!(
+            "Could not gather exact-target facts for pid {pid} window {window_id}: {error}"
+        ))
+    })?
 }
 
 /// Under `locked_input`: the session is still locked and `window_id` is still
@@ -938,13 +907,6 @@ pub(crate) fn locked_pixel_refusal(
 
 /// Marks a keyboard result sent under a lock: unverified, nothing could be read.
 pub(crate) const UNDER_LOCK_NOTE: &str = " Sent while the screen is locked: the keys went to the app's key window as it was before the lock, and nothing could confirm them; check a window screenshot.";
-
-pub(crate) async fn acquire_background_mutation(pid: i32) -> BackgroundMutationLease {
-    BackgroundMutationLease {
-        pid,
-        _guard: crate::background_mutation::acquire(pid).await,
-    }
-}
 
 /// Outcome of focusing a target before dispatching a keyboard tool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -997,7 +959,6 @@ pub(crate) async fn focus_by_pixel(
     state: &Arc<ToolState>,
     click: cua_driver_core::os_backend::FocusClick<'_>,
     foreground: bool,
-    mutation_lease: Option<&BackgroundMutationLease>,
     target: Option<&crate::ax::snapshot::RetainedElement>,
 ) -> Result<PixelFocusOutcome, cua_driver_core::protocol::ToolResult> {
     let pid = click.pid as i32;
@@ -1006,20 +967,10 @@ pub(crate) async fn focus_by_pixel(
     let os = backend::Native {
         state: state.clone(),
     };
-    if let Some(wid) = window_id {
-        if let Some(lease) = mutation_lease {
-            let (gate_element, gate_action) = match target {
-                Some(element) => (
-                    Some(element.as_ptr()),
-                    cua_driver_core::background_input::BackgroundAction::AxSemantic,
-                ),
-                None => (
-                    None,
-                    cua_driver_core::background_input::BackgroundAction::WindowPointer,
-                ),
-            };
-            lease.gate_again(wid, gate_element, gate_action).await?;
-        }
+    let background = window_id.filter(|_| !foreground);
+    if let (Some(wid), Some(element)) = (background, target) {
+        let action = cua_driver_core::background_input::BackgroundAction::AxSemantic;
+        gate_background_window_action(pid, wid, Some(element.as_ptr()), action).await?;
     }
     // The requested field may already hold keyboard focus, for example after
     // a pixel hotkey Cmd+A. Any focus action is then redundant, and the real
@@ -1033,6 +984,11 @@ pub(crate) async fn focus_by_pixel(
         None => focused_element_holds_point(pid, window_id, x, y, true).await,
     };
     if already_focused {
+        // The focus click below proves its own target.
+        if let (Some(wid), None) = (background, target) {
+            let action = cua_driver_core::background_input::BackgroundAction::WindowPointer;
+            gate_background_window_action(pid, wid, None, action).await?;
+        }
         return Ok(PixelFocusOutcome::AlreadyFocused);
     }
 
@@ -1081,14 +1037,8 @@ pub(crate) async fn focus_by_pixel(
             AxFocusFollowup::ClickNow => {}
         }
     } else if !foreground || !cua_driver_core::desktop_state::DesktopMode::foreground() {
-        let focus = click.send(&os, false);
-        let focus = if let Some(lease) = mutation_lease {
-            crate::background_mutation::with_held_lease(lease.pid, focus).await
-        } else {
-            focus.await
-        };
         // A successful AX write alone cannot confirm renderer focus.
-        match focus {
+        match click.send(&os, false).await {
             Ok(()) if await_pixel_focus(pid, window_id, x, y).await || !foreground => {
                 return Ok(PixelFocusOutcome::FocusedAx)
             }
@@ -1230,11 +1180,12 @@ mod pixel_focus_refusal_tests {
                     pid: pid as u32,
                     window_id: Some(wid.into()),
                     point: (12.0, 34.0),
-                    parent: &serde_json::json!({"session":"pixel-focus-refusal"}),
+                    parent: &cua_driver_core::call::Call::parse(
+                        &serde_json::json!({"session":"pixel-focus-refusal"}),
+                    ),
                     native: false,
                 },
                 foreground,
-                None,
                 None,
             )
             .await
@@ -1277,11 +1228,12 @@ mod pixel_focus_refusal_tests {
                     pid: pid as u32,
                     window_id: Some(wid.into()),
                     point: (12.0, 34.0),
-                    parent: &serde_json::json!({"session":"pixel-focus-refusal-native"}),
+                    parent: &cua_driver_core::call::Call::parse(
+                        &serde_json::json!({"session":"pixel-focus-refusal-native"}),
+                    ),
                     native: true,
                 },
                 foreground,
-                None,
                 None,
             )
             .await
@@ -1489,7 +1441,6 @@ pub(crate) unsafe fn element_ptr_holds_keyboard_focus_sync(
     require_window: bool,
     require_app_focus: bool,
 ) -> bool {
-    use core_foundation::base::{CFRelease, CFTypeRef};
     let target = target_ptr as crate::ax::bindings::AXUIElementRef;
     let in_window = |element| match window_id {
         Some(wid) if require_window => {
@@ -1498,16 +1449,12 @@ pub(crate) unsafe fn element_ptr_holds_keyboard_focus_sync(
         _ => true,
     };
     let focused = crate::ax::bindings::focused_element_of_pid(pid);
-    let (focused_in_other_window, focused_is_target_or_descendant) = match focused {
-        Some(focused) => {
-            let same_window = in_window(focused);
-            let matches =
-                same_window && crate::fast_path_guard::is_self_or_ancestor(focused, target);
-            CFRelease(focused as CFTypeRef);
-            (!same_window, matches)
-        }
-        None => (false, false),
-    };
+    let focused_in_other_window = focused
+        .as_ref()
+        .is_some_and(|focused| !in_window(**focused));
+    let focused_is_target_or_descendant = !focused_in_other_window
+        && focused
+            .is_some_and(|focused| crate::fast_path_guard::is_self_or_ancestor(*focused, target));
     let target_reports_focus = !focused_in_other_window
         && !focused_is_target_or_descendant
         && !require_app_focus
@@ -1586,7 +1533,11 @@ async fn focused_element_holds_point(
     y: f64,
     require_window: bool,
 ) -> bool {
-    use core_foundation::base::{CFRelease, CFTypeRef};
+    use crate::ax::bindings::{
+        copy_bool_attr, copy_string_attr, element_at_screen_position, element_screen_rect,
+        focused_element_of_pid, Ax,
+    };
+    use crate::ax::tree::is_web_content_role;
     let Some(wid) = window_id else {
         return false;
     };
@@ -1594,52 +1545,39 @@ async fn focused_element_holds_point(
         let Ok(frame) = px_frame::resolve_window_px_frame(wid) else {
             return false;
         };
-        let (screen_x, screen_y, _, _) = frame.to_screen(x, y);
+        let ((screen_x, screen_y), _) = frame.to_screen(x, y);
         unsafe {
-            let in_window = |element| {
+            let in_window = |element: &Ax| {
                 !require_window
-                    || crate::ax::exact_target::element_window_id(element)
+                    || crate::ax::exact_target::element_window_id(**element)
                         .is_some_and(|window| window.is(wid))
             };
-            let Some(focused) = crate::ax::bindings::focused_element_of_pid(pid) else {
+            let Some(focused) = focused_element_of_pid(pid).filter(in_window) else {
                 return false;
             };
-            if !in_window(focused) {
-                CFRelease(focused as CFTypeRef);
-                return false;
-            }
-            let focused_role = crate::ax::bindings::copy_string_attr(focused, "AXRole");
-            let hit = crate::ax::bindings::element_at_screen_position(pid, screen_x, screen_y);
-            let hit_in_window = hit.is_some_and(in_window);
-            let focused_within_hit = hit_in_window
-                && hit.is_some_and(|hit| crate::fast_path_guard::is_self_or_ancestor(focused, hit));
-            let hit_reports_focus = hit_in_window
-                && hit.is_some_and(|hit| {
-                    crate::ax::bindings::copy_bool_attr(hit, "AXFocused") == Some(true)
-                });
+            let focused_role = copy_string_attr(*focused, "AXRole");
+            let hit = element_at_screen_position(pid, screen_x, screen_y).filter(in_window);
+            let hit = hit.as_ref();
+            let focused_within_hit =
+                hit.is_some_and(|hit| crate::fast_path_guard::is_self_or_ancestor(*focused, **hit));
+            let hit_reports_focus =
+                hit.is_some_and(|hit| copy_bool_attr(**hit, "AXFocused") == Some(true));
             let hit_is_web_document = (focused_within_hit || hit_reports_focus)
-                && hit.is_some_and(|hit| {
-                    crate::ax::bindings::copy_string_attr(hit, "AXRole")
-                        .as_deref()
-                        .is_some_and(crate::ax::tree::is_web_content_role)
-                });
+                && hit
+                    .and_then(|hit| copy_string_attr(**hit, "AXRole"))
+                    .as_deref()
+                    .is_some_and(is_web_content_role);
             let evidence = PixelFocusEvidence {
-                focused_covers_point: crate::ax::bindings::element_screen_rect(focused)
+                focused_covers_point: element_screen_rect(*focused)
                     .is_some_and(|rect| point_within_rect(rect, screen_x, screen_y)),
                 focused_within_hit,
                 focused_is_text_input: focused_role
                     .as_deref()
                     .is_some_and(type_text::is_text_input_role),
-                focused_is_web_document: focused_role
-                    .as_deref()
-                    .is_some_and(crate::ax::tree::is_web_content_role),
+                focused_is_web_document: focused_role.as_deref().is_some_and(is_web_content_role),
                 hit_reports_focus,
                 hit_is_web_document,
             };
-            if let Some(hit) = hit {
-                CFRelease(hit as CFTypeRef);
-            }
-            CFRelease(focused as CFTypeRef);
             focus_holds_pixel(evidence)
         }
     })
@@ -1804,53 +1742,15 @@ impl ToolState {
     }
 }
 
-/// The target pid of an element-addressable call. An explicit `pid` wins; a
-/// call that carries only an `element_token` takes the pid the token was
-/// minted for, as the schemas promise ("the token carries it"). A pid that
-/// draws a system security or consent prompt is refused: its windows are the
-/// user's to answer.
-pub(super) fn target_pid(
-    state: &ToolState,
-    args: &serde_json::Value,
-) -> Result<i32, cua_driver_core::protocol::ToolResult> {
-    use cua_driver_core::tool_args::ArgsExt;
-    let pid = if args.get("pid").is_some_and(|pid| !pid.is_null()) {
-        Some(args.require_i32("pid")?)
-    } else {
-        state.snapshots.pid_for_token(args)
-    };
-    if let Some(pid) = pid {
-        crate::security_prompt::refuse_pid(
-            cua_driver_core::security_prompt::PromptInput::from_args(args),
-            pid,
-        )?;
-        return Ok(pid);
-    }
-    if args
-        .get("element_token")
-        .is_some_and(|token| !token.is_null())
-    {
-        // The token is gone, but a recently retired snapshot still says whose
-        // it was, so the refusal can name what is current for that process.
-        return Err(cua_driver_core::element_token::stale_token_without_pid(
-            state.snapshots.token_owner(args),
-        ));
-    }
-    Err(cua_driver_core::protocol::ToolResult::error(
-        "Missing required integer field: pid. Pass pid, or pass an element_token from the \
-         current get_window_state (a token names its own pid).",
-    ))
-}
-
 pub(super) fn screenshot_scale(
     state: &ToolState,
-    args: &serde_json::Value,
+    call: &cua_driver_core::call::Call,
     pid: i32,
     window_id: Option<u32>,
 ) -> Result<f64, cua_driver_core::protocol::ToolResult> {
     state
         .snapshots
-        .screenshot_scale(pid, window_id.map(u64::from), args)
+        .screenshot_scale(pid, window_id.map(u64::from), call)
 }
 
 /// Register all macOS tools into the registry.
@@ -1900,8 +1800,7 @@ pub(crate) fn register_all_with_overlay_reason(
     cursor_overlay::tools::bind_sessions(
         registry,
         state.cursor_registry.clone(),
-        crate::cursor::overlay::is_visible_for_session,
-        crate::cursor::overlay::current_motion,
+        &crate::cursor::overlay::OVERLAY,
         crate::cursor::overlay::remove_cursor,
         crate::cursor::overlay::revive_cursor,
     );
@@ -1916,7 +1815,7 @@ pub(crate) fn register_all_with_overlay_reason(
 
     let sessions = state.session_config.clone();
     let bindings = state.capture_bindings.clone();
-    registry.retain_session_end_hook(cua_driver_core::session::register_scoped_session_end_hook(
+    registry.retain_hook(cua_driver_core::session::register_scoped_session_end_hook(
         move |id| {
             sessions.clear(id);
             bindings.retire_session(id);
@@ -1931,7 +1830,10 @@ pub(crate) fn register_all_with_overlay_reason(
             state: state.clone(),
         },
         Arc::new(clipboard::MacosClipboard::new()),
-        (Kill, Box::new(agent_display::AgentDisplayTool)),
+        (
+            Kill,
+            handler(agent_display::def(), agent_display::agent_display),
+        ),
         |tool| match tool.operation {
             TypeText | PressKey => pid_keyboard_guarded(tool, &pid_window_candidates),
             Activate | Click | Drag | SetValue | Scroll => {
@@ -1961,7 +1863,9 @@ pub(crate) fn register_all_with_overlay_reason(
         cursor_overlay::cursor_options::SavedCursorDefaults,
         move |args| {
             cursors
-                .get(&cursor_tools::resolve_cursor_key(args))
+                .get(&cursor_tools::resolve_cursor_key(
+                    &cua_driver_core::call::Call::parse(args),
+                ))
                 .or_else(|| cursors.get("default"))
                 .is_none_or(|cursor| cursor.config.enabled)
         },
@@ -2239,54 +2143,32 @@ mod cursor_overlay_facility_tests {
 }
 
 #[cfg(test)]
-mod focus_click_args_tests {
+mod focus_click_tests {
     use crate::ax::snapshot::AxSnapshot;
-    use cua_driver_core::os_backend::FocusClick;
-    use cua_driver_core::snapshot_store::{SnapshotStore, NATIVE_WINDOW_PIXELS_ARG};
+    use cua_driver_core::{os_backend::FocusClick, snapshot_store::SnapshotStore};
 
     #[test]
     fn a_web_element_point_is_not_rescaled_by_the_screenshot_ratio() {
         // #9155: web_ax_focus_point returns native window pixels. Without the
         // marker, the driver multiplied them by the last screenshot's downscale
         // ratio (a miss), or refused when the latest read had no screenshot.
-        for (delivery, action) in [("background", "focus"), ("foreground", "press")] {
-            let store = SnapshotStore::new();
-            store.publish(1, 2, AxSnapshot::from_nodes(&[]));
+        let store = SnapshotStore::new();
+        let scale = |native| {
             let click = FocusClick {
                 pid: 1,
                 window_id: Some(2),
                 point: (280.0, 510.0),
-                parent: &serde_json::Value::Null,
-                native: true,
+                parent: &Default::default(),
+                native,
             };
-            let native = click.arguments(
-                cua_driver_contract::Platform::Macos,
-                delivery == "foreground",
-            );
-            assert_eq!(native["action"], action);
-            assert_eq!(native[NATIVE_WINDOW_PIXELS_ARG], serde_json::json!(true));
-            assert_eq!(store.screenshot_scale(1, Some(2), &native).unwrap(), 1.0);
-            let caller = FocusClick {
-                native: false,
-                ..click
-            }
-            .arguments(
-                cua_driver_contract::Platform::Macos,
-                delivery == "foreground",
-            );
-            assert!(caller.get(NATIVE_WINDOW_PIXELS_ARG).is_none());
-            let refusal = store.screenshot_scale(1, Some(2), &caller).unwrap_err();
-            assert_eq!(
-                refusal.structured_content.unwrap()["code"],
-                "screenshot_context_missing"
-            );
-
-            store
-                .publish_for_session(1, 2, AxSnapshot::from_nodes(&[]), None, Some(2.5))
-                .unwrap();
-            assert_eq!(store.screenshot_scale(1, Some(2), &native).unwrap(), 1.0);
-            assert_eq!(store.screenshot_scale(1, Some(2), &caller).unwrap(), 2.5);
-        }
+            store.screenshot_scale(1, Some(2), &click.call(false))
+        };
+        assert_eq!(scale(true).unwrap(), 1.0);
+        let refusal = scale(false).unwrap_err().structured_content.unwrap();
+        assert_eq!(refusal["code"], "screenshot_context_missing");
+        store.publish_for_session(1, 2, AxSnapshot::from_nodes(&[]), None, Some(2.5));
+        assert_eq!(scale(true).unwrap(), 1.0);
+        assert_eq!(scale(false).unwrap(), 2.5);
     }
 }
 

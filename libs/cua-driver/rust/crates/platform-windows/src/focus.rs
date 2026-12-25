@@ -131,6 +131,7 @@ pub(crate) fn pointer(
     previous: windows::Win32::Foundation::HWND,
     activate: bool,
 ) -> anyhow::Result<cua_driver_core::desktop_state::Worker> {
+    use crate::foreground_error::refuse_foreground;
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     let worker = begin(target, previous, activate)?;
     let expected = if activate { target } else { previous };
@@ -138,8 +139,9 @@ pub(crate) fn pointer(
         unsafe { crate::input::force_foreground_assisted(target) };
     }
     worker.validate(|| {
-        anyhow::ensure!(unsafe { GetForegroundWindow() } == expected,
-            "foreground_unavailable: Windows did not confirm the expected HWND before pointer input");
+        if unsafe { GetForegroundWindow() } != expected {
+            refuse_foreground!("Windows did not confirm the expected HWND before pointer input");
+        }
         Ok(())
     })?;
     Ok(worker)

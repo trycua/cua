@@ -57,6 +57,7 @@ pub fn parent_liveness_stdin_enabled() -> bool {
     embedded_mode() && std::env::var_os(PARENT_LIVENESS_STDIN_ENV).is_some_and(|value| value == "1")
 }
 
+pub mod accessibility;
 pub mod action_record;
 pub mod action_target;
 pub mod agent_cursor;
@@ -69,6 +70,7 @@ pub mod batch_tools;
 pub mod blocking;
 pub mod browser;
 pub mod build_info;
+pub mod call;
 pub(crate) mod capture_registry;
 pub mod capture_runtime;
 pub mod clipboard;
@@ -81,7 +83,6 @@ pub mod cursor_hook;
 pub mod cursor_sampler;
 pub mod cursor_shape;
 pub mod daemon;
-pub mod damage_settle;
 pub mod delivery;
 pub mod desktop_capture_scale;
 pub mod desktop_state;

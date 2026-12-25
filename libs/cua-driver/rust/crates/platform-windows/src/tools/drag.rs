@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::foreground_error::foreground_input_error;
 use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::protocol::ToolResult;
 use serde_json::json;
@@ -42,7 +43,7 @@ async fn track_overlay_drag(
 impl super::backend::Native {
     pub(super) async fn deliver_drag(&self, drag: cua_driver_core::os_backend::Drag) -> ToolResult {
         let cua_driver_core::os_backend::Drag {
-            args,
+            call,
             pid,
             window_id,
             points,
@@ -50,11 +51,11 @@ impl super::backend::Native {
             modifiers,
             duration_ms,
             steps,
-            delivery,
         } = drag;
+        let delivery = call.delivery;
         let [(from_x, from_y), (to_x, to_y)] = points;
         use crate::input::delivery::{DeliveryMode, EventKind};
-        let cursor_key = resolve_cursor_key(&args);
+        let cursor_key = resolve_cursor_key(&call);
         let button = button_str;
         let Some(pid) = pid else {
             let (from_x, from_y, to_x, to_y) =
@@ -113,7 +114,7 @@ impl super::backend::Native {
             }));
         }
 
-        let ratio = match screenshot_scale(&self.state, &args, pid, window_id) {
+        let ratio = match screenshot_scale(&self.state, &call, pid, window_id) {
             Ok(scale) => scale,
             Err(refusal) => return refusal,
         };
@@ -164,7 +165,7 @@ impl super::backend::Native {
             let target = hwnd;
             let btn = button.clone();
             pin_overlay_above(&cursor_key, hwnd);
-            overlay_glide_to(&cursor_key, sx_from as f64, sy_from as f64).await;
+            overlay_glide_to(&cursor_key, sx_from as f64, sy_from as f64, None);
             if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "drag") {
                 return refusal;
             }
@@ -250,21 +251,7 @@ impl super::backend::Native {
                      from screen ({sx_from},{sy_from}) → ({sx_to},{sy_to}) \
                      in {duration_ms}ms / {steps} steps (delivery_mode:foreground)."
                 )),
-                Ok(Err(e)) => {
-                    let message = e.to_string();
-                    if message.starts_with("foreground_unavailable:") {
-                        // Nothing was sent; give callers the structured code
-                        // and its recovery hint rather than bare text.
-                        ToolResult::error(message).with_structured(json!({
-                            "code": "foreground_unavailable",
-                            "effect": "refused",
-                            "pid": pid,
-                            "window_id": hwnd,
-                        }))
-                    } else {
-                        ToolResult::error(message)
-                    }
-                }
+                Ok(Err(e)) => foreground_input_error(e, hwnd),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }
@@ -305,7 +292,7 @@ impl super::backend::Native {
         // Move the agent cursor to the drag-start, show the press state, and
         // track the same interpolated step count and duration while the
         // posted-message drag runs.
-        overlay_glide_to(&cursor_key, sx_from as f64, sy_from as f64).await;
+        overlay_glide_to(&cursor_key, sx_from as f64, sy_from as f64, None);
         if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "drag") {
             return refusal;
         }

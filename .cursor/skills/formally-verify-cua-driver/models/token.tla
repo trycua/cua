@@ -14,8 +14,8 @@
 \*     token_owner (snapshot_store.rs:859), which name the pid only while the id is
 \*     current or remembered (pid_of :421-429).
 \*
-\* Check with TLC (tla2tools.jar):
-\*   java -cp tla2tools.jar tlc2.TLC -config token.cfg token.tla
+\* Check with EveryState:
+\*   everystate -config token.cfg token.tla
 \*     the code at its real bounds: every invariant holds
 \*   ... -config token_agedout.cfg   R4 fails once a retired id ages out of the memory
 \*   ... -config token_rowrepoint.cfg  R3 fails when a bare row re-points (pre-#6259)

@@ -4,7 +4,6 @@
 //! Application-state snapshots used by trajectory recording on Linux.
 
 #[cfg(target_os = "linux")]
-use crate::routes::LinuxCapture as _;
 #[cfg(target_os = "linux")]
 use cua_driver_core::video::{VideoBackend, VideoBackendFactory};
 
@@ -141,20 +140,22 @@ pub fn screenshot_for_recording(
     if let Some(window_id) = window_id {
         // An action can dismiss the dialog it targeted; when that window is
         // gone or unmapped, capture the surviving window owned by the same pid.
-        let png = crate::routes::routes()
+        let png = crate::desktop::desktop()
             .capture_window(window_id, None)
             .ok()
             .or_else(|| {
                 let pid = target_pid?;
                 let windows = crate::wayland::list_windows_dispatch(Some(pid));
                 let fallback = fallback_window_if_closed(&windows, window_id)?;
-                crate::routes::routes().capture_window(fallback, None).ok()
+                crate::desktop::desktop()
+                    .capture_window(fallback, None)
+                    .ok()
             });
         capture(png)
     } else if target_pid.is_some() {
         let windows = crate::wayland::list_windows_dispatch(target_pid);
         capture(windows.first().and_then(|window| {
-            crate::routes::routes()
+            crate::desktop::desktop()
                 .capture_window(window.xid, None)
                 .ok()
         }))
@@ -169,35 +170,39 @@ pub fn element_window_local_xy(
     args: &serde_json::Value,
     capture_point: bool,
 ) -> Option<(u64, Option<(f64, f64)>)> {
-    let cache = cua_driver_core::snapshot_store::current_runtime_store::<
-        crate::atspi::snapshot::AtspiSnapshot,
-    >()?;
-    let resolved = cache.resolve(i32::try_from(pid).ok()?, args).ok()?;
-    let (index, window, _) = resolved.into_parts(None);
-    let window_id = window?;
-    let element_index = u32::try_from(index?).ok()?;
-    let point = if !capture_point {
-        None
-    } else if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::spawn(move || element_window_local_xy_blocking(window_id, pid, element_index))
-            .join()
-            .ok()
-            .flatten()
-    } else {
-        element_window_local_xy_blocking(window_id, pid, element_index)
-    };
-    Some((window_id, point))
+    cua_driver_core::recording::recorded_element::<crate::atspi::snapshot::AtspiSnapshot>(
+        i32::try_from(pid).ok()?,
+        args,
+        capture_point,
+        |window_id, _, element| {
+            let point = move || element_window_local_xy_blocking(window_id, pid, element);
+            if tokio::runtime::Handle::try_current().is_ok() {
+                std::thread::spawn(point).join().ok().flatten()
+            } else {
+                point()
+            }
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]
 fn element_window_local_xy_blocking(
     window_id: u64,
     pid: i64,
-    element_index: u32,
+    element: crate::atspi::snapshot::CachedElement,
 ) -> Option<(f64, f64)> {
     let pid = u32::try_from(pid).ok()?;
-    let (screen_x, screen_y, width, height) =
-        crate::atspi::get_element_bounds_for_window(pid, window_id, element_index as usize).ok()?;
+    // A different session can replace the window's side index. Use only the
+    // retained snapshot's frame or this exact object's extents.
+    let (screen_x, screen_y, width, height) = element.bounds.or_else(|| {
+        crate::atspi::native::element_bounds_ref(
+            element.object_ref.as_ref()?,
+            pid,
+            window_id,
+            element.in_web_content,
+        )
+        .ok()
+    })?;
     let window = resolve_window_for_recording(pid, Some(window_id))?;
     if crate::wayland::is_wayland() && crate::wayland::hyprland::is_session() {
         let (display_width, display_height, _) = crate::wayland::hyprland::screen_size().ok()?;

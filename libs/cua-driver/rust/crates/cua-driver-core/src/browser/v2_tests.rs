@@ -501,12 +501,14 @@ impl BrowserPlatform for FixturePlatform {
         if !self.managed_endpoint_visible {
             return Ok(None);
         }
-        self.discover_existing_profile_endpoint(pid).await
+        self.discover_existing_profile_endpoint(pid, BrowserProduct::GoogleChrome)
+            .await
     }
 
     async fn discover_existing_profile_endpoint(
         &self,
         pid: i64,
+        _product: BrowserProduct,
     ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
         if !self.existing_endpoint_visible.load(Ordering::SeqCst) {
             return Ok(None);
@@ -527,6 +529,7 @@ impl BrowserPlatform for FixturePlatform {
     async fn reprove_existing_profile_endpoint(
         &self,
         pid: i64,
+        _product: BrowserProduct,
         expected_ws_url: &str,
     ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
         if expected_ws_url != self.ws_url {
@@ -564,7 +567,7 @@ impl BrowserPlatform for FixturePlatform {
     async fn setup_existing_profile_endpoint(
         &self,
         request: ExistingProfileSetupRequest,
-    ) -> Result<ExistingProfileSetupOutcome, BrowserRefusal> {
+    ) -> Result<super::setup::PendingSetup, BrowserRefusal> {
         self.setup_invoked.store(true, Ordering::SeqCst);
         // With `attach_activates_browser`, the browser brings itself to the
         // front during setup, the way Chrome does to show its consent prompt.
@@ -594,42 +597,39 @@ impl BrowserPlatform for FixturePlatform {
                 }
             }
         }
-        Ok(ExistingProfileSetupOutcome {
-            opened_setup_page: true,
-            closed_setup_page: false,
-            enabled_remote_debugging: true,
-            used_bounded_pixel_fallback: false,
-            focused_setup_address_field: true,
-            foregrounded_window: false,
-            injected_global_input: false,
-            endpoint: Some(OwnedEndpoint {
-                ws_url: self.ws_url.clone(),
-                http_port: None,
-                transport: EndpointTransport::DevToolsActivePort,
-                ownership: EndpointOwnershipProof {
-                    method: EndpointOwnershipMethod::ListeningSocketPid,
-                    owner_pid: 1,
-                    listener_pid: None,
-                    detail: Some("fixture exact setup transition".to_owned()),
-                },
-            }),
-        })
-    }
-
-    async fn commit_existing_profile_setup(
-        &self,
-        _request: ExistingProfileSetupRequest,
-    ) -> Result<bool, BrowserRefusal> {
-        Ok(true)
-    }
-
-    async fn abort_existing_profile_setup(
-        &self,
-        _request: ExistingProfileSetupRequest,
-        error: BrowserRefusal,
-    ) -> BrowserRefusal {
-        self.setup_aborted.store(true, Ordering::SeqCst);
-        error
+        struct FixtureSetup(Arc<AtomicBool>);
+        impl super::setup::SetupUi for FixtureSetup {
+            fn commit(self: Box<Self>) -> Result<Option<bool>, BrowserRefusal> {
+                Ok(Some(true))
+            }
+            fn rollback(self: Box<Self>, error: BrowserRefusal, _: bool) -> BrowserRefusal {
+                self.0.store(true, Ordering::SeqCst);
+                error
+            }
+        }
+        Ok(super::setup::PendingSetup::new(
+            ExistingProfileSetupOutcome {
+                opened_setup_page: true,
+                closed_setup_page: false,
+                enabled_remote_debugging: true,
+                used_bounded_pixel_fallback: false,
+                focused_setup_address_field: true,
+                foregrounded_window: false,
+                injected_global_input: false,
+                endpoint: Some(OwnedEndpoint {
+                    ws_url: self.ws_url.clone(),
+                    http_port: None,
+                    transport: EndpointTransport::DevToolsActivePort,
+                    ownership: EndpointOwnershipProof {
+                        method: EndpointOwnershipMethod::ListeningSocketPid,
+                        owner_pid: 1,
+                        listener_pid: None,
+                        detail: Some("fixture exact setup transition".to_owned()),
+                    },
+                }),
+            },
+            FixtureSetup(self.setup_aborted.clone()),
+        ))
     }
 
     async fn handle_existing_profile_consent(
@@ -2170,10 +2170,7 @@ async fn owned_endpoint_transitions_refuse_before_dispatch() {
                     "browser_endpoint_owner_mismatch",
                 ),
                 _ => (
-                    Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRouteUnavailable,
-                        "unreadable profile",
-                    )),
+                    Err(BrowserRefusal::route_unavailable("unreadable profile")),
                     "browser_route_unavailable",
                 ),
             };

@@ -27,7 +27,7 @@ impl MacCaptureBindings {
 
     pub(super) fn publish_window(
         &self,
-        args: &serde_json::Value,
+        call: &cua_driver_core::call::Call,
         pid: i32,
         window_id: u32,
         png_bytes: Vec<u8>,
@@ -40,7 +40,7 @@ impl MacCaptureBindings {
             window_id: u64::from(window_id),
         };
         self.publish(
-            args,
+            call,
             target,
             png_bytes,
             encoded_dimensions,
@@ -50,13 +50,13 @@ impl MacCaptureBindings {
 
     pub(super) fn publish_desktop(
         &self,
-        args: &serde_json::Value,
+        call: &cua_driver_core::call::Call,
         png_bytes: Vec<u8>,
         encoded_dimensions: (u32, u32),
         native_dimensions: (u32, u32),
     ) -> Result<String, ToolResult> {
         self.publish(
-            args,
+            call,
             CaptureTarget::PrimaryDesktop,
             png_bytes,
             encoded_dimensions,
@@ -66,7 +66,7 @@ impl MacCaptureBindings {
 
     fn publish(
         &self,
-        args: &serde_json::Value,
+        call: &cua_driver_core::call::Call,
         target: CaptureTarget,
         png_bytes: Vec<u8>,
         encoded_dimensions: (u32, u32),
@@ -74,7 +74,7 @@ impl MacCaptureBindings {
     ) -> Result<String, ToolResult> {
         let binding = self
             .service
-            .binding_from_args(args)
+            .session_binding(call.session())
             .map_err(|error| capture_error("capture_binding_failed", error))?;
         let encoded = EncodedScreenshotDimensions::new(encoded_dimensions.0, encoded_dimensions.1)
             .map_err(|error| capture_error("capture_publication_failed", error))?;
@@ -98,7 +98,7 @@ impl MacCaptureBindings {
     pub(super) fn admit_window_click(
         &self,
         capture_id: &str,
-        args: &serde_json::Value,
+        call: &cua_driver_core::call::Call,
         pid: i32,
         window_id: u32,
         native: (u32, u32),
@@ -111,13 +111,13 @@ impl MacCaptureBindings {
         };
         let current = NativeActionDimensions::new(native.0, native.1)
             .map_err(|error| capture_error("capture_target_mismatch", error))?;
-        self.admit_with_live_dimensions(capture_id, args, target, current, point.0, point.1)
+        self.admit_with_live_dimensions(capture_id, call, target, current, point.0, point.1)
     }
 
     pub(super) fn admit_desktop_click(
         &self,
         capture_id: &str,
-        args: &serde_json::Value,
+        call: &cua_driver_core::call::Call,
         x: f64,
         y: f64,
     ) -> Result<(f64, f64), ToolResult> {
@@ -135,7 +135,7 @@ impl MacCaptureBindings {
         .map_err(|error| capture_error("capture_target_mismatch", error))?;
         self.admit_with_live_dimensions(
             capture_id,
-            args,
+            call,
             CaptureTarget::PrimaryDesktop,
             native,
             x,
@@ -146,7 +146,7 @@ impl MacCaptureBindings {
     fn admit_with_live_dimensions(
         &self,
         capture_id: &str,
-        args: &serde_json::Value,
+        call: &cua_driver_core::call::Call,
         target: CaptureTarget,
         current_native_action_dimensions: NativeActionDimensions,
         x: f64,
@@ -154,7 +154,7 @@ impl MacCaptureBindings {
     ) -> Result<(f64, f64), ToolResult> {
         let binding = self
             .service
-            .binding_from_args(args)
+            .session_binding(call.session())
             .map_err(|error| capture_error("capture_binding_failed", error))?;
         let parsed = capture_id
             .parse()
@@ -230,8 +230,8 @@ fn capture_error(code: &str, error: impl std::fmt::Display) -> ToolResult {
 mod tests {
     use super::*;
 
-    fn args(session: &str) -> serde_json::Value {
-        serde_json::json!({ "_session_id": session })
+    fn args(session: &str) -> cua_driver_core::call::Call {
+        cua_driver_core::call::Call::parse(&serde_json::json!({ "_session_id": session }))
     }
 
     fn png(width: u32, height: u32) -> Vec<u8> {
@@ -246,7 +246,7 @@ mod tests {
     fn admit_desktop(
         bindings: &MacCaptureBindings,
         capture_id: &str,
-        args: &serde_json::Value,
+        args: &cua_driver_core::call::Call,
         x: f64,
         y: f64,
         native: (u32, u32),
@@ -264,7 +264,7 @@ mod tests {
     fn admit_window(
         bindings: &MacCaptureBindings,
         capture_id: &str,
-        args: &serde_json::Value,
+        args: &cua_driver_core::call::Call,
         (pid, window_id): (u32, u64),
         x: f64,
         y: f64,
@@ -312,7 +312,7 @@ mod tests {
         let capture_id = bindings
             .publish_desktop(&args, png.clone(), (2, 2), (2, 2))
             .unwrap();
-        let binding = service.binding_from_args(&args).unwrap();
+        let binding = service.session_binding(args.session()).unwrap();
         let capture = service
             .read_for_perception(capture_id.parse().unwrap(), &binding)
             .unwrap();
@@ -426,7 +426,7 @@ mod tests {
         assert!(service
             .read_for_perception(
                 service.parse_capture_id(&capture_id).unwrap(),
-                &service.binding_from_args(&args).unwrap()
+                &service.session_binding(args.session()).unwrap()
             )
             .is_err());
     }

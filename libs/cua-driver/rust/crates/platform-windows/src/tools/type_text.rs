@@ -1,45 +1,42 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::foreground_error::foreground_input_error;
 use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::protocol::ToolResult;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::impl_::{
-    element_target_rect, focus_cached_element_for_foreground, overlay_glide_to_target,
-    pin_overlay_above, position_keyboard_cursor, resolve_cursor_key,
-    resolve_onscreen_point_with_scroll,
+    element_target_rect, focus_cached_element_for_foreground, overlay_glide_to, pin_overlay_above,
+    position_keyboard_cursor, resolve_cursor_key, resolve_onscreen_point_with_scroll,
 };
 
 impl super::backend::Native {
     pub(super) async fn deliver_type_text(
         &self,
-        input: cua_driver_core::os_backend::Input<Self, String>,
+        input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Text>,
     ) -> ToolResult {
         let cua_driver_core::os_backend::Input {
-            args,
+            call,
             action,
             desktop,
             pid,
             window_id,
             element: resolved,
             point,
-            delivery,
         } = input;
-        let text = action;
+        let delivery = call.delivery;
+        let cua_driver_core::os_backend::Text { text, delay_ms, .. } = action;
         use crate::input::delivery::EventKind;
-        let cursor_key = resolve_cursor_key(&args);
+        let cursor_key = resolve_cursor_key(&call);
         if desktop {
             let hwnd = match crate::input::mouse::foreground_window() {
                 Ok(hwnd) => hwnd,
                 Err(error) => return ToolResult::error(error.to_string()),
             };
-            position_keyboard_cursor(&self.state, &args, hwnd, None).await;
+            position_keyboard_cursor(&self.state, &call, hwnd, None).await;
             let text_len = text.chars().count();
-            if args.get("element_token").is_none()
-                && args.get("x").is_none()
-                && args.get("y").is_none()
-            {
+            if point.is_none() {
                 if let Some(result) = try_focused_document_route(hwnd, None, &text, text_len).await
                 {
                     return result;
@@ -55,7 +52,7 @@ impl super::backend::Native {
                     "scope": "desktop", "path": "SendInput", "characters": text_len,
                     "effect": "unverifiable"
                 })),
-                Ok(Err(error)) => crate::typing_turn::foreground_input_error(error),
+                Ok(Err(error)) => foreground_input_error(error, hwnd),
                 Err(error) => ToolResult::error(format!("desktop type task failed: {error}")),
             };
         }
@@ -65,14 +62,14 @@ impl super::backend::Native {
             return refusal;
         }
 
-        let delay_ms = cua_driver_core::pacing::delay_from_args(&args);
+        let delay_ms = cua_driver_core::pacing::delay(delay_ms);
         let px_focus = point.is_some();
         let hwnd = match super::impl_::keyboard_target(
             self,
             pid,
             hwnd_opt,
             point,
-            &args,
+            &call,
             delivery.is_foreground(),
         )
         .await
@@ -98,13 +95,12 @@ impl super::backend::Native {
         if let Some(element) = admitted.as_ref() {
             let (cx, cy) = element.center;
             pin_overlay_above(&cursor_key, hwnd);
-            overlay_glide_to_target(
+            overlay_glide_to(
                 &cursor_key,
                 cx as f64,
                 cy as f64,
                 element_target_rect(Some(element), (0, 0)),
-            )
-            .await;
+            );
             if let Some(refusal) =
                 super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "type_text")
             {
@@ -113,12 +109,10 @@ impl super::backend::Native {
             self.state
                 .cursor_registry
                 .remember_position(&cursor_key, cx as f64, cy as f64);
-        } else if args.get("x").and_then(Value::as_f64).is_none()
-            || args.get("y").and_then(Value::as_f64).is_none()
-        {
+        } else if point.is_none() {
             // Untargeted text still gives a named session visible feedback:
             // its remembered position, or the window centre on the first action.
-            position_keyboard_cursor(&self.state, &args, hwnd, None).await;
+            position_keyboard_cursor(&self.state, &call, hwnd, None).await;
         }
         let text_len = text.chars().count();
 
@@ -167,11 +161,7 @@ impl super::backend::Native {
         // rejected (daemon not at UIAccess integrity), it returns an error
         // rather than a false success.
         if delivery == DeliveryMode::Foreground {
-            if elem_idx.is_none()
-                && args.get("element_token").is_none()
-                && args.get("x").is_none()
-                && args.get("y").is_none()
-            {
+            if elem_idx.is_none() && point.is_none() {
                 if let Some(result) =
                     try_focused_document_route(hwnd, Some(pid), &text, text_len).await
                 {
@@ -241,7 +231,7 @@ impl super::backend::Native {
                     // foreground IS the escalated rung (mirrors macOS PATH_KEY_EVENTS_FG).
                     "effect": "unverifiable",
                 })),
-                Ok(Err(e)) => crate::typing_turn::foreground_input_error(e),
+                Ok(Err(e)) => foreground_input_error(e, hwnd),
                 Err(e)     => ToolResult::error(format!("Task error: {e}")),
             };
         }
@@ -1295,44 +1285,26 @@ fn read_cached_element_value(
 
 /// Read the currently-focused UIA element's `ValuePattern` value **iff it
 /// belongs to `expect_pid`**, for type_text read-back verification.
-/// Self-contained COM (STA) init/teardown so it can be called from a
-/// `spawn_blocking` worker. Returns `None` if UIA is unreachable, nothing is
+/// Returns `None` if UIA is unreachable, nothing is
 /// focused, the focused element is owned by a different process (e.g. the
 /// target is backgrounded and system focus is on the user's foreground app —
 /// we must NOT read that element's value), or the focused element exposes no
 /// `ValuePattern` (most rich-text/document surfaces). Callers treat `None` as
-/// "could not confirm" rather than failure. Mirrors the focused-element read in
-/// the `debug_window_info` tool.
+/// "could not confirm" rather than failure.
 fn read_focused_value_uia(expect_pid: u32) -> Option<String> {
     use windows::core::Interface;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED,
-    };
-    use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationValuePattern, UIA_ValuePatternId,
-    };
+    use windows::Win32::UI::Accessibility::{IUIAutomationValuePattern, UIA_ValuePatternId};
 
-    let coinit_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
-    let value = (|| -> Option<String> {
-        let uia: IUIAutomation =
-            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
-        let focused = unsafe { uia.GetFocusedElement() }.ok()?;
-        // Scope to the target: system focus may be on a different app when the
-        // target is backgrounded; reading that element would give a bogus verdict.
-        if unsafe { focused.CurrentProcessId() }.ok()? as u32 != expect_pid {
+    let read = crate::uia::nav::with_client(|client| unsafe {
+        let focused = client.automation.GetFocusedElement().ok()?;
+        if focused.CurrentProcessId().ok()? as u32 != expect_pid {
             return None;
         }
-        let pattern = unsafe { focused.GetCurrentPattern(UIA_ValuePatternId) }.ok()?;
-        let vp: IUIAutomationValuePattern = pattern.cast().ok()?;
-        Some(unsafe { vp.CurrentValue() }.ok()?.to_string())
-    })();
-    if coinit_ok {
-        unsafe {
-            CoUninitialize();
-        }
-    }
-    value
+        let pattern = focused.GetCurrentPattern(UIA_ValuePatternId).ok()?;
+        let pattern: IUIAutomationValuePattern = pattern.cast().ok()?;
+        Some(pattern.CurrentValue().ok()?.to_string())
+    });
+    read.ok().flatten()
 }
 
 #[cfg(test)]

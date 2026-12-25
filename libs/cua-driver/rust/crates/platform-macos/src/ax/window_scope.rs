@@ -65,25 +65,6 @@ pub struct TopLevelCandidate {
 }
 
 impl TopLevelCandidate {
-    pub fn new(role: impl Into<String>, ax_window_id: Option<u32>) -> Self {
-        Self {
-            role: role.into(),
-            subrole: None,
-            identifier: None,
-            ax_window_id,
-        }
-    }
-
-    pub fn with_subrole(mut self, subrole: impl Into<String>) -> Self {
-        self.subrole = Some(subrole.into());
-        self
-    }
-
-    pub fn with_identifier(mut self, identifier: impl Into<String>) -> Self {
-        self.identifier = Some(identifier.into());
-        self
-    }
-
     fn is_dialog_like(&self) -> bool {
         self.role == "AXSheet"
             || self
@@ -197,6 +178,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl TopLevelCandidate {
+        pub(crate) fn new(role: impl Into<String>, ax_window_id: Option<u32>) -> Self {
+            Self {
+                role: role.into(),
+                subrole: None,
+                identifier: None,
+                ax_window_id,
+            }
+        }
+
+        fn with_subrole(mut self, subrole: impl Into<String>) -> Self {
+            self.subrole = Some(subrole.into());
+            self
+        }
+
+        fn with_identifier(mut self, identifier: impl Into<String>) -> Self {
+            self.identifier = Some(identifier.into());
+            self
+        }
+    }
 
     fn panel_service_owner() -> WindowOwner {
         WindowOwner::ForeignPid {

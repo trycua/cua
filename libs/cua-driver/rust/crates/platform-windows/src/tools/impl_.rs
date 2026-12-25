@@ -44,17 +44,16 @@ pub(crate) fn pin_overlay_above(key: &str, hwnd: u64) {
 /// never affect the input result.
 pub(crate) async fn position_keyboard_cursor(
     state: &ToolState,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     hwnd: u64,
     explicit: Option<(f64, f64)>,
 ) {
-    if cursor_overlay::named_session_cursor_key(args).is_none() {
+    let Some(cursor_key) = call.named_cursor() else {
         return;
-    }
-    let cursor_key = resolve_cursor_key(args);
+    };
     let remembered = state
         .cursor_registry
-        .get(&cursor_key)
+        .get(cursor_key)
         .and_then(|cursor| cursor.x.zip(cursor.y));
     let (window_center, pointer) =
         if cursor_overlay::keyboard_cursor_target(explicit, remembered, None, None).is_none() {
@@ -69,10 +68,10 @@ pub(crate) async fn position_keyboard_cursor(
         return;
     };
     if hwnd != 0 {
-        pin_overlay_above(&cursor_key, hwnd);
+        pin_overlay_above(cursor_key, hwnd);
     }
-    overlay_glide_to(&cursor_key, x, y).await;
-    state.cursor_registry.remember_position(&cursor_key, x, y);
+    overlay_glide_to(cursor_key, x, y, None);
+    state.cursor_registry.remember_position(cursor_key, x, y);
 }
 
 fn pointer_position() -> Option<(f64, f64)> {
@@ -237,7 +236,7 @@ pub(super) async fn prepare_pixel_click(
         });
     }
     pin_overlay_above(key, hwnd);
-    overlay_glide_to(key, f64::from(x), f64::from(y)).await;
+    overlay_glide_to(key, f64::from(x), f64::from(y), None);
     refuse_blocked_window(pid, hwnd, None, tool)
         .or_else(|| refuse_changed_pixel_target(hwnd, x, y, before))
 }
@@ -402,47 +401,21 @@ pub(crate) fn bitmap_to_screen(hwnd: u64, px: i32, py: i32) -> (i32, i32) {
     (left + px, top + py)
 }
 
-/// Animate the agent cursor to (sx, sy) in screen coordinates and wait for the
-/// glide to finish before returning.  No-op when the overlay is not enabled.
+/// Glide `key`'s cursor to the screen point `(sx, sy)` without holding up the
+/// calling action. A cursor not on screen yet is placed there directly.
 ///
-/// On the very first call the cursor is at the off-screen initial position
-/// (-200, -200).  Animating from there would cause a jarring off-screen fly-in,
-/// so we snap to the target with a ClickPulse first and skip the glide wait.
-///
-/// For all subsequent calls this defers to
-/// [`crate::overlay::animate_cursor_to`], which sends `MoveTo` and awaits the
-/// render thread's arrival oneshot — that's how we keep the click action
-/// from firing before the cursor has visually landed (the old heuristic
-/// `tokio::sleep(80..600 ms)` was racing the spring-physics glide).
-///
-/// `key` is the session's cursor key (see [`resolve_cursor_key`]). An empty key
-/// is possible only for a direct platform call without lifecycle metadata; in
-/// that case every overlay operation short-circuits.
-pub(crate) async fn overlay_glide_to(key: &str, sx: f64, sy: f64) {
-    overlay_glide_to_target(key, sx, sy, None).await;
-}
-
-/// [`overlay_glide_to`] with the targeted element's screen rect
-/// `[x, y, width, height]` (same space as `sx`/`sy`); `None` for pixel actions.
-///
-/// Enqueues the overlay glide without stalling the calling input action.
-pub(crate) async fn overlay_glide_to_target(key: &str, sx: f64, sy: f64, target: Option<[f64; 4]>) {
-    if key.is_empty() {
+/// `target` is the targeted element's screen rect `[x, y, width, height]`, or
+/// `None` for pixel actions.
+pub(crate) fn overlay_glide_to(key: &str, sx: f64, sy: f64, target: Option<[f64; 4]>) {
+    if key.is_empty() || !crate::overlay::is_enabled(key) {
         return;
     }
-    if !crate::overlay::is_enabled(key) {
+    if crate::overlay::current_position(key).is_none() {
+        let place = cursor_overlay::OverlayCommand::ClickPulse { x: sx, y: sy };
+        crate::overlay::send_command(key.to_owned(), place);
         return;
     }
-    let pos = crate::overlay::current_position(key);
-    if pos.is_none() {
-        // Snap to target on first use; no animation to wait for.
-        crate::overlay::send_command(
-            key.to_owned(),
-            cursor_overlay::OverlayCommand::ClickPulse { x: sx, y: sy },
-        );
-        return;
-    }
-    crate::overlay::animate_cursor_to_target(key.to_owned(), sx, sy, target).await;
+    crate::overlay::animate_cursor_to(key.to_owned(), sx, sy, target);
 }
 
 /// The admitted element's cached UIA/MSAA bounding rect as the overlay's
@@ -475,7 +448,7 @@ use std::sync::{Arc, RwLock};
 use crate::uia::Snapshots;
 use cursor_overlay::CursorRegistry;
 
-use super::{check_permissions::CheckPermissionsTool, debug_window_info::DebugWindowInfoTool};
+use super::{check_permissions::CheckPermissionsTool, debug_window_info};
 
 fn window_target_candidates_for_pid(
     windows: impl IntoIterator<Item = crate::win32::WindowInfo>,
@@ -615,26 +588,9 @@ fn pid_window_guarded<T: Tool + 'static>(
     })
 }
 
-/// The pid an `element_token` was minted for, so a token-only action (no
-/// `pid`) reaches its tool with the pid the token carries.
-fn token_pid_resolver(state: Arc<ToolState>) -> cua_driver_core::window_target::TokenPidResolver {
-    Arc::new(move |args| state.snapshots.token_owner(args))
-}
-
-/// Cursor sentinel for a direct platform call without lifecycle metadata.
-/// Normal runtime dispatch supplies either a named or implicit session key.
-#[cfg(test)]
-pub(crate) const NO_CURSOR: &str = "";
-
-/// Resolve the cursor key for a tool invocation, or `NO_CURSOR` (`""`) for an
-/// anonymous call.
-///
-/// A cursor is tied to the lifecycle session selected at the trusted dispatch
-/// boundary. Precedence: explicit `session`, trusted implicit `_session_id`,
-/// then the legacy `cursor_id` alias. A direct platform invocation that has no
-/// lifecycle metadata remains cursor-less.
-pub(crate) fn resolve_cursor_key(args: &Value) -> String {
-    cua_driver_core::agent_cursor::input_cursor_key(args, cua_driver_contract::Platform::Windows)
+/// The cursor this call moves. A call without a lifecycle session has none.
+pub(crate) fn resolve_cursor_key(call: &cua_driver_core::call::Call) -> String {
+    call.cursor_key(cua_driver_contract::Platform::Windows)
 }
 
 pub(super) fn cursor_controls(state: &ToolState) -> cursor_overlay::tools::SessionCursors {
@@ -645,7 +601,7 @@ pub(super) fn cursor_controls(state: &ToolState) -> cursor_overlay::tools::Sessi
         disabled: (!state.cursor_overlay_enabled)
             .then_some(cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost),
         platform: cua_driver_contract::Platform::Windows,
-        ensure_ready: || Box::pin(overlay::ensure_ready()),
+        ensure_ready: || Box::pin(overlay::OVERLAY.ready()),
         set_enabled: |key, enabled| Box::pin(overlay::set_enabled(key, enabled)),
         read: Box::new(move |key| {
             let remembered = cursors.get(key).and_then(|c| c.x.zip(c.y));
@@ -655,9 +611,7 @@ pub(super) fn cursor_controls(state: &ToolState) -> cursor_overlay::tools::Sessi
             )
         }),
         send: registry_sender(state.cursor_registry.clone(), overlay::send_command),
-        motion: overlay::current_motion,
-        label_visible: overlay::current_show_session_label,
-        theme: overlay::current_theme_state,
+        views: &overlay::OVERLAY,
     }
 }
 
@@ -704,13 +658,13 @@ impl ToolState {
 
 pub(crate) fn screenshot_scale(
     state: &ToolState,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     pid: u32,
     window_id: Option<u64>,
 ) -> Result<f64, ToolResult> {
     state
         .snapshots
-        .screenshot_scale(pid as i32, window_id, args)
+        .screenshot_scale(pid as i32, window_id, call)
 }
 
 /// Split a `launch_path` round-tripped from `list_apps` into a single
@@ -802,7 +756,7 @@ pub(super) async fn keyboard_target(
     pid: u32,
     window_id: Option<u64>,
     point: Option<(f64, f64)>,
-    parent: &Value,
+    parent: &cua_driver_core::call::Call,
     foreground: bool,
 ) -> Result<u64, ToolResult> {
     let hwnd = input_window(pid, window_id).await?;
@@ -934,8 +888,8 @@ where
         .err()
         .map(|error| format!("; UIA SetFocus failed: {error}"))
         .unwrap_or_default();
-    anyhow::bail!(
-        "foreground_unavailable: Windows did not confirm keyboard focus on exact UIA element \
+    crate::foreground_error::refuse_foreground!(
+        "Windows did not confirm keyboard focus on exact UIA element \
          [{element_index}] in HWND 0x{hwnd:x}{detail}; no keyboard input was sent"
     )
 }
@@ -1115,19 +1069,18 @@ pub(crate) fn build_registry_with_provider_and_overlay(
     cursor_overlay::tools::bind_sessions(
         &mut r,
         state.cursor_registry.clone(),
-        crate::overlay::is_visible_for_session,
-        crate::overlay::current_motion,
+        &crate::overlay::OVERLAY,
         crate::overlay::remove_cursor,
         crate::overlay::revive_cursor,
     );
     // Share the element cache with the recording-hook layer so it can
     // resolve element_index → window-local screenshot coords for click.png.
-    crate::recording_hooks::set_snapshots(state.snapshots.clone());
+    cua_driver_core::snapshot_store::register_runtime_store(&state.snapshots);
     crate::recording_hooks::install();
 
     let pid_window_candidates: PidWindowGuardParts = (
         Arc::new(pid_window_target_candidates),
-        token_pid_resolver(state.clone()),
+        state.snapshots.token_pid_resolver(),
     );
     use cua_driver_core::os_backend::{self, Operation::*};
     os_backend::register(
@@ -1136,7 +1089,13 @@ pub(crate) fn build_registry_with_provider_and_overlay(
             state: state.clone(),
         },
         Arc::new(crate::clipboard::WindowsClipboard::new()),
-        (Menu, Box::new(DebugWindowInfoTool)),
+        (
+            Menu,
+            cua_driver_core::tool::handler(
+                debug_window_info::def(),
+                debug_window_info::debug_window_info,
+            ),
+        ),
         |tool| match tool.operation {
             Activate | Click | Drag | TypeText | PressKey | SetValue | Scroll => {
                 pid_window_guarded(tool, &pid_window_candidates)
@@ -1162,7 +1121,10 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         None,
         super::get_window_state::WALK_LIMITS,
         cursor_overlay::cursor_options::SavedCursorDefaults,
-        |args| crate::overlay::is_enabled(&resolve_cursor_key(args)),
+        |args| {
+            let call = cua_driver_core::call::Call::parse(args);
+            crate::overlay::is_enabled(&resolve_cursor_key(&call))
+        },
     );
     let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(
         std::sync::Arc::new(crate::browser_platform::WindowsBrowserPlatform),
@@ -1173,28 +1135,6 @@ pub(crate) fn build_registry_with_provider_and_overlay(
     r.register_recording_tools();
     r.register_session_tools();
     r
-}
-
-#[cfg(test)]
-mod cursor_key_resolution_tests {
-    use super::{resolve_cursor_key, NO_CURSOR};
-    use serde_json::json;
-
-    /// Precedence is core `tool_args::session_key`'s contract; Windows only
-    /// owns the cursor-less fallback for a direct call without lifecycle
-    /// metadata.
-    #[test]
-    fn anonymous_direct_call_is_cursor_less() {
-        assert_eq!(resolve_cursor_key(&json!({ "pid": 1 })), NO_CURSOR);
-        assert_eq!(
-            resolve_cursor_key(&json!({ "session": "", "cursor_id": "" })),
-            NO_CURSOR
-        );
-        assert_eq!(
-            resolve_cursor_key(&json!({ "_session_id": "mcp-1-2" })),
-            "mcp-1-2"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -1349,7 +1289,7 @@ mod modal_glide_tests {
             .tool(cua_driver_core::os_backend::Operation::Click)
             .invoke(serde_json::json!({
                 "pid":std::process::id(), "window_id":hwnd, "session":"hover-test",
-                "button":"none", "x":12, "y":15, "_native_coordinates":true
+                "button":"none", "x":12, "y":15, "_native_window_pixels":true
             }))
             .await;
         unsafe { DestroyWindow(window).unwrap() };

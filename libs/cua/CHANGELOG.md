@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.35.1](https://github.com/trycua/cua/compare/cua-sdk-v0.35.0...cua-sdk-v0.35.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-vmm:** correct Windows host wording in runtime diagnostics ([#10243](https://github.com/trycua/cua/issues/10243)) ([0ec86d2](https://github.com/trycua/cua/commit/0ec86d245877a4c4b9a640d39db73b7d2bbcf18b))
+
+## [0.35.0](https://github.com/trycua/cua/compare/cua-sdk-v0.34.10...cua-sdk-v0.35.0) (2026-12-24)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** Use browser CDP for pages, click and press_key for gestures, get_desktop_state for display and pointer metadata, and set_agent_cursor for live cursor updates. Migrate Spaces, generated SDK bindings, CLI documentation, and test clients together.
+
+### Features
+
+* **cua-driver:** retire the page stack and consolidate desktop tools ([#10280](https://github.com/trycua/cua/issues/10280)) ([d283957](https://github.com/trycua/cua/commit/d2839575820c9eb8339412f42b1a704d81ee2919))
+
 ## [0.34.10](https://github.com/trycua/cua/compare/cua-sdk-v0.34.9...cua-sdk-v0.34.10) (2026-12-23)
 
 

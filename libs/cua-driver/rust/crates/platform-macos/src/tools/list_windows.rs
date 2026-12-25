@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_contract::{WINDOW_KIND_PASSIVE_POPUP, WINDOW_KIND_SHARING_INDICATOR};
+use cua_driver_core::os_backend::{WindowFilter, WindowList};
 use cua_driver_core::protocol::ToolResult;
 use serde_json::Value;
-use std::collections::HashMap;
-
-type WindowKinds = HashMap<u32, &'static str>;
-
-use cua_driver_core::os_backend::{WindowFilter, WindowList};
 
 pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, ToolResult> {
     let pid_filter = filter.pid.map(|v| v as i32);
@@ -38,30 +33,18 @@ pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, ToolResult> {
             cua_driver_core::tool_args::app_filter_matches(&filter, &names, bundle_id.as_deref())
         });
     }
-    crate::windows::retain_ax_reachable(&mut windows, current_space_id);
+    crate::window_kind::classify(&mut windows, current_space_id.is_some());
     crate::windows::normalize_z_indices(&mut windows);
 
-    let mut kinds = WindowKinds::new();
-    for id in crate::events::passive_popup_ids(&windows) {
-        kinds.insert(id, WINDOW_KIND_PASSIVE_POPUP);
-    }
-    for id in crate::windows::window_sharing_indicator_ids() {
-        kinds.insert(id, WINDOW_KIND_SHARING_INDICATOR);
-    }
-    let windows_json: Vec<Value> = windows
-        .iter()
-        .map(|w| classified_window_record_json(w, &kinds))
-        .collect();
-
     Ok(WindowList {
-        records: windows_json,
+        records: windows.iter().map(window_record_json).collect(),
         current_space_id,
         notes: Vec::new(),
     })
 }
 
 pub(super) fn window_record_json(w: &crate::windows::WindowInfo) -> Value {
-    serde_json::json!({
+    let mut record = serde_json::json!({
         "window_id": w.window_id,
         "pid": w.pid,
         "app_name": w.app_name,
@@ -78,14 +61,9 @@ pub(super) fn window_record_json(w: &crate::windows::WindowInfo) -> Value {
         "current_space_id": w.current_space_id,
         "on_current_space": w.on_current_space,
         "space_ids": w.space_ids,
-    })
-}
-
-/// [`window_record_json`] plus `kind` for auxiliary surfaces.
-fn classified_window_record_json(w: &crate::windows::WindowInfo, kinds: &WindowKinds) -> Value {
-    let mut record = window_record_json(w);
-    if let Some(&kind) = kinds.get(&w.window_id) {
-        record["kind"] = kind.into();
+    });
+    if let Some(tag) = w.kind.tag() {
+        record["kind"] = tag.into();
     }
     record
 }
@@ -93,6 +71,7 @@ fn classified_window_record_json(w: &crate::windows::WindowInfo, kinds: &WindowK
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cua_driver_contract::WindowKind;
 
     #[test]
     fn filtered_windows_receive_contiguous_zero_based_z_indices() {
@@ -133,6 +112,7 @@ mod tests {
             current_space_id: Some(1),
             on_current_space: Some(true),
             space_ids: Some(vec![1]),
+            kind: WindowKind::Normal,
         }
     }
 
@@ -150,24 +130,20 @@ mod tests {
 
     #[test]
     fn text_lists_one_row_per_window_with_ids_and_screen_state() {
-        let format_window_list = |windows: &[crate::windows::WindowInfo], kinds: &WindowKinds| {
-            WindowList {
-                records: windows
-                    .iter()
-                    .map(|w| classified_window_record_json(w, kinds))
-                    .collect(),
-                ..Default::default()
-            }
-            .summary(cua_driver_contract::Platform::Macos)
+        let indicator = crate::windows::WindowInfo {
+            kind: WindowKind::SharingIndicator,
+            ..window(10871, 65305, "Calculator", "Window", true)
         };
-        let text = format_window_list(
-            &[
-                window(10700, 65305, "Calculator", "Calculator", true),
-                window(10701, 65305, "Calculator", "", false),
-                window(10871, 65305, "Calculator", "Window", true),
-            ],
-            &WindowKinds::from([(10871, WINDOW_KIND_SHARING_INDICATOR)]),
-        );
+        let windows = [
+            window(10700, 65305, "Calculator", "Calculator", true),
+            window(10701, 65305, "Calculator", "", false),
+            indicator,
+        ];
+        let text = WindowList {
+            records: windows.iter().map(window_record_json).collect(),
+            ..Default::default()
+        }
+        .summary(cua_driver_contract::Platform::Macos);
         assert_eq!(
             text,
             "Found 3 window(s).\n\
@@ -181,24 +157,17 @@ mod tests {
     /// skip it; ordinary rows carry no kind.
     #[test]
     fn only_auxiliary_windows_carry_a_kind() {
-        let kinds = WindowKinds::from([
-            (10871, WINDOW_KIND_SHARING_INDICATOR),
-            (10872, WINDOW_KIND_PASSIVE_POPUP),
-        ]);
-        let indicator = window(10871, 758, "TextEdit", "Window", true);
-        let document = window(10870, 758, "TextEdit", "Untitled", true);
-        let popup = window(10872, 758, "Helium", "", true);
-        let tagged = classified_window_record_json(&indicator, &kinds);
-        let plain = classified_window_record_json(&document, &kinds);
-        assert_eq!(
-            classified_window_record_json(&popup, &kinds)["kind"],
-            "passive_popup"
-        );
-        assert_eq!(
-            tagged["kind"],
-            serde_json::json!("window_sharing_indicator")
-        );
-        assert_eq!(plain.get("kind"), None);
+        let tagged = |kind| {
+            window_record_json(&crate::windows::WindowInfo {
+                kind,
+                ..window(10871, 758, "TextEdit", "Window", true)
+            })
+        };
+        for kind in [WindowKind::Normal, WindowKind::ModalOrSheet] {
+            assert_eq!(tagged(kind).get("kind"), None);
+        }
+        assert_eq!(tagged(WindowKind::TransientPopup)["kind"], "passive_popup");
+        let tagged = tagged(WindowKind::SharingIndicator);
         let record: cua_driver_contract::WindowInfo =
             serde_json::from_value(tagged).expect("record matches the contract");
         assert_eq!(record.kind.as_deref(), Some("window_sharing_indicator"));

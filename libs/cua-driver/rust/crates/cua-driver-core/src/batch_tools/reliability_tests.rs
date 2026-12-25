@@ -414,6 +414,41 @@ async fn a_window_never_captured_gets_a_screenshot_after_a_pixel_failure() {
     );
 }
 
+#[tokio::test]
+async fn a_failed_capture_gets_a_screenshot_after_a_pixel_failure() {
+    let harness = Harness::new();
+    let message = "Latest screenshot capture timed out (px_capture_unavailable).";
+    let result = harness
+        .run(json!({"steps": [
+            {"tool": "click", "args": {
+                "pid": 19316,
+                "window_id": 1320,
+                "x": 1128,
+                "y": 612,
+                "fail_message": message,
+                "fail_structured": {
+                    "code": "screenshot_context_missing",
+                    "effect": "refused",
+                    "reason": "capture_failed",
+                    "capture_error_code": "px_capture_unavailable",
+                    "capture_timed_out": true,
+                    "pid": 19316,
+                    "window_id": 1320
+                }
+            }}
+        ], "observe": {"query": "AXTextField"}}))
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    let observed = harness.last("get_window_state");
+    assert_eq!(observed["pid"], 19316);
+    assert_eq!(observed["window_id"], 1320);
+    assert_eq!(observed["include_screenshot"], true);
+    assert_eq!(
+        observed["query"], "AXTextField",
+        "the caller's observe is kept"
+    );
+}
+
 #[test]
 fn focus_holder_and_row_parsing() {
     assert_eq!(

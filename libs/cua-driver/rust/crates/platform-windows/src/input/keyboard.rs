@@ -18,6 +18,7 @@
 //! the existing `set_value` tool; this module deliberately stays
 //! Win32-only so the unit tests don't depend on UIA initialisation.
 
+use crate::foreground_error::{refuse_foreground, ForegroundError};
 use anyhow::{bail, Result};
 use cua_driver_core::desktop_state::{desktop, Dispatch};
 use std::collections::HashSet;
@@ -200,11 +201,12 @@ fn window_label(hwnd: HWND) -> String {
 }
 
 fn foreign_foreground_error(actual: HWND, detail: &str) -> anyhow::Error {
-    anyhow::anyhow!(
+    ForegroundError::Changed(format!(
         "foreign window holds the foreground: {label}; {detail} Nothing was retried; the \
          foreground owner must be closed or dismissed before the rest can be sent.",
         label = window_label(actual),
-    )
+    ))
+    .into()
 }
 
 /// `true` iff the given HWND should bypass the PostMessage keyboard
@@ -506,22 +508,6 @@ pub(crate) fn probe_hybrid_focus(hwnd: u64) -> crate::hybrid_chromium::HybridFoc
         |window| class_name(HWND(window as *mut _)),
         |window| unsafe { GetAncestor(HWND(window as *mut _), GA_PARENT) }.0 as usize as u64,
     )
-}
-
-/// The one text control untargeted text can only be meant for, in a window
-/// where nothing has keyboard focus.
-///
-/// A window shown without activation has no focus HWND, so there is no focused
-/// descendant to retarget to and the top-level frame drops the text. Any focus
-/// on the window's UI threads, the frame's own included, says where the app
-/// wants its keys, and a focus that cannot be read may do so too; neither is
-/// overridden. With several usable controls the choice would be a guess, so
-/// there is none.
-pub fn unfocused_text_control(hwnd: u64, pid: u32) -> Option<u64> {
-    match probe_unfocused_text_target(hwnd, pid) {
-        UnfocusedTextProbe::SoleControl(control) => Some(control),
-        _ => None,
-    }
 }
 
 /// Whether the user could type into `control`, a descendant of `frame` (or
@@ -1063,15 +1049,16 @@ pub fn send_text_synthesized_paced_after_focus(
                                 ),
                             ));
                         }
-                        bail!(
-                            "text_delivery_stalled: the target did not read text units \
+                        return Err(ForegroundError::TextStalled(format!(
+                            "the target did not read text units \
                              {first}..{last} of {n} within 2000 ms; {k} earlier units were read. \
                              Those units were inserted and may still appear in the target. \
                              Nothing was retried; inspect the target before sending the rest. \
                              Foreground window now: {fg}. {detail}",
                             fg = window_label(actual),
                             detail = att.stall_detail(actual),
-                        )
+                        ))
+                        .into());
                     }
                 }
                 if delay_ms > 0 && last < n {
@@ -1151,15 +1138,13 @@ fn activation_not_processed_error(
     operation: &str,
 ) -> anyhow::Error {
     let (active, focus) = gui_thread_active_and_focus(foreground).unwrap_or_default();
-    anyhow::anyhow!(
-        "foreground_unavailable: HWND {:?} is foreground for {operation} but its thread did \
+    ForegroundError::Refused(format!(
+        "HWND {:?} is foreground for {operation} but its thread did \
          not process the activation within 500 ms (its queue's active HWND {:?}, focus HWND \
          {:?}); no input was sent. Target HWND {:?}.",
-        foreground.0,
-        active.0,
-        focus.0,
-        target.0
-    )
+        foreground.0, active.0, focus.0, target.0
+    ))
+    .into()
 }
 
 /// Run one system-queue input transaction while `target`, or a live visible
@@ -1182,8 +1167,8 @@ fn with_confirmed_foreground<T>(
     }
     if !wait_for_exact_foreground(target, Duration::from_millis(500)) {
         let actual = unsafe { GetForegroundWindow() };
-        bail!(
-            "foreground_unavailable: Windows did not confirm exact target HWND {:?} for {operation} \
+        refuse_foreground!(
+            "Windows did not confirm exact target HWND {:?} for {operation} \
              within 500 ms (actual foreground HWND {:?}). Windows refused the foreground \
              change, usually because another window holds the foreground lock; no input \
              was sent. Retry, or use background delivery where the target accepts it.",
@@ -1200,8 +1185,8 @@ fn with_confirmed_foreground<T>(
 
     let Some(foreground_target) = crate::win32::capture_foreground_target(target.0 as usize as u64)
     else {
-        bail!(
-            "foreground_unavailable: exact target HWND {:?} disappeared before {operation}; \
+        refuse_foreground!(
+            "exact target HWND {:?} disappeared before {operation}; \
              no input was sent",
             target.0
         );
@@ -1214,10 +1199,9 @@ fn with_confirmed_foreground<T>(
         // click fallback inside `focus_cached_element_for_foreground` can
         // reuse this active foreground guard in `Phase::Holding`.
         worker.validate(|| {
-            anyhow::ensure!(
-                unsafe { GetForegroundWindow() } == target && thread_activation_processed(target),
-                "foreground_unavailable: target lost foreground before element focus"
-            );
+            if unsafe { GetForegroundWindow() } != target || !thread_activation_processed(target) {
+                refuse_foreground!("target lost foreground before element focus");
+            }
             Ok(())
         })?;
         focus()?;
@@ -1230,8 +1214,8 @@ fn with_confirmed_foreground<T>(
             })
             .unwrap_or_default();
         if !foreground_matches_target_or_owned_window(foreground_target, actual.0 as usize as u64) {
-            bail!(
-                "foreground_unavailable: exact target HWND {:?} or a verified same-process \
+            refuse_foreground!(
+                "exact target HWND {:?} or a verified same-process \
                  owned window was not foreground while preparing {operation} \
                  (actual foreground HWND {:?}); no input was sent",
                 target.0,
@@ -1247,15 +1231,12 @@ fn with_confirmed_foreground<T>(
         // Attach before inserting anything: attaching resets the shared key
         // state, which must not race with modifiers the body is about to send.
         worker.validate(|| {
-            anyhow::ensure!(
-                unsafe { GetForegroundWindow() } == actual
-                    && thread_activation_processed(actual)
-                    && foreground_matches_target_or_owned_window(
-                        foreground_target,
-                        actual.0 as u64
-                    ),
-                "foreground_unavailable: target changed during queue attachment"
-            );
+            let ready = unsafe { GetForegroundWindow() } == actual
+                && thread_activation_processed(actual)
+                && foreground_matches_target_or_owned_window(foreground_target, actual.0 as u64);
+            if !ready {
+                refuse_foreground!("target changed during queue attachment");
+            }
             Ok(())
         })?;
         attachment = InputQueueAttachment::attach(actual);
@@ -1281,14 +1262,15 @@ fn with_confirmed_foreground<T>(
                 // thread still answers messages (busy in its own handler vs.
                 // waiting on input it never gets) and where its focus is.
                 let actual = unsafe { GetForegroundWindow() };
-                result = Err(anyhow::anyhow!(
-                    "input_delivery_stalled: Windows did not confirm that the target read the \
+                result = Err(ForegroundError::Stalled(format!(
+                    "Windows did not confirm that the target read the \
                      {operation} input within 2000 ms. It was inserted and may still appear in \
                      the target. Nothing was retried; inspect the target before repeating it. \
                      Foreground window now: {fg}. {detail}",
                     fg = window_label(actual),
                     detail = attachment.stall_detail(actual),
-                ));
+                ))
+                .into());
                 TypingTurn::Undrained
             }
             None => {
@@ -3052,7 +3034,10 @@ mod unfocused_text_control_tests {
         }
 
         fn inferred(&self) -> Option<u64> {
-            unfocused_text_control(self.hwnd, std::process::id())
+            match self.probe() {
+                UnfocusedTextProbe::SoleControl(control) => Some(control),
+                _ => None,
+            }
         }
 
         fn probe(&self) -> UnfocusedTextProbe {
@@ -3095,10 +3080,9 @@ mod unfocused_text_control_tests {
     fn a_window_of_another_process_is_not_inferred() {
         let frame = Frame::show(|f| vec![child(f, w!("EDIT"), USABLE)]);
         assert_eq!(
-            unfocused_text_control(frame.hwnd, std::process::id().wrapping_add(1)),
-            None
+            probe_unfocused_text_target(frame.hwnd, std::process::id().wrapping_add(1)),
+            UnfocusedTextProbe::NoControl
         );
-        assert_eq!(unfocused_text_control(0, std::process::id()), None);
     }
 
     #[test]
@@ -3248,7 +3232,6 @@ mod unfocused_text_control_tests {
             probe_unfocused_text_target(writable, pid),
             UnfocusedTextProbe::FrameIsTextControl
         );
-        assert_eq!(unfocused_text_control(writable, pid), None);
         assert_eq!(
             probe_unfocused_text_target(read_only, pid),
             UnfocusedTextProbe::NoControl

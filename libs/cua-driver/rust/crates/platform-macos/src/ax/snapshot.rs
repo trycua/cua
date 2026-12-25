@@ -2,9 +2,9 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::batch::{NodeAttr, NodeAttributes};
-use super::bindings::{copy_action_names_checked, AXUIElementRef};
+use super::bindings::{copy_action_names_checked, AXUIElementRef, Ax};
 use super::tree::{AXNode, AX_MESSAGING_TIMEOUT_SECONDS};
-use core_foundation::base::{CFRelease, CFRetain, CFTypeRef};
+use cua_driver_core::accessibility::TextColumns;
 use cua_driver_core::snapshot_store::{SnapshotPayload, SnapshotStore};
 
 /// What a snapshot showed the caller about one element: the attributes that
@@ -18,15 +18,6 @@ pub struct ObservedIdentity {
 }
 
 impl ObservedIdentity {
-    fn from_node(node: &AXNode) -> Self {
-        Self {
-            role: node.role.clone(),
-            title: node.title.clone(),
-            description: node.description.clone(),
-            identifier: node.identifier.clone(),
-        }
-    }
-
     unsafe fn read(attrs: &NodeAttributes) -> Option<Self> {
         let role = attrs.string(NodeAttr::Role)?;
         let title = attrs.string(NodeAttr::Title);
@@ -52,7 +43,8 @@ fn normalized_label(value: Option<String>) -> Option<String> {
     value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
-pub struct RetainedElement(usize, Option<ObservedIdentity>);
+#[derive(Clone, Debug)]
+pub struct RetainedElement(Option<Ax>, Option<ObservedIdentity>);
 
 /// A live read for one admission. Re-read after activation or a structural
 /// notification. Neither the frame nor advertised actions identify a token.
@@ -69,7 +61,11 @@ pub(crate) struct ClickTarget<'a> {
 
 impl RetainedElement {
     pub fn as_ptr(&self) -> usize {
-        self.0
+        self.0.as_ref().map_or(0, |ax| **ax as usize)
+    }
+
+    pub(crate) fn ax(&self) -> Option<&Ax> {
+        self.0.as_ref()
     }
 
     /// Recheck the identity that the caller observed, without treating mutable
@@ -82,7 +78,7 @@ impl RetainedElement {
     pub(crate) fn click_target(&self) -> Option<ClickTarget<'_>> {
         let epoch = cua_driver_core::desktop_state::desktop().snapshot().epoch;
         let attrs = self.checked_attributes()?;
-        let raw_actions = unsafe { copy_action_names_checked(self.0 as AXUIElementRef) };
+        let raw_actions = unsafe { copy_action_names_checked(**self.0.as_ref()?) };
         let actions_confirmed =
             super::actions::read_is_confirmed(raw_actions.as_deref().map_err(|&error| error));
         Some(ClickTarget {
@@ -96,10 +92,7 @@ impl RetainedElement {
 
     fn checked_attributes(&self) -> Option<NodeAttributes> {
         let expected = self.1.as_ref()?;
-        if self.0 == 0 {
-            return None;
-        }
-        let attrs = unsafe { NodeAttributes::for_click(self.0 as AXUIElementRef) };
+        let attrs = unsafe { NodeAttributes::for_click(**self.0.as_ref()?) };
         let live = unsafe { ObservedIdentity::read(&attrs)? };
         (live == *expected).then_some(attrs)
     }
@@ -110,50 +103,40 @@ impl RetainedElement {
     ///
     /// A nonzero `ptr` must be a live `AXUIElementRef`.
     pub unsafe fn retain(ptr: usize) -> Self {
-        if ptr != 0 {
-            unsafe { CFRetain(ptr as AXUIElementRef as CFTypeRef) };
-        }
-        Self(ptr, None)
+        Self(unsafe { Ax::retain(ptr as AXUIElementRef) }, None)
     }
 }
 
-impl Clone for RetainedElement {
-    fn clone(&self) -> Self {
-        let mut retained = unsafe { Self::retain(self.0) };
-        retained.1 = self.1.clone();
-        retained
-    }
-}
-
-impl Drop for RetainedElement {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            unsafe { CFRelease(self.0 as AXUIElementRef as CFTypeRef) };
-        }
-    }
-}
-
+/// The indexed elements of one read, in token index order: their handles, and
+/// the role, title, description and identifier the caller saw. An element
+/// without an observed identity never passes
+/// [`RetainedElement::observed_identity_is_current`].
 #[derive(Default)]
 pub struct AxSnapshot {
-    pub elements: Vec<usize>,
-    /// One per entry of `elements`. An element without one never passes
-    /// [`RetainedElement::observed_identity_is_current`].
-    pub identities: Vec<ObservedIdentity>,
+    handles: Vec<Option<Ax>>,
+    observed: TextColumns<4>,
 }
 
 impl AxSnapshot {
     pub fn from_nodes(nodes: &[AXNode]) -> Self {
+        let mut snapshot = Self::default();
+        for node in nodes.iter().filter(|node| node.element_index.is_some()) {
+            snapshot.handles.push(node.element.clone());
+            snapshot.observed.push([
+                Some(&node.role),
+                node.title.as_deref(),
+                node.description.as_deref(),
+                node.identifier.as_deref(),
+            ]);
+        }
+        snapshot
+    }
+
+    /// Handles alone, with no observed identity.
+    pub fn from_handles(elements: Vec<RetainedElement>) -> Self {
         Self {
-            elements: nodes
-                .iter()
-                .filter(|node| node.element_index.is_some())
-                .map(|node| node.element_ptr)
-                .collect(),
-            identities: nodes
-                .iter()
-                .filter(|node| node.element_index.is_some())
-                .map(ObservedIdentity::from_node)
-                .collect(),
+            handles: elements.into_iter().map(|element| element.0).collect(),
+            observed: TextColumns::default(),
         }
     }
 }
@@ -161,24 +144,19 @@ impl AxSnapshot {
 impl SnapshotPayload for AxSnapshot {
     type Element = RetainedElement;
     fn len(&self) -> usize {
-        self.elements.len()
+        self.handles.len()
     }
     fn retain(&self, index: usize) -> Option<RetainedElement> {
-        self.elements.get(index).map(|ptr| {
-            let mut element = unsafe { RetainedElement::retain(*ptr) };
-            element.1 = self.identities.get(index).cloned();
-            element
-        })
-    }
-}
-
-impl Drop for AxSnapshot {
-    fn drop(&mut self) {
-        for ptr in &self.elements {
-            if *ptr != 0 {
-                unsafe { CFRelease(*ptr as AXUIElementRef as CFTypeRef) };
-            }
-        }
+        let handle = self.handles.get(index)?.clone();
+        let [role, title, description, identifier] =
+            self.observed.row(index).map(|text| text.map(str::to_owned));
+        let observed = role.map(|role| ObservedIdentity {
+            role,
+            title,
+            description,
+            identifier,
+        });
+        Some(RetainedElement(handle, observed))
     }
 }
 
@@ -187,7 +165,7 @@ pub type Snapshots = SnapshotStore<AxSnapshot>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_foundation::base::{CFGetRetainCount, TCFType};
+    use core_foundation::base::{CFGetRetainCount, CFTypeRef, TCFType};
     use core_foundation::string::CFString;
     use cua_driver_core::element_token::{token_for, ResolvedElement};
 
@@ -205,11 +183,7 @@ mod tests {
     }
 
     fn payload(ptr: usize) -> AxSnapshot {
-        unsafe { CFRetain(ptr as CFTypeRef) };
-        AxSnapshot {
-            elements: vec![ptr],
-            identities: vec![],
-        }
+        AxSnapshot::from_handles(vec![unsafe { RetainedElement::retain(ptr) }])
     }
 
     #[test]

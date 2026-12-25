@@ -26,9 +26,15 @@ use atspi::{CoordType, Interface, State, StateSet};
 use atspi_connection::AccessibilityConnection;
 
 use super::{AtspiIdentity, AtspiNode};
+use crate::session_bus::runtime;
 use crate::type_text_readback::{
     poll_readback, readback_text_range, ReadbackValue, ReadbackVerdict, READBACK_POLL_INTERVAL,
     READBACK_SETTLE_BUDGET,
+};
+use cua_driver_core::accessibility::Node;
+use cua_driver_core::{
+    accessibility::walk::{anonymous_wrapper, child_depths, render_lines, ParentChain},
+    walk_budget::RowBudget,
 };
 
 pub mod hit;
@@ -218,18 +224,7 @@ macro_rules! dlog {
     };
 }
 
-/// Shared multi-threaded Tokio runtime for the blocking AT-SPI entry points.
-fn runtime() -> &'static tokio::runtime::Runtime {
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("build AT-SPI tokio runtime")
-    })
-}
-
+/// The event listener and the connection are driven by the session bus worker.
 static SHARED_CONNECTION: tokio::sync::OnceCell<AccessibilityConnection> =
     tokio::sync::OnceCell::const_new();
 
@@ -1530,11 +1525,8 @@ fn niri_client(window: &crate::wayland::niri::Window) -> (String, u32, u32, bool
 /// Chromium web app), and the position of the requested window among them.
 type OwnedClients = (Vec<(String, u32, u32, bool)>, usize);
 
-/// Sway's windows of `pid` as correlation clients, and where container `id`
-/// sits among them. `None` when Sway lists no such container for the process,
-/// as for an X11 window id.
-fn sway_clients(
-    windows: &[crate::wayland::sway_ipc::Window],
+fn tree_clients(
+    windows: &[crate::wayland::window_tree::Window],
     pid: u32,
     id: u64,
 ) -> Option<OwnedClients> {
@@ -1554,30 +1546,6 @@ fn sway_clients(
     Some((owned, target))
 }
 
-fn umbriel_clients(
-    windows: &[crate::wayland::umbriel_ipc::Window],
-    pid: u32,
-    id: u64,
-) -> Option<OwnedClients> {
-    let owned: Vec<_> = windows.iter().filter(|window| window.pid == pid).collect();
-    let target = owned.iter().position(|window| window.id == id)?;
-    let owned = owned
-        .iter()
-        .map(|window| {
-            (
-                window.title.clone(),
-                window.width,
-                window.height,
-                is_chromium_web_app_id(&window.app_id),
-            )
-        })
-        .collect();
-    Some((owned, target))
-}
-
-/// [`correlate_hyprland_frame`] for niri and Sway, which also keeps the
-/// single-root shortcut, but only while the compositor shows the process
-/// exactly one window: the requested one.
 fn correlate_niri_frame(
     frames: &[HyprlandFrame],
     clients: &[FrameClient<'_>],
@@ -1715,76 +1683,136 @@ fn resolve_kwin_native_surface(
     })
 }
 
-/// Whether KWin puts an XWayland window's accessible `frame` where the client
-/// says it is: inside KWin's own title bar and borders, if any, or as the
-/// client's surface with the shadow it draws, which only the helper knows.
-/// Then the client's screen coordinates are KWin's. A client scaled differently
-/// from the display fits neither and stays on the general path.
-fn kwin_attests_xwayland_frame(
+/// How an XWayland window's accessible extents map to KWin's logical pixels,
+/// from its accessible `frame` and KWin's listing and `placement` of it. `None`
+/// when they don't fit together, for example for a client scaled differently
+/// from the display.
+///
+/// Firefox and GTK report physical pixels, which `display_scale` takes back to
+/// logical ones. Chromium and Electron scale their own frame, so it fits as is.
+fn resolve_kwin_xwayland_client(
     windows: &[crate::x11::WindowInfo],
     pid: u32,
     xid: u64,
     frame: (i32, i32, i32, i32),
     placement: impl FnOnce() -> Option<crate::wayland::kwin_capture::Placement>,
+    display_scale: impl FnOnce() -> Option<f64>,
     gate: KwinSurfaceGate,
-) -> bool {
+) -> Option<KwinOrigin> {
     if !gate.allowed || gate.is_popup || gate.native_wayland || pid == 0 || xid == 0 {
-        return false;
+        return None;
     }
     if frame.2 <= 0 || frame.3 <= 0 {
-        return false;
+        return None;
     }
-    let Some(window) = windows
+    let window = windows
         .iter()
-        .find(|window| window.xid == xid && window.pid == Some(pid))
-    else {
-        return false;
-    };
-    // How far `frame` is inside each edge. Both sides round under a display
-    // scale, by at most a pixel an edge.
-    let insets = |x: i32, y: i32, width: i64, height: i64| {
-        let (left, top) = (
-            i64::from(frame.0) - i64::from(x),
-            i64::from(frame.1) - i64::from(y),
-        );
-        let right = width - left - i64::from(frame.2);
-        let bottom = height - top - i64::from(frame.3);
-        (left, top, right, bottom)
-    };
-    let (left, top, right, bottom) = insets(
+        .find(|window| window.xid == xid && window.pid == Some(pid))?;
+    let window = (
         window.x,
         window.y,
-        window.width.into(),
-        window.height.into(),
+        i32::try_from(window.width).ok()?,
+        i32::try_from(window.height).ok()?,
     );
+    // Asked only when the window's own geometry doesn't settle it.
+    let surface = std::cell::LazyCell::new(|| {
+        placement()
+            .filter(|placement| placement.pid == pid)
+            .and_then(|placement| placement.surface)
+            .map(|surface| (surface.x, surface.y, surface.w, surface.h))
+    });
+    // GTK 4 doesn't know its place and always says this.
+    let unplaced = (frame.0, frame.1) == (0, 0);
+    let fit = |frame: (i32, i32, i32, i32), scale| {
+        if unplaced {
+            let origin = xwayland_surface_origin(window, || *surface, (frame.2, frame.3));
+            if let Some(origin) = origin {
+                return Some(KwinOrigin::Surface { origin, scale });
+            }
+        }
+        xwayland_frame_fits(window, || *surface, frame).then_some(KwinOrigin::Screen { scale })
+    };
+    // As is first: a small logical frame could also fit scaled down, but a
+    // physical one is too large to fit as is.
+    fit(frame, None).or_else(|| {
+        let scale = display_scale()?;
+        fit(unscale_extents(frame, scale)?, Some(scale))
+    })
+}
+
+/// Whether KWin puts a client's `frame` where the client says it is: inside
+/// KWin's own title bar and borders, if any, or around KWin's window with the
+/// shadow the client draws. Only the helper knows that `surface`; without it, an
+/// even shadow that falls downwards has to do.
+fn xwayland_frame_fits(
+    window: (i32, i32, i32, i32),
+    surface: impl FnOnce() -> Option<(i32, i32, i32, i32)>,
+    frame: (i32, i32, i32, i32),
+) -> bool {
+    // How far `frame` is inside each edge. Both sides round under a display
+    // scale, by at most a pixel an edge.
+    let insets = |outer: (i32, i32, i32, i32)| {
+        let (left, top) = (
+            i64::from(frame.0) - i64::from(outer.0),
+            i64::from(frame.1) - i64::from(outer.1),
+        );
+        let right = i64::from(outer.2) - left - i64::from(frame.2);
+        let bottom = i64::from(outer.3) - top - i64::from(frame.3);
+        [left, top, right, bottom]
+    };
+    let [left, top, right, bottom] = insets(window);
+    // Bottom borders are no larger than title bars, and shadows fall downwards.
+    let even = left.abs_diff(right) <= 2 && bottom <= top + 2;
     let border = -1..=32;
     let decorated = border.contains(&left)
         && border.contains(&right)
         && border.contains(&bottom)
-        && (-1..=128).contains(&top)
-        && left.abs_diff(right) <= 2
-        // Below a title bar, not over it with the gap at the bottom.
-        && bottom <= top + 2;
-    let is_surface = || {
-        placement()
-            .filter(|placement| placement.pid == pid)
-            .and_then(|placement| placement.surface)
-            .is_some_and(|surface| {
-                let (left, top, right, bottom) =
-                    insets(surface.x, surface.y, surface.w.into(), surface.h.into());
-                [left, top, right, bottom]
-                    .iter()
-                    .all(|edge| edge.abs() <= 1)
-            })
+        && (-1..=128).contains(&top);
+    let shadowed = || match surface() {
+        Some(surface) => insets(surface).iter().all(|edge| edge.abs() <= 1),
+        None => {
+            even && [left, top, right, bottom]
+                .iter()
+                .all(|edge| (-64..=1).contains(edge))
+        }
     };
-    decorated || is_surface()
+    (even && decorated) || shadowed()
+}
+
+/// Where the frame of a client that only knows its size starts: inside KWin's
+/// title bar and equal side and bottom borders. The helper's `surface` says
+/// exactly where, unless it is larger than the window and so has a shadow, which
+/// GTK 4 leaves out of its frame.
+fn xwayland_surface_origin(
+    window: (i32, i32, i32, i32),
+    surface: impl FnOnce() -> Option<(i32, i32, i32, i32)>,
+    (width, height): (i32, i32),
+) -> Option<(i32, i32)> {
+    let fits_window = |surface: &(i32, i32, i32, i32)| {
+        i64::from(surface.2) <= i64::from(window.2) + 1
+            && i64::from(surface.3) <= i64::from(window.3) + 1
+    };
+    if let Some(surface) = surface().filter(fits_window) {
+        let same = surface.2.abs_diff(width) <= 1 && surface.3.abs_diff(height) <= 1;
+        return same.then_some((surface.0, surface.1));
+    }
+    let sides = window.2.checked_sub(width)?;
+    let border = sides / 2;
+    let title_bar = window.3.checked_sub(height)?.checked_sub(border)?;
+    if !(-1..=64).contains(&sides) || !(-1..=128).contains(&title_bar) {
+        return None;
+    }
+    Some((
+        window.0.checked_add(border)?,
+        window.1.checked_add(title_bar.max(0))?,
+    ))
 }
 
 #[cfg(test)]
 mod kwin_surface_origin_tests {
     use super::{
-        kwin_attests_xwayland_frame, kwin_shadowed_surface_origin, kwin_surface_origin,
-        resolve_kwin_native_surface, screen_answer_overrides_window, KwinSurfaceGate,
+        kwin_shadowed_surface_origin, kwin_surface_origin, resolve_kwin_native_surface,
+        resolve_kwin_xwayland_client, screen_answer_overrides_window, KwinOrigin, KwinSurfaceGate,
     };
     use crate::wayland::kwin_capture::Placement;
     use crate::x11::WindowInfo;
@@ -2222,60 +2250,180 @@ mod kwin_surface_origin_tests {
     }
 
     #[test]
-    fn an_xwayland_frame_is_attested_only_where_kwin_puts_it() {
+    fn a_decorated_xwayland_window_needs_neither_the_helper_nor_the_scale() {
         let id = 0xE000_0001;
-        let attested = |window, frame, surface: Option<_>, gate| {
+        let gate = KwinSurfaceGate {
+            allowed: true,
+            is_popup: false,
+            native_wayland: false,
+        };
+        // Electron under KWin's title bar, and Firefox at 100%.
+        for (window, frame) in [
+            ((660, 364, 600, 436), (660, 400, 600, 400)),
+            ((830, 507, 700, 500), (830, 507, 700, 500)),
+        ] {
+            let origin = resolve_kwin_xwayland_client(
+                &[sample_window(id, Some(42), window)],
+                42,
+                id,
+                frame,
+                || panic!("asked the helper"),
+                || panic!("asked for the display scale"),
+                gate,
+            );
+            assert_eq!(origin, Some(KwinOrigin::Screen { scale: None }));
+        }
+    }
+
+    #[test]
+    fn an_xwayland_client_is_placed_only_where_kwin_puts_it() {
+        let id = 0xE000_0001;
+        let place = |window, frame, surface: Option<_>, scale: f64, gate| {
             let windows = [sample_window(id, Some(42), window)];
             let placement = || surface.map(|surface| placed(window, Some(surface)));
-            kwin_attests_xwayland_frame(&windows, 42, id, frame, placement, gate)
+            let scale = || Some(scale);
+            resolve_kwin_xwayland_client(&windows, 42, id, frame, placement, scale, gate)
         };
         let gate = KwinSurfaceGate {
             allowed: true,
             is_popup: false,
             native_wayland: false,
         };
+        let screen = |scale| Some(KwinOrigin::Screen { scale });
+        let surface_at = |origin, scale| Some(KwinOrigin::Surface { origin, scale });
+
         // Electron under KWin's title bar, without a helper.
         let electron = (660, 364, 600, 436);
         let frame = (660, 400, 600, 400);
-        assert!(attested(electron, frame, None, gate));
+        assert_eq!(place(electron, frame, None, 1.0, gate), screen(None));
         // Chromium rounds its frame outwards on displays at 110% and 175%.
-        for (window, frame) in [
-            ((571, 307, 601, 437), (570, 343, 602, 402)),
-            ((430, 220, 601, 437), (429, 256, 602, 400)),
+        for (window, frame, scale) in [
+            ((571, 307, 601, 437), (570, 343, 602, 402), 1.1),
+            ((430, 220, 601, 437), (429, 256, 602, 400), 1.75),
         ] {
-            assert!(attested(window, frame, None, gate));
+            assert_eq!(place(window, frame, None, scale, gate), screen(None));
         }
         // Chromium with its own shadow, at 100% and with the display and the
-        // client both at 125%.
-        for (window, frame, surface) in [
-            ((26, 20, 668, 458), (10, 10, 700, 500), (10, 10, 700, 500)),
-            ((26, 20, 669, 458), (9, 9, 702, 502), (10, 10, 701, 501)),
+        // client both at 125%, with and without a helper.
+        for (window, frame, surface, scale) in [
+            (
+                (26, 20, 668, 458),
+                (10, 10, 700, 500),
+                (10, 10, 700, 500),
+                1.0,
+            ),
+            (
+                (26, 20, 669, 458),
+                (9, 9, 702, 502),
+                (10, 10, 701, 501),
+                1.25,
+            ),
         ] {
-            assert!(attested(window, frame, Some(surface), gate));
-            assert!(!attested(window, frame, None, gate));
+            for surface in [Some(surface), None] {
+                assert_eq!(place(window, frame, surface, scale, gate), screen(None));
+            }
+            // The helper has the last word.
+            let elsewhere = Some((surface.0 + 9, surface.1, surface.2, surface.3));
+            assert_eq!(place(window, frame, elsewhere, scale, gate), None);
         }
-        // Firefox reports the window inside its shadow.
-        let (firefox, inner) = ((830, 507, 700, 500), (830, 507, 700, 500));
-        assert!(attested(firefox, inner, None, gate));
-        // Clients scaled to 125% and 110% on a display at 100%.
-        let scaled = Some((585, 350, 750, 500));
+
+        // Physical pixels on a display at 125%: Firefox inside its shadow, GTK 3
+        // with its own and with KWin's title bar, and that with wide borders.
+        for (window, frame) in [
+            ((500, 264, 701, 501), (625, 330, 876, 626)),
+            ((568, 341, 400, 278), (684, 403, 552, 399)),
+            ((568, 341, 400, 277), (710, 426, 500, 346)),
+            ((558, 336, 419, 286), (698, 420, 524, 358)),
+        ] {
+            assert_eq!(place(window, frame, None, 1.25, gate), screen(Some(1.25)));
+            assert_eq!(place(window, frame, None, 1.0, gate), None);
+        }
+
+        // GTK 4 with its own and with KWin's title bar, at 100% and 125%.
+        let physical = (0, 0, 500, 300);
+        for (window, scale, client_scale, origin) in [
+            ((710, 450, 500, 300), 1.0, None, (710, 450)),
+            ((710, 432, 500, 336), 1.0, None, (710, 468)),
+            ((568, 360, 400, 240), 1.25, Some(1.25), (568, 360)),
+            ((568, 341, 400, 277), 1.25, Some(1.25), (568, 378)),
+        ] {
+            assert_eq!(
+                place(window, physical, None, scale, gate),
+                surface_at(origin, client_scale)
+            );
+        }
+        // With wide borders the helper's surface is exact.
+        assert_eq!(
+            place(
+                (558, 336, 419, 286),
+                physical,
+                Some((568, 373, 400, 240)),
+                1.25,
+                gate
+            ),
+            surface_at((568, 373), Some(1.25))
+        );
+        // A small one in physical pixels: as large as KWin's window with wide
+        // borders, and as its own surface with the shadow in logical pixels.
+        for (window, frame, surface, origin) in [
+            (
+                (552, 336, 160, 152),
+                (0, 0, 160, 125),
+                (568, 372, 128, 100),
+                (568, 372),
+            ),
+            (
+                (568, 360, 168, 164),
+                (0, 0, 210, 205),
+                (547, 342, 210, 205),
+                (568, 360),
+            ),
+        ] {
+            assert_eq!(
+                place(window, frame, Some(surface), 1.25, gate),
+                surface_at(origin, Some(1.25))
+            );
+        }
+        // Chromium's shadow in the screen's corner isn't GTK 4 scaled down.
+        assert_eq!(
+            place((16, 10, 400, 400), (0, 0, 432, 442), None, 1.25, gate),
+            screen(None)
+        );
+        // A small dialog in logical pixels on a scaled display stays as it is.
+        assert_eq!(
+            place((300, 200, 240, 136), (0, 0, 240, 100), None, 1.25, gate),
+            surface_at((300, 236), None)
+        );
+
+        // Clients scaled to 125% and 110% on a display at 100%, one of them in
+        // the screen's corner.
+        let surface = Some((585, 350, 750, 500));
         let window = (585, 314, 750, 536);
-        assert!(!attested(window, (468, 280, 600, 400), scaled, gate));
+        assert_eq!(
+            place(window, (468, 280, 600, 400), surface, 1.0, gate),
+            None
+        );
         let window = (0, 0, 660, 476);
-        assert!(!attested(window, (0, 33, 600, 400), None, gate));
-        // GTK 4 doesn't know its place either, here in the screen's corner.
-        let (corner, local) = ((0, 0, 1000, 728), (0, 0, 1000, 700));
-        assert!(!attested(corner, local, None, gate));
-        // A scaled client in that corner shares two edges with its surface.
-        let (window, surface) = ((16, 10, 718, 458), Some((0, 0, 750, 500)));
-        assert!(!attested(window, (0, 0, 600, 400), surface, gate));
+        assert_eq!(place(window, (0, 33, 600, 400), None, 1.0, gate), None);
+        // Frames that neither KWin's title bar and borders nor a shadow explain.
+        let window = (100, 100, 500, 400);
+        for (frame, why) in [
+            ((100, 100, 500, 372), "a gap below"),
+            ((110, 130, 485, 370), "uneven borders"),
+            ((140, 140, 420, 320), "borders too wide"),
+            ((100, 300, 500, 200), "title bar too tall"),
+            ((90, 90, 530, 440), "uneven shadow"),
+            ((20, 20, 660, 560), "shadow too wide"),
+            ((0, 0, 500, 200), "title bar too tall for GTK 4"),
+        ] {
+            assert_eq!(place(window, frame, None, 1.0, gate), None, "{why}");
+        }
         // No size, and coordinates that would overflow.
-        assert!(!attested((0, 0, 20, 20), (0, 0, 0, 0), None, gate));
+        let corner = (0, 0, 20, 20);
+        assert_eq!(place(corner, (0, 0, 0, 0), None, 1.0, gate), None);
         let extreme = (i32::MIN, i32::MAX, i32::MAX, i32::MAX);
-        assert!(!attested(electron, extreme, None, gate));
-        // A native client doesn't know its place; popups and denied windows
-        // are never attested.
-        assert!(!attested(electron, (0, 0, 600, 400), None, gate));
+        assert_eq!(place(electron, extreme, None, 1.25, gate), None);
+        // Native clients, popups and denied windows are never placed here.
         for gate in [
             KwinSurfaceGate {
                 native_wayland: true,
@@ -2290,7 +2438,7 @@ mod kwin_surface_origin_tests {
                 ..gate
             },
         ] {
-            assert!(!attested(electron, frame, None, gate));
+            assert_eq!(place(electron, frame, None, 1.0, gate), None);
         }
     }
 }
@@ -2525,7 +2673,7 @@ mod hyprland_frame_tests {
         // BrowserRootView titled as Sway names the container, Chrome exports
         // an untitled RootView popup, and its root is larger than the
         // container, so the title is what correlates.
-        let window = |id, pid, title: &str| crate::wayland::sway_ipc::Window {
+        let window = |id, pid, title: &str| crate::wayland::window_tree::Window {
             id,
             pid,
             title: title.into(),
@@ -2534,8 +2682,7 @@ mod hyprland_frame_tests {
             y: 0,
             width: 1600,
             height: 1000,
-            content_x: 2,
-            content_y: 2,
+            surface: crate::wayland::window_tree::Surface::Sway { content: (2, 2) },
             focused: false,
             visible: true,
             fullscreen: false,
@@ -2546,8 +2693,8 @@ mod hyprland_frame_tests {
             window(9, 42, "Other - Google Chrome"),
         ];
         // Another process's container, or an X11 window id, keeps its route.
-        assert_eq!(sway_clients(&windows, 42, 6), None);
-        assert_eq!(sway_clients(&windows, 42, 0x1a0_0003), None);
+        assert_eq!(tree_clients(&windows, 42, 6), None);
+        assert_eq!(tree_clients(&windows, 42, 0x1a0_0003), None);
         let mut root = frame("Page - Google Chrome");
         root.size = Some((1616, 1016));
         let popup = HyprlandFrame {
@@ -2558,7 +2705,7 @@ mod hyprland_frame_tests {
         };
         let frames = [root, popup];
         let correlate = |id| {
-            let (owned, target) = sway_clients(&windows, 42, id)?;
+            let (owned, target) = tree_clients(&windows, 42, id)?;
             let clients = owned
                 .iter()
                 .map(|(title, width, height, web_app)| (title.as_str(), *width, *height, *web_app))
@@ -2900,12 +3047,7 @@ async fn resolve_window_frame(
     let sway = if hyprland || niri || !crate::wayland::is_wayland() {
         None
     } else {
-        crate::wayland::sway_ipc::list_windows()
-            .and_then(|windows| sway_clients(&windows, pid, xid))
-            .or_else(|| {
-                crate::wayland::umbriel_ipc::list_windows()
-                    .and_then(|windows| umbriel_clients(&windows, pid, xid))
-            })
+        crate::wayland::window_tree::snapshot().and_then(|windows| tree_clients(&windows, pid, xid))
     };
     let on_sway = sway.is_some();
     if hyprland || niri || on_sway {
@@ -3094,7 +3236,7 @@ async fn collect_visited_bounded_opts<'a>(
     max_elements: Option<usize>,
     max_depth: Option<usize>,
     walk_closed_menus: bool,
-    query: Option<&cua_driver_core::element_query::Query>,
+    query: Option<&str>,
 ) -> Result<Option<Collected<'a>>> {
     if still_unresponsive(pid) {
         return Ok(Some(unresponsive_collected()));
@@ -3259,7 +3401,7 @@ async fn collect_visited_bounded_opts<'a>(
     let mut identity_owners = std::collections::HashMap::new();
     // Guard against pathological/looping trees. Defaults to 5 000 (the
     // historical hard-coded budget); callers can override via max_elements.
-    let mut budget = max_elements.unwrap_or(5000usize);
+    let mut budget = RowBudget::new(max_elements.unwrap_or(5000), query);
     // Time budget alongside the node budget: when an app is unresponsive to
     // AT-SPI (most commonly because it holds a modal grab and isn't servicing
     // D-Bus), every per-node `call()` burns the full CALL_TIMEOUT before being
@@ -3289,7 +3431,7 @@ async fn collect_visited_bounded_opts<'a>(
         .unwrap_or(CHILD_ENUMERATION_CAP);
 
     while let Some((oref, depth, logical_depth, inherited_web_doc, frame_ordinal)) = stack.pop() {
-        if budget == 0 {
+        if budget.exhausted() {
             dlog!("node budget exhausted; truncating walk");
             truncation = Some("node_budget");
             stack.push((oref, depth, logical_depth, inherited_web_doc, frame_ordinal));
@@ -3706,9 +3848,6 @@ async fn collect_visited_bounded_opts<'a>(
         // a budget of N returns N elements rather than N visited containers.
         // A query read counts the rows of this window that match it instead,
         // once the node is in `visited` (below).
-        if query.is_none() && indexable {
-            budget -= 1;
-        }
         visited.push(Visited {
             depth,
             role,
@@ -3750,7 +3889,7 @@ async fn collect_visited_bounded_opts<'a>(
         });
         let pos = visited.len() - 1;
         let parent = parent_chain.next(pos, depth, frame_ordinal);
-        if let Some(query) = query {
+        if budget.counts_matches() {
             walk_parents.push(parent);
             let v = &visited[pos];
             let row = if indexable {
@@ -3760,13 +3899,14 @@ async fn collect_visited_bounded_opts<'a>(
             } else {
                 None
             };
-            if scoped_frame.is_none_or(|frame| frame == frame_ordinal)
-                && row.is_some_and(|row| query.matches_row(&row))
+            if let Some(row) =
+                row.filter(|_| scoped_frame.is_none_or(|frame| frame == frame_ordinal))
             {
-                budget -= 1;
+                budget.observe_row(&row);
             }
         }
         if indexable {
+            budget.charge();
             indexed_so_far += 1;
         }
     }
@@ -3893,27 +4033,6 @@ fn true_parents(visited: &[Visited<'_>]) -> Vec<Option<usize>> {
         .collect()
 }
 
-/// [`true_parents`] one node at a time, in walk order, so the walk can tell
-/// each node's parent as soon as it is visited.
-#[derive(Default)]
-struct ParentChain {
-    chain: Vec<usize>,
-    frame: Option<usize>,
-}
-
-impl ParentChain {
-    fn next(&mut self, pos: usize, depth: usize, frame_ordinal: usize) -> Option<usize> {
-        if self.frame != Some(frame_ordinal) {
-            self.frame = Some(frame_ordinal);
-            self.chain.clear();
-        }
-        self.chain.truncate(depth);
-        let parent = self.chain.last().copied();
-        self.chain.push(pos);
-        parent
-    }
-}
-
 /// For an unnamed value control at `pos`: the nearest preceding sibling
 /// label in the same container (a GTK grid row "Hue:" [spin]) — scanning
 /// stops at another control of the same role, so the second row never
@@ -3974,13 +4093,7 @@ fn sibling_ordinal(
     format!("{} of {total} {plural} in this window", ordinal_word(nth))
 }
 
-/// Render visited nodes into the markdown + node list `walk_tree` returns.
-/// Preserve the historical pyatspi output format for downstream readers.
-///
-/// `parent_at_depth` tracks the most recently emitted actionable index at
-/// each depth, so descendants can look up their parent_element_index without
-/// a second pass.
-///
+/// Preserve application-wide indices when scoping the emitted DFS rows.
 /// `only_frame` restricts what is *emitted* to one application top-level while
 /// leaving the index space application-wide. Element indices are the contract
 /// between a snapshot and every actuator that later takes one
@@ -3990,15 +4103,13 @@ fn sibling_ordinal(
 /// One walk rendered three ways: the Markdown tree, the indexed nodes, and
 /// the display-only rows the tree shows without an index.
 struct Rendered {
-    markdown: String,
-    /// The emitted rows, `(depth, row)`, that `markdown` renders.
+    /// Render only after the caller has selected the walk and applied its query.
     rows: Vec<(usize, String)>,
     nodes: Vec<AtspiNode>,
     observations: Vec<cua_driver_contract::WindowObservation>,
 }
 
 fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
-    let mut md = String::new();
     let mut rows: Vec<(usize, String)> = Vec::new();
     let mut nodes = Vec::new();
     let mut observations = Vec::new();
@@ -4011,22 +4122,15 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
 
     for (pos, v) in visited.iter().enumerate() {
         let emit = only_frame.is_none_or(|frame| frame == v.frame_ordinal);
-        let indent = "  ".repeat(v.depth);
-        let parent_element_index = {
-            let mut cursor = parents[pos];
-            let mut found = None;
-            while let Some(p) = cursor {
-                if let Some(i) = index_of[p] {
-                    found = Some(i);
-                    break;
-                }
-                cursor = parents[p];
-            }
-            found
+        // Carry the nearest indexed ancestor through unindexed containers.
+        let parent_element_index = parents[pos].and_then(|parent| index_of[parent]);
+        let indexed = is_indexable(v);
+        index_of[pos] = if indexed {
+            Some(idx)
+        } else {
+            parent_element_index
         };
-
-        if is_indexable(v) {
-            index_of[pos] = Some(idx);
+        if indexed {
             if !emit {
                 // Consume the index without emitting: indices stay aligned with
                 // the application-wide walk the actuators perform.
@@ -4038,7 +4142,6 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
                 name,
                 unlabelled_note,
             } = indexed_row(visited, &parents, pos, idx, true);
-            md.push_str(&format!("{indent}{line}\n"));
             rows.push((v.depth, line));
             let mut description_parts: Vec<String> = Vec::new();
             if !v.description.is_empty() {
@@ -4082,61 +4185,35 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
             idx += 1;
         } else if emit && !v.name.is_empty() && v.showing {
             let line = display_row(&v.role, &v.name);
-            md.push_str(&format!("{indent}{line}\n"));
             rows.push((v.depth, line));
-            observations.push(cua_driver_contract::WindowObservation {
-                role: v.role.clone(),
-                depth: v.depth as u32,
-                automation_id: None,
-                label: Some(v.name.clone()),
-                value: v.value.clone().filter(|value| !value.is_empty()),
-                frame: None,
-                parent_index: parent_element_index.map(|index| index as u64),
-                in_web_content: v.in_web_doc.then_some(true),
-            });
+            observations.extend(
+                Node {
+                    role: &v.role,
+                    depth: v.depth,
+                    label: Some(&v.name),
+                    value: v.value.as_deref(),
+                    parent: parent_element_index,
+                    in_web_content: v.in_web_doc,
+                    ..Default::default()
+                }
+                .observation(),
+            );
         }
     }
 
     Rendered {
-        markdown: md,
         rows,
         nodes,
         observations,
     }
 }
 
-/// An indexed row after its `[N]`: role, name, description, value and
-/// attributes. Shared by [`render`] and the walk's query count, so both see
-/// the same text.
-#[allow(clippy::too_many_arguments)]
-fn indexed_row_body(
-    role: &str,
-    name: &str,
-    description: &str,
-    value: Option<&str>,
-    checked: Option<cua_driver_contract::CheckedState>,
-    expanded: Option<bool>,
-    enabled: Option<bool>,
-    actions: &[String],
-) -> String {
-    let attrs = indexed_row_attrs(enabled, actions);
-    let val_part = match value {
-        Some(val) if !val.is_empty() => format!(" value=\"{val}\""),
-        _ => String::new(),
-    };
-    let desc = if !description.is_empty() && description != name {
-        format!(" (description \"{description}\")")
-    } else {
-        String::new()
-    };
-    let check = crate::atspi_state::checked_markdown(checked);
-    let expand = crate::atspi_state::expanded_markdown(expanded);
-    format!("{role} \"{name}\"{desc}{val_part}{check}{expand} [{attrs}]")
-}
-
-/// A display-only row as [`render`] prints it, without its indent.
 fn display_row(role: &str, name: &str) -> String {
-    format!("- {role} = \"{name}\"")
+    Node {
+        role,
+        ..Default::default()
+    }
+    .markdown(cua_driver_contract::Platform::Linux, Some(name), None)
 }
 
 /// An indexed row as [`render`] prints it, without its indent.
@@ -4183,17 +4260,22 @@ fn indexed_row(
             ));
         }
     }
-    let body = indexed_row_body(
-        &v.role,
+    let mut line = indexed_row_line(
+        Node {
+            index: Some(idx),
+            role: &v.role,
+            description: Some(&v.description),
+            value: v.value.as_deref(),
+            checked: v.checked,
+            expanded: v.expanded,
+            enabled: v.enabled,
+            actions: &v.actions,
+            ..Default::default()
+        },
         &name,
-        &v.description,
-        v.value.as_deref(),
-        v.checked,
-        v.expanded,
-        v.enabled,
-        &v.actions,
+        v.collapsed_children,
+        unlabelled_note.as_deref(),
     );
-    let mut line = indexed_row_line(idx, &body, v.collapsed_children, unlabelled_note.as_deref());
     if !complete && unlabelled_note.is_some() {
         // End at the ordinal: the walk's row is then a prefix of the one
         // `render` prints, so any text it matches the response matches too.
@@ -4206,20 +4288,21 @@ fn indexed_row(
     }
 }
 
-/// `- [idx] body` plus the closed-menu and unlabelled notes.
 fn indexed_row_line(
-    idx: usize,
-    body: &str,
+    node: Node<'_>,
+    name: &str,
     collapsed_children: Option<usize>,
     unlabelled_note: Option<&str>,
 ) -> String {
-    let collapsed_note = collapsed_children
-        .map(|n| format!(" (closed menu, {n} items; click it to open)"))
-        .unwrap_or_default();
-    let unlabelled_shown = unlabelled_note
-        .map(|note| format!(" ({note})"))
-        .unwrap_or_default();
-    format!("- [{idx}] {body}{collapsed_note}{unlabelled_shown}")
+    use std::fmt::Write;
+    let mut line = node.markdown(cua_driver_contract::Platform::Linux, Some(name), None);
+    if let Some(n) = collapsed_children {
+        write!(line, " (closed menu, {n} items; click it to open)").unwrap();
+    }
+    if let Some(note) = unlabelled_note {
+        write!(line, " ({note})").unwrap();
+    }
+    line
 }
 
 /// A generic container AT-SPI reports with nothing of its own: no name,
@@ -4238,14 +4321,14 @@ fn is_anonymous_wrapper(
     actionable: bool,
     indexable: bool,
 ) -> bool {
-    matches!(
-        role_lower,
-        "panel" | "section" | "filler" | "grouping" | "scroll pane"
-    ) && name.trim().is_empty()
-        && description.trim().is_empty()
-        && value.is_none_or(|value| value.trim().is_empty())
-        && !actionable
-        && !indexable
+    anonymous_wrapper(
+        matches!(
+            role_lower,
+            "panel" | "section" | "filler" | "grouping" | "scroll pane"
+        ),
+        [Some(name), Some(description), value],
+        || actionable || indexable,
+    )
 }
 
 /// Whether the walk descends into a node's children under `max_depth`, and
@@ -4255,23 +4338,8 @@ fn descend_into_children(
     logical_depth: usize,
     anonymous_wrapper: bool,
 ) -> (bool, usize) {
-    let child = if anonymous_wrapper {
-        logical_depth
-    } else {
-        logical_depth + 1
-    };
+    let child = child_depths(0, logical_depth, anonymous_wrapper).1;
     (max_depth.is_none_or(|max| child <= max), child)
-}
-
-/// The bracketed attributes of an indexed row: `enabled=false` for a disabled
-/// control (as on macOS), then its actions.
-fn indexed_row_attrs(enabled: Option<bool>, actions: &[String]) -> String {
-    let actions = format!("actions=[{}]", actions.join(","));
-    if enabled == Some(false) {
-        format!("enabled=false {actions}")
-    } else {
-        actions
-    }
 }
 
 /// GTK, Qt, VCL and the browser bridges publish `Showing` for a widget that
@@ -4597,14 +4665,13 @@ fn once_per(pid: u32, root: &RawObjectRef) -> std::sync::Arc<tokio::sync::OnceCe
 
 pub fn walk_tree(pid: u32) -> Result<Option<(String, Vec<AtspiNode>)>> {
     walk_tree_bounded(pid, 0, None, None)
-        .map(|snapshot| snapshot.map(|walked| (walked.markdown, walked.nodes)))
+        .map(|snapshot| snapshot.map(|walked| (render_lines(&walked.rows), walked.nodes)))
 }
 
 /// One accessibility snapshot, plus whether it was provably narrowed to the
 /// caller's window.
 pub struct WalkedTree {
-    pub markdown: String,
-    /// The rows `markdown` renders, `(depth, row)`, for a `query` filter.
+    /// The visited rows, `(depth, row)`, before applying the query.
     pub rows: Vec<(usize, String)>,
     pub nodes: Vec<AtspiNode>,
     /// Display-only rows of the walk (shown in `markdown` without an index).
@@ -4654,9 +4721,6 @@ pub(super) fn walk_tree_bounded_with_timeout(
     max_depth: Option<usize>,
     timeout: Duration,
 ) -> Result<Option<WalkedTree>> {
-    let query = query
-        .filter(|query| !query.trim().is_empty())
-        .map(cua_driver_core::element_query::Query::parse);
     runtime().block_on(async {
         // Tree traversal and bounds collection form one snapshot. Keep one
         // deadline for both phases so a dead AT-SPI peer cannot outlive the
@@ -4671,23 +4735,14 @@ pub(super) fn walk_tree_bounded_with_timeout(
         let backstop = deadline + Duration::from_millis(500);
         let walk = OP_DEADLINE.scope(deadline, async {
             let conn = shared_connection().await?;
-            collect_visited_bounded_opts(
-                conn,
-                pid,
-                xid,
-                max_elements,
-                max_depth,
-                false,
-                query.as_ref(),
-            )
-            .await
+            collect_visited_bounded_opts(conn, pid, xid, max_elements, max_depth, false, query)
+                .await
         });
         let walked = match before_snapshot_deadline(backstop, walk).await {
             Ok(Ok(result)) => result,
             Ok(Err(error)) if error.to_string() == "app_lookup_timeout" => {
                 dlog!("walk_tree: application lookup timed out for pid {pid}");
                 return Ok(Some(WalkedTree {
-                    markdown: String::new(),
                     rows: Vec::new(),
                     nodes: Vec::new(),
                     observations: Vec::new(),
@@ -4708,7 +4763,6 @@ pub(super) fn walk_tree_bounded_with_timeout(
             Err(_) => {
                 dlog!("walk_tree timed out for pid {pid}");
                 return Ok(Some(WalkedTree {
-                    markdown: String::new(),
                     rows: Vec::new(),
                     nodes: Vec::new(),
                     observations: Vec::new(),
@@ -4737,7 +4791,6 @@ pub(super) fn walk_tree_bounded_with_timeout(
         };
         let walk_elapsed = walk_started.elapsed();
         let Rendered {
-            markdown,
             rows,
             nodes,
             observations,
@@ -4800,7 +4853,6 @@ pub(super) fn walk_tree_bounded_with_timeout(
             bounds
         };
         Ok(Some(WalkedTree {
-            markdown,
             rows,
             nodes,
             observations,
@@ -5093,6 +5145,7 @@ fn pick_editable_index(
 /// write (carrying the target `ObjectRef` and its pre-write snapshot), or
 /// `Ok(None)` if no editable was found / the EditableText write was rejected.
 async fn write_into_editable(
+    req: crate::input::Request<'_>,
     conn: &AccessibilityConnection,
     visited: &[Visited<'_>],
     complete: bool,
@@ -5102,10 +5155,11 @@ async fn write_into_editable(
         Some(t) => t,
         None => return Ok(None),
     };
-    write_into_editable_target(conn, target, text).await
+    write_into_editable_target(req, conn, target, text).await
 }
 
 async fn write_into_editable_target(
+    req: crate::input::Request<'_>,
     conn: &AccessibilityConnection,
     target: &Visited<'_>,
     text: &str,
@@ -5130,7 +5184,7 @@ async fn write_into_editable_target(
         text,
     )
     .await;
-    if write_into_editable_acc(&target.acc, target.has_component, text).await? {
+    if write_into_editable_acc(req, &target.acc, target.has_component, text).await? {
         Ok(Some(WrittenEditable {
             object_ref: target.object_ref.clone(),
             before,
@@ -5143,6 +5197,7 @@ async fn write_into_editable_target(
 /// EditableText write against a bare accessible (from a cached snapshot ref or
 /// the focus-event log). `has_component` gates the GrabFocus retry.
 async fn write_into_editable_acc(
+    req: crate::input::Request<'_>,
     acc: &AccessibleProxy<'_>,
     has_component: bool,
     text: &str,
@@ -5160,7 +5215,7 @@ async fn write_into_editable_acc(
     // A focus-free EditableText write is the strongest background route. Try it
     // before GrabFocus: WebKitGTK can invalidate the original proxy when focus
     // changes, and writing through that stale object then returns false.
-    if write_through_editable_proxies(&proxies, text, len).await? {
+    if write_through_editable_proxies(req, &proxies, text, len).await? {
         return Ok(true);
     }
 
@@ -5170,6 +5225,7 @@ async fn write_into_editable_acc(
     // on an unfocused window's focused widget.
     if target_has_component {
         if let Ok(comp) = proxies.component().await {
+            req.admit(|| ())?;
             match call(comp.grab_focus()).await {
                 Some(Ok(true)) => dlog!("GrabFocus succeeded"),
                 Some(Ok(false)) => dlog!("GrabFocus returned false"),
@@ -5183,10 +5239,11 @@ async fn write_into_editable_acc(
         dlog!("Target has no Component interface, skipping GrabFocus");
     }
 
-    write_through_editable_proxies(&proxies, text, len).await
+    write_through_editable_proxies(req, &proxies, text, len).await
 }
 
 async fn write_through_editable_proxies(
+    req: crate::input::Request<'_>,
     proxies: &atspi::proxy::proxy_ext::Proxies<'_>,
     text: &str,
     len: i32,
@@ -5200,7 +5257,7 @@ async fn write_through_editable_proxies(
         Ok(tp) => tp.caret_offset().await.unwrap_or(0),
         Err(_) => 0,
     };
-    write_editable_text(&et, off, text, len).await
+    write_editable_text(req, &et, off, text, len).await
 }
 
 /// Insert `text` at `offset`, or replace the contents when the toolkit declines
@@ -5209,15 +5266,27 @@ async fn write_through_editable_proxies(
 /// [`InputMayHaveLanded`] instead of writing the text again through
 /// SetTextContents or after GrabFocus.
 async fn write_editable_text(
+    req: crate::input::Request<'_>,
     et: &atspi::proxy::editable_text::EditableTextProxy<'_>,
     offset: i32,
     text: &str,
     len: i32,
 ) -> Result<bool> {
-    if send_input("EditableText.InsertText", et.insert_text(offset, text, len)).await? {
+    if send_input(
+        req,
+        "EditableText.InsertText",
+        et.insert_text(offset, text, len),
+    )
+    .await?
+    {
         return Ok(true);
     }
-    send_input("EditableText.SetTextContents", et.set_text_contents(text)).await
+    send_input(
+        req,
+        "EditableText.SetTextContents",
+        et.set_text_contents(text),
+    )
+    .await
 }
 
 /// `length` for writing `text`, from the toolkit `lookup` names (polled only
@@ -5294,18 +5363,22 @@ async fn toolkit_of(acc: &AccessibleProxy<'_>) -> Option<String> {
 /// Write into the best editable exposed by the current AT-SPI tree without
 /// falling through to synthetic X11 input.
 pub fn type_into_editable(pid: u32, text: &str) -> Result<()> {
-    type_into_editable_target(pid, text).map(drop)
+    type_into_editable_target(crate::input::Request::default(), pid, text).map(drop)
 }
 
 /// Like [`type_into_editable`], returning the exact accessible written and its
 /// pre-write snapshot so callers can verify read-back.
-pub(crate) fn type_into_editable_target(pid: u32, text: &str) -> Result<WrittenEditable> {
+pub(crate) fn type_into_editable_target(
+    req: crate::input::Request<'_>,
+    pid: u32,
+    text: &str,
+) -> Result<WrittenEditable> {
     bounded_for(
         INPUT_QUERY_BUDGET,
         async {
             let conn = shared_connection().await?;
             // Focused editable known from the event log: write there directly.
-            if let Some(written) = write_into_focused_editable(conn, pid, text).await? {
+            if let Some(written) = write_into_focused_editable(req, conn, pid, text).await? {
                 return Ok(written);
             }
             let Collected {
@@ -5315,7 +5388,7 @@ pub(crate) fn type_into_editable_target(pid: u32, text: &str) -> Result<WrittenE
             } = walk_before_write(collect_visited_bounded(conn, pid, 0, None, None))
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
-            write_into_editable(conn, &visited, truncation.is_none(), text)
+            write_into_editable(req, conn, &visited, truncation.is_none(), text)
                 .await?
                 .ok_or_else(|| anyhow!("no writable AT-SPI element found for pid {pid}"))
         },
@@ -5323,14 +5396,10 @@ pub(crate) fn type_into_editable_target(pid: u32, text: &str) -> Result<WrittenE
     )
 }
 
-/// Write into the exact indexed editable exposed by the caller's snapshot.
-pub fn type_into_editable_at(pid: u32, idx: usize, text: &str) -> Result<()> {
-    type_into_editable_at_target(pid, idx, text).map(drop)
-}
-
-/// Like [`type_into_editable_at`], returning the exact accessible written and
+/// Write `text` into the element at `idx`, returning the exact accessible written and
 /// its pre-write snapshot so callers can verify read-back.
 pub(crate) fn type_into_editable_at_target(
+    req: crate::input::Request<'_>,
     pid: u32,
     idx: usize,
     text: &str,
@@ -5347,7 +5416,7 @@ pub(crate) fn type_into_editable_at_target(
                 .filter(|node| is_indexable(node))
                 .nth(idx)
                 .ok_or_else(|| anyhow!("element {idx} not found (total: {})", visited.len()))?;
-            if let Some(written) = write_into_editable_target(conn, target, text).await? {
+            if let Some(written) = write_into_editable_target(req, conn, target, text).await? {
                 return Ok(written);
             }
             // GrabFocus can rebuild WebKitGTK's accessibility object. Walk
@@ -5361,7 +5430,7 @@ pub(crate) fn type_into_editable_at_target(
                 .filter(|node| is_indexable(node))
                 .nth(idx)
                 .ok_or_else(|| anyhow!("element {idx} disappeared after AT-SPI focus refresh"))?;
-            write_into_editable_target(conn, refreshed_target, text)
+            write_into_editable_target(req, conn, refreshed_target, text)
                 .await?
                 .ok_or_else(|| anyhow!("element {idx} is not writable through AT-SPI EditableText"))
         },
@@ -5374,17 +5443,21 @@ pub(crate) fn type_into_editable_at_target(
 }
 
 pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
-    insert_text_target(pid, text).map(|written| written.is_some())
+    insert_text_target(crate::input::Request::default(), pid, text).map(|written| written.is_some())
 }
 
 /// Like [`insert_text`], returning the exact accessible written and its
 /// pre-write snapshot so callers can verify read-back.
-pub(crate) fn insert_text_target(pid: u32, text: &str) -> Result<Option<WrittenEditable>> {
+pub(crate) fn insert_text_target(
+    req: crate::input::Request<'_>,
+    pid: u32,
+    text: &str,
+) -> Result<Option<WrittenEditable>> {
     bounded_for(
         INPUT_QUERY_BUDGET,
         async {
             let conn = shared_connection().await?;
-            if let Some(written) = write_into_focused_editable(conn, pid, text).await? {
+            if let Some(written) = write_into_focused_editable(req, conn, pid, text).await? {
                 return Ok(Some(written));
             }
             let Collected {
@@ -5412,7 +5485,7 @@ pub(crate) fn insert_text_target(pid: u32, text: &str) -> Result<Option<WrittenE
             // keyboard focus without activating the window, so toolkits that expose
             // EditableText on an unfocused window (Qt6, and GTK4 with GTK_A11Y=atspi)
             // accept the write here.
-            if let Some(written) = write_into_editable(conn, &visited, complete, text).await? {
+            if let Some(written) = write_into_editable(req, conn, &visited, complete, text).await? {
                 return Ok(Some(written));
             }
             if !complete {
@@ -5479,7 +5552,7 @@ pub(crate) fn insert_text_target(pid: u32, text: &str) -> Result<Option<WrittenE
                             .await;
 
                             // Click the entry to focus the widget (widget focus, not window focus).
-                            if let Err(e) = crate::input::send_click(xid, wx, wy, 1, 1) {
+                            if let Err(e) = crate::input::send_click(req, xid, wx, wy, 1, 1) {
                                 dlog!("GTK3 fallback: click failed: {e}");
                                 return Ok(None);
                             };
@@ -5489,7 +5562,7 @@ pub(crate) fn insert_text_target(pid: u32, text: &str) -> Result<Option<WrittenE
 
                             // Now type via X11 XSendEvent — the entry widget has internal focus
                             // so it should accept the keystrokes even though the window is unfocused.
-                            if let Err(e) = crate::input::send_type_text(xid, text) {
+                            if let Err(e) = crate::input::send_type_text(req, xid, text) {
                                 dlog!("GTK3 fallback: send_type_text failed: {e}");
                                 return Ok(None);
                             }
@@ -5905,51 +5978,19 @@ fn is_menu_role(role: &str) -> bool {
     role.trim().to_ascii_lowercase().contains("menu")
 }
 
-/// Find one exact visible menu lineage in a flattened pre-order AT-SPI walk.
-/// Unlabelled menu containers are transparent; all labelled menu ancestors
-/// must match the requested prefix, so duplicate labels elsewhere fail closed.
 fn exact_menu_path_matches(visited: &[Visited<'_>], path: &[String]) -> Vec<usize> {
-    let mut parent_at_depth: Vec<Option<usize>> = Vec::new();
-    let mut parents = vec![None; visited.len()];
-    for (index, node) in visited.iter().enumerate() {
-        parents[index] = if node.depth == 0 {
-            None
-        } else {
-            (0..node.depth)
-                .rev()
-                .find_map(|depth| parent_at_depth.get(depth).copied().flatten())
-        };
-        while parent_at_depth.len() <= node.depth {
-            parent_at_depth.push(None);
-        }
-        parent_at_depth[node.depth] = Some(index);
-        parent_at_depth[node.depth + 1..].fill(None);
-    }
-
-    visited
-        .iter()
-        .enumerate()
-        .filter_map(|(index, node)| {
-            if !is_menu_role(&node.role)
-                || node.enabled == Some(false)
-                || node.name.trim() != path.last().map(String::as_str).unwrap_or("")
-            {
-                return None;
-            }
-            let mut lineage = Vec::new();
-            let mut cursor = Some(index);
-            while let Some(current) = cursor {
-                let ancestor = &visited[current];
-                if is_menu_role(&ancestor.role) && !ancestor.name.trim().is_empty() {
-                    lineage.push(ancestor.name.trim());
-                }
-                cursor = parents[current];
-            }
-            lineage.reverse();
-            lineage.dedup();
-            (lineage == path.iter().map(String::as_str).collect::<Vec<_>>()).then_some(index)
-        })
-        .collect()
+    let mut parents = ParentChain::default();
+    cua_driver_core::accessibility::menu_matches(
+        path,
+        visited.iter().enumerate().map(|(i, n)| {
+            let parent = parents.next(i, n.depth, n.frame_ordinal);
+            (
+                parent,
+                is_menu_role(&n.role).then_some(n.name.as_str()),
+                n.enabled,
+            )
+        }),
+    )
 }
 
 /// Resolve and invoke an application menu one live hierarchy level at a time.
@@ -6127,7 +6168,7 @@ pub fn invoke_menu_path_in(
                     // sent and unanswered, it ends the call; an error reply is
                     // InputMayHaveLanded. Only a decline may open the menus.
                     let (action, chosen) = menu_node_action(target, last).await?;
-                    match do_action(&action, chosen).await? {
+                    match do_action(crate::input::Request::default(), &action, chosen).await? {
                         Some(true) => return Ok(true),
                         None => return Ok(false),
                         Some(false) => {}
@@ -6189,7 +6230,7 @@ async fn run_menu_command(
     index: i32,
     depth: usize,
 ) -> Result<bool> {
-    match do_action(action, index).await? {
+    match do_action(crate::input::Request::default(), action, index).await? {
         Some(true) => Ok(true),
         Some(false) => Err(anyhow!(
             "menu path segment {depth} rejected its native action"
@@ -6304,15 +6345,16 @@ pub fn perform_action(pid: u32, idx: usize) -> Result<(String, bool, bool)> {
             // note, and — unlike a genuine `suspected_noop` — does not by
             // itself imply the toolkit declined anything.
             let mut unacknowledged = false;
-            let before = cua_driver_core::desktop_state::desktop().snapshot();
-            let rejected = match do_action(&ap, chosen as i32).await? {
-                Some(accepted) => !accepted,
-                None => {
-                    dlog!("doAction dispatched but not acknowledged in time");
-                    unacknowledged = true;
-                    false
-                }
-            };
+            let before = before_action();
+            let rejected =
+                match do_action(crate::input::Request::default(), &ap, chosen as i32).await? {
+                    Some(accepted) => !accepted,
+                    None => {
+                        dlog!("doAction dispatched but not acknowledged in time");
+                        unacknowledged = true;
+                        false
+                    }
+                };
             let suspected_noop = suspected_noop || rejected;
             if !unacknowledged && !rejected {
                 after_action(before).await;
@@ -6391,7 +6433,15 @@ impl std::error::Error for InputMayHaveLanded {}
 /// Observe a paint of this window or an owned structural change. Neither
 /// counts as proof of delivery. Unobservable renderer work retains the
 /// previous bounded grace, including on non-X11 desktops.
-async fn after_action(before: cua_driver_core::desktop_state::DesktopSnapshot) {
+fn before_action() -> Option<cua_driver_core::desktop_state::DesktopSnapshot> {
+    use cua_driver_core::desktop_state::{desktop, DesktopMode};
+    (!DesktopMode::foreground()).then(|| desktop().snapshot())
+}
+
+async fn after_action(before: Option<cua_driver_core::desktop_state::DesktopSnapshot>) {
+    let Some(before) = before else {
+        return;
+    };
     use cua_driver_core::desktop_state::{desktop, Dispatch};
     let target = Dispatch::current().target();
     let end = std::time::Instant::now() + Duration::from_millis(50);
@@ -6410,10 +6460,11 @@ async fn after_action(before: cua_driver_core::desktop_state::DesktopSnapshot) {
 /// application, so an error reply or a missing answer is
 /// [`InputMayHaveLanded`], never a plain failure to route around.
 async fn send_input<T, E: std::fmt::Display>(
+    req: crate::input::Request<'_>,
     request: &str,
     call: impl std::future::Future<Output = std::result::Result<T, E>>,
 ) -> Result<T> {
-    crate::input::action::admit(|| ())?;
+    req.admit(|| ())?;
     match tokio::time::timeout(remaining_budget(), call).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => Err(InputMayHaveLanded(format!("{request} failed: {error}")).into()),
@@ -6430,8 +6481,12 @@ async fn send_input<T, E: std::fmt::Display>(
 /// ATK bridge, the hold is armed *before* dispatching `doAction`, with a `Drop`
 /// guard that starts the single queued `GetState` probe once the call finishes
 /// or is cancelled mid-await by an outer backstop.
-async fn do_action(ap: &atspi::proxy::action::ActionProxy<'_>, index: i32) -> Result<Option<bool>> {
-    crate::input::action::admit(|| ())?;
+async fn do_action(
+    req: crate::input::Request<'_>,
+    ap: &atspi::proxy::action::ActionProxy<'_>,
+    index: i32,
+) -> Result<Option<bool>> {
+    req.admit(|| ())?;
     if remaining_budget().is_zero() {
         return Ok(None);
     }
@@ -6454,6 +6509,7 @@ async fn do_action(ap: &atspi::proxy::action::ActionProxy<'_>, index: i32) -> Re
             },
         )
     });
+    req.admit(|| ())?;
     let sent = call(ap.do_action(index)).await;
     drop(hold);
     match sent {
@@ -7305,7 +7361,13 @@ mod input_dispatch_tests {
         let write = |text: &str, budget: Duration| {
             bounded_for(
                 budget,
-                write_editable_text(&field, 0, text, text.chars().count() as i32),
+                write_editable_text(
+                    crate::input::Request::default(),
+                    &field,
+                    0,
+                    text,
+                    text.chars().count() as i32,
+                ),
                 || Err(anyhow::anyhow!("operation backstop")),
             )
         };
@@ -7335,9 +7397,11 @@ mod input_dispatch_tests {
         // doAction: the toolkit's answer is kept; an error reply may have
         // acted.
         let act = |index: i32| {
-            bounded_for(Duration::from_secs(3), do_action(&button, index), || {
-                Err(anyhow::anyhow!("operation backstop"))
-            })
+            bounded_for(
+                Duration::from_secs(3),
+                do_action(crate::input::Request::default(), &button, index),
+                || Err(anyhow::anyhow!("operation backstop")),
+            )
         };
         assert_eq!(act(0).unwrap(), Some(true));
         assert_eq!(act(1).unwrap(), Some(false));
@@ -7529,7 +7593,7 @@ mod input_dispatch_tests {
             });
             let live = bounded_for(
                 Duration::from_millis(600),
-                super::actuate_chain(&chain, 1, 1, false),
+                super::actuate_chain(crate::input::Request::default(), &chain, 1, 1, false),
                 || Ok(None),
             );
             let mut walked = false;
@@ -7598,7 +7662,10 @@ async fn live_accessible<'a>(
 /// `Ok((action_name, suspected_noop))`. Errors when the object no longer
 /// exists so the caller can fall back to resolving the index afresh, except
 /// for [`InputMayHaveLanded`]: the action was sent and must not be repeated.
-pub fn perform_action_ref(object_ref: &ObjectRef) -> Result<(String, bool, bool)> {
+pub fn perform_action_ref(
+    req: crate::input::Request<'_>,
+    object_ref: &ObjectRef,
+) -> Result<(String, bool, bool)> {
     bounded_for(
         REF_ACTION_BUDGET,
         async {
@@ -7621,8 +7688,8 @@ pub fn perform_action_ref(object_ref: &ObjectRef) -> Result<(String, bool, bool)
             // folded into `rejected`/`suspected_noop` (which would claim the
             // toolkit declined it) nor silently reported as a plain success.
             let mut unacknowledged = false;
-            let before = cua_driver_core::desktop_state::desktop().snapshot();
-            let rejected = match do_action(&ap, chosen as i32).await? {
+            let before = before_action();
+            let rejected = match do_action(req, &ap, chosen as i32).await? {
                 Some(accepted) => !accepted,
                 // The request was delivered; a GTK item whose action opens a
                 // dialog (nested main loop) only replies once that dialog
@@ -7761,53 +7828,58 @@ pub fn element_enabled_ref(object_ref: &ObjectRef) -> Result<Option<bool>> {
     )
 }
 
+async fn grab_focus(req: crate::input::Request<'_>, acc: &AccessibleProxy<'_>) -> Result<bool> {
+    let proxies = acc
+        .proxies()
+        .await
+        .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
+    let component = proxies
+        .component()
+        .await
+        .map_err(|e| anyhow!("Component interface unavailable: {e}"))?;
+    req.admit(|| ())?;
+    let accepted = match call(component.grab_focus()).await {
+        Some(Ok(focused)) => focused,
+        Some(Err(e)) => return Err(anyhow!("Component.GrabFocus failed: {e}")),
+        None => return Err(anyhow!("Component.GrabFocus timed out")),
+    };
+    if !accepted {
+        return Ok(false);
+    }
+    let settle_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while tokio::time::Instant::now() < settle_deadline {
+        match tokio::time::timeout(Duration::from_millis(100), acc.get_state()).await {
+            Ok(Ok(state)) if state.contains(State::Focused) => {
+                note_focus_event(
+                    acc.inner().destination().as_str(),
+                    acc.inner().path().as_str(),
+                    true,
+                );
+                return Ok(true);
+            }
+            _ => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+    Ok(false)
+}
+
 /// [`focus_element`] on a snapshot-cached element identity.
-pub fn focus_element_ref(object_ref: &ObjectRef) -> Result<bool> {
+pub fn focus_element_ref(req: crate::input::Request<'_>, object_ref: &ObjectRef) -> Result<bool> {
     bounded_for(
         REF_ACTION_BUDGET,
         async {
             let conn = shared_connection().await?;
             let (acc, _) = live_accessible(conn, object_ref).await?;
-            let proxies = acc
-                .proxies()
-                .await
-                .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
-            let component = proxies
-                .component()
-                .await
-                .map_err(|e| anyhow!("Component interface unavailable: {e}"))?;
-            let accepted = match call(component.grab_focus()).await {
-                Some(Ok(focused)) => focused,
-                Some(Err(e)) => return Err(anyhow!("Component.GrabFocus failed: {e}")),
-                None => return Err(anyhow!("Component.GrabFocus timed out")),
-            };
-            if !accepted {
-                return Ok(false);
-            }
-            let settle_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-            while tokio::time::Instant::now() < settle_deadline {
-                match tokio::time::timeout(Duration::from_millis(100), acc.get_state()).await {
-                    Ok(Ok(state)) if state.contains(State::Focused) => {
-                        note_focus_event(&object_ref.bus, &object_ref.path, true);
-                        return Ok(true);
-                    }
-                    _ => tokio::time::sleep(Duration::from_millis(20)).await,
-                }
-            }
-            Ok(false)
+            grab_focus(req, &acc).await
         },
         || Err(anyhow!("focus_element (cached element) timed out")),
     )
 }
 
-/// [`type_into_editable_at`] on a snapshot-cached element identity.
-pub fn type_into_editable_ref(object_ref: &ObjectRef, text: &str) -> Result<()> {
-    type_into_editable_ref_target(object_ref, text).map(drop)
-}
-
-/// Like [`type_into_editable_ref`], returning the exact accessible written and
+/// Write `text` into `object_ref`, returning the exact accessible written and
 /// its pre-write snapshot so callers can verify read-back.
 pub(crate) fn type_into_editable_ref_target(
+    req: crate::input::Request<'_>,
     object_ref: &ObjectRef,
     text: &str,
 ) -> Result<WrittenEditable> {
@@ -7836,7 +7908,9 @@ pub(crate) fn type_into_editable_ref_target(
                 text,
             )
             .await;
-            if write_into_editable_acc(&acc, ifaces.contains(Interface::Component), text).await? {
+            if write_into_editable_acc(req, &acc, ifaces.contains(Interface::Component), text)
+                .await?
+            {
                 Ok(WrittenEditable {
                     object_ref: object_ref.clone(),
                     before,
@@ -7854,6 +7928,7 @@ pub(crate) fn type_into_editable_ref_target(
 /// usable focus record, not editable, or write rejected. A write that may have
 /// landed is an error, so the caller does not write another field.
 async fn write_into_focused_editable(
+    req: crate::input::Request<'_>,
     conn: &AccessibilityConnection,
     pid: u32,
     text: &str,
@@ -7897,7 +7972,7 @@ async fn write_into_focused_editable(
     } else {
         ReadbackValue::Unavailable
     };
-    match write_into_editable_acc(&acc, ifaces.contains(Interface::Component), text).await {
+    match write_into_editable_acc(req, &acc, ifaces.contains(Interface::Component), text).await {
         Ok(true) => Ok(Some(WrittenEditable {
             object_ref: oref,
             before,
@@ -8088,6 +8163,7 @@ impl PartialEq for RawObjectRef {
 /// over a passive label. `xid` (when non-zero and resolvable) restricts the
 /// descent to that window's frame. `Ok(None)` = nothing actionable there.
 pub fn perform_action_at_point_in(
+    req: crate::input::Request<'_>,
     pid: u32,
     xid: u64,
     win_x: i32,
@@ -8147,7 +8223,7 @@ pub fn perform_action_at_point_in(
                     // cover the point (or cannot hit-test). Try the next one.
                     continue;
                 }
-                return actuate_chain(&chain, hit_x, hit_y, skip_focus_roles).await;
+                return actuate_chain(req, &chain, hit_x, hit_y, skip_focus_roles).await;
             }
             Ok(None)
         },
@@ -8287,6 +8363,7 @@ mod at_point_coords_tests {
 /// click selects a file in a file manager; when that is not possible either,
 /// `Ok(None)` leaves the point to the caller's real pointer press.
 async fn actuate_chain(
+    req: crate::input::Request<'_>,
     chain: &[HitNode<'_>],
     win_x: i32,
     win_y: i32,
@@ -8408,8 +8485,8 @@ async fn actuate_chain(
             name,
             node.oref.path.clone(),
         );
-        let before = cua_driver_core::desktop_state::desktop().snapshot();
-        match do_action(&ap, chosen as i32).await? {
+        let before = before_action();
+        match do_action(req, &ap, chosen as i32).await? {
             Some(true) => {
                 after_action(before).await;
                 return Ok(Some(hit));
@@ -8450,7 +8527,7 @@ async fn actuate_chain(
         };
         // As above: only a declined action fired nothing. An unanswered one
         // was dispatched, and a later tier would send it again.
-        if do_action(&ap, chosen as i32).await? != Some(false) {
+        if do_action(req, &ap, chosen as i32).await? != Some(false) {
             return Ok(Some(AtPointHit::fired(
                 actions.get(chosen).cloned().unwrap_or_default(),
                 role,
@@ -9138,7 +9215,7 @@ pub fn scroll_element(
 /// after the acknowledgement can therefore split one string between the old
 /// and new controls. Wait for the target's Focused state to become observable;
 /// an acknowledgement without read-back is not sufficient for global input.
-pub fn focus_element(pid: u32, idx: usize) -> Result<bool> {
+pub fn focus_element(req: crate::input::Request<'_>, pid: u32, idx: usize) -> Result<bool> {
     bounded_for(
         INDEX_RESOLVE_BUDGET,
         async {
@@ -9151,42 +9228,7 @@ pub fn focus_element(pid: u32, idx: usize) -> Result<bool> {
                 .filter(|v| is_indexable(v))
                 .nth(idx)
                 .ok_or_else(|| anyhow!("element {idx} not found (total: {})", visited.len()))?;
-            let proxies = target
-                .acc
-                .proxies()
-                .await
-                .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
-            let component = proxies
-                .component()
-                .await
-                .map_err(|e| anyhow!("Component interface unavailable: {e}"))?;
-            let accepted = match call(component.grab_focus()).await {
-                Some(Ok(focused)) => focused,
-                Some(Err(e)) => {
-                    return Err(anyhow!("Component.GrabFocus failed for element {idx}: {e}"))
-                }
-                None => return Err(anyhow!("Component.GrabFocus timed out for element {idx}")),
-            };
-            if !accepted {
-                return Ok(false);
-            }
-
-            let settle_deadline =
-                tokio::time::Instant::now() + std::time::Duration::from_millis(500);
-            while tokio::time::Instant::now() < settle_deadline {
-                match tokio::time::timeout(
-                    std::time::Duration::from_millis(100),
-                    target.acc.get_state(),
-                )
-                .await
-                {
-                    Ok(Ok(state)) if state.contains(State::Focused) => return Ok(true),
-                    _ => {
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    }
-                }
-            }
-            Ok(false)
+            grab_focus(req, &target.acc).await
         },
         || Err(anyhow!("focus_element timed out for pid {pid}")),
     )
@@ -9210,6 +9252,7 @@ pub fn focus_element(pid: u32, idx: usize) -> Result<bool> {
 /// when an element was actuated, `Ok(None)` when no actionable element covers the
 /// point (the caller then falls back to the synthetic X11 path).
 pub fn perform_action_at_point(
+    req: crate::input::Request<'_>,
     pid: u32,
     win_x: i32,
     win_y: i32,
@@ -9300,7 +9343,7 @@ pub fn perform_action_at_point(
                 .action()
                 .await
                 .map_err(|e| anyhow!("Action unavailable: {e}"))?;
-            match do_action(&ap, chosen as i32).await? {
+            match do_action(req, &ap, chosen as i32).await? {
                 Some(true) => {}
                 Some(false) => {
                     dlog!("doAction declined at point; falling through to the pointer route");
@@ -9344,6 +9387,7 @@ pub fn perform_action_at_point(
 /// A `doAction` that fails after it was sent is [`InputMayHaveLanded`]: the
 /// caller must not click again by another route.
 pub fn perform_action_at_screen_point(
+    req: crate::input::Request<'_>,
     pid: u32,
     xid: u64,
     screen_x: i32,
@@ -9397,7 +9441,7 @@ pub fn perform_action_at_screen_point(
                 .action()
                 .await
                 .map_err(|e| anyhow!("Action unavailable: {e}"))?;
-            match do_action(&ap, chosen as i32).await? {
+            match do_action(req, &ap, chosen as i32).await? {
                 Some(true) => {}
                 // Declined by the toolkit (a closed VCL menu): no accessible
                 // hit, so the caller falls through to the real pointer press.
@@ -11016,37 +11060,23 @@ fn authoritative_wayland_origin(pid: u32, xid: u64, title: Option<&str>) -> Opti
     if !crate::wayland::is_wayland() {
         return None;
     }
-    crate::wayland::inject_accessibility_offset(pid)
-        .or_else(|| crate::wayland::sway_ipc::window_origin_for_pid(pid))
-        .or_else(|| crate::wayland::umbriel_ipc::window_origin_for_pid(pid))
+    use crate::wayland::{shell_helper, window_tree};
+    if let Some(origin) = crate::wayland::inject_accessibility_offset(pid) {
+        return Some(origin);
+    }
+    let tree = window_tree::snapshot();
+    let windows = tree.as_deref().unwrap_or_default();
+    window_tree::by_pid(windows, pid)
+        .or_else(|| windows.iter().find(|w| xid != 0 && w.id == xid))
+        .map(|w| (w.x, w.y))
         .or_else(|| {
-            (xid != 0)
-                .then(|| crate::wayland::sway_ipc::window_for_id(xid))
+            (xid != 0 && tree.is_some())
+                .then(|| crate::wayland::window_geometry(xid))
                 .flatten()
-                .map(|window| (window.x, window.y))
+                .map(|(x, y, _, _)| (x, y))
         })
-        .or_else(|| {
-            (xid != 0)
-                .then(|| crate::wayland::umbriel_ipc::window_for_id(xid))
-                .flatten()
-                .map(|window| (window.x, window.y))
-        })
-        .or_else(|| {
-            (xid != 0)
-                .then(|| {
-                    crate::wayland::sway_ipc::list_windows()
-                        .map(|_| ())
-                        .or_else(|| crate::wayland::umbriel_ipc::list_windows().map(|_| ()))
-                        .and_then(|()| {
-                            crate::wayland::window_geometry(xid)
-                                .map(|(window_x, window_y, _, _)| (window_x, window_y))
-                        })
-                })
-                .flatten()
-        })
-        .or_else(|| crate::wayland::shell_helper::window_origin(pid, xid))
-        .or_else(|| title.and_then(crate::wayland::sway_ipc::window_origin_for_title))
-        .or_else(|| title.and_then(crate::wayland::umbriel_ipc::window_origin_for_title))
+        .or_else(|| shell_helper::window_origin(pid, xid))
+        .or_else(|| window_tree::by_title(windows, title?).map(|w| (w.x, w.y)))
 }
 
 fn prefer_authoritative_wayland_origin(
@@ -11142,10 +11172,13 @@ async fn web_document_origin_for_visited(
     if !crate::wayland::is_wayland() {
         return None;
     }
-    let sway_window = crate::wayland::sway_ipc::window_for_pid(pid);
-    let compositor = sway_window
-        .as_ref()
-        .map(|window| (window.content_x, window.content_y));
+    use crate::wayland::window_tree::{by_pid, Surface};
+    let tree = crate::wayland::sway_ipc::list_windows();
+    let sway_window = tree.as_deref().and_then(|windows| by_pid(windows, pid));
+    let compositor = sway_window.and_then(|window| match window.surface {
+        Surface::Sway { content } => Some(content),
+        _ => None,
+    });
     let document_is_separate = visited.iter().any(|node| {
         scoped_frame.is_none_or(|scope| node.frame_ordinal == scope) && node.on_web_process_bus
     });
@@ -11180,7 +11213,7 @@ async fn web_document_origin_for_visited(
                         dlog!(
                             "Wayland web document extents: target={xid:#x} pid={pid} document=({x},{y},{width},{height}) hyprland={hyprland_window:?}"
                         );
-                        let inferred_top = match (compositor, sway_window.as_ref()) {
+                        let inferred_top = match (compositor, sway_window) {
                             (Some((_, 0)), Some(window))
                                 if width > 0
                                     && height > 0
@@ -11750,17 +11783,6 @@ impl WindowElement {
     }
 }
 
-/// What [`require_window_element`] established for an element.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WindowProof {
-    /// A fresh walk scoped to the window found the element there. The action
-    /// must act on that element and never re-resolve an index.
-    Proven,
-    /// The session keeps its own route (X11, Hyprland, compositors without a
-    /// GNOME Shell other than KWin); no proof was needed.
-    NotRequired,
-}
-
 /// Membership of an element found at `element_frame` (`None` when the fresh
 /// walk no longer has it) in a window-bound walk.
 pub(crate) fn window_element_membership(
@@ -11774,27 +11796,20 @@ pub(crate) fn window_element_membership(
     window_bound_element(frame, scoped_frame, scope_proven)
 }
 
-pub(super) fn kwin_window_proof(
-    element_frame: Option<usize>,
-    scoped_frame: Option<usize>,
-) -> Result<WindowProof> {
-    window_element_membership(element_frame, scoped_frame, || scoped_frame.is_some())?;
-    Ok(WindowProof::Proven)
-}
-
-/// KWin walks put the requested frame first. A stale identity must never be
-/// resolved by index in a differently ordered application-wide walk.
-pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Result<WindowProof> {
+/// Check live membership and report whether this walk was scoped to a
+/// window. A scoped walk orders the requested frame first, so its indices
+/// can never be retried in an application-wide walk.
+pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Result<bool> {
     let exact = requires_frame_identity(xid);
     let shell_windows = if exact {
         None
     } else {
         if xid == 0 || !crate::wayland::is_wayland() || crate::wayland::hyprland::is_session() {
-            return Ok(WindowProof::NotRequired);
+            return Ok(false);
         }
         let windows = crate::wayland::shell_helper::trusted_window_ids_for_pid(pid);
         if windows.is_none() && !crate::wayland::shell_helper::gnome_shell_session() {
-            return Ok(WindowProof::NotRequired);
+            return Ok(false);
         }
         windows
     };
@@ -11810,13 +11825,14 @@ pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Res
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
             let element_frame = element.find(&visited).map(|v| v.frame_ordinal);
-            if exact {
-                return kwin_window_proof(element_frame, scoped_frame);
-            }
             window_element_membership(element_frame, scoped_frame, || {
-                gnome_window_scope_proven(xid, scoped_frame, false, || true, || shell_windows)
-            })
-            .map(|()| WindowProof::Proven)
+                if exact {
+                    scoped_frame.is_some()
+                } else {
+                    gnome_window_scope_proven(xid, scoped_frame, false, || true, || shell_windows)
+                }
+            })?;
+            Ok(true)
         },
         || {
             Err(WindowMembershipUnproven(
@@ -11858,12 +11874,17 @@ async fn element_bounds_for_visited(
 /// the indexed elements, keyed by the display row's ordinal.
 type DisplayBounds = Vec<(usize, i32, i32, u32, u32)>;
 
-/// What KWin attests about where a window is.
+/// What KWin attests about where a window is. With a `scale`, the client reports
+/// all its extents that many times too large.
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum KwinOrigin {
-    /// Where a native Wayland window's surface starts.
-    NativeSurface((i32, i32)),
-    /// That an XWayland client's own screen coordinates are right.
-    XWaylandClient,
+    /// Where the surface starts that the client's Window extents are in.
+    Surface {
+        origin: (i32, i32),
+        scale: Option<f64>,
+    },
+    /// That the client's own Screen extents are right.
+    Screen { scale: Option<f64> },
 }
 
 /// The scoped window's [`KwinOrigin`]. `None` when KWin capture is disabled or
@@ -11909,11 +11930,19 @@ async fn kwin_origin(
         };
         let placement = || kwin_capture::placement(xid);
         if gate.native_wayland {
-            resolve_kwin_native_surface(&windows, pid, xid, frame, placement, gate)
-                .map(KwinOrigin::NativeSurface)
+            resolve_kwin_native_surface(&windows, pid, xid, frame, placement, gate).map(|origin| {
+                KwinOrigin::Surface {
+                    origin,
+                    scale: None,
+                }
+            })
         } else {
-            kwin_attests_xwayland_frame(&windows, pid, xid, frame, placement, gate)
-                .then_some(KwinOrigin::XWaylandClient)
+            let display_scale = || {
+                crate::wayland::logical_layout::largest_scale()
+                    .ok()
+                    .flatten()
+            };
+            resolve_kwin_xwayland_client(&windows, pid, xid, frame, placement, display_scale, gate)
         }
     })
     .await
@@ -11955,11 +11984,12 @@ async fn element_and_display_bounds(
         bounded_blocking(move || window_to_screen_offset(pid, xid, window_title_owned.as_deref()))
             .await
             .flatten();
-    let (kwin_surface, xwayland_client) = match kwin_origin(visited, pid, xid, scoped_frame).await {
-        Some(KwinOrigin::NativeSurface(origin)) => (Some(origin), false),
-        Some(KwinOrigin::XWaylandClient) => (None, true),
-        None => (None, false),
-    };
+    let (kwin_surface, screen_client, client_scale) =
+        match kwin_origin(visited, pid, xid, scoped_frame).await {
+            Some(KwinOrigin::Surface { origin, scale }) => (Some(origin), false, scale),
+            Some(KwinOrigin::Screen { scale }) => (None, true, scale),
+            None => (None, false, None),
+        };
     let offset = kwin_surface.or(offset);
     if crate::wayland::is_wayland()
         && (crate::wayland::hyprland::is_session() || crate::wayland::niri::is_session())
@@ -12051,6 +12081,10 @@ async fn element_and_display_bounds(
     } else {
         None
     };
+    let window_frame_extents = match client_scale {
+        Some(scale) => window_frame_extents.and_then(|extents| unscale_extents(extents, scale)),
+        None => window_frame_extents,
+    };
     let window_frame_origin = window_frame_extents.map(|(x, y, _, _)| (x, y));
     // GTK4 on X11 without `_GTK_FRAME_EXTENTS` (for example under Openbox, which
     // does not advertise that hint) stays on `CoordType::Screen` even though
@@ -12110,7 +12144,10 @@ async fn element_and_display_bounds(
     // descendants only. Electron commonly contributes zero for both; WebKitGTK
     // under Sway needs the sum.
     let web_document_origin = if offset.is_some() {
-        web_document_origin_for_visited(visited, pid, xid, scoped_frame).await
+        let origin = web_document_origin_for_visited(visited, pid, xid, scoped_frame).await;
+        let scale = client_scale.unwrap_or(1.0);
+        let logical = |value: i32| (f64::from(value) / scale).round() as i32;
+        origin.map(|(x, y)| (logical(x), logical(y)))
     } else {
         None
     };
@@ -12151,13 +12188,13 @@ async fn element_and_display_bounds(
             .unwrap_or(false);
     // Under a scale, Chromium's Window extents for a page on X11 are its physical
     // screen position less the frame's logical one. Its Screen extents are sound.
-    let web_coord = if xwayland_client {
+    let web_coord = if screen_client {
         CoordType::Screen
     } else {
         coord
     };
-    let attested = kwin_surface.is_some() || xwayland_client;
-    let web_scale = if attested {
+    let attested = kwin_surface.is_some() || screen_client;
+    let web_scale = if attested && client_scale.is_none() {
         within_half_budget(web_content_scale_for_visited(
             visited,
             xid,
@@ -12175,8 +12212,8 @@ async fn element_and_display_bounds(
     })
     .map(|(idx, node)| async move {
         let in_web_content = node.in_web_doc || is_web_document_role(&node.role);
-        let scale = web_scale.filter(|_| in_web_content);
-        let on_screen = in_web_content && xwayland_client;
+        let scale = client_scale.or(web_scale.filter(|_| in_web_content));
+        let on_screen = screen_client && (in_web_content || client_scale.is_some());
         let proxies = call(node.acc.proxies()).await?.ok()?;
         let comp = call(proxies.component()).await?.ok()?;
         // A trustworthy Screen answer wins over the Window reconstruction
@@ -12865,11 +12902,11 @@ mod coord_tests {
     use super::{
         activation_index, atspi_state_flags, before_snapshot_deadline, bounded_blocking,
         combine_wayland_content_offsets, counts_as_showing, descend_into_children, display_row,
-        hyprland_document_top_inset, indexed_row_attrs, indexed_row_body, indexed_row_line,
-        is_activation_action, is_anonymous_wrapper, is_indexable_capabilities, listing_state,
-        project_screen_extents, rebase_renderer_window_offset, scoped_component_nodes,
-        screen_extent_rebase, select_click_target, select_web_document, wayland_window_origin,
-        ApplicationSelection, ParentChain,
+        hyprland_document_top_inset, indexed_row_line, is_activation_action, is_anonymous_wrapper,
+        is_indexable_capabilities, listing_state, project_screen_extents,
+        rebase_renderer_window_offset, scoped_component_nodes, screen_extent_rebase,
+        select_click_target, select_web_document, wayland_window_origin, ApplicationSelection,
+        Node, ParentChain,
     };
     use atspi::{State, StateSet};
     use std::time::Duration;
@@ -13108,13 +13145,24 @@ mod coord_tests {
 
     #[test]
     fn a_disabled_control_row_says_so() {
+        let row = |enabled, actions: &[String]| {
+            indexed_row_line(
+                Node {
+                    index: Some(1),
+                    role: "button",
+                    enabled,
+                    actions,
+                    ..Default::default()
+                },
+                "Save",
+                None,
+                None,
+            )
+        };
         let click = vec!["click".to_owned()];
-        assert_eq!(
-            indexed_row_attrs(Some(false), &click),
-            "enabled=false actions=[click]"
-        );
-        assert_eq!(indexed_row_attrs(Some(true), &click), "actions=[click]");
-        assert_eq!(indexed_row_attrs(None, &[]), "actions=[]");
+        assert!(row(Some(false), &click).ends_with("[enabled=false actions=[click]]"));
+        assert!(row(Some(true), &click).ends_with("[actions=[click]]"));
+        assert!(row(None, &[]).ends_with("[actions=[]]"));
     }
 
     #[test]
@@ -13122,7 +13170,18 @@ mod coord_tests {
         use cua_driver_contract::CheckedState;
 
         let row = |checked, expanded| {
-            indexed_row_body("check box", "Save", "", None, checked, expanded, None, &[])
+            indexed_row_line(
+                Node {
+                    index: Some(1),
+                    role: "check box",
+                    checked,
+                    expanded,
+                    ..Default::default()
+                },
+                "Save",
+                None,
+                None,
+            )
         };
         assert!(row(Some(CheckedState::Checked), None).contains(" checked=true [actions="));
         assert!(row(Some(CheckedState::Unchecked), None).contains(" checked=false [actions="));
@@ -13214,17 +13273,19 @@ mod coord_tests {
     #[test]
     fn a_query_walk_counts_the_rendered_row() {
         let click = vec!["click".to_owned()];
-        let body = indexed_row_body(
-            "menu",
+        let row = indexed_row_line(
+            Node {
+                index: Some(4),
+                role: "menu",
+                description: Some("Apply the changes"),
+                enabled: Some(true),
+                actions: &click,
+                ..Default::default()
+            },
             "File",
-            "Apply the changes",
+            Some(7),
             None,
-            None,
-            None,
-            Some(true),
-            &click,
         );
-        let row = indexed_row_line(4, &body, Some(7), None);
         assert_eq!(
             row,
             "- [4] menu \"File\" (description \"Apply the changes\") [actions=[click]] \

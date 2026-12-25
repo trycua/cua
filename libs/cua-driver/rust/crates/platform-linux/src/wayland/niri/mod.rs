@@ -35,9 +35,11 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use super::compositor_peer::{peer_pid, wayland_connection_with_timeout};
+use super::compositor_peer::peer_pid;
 use crate::interaction::{self, settled};
 
+use super::frame::{valid_dimensions, DesktopFrame, DesktopSnapshot, FrameOutput};
+use crate::routes::Backend;
 mod capture;
 mod focus;
 mod gate;
@@ -100,20 +102,21 @@ pub fn pointer_space() -> Result<(i32, i32, u32, u32)> {
 
 /// The desktop frame (the single output's logical rectangle) and the pointer
 /// layout, from one snapshot.
-pub fn desktop_snapshot() -> Result<super::hyprland::DesktopSnapshot> {
+pub fn desktop_snapshot() -> Result<DesktopSnapshot> {
     desktop_snapshot_in(&ipc().scene()?)
 }
 
-fn desktop_snapshot_in(scene: &Scene) -> Result<super::hyprland::DesktopSnapshot> {
-    Ok(super::hyprland::DesktopSnapshot {
+fn desktop_snapshot_in(scene: &Scene) -> Result<DesktopSnapshot> {
+    Ok(DesktopSnapshot {
         frame: screen_frame_in(scene)?,
         pointer: Some(scene.pointer_space()?),
     })
 }
 
-fn frame_output(output: &IpcOutput, logical: &IpcLogical) -> super::hyprland::FrameOutput {
-    super::hyprland::FrameOutput {
+fn frame_output(output: &IpcOutput, logical: &IpcLogical) -> FrameOutput {
+    FrameOutput {
         name: output.name.clone(),
+        scale: logical.scale,
         x: logical.x,
         y: logical.y,
         width: logical.width,
@@ -125,81 +128,19 @@ fn frame_output(output: &IpcOutput, logical: &IpcLogical) -> super::hyprland::Fr
 /// largest scale, as Hyprland reports its frame. Desktop scope uses this
 /// frame: the capture composes every output and a point must land on one of
 /// them, not in a gap.
-fn screen_frame_in(scene: &Scene) -> Result<super::hyprland::DesktopFrame> {
-    let mut outputs = Vec::new();
-    let mut scale: f64 = 0.0;
-    for (output, logical) in scene.laid_out() {
-        let logical = logical.checked()?;
-        scale = scale.max(logical.scale);
-        outputs.push(frame_output(output, logical));
-    }
-    let rects: Vec<Rect> = outputs
-        .iter()
-        .map(|output| Rect {
-            x: output.x,
-            y: output.y,
-            width: output.width,
-            height: output.height,
-        })
-        .collect();
-    let (x, y, width, height) = bounding_box(&rects).context("niri has no enabled output")?;
-    // The desktop capture allocates the whole bounding box, gaps included.
-    if !valid_dimensions(width, height) {
-        bail!(
-            "niri's outputs span {width}x{height} logical pixels, too large for one desktop frame"
-        );
-    }
-    Ok(super::hyprland::DesktopFrame {
-        x,
-        y,
-        width,
-        height,
-        scale,
-        outputs,
-    })
+fn screen_frame_in(scene: &Scene) -> Result<DesktopFrame> {
+    let outputs = scene
+        .laid_out()
+        .into_iter()
+        .map(|(output, logical)| Ok(frame_output(output, logical.checked()?)))
+        .collect::<Result<Vec<_>>>()?;
+    Backend::Niri.desktop_frame(outputs)
 }
 
-/// Compose every output's capture into the bounding-box desktop frame niri
-/// reports. Reuse the Hyprland composer: the frame layout and scale rules are
-/// the same.
-pub fn compose_desktop_capture(frame: &super::hyprland::DesktopFrame) -> Result<Vec<u8>> {
-    let canvas = super::hyprland::compose_frame(frame, |output| {
-        let png = super::niri_capture_output_png(&output.name)?;
-        Ok(image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.to_rgba8())
-    })?;
-    let mut encoded = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(canvas).write_to(&mut encoded, image::ImageFormat::Png)?;
-    Ok(encoded.into_inner())
+pub fn screen_report() -> Result<(DesktopFrame, serde_json::Value)> {
+    Ok(screen_frame_in(&ipc().scene()?)?.screen_report())
 }
 
-/// The output frame plus the monitor list `get_desktop_state` reports, in the
-/// shape the Hyprland adapter publishes.
-pub fn screen_report() -> Result<(super::hyprland::DesktopFrame, serde_json::Value)> {
-    let scene = ipc().scene()?;
-    let frame = screen_frame_in(&scene)?;
-    let monitors = frame
-        .outputs
-        .iter()
-        .map(|output| {
-            serde_json::json!({
-                "name": output.name,
-                "width": output.width,
-                "height": output.height,
-                "scale": scene.outputs[&output.name]
-                    .logical
-                    .as_ref()
-                    .map_or(frame.scale, |logical| logical.scale),
-                "powered": true,
-                "frame_x": output.x - frame.x,
-                "frame_y": output.y - frame.y,
-            })
-        })
-        .collect();
-    Ok((frame, serde_json::Value::Array(monitors)))
-}
-
-/// wl_output transform of every enabled output, by name, for orienting a
-/// capture of one of them.
 pub fn output_transforms() -> Result<HashMap<String, u32>> {
     ipc()
         .scene()?
@@ -216,15 +157,11 @@ pub fn health_note() -> Option<String> {
         if std::env::var_os("NIRI_SOCKET").is_none_or(|socket| socket.is_empty()) {
             return None;
         }
-        return Some(inactive_health(
-            probe(
-                RECOGNIZED.get().copied(),
-                crate::interaction::operation_deadline(QUERY_TIMEOUT),
-            )
-            .0,
-        ));
+        return Some(inactive_health(probe(interaction::operation_deadline(
+            QUERY_TIMEOUT,
+        ))));
     }
-    if let Err(reason) = recognised() {
+    if let Err(reason) = crate::wayland_display::WaylandCompositor::Niri.peer() {
         return Some(format!(
             "niri: {reason:#}; niri window ids, focus and geometry refuse."
         ));
@@ -236,13 +173,13 @@ pub fn health_note() -> Option<String> {
     ))
 }
 
-fn inactive_health(attestation: Attestation) -> String {
-    match attestation {
-        Attestation::Unrelated(reason) | Attestation::Refused(reason) => format!(
+fn inactive_health(result: Result<()>) -> String {
+    match result {
+        Err(reason) => format!(
             "niri: NIRI_SOCKET is not this session's compositor ({reason}); niri window ids, \
              focus and geometry are off."
         ),
-        Attestation::Attested(_) => "niri: NIRI_SOCKET is this session's niri, but this process \
+        Ok(()) => "niri: NIRI_SOCKET is this session's niri, but this process \
              does not use the niri adapter (inject mode or the native Wayland backend is off)."
             .to_owned(),
     }
@@ -386,13 +323,13 @@ mod tests {
         assert!(describe_health("26.04", Ok(2))
             .contains("window-coordinate input refuses because 2 outputs are enabled"));
         assert_eq!(
-            inactive_health(Attestation::Unrelated(
-                "NIRI_SOCKET is served by pid 1 but WAYLAND_DISPLAY by pid 2".into()
-            )),
+            inactive_health(Err(anyhow!(
+                "NIRI_SOCKET is served by pid 1 but WAYLAND_DISPLAY by pid 2"
+            ))),
             "niri: NIRI_SOCKET is not this session's compositor (NIRI_SOCKET is served by pid 1 \
              but WAYLAND_DISPLAY by pid 2); niri window ids, focus and geometry are off."
         );
-        assert!(inactive_health(Attestation::Attested(1)).starts_with(
+        assert!(inactive_health(Ok(())).starts_with(
             "niri: NIRI_SOCKET is this session's niri, but this process does not use"
         ));
     }

@@ -420,8 +420,7 @@ impl ExistingProfileGrants {
             return Err(refusal.clone());
         }
         if grant.generation != expected {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
+            return Err(BrowserRefusal::binding_stale(
                 "the browser attachment changed while reconnecting; re-run get_browser_state",
             ));
         }

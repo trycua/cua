@@ -7,10 +7,10 @@
 //!
 //! The MCP/tokio server runs on a **background thread** (spawned in
 //! `cua-driver/src/main.rs`).  AppKit MUST run on the **main thread**.
-//! The two sides communicate through a global lock-free channel:
+//! The two sides communicate through [`cursor_overlay::Overlay`]:
 //!
-//! - MCP tool calls → `send_command(OverlayCommand)` → `CMD_TX` (SyncSender)
-//! - main thread → `run_on_main_thread()` → drains `CMD_RX` every frame
+//! - MCP tool calls → `send_command(OverlayCommand)` → its queue
+//! - main thread → `run_on_main_thread()` → starts the loop that drains it
 //!
 //! The render loop uses a GCD background thread at ~60 fps.  Each tick it
 //! renders the animation state into a `tiny_skia::Pixmap`, converts to a
@@ -36,63 +36,24 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cua_driver_core::agent_cursor::{
-    overlay_unavailable_from_try_send, OverlayHostState, OverlayHostTracker,
-    OverlayUnavailableReason, DEFAULT_OVERLAY_STARTUP_TIMEOUT,
-};
+use cua_driver_core::agent_cursor::{OverlayHostState, OverlayUnavailableReason};
 use cursor_overlay::{
-    CursorConfig, CursorKey, KeyedOverlayCommand, MotionConfig, MsgOutcome, OverlayCommand,
-    OverlayMsg, RenderEntry, RenderStateCore, ScreenFrame, SurfaceGeometry, ZOrderEnforcer,
+    CursorConfig, CursorKey, Overlay, OverlayCommand, OverlayMsg, PinSlot, RenderEntry,
+    RenderStateCore, ScreenFrame, SurfaceGeometry, ZOrderEnforcer,
 };
 
-// ── Arrival-signal channels (one waiter slot per cursor key) ──────────────
-//
-// Each session's `animate_cursor_to` registers an arrival oneshot keyed by its
-// own cursor key. A new animation only supersedes the SAME key's prior waiter,
-// so concurrent sessions never cross-cancel each other's arrivals.
+pub(crate) use cursor_overlay::draws_cursor;
 
-static ARRIVAL_TX: Mutex<Option<HashMap<CursorKey, tokio::sync::oneshot::Sender<()>>>> =
-    Mutex::new(None);
+use crate::cursor::display_layout::DisplayLayout;
 
-fn arrival_fire(key: &CursorKey) {
-    if let Ok(mut guard) = ARRIVAL_TX.lock() {
-        if let Some(map) = guard.as_mut() {
-            if let Some(tx) = map.remove(key) {
-                let _ = tx.send(());
-            }
-        }
-    }
-}
-
-/// Drop a removed session's waiter; the dropped sender releases its await.
-fn arrival_cancel(key: &CursorKey) {
-    if let Ok(mut guard) = ARRIVAL_TX.lock() {
-        if let Some(map) = guard.as_mut() {
-            map.remove(key);
-        }
-    }
-}
-
-// ── Global overlay state ──────────────────────────────────────────────────
-
-static CMD_TX: OnceLock<std::sync::mpsc::SyncSender<OverlayMsg>> = OnceLock::new();
-// Single-consumer slot; receiver is moved into run_on_main_thread().
-static CMD_RX_CELL: Mutex<Option<std::sync::mpsc::Receiver<OverlayMsg>>> = Mutex::new(None);
-static RENDER: Mutex<Option<RenderMap>> = Mutex::new(None);
-static OVERLAY_WINDOW_IDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-static DISPLAY_LAYOUT: Mutex<Option<super::display_layout::DisplayLayout>> = Mutex::new(None);
-/// True while the render loop that fires arrival signals runs. Only
-/// [`run_on_main_thread`] (through `run_appkit`) starts it: a host that
-/// initializes the overlay but never hands it the main thread has no one to
-/// fire an arrival, so [`animate_cursor_to`] must not wait for one.
-static RENDER_LOOP_RUNNING: AtomicBool = AtomicBool::new(false);
-static OVERLAY_HOST: OverlayHostTracker = OverlayHostTracker::new();
-#[cfg(test)]
-const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) static OVERLAY: Overlay<RenderState, MacScreen> = Overlay::new();
+/// The overlay's own windows, main display first. They outlive a renderer
+/// that stopped.
+static WINDOW_IDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// Whether the overlay windows are ordered in, as `request << 2 | state`.
 /// The render loop requests a show under a new request id; the main queue
@@ -122,11 +83,6 @@ fn settle_show(request: Option<u64>, ordered: bool) {
     );
 }
 
-/// Set when another window was raised over the overlay's pin target, so the
-/// render loop re-orders the overlay above it even though the target did not
-/// change and no cursor is animating.
-static REPIN_REQUESTED: AtomicBool = AtomicBool::new(false);
-
 /// Re-order the overlay above its pinned window. Call after raising a window
 /// for input: the raise puts it over the normal-level overlay, and a resting
 /// cursor's parked render loop would otherwise leave it covered.
@@ -134,10 +90,7 @@ pub(crate) fn request_repin() {
     if !cua_driver_core::desktop_state::Dispatch::draw_cursor() {
         return;
     }
-    REPIN_REQUESTED.store(true, Ordering::Release);
-    if let Some(tx) = CMD_TX.get() {
-        let _ = tx.try_send(OverlayMsg::Wake);
-    }
+    OVERLAY.ask(&OVERLAY.repin);
 }
 
 /// Re-order the overlay when the active application actually changes.
@@ -210,76 +163,48 @@ pub(crate) static REPIN_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// Read and clear the pending repin request.
 #[cfg(test)]
 pub(crate) fn take_repin_request() -> bool {
-    REPIN_REQUESTED.swap(false, Ordering::AcqRel)
+    OVERLAY.repin.take()
 }
 
-/// Whether the render loop re-orders the overlay above `pinned` this frame.
-fn should_repin(
-    pinned: Option<u64>,
-    pin_changed: bool,
-    requested: bool,
-    repin_frames: u32,
-) -> bool {
-    pinned.is_some() && (pin_changed || requested || repin_frames >= 60)
-}
+/// How often an active render loop puts the overlay above its target again,
+/// in case something covered it unnoticed.
+const REPIN_PERIOD: Duration = Duration::from_secs(1);
 
 pub(crate) fn is_overlay_window(window_id: u32) -> bool {
-    window_id != 0 && OVERLAY_WINDOW_IDS.lock().unwrap().contains(&window_id)
+    window_id != 0 && WINDOW_IDS.lock().unwrap().contains(&window_id)
 }
 
 /// Main-display overlay, for the main-display capture exclusion filter.
 pub(crate) fn overlay_window_id() -> Option<u32> {
-    OVERLAY_WINDOW_IDS.lock().unwrap().first().copied()
+    WINDOW_IDS.lock().unwrap().first().copied()
 }
 
-/// Whether the last composed frame could hold visible pixels, and when that
-/// was last true. The layer update reaches WindowServer asynchronously, so a
-/// frame that just cleared is still treated as visible for a short grace.
-static OVERLAY_FRAME_PAINTS: AtomicBool = AtomicBool::new(false);
-static OVERLAY_LAST_PAINT: Mutex<Option<Instant>> = Mutex::new(None);
+/// The layer update reaches WindowServer asynchronously, so a frame that just
+/// cleared is still treated as visible this long.
 const OVERLAY_CLEAR_GRACE: Duration = Duration::from_millis(250);
 /// Cursor art and click effects fit within this many points of the anchor.
 const CURSOR_TILE_MARGIN: f64 = 64.0;
 /// The session badge's glow reaches this far past its pill.
 const BADGE_GLOW_PAD: f64 = cursor_overlay::session_badge_extents().above as f64;
 
-fn note_overlay_frame(paints: bool) {
-    OVERLAY_FRAME_PAINTS.store(paints, Ordering::Release);
-    if paints {
-        if let Ok(mut last) = OVERLAY_LAST_PAINT.lock() {
-            *last = Some(Instant::now());
-        }
-    }
-}
-
 /// Whether overlay pixels may be on screen right now: a cursor, its session
 /// pill, a fade, or a focus rect. Desktop captures only need to exclude the
 /// overlay window when this is true.
 pub(crate) fn overlay_may_show_pixels() -> bool {
-    if OVERLAY_FRAME_PAINTS.load(Ordering::Acquire) {
-        return true;
-    }
-    OVERLAY_LAST_PAINT
-        .lock()
-        .ok()
-        .and_then(|last| *last)
-        .is_some_and(|last| last.elapsed() < OVERLAY_CLEAR_GRACE)
+    OVERLAY
+        .read(|map| {
+            map.platform.paints
+                || map
+                    .platform
+                    .last_paint
+                    .is_some_and(|last| last.elapsed() < OVERLAY_CLEAR_GRACE)
+        })
+        // A stopped renderer leaves its last frame on screen.
+        .unwrap_or(true)
 }
 
-/// Negative coordinates are ordinary display positions, never hidden sentinels.
 fn contains(f: ScreenFrame, (x, y): (f64, f64)) -> bool {
     x >= f.x && x < f.x + f.width && y >= f.y && y < f.y + f.height
-}
-
-#[cfg(test)]
-fn paint_main_screen(pm: &mut tiny_skia::Pixmap, map: &RenderMap, origin: (f64, f64), scale: f32) {
-    paint_surface(
-        pm,
-        map.cursors.values(),
-        origin,
-        scale,
-        main_geometry(map).frame,
-    );
 }
 
 fn finite_position(pos: (f64, f64)) -> bool {
@@ -317,23 +242,6 @@ fn paint_surface<'a>(
             contains(frame, rs.core.pos),
         );
     }
-}
-
-/// The global region `[left, top, right, bottom]`, in whole points, that
-/// this frame paints: each drawn cursor's tile grown by its theme artwork
-/// bounds, motion effects, and laid-out session badge, clamped to the screen.
-/// `None` when nothing paints.
-#[cfg(test)]
-fn paint_bounds(map: &RenderMap) -> Option<[f64; 4]> {
-    cursor_paint_bounds(map.cursors.values(), main_geometry(map))
-}
-
-#[cfg(test)]
-fn main_geometry(map: &RenderMap) -> SurfaceGeometry {
-    SurfaceGeometry::new(
-        ScreenFrame::new(0.0, 0.0, map.platform.win_w, map.platform.win_h),
-        map.platform.backing_scale,
-    )
 }
 
 fn single_cursor_raw_bounds(rs: &RenderState, geometry: SurfaceGeometry) -> Option<[f64; 4]> {
@@ -435,12 +343,6 @@ struct PaintTile {
     pixmap: tiny_skia::Pixmap,
 }
 
-/// Paint only the region this frame covers.
-#[cfg(test)]
-fn paint_tile(map: &RenderMap) -> Option<PaintTile> {
-    paint_tile_for(map, main_geometry(map))
-}
-
 #[cfg(test)]
 fn paint_tile_for(map: &RenderMap, geometry: SurfaceGeometry) -> Option<PaintTile> {
     cursor_tile(map.cursors.values(), geometry)
@@ -484,28 +386,19 @@ fn cursor_tile<'a>(
     rasterize_tile(cursors, geometry, bounds)
 }
 
-/// Screen-global geometry kept beside the shared keyed render map
-/// ([`cursor_overlay::RenderMap`], which owns the per-session lifecycle:
-/// lazy creation, stable z-order, tombstones, revival, and the default guard).
-/// Written in `run_appkit`, then refitted by the render loop whenever the
-/// display geometry is supplied separately to each surface. These dimensions
-/// are retained for the full-frame reference renderer in tests.
-#[cfg_attr(not(test), allow(dead_code))]
-struct MacScreen {
-    win_w: f64,
-    win_h: f64,
-    /// `NSScreen.backingScaleFactor` of the screen the overlay window sits on.
-    /// 1.0 on a non-retina display, 2.0 on a typical retina Mac. Drives the
-    /// physical-pixel pixmap sizing + `paint_cursor` `backing_scale` so the
-    /// rendered cursor is crisp at native resolution instead of being
-    /// bilinear-upsampled by Core Animation from a logical-pixel buffer.
-    backing_scale: f64,
+/// What the overlay draws on, kept beside the cursors.
+#[derive(Default)]
+pub(crate) struct MacScreen {
+    /// The displays the current windows cover; none until AppKit is up.
+    layout: DisplayLayout,
+    /// Whether the last composed frame could hold visible pixels, and when
+    /// that was last true.
+    paints: bool,
+    last_paint: Option<Instant>,
 }
 
 type RenderMap = cursor_overlay::RenderMap<RenderState, MacScreen>;
 
-/// Drain one message into the shared map, releasing a removed session's
-/// arrival waiter. Returns the commanded key for z-order pinning.
 /// The cursor whose target the overlay is pinned to: the last one a command
 /// touched, or, once that session ends, the latest surviving cursor that is
 /// visible on one of `displays`.
@@ -540,7 +433,7 @@ fn cursor_paints_on_a_display(
     state: &RenderState,
     mut displays: impl Iterator<Item = SurfaceGeometry>,
 ) -> bool {
-    cursor_is_externally_visible(state)
+    state.core.is_shown()
         && displays
             .any(|geometry| tiles_have_pixels(&[cursor_tile(std::iter::once(state), geometry)]))
 }
@@ -556,375 +449,47 @@ fn showable_pin(
         .find(|(_, pin)| pin.is_none_or(&live))
 }
 
-fn apply_msg(map: &mut RenderMap, msg: OverlayMsg) -> (Option<CursorKey>, bool) {
-    let outcome = map.apply_msg(msg);
-    if let MsgOutcome::Removed { key, .. } = &outcome {
-        arrival_cancel(key);
-    }
-    (outcome.applied_key().cloned(), outcome.is_dirty())
-}
-
 /// Initialise global overlay state (call once, before run_on_main_thread).
 pub fn init(cfg: CursorConfig) {
-    static INITIALIZED: OnceLock<()> = OnceLock::new();
-    INITIALIZED.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel(4096);
-        CMD_TX
-            .set(tx)
-            .expect("cursor overlay sender is initialized exactly once");
-        *CMD_RX_CELL.lock().unwrap() = Some(rx);
-        *ARRIVAL_TX.lock().unwrap() = Some(HashMap::new());
-        let enabled = cfg.enabled;
-        *RENDER.lock().unwrap() = Some(RenderMap::new(
-            cfg,
-            MacScreen {
-                win_w: 0.0,
-                win_h: 0.0,
-                backing_scale: 1.0,
-            },
-        ));
+    let enabled = cfg.enabled;
+    if OVERLAY.init(cfg, MacScreen::default()) {
         if enabled {
-            OVERLAY_HOST.mark_starting();
+            OVERLAY.state.mark_starting();
         } else {
-            OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NotEnabledByHost);
+            OVERLAY
+                .state
+                .mark_unavailable(OverlayUnavailableReason::NotEnabledByHost);
         }
-    });
-    cua_driver_core::cursor_events::install_cursor_event_sink(std::sync::Arc::new(
-        |event: cua_driver_core::cursor_events::CursorEvent| {
-            use cua_driver_core::cursor_events::{CursorEvent, CursorEventPhase};
-            let (session, cmd) = match event {
-                CursorEvent::SetSessionLabel { session, label } => {
-                    (session, OverlayCommand::SetSessionLabel(label))
-                }
-                CursorEvent::Action {
-                    session,
-                    phase: CursorEventPhase::Begin,
-                    semantics,
-                } => (
-                    session,
-                    OverlayCommand::BeginAction {
-                        action: semantics.action,
-                        delivery: semantics.delivery,
-                        target: semantics.target,
-                    },
-                ),
-                CursorEvent::Action {
-                    session,
-                    phase: CursorEventPhase::End,
-                    semantics,
-                } => (session, OverlayCommand::EndAction(semantics.action)),
-                CursorEvent::SelectTheme { session, selection } => (
-                    session,
-                    OverlayCommand::SetTheme {
-                        theme_id: selection.theme_id,
-                        reduced_motion: selection.reduced_motion,
-                    },
-                ),
-                CursorEvent::KeyCombo { session, keys } => {
-                    (session, OverlayCommand::ShowKeyCombo(keys))
-                }
-                CursorEvent::SelectMotion { session, motion } => {
-                    (session, OverlayCommand::ApplyMotion(motion))
-                }
-                CursorEvent::SetSessionLabelVisible { session, visible } => {
-                    (session, OverlayCommand::SetSessionLabelVisible(visible))
-                }
-            };
-            send_command(session, cmd);
-        },
-    ));
-}
-
-/// Whether commands for `key` reach the renderer: not the empty no-cursor
-/// key (direct platform calls that bypass lifecycle dispatch), and not a
-/// human-origin session, whose client draws the human's own cursor (see
-/// `cua_driver_core::agent_cursor`).
-pub(crate) fn draws_cursor(key: &str) -> bool {
-    !key.is_empty() && !cua_driver_core::agent_cursor::overlay_suppressed(key)
+    }
+    cursor_overlay::install_event_sink(send_command);
 }
 
 /// Send a keyed command from any thread (MCP tool, etc.).  Non-blocking; drops
 /// if the channel is full (old commands are less important than new ones).
 pub fn send_command(key: CursorKey, cmd: OverlayCommand) {
-    if !draws_cursor(&key) {
-        return;
-    }
-    if let Some(tx) = CMD_TX.get() {
-        let _ = tx.try_send(OverlayMsg::Cmd(KeyedOverlayCommand { key, cmd }));
-    }
+    OVERLAY.send(key, cmd);
 }
 
-/// Wait for any in-flight AppKit overlay startup to settle and verify that the
-/// render loop is live.
-pub async fn ensure_ready() -> Result<(), OverlayUnavailableReason> {
-    OVERLAY_HOST
-        .wait_ready_async(DEFAULT_OVERLAY_STARTUP_TIMEOUT)
-        .await?;
-    if !render_loop_running() {
-        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::RendererStopped);
-        return Err(OverlayUnavailableReason::RendererStopped);
-    }
-    Ok(())
-}
-
-/// Enable or disable `key`'s cursor only when the live render loop accepts the
-/// command.
-pub async fn set_enabled(key: CursorKey, enabled: bool) -> Result<(), OverlayUnavailableReason> {
-    if key.is_empty() {
-        return Err(OverlayUnavailableReason::NotEnabledByHost);
-    }
-    if cua_driver_core::agent_cursor::overlay_suppressed(&key) {
-        return Err(OverlayUnavailableReason::SuppressedForSession);
-    }
-    ensure_ready().await?;
-    let result = set_enabled_with(CMD_TX.get(), &RENDER, key, enabled);
-    if result == Err(OverlayUnavailableReason::RendererStopped) {
-        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::RendererStopped);
-    }
-    result
-}
-
-fn set_enabled_with(
-    sender: Option<&std::sync::mpsc::SyncSender<OverlayMsg>>,
-    render: &Mutex<Option<RenderMap>>,
-    key: CursorKey,
-    enabled: bool,
-) -> Result<(), OverlayUnavailableReason> {
-    let Some(tx) = sender else {
-        return Err(OverlayUnavailableReason::NotEnabledByHost);
-    };
-    let mut guard = render.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = guard.as_mut() else {
-        return Err(OverlayUnavailableReason::RendererStopped);
-    };
-    overlay_unavailable_from_try_send(tx.try_send(OverlayMsg::Cmd(KeyedOverlayCommand {
-        key: key.clone(),
-        cmd: OverlayCommand::SetEnabled(enabled),
-    })))?;
-    let _ = map.apply_command(key, OverlayCommand::SetEnabled(enabled));
-    Ok(())
-}
-
-/// Convenience for callsites not yet threaded with a session key: drives the
-/// seeded `"default"` cursor (the anonymous / one-shot identity).
-pub fn send_command_default(cmd: OverlayCommand) {
-    send_command("default".to_owned(), cmd);
-}
-
-/// Truthful render acknowledgement for lifecycle inspection. This never falls
-/// back to the seeded default cursor: an absent, off-screen, disabled, or
-/// idle-faded session cursor is not reported as visible.
-pub fn is_visible_for_session(key: &str) -> bool {
-    RENDER
-        .lock()
-        .ok()
-        .and_then(|guard| {
-            guard
-                .as_ref()
-                .and_then(|map| map.cursors.get(key))
-                .map(cursor_is_externally_visible)
-        })
-        .unwrap_or(false)
-}
-
-/// Remove a session's owned cursor from the render collection (fired from the
-/// `session_end` hook). The `"default"` key is guarded against removal on the
-/// render side, so this is a no-op for it; removing an absent key (anonymous
-/// session that never created a cursor) is a harmless no-op.
+/// Remove an ended session's cursor.
 pub fn remove_cursor(key: CursorKey) {
-    if key.is_empty() {
-        return;
-    }
-    if let Some(tx) = CMD_TX.get() {
-        let _ = tx.try_send(OverlayMsg::Remove(key));
-    }
+    OVERLAY.post(OverlayMsg::Remove(key));
 }
 
-/// Clear the render-side tombstone after a successful explicit session
-/// revival. Cursor recreation remains lazy until the next render command.
+/// Let an explicitly revived session draw a cursor again.
 pub fn revive_cursor(key: CursorKey) {
-    if key.is_empty() {
-        return;
-    }
-    if let Some(tx) = CMD_TX.get() {
-        let _ = tx.try_send(OverlayMsg::Revive(key));
-    }
+    OVERLAY.post(OverlayMsg::Revive(key));
 }
 
-/// Snapshot motion for partial changes through `set_agent_cursor`.
-/// Read the motion of the cursor `key`, falling back to the
-/// `"default"` cursor's motion when that key has no own entry yet (e.g. a
-/// session whose first motion call precedes any move/enable).
-pub fn current_motion(key: &str) -> MotionConfig {
-    let guard = RENDER.lock().unwrap();
-    let Some(map) = guard.as_ref() else {
-        return MotionConfig::default();
+/// Glide `key`'s cursor to `(x, y)` without holding up the calling action.
+/// `target` is the frame of the element it moves to, if known.
+pub fn animate_cursor_to(key: CursorKey, x: f64, y: f64, target: Option<[f64; 4]>) {
+    let display = |screen: &MacScreen| {
+        let d = screen.layout.display_at(x, y)?;
+        Some(ScreenFrame::new(d.x, d.y, d.width, d.height))
     };
-    map.cursor_or_default(key)
-        .map(|rs| rs.core.motion.clone())
-        .unwrap_or_default()
-}
-
-/// Whether the cursor `key` (or the `"default"` cursor) may show its
-/// session label text.
-pub fn current_show_session_label(key: &str) -> bool {
-    let guard = RENDER.lock().unwrap();
-    guard.as_ref().is_none_or(|map| map.show_session_label(key))
-}
-
-/// Return the render-owned theme and semantic playback state for one cursor.
-pub fn current_theme_state(
-    key: &str,
-) -> Option<(
-    String,
-    String,
-    String,
-    Option<String>,
-    cursor_overlay::CursorVisualState,
-)> {
-    let guard = RENDER.lock().unwrap();
-    let map = guard.as_ref()?;
-    let state = map.cursor_or_default(key)?;
-    let (id, version, profile, fallback) = state.core.active_theme_metadata();
-    Some((id, version, profile, fallback, state.core.visual.clone()))
-}
-
-/// Seed a brand-new (sentinel-positioned) cursor at an on-screen start point
-/// offset up-left of `(target_x, target_y)` so the immediately-following
-/// `MoveTo` glides INTO the target instead of silently snapping. Without this,
-/// a cursor's very first action (common on a pure-AX run — launch app, AX-press
-/// a button) produces no visible motion: `animate_cursor_to` early-returned at
-/// the sentinel and only `ClickPulse` snapped a static arrow, which is easy to
-/// miss. See the AX-no-glide report.
-///
-/// No-op when the cursor is already placed or absent. Seed inside the
-/// target display, including displays at negative global coordinates.
-/// Returns true if a seed was applied (i.e. the cursor was at the sentinel and
-/// is now primed to glide).
-fn seed_start_if_unplaced(key: &CursorKey, target_x: f64, target_y: f64) -> bool {
-    let mut guard = RENDER.lock().unwrap();
-    let Some(map) = guard.as_mut() else {
-        return false;
-    };
-    // `win_w/h` are 0 until the AppKit window is up; the shared seed then only
-    // keeps the start point off negative coordinates.
-    let frame = DISPLAY_LAYOUT
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|layout| layout.display_at(target_x, target_y))
-        .map(|d| ScreenFrame::new(d.x, d.y, d.width, d.height));
-    map.seed_start_if_unplaced(key, target_x, target_y, frame)
-}
-
-/// Animate the overlay cursor to `(x, y)` and suspend until the Dubins path
-/// completes and the spring overshoot begins.
-///
-/// Mirrors Swift's `AgentCursor.shared.animateAndWait(to:)`.
-/// Returns immediately (no animation) only when the overlay is disabled for
-/// this cursor. A brand-new cursor still at the off-screen sentinel is first
-/// seeded on-screen via [`seed_start_if_unplaced`] so its FIRST action glides
-/// in (it previously snapped silently via `ClickPulse`, invisible on a pure-AX
-/// run).
-pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
-    animate_cursor_to_target(key, x, y, None);
-}
-
-/// Enqueue a cursor glide toward `(x, y)` without stalling the calling action.
-///
-/// The overlay render loop glides and smoothly retargets the cursor trajectory
-/// concurrently, adapting duration to rapid interaction cadences so input
-/// dispatch never waits on visual arrival.
-pub fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Option<[f64; 4]>) {
-    // Empty key is the explicit no-cursor sentinel → nothing to animate.
-    if !draws_cursor(&key) {
-        return;
+    if let Some(glide) = OVERLAY.glide(&key, (x, y), target, display) {
+        send_command(key, glide);
     }
-    // Seed a sentinel cursor on-screen so the MoveTo below glides instead of
-    // being short-circuited. After this the cursor is placed, so the
-    // should-animate check passes on the first action just like later ones.
-    seed_start_if_unplaced(&key, x, y);
-
-    // An absent cursor (seed found nothing to prime) is skipped.
-    let should_animate = {
-        let guard = RENDER.lock().unwrap();
-        guard
-            .as_ref()
-            .and_then(|m| m.cursors.get(&key))
-            .is_some_and(|rs| rs.core.animates())
-    };
-    if !should_animate {
-        return;
-    }
-
-    // Send the MoveTo command without blocking the calling interaction.
-    send_command(
-        key,
-        OverlayCommand::MoveTo {
-            x,
-            y,
-            // Arrive pointing upper-left (45°), matching the macOS system-cursor
-            // convention and Swift reference (`endAngleDegrees: 45`).
-            end_heading_radians: std::f64::consts::FRAC_PI_4,
-            target,
-        },
-    );
-}
-
-/// Cursor motion never stalls an interaction; retained for tests/benchmarks
-/// that inspect the arrival wait helper. Returns `true` only if an arrival is
-/// already ready without waiting.
-#[cfg(test)]
-pub(crate) async fn await_arrival(
-    mut rx: tokio::sync::oneshot::Receiver<()>,
-    render_loop_running: bool,
-) -> bool {
-    let limit = cua_driver_core::pacing::glide_wait_limit(ARRIVAL_TIMEOUT);
-    if limit.is_zero() {
-        return render_loop_running && rx.try_recv().is_ok();
-    }
-    if limit < ARRIVAL_TIMEOUT {
-        wait_for_arrival_briefly(rx, render_loop_running, limit).await
-    } else {
-        wait_for_arrival(rx, render_loop_running, ARRIVAL_TIMEOUT).await
-    }
-}
-
-/// [`wait_for_arrival`] for a deliberately short wait: the cursor is still
-/// gliding when the limit passes, which is expected and not logged.
-#[cfg(test)]
-async fn wait_for_arrival_briefly(
-    rx: tokio::sync::oneshot::Receiver<()>,
-    render_loop_running: bool,
-    limit: Duration,
-) -> bool {
-    render_loop_running && tokio::time::timeout(limit, rx).await.is_ok()
-}
-
-/// Waits for `rx` only while a render loop runs, and never longer than
-/// `limit`. Returns whether the arrival came.
-#[cfg(test)]
-async fn wait_for_arrival(
-    rx: tokio::sync::oneshot::Receiver<()>,
-    render_loop_running: bool,
-    limit: Duration,
-) -> bool {
-    if !render_loop_running {
-        return false;
-    }
-    match tokio::time::timeout(limit, rx).await {
-        Ok(_) => true,
-        Err(_) => {
-            tracing::warn!("cursor overlay: no arrival within {limit:?}; continuing without it");
-            false
-        }
-    }
-}
-
-/// Whether the overlay's render loop runs in this process (it fires the
-/// arrivals [`animate_cursor_to`] waits for).
-pub fn render_loop_running() -> bool {
-    RENDER_LOOP_RUNNING.load(Ordering::Acquire)
 }
 
 /// Block the calling thread (must be the OS main thread) running the AppKit
@@ -932,34 +497,17 @@ pub fn render_loop_running() -> bool {
 ///
 /// Call this from `main()` after spawning the tokio background thread.
 pub fn run_on_main_thread() {
-    // Take the receiver.
-    let rx = match CMD_RX_CELL.lock().unwrap().take() {
-        Some(r) => r,
-        None => {
-            // init() was never called — no overlay, just spin.
-            loop {
-                std::thread::park();
-            }
-        }
-    };
-
-    let cfg = {
-        let guard = RENDER.lock().unwrap();
-        match guard.as_ref() {
-            Some(m) => m.template.clone(),
-            None => {
-                OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NotEnabledByHost);
-                return;
-            }
-        }
-    };
-
-    if !cfg.enabled {
-        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NotEnabledByHost);
+    // Without a receiver, init() was never called: no overlay.
+    let receiver = OVERLAY.receiver.lock().unwrap().take();
+    let enabled = OVERLAY.read(|map| map.template.enabled) == Some(true);
+    let (Some(rx), true) = (receiver, enabled) else {
+        OVERLAY
+            .state
+            .mark_unavailable(OverlayUnavailableReason::NotEnabledByHost);
         loop {
             std::thread::park();
         }
-    }
+    };
 
     // AppKit's `+[NSApplication sharedApplication]` registers the process with
     // the Window Server and ABORTS the whole process (SIGABRT in
@@ -973,7 +521,9 @@ pub fn run_on_main_thread() {
             "no Window Server / graphic-session access — skipping cursor \
              overlay and running headless (issue #1724)"
         );
-        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NoGraphicAccess);
+        OVERLAY
+            .state
+            .mark_unavailable(OverlayUnavailableReason::NoGraphicAccess);
         loop {
             std::thread::park();
         }
@@ -982,16 +532,15 @@ pub fn run_on_main_thread() {
     // ------------------------------------------------------------------
     // AppKit setup (all on the main thread).
     // ------------------------------------------------------------------
-    unsafe { run_appkit(cfg, rx) };
+    unsafe { run_appkit(rx) };
 }
 
 // ── Animation / render state ──────────────────────────────────────────────
 //
 // The platform-agnostic fields + tick + apply_command + render pipeline live
-// in `cursor_overlay::render_state` (2026-05 dedup audit). What stays here
-// is the macOS-specific NSScreen window dimensions.
+// in `cursor_overlay::render_state` (2026-05 dedup audit).
 
-struct RenderState {
+pub(crate) struct RenderState {
     core: RenderStateCore,
 }
 
@@ -1008,13 +557,6 @@ impl RenderEntry for RenderState {
 
     fn core_mut(&mut self) -> &mut RenderStateCore {
         &mut self.core
-    }
-
-    /// Advance the animation by `dt` with the shared trajectory player (see
-    /// [`RenderStateCore::tick_motion`]). Returns true if an arrival signal
-    /// should be fired (the cursor just reached its target).
-    fn tick(&mut self, dt: f64) -> bool {
-        self.core.tick_motion(dt)
     }
 
     fn apply_command(&mut self, cmd: OverlayCommand) -> bool {
@@ -1639,7 +1181,7 @@ unsafe fn dispose_surface(surface: DisplaySurface) {
 }
 
 unsafe fn rebuild_surfaces(
-    layout: &super::display_layout::DisplayLayout,
+    layout: &DisplayLayout,
     old: Vec<DisplaySurface>,
 ) -> Vec<DisplaySurface> {
     // Build the replacement before touching the live set. A transient display
@@ -1658,27 +1200,29 @@ unsafe fn rebuild_surfaces(
     for surface in old {
         dispose_surface(surface);
     }
-    *OVERLAY_WINDOW_IDS.lock().unwrap() = surfaces.iter().map(|s| s.window_id).collect();
-    *DISPLAY_LAYOUT.lock().unwrap() = Some(layout.clone());
+    *WINDOW_IDS.lock().unwrap() = surfaces.iter().map(|s| s.window_id).collect();
+    if let Some(map) = OVERLAY.cursors().as_mut() {
+        map.platform.layout = layout.clone();
+    }
     surfaces
 }
 
-unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMsg>) {
+unsafe fn run_appkit(rx: std::sync::mpsc::Receiver<OverlayMsg>) {
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
 
-    // Settle OVERLAY_HOST if setup panics/unwinds before `cua-overlay-mac` or
+    // Settle OVERLAY.state if setup panics/unwinds before `cua-overlay-mac` or
     // `NSApp.run()` exits. Earlier explicit `mark_unavailable` calls (such as
     // `NoDisplay`, `SpawnFailed`, or `RendererStopped`) are preserved.
     struct AppKitRunGuard;
     impl Drop for AppKitRunGuard {
         fn drop(&mut self) {
-            let reason = if OVERLAY_HOST.state() == OverlayHostState::Running {
+            let reason = if OVERLAY.state.state() == OverlayHostState::Running {
                 OverlayUnavailableReason::RendererStopped
             } else {
                 OverlayUnavailableReason::InitializationFailed
             };
-            OVERLAY_HOST.mark_unavailable(reason);
+            OVERLAY.state.mark_unavailable(reason);
         }
     }
     let _run_guard = AppKitRunGuard;
@@ -1690,7 +1234,6 @@ unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
 
     // AppKit uses Text Input Sources on this thread from here on.
     crate::input::input_source::main_thread_runs_event_loop();
-    crate::ax::main_thread::claim_driver_nsapp();
     let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
     // NSApplicationActivationPolicyProhibited = 2 (no Dock icon, no menu bar, never active)
     // setActivationPolicy: returns BOOL (success), not void.
@@ -1700,7 +1243,9 @@ unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
 
     let Ok(layout) = super::display_layout::active_layout(0) else {
         tracing::warn!("macOS cursor overlay: no active display layout; overlay disabled");
-        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NoDisplay);
+        OVERLAY
+            .state
+            .mark_unavailable(OverlayUnavailableReason::NoDisplay);
         return;
     };
     let surfaces = rebuild_surfaces(&layout, Vec::new());
@@ -1711,16 +1256,11 @@ unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
             struct MacRenderLoopGuard;
             impl Drop for MacRenderLoopGuard {
                 fn drop(&mut self) {
-                    RENDER_LOOP_RUNNING.store(false, Ordering::Release);
-                    if let Ok(mut guard) = RENDER.lock() {
-                        *guard = None;
-                    }
-                    OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::RendererStopped);
+                    OVERLAY.stop(OverlayUnavailableReason::RendererStopped);
                 }
             }
             let _guard = MacRenderLoopGuard;
-            RENDER_LOOP_RUNNING.store(true, Ordering::Release);
-            OVERLAY_HOST.mark_running();
+            OVERLAY.state.mark_running();
             render_loop(surfaces, layout, rx);
         });
     if let Err(error) = spawn_result {
@@ -1728,8 +1268,10 @@ unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
         for surface in fallback_surfaces {
             dispose_surface(surface);
         }
-        OVERLAY_WINDOW_IDS.lock().unwrap().clear();
-        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::SpawnFailed);
+        WINDOW_IDS.lock().unwrap().clear();
+        OVERLAY
+            .state
+            .mark_unavailable(OverlayUnavailableReason::SpawnFailed);
         return;
     }
 
@@ -1739,13 +1281,15 @@ unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     let _main_loop = crate::ax::main_thread::enter_main_loop();
     let _: () = msg_send![app, run];
     drop(_main_loop);
-    OVERLAY_WINDOW_IDS.lock().unwrap().clear();
-    OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::RendererStopped);
+    WINDOW_IDS.lock().unwrap().clear();
+    OVERLAY
+        .state
+        .mark_unavailable(OverlayUnavailableReason::RendererStopped);
 }
 
 fn render_loop(
     mut surfaces: Vec<DisplaySurface>,
-    mut layout: super::display_layout::DisplayLayout,
+    mut layout: DisplayLayout,
     rx: std::sync::mpsc::Receiver<OverlayMsg>,
 ) {
     let target_frame_ms = Duration::from_millis(16); // ~60 fps while pixels change continuously
@@ -1766,11 +1310,10 @@ fn render_loop(
     let mut hover_poll_needed = false;
     let mut idle_fade_wait: Option<Duration> = None;
     let mut theme_frame_wait: Option<Duration> = None;
-    // Repin bookkeeping: track last pinned wid and a frame counter for
-    // the periodic defensive-repin (every ~60 active frames ≈ 1 s).
+    let mut pin = PinSlot::default();
+    // What an overlay without a cursor to follow stays above.
     let mut last_pinned: Option<u64> = None;
     let mut owner: Option<CursorKey> = None;
-    let mut repin_frames: u32 = 0;
     let mut last_display_check = Instant::now();
 
     loop {
@@ -1801,7 +1344,7 @@ fn render_loop(
                 if surfaces.is_empty() || reading != layout {
                     let previous: Vec<usize> = surfaces.iter().map(|s| s.win_ptr).collect();
                     surfaces = on_appkit(move || unsafe { rebuild_surfaces(&reading, surfaces) });
-                    if let Some(applied) = DISPLAY_LAYOUT.lock().unwrap().clone() {
+                    if let Some(applied) = OVERLAY.read(|map| map.platform.layout.clone()) {
                         layout = applied;
                     }
                     refit = true;
@@ -1821,12 +1364,11 @@ fn render_loop(
         // ── Phase 1: drain + tick all cursors (one lock acquisition) ──────
         // `pinned_wid` follows the most-recently-updated cursor: a single
         // NSWindow can occupy only one z-band, so the last-active cursor's
-        // target wins. `arrived` collects the keys whose path just ended.
+        // target wins.
         let had_theme_wait = theme_frame_wait.is_some();
         let (
             mut pinned_wid,
             mut raise_unpinned,
-            arrived,
             had_msg,
             had_dirty_msg,
             hover_changed,
@@ -1835,8 +1377,8 @@ fn render_loop(
             next_idle_fade_wait,
             next_theme_frame_wait,
         ) = {
-            let mut guard = RENDER.lock().unwrap();
-            match guard.as_mut() {
+            let mut cursors = OVERLAY.cursors();
+            match cursors.as_mut() {
                 Some(map) => {
                     if !continuous_tick_needed {
                         // Advance cadence, idle-hide countdown (clamped to
@@ -1850,30 +1392,21 @@ fn render_loop(
                     let mut last_key: Option<CursorKey> = None;
                     let mut had_msg = false;
                     let mut had_dirty_msg = false;
-                    if let Some(msg) = first_msg {
+                    for msg in first_msg.into_iter().chain(rx.try_iter()) {
                         had_msg = true;
-                        let (key, dirty) = apply_msg(map, msg);
-                        had_dirty_msg |= dirty;
-                        if let Some(k) = key {
-                            last_key = Some(k);
-                        }
-                    }
-                    while let Ok(msg) = rx.try_recv() {
-                        had_msg = true;
-                        let (key, dirty) = apply_msg(map, msg);
-                        had_dirty_msg |= dirty;
-                        if let Some(k) = key {
-                            last_key = Some(k);
+                        let outcome = map.apply_msg(msg);
+                        had_dirty_msg |= outcome.is_dirty();
+                        if let Some(key) = outcome.applied_key() {
+                            last_key = Some(key.clone());
                         }
                     }
                     // Tick every cursor while a continuous animation/fade is in
                     // progress, or at dt = 0 right after a dirty command so a
                     // just-created path/click starts without waiting a frame.
-                    let mut arrived: Vec<CursorKey> = Vec::new();
                     if continuous_tick_needed {
-                        arrived = map.tick_all(elapsed_dt.min(0.05));
+                        map.tick_all(elapsed_dt.min(0.05));
                     } else if had_dirty_msg {
-                        arrived = map.tick_all(0.0);
+                        map.tick_all(0.0);
                     }
                     let pointer = if hover_poll_tick
                         || map
@@ -1909,7 +1442,7 @@ fn render_loop(
                     let raise_unpinned = touched
                         .as_ref()
                         .and_then(|k| map.cursors.get(k))
-                        .is_some_and(cursor_is_externally_visible)
+                        .is_some_and(|rs| rs.core.is_shown())
                         && pinned.is_none();
                     let next_continuous_tick_needed = map_needs_continuous_tick(map);
                     let next_theme_frame_wait = if next_continuous_tick_needed {
@@ -1929,7 +1462,6 @@ fn render_loop(
                     (
                         pinned,
                         raise_unpinned,
-                        arrived,
                         had_msg,
                         had_dirty_msg,
                         hover_changed,
@@ -1942,11 +1474,6 @@ fn render_loop(
                 None => break,
             }
         };
-
-        // Fire arrival signals so each session's animate_cursor_to() unblocks.
-        for k in &arrived {
-            arrival_fire(k);
-        }
 
         // ── Phase 2: composite changed tiles per display ─────────────────
         // Each display's cache skips rasterization, `CGImage` allocation, and
@@ -1963,11 +1490,14 @@ fn render_loop(
             || display_checked;
         if check_surfaces {
             let plans = {
-                let guard = RENDER.lock().unwrap();
-                let Some(map) = guard.as_ref() else {
+                let mut cursors = OVERLAY.cursors();
+                let Some(map) = cursors.as_mut() else {
                     break;
                 };
-                note_overlay_frame(map.cursors.values().any(cursor_may_paint));
+                map.platform.paints = map.cursors.values().any(cursor_may_paint);
+                if map.platform.paints {
+                    map.platform.last_paint = Some(Instant::now());
+                }
                 surfaces
                     .iter()
                     .zip(caches.iter_mut())
@@ -2011,22 +1541,17 @@ fn render_loop(
             if let Some(wid) = pinned_wid {
                 let stack = stack_without_overlays();
                 if !target_in_stack(wid, &stack) {
-                    let candidates: Vec<(CursorKey, Option<u64>)> = {
-                        let guard = RENDER.lock().unwrap();
-                        guard.as_ref().map_or_else(Vec::new, |map| {
+                    let candidates: Vec<(CursorKey, Option<u64>)> = OVERLAY
+                        .read(|map| {
+                            let displays = || surfaces.iter().map(|s| s.geometry);
                             map.cursors
                                 .iter()
                                 .rev()
-                                .filter(|(_, rs)| {
-                                    cursor_paints_on_a_display(
-                                        rs,
-                                        surfaces.iter().map(|s| s.geometry),
-                                    )
-                                })
+                                .filter(|(_, rs)| cursor_paints_on_a_display(rs, displays()))
                                 .map(|(k, rs)| (k.clone(), rs.core.pinned_wid))
                                 .collect()
                         })
-                    };
+                        .unwrap_or_default();
                     if let Some((key, pin)) =
                         showable_pin(candidates, |wid| target_in_stack(wid, &stack))
                     {
@@ -2038,33 +1563,24 @@ fn render_loop(
             }
         }
 
-        // Repin: immediately on target change, then defensive every ~1 s while
-        // the render loop is active. When quiescent, z-order is left unchanged
-        // until the next command wakes the loop. The pin is tracked on hidden
-        // frames too: a cursor can take its target before it moves onto a
-        // display, and ordering the windows in follows it.
-        let pin_changed = pinned_wid != last_pinned;
         last_pinned = pinned_wid;
-        let repin_requested = REPIN_REQUESTED.load(Ordering::Acquire);
-        if show_pending
-            || (has_pixels && (continuous_tick_needed || had_msg || refit || repin_requested))
-        {
+        // Hidden frames leave the slot alone, so a target taken before the
+        // cursor reaches a display is still new once it shows. When quiescent,
+        // the order is left unchanged until the next command wakes the loop.
+        let wanted = continuous_tick_needed || had_msg || refit || OVERLAY.repin.is_raised();
+        if show_pending || (has_pixels && wanted) {
             let request = show_pending.then_some(show_request);
-            repin_frames += 1;
-            let requested = REPIN_REQUESTED.swap(false, Ordering::AcqRel);
-            if should_repin(
-                pinned_wid,
-                show_pending || pin_changed || refit,
-                requested,
-                repin_frames,
-            ) {
+            let now_needed = OVERLAY.repin.take() || show_pending || refit;
+            let due = pin.due(pinned_wid, Instant::now(), REPIN_PERIOD, now_needed, || {
+                true
+            });
+            if due && pinned_wid.is_some() {
                 MacZOrderEnforcer {
                     win_ptrs: win_ptrs(&surfaces),
                     request,
                 }
                 .reassert(pinned_wid);
                 may_be_ordered_in = true;
-                repin_frames = 0;
             } else if raise_unpinned || show_pending {
                 // A desktop hover has no target window to pin against.
                 // Raise the normal-level, click-through overlay without
@@ -2072,9 +1588,6 @@ fn render_loop(
                 // cannot cover a standalone session cursor.
                 dispatch_visibility(win_ptrs(&surfaces), true, request);
                 may_be_ordered_in = true;
-                repin_frames = 0;
-            } else if repin_frames >= 60 {
-                repin_frames = 0;
             }
         }
 
@@ -2102,15 +1615,6 @@ fn hardware_cursor_position() -> Option<(f64, f64)> {
     let event = CGEvent::new(source).ok()?;
     let location = event.location();
     Some((location.x, location.y))
-}
-
-fn cursor_is_externally_visible(state: &RenderState) -> bool {
-    state.core.cfg.enabled
-        && state.core.visible
-        && state.core.placed
-        && !state.core.pinned_target_off_workspace
-        && finite_position(state.core.pos)
-        && state.core.idle_alpha >= 0.004
 }
 
 /// Place `contents` (`(image, frame, scale)`) on the tile `CALayer` via
@@ -2345,8 +1849,9 @@ fn plan_pin_order(
 }
 
 fn stack_without_overlays() -> Vec<crate::windows::WindowInfo> {
+    let overlays = WINDOW_IDS.lock().unwrap().clone();
     let mut windows = crate::windows::visible_windows_without_spaces();
-    windows.retain(|window| !is_overlay_window(window.window_id));
+    windows.retain(|window| !overlays.contains(&window.window_id));
     windows
 }
 
@@ -2552,7 +2057,7 @@ fn pixmap_to_cgimage(pixmap: tiny_skia::Pixmap) -> Option<RetainedCgImage> {
 // ── Headless unit tests for the keyed render collection ───────────────────
 //
 // These prove the per-session ownership data model, the session_end removal
-// lifecycle, the "default" guard, and per-key arrival isolation WITHOUT any
+// lifecycle and the "default" guard WITHOUT any
 // AppKit / NSWindow. The on-screen rendering (CGImage / CALayer setContents)
 // still needs a real display and is verified separately on the macOS VM.
 
@@ -2566,128 +2071,17 @@ mod tests {
     #[test]
     fn another_apps_activation_requests_a_repin_and_our_own_does_not() {
         let _serial = REPIN_TEST_LOCK.lock().unwrap();
-        REPIN_REQUESTED.store(false, Ordering::Release);
+        take_repin_request();
         repin_on_application_activation(100, 100);
-        assert!(!REPIN_REQUESTED.load(Ordering::Acquire));
+        assert!(!take_repin_request());
         repin_on_application_activation(200, 100);
-        assert!(REPIN_REQUESTED.swap(false, Ordering::AcqRel));
-    }
-
-    /// A human-origin session (a Cua Spaces viewer's relayed input) never
-    /// reaches the renderer; an agent's session does. The rule itself lives
-    /// in `cua_driver_core::agent_cursor`.
-    #[test]
-    fn human_origin_sessions_draw_no_agent_cursor() {
-        use cua_driver_core::agent_cursor::{set_input_origin, InputOrigin};
-        let human = "overlay-test-human-origin-session";
-        assert!(draws_cursor(human));
-        set_input_origin(human, InputOrigin::Human);
-        assert!(!draws_cursor(human));
-        assert!(draws_cursor("overlay-test-agent-session"));
-        assert!(!draws_cursor(""));
-        set_input_origin(human, InputOrigin::Agent);
-        assert!(draws_cursor(human));
+        assert!(take_repin_request());
     }
 
     // The keyed lifecycle, sentinel seed, and shared frame-tick predicate are
     // covered once in `cursor_overlay::render_map`. These tests cover only the
     // macOS adapter: window ordering, external visibility, and the macOS
     // frame-tick terms layered on the shared predicate.
-
-    fn runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap()
-    }
-
-    /// cua-spacesd `serve` initialized the overlay (a GUI session) but never
-    /// ran its AppKit loop, and the first animated click waited forever for
-    /// an arrival only the render loop fires, wedging the driver.
-    #[test]
-    fn animate_without_a_render_loop_never_waits() {
-        init(CursorConfig {
-            enabled: true,
-            ..CursorConfig::default()
-        });
-        assert!(!render_loop_running());
-        let done = runtime().block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(2),
-                animate_cursor_to("session-no-loop".to_owned(), 240.0, 180.0),
-            )
-            .await
-        });
-        assert!(
-            done.is_ok(),
-            "animate_cursor_to waited for a render loop that is not running"
-        );
-    }
-
-    /// Neither an enabled cursor nor one turned off at runtime ever registers
-    /// a blocking glide waiter; cursor motion runs asynchronously without
-    /// stalling input dispatch.
-    #[test]
-    fn cursor_moves_never_register_blocking_glide_waits() {
-        init(CursorConfig {
-            enabled: true,
-            ..CursorConfig::default()
-        });
-        let waits = |key: &str| {
-            ARRIVAL_TX
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|map| map.contains_key(key))
-        };
-        let rt = runtime();
-        for (key, enabled) in [("session-runtime-on", true), ("session-runtime-off", false)] {
-            rt.block_on(animate_cursor_to(key.to_owned(), 240.0, 180.0));
-            assert!(
-                !waits(key),
-                "{key}: glide must not register a blocking wait"
-            );
-            let mut guard = RENDER.lock().unwrap();
-            let map = guard.as_mut().unwrap();
-            map.apply_command(key.to_owned(), OverlayCommand::SetEnabled(enabled));
-            drop(guard);
-            rt.block_on(animate_cursor_to(key.to_owned(), 300.0, 220.0));
-            assert!(
-                !waits(key),
-                "{key}: glide must not register a blocking wait"
-            );
-        }
-    }
-
-    #[test]
-    fn arrival_wait_is_bounded_and_skipped_without_a_loop() {
-        let rt = runtime();
-        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
-        assert!(!rt.block_on(wait_for_arrival(rx, false, Duration::from_secs(60))));
-        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let started = Instant::now();
-        assert!(!rt.block_on(wait_for_arrival(rx, true, Duration::from_millis(50))));
-        assert!(started.elapsed() < Duration::from_secs(5));
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        tx.send(()).unwrap();
-        assert!(rt.block_on(wait_for_arrival(rx, true, Duration::from_secs(60))));
-    }
-
-    #[test]
-    fn neither_direct_nor_batched_steps_stall_on_cursor_glide() {
-        use cua_driver_core::pacing::{glide_wait_limit, scope, StepPacing};
-        let rt = runtime();
-        // The sender stays alive and never fires: await_arrival returns immediately.
-        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let started = Instant::now();
-        assert!(!rt.block_on(scope(StepPacing::Batched, await_arrival(rx, true))));
-        assert!(started.elapsed() < Duration::from_millis(50));
-        assert_eq!(glide_wait_limit(ARRIVAL_TIMEOUT), Duration::ZERO);
-        // An arrival already sent before the check is still observed immediately.
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        tx.send(()).unwrap();
-        assert!(rt.block_on(await_arrival(rx, true)));
-    }
 
     fn window(window_id: u32, pid: i32, z_index: usize) -> crate::windows::WindowInfo {
         crate::windows::WindowInfo {
@@ -2707,18 +2101,20 @@ mod tests {
             current_space_id: None,
             on_current_space: None,
             space_ids: None,
+            kind: Default::default(),
         }
     }
 
     fn empty_map() -> RenderMap {
-        RenderMap::new(
-            CursorConfig::default(),
-            MacScreen {
-                win_w: 100.0,
-                win_h: 100.0,
-                backing_scale: 1.0,
-            },
-        )
+        RenderMap::new(CursorConfig::default(), MacScreen::default())
+    }
+
+    fn main_display(width: f64, height: f64, scale: f64) -> SurfaceGeometry {
+        SurfaceGeometry::new(ScreenFrame::new(0.0, 0.0, width, height), scale)
+    }
+
+    fn bounds(map: &RenderMap, main: SurfaceGeometry) -> Option<[f64; 4]> {
+        cursor_paint_bounds(map.cursors.values(), main)
     }
 
     fn placed<'a>(map: &'a mut RenderMap, key: &str) -> &'a mut RenderState {
@@ -3077,24 +2473,24 @@ mod tests {
     #[test]
     fn only_enabled_on_screen_cursor_is_externally_visible() {
         let mut map = empty_map();
-        assert!(!cursor_is_externally_visible(&map.cursors["default"]));
+        assert!(!map.cursors["default"].core.is_shown());
 
         placed(&mut map, "sessA");
-        assert!(cursor_is_externally_visible(&map.cursors["sessA"]));
+        assert!(map.cursors["sessA"].core.is_shown());
         map.cursors.get_mut("sessA").unwrap().core.placed = false;
         assert!(!cursor_may_paint(&map.cursors["sessA"]));
-        assert!(!cursor_is_externally_visible(&map.cursors["sessA"]));
+        assert!(!map.cursors["sessA"].core.is_shown());
         map.cursors.get_mut("sessA").unwrap().core.placed = true;
 
         map.cursors.get_mut("sessA").unwrap().core.cfg.enabled = false;
-        assert!(!cursor_is_externally_visible(&map.cursors["sessA"]));
+        assert!(!map.cursors["sessA"].core.is_shown());
         map.cursors.get_mut("sessA").unwrap().core.cfg.enabled = true;
-        assert!(cursor_is_externally_visible(&map.cursors["sessA"]));
+        assert!(map.cursors["sessA"].core.is_shown());
 
         // Pinned to a window on another Space, the cursor paints nothing.
         let core = &mut map.cursors.get_mut("sessA").unwrap().core;
         core.pinned_target_off_workspace = true;
-        assert!(!cursor_is_externally_visible(&map.cursors["sessA"]));
+        assert!(!map.cursors["sessA"].core.is_shown());
     }
 
     #[test]
@@ -3104,7 +2500,8 @@ mod tests {
         state.core.session_label = Some("A".to_owned());
         let painted = |map: &RenderMap| {
             let mut pm = tiny_skia::Pixmap::new(100, 100).unwrap();
-            paint_main_screen(&mut pm, map, (0.0, 0.0), 1.0);
+            let frame = main_display(100.0, 100.0, 1.0).frame;
+            paint_surface(&mut pm, map.cursors.values(), (0.0, 0.0), 1.0, frame);
             pm.pixels().iter().any(|pixel| pixel.alpha() > 0)
         };
         assert!(painted(&map));
@@ -3115,7 +2512,7 @@ mod tests {
         map.cursors.get_mut("sessA").unwrap().core.pos = (-200.0, 30.0);
         assert!(!painted(&map));
         assert!(cursor_may_paint(&map.cursors["sessA"]));
-        assert!(cursor_is_externally_visible(&map.cursors["sessA"]));
+        assert!(map.cursors["sessA"].core.is_shown());
     }
 
     #[test]
@@ -3180,10 +2577,7 @@ mod tests {
             Some(a.clone())
         );
 
-        assert_eq!(
-            apply_msg(&mut map, OverlayMsg::Remove(a.clone())),
-            (None, true)
-        );
+        assert!(map.apply_msg(OverlayMsg::Remove(a.clone())).is_dirty());
         assert_eq!(
             pin_owner(&map, Some(a.clone()), None, &displays),
             Some(b.clone())
@@ -3209,10 +2603,7 @@ mod tests {
         // Newest, standalone, and off every display.
         placed(&mut map, "sessC").core.pos = (-2000.0, 30.0);
         let a = "sessA".to_owned();
-        assert_eq!(
-            apply_msg(&mut map, OverlayMsg::Remove(a.clone())),
-            (None, true)
-        );
+        assert!(map.apply_msg(OverlayMsg::Remove(a.clone())).is_dirty());
         assert_eq!(
             pin_owner(&map, Some(a), None, &displays),
             Some("sessB".to_owned())
@@ -3310,15 +2701,13 @@ mod tests {
     /// of its 16 coverage samples.
     const COVERAGE_SAMPLE: u8 = 17;
 
-    fn assert_tile_matches_full_screen(map: &RenderMap) {
-        let scale = map.platform.backing_scale;
-        let mut full = tiny_skia::Pixmap::new(
-            (map.platform.win_w * scale) as u32,
-            (map.platform.win_h * scale) as u32,
-        )
-        .unwrap();
-        paint_main_screen(&mut full, map, (0.0, 0.0), scale as f32);
-        let tile = paint_tile(map);
+    fn assert_tile_matches_full_screen(map: &RenderMap, main: SurfaceGeometry) {
+        let (frame, scale) = (main.frame, main.scale);
+        let size = |points: f64| (points * scale) as u32;
+        let mut full = tiny_skia::Pixmap::new(size(frame.width), size(frame.height)).unwrap();
+        let cursors = map.cursors.values();
+        paint_surface(&mut full, cursors, (0.0, 0.0), scale as f32, frame);
+        let tile = paint_tile_for(map, main);
         let width = full.width() as usize;
         for (i, pixel) in full.pixels().iter().enumerate() {
             let (x, y) = (i % width, i / width);
@@ -3356,14 +2745,8 @@ mod tests {
             for (x, y) in starts {
                 for label in [None, Some("a session with a long name")] {
                     {
-                        let mut map = RenderMap::new(
-                            CursorConfig::default(),
-                            MacScreen {
-                                win_w: 400.0,
-                                win_h: 300.0,
-                                backing_scale: scale,
-                            },
-                        );
+                        let mut map = empty_map();
+                        let main = main_display(400.0, 300.0, scale);
                         let frame = Some(ScreenFrame::new(0.0, 0.0, 400.0, 300.0));
                         assert!(map.seed_start_if_unplaced("sessA", x, y, frame));
                         let cursor = map.cursors.get_mut("sessA").unwrap();
@@ -3402,7 +2785,7 @@ mod tests {
                                 effect_frames += usize::from(
                                     map.cursors["sessA"].core.effect_bounds().is_some(),
                                 );
-                                assert_tile_matches_full_screen(&map);
+                                assert_tile_matches_full_screen(&map, main);
                             }
                         }
                     }
@@ -3453,18 +2836,16 @@ mod tests {
     #[test]
     fn custom_theme_tile_fits_its_artwork_instead_of_the_whole_screen() {
         let mut map = empty_map();
-        map.platform.win_w = 1440.0;
-        map.platform.win_h = 900.0;
-        map.platform.backing_scale = 2.0;
+        let main = main_display(1440.0, 900.0, 2.0);
         placed(&mut map, "sessA").core.pos = (400.0, 300.0);
-        let default_bounds = paint_bounds(&map).expect("default tile");
+        let default_bounds = bounds(&map, main).expect("default tile");
         assert_ne!(default_bounds, [0.0, 0.0, 1440.0, 900.0]);
 
         // A renamed copy of `cua.default` gets the exact same tight tile.
         let mut renamed = (*cursor_overlay::embedded_default_theme()).clone();
         renamed.id = "com.example.custom".into();
         map.cursors.get_mut("sessA").unwrap().core.theme = Some(Arc::new(renamed));
-        assert_eq!(paint_bounds(&map), Some(default_bounds));
+        assert_eq!(bounds(&map, main), Some(default_bounds));
 
         // Oversized custom artwork (including thick mitered stroke) expands the
         // tile to contain every painted pixel without inflating to full screen.
@@ -3482,13 +2863,11 @@ mod tests {
                 }),
             )],
         );
-        map.platform.win_w = 600.0;
-        map.platform.win_h = 400.0;
-        map.platform.backing_scale = 1.0;
+        let main = main_display(600.0, 400.0, 1.0);
         let core = &mut map.cursors.get_mut("sessA").unwrap().core;
         core.pos = (180.0, 200.0);
         core.theme = Some(oversized);
-        let expanded = paint_bounds(&map).expect("oversized tile");
+        let expanded = bounds(&map, main).expect("oversized tile");
         assert!(
             expanded[2] > 180.0 + CURSOR_TILE_MARGIN,
             "expanded right edge {expanded:?} must exceed default margin"
@@ -3497,12 +2876,11 @@ mod tests {
             expanded[2] < 600.0 && expanded[1] > 0.0 && expanded[3] < 400.0,
             "expanded tile {expanded:?} must stay smaller than the full display"
         );
-        assert_tile_matches_full_screen(&map);
+        assert_tile_matches_full_screen(&map, main);
 
         // Anchored off-display to the left, the oversized artwork still counts
         // when it reaches across the seam into the main display, and returns
         // None when moved completely past it.
-        let main = main_geometry(&map);
         map.cursors.get_mut("sessA").unwrap().core.pos = (-100.0, 200.0);
         assert!(cursor_paints_on_a_display(
             &map.cursors["sessA"],
@@ -3593,17 +2971,9 @@ mod tests {
         let cursor = map.cursors.get_mut("sessA").unwrap();
         cursor.core.motion.idle_hide_ms = 0.0;
         cursor.core.options_override = Some(cursor_overlay::CursorOptions::NONE);
-        assert_eq!(
-            apply_msg(
-                &mut map,
-                OverlayMsg::Cmd(KeyedOverlayCommand {
-                    key: "sessA".into(),
-                    cmd: OverlayCommand::ShowFocusRect(Some([0.0, 0.0, 10.0, 10.0])),
-                }),
-            ),
-            (Some("sessA".into()), false)
-        );
-        assert_eq!(apply_msg(&mut map, OverlayMsg::Wake), (None, false));
+        let retired = OverlayCommand::ShowFocusRect(Some([0.0, 0.0, 10.0, 10.0]));
+        assert!(!map.apply_command("sessA".into(), retired).is_dirty());
+        assert!(!map.apply_msg(OverlayMsg::Wake).is_dirty());
         assert!(!map.needs_frame_tick());
     }
 
@@ -3648,7 +3018,7 @@ mod tests {
         // produce zero rasterizations and zero layer updates.
         for _ in 0..20 {
             advance_parked(&mut map, 0.5);
-            assert_eq!(apply_msg(&mut map, OverlayMsg::Wake), (None, false));
+            assert!(!map.apply_msg(OverlayMsg::Wake).is_dirty());
             assert_eq!(
                 step(&mut primary_cache, &map, primary, false),
                 (false, SurfaceUpdate::Unchanged)
@@ -3823,73 +3193,5 @@ mod tests {
             assert_eq!(CGImageGetHeight(cloned.as_ptr()), 24);
         }
         drop(cloned);
-    }
-
-    #[test]
-    fn set_enabled_with_rejects_unavailable_and_accepts_healthy_renderer() {
-        let render = Mutex::new(Some(RenderMap::new(
-            CursorConfig::default(),
-            MacScreen {
-                win_w: 1440.0,
-                win_h: 900.0,
-                backing_scale: 2.0,
-            },
-        )));
-        assert_eq!(
-            set_enabled_with(None, &render, "s".to_owned(), true),
-            Err(OverlayUnavailableReason::NotEnabledByHost)
-        );
-        assert!(!render
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .cursors
-            .contains_key("s"));
-
-        let (tx, _rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(1);
-        let cleared: Mutex<Option<RenderMap>> = Mutex::new(None);
-        assert_eq!(
-            set_enabled_with(Some(&tx), &cleared, "s".to_owned(), true),
-            Err(OverlayUnavailableReason::RendererStopped)
-        );
-
-        let (tx, rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(1);
-        drop(rx);
-        assert_eq!(
-            set_enabled_with(Some(&tx), &render, "s".to_owned(), false),
-            Err(OverlayUnavailableReason::RendererStopped)
-        );
-        assert!(render.lock().unwrap().as_ref().unwrap().is_enabled("s"));
-
-        let (tx, _rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(1);
-        tx.try_send(OverlayMsg::Wake).unwrap();
-        assert_eq!(
-            set_enabled_with(Some(&tx), &render, "s".to_owned(), false),
-            Err(OverlayUnavailableReason::CommandQueueFull)
-        );
-        assert!(render.lock().unwrap().as_ref().unwrap().is_enabled("s"));
-
-        let (tx, rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(4);
-        set_enabled_with(Some(&tx), &render, "alpha".to_owned(), false).unwrap();
-        assert!(!render.lock().unwrap().as_ref().unwrap().is_enabled("alpha"));
-        assert!(render.lock().unwrap().as_ref().unwrap().is_enabled("beta"));
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(OverlayMsg::Cmd(KeyedOverlayCommand {
-                ref key,
-                cmd: OverlayCommand::SetEnabled(false),
-            })) if key == "alpha"
-        ));
-    }
-
-    #[tokio::test]
-    async fn set_enabled_refuses_human_origin_sessions() {
-        use cua_driver_core::agent_cursor::{forget_input_origin, set_input_origin, InputOrigin};
-        let session = "macos-overlay-human-set-enabled";
-        set_input_origin(session, InputOrigin::Human);
-        let result = set_enabled(session.to_owned(), true).await;
-        forget_input_origin(session);
-        assert_eq!(result, Err(OverlayUnavailableReason::SuppressedForSession));
     }
 }

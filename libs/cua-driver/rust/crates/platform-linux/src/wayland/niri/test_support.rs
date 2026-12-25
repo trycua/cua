@@ -222,6 +222,7 @@ impl Fake {
 pub(super) fn fake_ipc(fake: &Arc<Mutex<Fake>>) -> Ipc<impl FnMut(Instant) -> Result<UnixStream>> {
     let fake = fake.clone();
     Ipc {
+        action: None,
         connect: move |_| {
             let (client, server) = UnixStream::pair()?;
             let fake = fake.clone();
@@ -254,6 +255,7 @@ pub(super) fn ipc_with(
     timeout: Duration,
 ) -> Ipc<impl FnMut(Instant) -> Result<UnixStream>> {
     Ipc {
+        action: None,
         connect,
         timeout,
         lines: None,
@@ -266,10 +268,9 @@ pub(super) fn display(output: &str, size: (u32, u32)) -> Result<DisplayCapture> 
 
 pub(super) fn oriented(output: &str, transform: u32, size: (u32, u32)) -> Result<DisplayCapture> {
     Ok(DisplayCapture {
-        png: vec![1],
+        pixels: image::RgbaImage::new(size.0, size.1),
         output: output.into(),
         transform,
-        size,
     })
 }
 

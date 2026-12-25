@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::foreground_error::foreground_input_error;
 use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::protocol::ToolResult;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::impl_::{
     bitmap_to_screen, focus_cached_element_for_foreground, position_keyboard_cursor,
@@ -42,6 +43,15 @@ fn xaml_background_unavailable(hwnd: u64, keys: &str, cause: &str) -> ToolResult
 /// key taps continue working.
 fn px_focus_drops_background_key(px_focus: bool, has_modifiers: bool) -> bool {
     px_focus && has_modifiers
+}
+
+/// Explicit foreground key delivery always uses `SendInput`, even after a pixel
+/// focus click and regardless of `DesktopMode`. `PostMessageW` does not update
+/// Win32 `GetKeyState`, so Electron and Tauri/WebView2 drop modifier state
+/// (such as `Ctrl+Shift`) on foreground pixel-focused chords even though the
+/// renderer control is focused.
+fn uses_send_input(delivery: crate::input::delivery::DeliveryMode, _px_focus: bool) -> bool {
+    delivery == crate::input::delivery::DeliveryMode::Foreground
 }
 
 /// Resolve only the admitted control's native message target. UIA SetFocus
@@ -122,18 +132,17 @@ impl super::backend::Native {
         &self,
         input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Key>,
     ) -> ToolResult {
-        use cua_driver_core::tool_args::ArgsExt;
         let cua_driver_core::os_backend::Input {
-            args,
+            call,
             action,
             desktop,
             pid,
             window_id,
             element: resolved,
             point,
-            delivery,
         } = input;
-        let cua_driver_core::os_backend::Key { key, modifiers } = action;
+        let delivery = call.delivery;
+        let cua_driver_core::os_backend::Key { key, modifiers, .. } = action;
         use crate::input::delivery::EventKind;
         if desktop {
             let mods = modifiers;
@@ -141,7 +150,7 @@ impl super::backend::Native {
                 Ok(hwnd) => hwnd,
                 Err(error) => return ToolResult::error(error.to_string()),
             };
-            position_keyboard_cursor(&self.state, &args, hwnd, None).await;
+            position_keyboard_cursor(&self.state, &call, hwnd, None).await;
             let key_display = key.clone();
             return match spawn_blocking(move || {
                 let modifiers: Vec<&str> = mods.iter().map(String::as_str).collect();
@@ -156,12 +165,11 @@ impl super::backend::Native {
                     "scope": "desktop", "path": "SendInput", "key": key_display,
                     "effect": "unverifiable"
                 })),
-                Ok(Err(error)) => crate::typing_turn::foreground_input_error(error),
+                Ok(Err(error)) => foreground_input_error(error, hwnd),
                 Err(error) => ToolResult::error(format!("desktop key task failed: {error}")),
             };
         }
         let mods = modifiers;
-        use crate::input::delivery::DeliveryMode;
         let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(window_id);
 
         let px_focus = point.is_some();
@@ -170,7 +178,7 @@ impl super::backend::Native {
             pid,
             hwnd_opt,
             point,
-            &args,
+            &call,
             delivery.is_foreground(),
         )
         .await
@@ -249,13 +257,9 @@ impl super::backend::Native {
             // it for input aimed at a control or a guessed window of the PID.
             if has_modifiers
                 && elem_idx.is_none()
-                && args.get("x").is_none()
-                && args.get("y").is_none()
-                && matches!(
-                    args.get("scope").and_then(Value::as_str),
-                    None | Some("window")
-                )
-                && args.opt_u64("window_id") == Some(hwnd)
+                && point.is_none()
+                && !call.desktop_scope
+                && window_id == Some(hwnd)
             {
                 let mut full_keys = mods;
                 full_keys.push(key);
@@ -285,7 +289,7 @@ impl super::backend::Native {
             let element_center = admitted
                 .as_ref()
                 .map(|element| (element.center.0 as f64, element.center.1 as f64));
-            position_keyboard_cursor(&self.state, &args, hwnd, element_center).await;
+            position_keyboard_cursor(&self.state, &call, hwnd, element_center).await;
         }
 
         // Embedded WebView keys need the renderer's actual focus target,
@@ -347,7 +351,7 @@ impl super::backend::Native {
                 pid,
                 window_id: Some(hwnd),
                 point: (px as f64, py as f64),
-                parent: &args,
+                parent: &call,
                 native: true,
             };
             if let Err(error) = click.send(self, false).await {
@@ -355,11 +359,10 @@ impl super::backend::Native {
             }
         }
         let key_display = key.clone();
-        // A borrowed focus click has already handed focus back. A direct
-        // click leaves the target active for the following SendInput.
-        if delivery == DeliveryMode::Foreground
-            && (!px_focus || cua_driver_core::desktop_state::DesktopMode::foreground())
-        {
+        // Foreground is an explicit request for system-queue delivery, even
+        // after a pixel focus click under DesktopMode::Background (where the
+        // focus click has already restored the prior foreground window).
+        if uses_send_input(delivery, px_focus) {
             let focus_target = elem_idx.map(|idx| {
                 let point = admitted.as_ref().map(|element| element.center);
                 (idx, point)
@@ -382,7 +385,7 @@ impl super::backend::Native {
                 Ok(Ok(())) => ToolResult::text(format!(
                     "✅ Sent {key_display} via SendInput on pid {pid} (delivery_mode:foreground)."
                 )),
-                Ok(Err(e)) => crate::typing_turn::foreground_input_error(e),
+                Ok(Err(e)) => foreground_input_error(e, hwnd),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }
@@ -443,7 +446,7 @@ impl super::backend::Native {
 
 #[cfg(test)]
 mod tests {
-    use super::{element_in_embedded_webview, px_focus_drops_background_key};
+    use super::{element_in_embedded_webview, px_focus_drops_background_key, uses_send_input};
 
     const OWNER: u64 = 0x100;
     const EDIT: u64 = 0x200;
@@ -529,5 +532,28 @@ mod tests {
         assert!(!px_focus_drops_background_key(false, true));
         assert!(!px_focus_drops_background_key(true, false));
         assert!(px_focus_drops_background_key(true, true));
+    }
+
+    #[test]
+    fn foreground_delivery_uses_send_input_with_and_without_px_focus() {
+        use crate::input::delivery::DeliveryMode;
+        use cua_driver_core::desktop_state::DesktopMode;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("current-thread tokio runtime");
+        for mode in [DesktopMode::Background, DesktopMode::Foreground] {
+            rt.block_on(mode.scope(async {
+                assert_eq!(DesktopMode::current(), mode);
+                for px_focus in [false, true] {
+                    assert!(uses_send_input(DeliveryMode::Foreground, px_focus));
+                    assert!(!uses_send_input(
+                        DeliveryMode::BackgroundPreferred,
+                        px_focus
+                    ));
+                    assert!(!uses_send_input(DeliveryMode::BackgroundStrict, px_focus));
+                }
+            }));
+        }
     }
 }

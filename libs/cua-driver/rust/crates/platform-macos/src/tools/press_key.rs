@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use core_foundation::base::CFRelease;
 use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     action_record::ActionEffect, action_record::ActionEscalation, action_record::ActionEvidence,
@@ -12,12 +11,11 @@ use cua_driver_core::{
 use libc;
 use serde_json::Value;
 
-use crate::ax::bindings::{
-    copy_bool_attr, copy_string_attr, focused_element_of_pid, AXUIElementRef,
-};
+use crate::ax::bindings::{copy_bool_attr, copy_string_attr, AXUIElementRef};
+use crate::ax::exact_target::addressed_or_focused;
 use crate::focus_guard;
 use crate::window_change_detector::WindowChangeDetector;
-use cua_driver_core::security_prompt::PromptInput;
+use cua_driver_core::pacing::poll_until;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct AxKeyState {
@@ -41,23 +39,13 @@ fn map_delivery_outcome(result: anyhow::Result<bool>) -> PressKeyDeliveryOutcome
 }
 
 fn validate_post_target(pid: i32) -> anyhow::Result<()> {
-    if pid <= 0 {
-        anyhow::bail!("target pid {pid} is invalid");
-    }
     // Both SLEventPostToPid and CGEventPostToPid are void APIs. A successful
     // call proves only that the request was accepted for posting, not that the
     // target consumed it. Reject the one positive pre-post failure oracle macOS
-    // exposes: a process that no longer exists. EPERM still proves liveness.
-    let status = unsafe { libc::kill(pid, 0) };
-    if status == 0 {
-        return Ok(());
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::EPERM) {
-        Ok(())
-    } else {
-        anyhow::bail!("target pid {pid} is not available for event posting: {error}")
-    }
+    // exposes: a process that no longer exists.
+    crate::apps::process_exists(pid).map_err(|error| {
+        anyhow::anyhow!("target pid {pid} is not available for event posting: {error}")
+    })
 }
 
 fn read_ax_key_state(pid: i32, window_id: Option<u32>, element_ptr: usize) -> Option<AxKeyState> {
@@ -78,17 +66,8 @@ fn dispatch_with_ax_oracle(
     explicit_element_ptr: Option<usize>,
     dispatch: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
-    let (element_ptr, owns_element) = match explicit_element_ptr {
-        Some(ptr) => (Some(ptr), false),
-        None => unsafe {
-            match window_id {
-                Some(wid) => crate::ax::exact_target::focused_element_in_window(pid, wid),
-                None => focused_element_of_pid(pid),
-            }
-        }
-        .map(|element| (Some(element as usize), true))
-        .unwrap_or((None, false)),
-    };
+    let element = addressed_or_focused(pid, window_id, explicit_element_ptr);
+    let element_ptr = element.as_ref().map(|element| **element as usize);
     let before = element_ptr.and_then(|ptr| read_ax_key_state(pid, window_id, ptr));
     let result = dispatch();
     // Native controls normally publish their new value/selection on the next
@@ -97,16 +76,11 @@ fn dispatch_with_ax_oracle(
     // and give up after the bound.
     let changed = match (&before, element_ptr) {
         (Some(before), Some(ptr)) => poll_until(AX_ORACLE_WAIT, AX_ORACLE_POLL, || {
-            read_ax_key_state(pid, window_id, ptr)
-                .is_some_and(|after| ax_state_changed(before, &after))
-        }),
+            read_ax_key_state(pid, window_id, ptr).filter(|after| ax_state_changed(before, after))
+        })
+        .is_some(),
         _ => false,
     };
-    if owns_element {
-        if let Some(ptr) = element_ptr {
-            unsafe { CFRelease(ptr as _) };
-        }
-    }
     result?;
     Ok(changed)
 }
@@ -115,24 +89,6 @@ fn dispatch_with_ax_oracle(
 const AX_ORACLE_WAIT: std::time::Duration = std::time::Duration::from_millis(60);
 /// Interval between the oracle's reads of the element.
 const AX_ORACLE_POLL: std::time::Duration = std::time::Duration::from_millis(5);
-
-/// Read `done` every `poll` until it holds or `wait` passes; whether it held.
-fn poll_until(
-    wait: std::time::Duration,
-    poll: std::time::Duration,
-    mut done: impl FnMut() -> bool,
-) -> bool {
-    let deadline = std::time::Instant::now() + wait;
-    loop {
-        std::thread::sleep(poll.min(deadline.saturating_duration_since(std::time::Instant::now())));
-        if done() {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-    }
-}
 
 fn ax_state_changed(before: &AxKeyState, after: &AxKeyState) -> bool {
     matches!((&before.value, &after.value), (Some(before), Some(after)) if before != after)
@@ -232,15 +188,9 @@ fn popup_key_refusal(
     element_ptr: Option<usize>,
     doing: &str,
 ) -> Option<ToolResult> {
-    let (element, owned) = match element_ptr {
-        Some(ptr) => (ptr as AXUIElementRef, false),
-        None => (
-            unsafe { crate::ax::exact_target::focused_element_in_window(pid, window_id) }?,
-            true,
-        ),
-    };
-    let refusal = (unsafe { copy_string_attr(element, "AXRole") }.as_deref()
-        == Some("AXPopUpButton")
+    let owned = addressed_or_focused(pid, Some(window_id), element_ptr)?;
+    let element = *owned;
+    (unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXPopUpButton")
         && !super::set_value::popup_menu_is_open(element)
         && crate::key_focus_guard::menu_open_would_raise(pid, window_id))
     .then(|| {
@@ -258,11 +208,7 @@ fn popup_key_refusal(
             doing,
             Some(&current),
         )
-    });
-    if owned {
-        unsafe { CFRelease(element as _) };
-    }
-    refusal
+    })
 }
 
 fn should_route_background_menu_equivalent(
@@ -349,20 +295,23 @@ impl super::backend::Native {
         input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Key>,
     ) -> ToolResult {
         let cua_driver_core::os_backend::Input {
-            args,
+            call,
             action,
             desktop,
             pid,
             window_id,
             element: resolved,
             point,
-            delivery,
         } = input;
-        let cua_driver_core::os_backend::Key { key, modifiers } = action;
+        let cua_driver_core::os_backend::Key {
+            key,
+            modifiers,
+            locked: locked_input,
+        } = action;
         if desktop {
             let key_for_input = key.clone();
-            super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &args).await;
-            let prompt = PromptInput::from_args(&args);
+            super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &call).await;
+            let prompt = call.prompt;
             let result = spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::keyboard::press_key_global(prompt, &key_for_input, &modifier_refs)
@@ -382,7 +331,7 @@ impl super::backend::Native {
             };
         }
         let pid = pid as i32;
-        let delivery_mode = delivery;
+        let delivery_mode = call.delivery;
         let mut modifiers = modifiers;
         let key_raw = key;
         let (element_index, window_id, pre_focus_guard) = resolved.into_parts(window_id);
@@ -453,8 +402,6 @@ impl super::backend::Native {
             }
         }
 
-        let locked_input = args.get("locked_input").and_then(Value::as_bool) == Some(true);
-
         // ── Menu key equivalents in a background app (#7892) ──
         // Background key events never reach a native app's menu key
         // equivalents (cmd+a Select All in TextEdit). Such a
@@ -468,7 +415,7 @@ impl super::backend::Native {
                 match super::menu_equivalent::try_run_background_menu_equivalent(
                     super::menu_equivalent::BackgroundMenuTarget {
                         state: &self.state,
-                        args: &args,
+                        call: &call,
                         pid,
                         window_id: wid,
                         modifiers: &modifiers,
@@ -532,27 +479,19 @@ impl super::backend::Native {
             }
         }
 
-        let (_mutation_lease, under_lock) = if !fg {
-            if let Some(wid) = window_id {
-                match super::gate_background_keys(
-                    pid,
-                    wid,
-                    pre_focus_ptr,
-                    super::window_keyboard_action(
-                        cua_driver_core::background_input::BackgroundAction::GenericKey,
-                    ),
-                    locked_input,
-                )
-                .await
+        let under_lock = match window_id.filter(|_| !fg) {
+            Some(wid) => {
+                let action = super::window_keyboard_action(
+                    cua_driver_core::background_input::BackgroundAction::GenericKey,
+                );
+                match super::gate_background_keys(pid, wid, pre_focus_ptr, action, locked_input)
+                    .await
                 {
-                    Ok((lease, under_lock)) => (Some(lease), under_lock),
-                    Err(refusal_result) => return refusal_result,
+                    Ok(under_lock) => under_lock,
+                    Err(refusal) => return refusal,
                 }
-            } else {
-                (None, false)
             }
-        } else {
-            (None, false)
+            None => false,
         };
 
         // The addressed window must be the app's confirmed key window before
@@ -581,11 +520,10 @@ impl super::backend::Native {
                     pid: pid as u32,
                     window_id: window_id.map(u64::from),
                     point,
-                    parent: &args,
+                    parent: &call,
                     native: false,
                 },
                 fg,
-                _mutation_lease.as_ref(),
                 None,
             )
             .await
@@ -600,7 +538,7 @@ impl super::backend::Native {
         if !px_focus {
             super::cursor_tools::position_keyboard_cursor(
                 &self.state,
-                &args,
+                &call,
                 window_id,
                 pre_focus_guard.as_ref(),
             )
@@ -617,7 +555,7 @@ impl super::backend::Native {
         // wildcard snapshot suppressor and the targeted FocusGuard lease.
         let prior_front = focus_guard::prior_front();
         let snapshot = WindowChangeDetector::snapshot(prior_front);
-        let prompt = PromptInput::from_args(&args);
+        let prompt = call.prompt;
 
         let result = focus_guard::with_focus_suppressed(
             (!fg).then_some(pid),
@@ -790,27 +728,6 @@ mod tests {
         assert!(screen_sharing_modifier_delivery_error(true, true, true, Some(7)).is_none());
         assert!(screen_sharing_modifier_delivery_error(true, false, false, None).is_none());
         assert!(screen_sharing_modifier_delivery_error(false, true, false, None).is_none());
-    }
-
-    #[test]
-    fn the_oracle_returns_on_the_first_changed_read() {
-        let mut reads = 0;
-        assert!(poll_until(
-            std::time::Duration::from_secs(5),
-            AX_ORACLE_POLL,
-            || {
-                reads += 1;
-                reads == 2
-            }
-        ));
-        assert_eq!(reads, 2, "no read after the change");
-    }
-
-    #[test]
-    fn the_oracle_gives_up_at_its_bound() {
-        let started = std::time::Instant::now();
-        assert!(!poll_until(AX_ORACLE_WAIT, AX_ORACLE_POLL, || false));
-        assert!(started.elapsed() >= AX_ORACLE_WAIT);
     }
 
     #[test]

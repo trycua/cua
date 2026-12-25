@@ -4,7 +4,7 @@
 //! Transport-independent subscriptions. The desktop journal carries only
 //! metadata. A frame travels exclusively on its authorized producer's feed.
 
-use super::{DesktopSnapshot, DesktopState, Event};
+use super::{BackgroundMachine, DesktopSnapshot, Event};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -37,11 +37,11 @@ pub struct DesktopUpdate {
 }
 
 pub struct DesktopWatch<'a> {
-    desktop: &'a DesktopState,
+    desktop: &'a BackgroundMachine,
     cursor: DesktopSnapshot,
 }
 
-impl DesktopState {
+impl BackgroundMachine {
     pub fn subscribe(&self) -> DesktopWatch<'_> {
         DesktopWatch {
             desktop: self,
@@ -110,7 +110,7 @@ impl DesktopWatch<'_> {
 /// The publishing half of one live surface, not a global frame cache.
 #[derive(Clone)]
 pub struct Repaint {
-    desktop: &'static DesktopState,
+    desktop: &'static BackgroundMachine,
     window: u64,
     frames: watch::Sender<u64>,
 }
@@ -133,7 +133,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_read_cannot_redirect_the_feeder_while_activation_is_starting() {
-        let state = DesktopState::default();
+        let state = BackgroundMachine::default();
         state.install(|_| panic!("changed an active subscription"));
         let _call = crate::tool::DesktopCall::acquire().await.unwrap();
         state.observe_target(Window { id: 3, pid: 4 });
@@ -141,7 +141,7 @@ mod tests {
 
     #[test]
     fn only_a_new_paint_of_this_surface_or_an_owned_change_prompts_readback() {
-        let state = DesktopState::default();
+        let state = BackgroundMachine::default();
         let target = Window { id: 8, pid: 2 };
         state.publish(Event::Paint(8));
         let before = state.snapshot();
@@ -160,7 +160,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_structural_wait_ignores_damage_and_observes_disconnect() {
-        let state = DesktopState::default();
+        let state = BackgroundMachine::default();
         state.publish(Event::Connected);
         let mut watch = state.subscribe();
         state.publish(Event::Paint(7));
@@ -181,7 +181,7 @@ mod tests {
 
     #[tokio::test]
     async fn subscriptions_recover_after_overflow_and_coalesce_paint() {
-        let state = DesktopState::default();
+        let state = BackgroundMachine::default();
         let mut watch = state.subscribe();
         let focus = Event::Focus(Window { id: 1, pid: 2 });
         state.publish(focus);
@@ -206,7 +206,7 @@ mod tests {
 
     #[test]
     fn a_destroy_without_a_pid_still_retires_the_matching_hints() {
-        let state = DesktopState::default();
+        let state = BackgroundMachine::default();
         let held = Window { id: 8, pid: 2 };
         state.publish(Event::Focus(held));
         state.publish(Event::Menu(held, true));
@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn a_late_close_cannot_erase_a_different_owner_of_the_same_id() {
-        let state = DesktopState::default();
+        let state = BackgroundMachine::default();
         let old = Window { id: 8, pid: 2 };
         let new = Window { id: 8, pid: 3 };
         state.publish(Event::Menu(old, true));

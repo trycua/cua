@@ -26,13 +26,13 @@ impl super::backend::Native {
         input: cua_driver_core::os_backend::Input<Self, String>,
     ) -> ToolResult {
         let cua_driver_core::os_backend::Input {
-            args,
+            call,
             action: value,
             pid,
             element: resolved,
-            delivery,
             ..
         } = input;
+        let delivery = call.delivery;
         let xid = match &resolved {
             cua_driver_core::element_token::ResolvedElement::Element { window_id, .. } => {
                 *window_id
@@ -58,10 +58,10 @@ impl super::backend::Native {
         let value_for_task = value.clone();
         let xid_opt = Some(xid);
 
-        let cursor_id = resolve_cursor_key(&args);
+        let cursor_id = resolve_cursor_key(&call);
         position_named_session_keyboard_cursor(
             &self.state,
-            &args,
+            &call,
             pid,
             xid,
             Some(token.clone()),
@@ -77,7 +77,7 @@ impl super::backend::Native {
             delivery,
             pid,
             xid,
-            move || crate::atspi::write_token_value(pid, &target, &value_for_task),
+            move |_| crate::atspi::write_token_value(pid, &target, &value_for_task),
         )
         .await
         {
@@ -155,10 +155,11 @@ impl super::backend::Native {
         let typed = spawn_blocking_bounded(
             "set_value keyboard fallback",
             foreground_budget(value.len()),
-            move || -> anyhow::Result<(Option<crate::input::FocusGuardReport>, Option<String>)> {
+            move |req| -> anyhow::Result<(Option<crate::input::FocusGuardReport>, Option<String>)> {
                 let (win, lx, ly) = resolve_element_local_coords(pid, &target, xid_opt)?;
                 if is_combo {
                     return pick_from_popup(
+                        req,
                         &cursor_id,
                         pid,
                         &target,
@@ -170,36 +171,41 @@ impl super::backend::Native {
                 if foreground_route {
                     let (sx, sy) = window_local_to_screen(win, lx, ly)?;
                     crate::interaction::with_x11_foreground(
+                        req,
                         win,
                         crate::input::ForegroundOptions::keyboard(),
                         crate::interaction::session_policy().menu,
-                        || {
+                        |req| {
                             crate::input::send_click_xtest_desktop(
+                                req,
                                 sx.round() as i32,
                                 sy.round() as i32,
                                 1,
                                 1,
                             )?;
                             std::thread::sleep(std::time::Duration::from_millis(80));
-                            crate::input::send_key_xtest("a", &["ctrl"])?;
-                            crate::input::send_type_text_xtest(&value_for_keys)?;
-                            crate::input::send_key_xtest("Tab", &[])
+                            crate::input::send_key_xtest(req, "a", &["ctrl"])?;
+                            crate::input::send_type_text_xtest(req, &value_for_keys)?;
+                            crate::input::send_key_xtest(req, "Tab", &[])
                         },
                     )?;
                     return Ok((None, None));
                 }
-                let (_, guard) = crate::input::focus_guard::guarded(Some(pid), || {
-                    x11_pixel_click_no_focus_steal(&cursor_id, win, lx as i32, ly as i32, 1, 1)?;
+                let (_, guard) = crate::input::focus_guard::guarded(req, Some(pid), || {
+                    x11_pixel_click_no_focus_steal(
+                        req, &cursor_id, win, lx as i32, ly as i32, 1, 1,
+                    )?;
                     std::thread::sleep(std::time::Duration::from_millis(80));
-                    background_virtual_key(&cursor_id, pid, win, "a", &["ctrl"])?;
+                    background_virtual_key(req, &cursor_id, pid, win, "a", &["ctrl"])?;
                     background_virtual_text(
+                        req,
                         &cursor_id,
                         pid,
                         win,
                         &value_for_keys,
                         crate::input::TypePacing::default(),
                     )?;
-                    background_virtual_key(&cursor_id, pid, win, "Tab", &[])?;
+                    background_virtual_key(req, &cursor_id, pid, win, "Tab", &[])?;
                     Ok(())
                 })?;
                 Ok((guard, None))
@@ -274,6 +280,7 @@ const POPUP_OPTIONS_WAIT: std::time::Duration = std::time::Duration::from_millis
 /// open), so no popup is left behind. Returns the focus guard report and a
 /// warning when the popup could not be closed after the pick.
 fn pick_from_popup(
+    req: crate::input::Request<'_>,
     cursor_id: &str,
     pid: u32,
     token: &crate::atspi::TokenElement,
@@ -287,9 +294,9 @@ fn pick_from_popup(
         }
         if foreground {
             // Inside the click's transaction: the target still has the focus.
-            crate::input::send_key_xtest("Escape", &[])
+            crate::input::send_key_xtest(req, "Escape", &[])
         } else {
-            background_virtual_key(cursor_id, pid, win, "Escape", &[]).map(|_| ())
+            background_virtual_key(req, cursor_id, pid, win, "Escape", &[]).map(|_| ())
         }
     };
     let pick = || {
@@ -303,18 +310,25 @@ fn pick_from_popup(
         // the popup is gone instead of closing it before the pick.
         let (sx, sy) = window_local_to_screen(win, lx, ly)?;
         let (warning, _report) = crate::interaction::with_x11_foreground(
+            req,
             win,
             crate::input::ForegroundOptions::pointer(),
             crate::interaction::session_policy().menu,
-            || {
-                crate::input::send_click_xtest_desktop(sx.round() as i32, sy.round() as i32, 1, 1)?;
+            |req| {
+                crate::input::send_click_xtest_desktop(
+                    req,
+                    sx.round() as i32,
+                    sy.round() as i32,
+                    1,
+                    1,
+                )?;
                 open_and_pick()
             },
         )?;
         return Ok((None, warning));
     }
-    let (warning, guard) = crate::input::focus_guard::guarded(Some(pid), || {
-        x11_pixel_click_no_focus_steal(cursor_id, win, lx as i32, ly as i32, 1, 1)?;
+    let (warning, guard) = crate::input::focus_guard::guarded(req, Some(pid), || {
+        x11_pixel_click_no_focus_steal(req, cursor_id, win, lx as i32, ly as i32, 1, 1)?;
         open_and_pick()
     })?;
     Ok((guard, warning))

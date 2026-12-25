@@ -39,10 +39,10 @@ switch is outside this request. The terminal states have self-loops.
 
 ## Verification
 
-EveryState 0.3.1 and TLC 2.19 (tla2tools 1.7.4) each generated 7,640
+EveryState 0.3.1 generated 7,640
 states, reached 416 distinct states at depth 8 and left zero queued.
-Both exited 0 with all seven invariants satisfied and deadlock checking
-on. All eight controls exited 12 in each engine on the named invariant.
+It exited 0 with all seven invariants satisfied and deadlock checking
+on. All eight controls exited 12 on the named invariant.
 The independent `run` and `proof` variables track the evidence across
 focus changes, separate from the implementation’s candidate timer.
 

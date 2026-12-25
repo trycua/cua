@@ -5,7 +5,7 @@
 //! A single worker per target observes both, including delayed responses
 //! to a background action. Direct input never starts a worker.
 
-use super::{DesktopMode, DesktopState, UndoWatch};
+use super::{BackgroundMachine, DesktopMode, UndoWatch};
 use std::{
     collections::HashMap,
     sync::MutexGuard,
@@ -229,7 +229,7 @@ pub struct FocusOps {
 }
 
 pub struct OrderWatch {
-    desktop: &'static DesktopState,
+    desktop: &'static BackgroundMachine,
     target: i32,
     front: i32,
     order: bool,
@@ -255,7 +255,7 @@ impl Drop for OrderWatch {
     }
 }
 
-impl DesktopState {
+impl BackgroundMachine {
     fn order(&self) -> MutexGuard<'_, WatchTable> {
         self.order.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -289,6 +289,18 @@ impl DesktopState {
             undo,
             ops,
         })
+    }
+
+    /// Whether an action on `target`, or on any target, runs or just ended, so
+    /// a change by that target answers it. Not once the driver activated an app
+    /// since: the change is that activation then.
+    pub fn guards(&self, target: Option<i32>) -> bool {
+        let (now, watches) = (Instant::now(), self.order());
+        let guards = |w: &Watch| w.is_live(now) && w.undo.current();
+        match target {
+            Some(target) => watches.watches.get(&target).is_some_and(guards),
+            None => watches.watches.values().any(guards),
+        }
     }
 
     fn watch_order(&'static self, target: i32, ops: FocusOps) {
@@ -341,6 +353,29 @@ fn step_order_watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_target_is_guarded_through_its_action_and_the_tail_only() {
+        let machine = BackgroundMachine::default();
+        let begin = |target, now| {
+            let undo = UndoWatch::arm();
+            let epoch = undo.epoch();
+            machine.order().begin(target, 7, true, undo, now, epoch);
+        };
+        assert!(!machine.guards(None));
+        let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(60)) else {
+            return;
+        };
+        begin(42, long_ago);
+        assert!(machine.guards(Some(42)) && machine.guards(None), "acting");
+        assert!(!machine.guards(Some(43)), "another app");
+        machine.order().finish(42, 7, long_ago);
+        assert!(!machine.guards(Some(42)) && !machine.guards(None), "over");
+        begin(42, long_ago);
+        machine.order().finish(42, 7, Instant::now());
+        assert!(machine.guards(Some(42)), "just ended");
+    }
+
     #[test]
     fn sticky_order_survives_overlapping_and_tail_watches_for_same_pair() {
         let mut table = WatchTable::default();

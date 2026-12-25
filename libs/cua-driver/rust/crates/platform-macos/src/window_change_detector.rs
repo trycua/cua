@@ -68,9 +68,6 @@ pub struct Changes {
     pub earlier_new_windows: Vec<WindowEvent>,
     /// The previous action made another app frontmost after it returned.
     pub earlier_foreground_changed: bool,
-    /// A synchronous window comparison ran. If false, an empty list
-    /// conveys no information about what opened.
-    pub polled: bool,
     /// The caller explicitly skipped the synchronous report.
     pub deferred: bool,
 }
@@ -82,15 +79,7 @@ impl Changes {
             foreground_changed: false,
             earlier_new_windows: Vec::new(),
             earlier_foreground_changed: false,
-            polled: true,
             deferred: false,
-        }
-    }
-
-    pub fn not_polled() -> Self {
-        Self {
-            polled: false,
-            ..Self::no_change()
         }
     }
 
@@ -98,7 +87,7 @@ impl Changes {
     pub fn deferred() -> Self {
         Self {
             deferred: true,
-            ..Self::not_polled()
+            ..Self::no_change()
         }
     }
 
@@ -354,11 +343,6 @@ impl Snapshot {
         }
     }
 
-    /// Frontmost pid at snapshot time, if any.
-    pub fn front_pid(&self) -> Option<i32> {
-        self.front_pid
-    }
-
     pub fn detect(self) -> Changes {
         let (timeout, plan) = (self.timeout, self.plan);
         self.report(timeout, plan, observe_host)
@@ -380,7 +364,7 @@ impl Snapshot {
             MacReport::Disabled | MacReport::Deferred => self.detect(),
             _ => cua_driver_core::desktop_state::spawn_blocking(move || self.detect())
                 .await
-                .unwrap_or_else(|_| Changes::not_polled()),
+                .unwrap_or_else(|_| Changes::no_change()),
         }
     }
 
@@ -391,13 +375,13 @@ impl Snapshot {
         mut observe: impl FnMut() -> (Vec<WindowInfo>, Option<i32>),
     ) -> Changes {
         if report == MacReport::Disabled && self.earlier.is_empty() && self.lease.is_none() {
-            return Changes::not_polled();
+            return Changes::no_change();
         }
         let started = Instant::now();
         let until = started + timeout;
         let mut epoch = desktop().snapshot().epoch;
         let mut result = match report {
-            MacReport::Disabled => Changes::not_polled(),
+            MacReport::Disabled => Changes::no_change(),
             MacReport::Deferred => Changes::deferred(),
             MacReport::Sample => self
                 .observe_once(&mut observe)
@@ -468,14 +452,6 @@ fn observe_host() -> (Vec<WindowInfo>, Option<i32>) {
 
 // ── Tests ────────────────────────────────────────────────────────────────────
 
-/// Exercise the same policy as the adapter, without WindowServer access.
-#[cfg(test)]
-pub(crate) fn observe_quiet_window_list() {
-    let snap = WindowChangeDetector::capture_from(HashSet::new(), Some(7), false, None);
-    let _ = snap.detect_bounded_with(Duration::from_secs(1), || (Vec::new(), Some(7)));
-    desktop().end_detached();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,6 +475,7 @@ mod tests {
             current_space_id: None,
             on_current_space: None,
             space_ids: None,
+            kind: Default::default(),
         }
     }
 
@@ -589,11 +566,7 @@ mod tests {
         assert!(structured.get("new_windows").is_none());
         assert_eq!(structured["earlier_new_windows"][0]["window_id"], 101);
 
-        for empty in [
-            Changes::no_change(),
-            Changes::not_polled(),
-            Changes::deferred(),
-        ] {
+        for empty in [Changes::no_change(), Changes::deferred()] {
             let mut structured = serde_json::json!({});
             empty.add_window_identity(&mut structured);
             assert_eq!(structured, serde_json::json!({}));
@@ -603,7 +576,6 @@ mod tests {
     #[test]
     fn changes_result_suffix_single_new_window_with_title() {
         let c = Changes {
-            polled: true,
             new_windows: vec![WindowEvent {
                 window_id: 99,
                 pid: 100,
@@ -623,7 +595,6 @@ mod tests {
     #[test]
     fn changes_result_suffix_groups_windows_by_app() {
         let c = Changes {
-            polled: true,
             new_windows: vec![
                 WindowEvent {
                     window_id: 1,
@@ -658,7 +629,6 @@ mod tests {
     #[test]
     fn changes_result_suffix_foreground_change_only() {
         let c = Changes {
-            polled: true,
             new_windows: vec![],
             foreground_changed: true,
             ..Changes::no_change()
@@ -673,7 +643,6 @@ mod tests {
     #[test]
     fn changes_result_suffix_empty_title_is_dropped() {
         let c = Changes {
-            polled: true,
             new_windows: vec![WindowEvent {
                 window_id: 1,
                 pid: 100,
@@ -734,16 +703,12 @@ mod tests {
             panic!("a zero timeout must not observe the host")
         });
         assert!(started.elapsed() < Duration::from_millis(25));
-        assert!(!changes.polled);
         assert!(!changes.needs_restore());
         assert_eq!(changes.result_suffix(), "");
     }
 
-    /// The other half of the pair above: a poll that ran is `polled` whether
-    /// or not anything opened before its deadline, so a skipped poll never
-    /// reads as a quiet one.
     #[test]
-    fn a_poll_that_ran_is_polled_even_when_it_times_out() {
+    fn a_poll_that_times_out_reports_nothing() {
         let snap = WindowChangeDetector::capture_from(HashSet::from([1]), Some(7), false, None);
         let mut observations = 0;
         let _serial = lock(&TAIL_TEST_LOCK);
@@ -755,7 +720,6 @@ mod tests {
                 (vec![win(1, 7, "App", "Main")], Some(7))
             },
         );
-        assert!(changes.polled);
         assert!(observations >= 2);
         assert!(changes.new_windows.is_empty());
         assert!(!changes.foreground_changed);
@@ -772,7 +736,6 @@ mod tests {
                 Some(8),
             )
         });
-        assert!(changes.polled);
         assert!(changes.foreground_changed);
         assert_eq!(
             changes
@@ -793,10 +756,10 @@ mod tests {
         // fell back to a live frontmost read.
         let bogus_prior = Some(424242_i32);
         let snap = WindowChangeDetector::capture_from(HashSet::new(), bogus_prior, false, None);
-        assert_eq!(snap.front_pid(), bogus_prior);
+        assert_eq!(snap.front_pid, bogus_prior);
 
         let snap_none = WindowChangeDetector::capture_from(HashSet::new(), None, true, None);
-        assert_eq!(snap_none.front_pid(), None);
+        assert_eq!(snap_none.front_pid, None);
         assert!(snap_none.lease.is_none(), "no frontmost pid means no lease");
     }
 
@@ -818,7 +781,7 @@ mod tests {
                     (vec![win(1, 7, "App", "Main")], Some(7))
                 });
                 assert_eq!(reads, 1, "a quiet report must not wait for a second read");
-                assert!(changes.polled && !changes.needs_restore());
+                assert!(!changes.needs_restore());
                 assert!(desktop().has_detached());
                 desktop().end_detached();
             })
@@ -836,7 +799,7 @@ mod tests {
         // every visible window against the intentionally empty baseline.
         let _serial = lock(&TAIL_TEST_LOCK);
         let changes = snap.detect();
-        assert!(changes.deferred && !changes.polled);
+        assert!(changes.deferred);
         assert!(desktop().has_detached());
         desktop().end_detached();
     }
@@ -882,7 +845,7 @@ mod tests {
             panic!("a skipped wait must not read the window list")
         });
         let elapsed = started.elapsed();
-        assert!(changes.deferred && !changes.polled);
+        assert!(changes.deferred);
         assert!(!changes.needs_restore());
         assert!(
             elapsed < Duration::from_millis(100),
@@ -929,7 +892,7 @@ mod tests {
                 })
                 .await;
             drop(call);
-            assert!(changes.polled && !changes.needs_restore());
+            assert!(!changes.needs_restore());
             assert!(desktop().has_detached(), "the remainder runs detached");
             let next = tokio::time::timeout(Duration::from_secs(5), DesktopCall::acquire())
                 .await

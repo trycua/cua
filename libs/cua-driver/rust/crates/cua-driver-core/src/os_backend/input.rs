@@ -6,9 +6,11 @@
 
 use super::OsBackend;
 use crate::{
+    call::{Call, Pixels},
     delivery::DeliveryMode,
     element_token::ResolvedElement,
     protocol::ToolResult,
+    security_prompt::PromptInput,
     snapshot_store::SnapshotPayload,
     text_sanitize::strip_unless_literal,
     tool_args::{parse_typed_projection, ArgsExt},
@@ -22,19 +24,38 @@ use serde_json::{json, Value};
 pub struct Key {
     pub key: String,
     pub modifiers: Vec<String>,
+    /// Hold the background lock across the check, the keys and the readback.
+    pub locked: bool,
 }
 
-/// Native extensions (security context, session, diagnostics) are carried
-/// through unchanged. A token's window takes precedence over an inferred one.
+pub struct Text {
+    pub text: String,
+    /// The pause between characters, if the caller asked for one.
+    pub delay_ms: Option<u64>,
+    pub locked: bool,
+}
+
+/// One action on one resolved target. A token's window takes precedence over
+/// an inferred one.
 pub struct Input<B: OsBackend, T> {
-    pub args: Value,
+    pub call: Call,
     pub action: T,
     pub desktop: bool,
     pub pid: u32,
     pub window_id: Option<u64>,
     pub element: ResolvedElement<<B::Snapshot as SnapshotPayload>::Element>,
     pub point: Option<(f64, f64)>,
-    pub delivery: DeliveryMode,
+}
+
+/// The process a call names, by pid or by the token of an element in it.
+fn target_pid<B: OsBackend>(os: &B, args: &Value, call: &Call) -> Result<u32, ToolResult> {
+    let pid = if B::PLATFORM == Platform::Macos {
+        os.snapshots().target_pid(args)? as u32
+    } else {
+        args.require_u32("pid")?
+    };
+    os.admit_pid(pid, call.prompt)?;
+    Ok(pid)
 }
 
 impl<B: OsBackend, T> Input<B, T> {
@@ -47,23 +68,29 @@ impl<B: OsBackend, T> Input<B, T> {
 
     fn keyboard(
         os: &B,
-        args: Value,
+        args: &Value,
         name: &str,
-        parse: impl FnOnce(&Value, bool) -> Result<T, ToolResult>,
+        parse: impl FnOnce(bool) -> Result<T, ToolResult>,
     ) -> Result<Self, ToolResult> {
+        let call = Call::parse(args);
         let desktop = args.get("pid").is_none()
             && if B::PLATFORM == Platform::Linux {
-                args["scope"] == "desktop" || args["coordinate_frame"] == "desktop"
+                call.desktop_frame
             } else {
-                args["scope"] == "desktop" && args.get("window_id").is_none()
+                call.desktop_scope && args.get("window_id").is_none()
             };
-        let action = parse(&args, desktop)?;
-        let pid = if desktop { 0 } else { os.target_pid(&args)? };
-        let input = Self::resolve(os, args, action, desktop, pid)?;
+        let action = parse(desktop)?;
+        let pid = if desktop || B::PLATFORM == Platform::Linux && args.get("pid").is_none() {
+            0
+        } else {
+            target_pid(os, args, &call)?
+        };
+        let input = Self::resolve(os, args, call, action, desktop, pid)?;
         if !desktop {
-            let x = input.args["x"].as_f64();
-            let y = input.args["y"].as_f64();
-            if x.is_some() != y.is_some() {
+            // A coordinate that is not a number is refused as well: without
+            // it the keys would go to whatever holds the focus.
+            let given = |name: &str| !args[name].is_null();
+            if (given("x") || given("y")) && input.point.is_none() {
                 return Err(invalid_pointer_arguments(
                     name,
                     "x and y must be passed together (a pixel focus point), or neither",
@@ -80,7 +107,8 @@ impl<B: OsBackend, T> Input<B, T> {
 
     fn resolve(
         os: &B,
-        args: Value,
+        args: &Value,
+        call: Call,
         action: T,
         desktop: bool,
         pid: u32,
@@ -88,64 +116,64 @@ impl<B: OsBackend, T> Input<B, T> {
         let element = if desktop {
             ResolvedElement::None
         } else {
-            os.snapshots().resolve(pid as i32, &args)?
+            os.snapshots().resolve(pid as i32, args)?
         };
         let window_id = match &element {
             ResolvedElement::Element { window_id, .. } => Some(*window_id),
             ResolvedElement::None => args.opt_u64("window_id"),
         };
-        let delivery = DeliveryMode::from_args(&args);
         let point = args["x"].as_f64().zip(args["y"].as_f64());
         Ok(Self {
-            args,
+            call,
             action,
             desktop,
             pid,
             window_id,
             element,
             point,
-            delivery,
         })
     }
 }
 
 impl<B: OsBackend> Input<B, Key> {
-    pub(super) fn key(os: &B, args: Value) -> Result<Self, ToolResult> {
-        Self::keyboard(os, args, "press_key", |args, desktop| {
-            if desktop {
+    pub(super) fn key(os: &B, args: &Value) -> Result<Self, ToolResult> {
+        Self::keyboard(os, args, "press_key", |desktop| {
+            let (key, modifiers) = if desktop {
                 let input = parse_typed_projection::<PressKeyInput>("press_key", args)?;
-                Ok(Key {
-                    key: input.key,
-                    modifiers: input.modifiers.unwrap_or_default(),
-                })
+                (input.key, input.modifiers.unwrap_or_default())
             } else {
-                Ok(Key {
-                    key: args.require_str("key")?,
-                    modifiers: args.str_array("modifiers"),
-                })
-            }
+                (args.require_str("key")?, args.str_array("modifiers"))
+            };
+            Ok(Key {
+                key,
+                modifiers,
+                locked: args["locked_input"] == true,
+            })
         })
     }
 }
 
-impl<B: OsBackend> Input<B, String> {
-    pub(super) fn text(os: &B, args: Value) -> Result<Self, ToolResult> {
-        Self::keyboard(os, args, "type_text", |args, desktop| {
+impl<B: OsBackend> Input<B, Text> {
+    pub(super) fn text(os: &B, args: &Value) -> Result<Self, ToolResult> {
+        Self::keyboard(os, args, "type_text", |desktop| {
             let text = if desktop {
                 parse_typed_projection::<TypeTextInput>("type_text", args)?.text
             } else {
                 args.require_str("text")?
             };
-            Ok(strip_unless_literal(&text, args).into_owned())
+            Ok(Text {
+                text: strip_unless_literal(&text, args).into_owned(),
+                delay_ms: args.opt_u64("delay_ms"),
+                locked: args["locked_input"] == true,
+            })
         })
     }
+}
 
-    pub(super) fn value(os: &B, args: Value) -> Result<Self, ToolResult> {
-        let pid = if B::PLATFORM == Platform::Linux {
-            args.require_u32("pid")?
-        } else {
-            os.target_pid(&args)?
-        };
+impl<B: OsBackend> Input<B, String> {
+    pub(super) fn value(os: &B, args: &Value) -> Result<Self, ToolResult> {
+        let call = Call::parse(args);
+        let pid = target_pid(os, args, &call)?;
         let value = match &args["value"] {
             Value::String(text) => text.clone(),
             Value::Number(number) if B::PLATFORM == Platform::Linux => number.to_string(),
@@ -157,7 +185,7 @@ impl<B: OsBackend> Input<B, String> {
             }
             _ => args.require_str("value")?,
         };
-        let input = Self::resolve(os, args, value, false, pid)?;
+        let input = Self::resolve(os, args, call, value, false, pid)?;
         if input.index().is_none() {
             return Err(ToolResult::error(
                 "set_value requires element_token to address the target element.",
@@ -192,8 +220,9 @@ pub fn invalid_pointer_arguments(tool: &str, detail: &str) -> ToolResult {
     }))
 }
 
+#[derive(Clone)]
 pub struct Drag {
-    pub args: Value,
+    pub call: Call,
     pub pid: Option<u32>,
     pub window_id: Option<u64>,
     pub points: [(f64, f64); 2],
@@ -201,7 +230,6 @@ pub struct Drag {
     pub modifiers: Vec<String>,
     pub duration_ms: u64,
     pub steps: usize,
-    pub delivery: DeliveryMode,
 }
 
 fn drag_steps(args: &Value) -> usize {
@@ -209,13 +237,13 @@ fn drag_steps(args: &Value) -> usize {
 }
 
 impl Drag {
-    pub(super) fn parse<B: OsBackend>(os: &B, args: Value) -> Result<Self, ToolResult> {
-        let desktop = args["scope"] == "desktop"
-            && args.get("pid").is_none()
-            && args.get("window_id").is_none();
+    pub(super) fn parse<B: OsBackend>(os: &B, args: &Value) -> Result<Self, ToolResult> {
+        let call = Call::parse(args);
+        let desktop =
+            call.desktop_scope && args.get("pid").is_none() && args.get("window_id").is_none();
         let window_id = args.opt_u64("window_id");
         let (pid, points, button, modifiers) = if desktop {
-            let d = parse_typed_projection::<DragInput>("drag", &args)?;
+            let d = parse_typed_projection::<DragInput>("drag", args)?;
             (
                 None,
                 [(d.from_x, d.from_y), (d.to_x, d.to_y)],
@@ -223,11 +251,7 @@ impl Drag {
                 d.modifier.unwrap_or_default(),
             )
         } else {
-            let pid = if B::PLATFORM == Platform::Linux {
-                args.require_u32("pid")?
-            } else {
-                os.target_pid(&args)?
-            };
+            let pid = target_pid(os, args, &call)?;
             if B::PLATFORM == Platform::Linux && window_id.is_none() {
                 return Err(ToolResult::error("window_id is required on Linux."));
             }
@@ -250,11 +274,10 @@ impl Drag {
                 args.str_array("modifier"),
             )
         };
-        let steps = drag_steps(&args);
+        let steps = drag_steps(args);
         let duration_ms = args.u64_or("duration_ms", 500).min(10_000);
-        let delivery = DeliveryMode::from_args(&args);
         Ok(Self {
-            args,
+            call,
             pid,
             window_id,
             points,
@@ -262,7 +285,6 @@ impl Drag {
             modifiers,
             duration_ms,
             steps,
-            delivery,
         })
     }
 }
@@ -337,8 +359,14 @@ fn scope_required(tool: &str) -> ToolResult {
     }))
 }
 
-fn require_pair(args: &Value, tool: &str) -> Result<(), ToolResult> {
+/// Refuse half a point, and no point at all when the call names no element
+/// either: `target` says whether it does, or needs neither.
+fn require_point(args: &Value, tool: &str, target: bool) -> Result<(), ToolResult> {
     match (args["x"].is_number(), args["y"].is_number()) {
+        (false, false) if !target => Err(invalid_pointer_arguments(
+            tool,
+            "no element_token and no x/y were given (a `target_id` is not an element handle)",
+        )),
         (true, false) => Err(invalid_pointer_arguments(tool, "x was given without y")),
         (false, true) => Err(invalid_pointer_arguments(tool, "y was given without x")),
         _ => Ok(()),
@@ -346,36 +374,33 @@ fn require_pair(args: &Value, tool: &str) -> Result<(), ToolResult> {
 }
 
 impl<B: OsBackend> Input<B, Scroll> {
-    pub(super) fn scroll(os: &B, args: Value) -> Result<Self, ToolResult> {
-        let desktop = args["scope"] == "desktop"
-            && args.get("pid").is_none()
-            && args.get("window_id").is_none();
+    pub(super) fn scroll(os: &B, args: &Value) -> Result<Self, ToolResult> {
+        let call = Call::parse(args);
+        let desktop =
+            call.desktop_scope && args.get("pid").is_none() && args.get("window_id").is_none();
         if desktop {
-            let input = parse_typed_projection::<ScrollInput>("scroll", &args)?;
+            let input = parse_typed_projection::<ScrollInput>("scroll", args)?;
             let action = Scroll {
                 direction: input.direction,
                 by: input.by.unwrap_or(ScrollBy::Line),
                 amount: clamp_amount(input.amount.unwrap_or(3)),
             };
-            return Self::resolve(os, args, action, true, 0);
+            return Self::resolve(os, args, call, action, true, 0);
         }
-        if B::PLATFORM == Platform::Windows && desktop_point(&args) {
+        if B::PLATFORM == Platform::Windows && desktop_point(args) {
             return Err(scope_required("scroll"));
         }
-        let pid = if B::PLATFORM == Platform::Linux {
-            args.require_u32("pid")?
-        } else {
-            os.target_pid(&args)?
-        };
+        let pid = target_pid(os, args, &call)?;
         let direction = serde_json::from_value(Value::String(args.require_str("direction")?))
             .map_err(|error| ToolResult::error(format!("Invalid scroll direction: {error}")))?;
         let by = serde_json::from_value(args.get("by").cloned().unwrap_or(json!("line")))
             .map_err(|error| ToolResult::error(format!("Invalid scroll by: {error}")))?;
         let amount = clamp_amount(args.u64_or("amount", 3));
-        require_pair(&args, "scroll")?;
+        require_point(args, "scroll", true)?;
         let input = Self::resolve(
             os,
             args,
+            call,
             Scroll {
                 direction,
                 by,
@@ -411,46 +436,52 @@ pub struct FocusClick<'a> {
     pub pid: u32,
     pub window_id: Option<u64>,
     pub point: (f64, f64),
+    /// `point` is in native window pixels, not screenshot pixels.
     pub native: bool,
-    pub parent: &'a Value,
+    pub parent: &'a Call,
 }
 
 impl FocusClick<'_> {
-    pub fn arguments(&self, platform: Platform, foreground: bool) -> Value {
-        let (x, y) = self.point;
-        let mut args = json!({
-            "pid": self.pid, "x": x, "y": y,
-            "delivery_mode": if foreground {"foreground"} else {"background"},
-        });
-        if let Some(id) = self.window_id {
-            args["window_id"] = json!(id);
-        }
-        for key in [
-            "session",
-            "_session_id",
-            "_transport_session_id",
-            "cursor_id",
-            "scope",
-            "coordinate_frame",
-        ] {
-            if let Some(value) = self.parent.get(key) {
-                args[key] = value.clone();
-            }
-        }
-        if platform == Platform::Macos {
-            args["action"] = json!(if foreground { "press" } else { "focus" });
-            if self.native {
-                args[crate::snapshot_store::NATIVE_WINDOW_PIXELS_ARG] = json!(true);
-            }
-        } else if self.native {
-            args["_native_coordinates"] = json!(true);
-        }
-        args
+    pub fn call(&self, foreground: bool) -> Call {
+        let mut call = self.parent.clone();
+        call.delivery = if foreground {
+            DeliveryMode::Foreground
+        } else {
+            DeliveryMode::BackgroundStrict
+        };
+        call.pixels = if self.native {
+            Pixels::Native
+        } else {
+            Pixels::Screenshot
+        };
+        // Placing the focus never answers a security prompt.
+        call.prompt = PromptInput::Refuse;
+        call.capture_id = None;
+        call.desktop_read = None;
+        call
     }
 
     pub async fn send<B: OsBackend>(&self, os: &B, foreground: bool) -> Result<(), ToolResult> {
-        let args = self.arguments(B::PLATFORM, foreground);
-        let result = Pointer::parse(os, args)?.deliver(os).await;
+        let call = self.call(foreground);
+        os.admit_pid(self.pid, call.prompt)?;
+        let focus_only = B::PLATFORM == Platform::Macos && !foreground;
+        let result = os
+            .click(Input {
+                call,
+                action: Click {
+                    button: "left".into(),
+                    count: 1,
+                    modifiers: Vec::new(),
+                    action: if focus_only { "focus" } else { "press" }.into(),
+                    debug_image_out: None,
+                },
+                desktop: false,
+                pid: self.pid,
+                window_id: self.window_id,
+                element: ResolvedElement::None,
+                point: Some(self.point),
+            })
+            .await;
         if result.is_error == Some(true) {
             return Err(result);
         }
@@ -465,16 +496,18 @@ impl FocusClick<'_> {
 
 /// Hover has its own validation and never reaches button dispatch.
 pub struct Hover {
-    pub args: Value,
+    pub call: Call,
     pub point: (f64, f64),
     pub desktop: bool,
+    pub dwell_ms: Option<u64>,
     pub window: Option<crate::desktop_state::Window>,
 }
 
 impl Hover {
-    fn parse(args: Value, platform: Platform) -> Result<Self, ToolResult> {
-        let point = crate::tool_args::hover_point(&args)?;
-        let desktop = args["scope"] == "desktop";
+    fn parse(args: &Value, platform: Platform) -> Result<Self, ToolResult> {
+        let point = crate::tool_args::hover_point(args)?;
+        let call = Call::parse(args);
+        let desktop = call.desktop_scope;
         let window = if !desktop && args.get("window_id").is_some() {
             let pid = args.require_u32("pid")?;
             let id = args.require_u64("window_id")?;
@@ -491,9 +524,10 @@ impl Hover {
             return Err(ToolResult::error("Enable the agent cursor for this session to move its overlay, or choose desktop scope to move the real pointer."));
         }
         Ok(Self {
-            args,
+            call,
             point,
             desktop,
+            dwell_ms: args.opt_u64("dwell_ms"),
             window,
         })
     }
@@ -503,10 +537,10 @@ impl Hover {
 fn real_pointer_control_requires_explicit_desktop_scope() {
     for platform in [Platform::Macos, Platform::Linux, Platform::Windows] {
         for scope in [None, Some("window"), Some("desktop")] {
-            let hover = Hover::parse(json!({"x":0,"y":1,"scope":scope}), platform).unwrap();
+            let hover = Hover::parse(&json!({"x":0,"y":1,"scope":scope}), platform).unwrap();
             assert_eq!(hover.desktop, scope == Some("desktop"));
         }
-        assert!(Hover::parse(json!({"x":3,"y":5,"pid":9}), platform).is_err());
+        assert!(Hover::parse(&json!({"x":3,"y":5,"pid":9}), platform).is_err());
     }
 }
 
@@ -515,16 +549,13 @@ pub struct Click {
     pub count: usize,
     pub modifiers: Vec<String>,
     pub action: String,
-    pub capture_id: Option<String>,
+    /// Where to write an image of the clicked point, for diagnostics.
+    pub debug_image_out: Option<String>,
 }
 
 pub(super) enum Pointer<B: OsBackend> {
     Hover(Hover),
     Click(Input<B, Click>),
-}
-
-pub fn is_windowless_desktop_action(args: &Value) -> bool {
-    args["scope"] == "desktop" && desktop_point(args)
 }
 
 impl<B: OsBackend> Pointer<B> {
@@ -535,14 +566,14 @@ impl<B: OsBackend> Pointer<B> {
         }
     }
 
-    pub(super) fn parse(os: &B, args: Value) -> Result<Self, ToolResult> {
+    pub(super) fn parse(os: &B, args: &Value) -> Result<Self, ToolResult> {
         if args["button"] == "none" {
             return Hover::parse(args, B::PLATFORM).map(Self::Hover);
         }
         if args.get("dwell_ms").is_some() {
             return Err(ToolResult::error("dwell_ms requires button=none"));
         }
-        let capture_id = args.opt_str("capture_id");
+        let call = Call::parse(args);
         let invalid = |msg: &str| {
             ToolResult::error(msg.to_owned()).with_structured(json!({"code":"invalid_arguments"}))
         };
@@ -551,9 +582,9 @@ impl<B: OsBackend> Pointer<B> {
                 "click.capture_id requires pixel coordinates x and y.",
             ));
         }
-        let desktop = desktop_point(&args);
+        let desktop = desktop_point(args);
         let (pid, button, count) = if desktop {
-            if !is_windowless_desktop_action(&args) {
+            if !call.desktop_scope {
                 if B::PLATFORM == Platform::Macos {
                     return Err(ToolResult::error("click requires a window target for window pixels. For screen pixels from \
                         get_desktop_state, pass a desktop target with display_id=\"primary\".")
@@ -561,7 +592,7 @@ impl<B: OsBackend> Pointer<B> {
                 }
                 return Err(scope_required("click"));
             }
-            let click = crate::tool_args::parse_legacy_click_input(&args)?;
+            let click = crate::tool_args::parse_legacy_click_input(args)?;
             let count = u64::from(click.count.unwrap_or(1));
             if count == 0 {
                 return Err(invalid("click.count must be at least 1."));
@@ -576,11 +607,7 @@ impl<B: OsBackend> Pointer<B> {
                 count,
             )
         } else {
-            let pid = if B::PLATFORM == Platform::Linux {
-                args.require_u32("pid")?
-            } else {
-                os.target_pid(&args)?
-            };
+            let pid = target_pid(os, args, &call)?;
             let mut button = args.str_or("button", "left").to_lowercase();
             if button.is_empty() {
                 button = "left".into();
@@ -606,10 +633,11 @@ impl<B: OsBackend> Pointer<B> {
             count: click_train(count),
             modifiers: args.str_array("modifier"),
             action,
-            capture_id,
+            debug_image_out: args.opt_str("debug_image_out"),
         };
-        let input = Input::resolve(os, args, click, desktop, pid)?;
-        if input.index().is_some() && input.action.capture_id.is_some() {
+        let input = Input::resolve(os, args, call, click, desktop, pid)?;
+        require_point(args, "click", input.index().is_some())?;
+        if input.index().is_some() && input.call.capture_id.is_some() {
             return Err(invalid(
                 "click.capture_id is valid only for the pixel x,y path, not element actions.",
             ));
@@ -620,6 +648,23 @@ impl<B: OsBackend> Pointer<B> {
 
 fn click_train(requested: u64) -> usize {
     requested.clamp(1, 3) as usize
+}
+
+#[test]
+fn a_click_needs_an_element_or_a_whole_point() {
+    let check = |args: Value| require_point(&args, "click", !args["element_token"].is_null());
+    assert!(check(json!({"pid": 1, "window_id": 2, "x": 3, "y": 4.5})).is_ok());
+    assert!(check(json!({"pid": 1, "element_token": "s1:2"})).is_ok());
+    for args in [
+        json!({"target_id": "s1:147", "pid": 1867}),
+        json!({"x": 1, "y": null}),
+        json!({"y": 1, "element_token": "s1:2"}),
+    ] {
+        let refusal = check(args).unwrap_err().structured_content.unwrap();
+        assert_eq!(refusal["code"], "invalid_arguments");
+        assert_eq!(refusal["effect"], "refused");
+        assert_eq!(refusal["accepted_forms"].as_array().unwrap().len(), 3);
+    }
 }
 
 #[test]

@@ -117,14 +117,6 @@ pub fn publish_frame_dimensions(
     }
 }
 
-/// Publish `frame_scale` (delivered screenshot pixels per captured window
-/// pixel) and the captured width, only when the capture was downsized. A
-/// caller that reads no `frame_scale` can take screenshot pixels as window
-/// pixels.
-pub fn publish_frame_scale(structured: &mut Value, delivered_width: u32, captured_width: u32) {
-    publish_frame_dimensions(structured, (delivered_width, 0), (captured_width, 0));
-}
-
 fn screenshot_frame(frame: &Value, (ox, oy): (f64, f64), scale: f64) -> Option<Value> {
     let x = frame.get("x")?.as_f64()?;
     let y = frame.get("y")?.as_f64()?;
@@ -171,13 +163,13 @@ mod tests {
     #[test]
     fn frame_scale_is_published_only_for_a_downsized_capture() {
         let mut downsized = json!({});
-        publish_frame_scale(&mut downsized, 1568, 2560);
+        publish_frame_dimensions(&mut downsized, (1568, 0), (2560, 0));
         assert_eq!(downsized["frame_scale"], json!(1568.0 / 2560.0));
         assert_eq!(downsized["screenshot_original_width"], 2560);
 
         for (delivered, captured) in [(1334, 1334), (100, 0)] {
             let mut native = json!({});
-            publish_frame_scale(&mut native, delivered, captured);
+            publish_frame_dimensions(&mut native, (delivered, 0), (captured, 0));
             assert_eq!(native, json!({}), "{delivered}/{captured}");
         }
     }

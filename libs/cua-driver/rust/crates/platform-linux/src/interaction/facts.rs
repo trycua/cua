@@ -91,32 +91,17 @@ pub fn locked() -> LockState {
         return LockState::Unavailable("no D-Bus session or system bus is available".into());
     }
 
-    let wait = super::operation_deadline(LOCK_PROBE_CAP).saturating_duration_since(Instant::now());
+    let deadline = super::operation_deadline(LOCK_PROBE_CAP);
+    let wait = deadline.saturating_duration_since(Instant::now());
     if wait.is_zero() {
         return LockState::Unknown("lock probe deadline elapsed".into());
     }
-
-    let probe = std::thread::spawn(move || -> LockState {
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(error) => return LockState::Unknown(format!("lock probe runtime failed: {error}")),
-        };
-        runtime.block_on(async {
-            match tokio::time::timeout(wait, probe_lock(target, caller, candidates)).await {
-                Ok(state) => state,
-                Err(_) => {
-                    LockState::Unknown(format!("screen-lock probe did not answer within {wait:?}"))
-                }
-            }
-        })
-    });
-    match probe.join() {
-        Ok(state) => state,
-        Err(_) => LockState::Unknown("screen-lock probe panicked".into()),
-    }
+    crate::session_bus::run(async {
+        tokio::time::timeout_at(deadline.into(), probe_lock(target, caller, candidates))
+            .await
+            .map_err(|_| anyhow::anyhow!("screen-lock probe did not answer within {wait:?}"))
+    })
+    .unwrap_or_else(|error| LockState::Unknown(error.to_string()))
 }
 
 fn env_var_nonempty(name: &str) -> Option<String> {

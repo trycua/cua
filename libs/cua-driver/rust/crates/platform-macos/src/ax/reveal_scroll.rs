@@ -13,14 +13,10 @@
 
 use std::time::{Duration, Instant};
 
-use core_foundation::base::{CFRelease, CFType, CFTypeRef, TCFType};
-
 use super::bindings::{
     ax_get_window_id, copy_children, copy_element_attr, copy_string_attr, element_screen_frame,
     element_screen_rect, kAXErrorAPIDisabled, kAXErrorActionUnsupported, kAXErrorCannotComplete,
-    kAXErrorInvalidUIElement, kAXErrorNotImplemented, kAXErrorSuccess, perform_action, AXError,
-    AXUIElementCopyElementAtPosition, AXUIElementCreateApplication, AXUIElementRef,
-    AXUIElementSetMessagingTimeout,
+    kAXErrorInvalidUIElement, kAXErrorNotImplemented, perform_action, AXError, Ax,
 };
 
 /// Roles that scroll their content.
@@ -216,28 +212,14 @@ fn is_non_content_sliver_role(role: Option<&str>) -> bool {
     role.is_some_and(|r| NON_CONTENT_SLIVER_ROLES.contains(&r))
 }
 
-/// Which candidate to reveal so the content moves about `distance` points in
-/// `direction`: for "down", the element whose bottom edge is closest to
-/// `distance` below the viewport's bottom (and lies below it); "up", "left"
-/// and "right" mirror this. Elements larger than the viewport along the
-/// scroll axis are containers and are skipped. `None` when nothing lies
-/// beyond that edge.
-pub fn pick_reveal_target(
-    viewport: Rect,
-    direction: &str,
-    distance: f64,
-    candidates: &[Rect],
-) -> Option<usize> {
-    pick_reveal_candidates(viewport, direction, distance, candidates)
-        .into_iter()
-        .next()
-}
-
 /// Ordered real-frame reveal candidates past the viewport edge in `direction`
-/// (up to [`MAX_BEYOND_ATTEMPTS`]). The first entry matches
-/// [`pick_reveal_target`]; if it is partially visible, the closest fully
-/// off-screen candidate comes next so a Chromium no-op on a partially visible
-/// row can still fall through to off-screen content.
+/// (up to [`MAX_BEYOND_ATTEMPTS`]). The first moves the content by about
+/// `distance`: for "down", the element whose bottom edge is closest to
+/// `distance` below the viewport's bottom; the other directions mirror this.
+/// Elements larger than the viewport along the scroll axis are containers and
+/// are skipped. If the first is partially visible, the closest fully off-screen
+/// candidate comes next so a Chromium no-op on a partially visible row can
+/// still fall through to off-screen content.
 fn pick_reveal_candidates(
     viewport: Rect,
     direction: &str,
@@ -290,47 +272,24 @@ fn pick_reveal_candidates(
     picked
 }
 
-/// A clamped row chosen for a reveal.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ClampedPick {
-    /// Index into the nodes.
-    pub index: usize,
-    /// How many rows past the edge it is (1 = the first).
-    pub rows: usize,
-    /// Row pitch measured on the visible leaves.
-    pub pitch: f64,
-}
-
-fn clamped_indices(
-    viewport: Rect,
-    direction: &str,
-    nodes: &[(Rect, bool)],
-    allow_non_leaf_fallback: bool,
-    detect_reversed: bool,
-) -> Vec<usize> {
-    let mut clamped: Vec<usize> = nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, (rect, leaf))| *leaf && clamped_past(viewport, direction, *rect))
-        .map(|(index, _)| index)
-        .collect();
-    if clamped.is_empty() && allow_non_leaf_fallback {
+/// The slivers clamped to the viewport's edge in `direction`, nearest first.
+fn clamped_indices(viewport: Rect, direction: &str, nodes: &[(Rect, bool)]) -> Vec<usize> {
+    let past = |leaves_only: bool| -> Vec<usize> {
+        (0..nodes.len())
+            .filter(|&index| {
+                let (rect, leaf) = nodes[index];
+                (leaf || !leaves_only) && clamped_past(viewport, direction, rect)
+            })
+            .collect()
+    };
+    let mut clamped = past(true);
+    if clamped.is_empty() {
         // When a clamped row's children all collapsed to 0x0 frames (dropped
         // by `sliver_frame`) or traversal stopped before visiting them, only
         // the non-leaf row itself remains in `nodes`.
-        clamped = nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, (rect, _))| clamped_past(viewport, direction, *rect))
-            .map(|(index, _)| index)
-            .collect();
+        clamped = past(false);
     }
-    let reverse = if detect_reversed {
-        should_reverse_clamped(viewport, direction, nodes, &clamped)
-    } else {
-        matches!(direction, "up" | "left")
-    };
-    if reverse {
+    if should_reverse_clamped(viewport, direction, nodes, &clamped) {
         clamped.reverse();
     }
     clamped
@@ -389,6 +348,11 @@ fn should_reverse_clamped(
     default_reverse
 }
 
+/// How many rows past the edge to reveal, at least 1, and the row pitch
+/// measured on the visible leaves. Chromium reports an element scrolled out of
+/// view as a 1 pt sliver at the viewport edge, not at its real position, and
+/// its AXScrollToVisible centers the element, so revealing the k-th sliver
+/// moves the content by about half the viewport plus (k - 0.5) rows.
 fn clamped_row_count(
     viewport: Rect,
     direction: &str,
@@ -422,35 +386,9 @@ fn clamped_row_count(
     (rows.min(clamped_len), pitch)
 }
 
-/// Chromium reports an element scrolled out of view as a 1 pt sliver
-/// clamped to the viewport edge, not at its real position, and its
-/// AXScrollToVisible centers the element. So when nothing lies geometrically
-/// beyond the edge, the off-screen content is the leaves clamped to that
-/// edge, in document order, and revealing the k-th of them moves the content
-/// by about half the viewport plus (k - 0.5) rows. Pick k for `distance`,
-/// counting rows at the pitch of the visible leaves. `nodes` are
-/// (frame, is_leaf) in document order. `None` when nothing is clamped there.
-pub fn pick_clamped(
-    viewport: Rect,
-    direction: &str,
-    distance: f64,
-    nodes: &[(Rect, bool)],
-) -> Option<ClampedPick> {
-    let clamped = clamped_indices(viewport, direction, nodes, false, false);
-    if clamped.is_empty() {
-        return None;
-    }
-    let (rows, pitch) = clamped_row_count(viewport, direction, distance, nodes, clamped.len());
-    Some(ClampedPick {
-        index: clamped[rows - 1],
-        rows,
-        pitch,
-    })
-}
-
 /// Ordered clamped-sliver reveal candidates (up to [`MAX_CLAMPED_ATTEMPTS`]).
-/// Starts at the same primary pick as [`pick_clamped`] (respecting reversed
-/// flex layouts when visible leaves establish adjacency), then steps outward
+/// Starts [`clamped_row_count`] rows past the edge (respecting reversed flex
+/// layouts when visible leaves establish adjacency), then steps outward
 /// and inward by a conservative stride so a single non-scrollable sliver (a
 /// 1 pt rule or hidden sentinel) does not strand the container without leaping
 /// far down the list on a throttled background renderer.
@@ -460,7 +398,7 @@ fn pick_clamped_candidates(
     distance: f64,
     nodes: &[(Rect, bool)],
 ) -> Vec<usize> {
-    let clamped = clamped_indices(viewport, direction, nodes, true, true);
+    let clamped = clamped_indices(viewport, direction, nodes);
     if clamped.is_empty() {
         return Vec::new();
     }
@@ -594,11 +532,8 @@ fn messaging_timeout_seconds(deadline: Instant, now: Instant) -> f32 {
     )
 }
 
-unsafe fn set_messaging_timeout(element: AXUIElementRef, deadline: Instant) {
-    let _ = AXUIElementSetMessagingTimeout(
-        element,
-        messaging_timeout_seconds(deadline, Instant::now()),
-    );
+fn set_messaging_timeout(element: &Ax, deadline: Instant) {
+    element.set_timeout(messaging_timeout_seconds(deadline, Instant::now()));
 }
 
 /// Return indices into a slice of length `len`, probing from both ends
@@ -1134,59 +1069,35 @@ pub unsafe fn reveal_scroll(
     super::responsiveness::install_default_messaging_timeout();
     let deadline = Instant::now() + SCROLL_BUDGET;
     let mut budget = SearchBudget::new(MAX_FRAMES, deadline);
-    let hit = hit_element(pid, point, deadline)?;
+    // Bounded, so a hung app cannot stall for the system default (~6 s).
+    let app = Ax::app(pid)?;
+    set_messaging_timeout(&app, deadline);
+    let hit = app.at(point.0, point.1)?;
     if budget.is_exhausted() {
-        CFRelease(hit as CFTypeRef);
         return None;
     }
-    set_messaging_timeout(hit, deadline);
+    set_messaging_timeout(&hit, deadline);
     // The point must land in the requested window, not another window of the
     // app stacked over it there (a second browser window, say).
     if let Some(window_id) = window_id {
-        let in_window = copy_element_attr(hit, "AXWindow").map(|window| {
-            set_messaging_timeout(window, deadline);
-            let id = ax_get_window_id(window);
-            CFRelease(window as CFTypeRef);
-            id == Some(window_id)
-        });
-        if in_window != Some(true) || budget.is_exhausted() {
-            CFRelease(hit as CFTypeRef);
+        let window = copy_element_attr(*hit, "AXWindow")?;
+        set_messaging_timeout(&window, deadline);
+        if ax_get_window_id(*window) != Some(window_id) || budget.is_exhausted() {
             return None;
         }
     }
     let candidates = scroll_candidates(hit, window, point, direction, &mut budget);
-    CFRelease(hit as CFTypeRef);
     for (container, role) in candidates {
         if budget.is_exhausted() {
             return None;
         }
-        if let Some(outcome) = reveal_in(
-            ax(&container),
-            &role,
-            window,
-            direction,
-            distance,
-            &mut budget,
-        ) {
+        if let Some(outcome) =
+            reveal_in(&container, &role, window, direction, distance, &mut budget)
+        {
             return Some(outcome);
         }
     }
     None
-}
-
-/// Hit-test one process's accessibility tree at a screen point with a bounded
-/// messaging timeout so a hung app cannot stall the system default (~6 s).
-unsafe fn hit_element(pid: i32, point: (f64, f64), deadline: Instant) -> Option<AXUIElementRef> {
-    let application = AXUIElementCreateApplication(pid);
-    if application.is_null() {
-        return None;
-    }
-    set_messaging_timeout(application, deadline);
-    let mut element = std::ptr::null_mut();
-    let error =
-        AXUIElementCopyElementAtPosition(application, point.0 as f32, point.1 as f32, &mut element);
-    CFRelease(application as CFTypeRef);
-    (error == kAXErrorSuccess && !element.is_null()).then_some(element)
 }
 
 /// The elements at or above `element` to try, innermost first: each group
@@ -1195,37 +1106,35 @@ unsafe fn hit_element(pid: i32, point: (f64, f64), deadline: Instant) -> Option<
 /// containers (skipping a redundant same-frame `AXScrollArea` wrapping an
 /// `AXWebArea`). Empty when no scroll-role ancestor exists.
 unsafe fn scroll_candidates(
-    element: AXUIElementRef,
+    element: Ax,
     window: Option<Rect>,
     point: (f64, f64),
     direction: &str,
     budget: &mut SearchBudget,
-) -> Vec<(CFType, String)> {
+) -> Vec<(Ax, String)> {
     let deadline = budget.deadline;
-    let start = CFType::wrap_under_get_rule(element as CFTypeRef);
     collect_scroll_candidates(
-        start,
+        element,
         window,
         point,
         direction,
         budget,
         |el| {
-            set_messaging_timeout(ax(el), deadline);
-            copy_string_attr(ax(el), "AXRole")
+            set_messaging_timeout(el, deadline);
+            copy_string_attr(**el, "AXRole")
         },
         |el| {
-            set_messaging_timeout(ax(el), deadline);
-            element_screen_rect(ax(el))
+            set_messaging_timeout(el, deadline);
+            element_screen_rect(**el)
         },
         |el| {
-            set_messaging_timeout(ax(el), deadline);
-            sliver_frame(ax(el))
+            set_messaging_timeout(el, deadline);
+            sliver_frame(el)
         },
-        |el| owned_children(ax(el), deadline),
+        |el| owned_children(el, deadline),
         |el| {
-            set_messaging_timeout(ax(el), deadline);
-            copy_element_attr(ax(el), "AXParent")
-                .map(|parent| CFType::wrap_under_create_rule(parent as CFTypeRef))
+            set_messaging_timeout(el, deadline);
+            copy_element_attr(**el, "AXParent")
         },
     )
 }
@@ -1672,22 +1581,6 @@ fn clips_past_edge_in<E>(
     ClipKind::None
 }
 
-/// Whether `rect`, a child of the element with `frame`, lies past that
-/// frame's edge in `direction` or is a sliver clamped to that edge (how
-/// Chromium reports content scrolled out of an overflow container).
-pub fn past_edge(frame: Rect, direction: &str, rect: Rect) -> bool {
-    let [fx, fy, fw, fh] = frame;
-    let [x, y, w, h] = rect;
-    let beyond = match direction {
-        "down" => y + h > fy + fh + 1.0,
-        "up" => y < fy - 1.0,
-        "right" => x + w > fx + fw + 1.0,
-        "left" => x < fx - 1.0,
-        _ => false,
-    };
-    beyond || clamped_past(frame, direction, rect)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RevealAction {
     Applied,
@@ -1822,7 +1715,7 @@ fn try_reveal_candidates<E>(
 }
 
 unsafe fn reveal_in(
-    container: AXUIElementRef,
+    container: &Ax,
     role: &str,
     window: Option<Rect>,
     direction: &str,
@@ -1834,7 +1727,7 @@ unsafe fn reveal_in(
     }
     let deadline = budget.deadline;
     set_messaging_timeout(container, deadline);
-    let frame = element_screen_rect(container)?;
+    let frame = element_screen_rect(**container)?;
     let viewport = clip_to_window(frame, window)?;
     let found = search(
         || owned_children(container, deadline),
@@ -1843,10 +1736,10 @@ unsafe fn reveal_in(
         distance,
         budget,
         |element| {
-            set_messaging_timeout(ax(element), deadline);
-            sliver_frame(ax(element))
+            set_messaging_timeout(element, deadline);
+            sliver_frame(element)
         },
-        |element| owned_children(ax(element), deadline),
+        |element| owned_children(element, deadline),
     )?;
     let references = pick_references(viewport, direction, &found.nodes);
     let mut candidates = found.beyond;
@@ -1862,12 +1755,12 @@ unsafe fn reveal_in(
         viewport,
         budget,
         |element, call_deadline| {
-            set_messaging_timeout(ax(element), call_deadline);
-            classify_reveal_error(perform_action(ax(element), "AXScrollToVisible"))
+            set_messaging_timeout(element, call_deadline);
+            classify_reveal_error(perform_action(**element, "AXScrollToVisible"))
         },
         |element, call_deadline| {
-            set_messaging_timeout(ax(element), call_deadline);
-            sliver_frame(ax(element))
+            set_messaging_timeout(element, call_deadline);
+            sliver_frame(element)
         },
         std::thread::sleep,
     )
@@ -1878,30 +1771,23 @@ unsafe fn reveal_in(
     })
 }
 
-fn ax(element: &CFType) -> AXUIElementRef {
-    element.as_CFTypeRef() as AXUIElementRef
-}
-
-/// The element's children, each with a bounded messaging timeout and released
-/// when dropped.
-unsafe fn owned_children(element: AXUIElementRef, deadline: Instant) -> Vec<CFType> {
+/// The element's children, each with a bounded messaging timeout.
+unsafe fn owned_children(element: &Ax, deadline: Instant) -> Vec<Ax> {
     let timeout = messaging_timeout_seconds(deadline, Instant::now());
-    let _ = AXUIElementSetMessagingTimeout(element, timeout);
-    copy_children(element)
-        .into_iter()
-        .map(|child| {
-            let _ = AXUIElementSetMessagingTimeout(child, timeout);
-            CFType::wrap_under_create_rule(child as CFTypeRef)
-        })
-        .collect()
+    element.set_timeout(timeout);
+    let children = copy_children(**element);
+    for child in &children {
+        child.set_timeout(timeout);
+    }
+    children
 }
 
 /// The element's frame when it has extent along at least one axis: a real
 /// frame, or a Chromium row clamped to a scroll edge (zero height, full
 /// width). A 0 x 0 frame is a hidden element, not content past an edge, so
 /// it never counts as a clamped row or prunes a subtree.
-unsafe fn sliver_frame(element: AXUIElementRef) -> Option<Rect> {
-    element_screen_frame(element).filter(|rect| has_extent(*rect))
+unsafe fn sliver_frame(element: &Ax) -> Option<Rect> {
+    element_screen_frame(**element).filter(|rect| has_extent(*rect))
 }
 
 fn has_extent(rect: Rect) -> bool {
@@ -1990,6 +1876,26 @@ mod tests {
         [10.0, y, 600.0, 40.0]
     }
 
+    fn pick_reveal_target(
+        viewport: Rect,
+        direction: &str,
+        distance: f64,
+        candidates: &[Rect],
+    ) -> Option<usize> {
+        let picked = pick_reveal_candidates(viewport, direction, distance, candidates);
+        picked.first().copied()
+    }
+
+    fn pick_clamped(
+        viewport: Rect,
+        direction: &str,
+        distance: f64,
+        nodes: &[(Rect, bool)],
+    ) -> Option<usize> {
+        let picked = pick_clamped_candidates(viewport, direction, distance, nodes);
+        picked.first().copied()
+    }
+
     #[test]
     fn down_reveals_the_row_closest_to_the_distance_below_the_edge() {
         // Rows every 50 pt from y=100; the viewport ends at y=600.
@@ -2073,8 +1979,8 @@ mod tests {
             nodes.push(([438.0, 1692.0, 321.0, 0.0], true));
         }
         let viewport = [418.0, 71.0, 1651.0, 1621.0];
-        let pick = pick_clamped(viewport, "down", 600.0, &nodes).unwrap();
-        assert_eq!(pick.index, first_clamped);
+        let pick = pick_clamped(viewport, "down", 600.0, &nodes);
+        assert_eq!(pick, Some(first_clamped));
     }
 
     #[test]
@@ -2092,19 +1998,16 @@ mod tests {
         let viewport = [500.0, 290.0, 800.0, 600.0];
         // Revealing centers the row: 360 pt is half the 600 pt viewport plus
         // about 1.5 rows of 45 pt, so the 2nd row past the edge.
-        let pick = pick_clamped(viewport, "down", 360.0, &nodes).unwrap();
+        let pick = |distance| pick_clamped(viewport, "down", distance, &nodes);
         assert_eq!(
-            (pick.index, pick.rows, pick.pitch),
-            (first_clamped + 1, 2, 45.0)
+            clamped_row_count(viewport, "down", 360.0, &nodes, 100),
+            (2, 45.0)
         );
+        assert_eq!(pick(360.0), Some(first_clamped + 1));
         // A page down (600 pt) is about 7 rows on.
-        assert_eq!(
-            pick_clamped(viewport, "down", 600.0, &nodes).unwrap().rows,
-            7
-        );
+        assert_eq!(pick(600.0), Some(first_clamped + 6));
         // A distance past the content picks the last row.
-        let far = pick_clamped(viewport, "down", 100_000.0, &nodes).unwrap();
-        assert_eq!(far.index, first_clamped + 99);
+        assert_eq!(pick(100_000.0), Some(first_clamped + 99));
         // Nothing clamped at the top edge: at the start already.
         assert_eq!(pick_clamped(viewport, "up", 360.0, &nodes), None);
         // Up counts from the nearest sliver above, the last in document order;
@@ -2112,11 +2015,8 @@ mod tests {
         let mut above: Vec<(Rect, bool)> =
             (0..5).map(|_| ([518.0, 290.0, 600.0, 1.0], true)).collect();
         above.extend((0..13).map(|i| ([518.0, 301.0 + 45.0 * i as f64, 600.0, 41.0], true)));
-        assert_eq!(pick_clamped(viewport, "up", 90.0, &above).unwrap().index, 4);
-        assert_eq!(
-            pick_clamped(viewport, "up", 480.0, &above).unwrap().index,
-            0
-        );
+        assert_eq!(pick_clamped(viewport, "up", 90.0, &above), Some(4));
+        assert_eq!(pick_clamped(viewport, "up", 480.0, &above), Some(0));
     }
 
     #[test]
@@ -2174,21 +2074,6 @@ mod tests {
             intersect([0.0, 0.0, 10.0, 10.0], [20.0, 20.0, 5.0, 5.0]),
             None
         );
-    }
-    #[test]
-    fn a_child_past_or_clamped_to_the_edge_marks_an_inner_scroller() {
-        let frame = [0.0, 100.0, 300.0, 128.0];
-        // A row below the visible area, and Chromium's 1 pt sliver clamped
-        // to the bottom edge for a row scrolled out of view.
-        assert!(past_edge(frame, "down", [0.0, 240.0, 300.0, 16.0]));
-        assert!(past_edge(frame, "down", [0.0, 227.0, 300.0, 1.0]));
-        // A visible row inside the frame is not.
-        assert!(!past_edge(frame, "down", [0.0, 110.0, 300.0, 16.0]));
-        // At the top nothing is above; a row above marks it for "up".
-        assert!(!past_edge(frame, "up", [0.0, 110.0, 300.0, 16.0]));
-        assert!(past_edge(frame, "up", [0.0, 60.0, 300.0, 16.0]));
-        assert!(past_edge(frame, "right", [250.0, 110.0, 100.0, 16.0]));
-        assert!(!past_edge(frame, "left", [0.0, 110.0, 300.0, 16.0]));
     }
 
     /// Ids of a page as Chromium reports it: a header, a list of rows and a
@@ -3159,7 +3044,7 @@ mod tests {
         );
         assert!(native.is_empty());
 
-        // Window clipping trims the container edge used for `past_edge`: a row
+        // Window clipping trims the container edge a child must lie past: a row
         // at y=520 is inside an unclipped 800 pt group, but past a 500 pt window.
         let clipped_found = collect_scroll_candidates(
             LEAF,
@@ -3336,10 +3221,8 @@ mod tests {
         assert_eq!(beyond[1], 2);
 
         // When a clamped row's children all collapsed to 0x0 (only non-leaf
-        // remains), `pick_clamped` stays leaf-only while `pick_clamped_candidates`
-        // falls back to the non-leaf row in both directions.
+        // remains), the picker falls back to the non-leaf row in both directions.
         let non_leaf_down = vec![(row(200.0), true), ([10.0, 600.0, 600.0, 0.0], false)];
-        assert_eq!(pick_clamped(VIEWPORT, "down", 300.0, &non_leaf_down), None);
         assert_eq!(
             pick_clamped_candidates(VIEWPORT, "down", 300.0, &non_leaf_down),
             vec![1]
@@ -3822,7 +3705,7 @@ mod tests {
         use std::rc::Rc;
 
         assert_eq!(
-            classify_reveal_error(kAXErrorSuccess),
+            classify_reveal_error(crate::ax::bindings::kAXErrorSuccess),
             RevealAction::Applied
         );
         assert_eq!(

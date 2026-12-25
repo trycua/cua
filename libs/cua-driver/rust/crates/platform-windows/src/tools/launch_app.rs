@@ -467,15 +467,11 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
     // Strict no-activation is available only for the desktop launch path.
     // UWP activation is broker-controlled and retains its existing
     // restore-after-activation behavior.
-    let mut foreground_lock = if start_minimized && aumid_for_uwp.is_none() {
-        Some(crate::input::ForegroundLockGuard::acquire())
-    } else {
-        None
-    };
-    if foreground_lock
-        .as_ref()
-        .is_some_and(|guard| !guard.acquired())
-    {
+    let lock_foreground = start_minimized && aumid_for_uwp.is_none();
+    let mut foreground_lock = lock_foreground
+        .then(crate::input::hold_foreground)
+        .flatten();
+    if lock_foreground && foreground_lock.is_none() {
         return ToolResult::error(
             "Background minimized launch is unavailable because Windows did not grant the \
                  foreground lock required to prevent the new process from activating. No process \
@@ -1148,8 +1144,19 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
         .await;
     }
 
+    // A window or an app process of its own proves the launch is running even
+    // when the launched stub has exited; pid 0 is a launch that named none.
+    let running = !windows_json.is_empty()
+        || [Some(pid), app_pid]
+            .into_iter()
+            .flatten()
+            .any(crate::win32::process_exists);
     // Match Swift text format 1:1.
-    let mut summary = format!("✅ Launched {display} (pid {pid}) in background.");
+    let mut summary = if running {
+        format!("✅ Launched {display} (pid {pid}) in background.")
+    } else {
+        format!("Launched {display}, but its process (pid {pid}) has already exited.")
+    };
     if !windows_json.is_empty() {
         summary.push_str("\n\nWindows:");
         for w in &windows_json {
@@ -1178,7 +1185,7 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
         "pid":       pid,
         "bundle_id": bundle_id_response,
         "name":      display,
-        "running":   true,
+        "running":   running,
         "active":    false,  // SW_SHOWNOACTIVATE — Swift's background-launch invariant
         "windows":   windows_json,
     });

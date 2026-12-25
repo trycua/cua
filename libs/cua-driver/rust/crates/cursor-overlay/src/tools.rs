@@ -4,7 +4,7 @@
 //! Live session cursors. The three hosts only supply their overlay operations.
 //! Saved cursor defaults belong to the separate driver configuration tools.
 
-use crate::{CursorRegistry, CursorThemeState, MotionConfig, OverlayCommand, ReducedMotion};
+use crate::{CursorRegistry, CursorViews, MotionConfig, OverlayCommand, ReducedMotion};
 use cua_driver_contract::{CursorReducedMotion, SetAgentCursorInput};
 use cua_driver_core::{
     agent_cursor::{overlay_suppressed, OverlayUnavailableReason},
@@ -27,9 +27,7 @@ pub struct SessionCursors {
     pub set_enabled: fn(String, bool) -> OverlayFuture,
     pub read: Box<dyn Fn(&str) -> CursorReading + Send + Sync>,
     pub send: SendCommand,
-    pub motion: fn(&str) -> MotionConfig,
-    pub label_visible: fn(&str) -> bool,
-    pub theme: fn(&str) -> Option<CursorThemeState>,
+    pub views: &'static dyn CursorViews,
 }
 
 /// Linux and Windows share the same in-memory cursor registry.
@@ -61,13 +59,12 @@ pub fn registry_sender(
 pub fn bind_sessions(
     tools: &mut ToolRegistry,
     registry: Arc<CursorRegistry>,
-    visible: fn(&str) -> bool,
-    motion: fn(&str) -> MotionConfig,
+    views: &'static dyn CursorViews,
     remove: fn(String),
     revive: fn(String),
 ) {
     let cursors = registry.clone();
-    tools.retain_cursor_outcome_reader(session::register_scoped_cursor_outcome_reader(Arc::new(
+    tools.retain_hook(session::register_scoped_cursor_outcome_reader(Arc::new(
         move |id| {
             let state = cursors.get(id);
             let count = cursors
@@ -79,19 +76,19 @@ pub fn bind_sessions(
             session::bounded_cursor_outcome(
                 state.is_some(),
                 state.as_ref().is_some_and(|s| s.config.enabled),
-                state.is_some() && visible(id),
+                state.is_some() && views.is_visible(id),
                 state.as_ref().map(|s| s.config.theme_id.as_str()),
-                state.is_some() && motion(id) != MotionConfig::default(),
+                state.is_some() && views.motion(id) != MotionConfig::default(),
                 count,
             )
         },
     )));
     let cursors = registry.clone();
-    tools.retain_session_end_hook(session::register_scoped_session_end_hook(move |id| {
+    tools.retain_hook(session::register_scoped_session_end_hook(move |id| {
         cursors.remove(id);
         remove(id.into());
     }));
-    tools.retain_session_revive_hook(session::register_scoped_session_revive_hook(move |id| {
+    tools.retain_hook(session::register_scoped_session_revive_hook(move |id| {
         revive(id.into())
     }));
     if let Some(scope) = cua_driver_core::tool::current_dispatch_runtime_scope() {
@@ -171,7 +168,7 @@ impl SessionCursors {
             });
         }
         if input.motion.is_some() {
-            let motion = match (self.motion)(&session).with_motion_args(&motion) {
+            let motion = match self.views.motion(&session).with_motion_args(&motion) {
                 Ok(motion) => motion,
                 Err(error) => return ToolResult::error(error),
             };
@@ -202,10 +199,10 @@ impl SessionCursors {
         }
         let (enabled, point) = (self.read)(session);
         let position = point.map(|(x, y)| json!({"x":x,"y":y}));
-        let motion = (self.motion)(session);
-        let show_session_label = (self.label_visible)(session);
+        let motion = self.views.motion(session);
+        let show_session_label = self.views.show_session_label(session);
         let (theme_id, version, profile, fallback, visual) =
-            (self.theme)(session).unwrap_or_else(|| {
+            self.views.theme_state(session).unwrap_or_else(|| {
                 (
                     crate::DEFAULT_THEME_ID.into(),
                     crate::DEFAULT_THEME_VERSION.into(),
@@ -251,6 +248,7 @@ impl SessionCursors {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Overlay, RenderStateCore};
     use std::sync::Mutex;
 
     impl SessionCursors {
@@ -264,6 +262,9 @@ mod tests {
             self.apply(CursorCommand::get(args).unwrap()).await
         }
     }
+    /// Before any renderer ran, so every query gives its default.
+    static NO_CURSORS: Overlay<RenderStateCore, ()> = Overlay::new();
+
     fn controls(send: SendCommand) -> SessionCursors {
         SessionCursors {
             disabled: None,
@@ -272,9 +273,7 @@ mod tests {
             set_enabled: |_, _| Box::pin(std::future::ready(Ok(()))),
             read: Box::new(|_| (true, None)),
             send,
-            motion: |_| MotionConfig::default(),
-            label_visible: |_| true,
-            theme: |_| None,
+            views: &NO_CURSORS,
         }
     }
 

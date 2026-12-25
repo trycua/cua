@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use cua_driver_contract::Platform;
+use cua_driver_core::accessibility::Projection;
 use cua_driver_core::os_backend::WindowImage;
+use cua_driver_core::snapshot_store::{FrameUpdate, Rows, WindowGeometry};
 
 use crate::input::focus_guard::X as X11;
 
@@ -17,7 +20,6 @@ use super::impl_::ToolState;
 use super::impl_::{
     framed_elements_first, non_ax_escalation, popup_menu_elements, rects_intersect, WindowOverlays,
 };
-use crate::routes::LinuxCapture as _;
 
 // ── get_window_state ─────────────────────────────────────────────────────────
 
@@ -554,82 +556,6 @@ mod row_bounds_tests {
     }
 }
 
-/// Build a single structured element entry for `get_window_state`.
-/// Returns `None` when the node has no `element_index` (non-actionable rows).
-/// Emits `element_token` only when the node is admitted to
-/// [`crate::atspi::snapshot::AtspiSnapshot`] (both `element_index` and proven
-/// `identity`).
-fn build_element_entry(
-    n: &crate::atspi::AtspiNode,
-    snapshot_id: Option<u32>,
-    bounds: Option<(i32, i32, u32, u32)>,
-) -> Option<serde_json::Value> {
-    let idx = n.element_index?;
-    // `label` mirrors what a human reading the markdown row would call this
-    // element: its name, else its description (Qt keeps a button's tooltip
-    // there: "Play"/"Pause"). Never its value: four spin buttons all labelled
-    // "0.0" cannot be told apart — such a control is `unlabelled` instead,
-    // with its place among its siblings in `description`.
-    let unlabelled = n.name.is_none()
-        && n.description
-            .as_deref()
-            .is_some_and(|d| d.starts_with(crate::atspi::native::UNLABELLED_NOTE_PREFIX));
-    let label = n
-        .name
-        .clone()
-        .or_else(|| n.description.clone().filter(|_| !unlabelled));
-    let mut entry = json!({
-        "element_index": idx,
-        "role": n.role,
-        "depth": n.depth,
-    });
-    if let Some(token) = crate::x11_fallback::snapshot_token(
-        snapshot_id,
-        n.snapshot_address().map(|(token_idx, _)| token_idx),
-    ) {
-        entry["element_token"] = json!(token);
-    }
-    if n.in_web_content {
-        entry["in_web_content"] = json!(true);
-    }
-    if let Some(label) = label {
-        entry["label"] = json!(label);
-    }
-    if unlabelled {
-        entry["unlabelled"] = json!(true);
-    }
-    // Surface the element's value separately from `label` (which collapses
-    // name→value→description): a field with both a name AND typed text would
-    // otherwise hide the text from a caller reading the structured side,
-    // leaving it only in tree_markdown. See the macOS get_window_state builder
-    // for the rationale.
-    if let Some(value) = n.value.clone().filter(|v| !v.is_empty()) {
-        entry["value"] = json!(value);
-    }
-    crate::atspi_state::write_state_fields(
-        &mut entry, n.enabled, n.selected, n.checked, n.expanded,
-    );
-    let actions: Vec<String> = n
-        .actions
-        .iter()
-        .filter(|a| !a.trim().is_empty())
-        .cloned()
-        .collect();
-    if !actions.is_empty() {
-        entry["actions"] = json!(actions);
-    }
-    if let Some(parent) = n.parent_element_index {
-        entry["parent_index"] = json!(parent);
-    }
-    if let Some((x, y, w, h)) = bounds {
-        entry["frame"] = json!({ "x": x, "y": y, "w": w, "h": h });
-    }
-    if let Some(description) = n.description.clone().filter(|d| !d.is_empty()) {
-        entry["description"] = json!(description);
-    }
-    Some(entry)
-}
-
 // Override-redirect windows include unrelated overlays, even unnamed
 // screen-sized ones. Resolve missing _NET_WM_PID via XRes before attributing
 // a popup to the app or switching to a screen capture.
@@ -716,17 +642,18 @@ impl super::backend::Native {
         request: cua_driver_core::os_backend::WindowRead,
     ) -> ToolResult {
         let cua_driver_core::os_backend::WindowRead {
-            args,
+            call,
             pid,
             window_id,
-            session_id,
+            timeout_ms: requested_timeout,
             screenshot_out_file,
             should_capture,
             max_image_dimension,
-            encoding: _,
             defaults: walk_defaults,
             view,
+            ..
         } = request;
+        let session_id = call.session().map(str::to_owned);
         let max_elements = view.key.max_elements;
         let observation_only = view.observation_only;
         let want_tree = view.options.tree_read;
@@ -858,7 +785,7 @@ impl super::backend::Native {
                 .unwrap()
                 .is_warm(pid, xid, instance_id);
         let is_chromium_known =
-            if is_cold && args.get("timeout_ms").is_none() && walk_defaults.timeout_ms.is_none() {
+            if is_cold && requested_timeout.is_none() && walk_defaults.timeout_ms.is_none() {
                 let app_name = wayland_app_name.clone();
                 Some(
                     tokio::task::spawn_blocking(move || {
@@ -872,7 +799,7 @@ impl super::backend::Native {
             };
         let timeout_ms = crate::walk_timeout::resolve_walk_timeout_ms(
             walk_defaults,
-            args.get("timeout_ms"),
+            requested_timeout,
             is_cold,
             is_chromium_known.unwrap_or(false),
         );
@@ -924,6 +851,16 @@ impl super::backend::Native {
                 Some(x) => window_observation(x, pid, xid),
                 None => (WindowOverlays::default(), wayland_meta),
             };
+            let geometry = match &probe {
+                Some(_) => overlays.window_rect.map(|(_, _, w, h)| ((w, h), 1.0)),
+                None => window_meta
+                    .as_ref()
+                    .map(|meta| (meta.width, meta.height))
+                    .zip(crate::wayland::desktop_layout().ok().flatten())
+                    .map(|(size, layout)| (size, layout.frame.scale)),
+            }
+            .filter(|((w, h), _)| *w != 0 && *h != 0)
+            .map(|((w, h), scale)| WindowGeometry::new((f64::from(w), f64::from(h)), scale));
             let screenshot = if should_capture {
                 // A screenshot-only read with a size cap (a live preview) asks
                 // a GNOME helper with API 10 to downscale in the compositor,
@@ -949,13 +886,13 @@ impl super::backend::Native {
                                 .map(|(png, report)| (CapturedImage::Png(png), Some(report)))
                         },
                         || {
-                            crate::routes::routes()
+                            crate::desktop::desktop()
                                 .capture_window_image_with_overlay_report(xid, Some(pid))
                         },
                     )
                     .map(|(image, report)| (image, None, report))
                 } else {
-                    crate::routes::routes()
+                    crate::desktop::desktop()
                         .capture_window_image_with_overlay_report(xid, Some(pid))
                         .map(|(image, report)| (image, None, report))
                 };
@@ -989,7 +926,7 @@ impl super::backend::Native {
                             } else {
                                 crate::capture_action_frame::publish_window(
                                     &state_for_capture.capture_service,
-                                    &args,
+                                    &call,
                                     &png,
                                     pid,
                                     xid,
@@ -1045,7 +982,7 @@ impl super::backend::Native {
                 bounds,
                 screenshot_error,
                 overlay_capture,
-                (overlays, window_meta),
+                (overlays, window_meta, geometry),
                 binds_window,
             ))
         })
@@ -1058,44 +995,59 @@ impl super::backend::Native {
                 bounds,
                 screenshot_error,
                 overlay_capture,
-                (overlays, window_meta),
+                (overlays, window_meta, geometry),
                 binds_window,
             ))) => {
                 let mut content = Vec::new();
                 let mut structured = json!({ "window_id": xid, "pid": pid });
-                let screenshot_scale = shot_opt.as_ref().map(|(image, _)| image.capture_scale());
-                // A walk for a different window retires this session's old rows.
-                let removed = if tree_opt.is_some() && !binds_window && !observation_only {
-                    crate::atspi::snapshot::forget_window(pid, xid);
-                    state
-                        .snapshots
-                        .remove(pid as i32, xid, session_id.as_deref())
-                } else {
-                    None
-                };
-                let payload = tree_opt
+                let screenshot_error_payload = screenshot_error
                     .as_ref()
-                    .filter(|_| binds_window && !observation_only)
-                    .map(|tr| {
-                        crate::atspi::snapshot::update_snapshot(pid, xid, &tr.nodes, &tr.bounds)
-                    });
-                let mut update = view.snapshot(
+                    .map(|error| window_capture_error(xid, error));
+                let frame_input = FrameUpdate::of_read(
+                    shot_opt.as_ref().map(|(image, _)| image.capture_scale()),
+                    screenshot_error_payload.as_ref().map(|error| {
+                        let code = error["code"].as_str();
+                        (code.unwrap_or("px_capture_unavailable"), false)
+                    }),
+                    geometry,
+                );
+                // A walk for a different window retires this session's old rows.
+                let rows = match &tree_opt {
+                    Some(tr) if binds_window && !observation_only => Rows::Replace(
+                        crate::atspi::snapshot::update_snapshot(pid, xid, &tr.nodes, &tr.bounds),
+                    ),
+                    Some(_) if !observation_only => {
+                        crate::atspi::snapshot::forget_window(pid, xid);
+                        Rows::Retire
+                    }
+                    _ => Rows::Keep,
+                };
+                let update = view.snapshot(
                     &state.snapshots,
                     (pid as i32, xid),
                     session_id.as_deref(),
-                    payload,
-                    screenshot_scale,
-                    None,
+                    rows,
+                    frame_input,
                 );
-                update.invalidated.extend(removed);
                 let snapshot_id = update.id.filter(|_| binds_window);
 
                 if let Some(mut tr) = tree_opt {
-                    let count = tr
-                        .nodes
-                        .iter()
-                        .filter(|n| n.element_index.is_some())
-                        .count();
+                    let bounds_by_idx: std::collections::HashMap<_, _> = bounds
+                        .into_iter()
+                        .map(|(i, x, y, w, h)| (i, (x, y, w, h)))
+                        .collect();
+                    let mut tree = Projection::new(
+                        tr.nodes.iter().map(|node| {
+                            node.row(
+                                node.element_index
+                                    .and_then(|i| bounds_by_idx.get(&i).copied()),
+                            )
+                        }),
+                        snapshot_id,
+                        view.key.query.as_deref(),
+                        &tr.tree_markdown,
+                    );
+                    let count = tree.total;
                     let mut header = format!(
                         "window_id={xid} pid={pid} elements={count} walk_ms={}\n",
                         tr.elapsed_ms
@@ -1117,12 +1069,6 @@ impl super::backend::Native {
                     content.push(cua_driver_core::protocol::Content::text(
                         header + &tr.tree_markdown,
                     ));
-                    structured["element_count"] = json!(count);
-                    // `elements_complete` is a real claim now: a native walk that
-                    // finished without hitting the deadline / node budget saw
-                    // every node the application publishes. Truncated or
-                    // fallback trees keep negative existence unknown.
-                    structured["elements_complete"] = json!(tr.trusted && !tr.truncated);
                     structured["truncated"] = json!(tr.truncated);
                     if let Some(reason) = &tr.truncation_reason {
                         structured["truncation_reason"] = json!(reason);
@@ -1136,7 +1082,6 @@ impl super::backend::Native {
                     }
                     structured["walk_elapsed_ms"] = json!(tr.elapsed_ms as u64);
                     structured["timeout_ms"] = json!(timeout_ms);
-                    structured["tree_markdown"] = json!(tr.tree_markdown);
 
                     if is_cold && snapshot_id.is_some() {
                         let cold_budget = if tr.truncated
@@ -1173,50 +1118,12 @@ impl super::backend::Native {
                         }
                     }
 
-                    // Structured `elements` array: one entry per actionable node.
-                    // Shape: `{element_index, element_token, role, label,
-                    // depth, actions?, parent_index?, frame?: {x,y,w,h}}`. Frame is
-                    // included whenever AT-SPI Component.GetExtents(Screen)
-                    // reported usable bounds; omitted otherwise (some
-                    // toolkits leave bounds unset on hidden / virtual
-                    // elements).
-                    use std::collections::HashMap;
-                    // The walk produces screen extents (what the element
-                    // cache and hit-tests compare against). The published
-                    // `frame` is the element's screen rectangle, as on macOS and
-                    // Windows; `screenshot_frame` (added below) is the same
-                    // rectangle in pixels of the screenshot in this response,
-                    // the space of the pointer tools' window-local x/y. The
-                    // window-local origin is the X11 window's root-relative
-                    // origin, the one `window_bounds` and
-                    // `coordinate_frame:"desktop"` translation use. A popup
-                    // (override-redirect) window is not in the WM's client
-                    // list; when its origin cannot be read, the popup's own
-                    // screen rectangle is the origin.
+                    // Convert the original screen frames into screenshot pixels.
+                    // A popup outside the WM client list provides its own origin.
                     let x11_window = (!crate::wayland::is_wayland())
                         .then(|| crate::atspi::native::x11_window_geometry(xid))
                         .flatten();
-                    let bounds_by_idx: HashMap<usize, (i32, i32, u32, u32)> = bounds
-                        .into_iter()
-                        .map(|(i, x, y, w, h)| (i, (x, y, w, h)))
-                        .collect();
-                    let elements: Vec<serde_json::Value> = tr
-                        .nodes
-                        .iter()
-                        .filter_map(|n| {
-                            build_element_entry(
-                                n,
-                                snapshot_id,
-                                bounds_by_idx.get(&n.element_index?).copied(),
-                            )
-                        })
-                        .collect();
-                    let elements = cua_driver_core::element_query::project_elements_for_query(
-                        elements,
-                        view.key.query.as_deref(),
-                        &tr.tree_markdown,
-                    );
-                    let elements = framed_elements_first(elements);
+                    let elements = framed_elements_first(tree.elements);
                     // Screenshot pixels: the capture is the window's own X11
                     // drawable (screen pixels), downsized by delivered/native.
                     let elements = match (x11_window, &popup_meta, shot_opt.as_ref()) {
@@ -1247,8 +1154,6 @@ impl super::backend::Native {
                         ),
                         _ => elements,
                     };
-                    structured["total_element_count"] = json!(count);
-                    structured["returned_element_count"] = json!(elements.len());
                     // Row bounds in the default text tree: a text-only model
                     // addresses a hover or pixel target from the row alone,
                     // in the same window screenshot pixels that
@@ -1283,31 +1188,18 @@ impl super::backend::Native {
                     {
                         content[markdown_slot] =
                             cua_driver_core::protocol::Content::text(markdown_header + &annotated);
-                        structured["tree_markdown"] = json!(annotated);
+                        tr.tree_markdown = annotated;
                         structured["tree_markdown_bounds"] =
                             json!("center_x,center_y wxh in window screenshot pixels");
                     }
-                    structured["elements"] = json!(elements);
-                    // Display-only rows of a window-scoped native walk. An
-                    // application-wide tree would mix in other windows' text.
-                    if binds_window && tr.trusted {
-                        cua_driver_core::element_query::publish_observations(
-                            &mut structured,
-                            std::mem::take(&mut tr.observations),
-                            view.key.query.as_deref(),
-                        );
-                    }
-                    // Surface 6: snapshot id mirror for debug correlation.
-                    if let Some(snapshot_id) = snapshot_id {
-                        structured["snapshot_id"] = json!(
-                            cua_driver_core::element_token::format_snapshot_id(snapshot_id)
-                        );
-                    }
-                    structured["_note"] = json!(
-                        "Prefer `elements` — `tree_markdown` will continue to work \
-                         but new fields will only be added to the structured side. \
-                         Use `max_elements` / `max_depth` to bound the \
-                         AT-SPI walk on apps with very large trees."
+                    tree.elements = elements;
+                    // The application-wide fallback can contain other windows' text.
+                    tree.observations = (binds_window && tr.trusted).then_some(tr.observations);
+                    tree.publish(
+                        &mut structured,
+                        Platform::Linux,
+                        tr.tree_markdown,
+                        tr.trusted && !tr.truncated,
                     );
                     // Best-effort-background ladder parity with macOS/Windows: an
                     // AT-SPI walk that ran but found zero actionable elements is
@@ -1372,9 +1264,9 @@ impl super::backend::Native {
                         }
                     }
                 }
-                if let Some(error) = &screenshot_error {
+                if let Some(payload) = screenshot_error_payload {
                     structured["screenshot_frame_valid"] = json!(false);
-                    structured["screenshot_error"] = window_capture_error(xid, error);
+                    structured["screenshot_error"] = payload;
                 }
                 // Window identity metadata (additive): app + title + on-screen
                 // rectangle for the requested window_id, useful on the
@@ -1557,7 +1449,7 @@ mod get_window_state_actions_tests {
     #[test]
     fn element_entry_omits_actions_when_empty() {
         let n = node(Vec::new());
-        let entry = build_element_entry(&n, None, None).unwrap();
+        let entry = n.row(None).element(None).unwrap();
         assert!(entry.get("actions").is_none());
         assert!(entry.get("checked").is_none());
         assert!(entry.get("expanded").is_none());
@@ -1577,7 +1469,7 @@ mod get_window_state_actions_tests {
             let mut n = node(vec!["click".to_owned()]);
             n.role = "check box".to_owned();
             n.checked = checked;
-            let entry = build_element_entry(&n, None, None).unwrap();
+            let entry = n.row(None).element(None).unwrap();
             assert_eq!(entry.get("checked").cloned(), expected);
             assert!(entry.get("selected").is_none());
             assert!(entry.get("expanded").is_none());
@@ -1591,7 +1483,7 @@ mod get_window_state_actions_tests {
             let mut n = node(vec!["expand or contract".to_owned()]);
             n.role = "tree item".to_owned();
             n.expanded = expanded;
-            let entry = build_element_entry(&n, None, None).unwrap();
+            let entry = n.row(None).element(None).unwrap();
             assert_eq!(entry.get("expanded").cloned(), expected);
             assert!(entry.get("checked").is_none());
         }
@@ -1605,7 +1497,7 @@ mod get_window_state_actions_tests {
             "   ".to_owned(),
             "Open".to_owned(),
         ]);
-        let entry = build_element_entry(&n, None, None).unwrap();
+        let entry = n.row(None).element(None).unwrap();
         assert_eq!(entry["actions"], json!(["Press", "Open"]));
     }
 
@@ -1614,7 +1506,7 @@ mod get_window_state_actions_tests {
         use cua_driver_core::snapshot_store::SnapshotPayload;
 
         let unproven = node(vec!["click".to_owned()]);
-        let entry = build_element_entry(&unproven, Some(7), None).unwrap();
+        let entry = unproven.row(None).element(Some(7)).unwrap();
         assert_eq!(entry["element_index"], 1);
         assert!(entry.get("element_token").is_none());
         assert!(
@@ -1629,7 +1521,7 @@ mod get_window_state_actions_tests {
             frame_bus_name: ":1.1".to_owned(),
             frame_path: "/frame".to_owned(),
         });
-        let entry = build_element_entry(&proven, Some(7), None).unwrap();
+        let entry = proven.row(None).element(Some(7)).unwrap();
         assert_eq!(entry["element_token"], "s00000007:1");
         assert!(crate::atspi::snapshot::AtspiSnapshot::from_nodes(&[proven])
             .retain(1)
@@ -1647,7 +1539,7 @@ mod get_window_state_actions_tests {
         let entries: Vec<_> = fallback
             .nodes
             .iter()
-            .filter_map(|n| build_element_entry(n, Some(7), None))
+            .filter_map(|n| n.row(None).element(Some(7)))
             .collect();
         assert!(entries.is_empty());
         assert_eq!(

@@ -5,22 +5,28 @@
 //! activation or evidence of a user switch retires the right to undo it
 //! across all callbacks associated with that action.
 
-use super::{desktop, DesktopMode, DesktopState, Window};
+use super::{desktop, BackgroundMachine, DesktopMode, Window};
 use std::{
     sync::{atomic::Ordering, Arc, Mutex},
     time::Duration,
 };
 
-impl DesktopState {
+impl BackgroundMachine {
     pub fn activation(&self) -> u64 {
         self.activation.load(Ordering::SeqCst)
     }
 
     pub fn note_activation(&self) {
-        self.activation.fetch_add(1, Ordering::SeqCst);
-        if !DesktopMode::foreground() {
-            self.end_detached();
+        // Activation can also come from a launch outside the input lane.
+        // It cancels watches but cannot declare somebody else's loan drained.
+        if let super::Isolation::Isolated(machine) = self.isolation() {
+            machine.retire_watches();
         }
+    }
+
+    pub(super) fn retire_watches(&self) {
+        self.activation.fetch_add(1, Ordering::SeqCst);
+        self.end_detached();
     }
 }
 
@@ -61,7 +67,10 @@ impl UndoWatch {
         if DesktopMode::foreground() {
             Self(None)
         } else {
-            Self::armed_at(desktop().activation())
+            let hub = desktop();
+            let epoch = hub.activation();
+            hub.enter();
+            Self::armed_at(epoch)
         }
     }
 

@@ -36,8 +36,4 @@ pub(crate) mod web_effect;
 pub(crate) mod web_popup;
 pub mod window_scope;
 
-pub use snapshot::Snapshots;
-pub use tree::{
-    walk_tree, walk_tree_bounded, AXNode, TreeWalkResult, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ELEMENTS,
-};
 pub use window_scope::WindowScope;

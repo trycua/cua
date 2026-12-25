@@ -4,7 +4,6 @@
 //! AX action dispatch — the preferred click/interaction path for indexed elements.
 
 use crate::ax::bindings::*;
-use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
 
 const MAX_SELECTION_ANCESTORS: usize = 8;
 
@@ -28,37 +27,24 @@ fn is_selectable_container_role(role: &str) -> bool {
 /// `AXSelected=true` read-back, so an arbitrary failed image/button press cannot
 /// become a claimed success.
 pub fn select_nearest_container(element_ptr: usize) -> Option<String> {
-    let mut current = element_ptr as AXUIElementRef;
-    let mut owns_current = false;
-
-    for _ in 0..MAX_SELECTION_ANCESTORS {
-        let role = unsafe { copy_string_attr(current, "AXRole") }.unwrap_or_default();
-        if is_selectable_container_role(&role)
-            && unsafe { copy_bool_attr(current, "AXSelected") }.is_some()
-        {
-            let err = unsafe { set_bool_attr_true(current, "AXSelected") };
-            if err == kAXErrorSuccess
-                && unsafe { copy_bool_attr(current, "AXSelected") } == Some(true)
-            {
-                if owns_current {
-                    unsafe { CFRelease(current as CFTypeRef) };
-                }
-                return Some(role);
-            }
-        }
-
-        let parent = unsafe { copy_element_attr(current, "AXParent") };
-        if owns_current {
-            unsafe { CFRelease(current as CFTypeRef) };
-        }
-        current = parent?;
-        owns_current = true;
+    unsafe {
+        selectable_containers(element_ptr)
+            .find(|(_, container)| {
+                set_bool_attr_true(**container, "AXSelected") == kAXErrorSuccess
+                    && copy_bool_attr(**container, "AXSelected") == Some(true)
+            })
+            .map(|(role, _)| role)
     }
+}
 
-    if owns_current {
-        unsafe { CFRelease(current as CFTypeRef) };
-    }
-    None
+/// The list-like elements at or above `element_ptr` whose selection can be
+/// read, nearest first, with their roles.
+unsafe fn selectable_containers(element_ptr: usize) -> impl Iterator<Item = (String, Ax)> {
+    ancestry(element_ptr as AXUIElementRef, MAX_SELECTION_ANCESTORS).filter_map(|element| {
+        let role = copy_string_attr(*element, "AXRole").unwrap_or_default();
+        (is_selectable_container_role(&role) && copy_bool_attr(*element, "AXSelected").is_some())
+            .then_some((role, element))
+    })
 }
 
 /// A retained selection context for proving the settled result of a modified
@@ -72,9 +58,9 @@ pub fn select_nearest_container(element_ptr: usize) -> Option<String> {
 /// and preservation of the pre-existing selection.
 pub struct SelectionReadback {
     role: String,
-    target: AXUIElementRef,
+    target: Ax,
     peer_model_observed: bool,
-    previously_selected_peers: Vec<AXUIElementRef>,
+    previously_selected_peers: Vec<Ax>,
 }
 
 impl SelectionReadback {
@@ -83,28 +69,17 @@ impl SelectionReadback {
     }
 
     pub(crate) fn center(&self) -> Option<(f64, f64)> {
-        unsafe { element_screen_center(self.target) }
+        unsafe { element_screen_center(*self.target) }
     }
 
     pub fn observe(&self) -> Option<(bool, bool)> {
-        let target_selected = unsafe { copy_bool_attr(self.target, "AXSelected") }?;
+        let target_selected = unsafe { copy_bool_attr(*self.target, "AXSelected") }?;
         let peers_preserved = self.peer_model_observed
             && self
                 .previously_selected_peers
                 .iter()
-                .all(|&peer| unsafe { copy_bool_attr(peer, "AXSelected") } == Some(true));
+                .all(|peer| unsafe { copy_bool_attr(**peer, "AXSelected") } == Some(true));
         Some((target_selected, peers_preserved))
-    }
-}
-
-impl Drop for SelectionReadback {
-    fn drop(&mut self) {
-        unsafe {
-            CFRelease(self.target as CFTypeRef);
-            for peer in self.previously_selected_peers.drain(..) {
-                CFRelease(peer as CFTypeRef);
-            }
-        }
     }
 }
 
@@ -112,54 +87,21 @@ impl Drop for SelectionReadback {
 /// Returns `None` when the platform does not expose a readable selection model;
 /// callers must then leave the action unverifiable instead of inventing proof.
 pub fn capture_nearest_container_selection(element_ptr: usize) -> Option<SelectionReadback> {
-    let mut current = element_ptr as AXUIElementRef;
-    let mut owns_current = false;
-
-    for _ in 0..MAX_SELECTION_ANCESTORS {
-        let role = unsafe { copy_string_attr(current, "AXRole") }.unwrap_or_default();
-        if is_selectable_container_role(&role)
-            && unsafe { copy_bool_attr(current, "AXSelected") }.is_some()
-        {
-            if !owns_current {
-                unsafe { CFRetain(current as CFTypeRef) };
-            }
-            let target = current;
-            let parent = unsafe { copy_element_attr(target, "AXParent") };
-            let mut peers = Vec::new();
-            let mut peer_model_observed = false;
-            if let Some(parent) = parent {
-                for child in unsafe { copy_children(parent) } {
-                    let is_target =
-                        unsafe { CFEqual(child as CFTypeRef, target as CFTypeRef) != 0 };
-                    peer_model_observed |= is_target;
-                    if !is_target && unsafe { copy_bool_attr(child, "AXSelected") } == Some(true) {
-                        peers.push(child);
-                    } else {
-                        unsafe { CFRelease(child as CFTypeRef) };
-                    }
-                }
-                unsafe { CFRelease(parent as CFTypeRef) };
-            }
-            return Some(SelectionReadback {
-                role,
-                target,
-                peer_model_observed,
-                previously_selected_peers: peers,
-            });
-        }
-
-        let parent = unsafe { copy_element_attr(current, "AXParent") };
-        if owns_current {
-            unsafe { CFRelease(current as CFTypeRef) };
-        }
-        current = parent?;
-        owns_current = true;
+    unsafe {
+        let (role, target) = selectable_containers(element_ptr).next()?;
+        let mut peers =
+            copy_element_attr(*target, "AXParent").map_or(vec![], |parent| copy_children(*parent));
+        let siblings = peers.len();
+        peers.retain(|peer| *peer != target);
+        let peer_model_observed = peers.len() < siblings;
+        peers.retain(|peer| copy_bool_attr(**peer, "AXSelected") == Some(true));
+        Some(SelectionReadback {
+            role,
+            target,
+            peer_model_observed,
+            previously_selected_peers: peers,
+        })
     }
-
-    if owns_current {
-        unsafe { CFRelease(current as CFTypeRef) };
-    }
-    None
 }
 
 /// The live `AXEnabled` read said the target is disabled, so nothing was sent.
@@ -219,11 +161,10 @@ fn ignores_disabled_flag_for(
 /// with no web-content ancestor. Missing parents or roles, cycles, and depth
 /// exhaustion fail closed (`true`) so unreadable ancestry or a deeply nested
 /// web DOM never bypasses `element_disabled`.
-fn has_web_content_ancestor<E>(
+fn has_web_content_ancestor<E: PartialEq>(
     start: &E,
     mut parent: impl FnMut(&E) -> Option<E>,
     mut role: impl FnMut(&E) -> Option<String>,
-    mut same: impl FnMut(&E, &E) -> bool,
 ) -> bool {
     let mut visited: Vec<E> = Vec::new();
     let mut next = parent(start);
@@ -231,7 +172,7 @@ fn has_web_content_ancestor<E>(
         let Some(current) = next else {
             return true;
         };
-        if same(start, &current) || visited.iter().any(|seen| same(seen, &current)) {
+        if start == &current || visited.contains(&current) {
             return true;
         }
         let Some(current_role) = role(&current) else {
@@ -253,27 +194,13 @@ fn has_web_content_ancestor<E>(
 }
 
 unsafe fn element_in_web_content(element: AXUIElementRef) -> bool {
-    struct AxRef {
-        ptr: AXUIElementRef,
-        owned: bool,
-    }
-    impl Drop for AxRef {
-        fn drop(&mut self) {
-            if self.owned && !self.ptr.is_null() {
-                unsafe { CFRelease(self.ptr as CFTypeRef) };
-            }
-        }
-    }
-    let start = AxRef {
-        ptr: element,
-        owned: false,
-    };
-    has_web_content_ancestor(
-        &start,
-        |node| copy_element_attr(node.ptr, "AXParent").map(|ptr| AxRef { ptr, owned: true }),
-        |node| copy_string_attr(node.ptr, "AXRole"),
-        |a, b| CFEqual(a.ptr as CFTypeRef, b.ptr as CFTypeRef) != 0,
-    )
+    Ax::retain(element).is_none_or(|start| {
+        has_web_content_ancestor(
+            &start,
+            |node| copy_element_attr(**node, "AXParent"),
+            |node| copy_string_attr(**node, "AXRole"),
+        )
+    })
 }
 
 /// Inline SwiftUI `AXLink` nodes advertise no AX actions and report
@@ -353,20 +280,6 @@ pub fn ensure_ax_action_enabled_after_activation(
     }
 }
 
-/// Perform an AX action on a cached element.
-pub fn perform_ax_action(element_ptr: usize, action: &str) -> anyhow::Result<()> {
-    let advertised = unsafe { copy_action_names(element_ptr as AXUIElementRef) };
-    let ax_action = crate::ax::actions::wire_name(&advertised, action)?;
-    ensure_ax_action_enabled(element_ptr, ax_action)?;
-    let err = unsafe { perform_action(element_ptr as AXUIElementRef, ax_action) };
-
-    if err == kAXErrorSuccess {
-        Ok(())
-    } else {
-        anyhow::bail!("AXUIElementPerformAction({action}) failed with error {err}")
-    }
-}
-
 /// The AX action named by a tool's `action` argument. Accepts the short
 /// names (`press`, `show_menu`, ...) and the tree's spelling (`showalternateui`,
 /// `AXShowAlternateUI`). An unknown name is an error: falling back to AXPress
@@ -411,22 +324,14 @@ pub fn focus_element(element_ptr: usize) -> anyhow::Result<()> {
 /// This is a read-only confirmation for the foreground typing rung: an
 /// `AXFocused` write can be accepted by the element and then immediately
 /// clobbered when AppKit installs the window's remembered first responder, so
-/// "the write returned success" is not evidence that focus stuck. Identity is
-/// compared with `CFEqual` because the app hands back a fresh `AXUIElementRef`
-/// for the same underlying element.
+/// "the write returned success" is not evidence that focus stuck.
 ///
 /// A `false` return is deliberately conservative: an app whose
 /// `AXFocusedUIElement` is unreadable reports not-focused, which at worst costs
 /// one extra re-apply.
 pub fn is_element_focused(pid: i32, element_ptr: usize) -> bool {
-    unsafe {
-        let Some(focused) = crate::ax::bindings::focused_element_of_pid(pid) else {
-            return false;
-        };
-        let same = CFEqual(focused as CFTypeRef, element_ptr as CFTypeRef) != 0;
-        CFRelease(focused as CFTypeRef);
-        same
-    }
+    let focused = focused_element_of_pid(pid);
+    focused.is_some() && focused == unsafe { Ax::retain(element_ptr as AXUIElementRef) }
 }
 
 /// Report whether `element_ptr` holds keyboard focus, by either readback.
@@ -685,7 +590,6 @@ mod tests {
                 &start,
                 |&id| tree[id].parent,
                 |&id| tree[id].role.map(str::to_owned),
-                |a, b| a == b,
             )
         };
         assert!(!in_web(2));
@@ -700,7 +604,6 @@ mod tests {
             &0usize,
             |&id| Some(id + 1),
             |_| Some("AXGroup".to_owned()),
-            |a, b| a == b,
         ));
     }
 

@@ -12,7 +12,7 @@
 //! dialog, Nautilus presents its window after a navigation shortcut.
 //!
 //! [`FocusSnapshot::capture`] records the three signals before an action and
-//! [`FocusSnapshot::restore_if_changed`] re-asserts them afterwards when they
+//! [`FocusSnapshot::restore_if_changed_until`] re-asserts them afterwards when they
 //! moved *away from the user*: the previously active window is re-activated
 //! through EWMH (so the WM's own bookkeeping and stacking follow) and the
 //! previous core focus is re-set.
@@ -31,12 +31,14 @@ pub mod live;
 mod stacking;
 pub(crate) use stacking::accessibility;
 
+use super::Request;
 use crate::interaction::policy::{guard_restore, GuardRestore};
 use anyhow::{anyhow, Result};
 use cua_driver_core::desktop_state::{
-    desktop, Dispatch, Mode, Release, Window as DesktopWindow, Worker,
+    desktop, DesktopMode, Dispatch, Mode, Release, Window as DesktopWindow, Worker,
 };
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{
@@ -76,15 +78,17 @@ pub(crate) struct X {
 
 impl X {
     pub(crate) fn open() -> Result<Self> {
-        Self::connect(false)
+        Self::connect(Request::default())
     }
 
-    pub(super) fn connect(fenced: bool) -> Result<Self> {
+    pub(super) fn connect(req: Request<'_>) -> Result<Self> {
         let (conn, screen) = RustConnection::connect(None)
             .map_err(|e| anyhow!("focus guard: cannot open DISPLAY: {e}"))?;
-        if fenced {
-            super::action::fence(conn.stream())?;
-        }
+        req.fence(conn.stream())?;
+        Self::on((conn, screen))
+    }
+
+    pub(super) fn on((conn, screen): (RustConnection, usize)) -> Result<Self> {
         let root = conn.setup().roots[screen].root;
         // Resolve independent atoms in one round trip.
         let active = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW")?;
@@ -133,6 +137,10 @@ impl X {
             .atom;
         let wm = self.first(self.root, atom, AtomEnum::WINDOW)?;
         (self.first(wm, atom, AtomEnum::WINDOW) == Some(wm)).then(|| self.window_title(wm))
+    }
+
+    pub(super) fn focus_pair(&self) -> (Option<Window>, Window) {
+        (self.active_window(), self.core_focus().0)
     }
 
     pub(super) fn active_window(&self) -> Option<Window> {
@@ -199,6 +207,23 @@ impl X {
     /// `window`'s `WM_TRANSIENT_FOR` chain names `ancestor`.
     fn transient_of(&self, window: Window, ancestor: Window) -> bool {
         transient_chain_reaches(window, ancestor, |w| self.transient_for(w))
+    }
+
+    fn own_dialog(&self, pid: u32, window: Window) -> bool {
+        if self.window_pid(window) != Some(pid) {
+            return false;
+        }
+        if self.transient_for(window).is_some() {
+            return true;
+        }
+        let atom = |name| crate::x11::get_atom(&self.conn, name);
+        match (
+            atom("_NET_WM_WINDOW_TYPE"),
+            atom("_NET_WM_WINDOW_TYPE_DIALOG"),
+        ) {
+            (Ok(kind), Ok(dialog)) => self.window_property(window, kind, 32).contains(&dialog),
+            _ => false,
+        }
     }
 
     /// Core focus can already be inside a new dialog while the WM still
@@ -379,19 +404,18 @@ impl X {
         })
     }
 
-    fn activate(&self, target: Window, current: Window) {
-        let event = ClientMessageEvent::new(
+    pub(super) fn activation_event(&self, target: Window, current: Window) -> ClientMessageEvent {
+        let time = server_time(&self.conn, self.root, self.atoms.net_wm_pid);
+        ClientMessageEvent::new(
             32,
             target,
             self.atoms.net_active_window,
-            [
-                2,
-                server_time(&self.conn, self.root, self.atoms.net_wm_pid),
-                current,
-                0,
-                0,
-            ],
-        );
+            [2, time, current, 0, 0],
+        )
+    }
+
+    pub(super) fn activate(&self, target: Window, current: Window) {
+        let event = self.activation_event(target, current);
         let _ = self.conn.send_event(
             false,
             self.root,
@@ -401,7 +425,7 @@ impl X {
         let _ = self.conn.flush();
     }
 
-    fn set_focus(&self, window: Window, revert_to: InputFocus) {
+    pub(super) fn set_focus(&self, window: Window, revert_to: InputFocus) {
         // BadWindow / BadMatch (destroyed or unmapped meanwhile) are expected
         // and swallowed: the verification loop decides what to do next.
         if let Ok(cookie) = self
@@ -417,7 +441,7 @@ impl X {
 /// X timestamps come from PropertyNotify. Checking the request is a
 /// server round trip, so the matching event must already be queued. These
 /// connections are private to activation/restore, never the event feeder.
-pub(super) fn server_time(conn: &RustConnection, root: Window, property: u32) -> u32 {
+fn server_time(conn: &RustConnection, root: Window, property: u32) -> u32 {
     let Ok(probe) = conn.generate_id() else {
         return 0;
     };
@@ -875,11 +899,7 @@ impl FocusSnapshot {
         }
     }
 
-    pub fn restore_if_changed(&self, target_pid: Option<u32>) -> FocusGuardReport {
-        self.restore_if_changed_until(target_pid, None)
-    }
-
-    /// Like [`Self::restore_if_changed`], but when `wait_until` is `Some` and
+    /// Restore the recorded focus when it moved. When `wait_until` is `Some` and
     /// a prior window held focus, first waits up to `wait_until` (further
     /// clamped by the current operation deadline) for focus drift, a newly
     /// mapped managed client, or closure of the prior window before restoring.
@@ -903,7 +923,7 @@ impl FocusSnapshot {
             let budget = crate::interaction::operation_deadline(remaining)
                 .saturating_duration_since(Instant::now());
             if !budget.is_zero() {
-                let _ = events::start();
+                events::start();
                 let seen = std::cell::Cell::new(desktop().snapshot().epoch);
                 wait_for_activity(
                     budget,
@@ -920,14 +940,14 @@ impl FocusSnapshot {
                 );
             }
         }
-        self.restore_guarded(&x, target_pid, true)
+        self.restore_when(&x, target_pid, true, wait_until, || true)
     }
 
     pub(crate) fn restore_after_foreground(
         &self,
         target_pid: Option<u32>,
     ) -> Option<FocusGuardReport> {
-        Some(self.restore_guarded(&X::open().ok()?, target_pid, false))
+        Some(self.restore_when(&X::open().ok()?, target_pid, false, None, || true))
     }
 
     pub(crate) fn menu_after(&self, target: Window, pid: Option<u32>) -> Option<u32> {
@@ -1011,20 +1031,16 @@ impl FocusSnapshot {
         {
             return Ok(());
         }
-        let report = self.restore_when(&x, pid, false, || {
+        let report = self.restore_when(&x, pid, false, None, || {
             x.idle_time()
                 .is_some_and(|idle| !user_activity_after_input(false, sent.elapsed(), Some(idle)))
                 && x.active_window() == Some(id)
                 && desktop().late_dialog_selected(dialog) == Some(true)
         });
-        if let Some(why) = crate::interaction::unrestored_reason(Some(&report)) {
+        if let Some(why) = unrestored_reason(Some(&report)) {
             anyhow::bail!("{why}");
         }
         Ok(())
-    }
-
-    fn restore_guarded(&self, x: &X, target_pid: Option<u32>, same_app: bool) -> FocusGuardReport {
-        self.restore_when(x, target_pid, same_app, || true)
     }
 
     fn restore_when(
@@ -1032,6 +1048,7 @@ impl FocusSnapshot {
         x: &X,
         target_pid: Option<u32>,
         same_app: bool,
+        mapping_until: Option<Instant>,
         selection_still_safe: impl FnOnce() -> bool,
     ) -> FocusGuardReport {
         if self.previous_focus_window().is_none() {
@@ -1041,12 +1058,32 @@ impl FocusSnapshot {
         let mut report = FocusGuardReport::default();
         let mut changes = self.diff(x, !same_app);
         let mut new_clients = self.new_clients(x);
-        let own_window = self.own_new_window(x, target_pid, &new_clients);
+        let describe = |window: Window, focused| SameAppWindow {
+            window: window.into(),
+            title: x.window_title(window),
+            focused,
+        };
+        let topmost = |windows: &[Window]| {
+            let pid = target_pid?;
+            windows
+                .iter()
+                .rev()
+                .copied()
+                .find(|w| x.owner_pid(*w) == Some(pid))
+        };
+        // When the target already owned focus, its own new window is
+        // sufficient evidence without waiting for the WM to focus it.
+        let own_window = if changes.is_empty() && self.previous_owner == target_pid {
+            topmost(&new_clients)
+        } else {
+            None
+        };
         // A just-created toplevel may still be waiting for the WM to map
         // it. Only an actual new window needs this longer guard.
         if same_app && changes.is_empty() && !new_clients.is_empty() && own_window.is_none() {
+            let deadline = crate::interaction::operation_deadline(MAPPING_GUARD);
             desktop().confirm(
-                crate::interaction::operation_deadline(MAPPING_GUARD),
+                mapping_until.map_or(deadline, |end| end.min(deadline)),
                 || {
                     changes = self.diff(x, false);
                     new_clients = self.new_clients(x);
@@ -1063,7 +1100,7 @@ impl FocusSnapshot {
         }
 
         if changes.is_empty() {
-            report.same_app_window = own_window;
+            report.same_app_window = own_window.map(|w| describe(w, false));
             report.elapsed_ms = started.elapsed().as_millis() as u64;
             return report;
         }
@@ -1073,13 +1110,12 @@ impl FocusSnapshot {
         // opened by a key or a menu item) while another application owned the
         // focus: the focus may still be restored below, but the new window is
         // the action's effect and is reported as such.
-        if report.same_app_window.is_none() {
-            report.same_app_window = self.any_new_window_of(x, target_pid, &new_clients);
-        }
+        let focus_window = self.current_focus_window(x);
+        report.same_app_window =
+            topmost(&new_clients).map(|w| describe(w, focus_window == Some(w)));
 
         // The action closed the window that held the focus (Escape / OK on
         // a dialog): nothing to restore to, the WM already moved on.
-        let focus_window = self.current_focus_window(x);
         let closed = self
             .previous_focus_window()
             .filter(|w| !x.window_viewable(*w));
@@ -1087,9 +1123,17 @@ impl FocusSnapshot {
         // the dialog took it (a click that opens a modal): restoring would
         // re-activate the blocked parent, which the WM hands back to the
         // dialog, so the restore can never hold.
-        let dialog = self
-            .previous_focus_window()
-            .and_then(|prior| x.focused_transient(prior, focus_window).map(|w| (prior, w)));
+        let dialog = self.previous_focus_window().and_then(|prior| {
+            let dialog = x.focused_transient(prior, focus_window).or_else(|| {
+                focus_window.filter(|&w| {
+                    same_app
+                        && target_pid.is_none()
+                        && w != prior
+                        && self.previous_owner.is_some_and(|pid| x.own_dialog(pid, w))
+                })
+            })?;
+            Some((prior, dialog))
+        });
         let new_owner = focus_window.and_then(|w| x.owner_pid(w));
         // Only the WM's active-window record moved: the core focus and the
         // stacking top are as saved. The same-app rule does not apply, since
@@ -1113,11 +1157,7 @@ impl FocusSnapshot {
         ) {
             GuardRestore::PriorClosed => {
                 report.closed_window = closed.map(u64::from);
-                report.same_app_window = focus_window.map(|w| SameAppWindow {
-                    window: u64::from(w),
-                    title: x.window_title(w),
-                    focused: true,
-                });
+                report.same_app_window = focus_window.map(|w| describe(w, true));
                 report.elapsed_ms = started.elapsed().as_millis() as u64;
                 return report;
             }
@@ -1125,21 +1165,13 @@ impl FocusSnapshot {
                 let (prior, window) =
                     dialog.expect("modal disposition requires a focused transient");
                 report.modal_for = Some(prior.into());
-                report.same_app_window = Some(SameAppWindow {
-                    window: u64::from(window),
-                    title: x.window_title(window),
-                    focused: true,
-                });
+                report.same_app_window = Some(describe(window, true));
                 report.elapsed_ms = started.elapsed().as_millis() as u64;
                 return report;
             }
             GuardRestore::SameAppDialog => {
                 let window = focus_window.unwrap_or(0);
-                report.same_app_window = Some(SameAppWindow {
-                    window: u64::from(window),
-                    title: x.window_title(window),
-                    focused: true,
-                });
+                report.same_app_window = Some(describe(window, true));
                 report.elapsed_ms = started.elapsed().as_millis() as u64;
                 return report;
             }
@@ -1180,51 +1212,6 @@ impl FocusSnapshot {
         report
     }
 
-    /// The topmost freshly mapped toplevel of the target pid, when the target
-    /// already owned the focus (so the window is the app's own and the watch
-    /// need not wait for the WM to focus it).
-    fn own_new_window(
-        &self,
-        x: &X,
-        target_pid: Option<u32>,
-        new_clients: &[Window],
-    ) -> Option<SameAppWindow> {
-        if target_pid.is_none() || self.previous_owner != target_pid {
-            return None;
-        }
-        let window = new_clients
-            .iter()
-            .rev()
-            .copied()
-            .find(|w| x.owner_pid(*w) == target_pid)?;
-        Some(SameAppWindow {
-            window: u64::from(window),
-            title: x.window_title(window),
-            focused: false,
-        })
-    }
-
-    /// The topmost freshly mapped toplevel owned by the target pid, whoever
-    /// held the focus before; `focused` says whether it holds it now.
-    fn any_new_window_of(
-        &self,
-        x: &X,
-        target_pid: Option<u32>,
-        new_clients: &[Window],
-    ) -> Option<SameAppWindow> {
-        target_pid?;
-        let window = new_clients
-            .iter()
-            .rev()
-            .copied()
-            .find(|w| x.owner_pid(*w) == target_pid)?;
-        Some(SameAppWindow {
-            window: u64::from(window),
-            title: x.window_title(window),
-            focused: self.current_focus_window(x) == Some(window),
-        })
-    }
-
     /// False when a core-focus bounce failed, which ends the restore.
     fn reassert(&self, x: &X, wm_only: bool) -> bool {
         if wm_only {
@@ -1251,20 +1238,104 @@ fn effective_focus_window(
     })
 }
 
+/// The previous window may have closed or yielded to a dialog, menu or
+/// user selection. Only an unexplained transfer of focus is a failure.
+pub(crate) fn unrestored_reason(report: Option<&FocusGuardReport>) -> Option<String> {
+    match report {
+        None => Some("the display could not be opened".to_owned()),
+        Some(r)
+            if r.changed
+                && !r.restored
+                && !r.user_selection
+                && r.closed_window.is_none()
+                && r.modal_for.is_none()
+                && r.grab_held_by.is_none() =>
+        {
+            Some(format!("not_restored ({})", r.changes.join(", ")))
+        }
+        Some(_) => None,
+    }
+}
+
+/// Let the desktop worker own restoration for the entire loan, including
+/// failed activation, cancelled batches and dialogs arriving after handback.
+/// Only a single borrowed call needs the snapshot for an immediate menu report.
+pub(crate) fn borrow(
+    xid: u64,
+    pid: Option<u32>,
+    mode: crate::interaction::RestoreMode,
+) -> Result<(Worker, Option<Arc<FocusSnapshot>>, bool)> {
+    let target = DesktopWindow {
+        pid: pid.unwrap_or_default(),
+        id: xid,
+    };
+    let retained = matches!(Dispatch::current().focus_guard(),
+        Some((Mode::Active | Mode::Borrowed, window)) if window == target);
+    let prior = if !retained && mode == crate::interaction::RestoreMode::RestorePrevious {
+        Some(Arc::new(FocusSnapshot::capture().ok_or_else(|| {
+            anyhow!(
+                "{}: the prior X11 focus could not be read, so nothing was focused",
+                super::foreground::CODE_UNAVAILABLE
+            )
+        })?))
+    } else {
+        None
+    };
+    let saved = prior
+        .as_deref()
+        .map(FocusSnapshot::previous)
+        .unwrap_or_default();
+    let borrowed = saved.id != 0 && saved.id != xid;
+    let report_menu = borrowed && !cua_driver_core::pacing::in_batch();
+    let report = prior.as_ref().filter(|_| report_menu).cloned();
+    let worker = Worker::begin_with_modal_guard(
+        target,
+        saved,
+        if borrowed {
+            Mode::Borrowed
+        } else {
+            Mode::Active
+        },
+        move |release| {
+            let Some(saved) = prior.filter(|p| p.previous_focus_window().is_some()) else {
+                return Ok(None);
+            };
+            if borrowed && (!report_menu || release == Release::Interrupted) {
+                saved.menu_after(xid as Window, pid);
+            }
+            let restored = saved.restore_after_foreground(pid);
+            if let Some(why) = unrestored_reason(restored.as_ref()) {
+                anyhow::bail!("{why}");
+            }
+            if borrowed && restored.is_some_and(|r| r.restored) {
+                return Ok(Some(Box::new(move |dialog| {
+                    saved.restore_late_dialog(target, dialog)
+                })));
+            }
+            Ok(None)
+        },
+    )?;
+    // Never reactivate a lost target between SDK calls.
+    let may_activate = worker.first && saved.id != xid;
+    Ok((worker, report, may_activate))
+}
+
 /// Run `body` (a background delivery) between a snapshot and a restore.
 /// The restore runs whether or not the body succeeded: a delivery that fails
 /// after it opened a popup or let the app take the focus must still give the
 /// focus back. The body's error still propagates; the guard only adds its
 /// report on success.
 pub fn guarded<T>(
+    req: Request<'_>,
     target_pid: Option<u32>,
     body: impl FnOnce() -> Result<T>,
 ) -> Result<(T, Option<FocusGuardReport>)> {
-    guarded_on(crate::wayland::is_wayland(), X::open, target_pid, body)
+    guarded_on(req, crate::wayland::is_wayland, X::open, target_pid, body)
 }
 
 fn guarded_on<T>(
-    wayland: bool,
+    req: Request<'_>,
+    wayland: impl FnOnce() -> bool,
     open: impl FnOnce() -> Result<X>,
     target_pid: Option<u32>,
     body: impl FnOnce() -> Result<T>,
@@ -1272,7 +1343,7 @@ fn guarded_on<T>(
     // Native Wayland sessions do not expose desktop focus over X11. Opening
     // XWayland here would validate XWayland state against native Wayland
     // window ids and revoke `Dispatch` on any mismatch or action miss.
-    if wayland || cua_driver_core::desktop_state::DesktopMode::foreground() {
+    if DesktopMode::foreground() || wayland() {
         return Ok((body()?, None));
     }
     let x = match open() {
@@ -1280,7 +1351,7 @@ fn guarded_on<T>(
         Err(error) if Dispatch::current().focus_guard().is_some() => return Err(error),
         Err(_) => return Ok((body()?, None)),
     };
-    let saved = FocusSnapshot::capture_on(&x);
+    let saved = Arc::new(FocusSnapshot::capture_on(&x));
     let dispatch = Dispatch::current();
     let target = DesktopWindow {
         pid: target_pid.unwrap_or_default(),
@@ -1306,14 +1377,8 @@ fn guarded_on<T>(
                     || (current.is_some() && current == target_pid))
                 && !saved.user_switched(&x, current, true)
             {
-                let report = saved.restore_guarded(&x, target_pid, true);
-                if report.changed
-                    && !report.user_selection
-                    && !report.restored
-                    && report.grab_held_by.is_none()
-                    && report.closed_window.is_none()
-                    && report.modal_for.is_none()
-                {
+                let report = saved.restore_when(&x, target_pid, true, None, || true);
+                if unrestored_reason(Some(&report)).is_some() {
                     anyhow::bail!("background target retained the focus");
                 }
             }
@@ -1337,7 +1402,15 @@ fn guarded_on<T>(
     restore_after(
         Some(saved),
         || worker.run(body),
-        |s| s.restore_guarded(&x, target_pid, true),
+        |s| {
+            s.restore_when(
+                &x,
+                target_pid,
+                true,
+                req.action.map(|a| a.deadline()),
+                || true,
+            )
+        },
     )
 }
 
@@ -1411,6 +1484,191 @@ fn handback_wait(release: Release, prior_closed: bool, core_moved: bool) -> Dura
 }
 
 #[cfg(test)]
+mod own_dialog_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use x11rb::protocol::xproto::ChangeWindowAttributesAux;
+    use x11rb::wrapper::ConnectionExt as _;
+
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    fn set32(conn: &RustConnection, win: u32, name: &str, ty: AtomEnum, values: &[u32]) {
+        let atom = crate::x11::get_atom(conn, name).unwrap();
+        conn.change_property32(PropMode::REPLACE, win, atom, ty, values)
+            .unwrap();
+    }
+    #[test]
+    fn focus_restore_leaves_focus_on_a_dialog_the_app_opened() {
+        let mut server = Server(
+            Command::new("Xvfb")
+                .args(["-displayfd", "1", "-nolisten", "tcp"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("install xvfb to run focus tests"),
+        );
+        let mut number = String::new();
+        BufReader::new(server.0.stdout.take().unwrap())
+            .read_line(&mut number)
+            .unwrap();
+        let name = format!(":{}", number.trim());
+        let (conn, screen) = RustConnection::connect(Some(&name)).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let window = |pid, transient| {
+            let win = conn.generate_id().unwrap();
+            conn.create_window(
+                0,
+                win,
+                root,
+                0,
+                0,
+                50,
+                50,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+            if pid != 0 {
+                set32(&conn, win, "_NET_WM_PID", AtomEnum::CARDINAL, &[pid]);
+            }
+            if transient != 0 {
+                set32(
+                    &conn,
+                    win,
+                    "WM_TRANSIENT_FOR",
+                    AtomEnum::WINDOW,
+                    &[transient],
+                );
+            }
+            conn.map_window(win).unwrap();
+            win
+        };
+        let main = window(4242, 0);
+        let dialog = window(4242, main);
+        let sibling = window(4242, 0);
+        let foreign = window(4343, main);
+        let typed = window(4242, 0);
+        let pidless = window(0, main);
+        set32(
+            &conn,
+            typed,
+            "_NET_WM_WINDOW_TYPE",
+            AtomEnum::ATOM,
+            &[crate::x11::get_atom(&conn, "_NET_WM_WINDOW_TYPE_DIALOG").unwrap()],
+        );
+        set32(&conn, root, "_NET_ACTIVE_WINDOW", AtomEnum::WINDOW, &[main]);
+        conn.set_input_focus(InputFocus::PARENT, main, 0u32)
+            .unwrap()
+            .check()
+            .unwrap();
+        let x = X::on(RustConnection::connect(Some(&name)).unwrap()).unwrap();
+        assert!(x.own_dialog(4242, dialog));
+        assert!(x.own_dialog(4242, typed));
+        for win in [sibling, foreign, pidless] {
+            assert!(!x.own_dialog(4242, win));
+        }
+        let saved = FocusSnapshot::capture_on(&x);
+        // With no single target (parallel drag), preserve both a transient
+        // and a typed dialog owned by the previously active app.
+        for win in [dialog, typed] {
+            set32(&conn, root, "_NET_ACTIVE_WINDOW", AtomEnum::WINDOW, &[win]);
+            conn.set_input_focus(InputFocus::PARENT, win, 0u32)
+                .unwrap()
+                .check()
+                .unwrap();
+            let report = saved.restore_when(&x, None, true, None, || true);
+            assert_eq!(report.modal_for, Some(main.into()));
+            assert_eq!(x.core_focus().0, win);
+        }
+        // One fake WM for the whole test. Only one client may select
+        // SubstructureRedirect on the root, and the server releases a closed
+        // client's selection when it gets to that disconnect, not when the
+        // client drops it, so a second WM connection can get BadAccess.
+        let wm = std::sync::Arc::new(RustConnection::connect(Some(&name)).unwrap().0);
+        wm.change_window_attributes(
+            root,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_REDIRECT),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        // Each case starts with no activation left over from the one before.
+        let drain = |wm: &RustConnection| {
+            wm.get_input_focus().unwrap().reply().unwrap();
+            while wm.poll_for_event().unwrap().is_some() {}
+        };
+        // The WM honors every activation, except the first delayed request opens a dialog.
+        for delayed in [false, true] {
+            drain(&wm);
+            set32(
+                &conn,
+                root,
+                "_NET_ACTIVE_WINDOW",
+                AtomEnum::WINDOW,
+                &[sibling],
+            );
+            conn.set_input_focus(InputFocus::PARENT, sibling, 0u32)
+                .unwrap();
+            conn.get_input_focus().unwrap().reply().unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let done = stop.clone();
+            let wm = wm.clone();
+            let thread = std::thread::spawn(move || {
+                let mut first = delayed;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    match wm.poll_for_event().unwrap() {
+                        Some(Event::ClientMessage(event)) => {
+                            let target = if first { dialog } else { event.window };
+                            first = false;
+                            set32(&wm, root, "_NET_ACTIVE_WINDOW", AtomEnum::WINDOW, &[target]);
+                            wm.set_input_focus(InputFocus::PARENT, target, 0u32)
+                                .unwrap();
+                            wm.flush().unwrap();
+                        }
+                        _ => std::thread::sleep(Duration::from_millis(1)),
+                    }
+                }
+            });
+            saved.restore_when(&x, None, true, None, || true);
+            let focus = conn.get_input_focus().unwrap().reply().unwrap().focus;
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            thread.join().unwrap();
+            assert_eq!(focus, if delayed { dialog } else { main });
+        }
+        // A click that closed the saved window leaves nothing to re-activate.
+        drain(&wm);
+        set32(
+            &conn,
+            root,
+            "_NET_ACTIVE_WINDOW",
+            AtomEnum::WINDOW,
+            &[sibling],
+        );
+        conn.destroy_window(main).unwrap();
+        conn.get_input_focus().unwrap().reply().unwrap();
+        assert_eq!(
+            saved
+                .restore_when(&x, None, true, None, || true)
+                .closed_window,
+            Some(main.into())
+        );
+        wm.get_input_focus().unwrap().reply().unwrap();
+        let mut activations = 0;
+        while let Some(event) = wm.poll_for_event().unwrap() {
+            activations += usize::from(matches!(event, Event::ClientMessage(_)));
+        }
+        assert_eq!(activations, 0);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1419,7 +1677,7 @@ mod tests {
     fn popup_observation_and_desktop_agree_when_only_the_child_names_its_owner() -> Result<()> {
         use x11rb::wrapper::ConnectionExt as _;
         let _lock = crate::test_env::x11_focus_lock().blocking_lock();
-        events::start()?;
+        assert!(events::start());
         let x = X::open()?;
         let c = &x.conn;
         let pid = std::process::id();
@@ -1458,7 +1716,7 @@ mod tests {
         c.map_window(child)?;
         c.map_window(popup)?.check()?;
         let id = popup.into();
-        let observed = super::super::popup_window_info(id).expect("mapped popup");
+        let observed = x.popup_info(id).expect("mapped popup");
         assert_eq!(observed.pid, Some(pid));
         assert_eq!(observed.title, "Choices");
         assert_eq!(
@@ -1485,7 +1743,7 @@ mod tests {
         assert!(desktop()
             .until(deadline(), |s| s.menu.is_none().then_some(()))
             .is_some());
-        assert!(super::super::popup_window_info(id).is_none());
+        assert!(x.popup_info(id).is_none());
         Ok(())
     }
 
@@ -1885,10 +2143,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_host_skips_even_session_detection_and_focus_capture() {
+        DesktopMode::Foreground
+            .scope(async {
+                let result = guarded_on(
+                    Request::default(),
+                    || panic!("guard detected session"),
+                    || panic!("guard opened X11"),
+                    Some(123),
+                    || Ok(7),
+                )
+                .unwrap();
+                assert_eq!(result, (7, None));
+                assert!(Dispatch::current().focus_guard().is_none());
+            })
+            .await;
+    }
+
+    #[tokio::test]
     async fn guarded_skips_x11_on_wayland_without_revoking_dispatch() {
         cua_driver_core::desktop_state::request(async {
             let (value, report) = guarded_on(
-                true,
+                Request::default(),
+                || true,
                 || panic!("must not open X11 on native Wayland"),
                 Some(123),
                 || Ok(7),
@@ -1898,7 +2175,8 @@ mod tests {
             assert!(Dispatch::current().focus_guard().is_none());
 
             let error = guarded_on(
-                true,
+                Request::default(),
+                || true,
                 || panic!("must not open X11 on native Wayland"),
                 Some(123),
                 || Err::<(), _>(anyhow!("missing action")),
@@ -1921,7 +2199,10 @@ mod tests {
         for focus in [0, 1] {
             let empty = snapshot_with(focus, None, None);
             assert!(empty.previous_focus_window().is_none());
-            assert_eq!(empty.restore_if_changed(None), FocusGuardReport::default());
+            assert_eq!(
+                empty.restore_if_changed_until(None, None),
+                FocusGuardReport::default()
+            );
             let started = Instant::now();
             let report =
                 empty.restore_if_changed_until(None, Some(Instant::now() + Duration::from_secs(5)));

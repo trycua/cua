@@ -6,6 +6,7 @@
 //! Uses the C-level CGWindowListCopyWindowInfo API which returns a CFArray
 //! of CFDictionary objects describing each window.
 
+use cua_driver_contract::WindowKind;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42,6 +43,9 @@ pub struct WindowInfo {
     pub current_space_id: Option<u64>,
     pub on_current_space: Option<bool>,
     pub space_ids: Option<Vec<u64>>,
+    /// [`WindowKind::Normal`] until [`crate::window_kind::classify`] ran.
+    #[serde(skip)]
+    pub kind: WindowKind,
 }
 
 pub(crate) struct WindowEnumeration {
@@ -521,26 +525,6 @@ fn mouse_hit_in(
     )
 }
 
-/// Bounds of on-screen window `target` when no other visible window in front
-/// of it overlaps them; `None` when one does or the window is not on screen.
-/// Windows of `own_pid` (the driver's overlays) do not count.
-pub(crate) fn uncovered_bounds(target: u32) -> Option<WindowBounds> {
-    uncovered_in(&on_screen_descriptions(), target, std::process::id() as i32)
-}
-
-/// [`uncovered_bounds`] over a front-to-back on-screen window list.
-fn uncovered_in(windows: &[WindowDescription], target: u32, own_pid: i32) -> Option<WindowBounds> {
-    let at = windows
-        .iter()
-        .position(|window| window.window_id == target)?;
-    let bounds = windows[at].bounds.clone();
-    windows[..at]
-        .iter()
-        .filter(|window| window.pid != own_pid && window.is_on_screen && window.alpha > 0.0)
-        .all(|window| overlap_area(&window.bounds, &bounds) <= 0.0)
-        .then_some(bounds)
-}
-
 /// The front-most visible window of any layer containing screen point
 /// `(x, y)`, skipping the driver's own windows (the cursor overlay). A
 /// floating panel over the point is what a desktop click there would hit.
@@ -691,7 +675,7 @@ fn sharing_indicators_in(
     let mut service_pids = std::collections::HashMap::new();
     windows
         .iter()
-        .filter(|host| is_indicator_shaped(host))
+        .filter(|host| indicator_shaped(host.layer, &host.bounds))
         .filter(|host| {
             windows.iter().any(|widget| {
                 widget.pid != host.pid
@@ -706,10 +690,14 @@ fn sharing_indicators_in(
         .collect()
 }
 
-fn is_indicator_shaped(window: &WindowDescription) -> bool {
-    window.layer == 0
-        && INDICATOR_WIDTH.contains(&window.bounds.width)
-        && INDICATOR_HEIGHT.contains(&window.bounds.height)
+pub(crate) fn is_indicator_shaped(window: &WindowInfo) -> bool {
+    indicator_shaped(window.layer, &window.bounds)
+}
+
+fn indicator_shaped(layer: i32, bounds: &WindowBounds) -> bool {
+    layer == 0
+        && INDICATOR_WIDTH.contains(&bounds.width)
+        && INDICATOR_HEIGHT.contains(&bounds.height)
 }
 
 fn contains(outer: &WindowBounds, inner: &WindowBounds) -> bool {
@@ -1004,6 +992,7 @@ fn enumerate_windows(
             current_space_id: None,
             on_current_space: None,
             space_ids: None,
+            kind: WindowKind::Normal,
         });
     }
 
@@ -1131,52 +1120,6 @@ fn get_bounds_num(
 ///
 /// Returns `None` only when WindowServer has no record of the id at all —
 /// which is precisely the "closed or fabricated window_id" signal callers need.
-/// Whether `window` has the shape of an AppKit-internal helper window:
-/// WindowServer reports it off screen, untitled, and in no Space. Real
-/// windows that are minimized, hidden, or on another Space keep a Space or
-/// stay listed in `AXWindows`; these helpers have neither, so no AX tool can
-/// read, move, or focus them (issue #4525).
-fn may_be_ax_less_helper(window: &WindowInfo) -> bool {
-    !window.is_on_screen
-        && window.title.trim().is_empty()
-        && window.space_ids.as_ref().is_none_or(Vec::is_empty)
-}
-
-/// Drop helper-shaped windows that `pid`'s `AXWindows` does not list.
-///
-/// `ax_window_ids` is asked once per pid that owns a helper-shaped window.
-/// When it returns `None` (no Accessibility trust, unresponsive app) every
-/// window of that pid is kept: an unreadable AX list proves nothing.
-pub(crate) fn retain_ax_reachable_with(
-    windows: &mut Vec<WindowInfo>,
-    mut ax_window_ids: impl FnMut(i32) -> Option<std::collections::HashSet<u32>>,
-) {
-    let mut by_pid: std::collections::HashMap<i32, Option<std::collections::HashSet<u32>>> =
-        std::collections::HashMap::new();
-    windows.retain(|window| {
-        if !may_be_ax_less_helper(window) {
-            return true;
-        }
-        by_pid
-            .entry(window.pid)
-            .or_insert_with(|| ax_window_ids(window.pid))
-            .as_ref()
-            .is_none_or(|ids| ids.contains(&window.window_id))
-    });
-}
-
-/// [`retain_ax_reachable_with`] against the live `AXWindows` of each app.
-///
-/// Only applies to an enumeration whose Space query worked
-/// (`current_space_id` is known): without it every window lacks Space
-/// membership, and an off-Space window, which `AXWindows` also omits, would be
-/// indistinguishable from a helper.
-pub(crate) fn retain_ax_reachable(windows: &mut Vec<WindowInfo>, current_space_id: Option<u64>) {
-    if current_space_id.is_some() {
-        retain_ax_reachable_with(windows, crate::ax::bindings::ax_window_ids_of_pid);
-    }
-}
-
 pub fn window_info_by_id(window_id: u32) -> Option<WindowInfo> {
     all_windows_any_layer()
         .into_iter()
@@ -1243,23 +1186,14 @@ pub enum WindowOwner {
     Unknown,
 }
 
-/// Pure form of [`resolve_window_owner`] over an already-enumerated window
-/// list, so the ownership decision is testable without a WindowServer.
-pub fn resolve_window_owner_in(windows: &[WindowInfo], pid: i32, window_id: u32) -> WindowOwner {
-    match windows.iter().find(|w| w.window_id == window_id) {
-        None => WindowOwner::Unknown,
-        Some(w) if w.pid == pid => WindowOwner::SamePid,
-        Some(w) => WindowOwner::ForeignPid {
-            owner_pid: w.pid,
-            owner_app_name: w.app_name.clone(),
-        },
-    }
-}
-
 /// Resolve whether `pid` really owns `window_id`. Blocking (one WindowServer
 /// lookup of that window).
 pub fn resolve_window_owner(pid: i32, window_id: u32) -> WindowOwner {
-    match describe_window(window_id) {
+    window_owner(describe_window(window_id), pid)
+}
+
+fn window_owner(window: Option<WindowDescription>, pid: i32) -> WindowOwner {
+    match window {
         None => WindowOwner::Unknown,
         Some(w) if w.pid == pid => WindowOwner::SamePid,
         Some(w) => WindowOwner::ForeignPid {
@@ -1769,7 +1703,7 @@ mod tests {
             );
             assert_eq!(
                 resolve_window_owner(window.pid, window.window_id),
-                resolve_window_owner_in(&listed, window.pid, window.window_id)
+                window_owner(described, window.pid)
             );
         }
         assert_eq!(describe_window(u32::MAX), None);
@@ -1845,6 +1779,7 @@ mod tests {
             current_space_id: None,
             on_current_space: None,
             space_ids: None,
+            kind: Default::default(),
         }
     }
 
@@ -2063,33 +1998,6 @@ mod tests {
     }
 
     #[test]
-    fn a_window_in_front_that_overlaps_covers_the_target() {
-        let target = surface(10, 42, "Target", 0, 0., 0.);
-        let apart = surface(20, 99, "Elsewhere", 0, 500., 500.);
-        let over = surface(21, 99, "In front", 0, 100., 50.);
-        let overlay = surface(30, 7, "", 25, 50., 20.);
-        let transparent = WindowDescription {
-            alpha: 0.0,
-            ..surface(22, 99, "", 0, 50., 20.)
-        };
-        assert_eq!(
-            uncovered_in(
-                &[apart.clone(), overlay, transparent, target.clone()],
-                10,
-                7
-            ),
-            Some(target.bounds.clone())
-        );
-        assert_eq!(uncovered_in(&[over.clone(), target.clone()], 10, 7), None);
-        assert_eq!(
-            uncovered_in(&[target.clone(), over], 10, 7),
-            Some(target.bounds.clone()),
-            "a window behind the target does not cover it"
-        );
-        assert_eq!(uncovered_in(&[apart], 10, 7), None, "not on screen");
-    }
-
-    #[test]
     fn the_topmost_window_at_a_point_counts_floating_layers() {
         let panel = surface(20, 99, "", 3, 100., 50.);
         let overlay = surface(30, 7, "", 25, 100., 50.);
@@ -2270,85 +2178,25 @@ mod tests {
         );
     }
 
-    fn helper(window_id: u32, pid: i32) -> WindowInfo {
-        WindowInfo {
-            title: String::new(),
-            is_on_screen: false,
-            space_ids: None,
-            ..window(window_id, pid, "TextEdit")
-        }
-    }
-
-    #[test]
-    fn ax_less_helper_windows_are_dropped() {
-        // #4525: TextEdit's off-screen, untitled, Space-less AppKit helpers.
-        let mut visible = window(58, 3018, "TextEdit");
-        visible.title = "Untitled".into();
-        let mut windows = vec![visible, helper(57, 3018), helper(55, 3018)];
-        let mut asked = Vec::new();
-        retain_ax_reachable_with(&mut windows, |pid| {
-            asked.push(pid);
-            Some([58].into_iter().collect())
-        });
-        assert_eq!(
-            windows.iter().map(|w| w.window_id).collect::<Vec<_>>(),
-            [58]
-        );
-        assert_eq!(asked, [3018], "AXWindows is read once per pid");
-    }
-
-    #[test]
-    fn helper_shaped_windows_listed_in_ax_or_unreadable_are_kept() {
-        let mut windows = vec![helper(57, 1), helper(70, 2)];
-        retain_ax_reachable_with(&mut windows, |pid| match pid {
-            1 => Some([57].into_iter().collect()),
-            _ => None,
-        });
-        assert_eq!(windows.len(), 2);
-    }
-
-    #[test]
-    fn off_space_titled_and_on_screen_windows_never_query_ax() {
-        let mut off_space = helper(1, 9);
-        off_space.space_ids = Some(vec![4]);
-        let mut titled = helper(2, 9);
-        titled.title = "Notes".into();
-        let on_screen = WindowInfo {
-            is_on_screen: true,
-            ..helper(3, 9)
-        };
-        let mut windows = vec![off_space, titled, on_screen];
-        retain_ax_reachable_with(&mut windows, |_| panic!("AX must not be read"));
-        assert_eq!(windows.len(), 3);
-    }
-
     /// Issue #2237: TextEdit's Open panel is a layer-0 CGWindow owned by
     /// `com.apple.appkit.xpc.openAndSavePanelService`, not by TextEdit. The
     /// caller must be told the real owner pid, not handed TextEdit's menu bar.
     #[test]
     fn owner_detects_out_of_process_panel_host() {
-        let windows = vec![
-            window(41, 800, "TextEdit"),
-            window(42, 900, "Open and Save Panel Service"),
-        ];
+        let panel = WindowDescription {
+            app_name: "Open and Save Panel Service".into(),
+            ..surface(42, 900, "", 0, 0., 0.)
+        };
         assert_eq!(
-            resolve_window_owner_in(&windows, 800, 42),
+            window_owner(Some(panel.clone()), 800),
             WindowOwner::ForeignPid {
                 owner_pid: 900,
                 owner_app_name: "Open and Save Panel Service".into(),
             }
         );
-    }
-
-    #[test]
-    fn owner_is_unknown_after_the_window_closes() {
-        // Stale id: it was enumerated once, then the panel was dismissed.
-        let before = vec![window(42, 900, "Open and Save Panel Service")];
-        assert_eq!(
-            resolve_window_owner_in(&before, 900, 42),
-            WindowOwner::SamePid
-        );
-        assert_eq!(resolve_window_owner_in(&[], 900, 42), WindowOwner::Unknown);
+        assert_eq!(window_owner(Some(panel), 900), WindowOwner::SamePid);
+        // A stale id: the panel was dismissed.
+        assert_eq!(window_owner(None, 900), WindowOwner::Unknown);
     }
 
     #[test]

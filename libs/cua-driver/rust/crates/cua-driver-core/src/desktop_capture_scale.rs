@@ -21,6 +21,7 @@
 //! ([`NATIVE_WINDOW_PIXELS_ARG`]) are left alone: their capture binding or
 //! host already supplies the exact target frame.
 
+use crate::call::{Call, Pixels};
 use crate::element_token::SESSION_SCOPED_SNAPSHOTS;
 use crate::protocol::ToolResult;
 use crate::snapshot_store::NATIVE_WINDOW_PIXELS_ARG;
@@ -141,28 +142,47 @@ const Y_KEYS: [&str; 3] = ["y", "from_y", "to_y"];
 /// invocation. Stripped from all caller input by `sanitize_reserved_args` and
 /// overwritten at dispatch.
 const DESKTOP_CONTEXT_ARG: &str = "_desktop_capture_state";
-const DESKTOP_CONTEXT_MAPPED: &str = "mapped";
-const DESKTOP_CONTEXT_SESSION_MISSING: &str = "session_missing";
-const DESKTOP_CONTEXT_NEVER_READ: &str = "desktop_never_read";
 
+/// Which desktop screenshot a desktop-scoped call's coordinates were read
+/// from, as seen when dispatch scaled them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DesktopMapResult {
-    NotApplicable,
+pub(crate) enum DesktopRead {
     Mapped,
     SessionMissing,
-    DesktopNeverRead,
+    NeverRead,
 }
 
-pub(crate) fn map_desktop_args_checked(args: &mut Value) -> DesktopMapResult {
+impl DesktopRead {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Mapped => "mapped",
+            Self::SessionMissing => "session_missing",
+            Self::NeverRead => "desktop_never_read",
+        }
+    }
+
+    pub(crate) fn from_args(args: &Value) -> Option<Self> {
+        let stamp = args[DESKTOP_CONTEXT_ARG].as_str()?;
+        [Self::Mapped, Self::SessionMissing, Self::NeverRead]
+            .into_iter()
+            .find(|read| read.as_str() == stamp)
+    }
+}
+
+/// Scale a desktop-scope action's coordinates from the session's capped
+/// desktop image back to the uncapped one. No-op without a recorded cap, for
+/// window-scoped pixels, for non-null `capture_id` actions, and for trusted
+/// in-process native-pixel calls, which all return `None`.
+pub(crate) fn map_desktop_args(args: &mut Value) -> Option<DesktopRead> {
     if !is_desktop_args(args)
         || has_capture_id(args)
         || is_native_pixels(args)
         || !has_desktop_coords(args)
     {
-        return DesktopMapResult::NotApplicable;
+        return None;
     }
     let Some(key) = session_key(args) else {
-        return DesktopMapResult::SessionMissing;
+        return Some(DesktopRead::SessionMissing);
     };
     let Some((fx, fy)) = scales()
         .lock()
@@ -170,7 +190,7 @@ pub(crate) fn map_desktop_args_checked(args: &mut Value) -> DesktopMapResult {
         .get(key)
         .copied()
     else {
-        return DesktopMapResult::DesktopNeverRead;
+        return Some(DesktopRead::NeverRead);
     };
     if (fx, fy) != (1.0, 1.0) {
         for (keys, factor) in [(X_KEYS, fx), (Y_KEYS, fy)] {
@@ -181,10 +201,10 @@ pub(crate) fn map_desktop_args_checked(args: &mut Value) -> DesktopMapResult {
             }
         }
     }
-    DesktopMapResult::Mapped
+    Some(DesktopRead::Mapped)
 }
 
-/// Dispatch-boundary wrapper around [`map_desktop_args_checked`] that also
+/// Dispatch-boundary wrapper around [`map_desktop_args`] that also
 /// stamps the reserved [`DESKTOP_CONTEXT_ARG`] attestation so downstream
 /// [`require_desktop_state`] calls observe the exact same snapshot state that
 /// was used to scale `args`.
@@ -192,29 +212,18 @@ pub(crate) fn map_desktop_args_for_dispatch(args: &mut Value) {
     if let Some(object) = args.as_object_mut() {
         object.remove(DESKTOP_CONTEXT_ARG);
     }
-    let marker = match map_desktop_args_checked(args) {
-        DesktopMapResult::NotApplicable => return,
-        DesktopMapResult::Mapped => DESKTOP_CONTEXT_MAPPED,
-        DesktopMapResult::SessionMissing => DESKTOP_CONTEXT_SESSION_MISSING,
-        DesktopMapResult::DesktopNeverRead => DESKTOP_CONTEXT_NEVER_READ,
+    let Some(read) = map_desktop_args(args) else {
+        return;
     };
     if let Some(object) = args.as_object_mut() {
         object.insert(
             DESKTOP_CONTEXT_ARG.to_owned(),
-            Value::String(marker.to_owned()),
+            Value::String(read.as_str().to_owned()),
         );
     }
 }
 
-/// Scale a desktop-scope action's coordinates from the session's capped
-/// desktop image back to the uncapped one. No-op without a recorded cap, for
-/// window-scoped pixels, for non-null `capture_id` actions, and for trusted
-/// in-process native-pixel calls.
-pub fn map_desktop_args(args: &mut Value) {
-    let _ = map_desktop_args_checked(args);
-}
-
-/// Require that `args` was accompanied by a `get_desktop_state` screenshot in
+/// Require that `call` was accompanied by a `get_desktop_state` screenshot in
 /// the calling session, unless the call is not desktop-scoped or is bypassed
 /// by a non-null `capture_id` or trusted in-process native pixels
 /// ([`NATIVE_WINDOW_PIXELS_ARG`]).
@@ -225,31 +234,28 @@ pub fn map_desktop_args(args: &mut Value) {
 /// this reads the dispatch-time attestation stamped atomically with
 /// coordinate scaling by [`map_desktop_args_for_dispatch`]; direct calls
 /// inspect the session store.
-pub fn require_desktop_state(tool: &str, args: &Value) -> Result<(), ToolResult> {
-    if !is_desktop_args(args) || has_capture_id(args) || is_native_pixels(args) {
+pub fn require_desktop_state(tool: &str, call: &Call) -> Result<(), ToolResult> {
+    if !call.desktop_frame || call.capture_id.is_some() || call.pixels == Pixels::Native {
         return Ok(());
     }
-    match args.get(DESKTOP_CONTEXT_ARG).and_then(Value::as_str) {
-        Some(DESKTOP_CONTEXT_MAPPED) => return Ok(()),
-        Some(DESKTOP_CONTEXT_SESSION_MISSING) => {
-            return Err(missing_desktop_state_refusal(tool, true));
+    let read = call.desktop_read.unwrap_or_else(|| match call.session() {
+        None => DesktopRead::SessionMissing,
+        Some(key)
+            if scales()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(key) =>
+        {
+            DesktopRead::Mapped
         }
-        Some(DESKTOP_CONTEXT_NEVER_READ) => {
-            return Err(missing_desktop_state_refusal(tool, false));
-        }
-        _ => {}
-    }
-    let Some(key) = session_key(args) else {
-        return Err(missing_desktop_state_refusal(tool, true));
-    };
-    if scales()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains_key(key)
-    {
-        Ok(())
-    } else {
-        Err(missing_desktop_state_refusal(tool, false))
+        Some(_) => DesktopRead::NeverRead,
+    });
+    match read {
+        DesktopRead::Mapped => Ok(()),
+        missing => Err(missing_desktop_state_refusal(
+            tool,
+            missing == DesktopRead::SessionMissing,
+        )),
     }
 }
 
@@ -286,6 +292,11 @@ fn missing_desktop_state_refusal(tool: &str, session_missing: bool) -> ToolResul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn require_desktop_state(tool: &str, args: &Value) -> Result<(), ToolResult> {
+        super::require_desktop_state(tool, &Call::parse(args))
+    }
+
     use crate::authorization::PermissionMode;
     use crate::session::{
         end_sessions_for_owner, evict_idle_with_prefix, fire_session_end,
@@ -501,7 +512,7 @@ mod tests {
         let session = json!({"_session_id": "cap-test-a"});
         record_desktop_state(&session, Some(&capped_structured()));
         let mut click = json!({"_session_id": "cap-test-a", "scope": "desktop", "x": 100, "y": 50});
-        map_desktop_args(&mut click);
+        let _ = map_desktop_args(&mut click);
         assert_eq!(
             (click["x"].as_f64(), click["y"].as_f64()),
             (Some(200.0), Some(100.0))
@@ -509,19 +520,19 @@ mod tests {
 
         let mut drag = json!({"_session_id": "cap-test-a", "coordinate_frame": "desktop",
             "from_x": 10, "from_y": 20, "to_x": 30, "to_y": 40});
-        map_desktop_args(&mut drag);
+        let _ = map_desktop_args(&mut drag);
         assert_eq!(drag["to_y"].as_f64(), Some(80.0));
 
         // Window pixels, capture-bound pixels, and other sessions are untouched.
         let mut window = json!({"_session_id": "cap-test-a", "x": 100, "y": 50});
-        map_desktop_args(&mut window);
+        let _ = map_desktop_args(&mut window);
         assert_eq!(window["x"], 100);
         let mut bound =
             json!({"_session_id": "cap-test-a", "scope": "desktop", "capture_id": "c", "x": 100});
-        map_desktop_args(&mut bound);
+        let _ = map_desktop_args(&mut bound);
         assert_eq!(bound["x"], 100);
         let mut other = json!({"_session_id": "cap-test-b", "scope": "desktop", "x": 100});
-        map_desktop_args(&mut other);
+        let _ = map_desktop_args(&mut other);
         assert_eq!(other["x"], 100);
         forget_session("cap-test-a");
     }
@@ -535,7 +546,7 @@ mod tests {
             Some(&json!({"screenshot_width": 1920, "screenshot_height": 1080})),
         );
         let mut click = json!({"_session_id": "cap-test-c", "scope": "desktop", "x": 100, "y": 50});
-        map_desktop_args(&mut click);
+        let _ = map_desktop_args(&mut click);
         assert_eq!(click["x"], 100);
         assert!(!has_scale("cap-test-c"));
         assert!(has_capture("cap-test-c"));
@@ -878,7 +889,7 @@ mod tests {
         record_desktop_state(&json!({ "_session_id": sid }), Some(&capped_structured()));
         assert!(!has_scale(&sid));
         let mut click = json!({ "_session_id": sid, "scope": "desktop", "x": 100, "y": 50 });
-        map_desktop_args(&mut click);
+        let _ = map_desktop_args(&mut click);
         assert_eq!(click["x"], 100);
 
         // Even if an entry was somehow left behind without a registry hook,
@@ -957,10 +968,7 @@ mod tests {
             "x": 100,
             "y": 50
         });
-        assert_eq!(
-            map_desktop_args_checked(&mut bound),
-            DesktopMapResult::NotApplicable
-        );
+        assert_eq!(map_desktop_args(&mut bound), None);
         assert!(require_desktop_state("scroll", &bound).is_ok());
 
         let mut native = json!({
@@ -970,10 +978,7 @@ mod tests {
             "x": 100,
             "y": 50
         });
-        assert_eq!(
-            map_desktop_args_checked(&mut native),
-            DesktopMapResult::NotApplicable
-        );
+        assert_eq!(map_desktop_args(&mut native), None);
         assert!(require_desktop_state("scroll", &native).is_ok());
 
         // Null capture_id is treated as absent (refused before capture, scaled after).
@@ -985,8 +990,8 @@ mod tests {
             "y": 50
         });
         assert_eq!(
-            map_desktop_args_checked(&mut null_cap),
-            DesktopMapResult::DesktopNeverRead
+            map_desktop_args(&mut null_cap),
+            Some(DesktopRead::NeverRead)
         );
         assert_eq!(
             require_desktop_state("scroll", &null_cap)
@@ -1007,17 +1012,11 @@ mod tests {
         assert!(has_scale(&sid_a));
         assert!(has_capture(&sid_a));
         assert!(require_desktop_state("scroll", &scroll_a).is_ok());
-        assert_eq!(
-            map_desktop_args_checked(&mut null_cap),
-            DesktopMapResult::Mapped
-        );
+        assert_eq!(map_desktop_args(&mut null_cap), Some(DesktopRead::Mapped));
         assert_eq!(null_cap["x"].as_f64(), Some(200.0));
         assert_eq!(null_cap["y"].as_f64(), Some(100.0));
 
-        assert_eq!(
-            map_desktop_args_checked(&mut native),
-            DesktopMapResult::NotApplicable
-        );
+        assert_eq!(map_desktop_args(&mut native), None);
         assert_eq!(native["x"], 100);
         assert_eq!(native["y"], 50);
 
@@ -1081,7 +1080,7 @@ mod tests {
         let mut args = json!({"_session_id": sid, "scope": "desktop", "x": 100, "y": 50});
         map_desktop_args_for_dispatch(&mut args);
         assert_eq!(args["x"], 100);
-        assert_eq!(args[DESKTOP_CONTEXT_ARG], DESKTOP_CONTEXT_NEVER_READ);
+        assert_eq!(args[DESKTOP_CONTEXT_ARG], "desktop_never_read");
 
         record_desktop_state(&json!({"_session_id": sid}), Some(&capped_structured()));
         let err = require_desktop_state("scroll", &args).unwrap_err();
@@ -1095,7 +1094,7 @@ mod tests {
         let mut mapped = json!({"_session_id": sid, "scope": "desktop", "x": 100, "y": 50});
         map_desktop_args_for_dispatch(&mut mapped);
         assert_eq!(mapped["x"].as_f64(), Some(200.0));
-        assert_eq!(mapped[DESKTOP_CONTEXT_ARG], DESKTOP_CONTEXT_MAPPED);
+        assert_eq!(mapped[DESKTOP_CONTEXT_ARG], "mapped");
         forget_session(&sid);
         assert!(require_desktop_state("scroll", &mapped).is_ok());
 
@@ -1158,13 +1157,13 @@ mod tests {
                 "scope": "desktop",
                 "x": 100,
                 "y": 50,
-                DESKTOP_CONTEXT_ARG: DESKTOP_CONTEXT_MAPPED,
+                DESKTOP_CONTEXT_ARG: "mapped",
                 NATIVE_WINDOW_PIXELS_ARG: true,
             }),
         )
         .await;
         let seen = last_action.lock().unwrap().take().unwrap();
-        assert_eq!(seen[DESKTOP_CONTEXT_ARG], DESKTOP_CONTEXT_NEVER_READ);
+        assert_eq!(seen[DESKTOP_CONTEXT_ARG], "desktop_never_read");
         assert!(seen.get(NATIVE_WINDOW_PIXELS_ARG).is_none());
         assert_eq!(
             require_desktop_state("scroll", &seen)
@@ -1195,7 +1194,7 @@ mod tests {
         )
         .await;
         let seen = last_action.lock().unwrap().take().unwrap();
-        assert_eq!(seen[DESKTOP_CONTEXT_ARG], DESKTOP_CONTEXT_MAPPED);
+        assert_eq!(seen[DESKTOP_CONTEXT_ARG], "mapped");
         assert!(require_desktop_state("scroll", &seen).is_ok());
 
         let ended = call_with_transport(
@@ -1226,7 +1225,7 @@ mod tests {
         )
         .await;
         let seen = last_action.lock().unwrap().take().unwrap();
-        assert_eq!(seen[DESKTOP_CONTEXT_ARG], DESKTOP_CONTEXT_NEVER_READ);
+        assert_eq!(seen[DESKTOP_CONTEXT_ARG], "desktop_never_read");
 
         let _ = call_with_transport(
             &registry,
@@ -1305,7 +1304,7 @@ mod tests {
                 record_desktop_state(&args, structured.as_ref());
                 assert!(has_scale(&sid), "args={args}, structured={structured:?}");
                 let mut click = scroll.clone();
-                map_desktop_args(&mut click);
+                let _ = map_desktop_args(&mut click);
                 assert_eq!(
                     (click["x"].as_f64(), click["y"].as_f64()),
                     (Some(200.0), Some(100.0)),

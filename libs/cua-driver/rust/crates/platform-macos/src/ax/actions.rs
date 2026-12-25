@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CustomAction {
-    pub name: String,
-    pub raw: String,
-}
+pub use cua_driver_contract::ElementCustomAction as CustomAction;
 
 #[derive(Debug, Default)]
 pub struct ElementActions {

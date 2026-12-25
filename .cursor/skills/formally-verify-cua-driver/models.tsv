@@ -1,4 +1,4 @@
-# spec (optionally prefixed by driver crate)	config	expected TLC result
+# spec (optionally prefixed by driver crate)	config	expected EveryState result
 token.tla	token.cfg	pass
 token.tla	token_agedout.cfg	R4
 token.tla	token_rowrepoint.cfg	R3

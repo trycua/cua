@@ -14,6 +14,7 @@
 
 use self::snapshot as cache;
 use anyhow::Result;
+use cua_driver_core::accessibility::{Frame, Node};
 
 pub mod native;
 pub mod snapshot;
@@ -111,6 +112,41 @@ pub struct AtspiNode {
 }
 
 impl AtspiNode {
+    pub(crate) fn role_is(&self, accepted: &[&str]) -> bool {
+        let role = self.role.trim();
+        accepted
+            .iter()
+            .any(|candidate| role.eq_ignore_ascii_case(candidate))
+    }
+
+    pub(crate) fn row(&self, bounds: Option<(i32, i32, u32, u32)>) -> Node<'_> {
+        // A sibling ordinal disambiguates otherwise unnamed value controls.
+        // Neither the ordinal nor the numeric value is the control's name.
+        let description = self.description.as_deref();
+        let unlabelled = self.name.is_none()
+            && description
+                .is_some_and(|d| d.starts_with(crate::atspi::native::UNLABELLED_NOTE_PREFIX));
+        Node {
+            index: self.element_index,
+            discovery_only: self.snapshot_address().is_none(),
+            role: &self.role,
+            depth: self.depth,
+            parent: self.parent_element_index,
+            in_web_content: self.in_web_content,
+            label: self.name.as_deref().or(description.filter(|_| !unlabelled)),
+            unlabelled,
+            description: description.filter(|d| !d.is_empty()),
+            value: self.value.as_deref(),
+            enabled: self.enabled,
+            selected: self.selected,
+            checked: self.checked,
+            expanded: self.expanded,
+            actions: &self.actions,
+            frame: bounds.map(|(x, y, w, h)| Frame::Pixels(x, y, w, h)),
+            ..Default::default()
+        }
+    }
+
     /// Index and proven AT-SPI identity required for membership in
     /// [`snapshot::AtspiSnapshot`]. Nodes missing either (such as X11 property
     /// fallback rows or AT-SPI nodes whose well-known bus owner could not be
@@ -207,7 +243,10 @@ impl AtspiTreeResult {
                 &cua_driver_core::element_query::Query::parse(q),
                 max_elements.unwrap_or(usize::MAX),
             ),
-            None => (walked.markdown, false),
+            None => (
+                cua_driver_core::accessibility::walk::render_lines(&walked.rows),
+                false,
+            ),
         };
         let (truncated, truncation_reason, nodes_visited, nodes_pending) = match &walked.truncation
         {
@@ -256,7 +295,7 @@ pub(crate) fn walk_tree_for_recording(
     if let Ok(Some(walked)) =
         native::walk_tree_bounded_with_timeout(pid, xid, None, None, None, timeout)
     {
-        if !walked.markdown.is_empty() {
+        if !walked.rows.is_empty() {
             return AtspiTreeResult::from_walked(walked, None, None);
         }
     }
@@ -298,7 +337,7 @@ fn root_only(tree: &native::WalkedTree) -> bool {
 /// settles, not even on the last attempt: on KWin it means that no frame
 /// matched the window, which a cold bridge may not have published yet.
 fn walk_settled(tree: &native::WalkedTree, is_last: bool) -> bool {
-    !tree.markdown.is_empty() && (!root_only(tree) || tree.truncation.is_some() || is_last)
+    !tree.rows.is_empty() && (!root_only(tree) || tree.truncation.is_some() || is_last)
 }
 
 /// [`walk_tree_bounded`] with an explicit wall-clock budget for the WHOLE
@@ -357,7 +396,7 @@ pub fn walk_tree_bounded_within(
                     last_partial = Some(walked);
                     break;
                 }
-                if !walked.markdown.is_empty() {
+                if !walked.rows.is_empty() {
                     last_partial = Some(walked);
                 }
             }
@@ -369,7 +408,7 @@ pub fn walk_tree_bounded_within(
         }
     }
     if let Some(walked) = last_partial {
-        if !walked.markdown.is_empty() || walked.truncation.is_some() {
+        if !walked.rows.is_empty() || walked.truncation.is_some() {
             let mut result = AtspiTreeResult::from_walked(walked, query, max_elements);
             if result.nodes.is_empty() {
                 if kwin {
@@ -486,18 +525,23 @@ fn no_windows_message(pid: u32, note: Option<String>) -> String {
 /// success.
 pub fn perform_action(pid: u32, idx: usize) -> Result<(String, bool, bool)> {
     if let Some(observed) = cache::cached_element(pid, None, idx) {
-        return TokenElement::new(idx, observed, WindowProof::NotRequired)
-            .act(native::perform_action_ref, |idx| {
-                native::perform_action(pid, idx)
-            });
+        return TokenElement::new(idx, observed, false).act(
+            |object| native::perform_action_ref(crate::input::Request::default(), object),
+            |idx| native::perform_action(pid, idx),
+        );
     }
     native::perform_action(pid, idx)
 }
 
-pub fn perform_action_walked(pid: u32, xid: u64, node: &AtspiNode) -> Result<(String, bool, bool)> {
+pub fn perform_action_walked(
+    req: crate::input::Request<'_>,
+    pid: u32,
+    xid: u64,
+    node: &AtspiNode,
+) -> Result<(String, bool, bool)> {
     let (identity, object_ref) = walked_object(node)?;
     require_window_element(pid, xid, WindowElement::Identity(identity))?;
-    native::perform_action_ref(object_ref)
+    native::perform_action_ref(req, object_ref)
 }
 
 /// The proven identity and the D-Bus object of a walked node: what an action
@@ -514,13 +558,16 @@ fn walked_object(node: &AtspiNode) -> Result<(AtspiIdentity, &native::ObjectRef)
 /// [`perform_action`] on the exact object a snapshot observed. Never re-walks
 /// or retargets by index: when the object is gone the error downcasts to
 /// [`native::CachedElementGone`] so the caller can refuse as stale.
-pub fn perform_action_observed(element: &cache::CachedElement) -> Result<(String, bool, bool)> {
+pub fn perform_action_observed(
+    req: crate::input::Request<'_>,
+    element: &cache::CachedElement,
+) -> Result<(String, bool, bool)> {
     let Some(object_ref) = element.object_ref.as_ref() else {
         return Err(
             native::CachedElementGone("observed element has no D-Bus address".into()).into(),
         );
     };
-    native::perform_action_ref(object_ref)
+    native::perform_action_ref(req, object_ref)
 }
 
 /// Whether the exact object a snapshot observed is on screen right now
@@ -549,11 +596,12 @@ pub fn element_enabled_observed(element: &cache::CachedElement) -> Result<Option
 pub fn focus_element(pid: u32, idx: usize) -> Result<bool> {
     if let Some(observed) = cache::cached_element(pid, None, idx) {
         return focus_token(
+            crate::input::Request::default(),
             pid,
-            &TokenElement::new(idx, observed, WindowProof::NotRequired),
+            &TokenElement::new(idx, observed, false),
         );
     }
-    native::focus_element(pid, idx)
+    native::focus_element(crate::input::Request::default(), pid, idx)
 }
 
 pub use native::ScrollProgress;
@@ -592,7 +640,14 @@ pub fn list_windows_checked(
 /// `Ok(Some(action))` when an element was actuated, `Ok(None)` when no
 /// actionable element covers the point (caller falls back to the X11 path).
 pub fn perform_action_at_point(pid: u32, win_x: i32, win_y: i32) -> Result<Option<AtPointHit>> {
-    perform_action_at_point_in(pid, 0, win_x, win_y, false)
+    perform_action_at_point_in(
+        crate::input::Request::default(),
+        pid,
+        0,
+        win_x,
+        win_y,
+        false,
+    )
 }
 
 pub use native::is_focus_taking_role;
@@ -609,6 +664,7 @@ pub use native::AtPointHit;
 /// not give it the keyboard focus a following `type_text` needs) is left
 /// alone and `Ok(None)` is returned; see [`is_focus_taking_role`].
 pub fn perform_action_at_point_in(
+    req: crate::input::Request<'_>,
     pid: u32,
     xid: u64,
     win_x: i32,
@@ -649,7 +705,7 @@ pub fn perform_action_at_point_in(
                         element.role
                     );
                 } else if let Some(object_ref) = element.object_ref {
-                    match native::perform_action_ref(&object_ref) {
+                    match native::perform_action_ref(req, &object_ref) {
                         Ok((action, _, _)) => {
                             return Ok(Some(AtPointHit::fired(
                                 action,
@@ -668,8 +724,8 @@ pub fn perform_action_at_point_in(
         }
     }
     walk_unless_fired(
-        native::perform_action_at_point_in(pid, xid, win_x, win_y, skip_focus_roles),
-        || native::perform_action_at_point(pid, win_x, win_y, skip_focus_roles),
+        native::perform_action_at_point_in(req, pid, xid, win_x, win_y, skip_focus_roles),
+        || native::perform_action_at_point(req, pid, win_x, win_y, skip_focus_roles),
     )
 }
 
@@ -696,12 +752,13 @@ fn walk_unless_fired(
 /// generally (no `CoordType::Screen`, which reports (0,0)). See
 /// [`native::perform_action_at_screen_point`].
 pub fn perform_action_at_screen_point(
+    req: crate::input::Request<'_>,
     pid: u32,
     xid: u64,
     screen_x: i32,
     screen_y: i32,
 ) -> Result<Option<String>> {
-    native::perform_action_at_screen_point(pid, xid, screen_x, screen_y)
+    native::perform_action_at_screen_point(req, pid, xid, screen_x, screen_y)
 }
 
 /// Try to type text into any editable field in the window via AT-SPI EditableText.
@@ -714,8 +771,12 @@ pub fn type_into_editable(pid: u32, text: &str) -> Result<()> {
 
 /// Like [`type_into_editable`], returning the exact accessible written and its
 /// pre-write snapshot so the caller can read it back and verify the insert.
-pub(crate) fn type_into_editable_target(pid: u32, text: &str) -> Result<WrittenEditable> {
-    native::type_into_editable_target(pid, text)
+pub(crate) fn type_into_editable_target(
+    req: crate::input::Request<'_>,
+    pid: u32,
+    text: &str,
+) -> Result<WrittenEditable> {
+    native::type_into_editable_target(req, pid, text)
 }
 
 /// Set the text value of element `idx` within pid's app tree via AT-SPI.
@@ -762,8 +823,12 @@ pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
 
 /// Like [`insert_text`], returning the exact accessible written and its
 /// pre-write snapshot so the caller can read it back and verify the insert.
-pub(crate) fn insert_text_target(pid: u32, text: &str) -> Result<Option<WrittenEditable>> {
-    native::insert_text_target(pid, text)
+pub(crate) fn insert_text_target(
+    req: crate::input::Request<'_>,
+    pid: u32,
+    text: &str,
+) -> Result<Option<WrittenEditable>> {
+    native::insert_text_target(req, pid, text)
 }
 
 /// Classify what holds keyboard focus so `type_text` can target the focused
@@ -825,18 +890,12 @@ fn cached_bounds(pid: u32, xid: Option<u64>, idx: usize) -> Option<(i32, i32, u3
     }
 }
 
-pub use native::{is_window_membership_unproven, WindowElement, WindowProof};
+pub use native::{is_window_membership_unproven, require_window_element, WindowElement};
 
 /// Whether `get_window_state` may bind this snapshot's elements to window
 /// `xid` as element tokens. See [`native::snapshot_binds_window_for`].
 pub fn snapshot_binds_window(pid: u32, xid: u64, window_scoped: bool, trusted: bool) -> bool {
     native::snapshot_binds_window_for(pid, xid, window_scoped, trusted)
-}
-
-/// Prove from a fresh walk that `element` still belongs to window `xid`
-/// before acting for that window. See [`native::require_window_element`].
-pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Result<WindowProof> {
-    native::require_window_element(pid, xid, element)
 }
 
 /// The element an element token names, carried from token resolution to the
@@ -855,11 +914,11 @@ pub struct TokenElement {
 }
 
 impl TokenElement {
-    pub fn new(index: usize, observed: cache::CachedElement, proof: WindowProof) -> Self {
+    pub fn new(index: usize, observed: cache::CachedElement, window_scoped: bool) -> Self {
         Self {
             index,
             observed,
-            may_reresolve: proof == WindowProof::NotRequired,
+            may_reresolve: !window_scoped,
         }
     }
 
@@ -894,27 +953,24 @@ impl TokenElement {
 }
 
 /// Give the token's element keyboard focus without activating its window.
-pub fn focus_token(pid: u32, token: &TokenElement) -> Result<bool> {
-    token.act(native::focus_element_ref, |idx| {
-        native::focus_element(pid, idx)
-    })
+pub fn focus_token(req: crate::input::Request<'_>, pid: u32, token: &TokenElement) -> Result<bool> {
+    token.act(
+        |object| native::focus_element_ref(req, object),
+        |idx| native::focus_element(req, pid, idx),
+    )
 }
 
-/// Type into the token's editable.
-pub fn type_into_token(pid: u32, token: &TokenElement, text: &str) -> Result<()> {
-    type_into_token_target(pid, token, text).map(drop)
-}
-
-/// Like [`type_into_token`], returning the exact accessible written (including
+/// Write `text` into `token`, returning the exact accessible written (including
 /// when `token` re-resolved by index) and its pre-write snapshot for read-back.
 pub(crate) fn type_into_token_target(
+    req: crate::input::Request<'_>,
     pid: u32,
     token: &TokenElement,
     text: &str,
 ) -> Result<WrittenEditable> {
     token.act(
-        |object| native::type_into_editable_ref_target(object, text),
-        |idx| native::type_into_editable_at_target(pid, idx, text),
+        |object| native::type_into_editable_ref_target(req, object, text),
+        |idx| native::type_into_editable_at_target(req, pid, idx, text),
     )
 }
 
@@ -966,13 +1022,6 @@ pub(crate) fn read_readback_ref(
     budget: std::time::Duration,
 ) -> crate::type_text_readback::ReadbackValue {
     native::read_readback_ref(object_ref, budget)
-}
-
-/// [`set_value`] on the token's element. `Err` messages starting with
-/// [`native::NO_VALUE_ROUTE`] mean the element has no accessibility write
-/// route at all.
-pub fn set_value_token(pid: u32, token: &TokenElement, value: &str) -> Result<()> {
-    write_token_value(pid, token, value).map(drop)
 }
 
 /// Return the exact option label when a selection was made. The match
@@ -1210,7 +1259,6 @@ mod budget_tests {
                 object_ref: None,
             };
         native::WalkedTree {
-            markdown: "- [0] frame \"Untitled\"\n  - [1] push button \"OK\"\n".into(),
             rows: vec![
                 (0, "- [0] frame \"Untitled\"".into()),
                 (1, "- [1] push button \"OK\"".into()),
@@ -1249,7 +1297,6 @@ mod budget_tests {
         tree.rows.truncate(1);
         assert!(!walk_settled(&tree, false));
         assert!(walk_settled(&tree, true));
-        tree.markdown.clear();
         tree.rows.clear();
         tree.nodes.clear();
         tree.window_scoped = false;
@@ -1421,7 +1468,7 @@ mod budget_tests {
 mod token_dispatch_tests {
     use super::*;
 
-    fn token(proof: WindowProof) -> TokenElement {
+    fn token(window_scoped: bool) -> TokenElement {
         let path = "/window_b/text";
         TokenElement::new(
             3,
@@ -1442,7 +1489,7 @@ mod token_dispatch_tests {
                 in_web_content: false,
                 bounds: None,
             },
-            proof,
+            window_scoped,
         )
     }
 
@@ -1454,23 +1501,16 @@ mod token_dispatch_tests {
     fn stale_kwin_token_cannot_cross_into_the_first_application_window() {
         // A precedes B in the application walk, but B was first in its snapshot.
         let (a, b) = (0, 1);
-        assert!(native::kwin_window_proof(None, Some(b)).is_err());
-        assert!(native::kwin_window_proof(Some(a), Some(b)).is_err());
-        assert!(native::kwin_window_proof(Some(b), None).is_err());
-        let proof = native::kwin_window_proof(Some(b), Some(b)).unwrap();
-        let error = token(proof)
+        let belongs = |element, frame: Option<usize>| {
+            native::window_element_membership(element, frame, || frame.is_some())
+        };
+        assert!(belongs(None, Some(b)).is_err());
+        assert!(belongs(Some(a), Some(b)).is_err());
+        assert!(belongs(Some(b), None).is_err());
+        belongs(Some(b), Some(b)).unwrap();
+        let error = token(true)
             .act(gone, |idx| {
                 panic!("stale window B token targeted window A at index {idx}")
-            })
-            .unwrap_err();
-        assert!(error.is::<native::CachedElementGone>());
-    }
-
-    #[test]
-    fn a_proven_token_never_re_resolves_its_index() {
-        let error = token(WindowProof::Proven)
-            .act(gone, |_| {
-                panic!("re-resolved the index after a window proof")
             })
             .unwrap_err();
         assert!(error.is::<native::CachedElementGone>());
@@ -1481,12 +1521,12 @@ mod token_dispatch_tests {
         let sent = |_: &native::ObjectRef| -> Result<String> {
             Err(InputMayHaveLanded("EditableText.InsertText did not answer in time".into()).into())
         };
-        let error = token(WindowProof::NotRequired)
+        let error = token(false)
             .act(sent, |_| panic!("re-sent input that may have landed"))
             .unwrap_err();
         assert!(input_may_have_landed(&error));
         // A failure before anything was sent still re-resolves.
-        let retried = token(WindowProof::NotRequired).act(gone, |_| Ok("by index".to_owned()));
+        let retried = token(false).act(gone, |_| Ok("by index".to_owned()));
         assert_eq!(retried.unwrap(), "by index");
     }
 
@@ -1543,7 +1583,7 @@ mod token_dispatch_tests {
 
     #[test]
     fn an_unproven_session_re_resolves_only_after_the_observed_object_fails() {
-        let unproven = token(WindowProof::NotRequired);
+        let unproven = token(false);
         let reresolved = unproven.act(gone, |idx| Ok(format!("index {idx}")));
         assert_eq!(reresolved.unwrap(), "index 3");
         let observed = unproven.act(

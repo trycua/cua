@@ -100,7 +100,14 @@ sudo() {
       case " $* " in
         *' --download-only '*) phase=download ;;
         *' --no-download '*) phase=unpack ;;
-        *) echo 'unbounded install' >&2; exit 99 ;;
+        *)
+          if [[ "${ALLOW_LOCAL_UNPACK:-0}" == 1 && " $* " != *' --fix-broken '* ]]; then
+            phase=unpack
+          else
+            echo 'unbounded install' >&2
+            exit 99
+          fi
+          ;;
       esac
       if [[ " $* " == *' --fix-broken '* ]]; then
         [[ -f broken && " $* " == *' --no-remove '* ]] || exit 95
@@ -139,21 +146,28 @@ sudo() {
 """
 
 
-def install(tmp_path, failures="", success=True):
-    env = dict(os.environ, DIR=str(tmp_path / "archives"), PACKAGES="libei1 libxi6", FAILURES=failures)
+def _run_install(tmp_path, failures="", success=True, packages="libei1 libxi6", allow_local_unpack=False):
+    env = dict(os.environ, DIR=str(tmp_path / "archives"), PACKAGES=packages, FAILURES=failures,
+               ALLOW_LOCAL_UNPACK="1" if allow_local_unpack else "0")
     result = subprocess.run(["bash", "-ec", STUBS + INSTALL], env=env, cwd=tmp_path,
                             capture_output=True, text=True, timeout=5)
     assert result.returncode == (0 if success else 1), result.stdout + result.stderr
     trace = (tmp_path / "trace").read_text().splitlines()
+    first_pkg = packages.split()[0]
     for line in trace:
         if line.startswith(("download ", "unpack ", "fix-")):
             assert f"Dir::Cache::Archives={env['DIR']}" in line
             assert "--no-install-recommends" in line
             if line.startswith("fix-"):
-                assert line.endswith(" --fix-broken --no-remove") and "libei1" not in line
+                assert line.endswith(" --fix-broken --no-remove") and first_pkg not in line
             else:
-                assert line.endswith(" libei1 libxi6")
-    return [" ".join(line.split()[:2]) for line in trace], result.stdout
+                assert line.endswith(f" {packages}")
+    return trace, result.stdout
+
+
+def install(tmp_path, failures="", success=True):
+    trace, output = _run_install(tmp_path, failures=failures, success=success)
+    return [" ".join(line.split()[:2]) for line in trace], output
 
 
 def test_download_and_local_unpack_have_separate_deadlines(tmp_path):
@@ -189,3 +203,45 @@ def test_exhaustion_fails_without_cleaning_or_saving(tmp_path, failure):
     assert steps.count("mirror") == (0 if failure == "unpack" else 1)
     assert "clean" not in steps
     assert f"::error::apt-install: {failure} failed after 3 attempts" in output
+
+
+def test_remote_packages_unpack_with_no_download(tmp_path):
+    trace, _ = _run_install(tmp_path, packages="libei1 libxi6")
+    download = [line for line in trace if line.startswith("download 300 ")]
+    unpack = [line for line in trace if line.startswith("unpack 900 ")]
+    assert len(download) == 1 and " --download-only " in download[0]
+    assert len(unpack) == 1 and " --no-download " in unpack[0]
+
+
+@pytest.mark.parametrize("packages", [
+    "/tmp/helium.deb",
+    "./foo.deb",
+    "local.deb",
+    "libei1 /tmp/helium.deb",
+])
+def test_local_deb_downloads_then_unpacks_without_no_download(tmp_path, packages):
+    if "local.deb" in packages.split():
+        (tmp_path / "local.deb").write_bytes(b"")
+    trace, _ = _run_install(tmp_path, packages=packages, allow_local_unpack=True)
+    steps = [" ".join(line.split()[:2]) for line in trace]
+    assert steps == ["update 300", "download 300", "unpack 900", "clean"]
+    download = next(line for line in trace if line.startswith("download 300 "))
+    unpack = next(line for line in trace if line.startswith("unpack 900 "))
+    assert " --download-only " in download
+    assert " --no-download " not in unpack
+    assert " --download-only " not in unpack
+
+
+def test_nonexistent_bare_deb_keeps_no_download(tmp_path):
+    trace, _ = _run_install(tmp_path, packages="missing.deb")
+    unpack = next(line for line in trace if line.startswith("unpack 900 "))
+    assert " --no-download " in unpack
+
+
+def test_local_deb_missing_dependency_repair_keeps_no_download(tmp_path):
+    trace, _ = _run_install(tmp_path, failures="unpack missing-dependency",
+                            packages="/tmp/helium.deb", allow_local_unpack=True)
+    fix_unpack = [line for line in trace if line.startswith("fix-unpack 900 ")]
+    unpacks = [line for line in trace if line.startswith("unpack 900 ")]
+    assert len(fix_unpack) == 1 and " --no-download " in fix_unpack[0]
+    assert len(unpacks) == 2 and all(" --no-download " not in line for line in unpacks)

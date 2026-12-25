@@ -14,7 +14,6 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 use tokio::time::Instant;
 
@@ -22,7 +21,7 @@ use crate::{
     delivery::DeliveryMode,
     desktop_state::Dispatch,
     protocol::{Content, ToolResult},
-    tool::{RegistrySlot, Tool, ToolDef, ToolRegistry},
+    tool::{RegistrySlot, ToolDef, ToolRegistry},
 };
 
 pub mod locate;
@@ -151,121 +150,109 @@ const BATCH_WINDOW_KEYS: &[&str] = &["pid", "window_id", "app", "window"];
 /// How long a stale element target may take to be found again by its label.
 const REFIND_TIMEOUT: Duration = Duration::from_millis(1_500);
 
-pub struct RunStepsTool {
-    registry: RegistrySlot,
-}
-
-impl RunStepsTool {
-    pub fn new(registry: RegistrySlot) -> Self {
-        Self { registry }
-    }
-}
-
-static DEF: OnceLock<ToolDef> = OnceLock::new();
-
-#[async_trait]
-impl Tool for RunStepsTool {
-    fn def(&self) -> &ToolDef {
-        DEF.get_or_init(|| ToolDef {
-            name: RUN_STEPS_TOOL.into(),
-            description: "Batch up to 64 known actions or checks in order (60 s total). Each action uses the same \
-                arguments and safeguards as a direct call. Results list each step and stop at the first \
-                failed lookup, action or check. Add `observe:{}` for a final window diff, even with one \
-                action. A blocking dialog may be read on failure. Intermediate reads are skipped. A final \
-                get_window_state becomes the observation.\n\
-                \n\
-                Use tokens from the preceding read before the UI changes. A stale token can be retried \
-                once on a unique role and label match. For controls revealed by earlier steps, use `role` \
-                and/or `name` for a fresh lookup. Names match case-insensitively, exact before substring. \
-                Ambiguous matches list candidates. Narrow the name or set `nth` (zero-based). Steps \
-                inherit the window. With `app` alone the frontmost window is used.\n\
-                \n\
-                `wait_for` polls before the action and `expect` after it (10 s max per check). `text` \
-                includes static rows. `gone:true` waits for disappearance.\n\
-                For example, \
-                {\"pid\":42,\"window_id\":7,\"steps\":[{\"set_value\":{\"name\":\"City\",\"value\":\"Lima\"}},{\"click\":{\"name\":\"Save\"},\"expect\":[{\"text\":\"Saved\"}]}],\"observe\":{}}"
-                .into(),
-            input_schema: json!({
-                "type": "object",
-                "required": ["steps"],
-                "properties": {
-                    "steps": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": MAX_STEPS,
-                        "description": "Ordered {tool,args}, {tool,...args} or {<tool>:args} steps. May include wait_for, expect or timeout_ms. Check-only steps are allowed.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "tool": { "type": "string", "enum": BATCHABLE_TOOLS, "description": "Action tool to run." },
-                                "args": { "type": "object", "description": "Arguments for that tool, as in a direct call, optionally with role/name/nth/app/window to name the target instead of pid/window_id/element_token." },
-                                "wait_for": { "type": "object", "description": "Check that must hold before the action: {role?, name?, text?, gone?, app?, window?, timeout_ms?}. Default timeout 5000 ms." },
-                                "expect": { "type": "array", "maxItems": 4, "items": {"type": "object"}, "description": "Up to 4 checks that must hold after the action: {role?, name?, text?, gone?, value?, value_contains?, enabled?, selected?, app?, window?, timeout_ms?}. Default timeout 2000 ms." },
-                                "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "How long a named target may take to appear. Default 3000." }
-                            },
-                            "additionalProperties": true
-                        }
-                    },
-                    "delay_ms": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": MAX_DELAY_MS,
-                        "description": "Pause between steps in milliseconds (not after the last). Default 0."
-                    },
-                    "pid": {
-                        "type": "integer",
-                        "description": "Default pid for steps that name no window (a step's own pid/window_id/app/window wins)."
-                    },
-                    "window_id": {
-                        "type": "integer",
-                        "description": "Default window_id for steps that name no window, with `pid`."
-                    },
-                    "app": {
-                        "type": "string",
-                        "description": "Default app (name or bundle id) for steps that name no window."
-                    },
-                    "window": {
-                        "type": "string",
-                        "description": "Default window title substring for steps that name no window."
-                    },
-                    "delivery_mode": {
-                        "type": "string",
-                        "enum": ["background", "foreground"],
-                        "description": "Default delivery_mode for steps whose tool takes one and that set none."
-                    },
-                    "foreground_fallback": {
-                        "type": "boolean",
-                        "description": "If background input is refused as unsupported, retry once in the foreground. Activates the window and may move the pointer. Default false."
-                    },
-                    "observe": {
+fn def() -> ToolDef {
+    ToolDef {
+        name: RUN_STEPS_TOOL.into(),
+        description: "Batch up to 64 known actions or checks in order (60 s total). Each action uses the same \
+            arguments and safeguards as a direct call. Results list each step and stop at the first \
+            failed lookup, action or check. Add `observe:{}` for a final window diff, even with one \
+            action. A blocking dialog may be read on failure. Intermediate reads are skipped. A final \
+            get_window_state becomes the observation.\n\
+            \n\
+            Use tokens from the preceding read before the UI changes. A stale token can be retried \
+            once on a unique role and label match. For controls revealed by earlier steps, use `role` \
+            and/or `name` for a fresh lookup. Names match case-insensitively, exact before substring. \
+            Ambiguous matches list candidates. Narrow the name or set `nth` (zero-based). Steps \
+            inherit the window. With `app` alone the frontmost window is used.\n\
+            \n\
+            `wait_for` polls before the action and `expect` after it (10 s max per check). `text` \
+            includes static rows. `gone:true` waits for disappearance.\n\
+            For example, \
+            {\"pid\":42,\"window_id\":7,\"steps\":[{\"set_value\":{\"name\":\"City\",\"value\":\"Lima\"}},{\"click\":{\"name\":\"Save\"},\"expect\":[{\"text\":\"Saved\"}]}],\"observe\":{}}"
+            .into(),
+        input_schema: json!({
+            "type": "object",
+            "required": ["steps"],
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_STEPS,
+                    "description": "Ordered {tool,args}, {tool,...args} or {<tool>:args} steps. May include wait_for, expect or timeout_ms. Check-only steps are allowed.",
+                    "items": {
                         "type": "object",
-                        "description": "Arguments for one final get_window_state. {} reads the last window with since=\"latest\", include_screenshot=false and max_elements=250. Use since=null for a full read or include_screenshot=true for an image. Omit to skip."
+                        "properties": {
+                            "tool": { "type": "string", "enum": BATCHABLE_TOOLS, "description": "Action tool to run." },
+                            "args": { "type": "object", "description": "Arguments for that tool, as in a direct call, optionally with role/name/nth/app/window to name the target instead of pid/window_id/element_token." },
+                            "wait_for": { "type": "object", "description": "Check that must hold before the action: {role?, name?, text?, gone?, app?, window?, timeout_ms?}. Default timeout 5000 ms." },
+                            "expect": { "type": "array", "maxItems": 4, "items": {"type": "object"}, "description": "Up to 4 checks that must hold after the action: {role?, name?, text?, gone?, value?, value_contains?, enabled?, selected?, app?, window?, timeout_ms?}. Default timeout 2000 ms." },
+                            "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "How long a named target may take to appear. Default 3000." }
+                        },
+                        "additionalProperties": true
                     }
                 },
-                "additionalProperties": false
-            }),
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            open_world: true,
-        })
+                "delay_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": MAX_DELAY_MS,
+                    "description": "Pause between steps in milliseconds (not after the last). Default 0."
+                },
+                "pid": {
+                    "type": "integer",
+                    "description": "Default pid for steps that name no window (a step's own pid/window_id/app/window wins)."
+                },
+                "window_id": {
+                    "type": "integer",
+                    "description": "Default window_id for steps that name no window, with `pid`."
+                },
+                "app": {
+                    "type": "string",
+                    "description": "Default app (name or bundle id) for steps that name no window."
+                },
+                "window": {
+                    "type": "string",
+                    "description": "Default window title substring for steps that name no window."
+                },
+                "delivery_mode": {
+                    "type": "string",
+                    "enum": ["background", "foreground"],
+                    "description": "Default delivery_mode for steps whose tool takes one and that set none."
+                },
+                "foreground_fallback": {
+                    "type": "boolean",
+                    "description": "If background input is refused as unsupported, retry once in the foreground. Activates the window and may move the pointer. Default false."
+                },
+                "observe": {
+                    "type": "object",
+                    "description": "Arguments for one final get_window_state. {} reads the last window with since=\"latest\", include_screenshot=false and max_elements=250. Use since=null for a full read or include_screenshot=true for an image. Omit to skip."
+                }
+            },
+            "additionalProperties": false
+        }),
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: true,
     }
+}
 
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let registry = match self.registry.lock().unwrap().upgrade() {
-            Some(registry) => registry,
-            None => {
-                return ToolResult::error(
-                    "run_steps is not available: registry not initialised yet.",
-                )
-            }
-        };
-        let plan = match Plan::parse(&registry, &args) {
-            Ok(plan) => plan,
-            Err(error) => return error.into_result(),
-        };
-        plan.run(&registry).await
-    }
+async fn run_steps(registry: RegistrySlot, args: Value) -> ToolResult {
+    let registry = match registry.lock().unwrap().upgrade() {
+        Some(registry) => registry,
+        None => {
+            return ToolResult::error("run_steps is not available: registry not initialised yet.")
+        }
+    };
+    let plan = match Plan::parse(&registry, &args) {
+        Ok(plan) => plan,
+        Err(error) => return error.into_result(),
+    };
+    plan.run(&registry).await
+}
+
+pub(crate) fn register(registry: &mut ToolRegistry) {
+    let slot = registry.registry_slot.clone();
+    registry.register_handler(def(), move |args| run_steps(slot.clone(), args));
 }
 
 /// One action of a step.

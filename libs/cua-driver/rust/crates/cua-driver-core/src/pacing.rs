@@ -8,8 +8,11 @@
 //! Cursor motion never blocks dispatch. See `Skills/cua-driver/EMBEDDING.md`.
 
 use crate::desktop_state::Dispatch;
-use serde_json::Value;
-use std::{future::Future, ops::Range, time::Duration};
+use std::{
+    future::Future,
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 pub const MOUSE_PRIMER_ENV: &str = "CUA_DRIVER_MOUSE_PRIMER_MS";
 pub const CLICK_GAP_ENV: &str = "CUA_DRIVER_CLICK_GAP_MS";
@@ -127,6 +130,26 @@ pub fn wait_until_stable(
     }
 }
 
+/// Ask `check` every `poll`, blocking, until it answers or `timeout` runs out.
+/// It is asked at least once, and once more when the time is up.
+pub fn poll_until<T>(
+    timeout: Duration,
+    poll: Duration,
+    mut check: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(answer) = check() {
+            return Some(answer);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        std::thread::sleep(poll.min(left));
+    }
+}
+
 /// Gap between synthesized key events, in milliseconds.
 pub const KEY_GAP_ENV: &str = "CUA_DRIVER_KEY_GAP_MS";
 
@@ -177,11 +200,8 @@ pub enum UnitKind {
 
 /// The `delay_ms` a call asked for: the default when absent, clamped to
 /// [`MAX_DELAY_MS`].
-pub fn delay_from_args(args: &Value) -> u64 {
-    args.get("delay_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_DELAY_MS)
-        .min(MAX_DELAY_MS)
+pub fn delay(requested: Option<u64>) -> u64 {
+    requested.unwrap_or(DEFAULT_DELAY_MS).min(MAX_DELAY_MS)
 }
 
 /// Whether `delay_ms` selects batched delivery.
@@ -227,10 +247,6 @@ pub fn plan_chunks(kinds: &[UnitKind], max: usize) -> Vec<Range<usize>> {
 
 /// Host opt-in to synchronous macOS reports and full X11 waits, including in batches.
 pub const BATCH_PACING_ENV: &str = "CUA_DRIVER_BATCH_PACING";
-
-/// Cursor motion never stalls an interaction; retained as zero for callers
-/// that inspect the constant.
-pub const BATCH_GLIDE_WAIT: Duration = Duration::ZERO;
 
 /// Upper bound for reporting a window change during a batched step.
 /// Applies to clients that have not acknowledged X11 input.
@@ -288,12 +304,6 @@ pub(crate) fn full(env: Option<&str>) -> bool {
     env.is_some_and(|value| value.trim().eq_ignore_ascii_case("full"))
 }
 
-/// Cursor motion never stalls an interaction: both direct and batched actions
-/// execute immediately while the cursor glides and retargets concurrently.
-pub fn glide_wait_limit(_direct: Duration) -> Duration {
-    Duration::ZERO
-}
-
 /// How long the step's result waits for a window change, given the report
 /// window of a direct call.
 pub fn report_window(direct: Duration) -> Duration {
@@ -308,6 +318,23 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    /// #6082: the wait ends at the first answer, gives up at the timeout, and
+    /// never sleeps past it, so a long poll interval cannot stretch the bound.
+    #[test]
+    fn poll_until_ends_at_the_first_answer_or_the_timeout() {
+        let ms = Duration::from_millis;
+        let mut reads = 0;
+        let answer = poll_until(ms(5000), ms(1), || {
+            reads += 1;
+            (reads >= 3).then_some(reads)
+        });
+        assert_eq!(answer, Some(3));
+
+        let started = Instant::now();
+        assert_eq!(poll_until(ms(30), ms(5000), || None::<()>), None);
+        assert!((ms(30)..ms(1000)).contains(&started.elapsed()));
     }
 
     #[test]
@@ -428,9 +455,9 @@ mod tests {
 
     #[test]
     fn default_is_batched_and_clamped() {
-        assert_eq!(delay_from_args(&serde_json::json!({})), 0);
-        assert_eq!(delay_from_args(&serde_json::json!({"delay_ms": 30})), 30);
-        assert_eq!(delay_from_args(&serde_json::json!({"delay_ms": 9000})), 200);
+        assert_eq!(delay(None), 0);
+        assert_eq!(delay(Some(30)), 30);
+        assert_eq!(delay(Some(9000)), 200);
         assert!(is_batched(0));
         assert!(!is_batched(1));
     }
@@ -497,10 +524,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cursor_motion_never_stalls_direct_or_batched_calls() {
+    async fn a_direct_call_reports_in_full() {
         assert_eq!(current(), StepPacing::Single);
-        let direct = Duration::from_secs(8);
-        assert_eq!(glide_wait_limit(direct), Duration::ZERO);
         assert_eq!(
             report_window(Duration::from_millis(300)),
             Duration::from_millis(300)
@@ -508,10 +533,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_batched_step_caps_report_window_and_never_waits_on_glide() {
+    async fn a_batched_step_caps_the_report_window() {
         scope(StepPacing::Batched, async {
             assert_eq!(current(), StepPacing::Batched);
-            assert_eq!(glide_wait_limit(Duration::from_secs(8)), Duration::ZERO);
             assert_eq!(
                 report_window(Duration::from_millis(300)),
                 BATCH_REPORT_WINDOW
@@ -524,7 +548,6 @@ mod tests {
     async fn the_caps_never_lengthen_a_shorter_wait() {
         scope(StepPacing::Batched, async {
             let short = Duration::from_millis(40);
-            assert_eq!(glide_wait_limit(short), Duration::ZERO);
             assert_eq!(report_window(short), short);
         })
         .await;

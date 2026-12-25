@@ -8,7 +8,6 @@ use cua_driver_core::{
     action_record::{ActionExecutionRecord, ActionTransport},
     protocol::ToolResult,
 };
-use serde_json::Value;
 
 impl Native {
     pub(super) async fn move_pointer(
@@ -16,15 +15,16 @@ impl Native {
         hover: cua_driver_core::os_backend::Hover,
     ) -> ToolResult {
         let cua_driver_core::os_backend::Hover {
-            args,
+            call,
             point: (x, y),
             desktop,
             window,
+            ..
         } = hover;
         if desktop {
             let (x, y) = super::desktop_screenshot_point(x, y);
             if let Some(refusal) =
-                super::desktop_pointer_guard::check("hover", &args, vec![(x, y)]).await
+                super::desktop_pointer_guard::check("hover", &call, vec![(x, y)]).await
             {
                 return refusal;
             }
@@ -43,7 +43,7 @@ impl Native {
                 ))
                 .with_action_record(ActionExecutionRecord::cursor_move(
                     ActionTransport::MacosCgEventHid,
-                    &args,
+                    &call,
                 )),
                 Ok(Err(error)) => {
                     ToolResult::error(format!("desktop pointer move failed: {error}"))
@@ -53,13 +53,13 @@ impl Native {
         }
         if let Some(window) = window {
             return self
-                .move_over_window(&args, window.pid as i32, window.id as u32, (x, y))
+                .move_over_window(&call, window.pid as i32, window.id as u32, (x, y))
                 .await;
         }
         if !self.state.cursor_overlay_available {
             return self.state.cursor_overlay_unavailable();
         }
-        let cursor_id = super::cursor_tools::resolve_cursor_key(&args);
+        let cursor_id = super::cursor_tools::resolve_cursor_key(&call);
         crate::cursor::overlay::send_command(
             cursor_id.clone(),
             cursor_overlay::OverlayCommand::Unpin,
@@ -73,13 +73,13 @@ impl Native {
         // overlay wouldn't). `animate_cursor_to` seeds the sentinel on-screen
         // then glides in, identical to `click`. No-op for an empty (anonymous)
         // key or when the overlay is disabled for this cursor.
-        crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), x, y).await;
+        crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), x, y, None);
         ToolResult::text(format!(
             "Agent cursor '{cursor_id}' moved to ({x:.1}, {y:.1})."
         ))
         .with_action_record(ActionExecutionRecord::cursor_move(
             ActionTransport::AgentCursorOverlay,
-            &args,
+            &call,
         ))
     }
 }
@@ -93,7 +93,7 @@ impl Native {
     /// hover through the SkyLight, public or both routes).
     async fn move_over_window(
         &self,
-        args: &Value,
+        call: &cua_driver_core::call::Call,
         pid: i32,
         wid: u32,
         (x, y): (f64, f64),
@@ -101,7 +101,7 @@ impl Native {
         if !self.state.cursor_overlay_available {
             return self.state.cursor_overlay_unavailable();
         }
-        let ratio = match super::screenshot_scale(&self.state, args, pid, Some(wid)) {
+        let ratio = match super::screenshot_scale(&self.state, call, pid, Some(wid)) {
             Ok(ratio) => ratio,
             Err(refusal) => return refusal,
         };
@@ -109,25 +109,16 @@ impl Native {
             Ok(frame) => frame,
             Err(refusal) => return refusal,
         };
-        let (screen_x, screen_y, local_x, local_y) = frame.to_screen(x * ratio, y * ratio);
-        if local_x < 0.0
-            || local_y < 0.0
-            || local_x > frame.bounds.width
-            || local_y > frame.bounds.height
-        {
-            return ToolResult::error(format!(
-                "hover: window-local point ({local_x:.1}, {local_y:.1}) pt lies outside \
-                 window {wid}'s {:.0}×{:.0} pt frame. Re-read coordinates from a fresh \
-                 get_window_state screenshot.",
-                frame.bounds.width, frame.bounds.height
-            ));
+        let ((screen_x, screen_y), local) = frame.to_screen(x * ratio, y * ratio);
+        if let Err(refusal) = super::px_frame::refuse_outside("hover", wid, local, &frame.bounds) {
+            return refusal;
         }
-        let cursor_id = super::cursor_tools::resolve_cursor_key(args);
+        let cursor_id = super::cursor_tools::resolve_cursor_key(call);
         crate::cursor::overlay::send_command(
             cursor_id.clone(),
             cursor_overlay::OverlayCommand::PinAbove(wid as u64),
         );
-        crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), screen_x, screen_y).await;
+        crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), screen_x, screen_y, None);
         self.state
             .cursor_registry
             .update_position(&cursor_id, screen_x, screen_y);
@@ -138,7 +129,7 @@ impl Native {
             ))
             .with_action_record(ActionExecutionRecord::cursor_move(
                 ActionTransport::AgentCursorOverlay,
-                args,
+                call,
             ));
         }
         // Background app: try the hover routes that leave the real pointer alone.
@@ -163,7 +154,7 @@ impl Native {
             };
             let revealed = reveal.revealed_new_controls();
             if !revealed && chromium {
-                return browser_hover_result(&cursor_id, args, wid, x, y);
+                return browser_hover_result(&cursor_id, call, wid, x, y);
             }
             let outcome = if revealed {
                 format!(
@@ -186,14 +177,14 @@ impl Native {
             ))
             .with_action_record(ActionExecutionRecord::cursor_move(
                 ActionTransport::AgentCursorOverlay,
-                args,
+                call,
             ));
         }
         if tokio::task::spawn_blocking(move || crate::browser::is_electron(pid))
             .await
             .unwrap_or(false)
         {
-            let js = crate::input::hover::electron_hover_js(wid, local_x, local_y);
+            let js = crate::input::hover::electron_hover_js(wid, local.0, local.1);
             if let Ok(reply) = crate::browser::execute_main(&js, pid).await {
                 if crate::input::hover::electron_hover_delivered(&reply) {
                     return ToolResult::text(format!(
@@ -204,13 +195,13 @@ impl Native {
                     ))
                     .with_action_record(ActionExecutionRecord::cursor_move(
                         ActionTransport::AgentCursorOverlay,
-                        args,
+                        call,
                     ));
                 }
             }
         }
         if chromium {
-            return browser_hover_result(&cursor_id, args, wid, x, y);
+            return browser_hover_result(&cursor_id, call, wid, x, y);
         }
         ToolResult::text(format!(
             "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
@@ -218,7 +209,7 @@ impl Native {
         ))
         .with_action_record(ActionExecutionRecord::cursor_move(
             ActionTransport::AgentCursorOverlay,
-            args,
+            call,
         ))
     }
 }
@@ -227,14 +218,20 @@ impl Native {
 /// hover, and the browser tools are the route that delivers one without the
 /// user's pointer. Bench v2 PR-03 agents read the generic note's desktop
 /// option as the way forward and moved the user's pointer.
-fn browser_hover_result(cursor_id: &str, args: &Value, wid: u32, x: f64, y: f64) -> ToolResult {
+fn browser_hover_result(
+    cursor_id: &str,
+    call: &cua_driver_core::call::Call,
+    wid: u32,
+    x: f64,
+    y: f64,
+) -> ToolResult {
     ToolResult::text(format!(
         "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
          pointer did not move and the page saw no hover. {BROWSER_HOVER_NOTE}"
     ))
     .with_action_record(ActionExecutionRecord::cursor_move(
         ActionTransport::AgentCursorOverlay,
-        args,
+        call,
     ))
 }
 
@@ -294,8 +291,8 @@ mod tests {
     #[test]
     fn the_browser_hover_note_routes_to_the_browser_tools_not_the_desktop() {
         use cua_driver_core::action_record::{ActionExecutionRecord, ActionTransport};
-        let args = serde_json::json!({"pid": 8601, "window_id": 659, "x": 344.0, "y": 450.0});
-        let result = super::browser_hover_result("default", &args, 659, 344.0, 450.0);
+        let call = Default::default();
+        let result = super::browser_hover_result("default", &call, 659, 344.0, 450.0);
         let value = serde_json::to_value(&result).unwrap();
         let text = value["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("the page saw no hover"));
@@ -307,7 +304,7 @@ mod tests {
             result.action_record,
             Some(ActionExecutionRecord::cursor_move(
                 ActionTransport::AgentCursorOverlay,
-                &args
+                &call
             ))
         );
     }

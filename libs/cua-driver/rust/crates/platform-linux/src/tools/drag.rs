@@ -6,17 +6,15 @@ use cua_driver_core::protocol::ToolResult;
 use cua_driver_core::tool::Tool;
 use serde_json::json;
 
-use crate::routes::LinuxPointer as _;
-
 use super::impl_::{
-    coordinate_scale, desktop_frame_requested, desktop_frame_unmapped, desktop_input_space,
-    desktop_to_window_local, foreground_budget, foreground_hyprland_refusal, hyprland_foreground,
-    hyprland_input_result, input_error_result, isolated_hyprland_background,
-    isolated_hyprland_refusal, isolated_hyprland_result, isolated_hyprland_task_error,
+    coordinate_scale, desktop_frame_unmapped, desktop_input_space, desktop_to_window_local,
+    foreground_budget, foreground_hyprland_refusal, hyprland_foreground, hyprland_input_result,
+    input_error_result, isolated_hyprland_background, isolated_hyprland_refusal,
+    isolated_hyprland_result, isolated_hyprland_task_error,
     keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs,
-    named_session_cursor_key, overlay_glide_to_for, overlay_snap_to_for, parse_mouse_button,
-    press_x11_drag_start, resolve_cursor_key, screenshot_scale, spawn_blocking_bounded,
-    spawn_isolated_hyprland, synthetic_pointer_is_dropped, unavailable_chromium_background,
+    overlay_glide_to_for, overlay_snap_to_for, parse_mouse_button, press_x11_drag_start,
+    resolve_cursor_key, screenshot_scale, spawn_blocking_bounded, spawn_isolated_hyprland,
+    synthetic_pointer_is_dropped, unavailable_chromium_background,
     unavailable_synthetic_pointer_background, unavailable_wayland_focused_input_background,
     unavailable_webkit_background, window_local_to_screen, PointerRoute,
 };
@@ -155,7 +153,7 @@ fn wayland_modified_drag_refusal() -> ToolResult {
 impl super::backend::Native {
     pub(super) async fn deliver_drag(&self, drag: cua_driver_core::os_backend::Drag) -> ToolResult {
         let cua_driver_core::os_backend::Drag {
-            args,
+            call,
             pid,
             window_id,
             points,
@@ -163,10 +161,10 @@ impl super::backend::Native {
             modifiers,
             duration_ms,
             steps,
-            delivery,
         } = drag;
+        let delivery = call.delivery;
         let [(from_x, from_y), (to_x, to_y)] = points;
-        let cursor_id = resolve_cursor_key(&args);
+        let cursor_id = resolve_cursor_key(&call);
         let button = parse_mouse_button(&button_str);
         let Some(pid) = pid else {
             let wayland = crate::wayland::is_wayland();
@@ -193,9 +191,10 @@ impl super::backend::Native {
             let result = spawn_blocking_bounded(
                 "desktop drag",
                 foreground_budget(steps) + std::time::Duration::from_millis(duration_ms),
-                move || {
+                move |req| {
                     let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                    crate::routes::routes().drag_desktop(
+                    crate::desktop::desktop().drag_desktop(
+                        req,
                         &space,
                         crate::routes::DesktopDrag {
                             from: (from_x.round() as i32, from_y.round() as i32),
@@ -268,12 +267,12 @@ impl super::backend::Native {
             None
         };
 
-        let desktop_frame = desktop_frame_requested(&args);
+        let desktop_frame = call.desktop_frame;
         let scale = match coordinate_scale(native_refusal, || {
             if desktop_frame {
                 Ok(1.0)
             } else {
-                screenshot_scale(&self.state, &args, pid, Some(xid))
+                screenshot_scale(&self.state, &call, pid, Some(xid))
             }
         }) {
             Ok(scale) => scale,
@@ -303,7 +302,7 @@ impl super::backend::Native {
         }
 
         if hyprland_foreground(delivery) {
-            if button_str != "left" || args.get("modifier").is_some_and(|value| !value.is_null()) {
+            if button_str != "left" || !modifiers.is_empty() {
                 return foreground_hyprland_refusal(
                     "foreground drag supports only an unmodified left button",
                 );
@@ -313,7 +312,7 @@ impl super::backend::Native {
                     "production Hyprland input plugin is unavailable",
                 );
             }
-            let owner = named_session_cursor_key(&args);
+            let owner = call.named_cursor().map(str::to_owned);
             let points = crate::wayland::window_local_to_output(
                 xid,
                 from_x.round() as i32,
@@ -333,7 +332,7 @@ impl super::backend::Native {
             };
             let (started, acknowledged) = tokio::sync::oneshot::channel();
             let (_cancellation, mut dispatch) =
-                match spawn_isolated_hyprland(&args, move |cancellation| {
+                match spawn_isolated_hyprland(&call, move |cancellation| {
                     crate::wayland::hyprland_input::execute_foreground_with_started(
                         owner,
                         pid,
@@ -378,12 +377,12 @@ impl super::backend::Native {
         }
 
         if isolated_background {
-            if button_str != "left" || args.get("modifier").is_some_and(|value| !value.is_null()) {
+            if button_str != "left" || !modifiers.is_empty() {
                 return isolated_hyprland_refusal(
                     "isolated drag supports only an unmodified left button",
                 );
             }
-            let owner = named_session_cursor_key(&args);
+            let owner = call.named_cursor().map(str::to_owned);
             let points = crate::wayland::window_local_to_output(
                 xid,
                 from_x.round() as i32,
@@ -403,7 +402,7 @@ impl super::backend::Native {
             };
             let (started, acknowledged) = tokio::sync::oneshot::channel();
             let (_cancellation, mut dispatch) =
-                match spawn_isolated_hyprland(&args, move |cancellation| {
+                match spawn_isolated_hyprland(&call, move |cancellation| {
                     crate::wayland::hyprland_input::execute_with_started(
                         owner,
                         pid,
@@ -475,7 +474,7 @@ impl super::backend::Native {
             .and_then(|result| result.ok())
         };
         if let Some((sx_from, sy_from)) = screen_from {
-            overlay_glide_to_for(&cursor_id, sx_from, sy_from).await;
+            overlay_glide_to_for(&cursor_id, sx_from, sy_from, None);
             self.state
                 .cursor_registry
                 .remember_position(&cursor_id, sx_from, sy_from);
@@ -503,23 +502,25 @@ impl super::backend::Native {
             let drag_result = spawn_blocking_bounded(
                 "drag",
                 foreground_budget(steps) + std::time::Duration::from_millis(duration_ms),
-                move || {
+                move |req| {
                     if inject {
                         return crate::wayland::inject_drag(
+                            req,
                             pid,
-                            xid,
                             (from_x, from_y),
                             (to_x, to_y),
                             steps,
-                            button as u32,
+                            button,
                         );
                     }
                     crate::interaction::with_target_foreground(
+                        req,
                         pid,
                         xid,
                         crate::interaction::session_policy().gesture,
-                        || {
+                        |req| {
                             crate::wayland::drag(
+                                req,
                                 xid,
                                 from_aimed,
                                 to_aimed,
@@ -575,14 +576,16 @@ impl super::backend::Native {
             let drag_result = spawn_blocking_bounded(
                 "foreground drag",
                 foreground_budget(steps) + std::time::Duration::from_millis(duration_ms),
-                move || {
+                move |req| {
                     let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                     crate::interaction::with_x11_foreground(
+                        req,
                         xid,
                         crate::input::ForegroundOptions::pointer(),
                         crate::interaction::session_policy().gesture,
-                        || {
+                        |req| {
                             crate::input::send_drag_xtest_desktop_with_modifiers(
+                                req,
                                 screen_from_x.round() as i32,
                                 screen_from_y.round() as i32,
                                 screen_to_x.round() as i32,
@@ -650,24 +653,29 @@ impl super::backend::Native {
             let drag_result = spawn_blocking_bounded(
                 "drag",
                 foreground_budget(steps) + std::time::Duration::from_millis(duration_ms),
-                move || {
-                    let (outcome, guard) = crate::input::focus_guard::guarded(Some(pid), || {
-                        let drag = crate::input::VirtualPointerDrag {
-                            target_window: xid,
-                            button,
-                            path: vec![
-                                (sfx.round() as i32, sfy.round() as i32),
-                                (stx.round() as i32, sty.round() as i32),
-                            ],
-                            duration_ms,
-                            steps,
-                        };
-                        Ok(if gtk3_drag {
-                            crate::input::send_gtk3_drag(pid, &cursor_id_for_task, &drag)
-                        } else {
-                            crate::input::send_virtual_pointer_drag(&cursor_id_for_task, &drag)
-                        })
-                    })?;
+                move |req| {
+                    let (outcome, guard) =
+                        crate::input::focus_guard::guarded(req, Some(pid), || {
+                            let drag = crate::input::VirtualPointerDrag {
+                                target_window: xid,
+                                button,
+                                path: vec![
+                                    (sfx.round() as i32, sfy.round() as i32),
+                                    (stx.round() as i32, sty.round() as i32),
+                                ],
+                                duration_ms,
+                                steps,
+                            };
+                            Ok(if gtk3_drag {
+                                crate::input::send_gtk3_drag(req, pid, &cursor_id_for_task, &drag)
+                            } else {
+                                crate::input::send_virtual_pointer_drag(
+                                    req,
+                                    &cursor_id_for_task,
+                                    &drag,
+                                )
+                            })
+                        })?;
                     outcome.map(|mut effect| {
                         effect.focus_guard = guard;
                         effect
@@ -717,16 +725,18 @@ impl super::backend::Native {
         );
         let press_result = press_x11_drag_start(
             foreground_budget(0),
-            move || {
+            move |req| {
                 crate::input::send_button_down(
+                    req,
                     xid,
                     from_x.round() as i32,
                     from_y.round() as i32,
                     button,
                 )
             },
-            move || {
+            move |req| {
                 crate::input::send_button_up(
+                    req,
                     xid,
                     from_x.round() as i32,
                     from_y.round() as i32,
@@ -752,8 +762,9 @@ impl super::backend::Native {
                 let ix = from_x + (to_x - from_x) * t;
                 let iy = from_y + (to_y - from_y) * t;
                 let motion_result =
-                    spawn_blocking_bounded("drag", foreground_budget(0), move || {
+                    spawn_blocking_bounded("drag", foreground_budget(0), move |req| {
                         crate::input::send_motion(
+                            req,
                             xid,
                             ix.round() as i32,
                             iy.round() as i32,
@@ -796,8 +807,8 @@ impl super::backend::Native {
 
         // XSendEvent does not read the call's action, so the release still
         // goes out if the call ends first.
-        let release_result = spawn_blocking_bounded("drag", foreground_budget(0), move || {
-            crate::input::send_button_up(xid, to_x.round() as i32, to_y.round() as i32, button)
+        let release_result = spawn_blocking_bounded("drag", foreground_budget(0), move |req| {
+            crate::input::send_button_up(req, xid, to_x.round() as i32, to_y.round() as i32, button)
         })
         .await;
         if result.is_ok() {

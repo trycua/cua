@@ -54,45 +54,25 @@ pub(crate) enum PidOwnership {
 /// `(recorded_pid, recorded_window_id, recorded_instance_id)` entries.
 pub(crate) fn classify_pid_ownership(
     pid: u32,
-    window_id: u64,
-    entries: &[(u32, u64, u64)],
+    owner: Option<(u32, u64)>,
     mut instance_of: impl FnMut(u32) -> Option<u64>,
 ) -> PidOwnership {
+    use PidOwnership::*;
     if pid == 0 {
-        return PidOwnership::Unknown;
+        return Unknown;
     }
-    let current_instance = instance_of(pid);
-    let mut saw_stale_exact = false;
-    let mut other_owners = Vec::new();
-    for &(entry_pid, entry_window, entry_instance) in entries {
-        if entry_window != window_id {
-            continue;
+    let current = instance_of(pid);
+    match owner {
+        Some((p, start)) if p == pid && current == Some(start) => Verified,
+        Some((p, start)) if p != pid && instance_of(p) == Some(start) => {
+            Mismatch { owner_pid: Some(p) }
         }
-        if entry_pid == pid {
-            if current_instance == Some(entry_instance) {
-                return PidOwnership::Verified;
-            }
-            saw_stale_exact = true;
-        } else {
-            other_owners.push((entry_pid, entry_instance));
-        }
+        Some((p, _)) if p == pid => Mismatch { owner_pid: None },
+        _ if current.is_none() => Mismatch { owner_pid: None },
+        _ => Unknown,
     }
-    other_owners.sort_unstable();
-    for (other_pid, entry_instance) in other_owners {
-        if instance_of(other_pid) == Some(entry_instance) {
-            return PidOwnership::Mismatch {
-                owner_pid: Some(other_pid),
-            };
-        }
-    }
-    if saw_stale_exact || current_instance.is_none() {
-        return PidOwnership::Mismatch { owner_pid: None };
-    }
-    PidOwnership::Unknown
 }
 
-/// Require a verified, live `(pid, window_id)` binding before activating or
-/// delivering input on a generic wlroots session.
 pub(crate) fn verify_pid_ownership(
     pid: u32,
     window_id: u64,
@@ -453,7 +433,7 @@ mod tests {
     #[test]
     fn classify_and_verify_pid_ownership_accepts_verified_and_refuses_mismatch_or_unknown() {
         let win = 0xff00_0000_u64;
-        let entries = [(707, win, 1001), (800, win + 1, 2002), (900, win + 2, 3003)];
+        let owner = Some((707, 1001));
         let instances = |pid: u32| match pid {
             707 => Some(1001),
             800 => Some(2002),
@@ -462,13 +442,13 @@ mod tests {
         };
 
         assert_eq!(
-            classify_pid_ownership(707, win, &entries, instances),
+            classify_pid_ownership(707, owner, instances),
             PidOwnership::Verified
         );
         verify_pid_ownership(707, win, PidOwnership::Verified).unwrap();
 
         // Wrong PID for a window owned by another live process.
-        let wrong = classify_pid_ownership(800, win, &entries, instances);
+        let wrong = classify_pid_ownership(800, owner, instances);
         assert_eq!(
             wrong,
             PidOwnership::Mismatch {
@@ -482,7 +462,7 @@ mod tests {
         assert!(err.contains("707") && err.contains("800"));
 
         // Recycled PID on exact entry is rejected as stale.
-        let stale = classify_pid_ownership(900, win + 2, &entries, instances);
+        let stale = classify_pid_ownership(900, Some((900, 3003)), instances);
         assert_eq!(stale, PidOwnership::Mismatch { owner_pid: None });
         assert!(verify_pid_ownership(900, win + 2, stale)
             .unwrap_err()
@@ -490,11 +470,11 @@ mod tests {
             .starts_with("foreground_unavailable:"));
 
         // Dead PID is rejected even when no record exists for the window.
-        let dead = classify_pid_ownership(404, win + 9, &entries, instances);
+        let dead = classify_pid_ownership(404, None, instances);
         assert_eq!(dead, PidOwnership::Mismatch { owner_pid: None });
 
         // Live PID with no record yields Unknown, which verify refuses.
-        let unknown = classify_pid_ownership(707, win + 9, &entries, instances);
+        let unknown = classify_pid_ownership(707, None, instances);
         assert_eq!(unknown, PidOwnership::Unknown);
         assert!(verify_pid_ownership(707, win + 9, unknown)
             .unwrap_err()
@@ -503,7 +483,7 @@ mod tests {
 
         // Zero PID is always rejected even if ownership were Verified.
         assert_eq!(
-            classify_pid_ownership(0, win, &entries, instances),
+            classify_pid_ownership(0, owner, instances),
             PidOwnership::Unknown
         );
         assert!(verify_pid_ownership(0, win, PidOwnership::Verified)
@@ -511,16 +491,10 @@ mod tests {
             .to_string()
             .starts_with("foreground_unavailable:"));
 
-        // A dead prior owner does not mask a live verified entry for the new owner.
-        let replaced = [(555, win, 55), (707, win, 1001)];
-        assert_eq!(
-            classify_pid_ownership(707, win, &replaced, instances),
-            PidOwnership::Verified
-        );
         // A dead prior owner does not block refresh (Unknown) for an unrecorded live pid.
-        let dead_only = [(555, win, 55)];
+        let dead_only = Some((555, 55));
         assert_eq!(
-            classify_pid_ownership(707, win, &dead_only, instances),
+            classify_pid_ownership(707, dead_only, instances),
             PidOwnership::Unknown
         );
     }

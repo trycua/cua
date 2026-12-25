@@ -6,7 +6,7 @@
 //! Uses CreateToolhelp32Snapshot / Process32FirstW / Process32NextW (simpler
 //! and more portable than NtQuerySystemInformation or EnumProcesses+psapi).
 
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -48,26 +48,46 @@ pub fn list_processes() -> Vec<ProcessInfo> {
 
 /// Query the full image path, including paths longer than MAX_PATH.
 pub(crate) fn process_executable_path(pid: u32) -> Option<String> {
-    use windows::core::PWSTR;
-    use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-        PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    let mut buffer = vec![0u16; 32_768];
-    let mut len = buffer.len() as u32;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let result = QueryFullProcessImageNameW(
+        let path = image_path(process, &mut vec![0; 32_768]).map(String::from_utf16_lossy);
+        let _ = CloseHandle(process);
+        path
+    }
+}
+
+/// A browser fingerprint must query the image on the handle that supplied
+/// the process creation time, even if the PID is reused during the read.
+pub(crate) fn image_path(process: HANDLE, buffer: &mut [u16]) -> Option<&[u16]> {
+    use windows::core::PWSTR;
+    use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_FORMAT};
+
+    let mut len = buffer.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
             process,
             PROCESS_NAME_FORMAT(0),
             PWSTR(buffer.as_mut_ptr()),
             &mut len,
-        );
-        let _ = CloseHandle(process);
-        result.ok()?;
+        )
+        .ok()?;
     }
-    (len > 0).then(|| String::from_utf16_lossy(&buffer[..len as usize]))
+    (len > 0 && (len as usize) < buffer.len()).then(|| &buffer[..len as usize])
+}
+
+/// Name one window owner without enumerating the process table. Toolhelp
+/// can still supply a basename when Windows denies the image path query.
+pub(crate) fn process_name_and_path(pid: u32) -> Option<(String, Option<String>)> {
+    if let Some(path) = process_executable_path(pid) {
+        if let Some(name) = std::path::Path::new(&path).file_name() {
+            return Some((name.to_string_lossy().into_owned(), Some(path)));
+        }
+    }
+    list_processes()
+        .into_iter()
+        .find(|process| process.pid == pid)
+        .map(|process| (process.name, None))
 }
 
 /// Return `true` only when `pid` is positively known to have exited.
@@ -164,6 +184,28 @@ pub fn list_descendants(root_pid: u32) -> Vec<u32> {
     descendants_from_processes(root_pid, &all)
 }
 
+/// Whether `pid` names a process that has not exited. A process this one may
+/// not open still counts.
+pub fn process_exists(pid: u32) -> bool {
+    use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: the handle is owned below and only waited on, without blocking.
+    unsafe {
+        match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            Ok(process) => {
+                let process = windows::core::Owned::new(process);
+                WaitForSingleObject(*process, 0) != WAIT_OBJECT_0
+            }
+            Err(error) => error.code() != ERROR_INVALID_PARAMETER.to_hresult(),
+        }
+    }
+}
+
 /// Return the launch receipt root and its transitive descendants, root first.
 /// Executable-name similarity does not establish launch ancestry.
 pub fn related_processes(root_pid: u32, _exe_basename: &str) -> Vec<u32> {
@@ -176,11 +218,28 @@ mod tests {
 
     #[test]
     fn process_image_matches_the_running_executable() {
-        let image = process_executable_path(std::process::id()).expect("query own executable");
+        let pid = std::process::id();
+        let (name, path) = process_name_and_path(pid).expect("query own executable");
+        let listed = list_processes().into_iter().find(|p| p.pid == pid).unwrap();
+        assert_eq!(name, listed.name);
         assert_eq!(
-            std::fs::canonicalize(image).unwrap(),
+            std::fs::canonicalize(path.unwrap()).unwrap(),
             std::env::current_exe().unwrap().canonicalize().unwrap()
         );
+    }
+
+    /// #10334: `launch_app` reports an app that has exited as not running.
+    #[test]
+    fn only_a_process_that_has_not_exited_exists() {
+        assert!(process_exists(std::process::id()));
+        assert!(!process_exists(0));
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/c", "exit 3"])
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        // `child` still holds the process object, so its pid is not reused.
+        assert!(!process_exists(child.id()));
     }
 
     #[test]

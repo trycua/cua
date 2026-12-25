@@ -303,11 +303,11 @@ impl ActionExecutionRecord {
     /// A `hover` record. A cursor move gives an app nothing to confirm,
     /// so the effect is unverifiable and no app delivery applies, whether the
     /// user's real pointer or only the drawn agent cursor moved.
-    pub fn cursor_move(transport: ActionTransport, args: &serde_json::Value) -> Self {
+    pub fn cursor_move(transport: ActionTransport, call: &crate::call::Call) -> Self {
         let mut record = Self::new(
             ActionEffect::Unverifiable,
             transport,
-            requested_delivery(args),
+            call.requested_delivery(),
         );
         record.actual_delivery = Some(ActualDelivery::NotApplicable);
         record
@@ -1547,7 +1547,7 @@ mod tests {
             (ActionTransport::AgentCursorOverlay, "synthetic_events"),
         ];
         for (transport, route) in cases {
-            let record = ActionExecutionRecord::cursor_move(transport, &serde_json::json!({}));
+            let record = ActionExecutionRecord::cursor_move(transport, &Default::default());
             assert_eq!(
                 serde_json::to_value(record.public_result().unwrap()).unwrap(),
                 projection(route),

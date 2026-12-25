@@ -80,13 +80,6 @@ impl OwnedProcessIdentity {
     }
 }
 
-/// Resolve the executable basename for `pid` from `/proc/<pid>/exe`, falling
-/// back to `/proc/<pid>/cmdline` `argv[0]` and then `/proc/<pid>/comm`.
-pub fn process_name_for_pid(pid: u32) -> Option<String> {
-    let identity = OwnedProcessIdentity::read(pid);
-    identity.exe.or(identity.argv0).or(identity.comm)
-}
-
 /// Return the matching security-prompt owner label (polkit or credential) for
 /// `pid` / `app_name`, inspecting all available `/proc` identity candidates.
 pub fn prompt_owner_for(pid: Option<u32>, app_name: Option<&str>) -> Option<String> {
@@ -232,19 +225,6 @@ fn check_input_args_with_windows(
     }
 
     None
-}
-
-/// Check an input tool call's arguments against Linux security prompts.
-/// Returns `Some(refusal)` if the call targets a polkit/credential prompt,
-/// if any prompt is visible on screen, or if window enumeration fails.
-pub fn check_input_args(args: &Value) -> Option<ToolResult> {
-    if PromptInput::from_args(args) == PromptInput::Allow {
-        return None;
-    }
-    if let Some(owner) = targeted_pid(args).and_then(|pid| prompt_owner_for(Some(pid), None)) {
-        return Some(security_prompt::refusal(&owner));
-    }
-    check_windows_for_input(args)
 }
 
 fn check_windows_for_input(args: &Value) -> Option<ToolResult> {

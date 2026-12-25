@@ -622,6 +622,13 @@ fn permissions_pending_response(
 fn daemon_metadata_response(sdk: &crate::sdk_adapter::SdkAdapter) -> DaemonResponse {
     let mut metadata = cua_driver_core::daemon::current_daemon_metadata();
     metadata.permissions_pending = sdk.permissions_pending_result().is_some();
+    #[cfg(target_os = "macos")]
+    {
+        let readiness = platform_macos::capture::capture_readiness();
+        metadata.capture_ready = Some(readiness.ready);
+        metadata.capture_ready_reason = readiness.reason;
+        metadata.capture_warmup_ms = readiness.warmup_ms;
+    }
     DaemonResponse::ok(serde_json::to_value(metadata).expect("daemon metadata is serializable"))
 }
 
@@ -715,10 +722,27 @@ fn authenticate_embedded_host_connection(stream: &tokio::net::UnixStream) -> any
 
 fn service_authorization_status(trusted_host_connection: bool) -> serde_json::Value {
     let mut status = cua_driver_core::authorization::status_json_with_provider(None);
+    let object = status
+        .as_object_mut()
+        .expect("authorization status is always an object");
+    #[cfg(target_os = "macos")]
+    {
+        let readiness = platform_macos::capture::capture_readiness();
+        object.insert(
+            "capture_ready".into(),
+            serde_json::Value::Bool(readiness.ready),
+        );
+        if let Some(reason) = readiness.reason {
+            object.insert(
+                "capture_ready_reason".into(),
+                serde_json::Value::String(reason),
+            );
+        }
+        if let Some(warmup_ms) = readiness.warmup_ms {
+            object.insert("capture_warmup_ms".into(), serde_json::json!(warmup_ms));
+        }
+    }
     if trusted_host_connection {
-        let object = status
-            .as_object_mut()
-            .expect("authorization status is always an object");
         object.insert(
             "session_mode_delegation_enabled".into(),
             serde_json::Value::Bool(true),
@@ -2105,6 +2129,9 @@ pub fn run_status_cmd(socket_path: &str, pid_file_path: Option<&str>) {
         }
         if let Ok(response) = response {
             if let Some(status) = response.result {
+                if let Some(line) = format_capture_ready_status(&status) {
+                    println!("  {line}");
+                }
                 println!(
                     "  permission mode: {} ({})",
                     status["permission_mode"].as_str().unwrap_or("invalid"),
@@ -2167,6 +2194,28 @@ pub fn run_status_cmd(socket_path: &str, pid_file_path: Option<&str>) {
     } else {
         report_not_serving(socket_path, presence);
         crate::cli::exit(1);
+    }
+}
+
+fn format_capture_ready_status(status: &serde_json::Value) -> Option<String> {
+    let ready = status.get("capture_ready")?.as_bool()?;
+    let reason = status
+        .get("capture_ready_reason")
+        .and_then(serde_json::Value::as_str);
+    let warmup_ms = status
+        .get("capture_warmup_ms")
+        .and_then(serde_json::Value::as_u64);
+    let mut details = Vec::new();
+    if let Some(reason) = reason {
+        details.push(reason.to_owned());
+    }
+    if let Some(ms) = warmup_ms {
+        details.push(format!("warmup_ms={ms}"));
+    }
+    if details.is_empty() {
+        Some(format!("capture_ready: {ready}"))
+    } else {
+        Some(format!("capture_ready: {ready} ({})", details.join(", ")))
     }
 }
 
@@ -3875,12 +3924,14 @@ mod connection_reaping_tests {
 
 #[cfg(test)]
 mod service_authorization_status_tests {
-    use super::service_authorization_status;
+    use super::{format_capture_ready_status, service_authorization_status};
 
     #[test]
     fn only_an_embedded_authenticated_service_reports_binding_ready() {
         let standalone = service_authorization_status(false);
         assert_eq!(standalone["session_mode_delegation_ready"], false);
+        #[cfg(target_os = "macos")]
+        assert_eq!(standalone["capture_ready"], false);
 
         let embedded = service_authorization_status(true);
         assert_eq!(embedded["session_mode_delegation_enabled"], true);
@@ -3892,6 +3943,40 @@ mod service_authorization_status_tests {
         assert_eq!(
             embedded["session_mode_binding"],
             "authenticated_embedded_host_connection"
+        );
+    }
+
+    #[test]
+    fn capture_ready_status_line_formats_reason_and_warmup_ms() {
+        assert_eq!(format_capture_ready_status(&serde_json::json!({})), None);
+        assert_eq!(
+            format_capture_ready_status(&serde_json::json!({"capture_ready": true})).as_deref(),
+            Some("capture_ready: true")
+        );
+        assert_eq!(
+            format_capture_ready_status(&serde_json::json!({
+                "capture_ready": true,
+                "capture_warmup_ms": 184
+            }))
+            .as_deref(),
+            Some("capture_ready: true (warmup_ms=184)")
+        );
+        assert_eq!(
+            format_capture_ready_status(&serde_json::json!({
+                "capture_ready": false,
+                "capture_ready_reason": "warming"
+            }))
+            .as_deref(),
+            Some("capture_ready: false (warming)")
+        );
+        assert_eq!(
+            format_capture_ready_status(&serde_json::json!({
+                "capture_ready": false,
+                "capture_ready_reason": "probe_timed_out",
+                "capture_warmup_ms": 10000
+            }))
+            .as_deref(),
+            Some("capture_ready: false (probe_timed_out, warmup_ms=10000)")
         );
     }
 }

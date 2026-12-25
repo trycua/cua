@@ -675,7 +675,7 @@ impl Client {
         action: Action,
         started: Option<tokio::sync::oneshot::Sender<()>>,
         route: DeliveryRoute,
-        attest: fn(&Self) -> Result<()>,
+        attest: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<Value> {
         self.cancellation.check()?;
         ensure!(self.lane.is_some(), "isolated input lane is not claimed");
@@ -952,8 +952,8 @@ impl SessionClient {
                     return Ok(slot);
                 }
                 Err(TryLockError::WouldBlock) => {
-                    crate::input::action::admit(|| ())?;
-                    crate::interaction::pause(CANCELLATION_POLL);
+                    cua_driver_core::desktop_state::Dispatch::current().admit()?;
+                    std::thread::sleep(CANCELLATION_POLL);
                 }
                 Err(TryLockError::Poisoned(_)) => bail!("input connection poisoned"),
             }
@@ -1311,7 +1311,7 @@ fn dispatch_actions_in_slot(
     started: Option<tokio::sync::oneshot::Sender<()>>,
     route: DeliveryRoute,
     text: bool,
-    attest: fn(&Client) -> Result<()>,
+    attest: impl Fn(&Client) -> Result<()>,
 ) -> Result<Value> {
     dispatch_in_slot(
         slot,
@@ -1327,11 +1327,11 @@ fn dispatch_actions_in_slot(
                     actions.into_iter().next().context("missing input action")?,
                     started,
                     route,
-                    attest,
+                    &attest,
                 );
             }
             execute_text_actions(actions, route, |action| {
-                client.execute_routed_with_attest(action, None, route, attest)
+                client.execute_routed_with_attest(action, None, route, &attest)
             })
         },
     )
@@ -1474,21 +1474,12 @@ mod tests {
     use std::os::fd::FromRawFd;
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
     static POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
-    thread_local! {
-        static TEST_ATTESTATIONS: Cell<usize> = const { Cell::new(0) };
-    }
 
-    fn record_test_attestation(_: &Client) -> Result<()> {
-        TEST_ATTESTATIONS.set(TEST_ATTESTATIONS.get() + 1);
-        Ok(())
-    }
-
-    fn reset_test_attestations() {
-        TEST_ATTESTATIONS.set(0);
-    }
-
-    fn test_attestations() -> usize {
-        TEST_ATTESTATIONS.get()
+    fn count_checks(checks: &Cell<usize>) -> impl Fn(&Client) -> Result<()> + '_ {
+        |_| {
+            checks.set(checks.get() + 1);
+            Ok(())
+        }
     }
 
     fn production_test_client() -> (Client, socket2::Socket) {
@@ -1540,7 +1531,8 @@ mod tests {
     }
 
     fn dispatch_production_key(slot: &mut Option<Client>, route: DeliveryRoute) -> Result<Value> {
-        dispatch_actions_in_slot(
+        let checks = Cell::new(0);
+        let reply = dispatch_actions_in_slot(
             slot,
             vec![Action::Key {
                 key: "a".into(),
@@ -1549,8 +1541,10 @@ mod tests {
             None,
             route,
             false,
-            record_test_attestation,
-        )
+            count_checks(&checks),
+        );
+        assert_eq!(checks.get(), 1);
+        reply
     }
 
     fn scroll_values(actions: &[Action]) -> Vec<String> {
@@ -1703,7 +1697,7 @@ mod tests {
             })
             .unwrap());
         assert_eq!(handshake_attestations, 1);
-        reset_test_attestations();
+        let checks = Cell::new(0);
         let mut slot = Some(client);
         for (call, text) in ["abc", "de"].into_iter().enumerate() {
             let result = dispatch_actions_in_slot(
@@ -1712,11 +1706,11 @@ mod tests {
                 None,
                 DeliveryRoute::Foreground,
                 true,
-                record_test_attestation,
+                count_checks(&checks),
             )
             .unwrap();
             assert_eq!(result["delivery"]["delivered_count"], text.len());
-            assert_eq!(test_attestations(), call + 1);
+            assert_eq!(checks.get(), call + 1);
             assert!(slot.is_some());
         }
         server.join().unwrap();
@@ -1754,7 +1748,7 @@ mod tests {
 
     #[test]
     fn background_text_binds_each_key_to_the_exact_target() {
-        reset_test_attestations();
+        let checks = Cell::new(0);
         let (client, peer) = production_test_client();
         let server = std::thread::spawn(move || {
             for sequence in 1..=3 {
@@ -1770,7 +1764,7 @@ mod tests {
             None,
             DeliveryRoute::Background,
             true,
-            record_test_attestation,
+            count_checks(&checks),
         )
         .unwrap();
         assert_eq!(result["route"], "synthetic_events");
@@ -1778,7 +1772,7 @@ mod tests {
             result["delivery"],
             json!({"mode":"background","delivered_count":3})
         );
-        assert_eq!(test_attestations(), 3);
+        assert_eq!(checks.get(), 3);
         assert!(slot.is_some());
         drop(slot);
         server.join().unwrap();
@@ -1854,7 +1848,7 @@ mod tests {
             None,
             DeliveryRoute::Foreground,
             true,
-            record_test_attestation,
+            |_| Ok(()),
         )
         .unwrap();
         assert_eq!(result["code"], "desktop_changed");
@@ -1904,7 +1898,7 @@ mod tests {
             None,
             DeliveryRoute::Foreground,
             true,
-            record_test_attestation,
+            |_| Ok(()),
         )
         .unwrap();
         assert_eq!(result["code"], "target_changed");
@@ -2069,7 +2063,6 @@ mod tests {
     #[test]
     fn production_entry_never_retries_an_uncertain_dispatch() {
         for route in [DeliveryRoute::Foreground, DeliveryRoute::Background] {
-            reset_test_attestations();
             let (client, peer) = production_test_client();
             let server = std::thread::spawn(move || {
                 serve_key_target(&peer, route, 1, 11);
@@ -2085,7 +2078,6 @@ mod tests {
             let error = dispatch_production_key(&mut slot, route).unwrap_err();
             assert!(error.is::<DispatchUnknown>());
             assert!(slot.is_none());
-            assert_eq!(test_attestations(), 1);
             server.join().unwrap();
         }
     }
@@ -2093,7 +2085,6 @@ mod tests {
     #[test]
     fn production_entry_never_retries_a_stale_geometry_refusal() {
         for route in [DeliveryRoute::Foreground, DeliveryRoute::Background] {
-            reset_test_attestations();
             let (client, peer) = production_test_client();
             let server = std::thread::spawn(move || {
                 serve_key_target(&peer, route, 1, 11);
@@ -2112,7 +2103,6 @@ mod tests {
             assert_eq!(reply["code"], "stale_geometry");
             assert_eq!(reply["detail"], "stale_geometry");
             assert_eq!(slot.as_ref().unwrap().sequence, 1);
-            assert_eq!(test_attestations(), 1);
             drop(slot);
             server.join().unwrap();
         }
@@ -2761,7 +2751,7 @@ mod tests {
                 Action::Hover { x: 1.0, y: 1.0 },
                 None,
                 DeliveryRoute::Background,
-                record_test_attestation,
+                |_| Ok(()),
             )
             .unwrap();
         assert_eq!(reply["ok"], false);
@@ -2784,7 +2774,7 @@ mod tests {
                 Action::Hover { x: 1.0, y: 1.0 },
                 None,
                 DeliveryRoute::Foreground,
-                record_test_attestation,
+                |_| Ok(()),
             )
             .is_err());
     }
@@ -2830,7 +2820,7 @@ mod tests {
                         Action::Hover { x: 10.0, y: 20.0 },
                         None,
                         DeliveryRoute::Background,
-                        record_test_attestation,
+                        |_| Ok(()),
                     )
                     .unwrap();
                 assert_eq!(reply["ok"], true);

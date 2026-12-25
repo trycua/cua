@@ -10,24 +10,30 @@
 //! `get_window_state` returns).
 
 use cua_driver_core::desktop_state::spawn_blocking;
-use cua_driver_core::{protocol::ToolResult, tool::Tool};
+use cua_driver_core::interactive_input::PointerButton;
+use cua_driver_core::protocol::ToolResult;
 use serde_json::Value;
 
 #[cfg(test)]
 use std::sync::Arc;
 
+use super::click::BackgroundPixelFocus;
 #[cfg(test)]
 use super::ToolState;
 use crate::apps;
 use crate::focus_guard;
-use crate::input::mouse::DragButton;
+use crate::input::mouse::{
+    button_named, drag_background, drag_foreground, Aim, BackgroundDragOutcome, Drag,
+};
 use crate::window_change_detector::WindowChangeDetector;
-use cua_driver_core::security_prompt::PromptInput;
+use cua_driver_core::pacing::poll_until;
 
 impl super::backend::Native {
     pub(super) async fn deliver_drag(&self, drag: cua_driver_core::os_backend::Drag) -> ToolResult {
+        let mut in_front = drag.clone();
+        in_front.call.delivery = cua_driver_core::delivery::DeliveryMode::Foreground;
         let cua_driver_core::os_backend::Drag {
-            args,
+            call,
             pid,
             window_id,
             points,
@@ -35,27 +41,21 @@ impl super::backend::Native {
             modifiers,
             duration_ms,
             steps,
-            delivery,
         } = drag;
         let [(from_x, from_y), (to_x, to_y)] = points;
-        let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
-        let button = match button_str.to_lowercase().as_str() {
-            "left" => DragButton::Left,
-            "right" => DragButton::Right,
-            "middle" => DragButton::Middle,
-            other => {
-                return ToolResult::error(format!(
-                    "Unknown button \"{other}\" — expected left, right, or middle."
-                ))
-            }
+        let cursor_key = super::cursor_tools::resolve_cursor_key(&call);
+        let Some(button) = button_named(&button_str) else {
+            return ToolResult::error(format!(
+                "Unknown button \"{button_str}\" — expected left, right, or middle."
+            ));
         };
-        let prompt = PromptInput::from_args(&args);
+        let prompt = call.prompt;
         let Some(pid) = pid else {
             let (from_x, from_y) = super::desktop_screenshot_point(from_x, from_y);
             let (to_x, to_y) = super::desktop_screenshot_point(to_x, to_y);
             if let Some(refusal) = super::desktop_pointer_guard::check(
                 "drag",
-                &args,
+                &call,
                 vec![(from_x, from_y), (to_x, to_y)],
             )
             .await
@@ -69,24 +69,16 @@ impl super::backend::Native {
             );
 
             let result = spawn_blocking(move || {
-                let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                crate::input::mouse::drag_at_xy_foreground_observed(
-                    prompt,
-                    from_x,
-                    from_y,
-                    to_x,
-                    to_y,
+                let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+                let drag = Drag {
+                    from: Aim::desktop(from_x, from_y),
+                    to: Aim::desktop(to_x, to_y),
                     duration_ms,
                     steps,
-                    &modifier_refs,
+                    modifiers: &modifiers,
                     button,
-                    move |x, y| {
-                        crate::cursor::overlay::send_command(
-                            cursor_for_drag.clone(),
-                            cursor_overlay::track_pointer_command(x, y),
-                        );
-                    },
-                )
+                };
+                drag_foreground(prompt, 0, drag, observe(cursor_for_drag))
             })
             .await;
             crate::cursor::overlay::send_command(
@@ -113,27 +105,27 @@ impl super::backend::Native {
             };
         };
         let pid = pid as i32;
-        let delivery_mode = delivery;
+        let delivery_mode = call.delivery;
         let fg = delivery_mode.is_foreground();
         let Some(wid) = window_id.and_then(|w| u32::try_from(w).ok()) else {
             return window_id_required(fg);
         };
         let window_id = Some(wid);
-        let ratio = match super::screenshot_scale(&self.state, &args, pid, window_id) {
+        let ratio = match super::screenshot_scale(&self.state, &call, pid, window_id) {
             Ok(scale) => scale,
             Err(refusal) => return refusal,
         };
         let [(from_x, from_y), (to_x, to_y)] =
             cua_driver_core::os_backend::scale_points(points, ratio);
-        let (from_sx, from_sy, from_lx, from_ly, to_sx, to_sy, to_lx, to_ly) =
-            match super::px_frame::resolve_or_refuse(pid, wid).await {
-                Ok(frame) => {
-                    let (fsx, fsy, flx, fly) = frame.to_screen(from_x, from_y);
-                    let (tsx, tsy, tlx, tly) = frame.to_screen(to_x, to_y);
-                    (fsx, fsy, flx, fly, tsx, tsy, tlx, tly)
-                }
-                Err(refusal) => return refusal,
-            };
+        let frame = match super::px_frame::resolve_or_refuse(pid, wid).await {
+            Ok(frame) => frame,
+            Err(refusal) => return refusal,
+        };
+        let [from, to] = [(from_x, from_y), (to_x, to_y)].map(|(x, y)| {
+            let (screen, local) = frame.to_screen(x, y);
+            Aim::in_window(wid, screen, local)
+        });
+        let ((from_sx, from_sy), (to_sx, to_sy)) = (from.screen, to.screen);
 
         // A toolkit that reads the hardware pointer (Tk) or drops routed
         // mouse events (LibreOffice VCL) cannot take a background gesture;
@@ -167,10 +159,7 @@ impl super::backend::Native {
                         &cursor_key,
                         pid,
                         wid,
-                        (from_lx, from_ly),
-                        (to_lx, to_ly),
-                        (from_sx, from_sy),
-                        (to_sx, to_sy),
+                        [from, to],
                         duration_ms,
                         steps,
                         &modifiers,
@@ -185,7 +174,7 @@ impl super::backend::Native {
             cursor_key.clone(),
             cursor_overlay::OverlayCommand::PinAbove(wid as u64),
         );
-        crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), from_sx, from_sy).await;
+        crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), from_sx, from_sy, None);
 
         // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
         // Drags can trigger drag-and-drop side-effects that spawn helper
@@ -211,40 +200,15 @@ impl super::backend::Native {
                 .ok()
                 .flatten()
         };
-        let prior_key_wid = match prior_front {
-            Some(prior) if !fg && prior != pid => {
-                spawn_blocking(move || crate::input::skylight::key_window_of_pid(prior))
-                    .await
-                    .ok()
-                    .flatten()
-            }
-            _ => None,
-        };
-        let focus_without_raise = if fg {
-            false
+        let focus = if fg {
+            None
         } else {
-            match spawn_blocking(move || {
-                crate::input::mouse::prepare_background_pixel_click(pid, wid)
-            })
-            .await
-            {
-                Ok(activated) => {
-                    if !activated && crate::input::skylight::windowserver_connection_invalid() {
-                        return super::windowserver_connection_refusal(pid, Some(wid));
-                    }
-                    crate::cursor::overlay::send_command(
-                        cursor_key.clone(),
-                        cursor_overlay::OverlayCommand::PinAbove(wid as u64),
-                    );
-                    activated
-                }
-                Err(error) => {
-                    return ToolResult::error(format!(
-                        "Background drag activation task failed: {error}"
-                    ))
-                }
+            match BackgroundPixelFocus::enter(undo, (pid, wid), prior_front, &cursor_key).await {
+                Ok(focus) => Some(focus),
+                Err(refusal) => return refusal,
             }
         };
+        let focus_without_raise = focus.as_ref().is_some_and(|focus| focus.without_raise);
 
         // Dispatch blocking drag synthesis.
         let mods_owned = modifiers.clone();
@@ -263,13 +227,16 @@ impl super::backend::Native {
             "drag.CGEvent",
             || async move {
                 spawn_blocking(move || -> anyhow::Result<BackgroundDrag> {
-                    let m: Vec<&str> = mods_owned.iter().map(String::as_str).collect();
-                    let observe = move |x: f64, y: f64| {
-                        crate::cursor::overlay::send_command(
-                            cursor_for_drag.clone(),
-                            cursor_overlay::track_pointer_command(x, y),
-                        );
+                    let modifiers: Vec<&str> = mods_owned.iter().map(String::as_str).collect();
+                    let drag = Drag {
+                        from,
+                        to,
+                        duration_ms,
+                        steps,
+                        modifiers: &modifiers,
+                        button,
                     };
+                    let observe = observe(cursor_for_drag);
                     if fg {
                         // Keep the exact target window active for the
                         // complete HID gesture, then restore the prior
@@ -278,23 +245,7 @@ impl super::backend::Native {
                             pid as libc::pid_t,
                             wid,
                             || {
-                                crate::input::mouse::drag_at_xy_observed(
-                                    prompt,
-                                    pid,
-                                    from_sx,
-                                    from_sy,
-                                    to_sx,
-                                    to_sy,
-                                    Some((from_lx, from_ly)),
-                                    Some((to_lx, to_ly)),
-                                    Some(wid),
-                                    duration_ms,
-                                    steps,
-                                    &m,
-                                    button,
-                                    true,
-                                    observe,
-                                )?;
+                                drag_foreground(prompt, pid, drag, observe)?;
                                 // Hold the front until AppKit finishes the
                                 // drop: restoring the previous app while the
                                 // session is still open cancels it.
@@ -313,20 +264,8 @@ impl super::backend::Native {
                     // drop point until the image goes away. A session that
                     // outlives the hold did not drop there.
                     let before = drag_image_windows(pid);
-                    let outcome = crate::input::mouse::drag_at_xy_background(
-                        pid,
-                        (from_sx, from_sy),
-                        (to_sx, to_sy),
-                        (from_sx - from_lx, from_sy - from_ly),
-                        wid,
-                        duration_ms,
-                        steps,
-                        &m,
-                        button,
-                        observe,
-                        || !drag_image_windows(pid).is_subset(&before),
-                    )?;
-                    use crate::input::mouse::BackgroundDragOutcome;
+                    let session_open = || !drag_image_windows(pid).is_subset(&before);
+                    let outcome = drag_background(pid, drag, observe, session_open)?;
                     Ok(match outcome {
                         BackgroundDragOutcome::DragSession { ended: false } => {
                             BackgroundDrag::SessionOpen
@@ -336,9 +275,7 @@ impl super::backend::Native {
                         }
                         // A session that showed only after the release is
                         // sliding its image back: nothing dropped.
-                        BackgroundDragOutcome::Completed
-                            if !drag_image_windows(pid).is_subset(&before) =>
-                        {
+                        BackgroundDragOutcome::Completed if session_open() => {
                             BackgroundDrag::SessionOpen
                         }
                         BackgroundDragOutcome::Completed => BackgroundDrag::Gesture,
@@ -361,16 +298,8 @@ impl super::backend::Native {
                 .update_position(&cursor_key, to_sx, to_sy);
         }
 
-        if !fg {
-            super::click::restore_user_focus_after_background_pixel(
-                undo,
-                pid,
-                prior_front,
-                prior_key_wid,
-                window_id,
-                focus_without_raise,
-            )
-            .await;
+        if let Some(focus) = focus {
+            focus.restore().await;
         }
 
         let changes = snapshot.detect_async().await;
@@ -412,7 +341,7 @@ impl super::backend::Native {
                 if cua_driver_core::delivery::brief_foreground_allowed()
                     && delivery_mode.allows_escalation() =>
             {
-                self.brief_foreground_drag(&args, pid, wid, prior_front)
+                self.brief_foreground_drag(in_front, pid, wid, prior_front)
                     .await
             }
             Ok(Ok(BackgroundDrag::SessionOpen)) => {
@@ -458,7 +387,7 @@ impl super::backend::Native {
     /// app and the pointer back. Check both and report the step in the result.
     async fn brief_foreground_drag(
         &self,
-        args: &Value,
+        drag: cua_driver_core::os_backend::Drag,
         pid: i32,
         wid: u32,
         prior_front: Option<i32>,
@@ -474,14 +403,7 @@ impl super::backend::Native {
             "drag: background drop impossible (drag-and-drop session); \
              operator allowed a brief foreground step"
         );
-        let mut foreground_args = args.clone();
-        foreground_args["delivery_mode"] = serde_json::json!("foreground");
-        let mut result = cua_driver_core::os_backend::DesktopTool::new(
-            self.clone(),
-            cua_driver_core::os_backend::Operation::Drag,
-        )
-        .invoke(foreground_args)
-        .await;
+        let mut result = cua_driver_core::os_backend::OsBackend::drag(self, drag).await;
 
         // The foreground drag leaves the pointer on the drop point (after the
         // drop has finished, see `await_drag_session_end`); this step promised
@@ -533,30 +455,25 @@ impl super::backend::Native {
         cursor_key: &str,
         pid: i32,
         wid: u32,
-        from_local: (f64, f64),
-        to_local: (f64, f64),
-        from_screen: (f64, f64),
-        to_screen: (f64, f64),
+        [from, to]: [Aim; 2],
         duration_ms: u64,
         steps: usize,
         modifiers: &[String],
-        button: DragButton,
+        button: PointerButton,
     ) -> ToolResult {
         use crate::input::electron_drag::{
-            electron_drag_js, parse_electron_drag_reply, ElectronDragButton, ElectronDragReply,
-            ElectronDragSpec,
+            electron_drag_js, parse_electron_drag_reply, ElectronDragReply, ElectronDragSpec,
         };
+        let [from_local, to_local] =
+            [from, to].map(|aim| aim.window.map_or(aim.screen, |(_, local)| local));
+        let (from_screen, to_screen) = (from.screen, to.screen);
         let spec = ElectronDragSpec {
             window_id: wid,
             from: from_local,
             to: to_local,
             steps,
             duration_ms,
-            button: match button {
-                DragButton::Left => ElectronDragButton::Left,
-                DragButton::Right => ElectronDragButton::Right,
-                DragButton::Middle => ElectronDragButton::Middle,
-            },
+            button,
             modifiers: modifiers.to_vec(),
         };
         let cursor_key = cursor_key.to_owned();
@@ -564,8 +481,12 @@ impl super::backend::Native {
             cursor_key.clone(),
             cursor_overlay::OverlayCommand::PinAbove(wid as u64),
         );
-        crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), from_screen.0, from_screen.1)
-            .await;
+        crate::cursor::overlay::animate_cursor_to(
+            cursor_key.clone(),
+            from_screen.0,
+            from_screen.1,
+            None,
+        );
         crate::cursor::overlay::send_command(
             cursor_key.clone(),
             cursor_overlay::OverlayCommand::SetPressed(true),
@@ -576,8 +497,12 @@ impl super::backend::Native {
             Err(_) => None,
         };
         if matches!(outcome, Some(ElectronDragReply::Delivered { .. })) {
-            crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), to_screen.0, to_screen.1)
-                .await;
+            crate::cursor::overlay::animate_cursor_to(
+                cursor_key.clone(),
+                to_screen.0,
+                to_screen.1,
+                None,
+            );
             self.state
                 .cursor_registry
                 .update_position(&cursor_key, to_screen.0, to_screen.1);
@@ -652,22 +577,29 @@ enum BackgroundDrag {
     SessionOpen,
 }
 
+/// Show each dispatched pointer position on the agent cursor.
+fn observe(cursor_key: String) -> impl FnMut(f64, f64) {
+    move |x, y| {
+        crate::cursor::overlay::send_command(
+            cursor_key.clone(),
+            cursor_overlay::track_pointer_command(x, y),
+        );
+    }
+}
+
 /// Wait (up to 2 s) until `pid` shows no drag image, so a drag-and-drop
 /// session started by a foreground drag has finished dropping, then let AppKit
 /// settle briefly. A drag that started no session returns almost at once.
 fn await_drag_session_end(pid: i32) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     // The HID release has already had its own 100 ms to drain.
     // Only a visible drag image needs the additional drop settle.
     if drag_image_windows(pid).is_empty() {
         return;
     }
-    while std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        if drag_image_windows(pid).is_empty() {
-            break;
-        }
-    }
+    let ms = std::time::Duration::from_millis;
+    poll_until(ms(2000), ms(50), || {
+        drag_image_windows(pid).is_empty().then_some(())
+    });
     std::thread::sleep(std::time::Duration::from_millis(150));
 }
 
@@ -762,6 +694,7 @@ fn window_id_required(foreground: bool) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cua_driver_core::tool::Tool as _;
 
     #[tokio::test]
     async fn window_drag_without_window_id_is_refused_in_both_modes() {

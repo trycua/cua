@@ -1144,9 +1144,17 @@ pub(crate) struct WindowSpaceView {
 /// [`WindowSpaceView`] of `window_id`, or `None` when WindowServer does not
 /// list it as a layer-0 window.
 pub(crate) fn window_space_view_by_id(window_id: u32) -> Option<WindowSpaceView> {
+    window_space_view(&describe_window(window_id)?)
+}
+
+/// [`window_space_view_by_id`] of a window already described.
+pub(crate) fn window_space_view(window: &WindowDescription) -> Option<WindowSpaceView> {
     // The same layer-0 window `all_windows` would list, with Space membership
     // read for this window alone rather than for every window in the session.
-    let window = describe_window(window_id).filter(|window| window.layer == 0)?;
+    if window.layer != 0 {
+        return None;
+    }
+    let window_id = window.window_id;
     let on_current_space = crate::input::skylight::SpaceQuery::new().and_then(|query| {
         let space_ids = query.window_space_ids(window_id);
         let display_space_id = space_ids

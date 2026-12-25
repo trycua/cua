@@ -2683,9 +2683,13 @@ impl ToolRegistry {
         if has_adapter(crate::security_prompt::ADAPTER_ID) {
             crate::security_prompt::PromptInput::for_mode(context.mode()).stamp(&mut args);
         }
+        // Cua Spaces polls permission status even when no agent is using the
+        // desktop. Don't let those checks renew the macOS display-awake hold.
+        let passive_permissions_check = name == "check_permissions"
+            && args.get("prompt").and_then(Value::as_bool) != Some(true);
         // Ending a session is cleanup, not agent work. `cua-driver mcp` ends one
         // on every connect, when its compatibility check closes.
-        if name != "end_session" {
+        if name != "end_session" && !passive_permissions_check {
             crate::tool_activity::note_tool_activity();
         }
         let invoke = async {

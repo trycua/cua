@@ -1333,6 +1333,22 @@ impl LumeRuntime {
             .unwrap_or_default()
     }
 
+    /// Persist only after the VM exists and its create ownership is checked,
+    /// but before boot: the gateway reads these settings on its first start.
+    fn save_start_metadata(
+        &self,
+        spec: &StartSpec,
+        settings: Option<&crate::network::NetworkSettings>,
+    ) -> Result<()> {
+        if let Some(settings) = settings {
+            self.keep_network(&spec.name, settings)?;
+        } else {
+            self.forget_network(&spec.name);
+        }
+        self.save_ports(&spec.name, &spec.ports);
+        Ok(())
+    }
+
     /// [`Self::instance`], reached through the VM's network gateway when it
     /// has one.
     fn instance_gw(&self, vm: &VmDetails, ssh: Option<&SshAccess>, ports: &[u16]) -> Instance {
@@ -2548,21 +2564,16 @@ impl LumeRuntime {
         // through the gateway's forwards). No protection runs it on Apple's
         // NAT as before.
         let settings = crate::network::spec_settings(spec);
-        match crate::network::gate(BackendKind::Lume, &spec.name, &settings)? {
-            Some(crate::network::NetworkPlan::Open { .. }) => self.forget_network(&spec.name),
+        let network = match crate::network::gate(BackendKind::Lume, &spec.name, &settings)? {
+            Some(crate::network::NetworkPlan::Open { .. }) => None,
             Some(_) => return Err(VmmError::Other(crate::network::WHY_LUME.into())),
-            None if protected(&settings) => self.keep_network(&spec.name, &settings)?,
+            None if protected(&settings) => Some(&settings),
             None => {
-                self.forget_network(&spec.name);
                 crate::types::reject_restricted_network(BackendKind::Lume, spec)?;
                 crate::egress::check(BackendKind::Lume, &spec.egress)?;
+                None
             }
-        }
-        // Record the published guest ports before anything starts: the VM's
-        // gateway forwards exactly the ports recorded here, so recording
-        // them only after boot (`finish_start`) left a first start's
-        // gateway with SSH alone and the host with no route to cua-spacesd.
-        self.save_ports(&spec.name, &spec.ports);
+        };
         crate::types::reject_injection(BackendKind::Lume, spec)?;
         if macos_guest(spec) {
             macos_mount_shares(&spec.mounts)?;
@@ -2600,6 +2611,9 @@ impl LumeRuntime {
             && OwnedVms::default().create_id(&spec.name).as_deref() != Some(want.as_str())
         {
             return Err(VmmError::AlreadyExists(spec.name.clone()));
+        }
+        if existing.is_some() {
+            self.save_start_metadata(spec, network)?;
         }
         // A stopped VM with a saved state (a fork of a checkpoint, a
         // suspended Space) resumes with the host name it was saved with.
@@ -2684,6 +2698,8 @@ impl LumeRuntime {
                         &self.cfg.root,
                         create_id.clone(),
                     );
+                    self.save_start_metadata(spec, network)
+                        .inspect_err(|_| made.done())?;
                     OwnedVms::default().touch(&base);
                     crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())
                         .inspect_err(|_| made.done())?;
@@ -2745,6 +2761,8 @@ impl LumeRuntime {
                     &self.cfg.root,
                     create_id.clone(),
                 );
+                self.save_start_metadata(spec, network)
+                    .inspect_err(|_| made.done())?;
                 OwnedVms::default().touch(&base);
                 // A clone inherits the base's CPU, memory and disk: apply the
                 // requested ones before the first boot.
@@ -2804,6 +2822,7 @@ impl LumeRuntime {
                     None,
                     create_id.as_deref(),
                 );
+                self.save_start_metadata(spec, network)?;
                 crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
                 // Creation is asynchronous; wait until the VM shell exists.
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(120);

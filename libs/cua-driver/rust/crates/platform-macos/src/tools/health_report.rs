@@ -23,7 +23,7 @@ use cua_driver_core::health_report::{
 
 use crate::input::diagnostics::secure_event_input_enabled;
 use crate::permissions::status::{
-    accessibility_granted, current_status, input_monitoring_granted, screen_recording_granted,
+    accessibility_scope, input_monitoring_granted, screen_recording_granted, AccessibilityScope,
 };
 
 /// macOS run order, in the order consumers see them reflected back in
@@ -250,29 +250,50 @@ fn check_embedded_bundle_identity(
 
 fn check_tcc_accessibility() -> CheckEntry {
     // Reuse the shared probe — do not duplicate AXIsProcessTrusted.
-    let status = current_status();
-    accessibility_check(status.accessibility, current_bundle_identifier())
+    accessibility_check_for_scope(accessibility_scope(), current_bundle_identifier())
 }
 
+#[cfg(test)]
 fn accessibility_check(granted: bool, bundle_identifier: Option<String>) -> CheckEntry {
+    let scope = if granted {
+        AccessibilityScope::AllApps
+    } else {
+        AccessibilityScope::None
+    };
+    accessibility_check_for_scope(scope, bundle_identifier)
+}
+
+fn accessibility_check_for_scope(
+    scope: AccessibilityScope,
+    bundle_identifier: Option<String>,
+) -> CheckEntry {
     let data = CheckData {
         bundle_identifier,
+        accessibility_scope: Some(scope.as_str().to_owned()),
         ..Default::default()
     };
-    if granted {
-        return CheckEntry::pass(NAME_TCC_ACCESSIBILITY, "Accessibility is granted.")
-            .with_data(data);
+    match scope {
+        AccessibilityScope::AllApps => {
+            CheckEntry::pass(NAME_TCC_ACCESSIBILITY, "Accessibility is granted.").with_data(data)
+        }
+        AccessibilityScope::PerApp => CheckEntry::pass(
+            NAME_TCC_ACCESSIBILITY,
+            "Accessibility is granted for selected applications only (per-app). \
+             Unselected apps will refuse requests, and selected apps set to Ask First \
+             still require your approval under System & App Protection Override.",
+        )
+        .with_data(data),
+        AccessibilityScope::None => CheckEntry::fail(
+            NAME_TCC_ACCESSIBILITY,
+            "Accessibility is NOT granted for this process.",
+            "Grant Accessibility to the app or executable macOS attributes this process's \
+             permission request to in System Settings → Privacy & Security → Accessibility. \
+             For standalone CuaDriver, use CuaDriver.app. For an embedded or linked driver, \
+             follow the host's permission setup; a grant to a separate CuaDriver.app does not \
+             verify this process's access.",
+        )
+        .with_data(data),
     }
-    CheckEntry::fail(
-        NAME_TCC_ACCESSIBILITY,
-        "Accessibility is NOT granted for this process.",
-        "Grant Accessibility to the app or executable macOS attributes this process's \
-         permission request to in System Settings → Privacy & Security → Accessibility. \
-         For standalone CuaDriver, use CuaDriver.app. For an embedded or linked driver, \
-         follow the host's permission setup; a grant to a separate CuaDriver.app does not \
-         verify this process's access.",
-    )
-    .with_data(data)
 }
 
 fn check_tcc_screen_recording() -> CheckEntry {
@@ -337,20 +358,37 @@ fn secure_event_input_check(enabled: Option<bool>) -> CheckEntry {
 }
 
 fn check_ax_capability() -> CheckEntry {
-    // The AX trust gate is the same kAXIsProcessTrusted probe
-    // `tcc_accessibility` runs, but ax_capability is the consumer-
-    // facing "can I actually drive UI" signal. We separate them so a
-    // future change (e.g. capability degraded without TCC denial)
-    // doesn't break either contract.
-    if accessibility_granted() {
-        return CheckEntry::pass(NAME_AX_CAPABILITY, "AX is trusted and reachable.");
+    // The AX trust gate is the same probe `tcc_accessibility` runs, but
+    // ax_capability is the consumer-facing "can I actually drive UI" signal.
+    // We separate them so a future change (e.g. capability degraded without
+    // TCC denial) doesn't break either contract.
+    ax_capability_check(accessibility_scope())
+}
+
+fn ax_capability_check(scope: AccessibilityScope) -> CheckEntry {
+    let data = CheckData {
+        accessibility_scope: Some(scope.as_str().to_owned()),
+        ..Default::default()
+    };
+    match scope {
+        AccessibilityScope::AllApps => {
+            CheckEntry::pass(NAME_AX_CAPABILITY, "AX is trusted and reachable.").with_data(data)
+        }
+        AccessibilityScope::PerApp => CheckEntry::pass(
+            NAME_AX_CAPABILITY,
+            "AX is trusted for selected applications only (per-app); unselected apps \
+             will refuse requests with kAXErrorAPIDisabled, and selected apps set to \
+             Ask First still require approval.",
+        )
+        .with_data(data),
+        AccessibilityScope::None => CheckEntry::fail(
+            NAME_AX_CAPABILITY,
+            "AX is not trusted; UI inspection and event posting will fail.",
+            "Resolve tcc_accessibility first — AX capability follows directly from the \
+             Accessibility TCC grant.",
+        )
+        .with_data(data),
     }
-    CheckEntry::fail(
-        NAME_AX_CAPABILITY,
-        "AX is not trusted; UI inspection and event posting will fail.",
-        "Resolve tcc_accessibility first — AX capability follows directly from the \
-         Accessibility TCC grant.",
-    )
 }
 
 fn check_screen_capture_capability() -> CheckEntry {
@@ -809,5 +847,73 @@ mod tests {
             .expect("sw_vers should run on a macOS test host");
         let reference = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         assert_eq!(ours, reference);
+    }
+
+    #[test]
+    fn accessibility_checks_surface_per_app_scope_without_failing_report() {
+        let per_app_tcc = accessibility_check_for_scope(
+            AccessibilityScope::PerApp,
+            Some(CANONICAL_BUNDLE_ID.to_owned()),
+        );
+        assert_eq!(per_app_tcc.status, CheckStatus::Pass);
+        assert!(per_app_tcc.hint.is_none());
+        assert!(
+            per_app_tcc.message.contains("per-app"),
+            "{}",
+            per_app_tcc.message
+        );
+        assert!(
+            per_app_tcc
+                .message
+                .contains("System & App Protection Override"),
+            "{}",
+            per_app_tcc.message
+        );
+        let tcc_data = per_app_tcc.data.expect("tcc data");
+        assert_eq!(tcc_data.accessibility_scope.as_deref(), Some("per_app"));
+        assert_eq!(
+            tcc_data.bundle_identifier.as_deref(),
+            Some(CANONICAL_BUNDLE_ID)
+        );
+
+        let all_apps_tcc = accessibility_check_for_scope(
+            AccessibilityScope::AllApps,
+            Some("com.example.host".into()),
+        );
+        assert_eq!(all_apps_tcc.status, CheckStatus::Pass);
+        assert_eq!(all_apps_tcc.message, "Accessibility is granted.");
+        assert_eq!(
+            all_apps_tcc
+                .data
+                .and_then(|d| d.accessibility_scope)
+                .as_deref(),
+            Some("all_apps")
+        );
+
+        let per_app_ax = ax_capability_check(AccessibilityScope::PerApp);
+        assert_eq!(per_app_ax.status, CheckStatus::Pass);
+        assert!(
+            per_app_ax.message.contains("per-app"),
+            "{}",
+            per_app_ax.message
+        );
+        assert_eq!(
+            per_app_ax
+                .data
+                .and_then(|d| d.accessibility_scope)
+                .as_deref(),
+            Some("per_app")
+        );
+
+        let denied_ax = ax_capability_check(AccessibilityScope::None);
+        assert_eq!(denied_ax.status, CheckStatus::Fail);
+        assert!(denied_ax.hint.is_some());
+        assert_eq!(
+            denied_ax
+                .data
+                .and_then(|d| d.accessibility_scope)
+                .as_deref(),
+            Some("none")
+        );
     }
 }

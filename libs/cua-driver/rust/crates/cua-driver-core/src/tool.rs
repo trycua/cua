@@ -1126,6 +1126,16 @@ impl std::fmt::Display for ProtectedResourceScopeError {
 pub trait Tool: Send + Sync {
     fn def(&self) -> &ToolDef;
 
+    /// A sentence `tools/list` puts in front of this tool's description while
+    /// the tool cannot currently succeed (for example, an optional extension
+    /// is not installed). The tool stays listed and callable: a state change
+    /// takes effect on the next list without a restart, so the note only
+    /// saves an agent from spending turns on calls that cannot work. The
+    /// default is no note.
+    async fn list_description_note(&self) -> Option<String> {
+        None
+    }
+
     /// Implementation-attested routing that cannot touch the primary input
     /// lane. The adapter must serialize its own lifecycle and fail closed if
     /// that independent route is unavailable; it must never fall back to
@@ -1797,12 +1807,39 @@ impl ToolRegistry {
 
     pub fn tools_list(&self) -> Value {
         let list: Vec<Value> = self
-            .order
-            .iter()
-            .filter(|name| crate::policy::is_tool_listable(name))
-            .filter_map(|name| self.tools.get(name))
+            .listable_tools()
             .map(|tool| tool.def().to_list_entry())
             .collect();
+        Self::tools_list_envelope(list)
+    }
+
+    /// The list a connected client receives: `tools_list` plus each tool's
+    /// current-state note (see [`Tool::list_description_note`]). Inspection
+    /// and generated documentation use `tools_list`, so what they publish does
+    /// not depend on what happens to be installed on the machine that built
+    /// them.
+    pub async fn tools_list_live(&self) -> Value {
+        let mut list = Vec::with_capacity(self.order.len());
+        for tool in self.listable_tools() {
+            let mut entry = tool.def().to_list_entry();
+            if let Some(note) = tool.list_description_note().await {
+                if let Some(description) = entry["description"].as_str() {
+                    entry["description"] = Value::String(format!("{note} {description}"));
+                }
+            }
+            list.push(entry);
+        }
+        Self::tools_list_envelope(list)
+    }
+
+    fn listable_tools(&self) -> impl Iterator<Item = &dyn Tool> {
+        self.order
+            .iter()
+            .filter(|name| crate::policy::is_tool_listable(name))
+            .filter_map(|name| self.tools.get(name).map(Box::as_ref))
+    }
+
+    fn tools_list_envelope(list: Vec<Value>) -> Value {
         // `capability_version` is the contract version for the
         // capability tokens claimed by each tool entry. Bumped on
         // BREAKING vocabulary changes only; additive changes (new

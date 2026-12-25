@@ -20,12 +20,14 @@ use crate::tool::ToolRegistry;
 /// from reaching through the SDK into its private platform registry.
 #[async_trait::async_trait]
 pub trait ToolProvider: Send + Sync {
-    fn tools_list(&self) -> serde_json::Value;
-    /// Most providers synthesize their inventory, but an SDK adapter can
-    /// borrow the startup snapshot for call admission. Listing stays fresh.
-    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
-        std::borrow::Cow::Owned(self.tools_list())
-    }
+    /// Live tool inventory for `tools/list`, including any per-tool
+    /// current-state notes that may require asynchronous resolution.
+    async fn tools_list(&self) -> serde_json::Value;
+
+    /// Synchronous, static inventory used for call admission. Providers such as
+    /// the SDK adapter borrow their startup snapshot here so admission stays
+    /// free of I/O while [`tools_list`](Self::tools_list) stays fresh.
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value>;
 
     fn is_known_tool(&self, _name: &str) -> bool {
         true
@@ -40,8 +42,12 @@ pub trait ToolProvider: Send + Sync {
 
 #[async_trait::async_trait]
 impl ToolProvider for ToolRegistry {
-    fn tools_list(&self) -> serde_json::Value {
-        ToolRegistry::tools_list(self)
+    async fn tools_list(&self) -> serde_json::Value {
+        ToolRegistry::tools_list_live(self).await
+    }
+
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        std::borrow::Cow::Owned(ToolRegistry::tools_list(self))
     }
 
     fn is_known_tool(&self, name: &str) -> bool {
@@ -857,7 +863,7 @@ async fn dispatch_request(
             Response::ok(id, initialize_result())
         }
 
-        "tools/list" => Response::ok(id, provider.tools_list()),
+        "tools/list" => Response::ok(id, provider.tools_list().await),
 
         "tools/call" => match req.tool_call() {
             Err(e) => Response::error(id, -32602, format!("Invalid params: {e}")),
@@ -945,8 +951,12 @@ mod dispatch_contract_tests {
             name == "get_config"
         }
 
-        fn tools_list(&self) -> serde_json::Value {
-            serde_json::json!({"tools": [{"name": "get_config"}]})
+        async fn tools_list(&self) -> serde_json::Value {
+            self.admission_inventory().into_owned()
+        }
+
+        fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+            std::borrow::Cow::Owned(serde_json::json!({"tools": [{"name": "get_config"}]}))
         }
 
         async fn invoke_tool(
@@ -1012,8 +1022,12 @@ mod dispatch_contract_tests {
             true
         }
 
-        fn tools_list(&self) -> serde_json::Value {
-            serde_json::json!({"tools": []})
+        async fn tools_list(&self) -> serde_json::Value {
+            self.admission_inventory().into_owned()
+        }
+
+        fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+            std::borrow::Cow::Owned(serde_json::json!({"tools": []}))
         }
 
         async fn invoke_tool(
@@ -1101,8 +1115,12 @@ mod observation_tests {
 
     #[async_trait::async_trait]
     impl ToolProvider for CapturingProvider {
-        fn tools_list(&self) -> serde_json::Value {
-            serde_json::json!({"tools": []})
+        async fn tools_list(&self) -> serde_json::Value {
+            self.admission_inventory().into_owned()
+        }
+
+        fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+            std::borrow::Cow::Owned(serde_json::json!({"tools": []}))
         }
 
         fn is_known_tool(&self, _name: &str) -> bool {

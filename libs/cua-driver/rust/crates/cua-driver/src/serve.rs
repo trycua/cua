@@ -908,7 +908,7 @@ async fn authenticated_connection(
                 }
                 resp
             }
-            "list" => DaemonResponse::ok(reg.daemon_tools_list()),
+            "list" => DaemonResponse::ok(reg.daemon_tools_list().await),
             "describe" => {
                 let name = req.name.as_deref().unwrap_or("");
                 reg.describe(name)

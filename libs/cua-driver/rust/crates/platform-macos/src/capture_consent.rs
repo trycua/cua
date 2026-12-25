@@ -194,7 +194,10 @@ fn direct_capture_state() -> ConsentState {
         ConsentState::Unknown
     };
     if state == ConsentState::Recorded {
-        answers().consented = true;
+        let mut guard = answers();
+        guard.consented = true;
+        guard.allowed = true;
+        guard.refused = None;
     }
     state
 }

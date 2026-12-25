@@ -1141,6 +1141,20 @@ pub(crate) struct WindowSpaceView {
     pub(crate) is_on_screen: bool,
 }
 
+/// Whether a `WindowDescription` sits on the active Space of its display.
+/// Returns `None` for non-layer-0 windows or when Space membership is unreadable.
+pub(crate) fn on_current_space_for_description(window: &WindowDescription) -> Option<bool> {
+    if window.layer != 0 {
+        return None;
+    }
+    let query = crate::input::skylight::SpaceQuery::new()?;
+    let space_ids = query.window_space_ids(window.window_id);
+    let display_space_id = space_ids
+        .as_ref()
+        .and_then(|_| query.current_space_for_window(window.window_id));
+    window_on_current_space(space_ids.as_deref(), display_space_id)
+}
+
 /// [`WindowSpaceView`] of `window_id`, or `None` when WindowServer does not
 /// list it as a layer-0 window.
 pub(crate) fn window_space_view_by_id(window_id: u32) -> Option<WindowSpaceView> {
@@ -1154,16 +1168,8 @@ pub(crate) fn window_space_view(window: &WindowDescription) -> Option<WindowSpac
     if window.layer != 0 {
         return None;
     }
-    let window_id = window.window_id;
-    let on_current_space = crate::input::skylight::SpaceQuery::new().and_then(|query| {
-        let space_ids = query.window_space_ids(window_id);
-        let display_space_id = space_ids
-            .as_ref()
-            .and_then(|_| query.current_space_for_window(window_id));
-        window_on_current_space(space_ids.as_deref(), display_space_id)
-    });
     Some(WindowSpaceView {
-        on_current_space,
+        on_current_space: on_current_space_for_description(window),
         is_on_screen: window.is_on_screen,
     })
 }
@@ -1198,6 +1204,40 @@ pub enum WindowOwner {
 /// lookup of that window).
 pub fn resolve_window_owner(pid: i32, window_id: u32) -> WindowOwner {
     window_owner(describe_window(window_id), pid)
+}
+
+/// Resolve whether `pid` owns `window_id` and, when it does, whether the window
+/// sits on the active Space of its display. Shares a single `describe_window`
+/// lookup so callers can pass Space routing into capture without repeating
+/// WindowServer IPC inside the capture deadline.
+pub(crate) fn preflight_window_owner(pid: i32, window_id: u32) -> (WindowOwner, Option<bool>) {
+    preflight_window_owner_with(
+        describe_window(window_id),
+        pid,
+        on_current_space_for_description,
+    )
+}
+
+fn preflight_window_owner_with(
+    window: Option<WindowDescription>,
+    pid: i32,
+    space_lookup: impl FnOnce(&WindowDescription) -> Option<bool>,
+) -> (WindowOwner, Option<bool>) {
+    let Some(window) = window else {
+        return (WindowOwner::Unknown, None);
+    };
+    if window.pid == pid {
+        let on_current_space = space_lookup(&window);
+        (WindowOwner::SamePid, on_current_space)
+    } else {
+        (
+            WindowOwner::ForeignPid {
+                owner_pid: window.pid,
+                owner_app_name: window.app_name,
+            },
+            None,
+        )
+    }
 }
 
 fn window_owner(window: Option<WindowDescription>, pid: i32) -> WindowOwner {
@@ -1720,6 +1760,57 @@ mod tests {
             every.len(),
             desktop_elements
         );
+    }
+
+    #[test]
+    fn preflight_window_owner_queries_space_only_for_matching_pid() {
+        let mut space_calls = 0usize;
+        let desc = |pid: i32| WindowDescription {
+            window_id: 77,
+            pid,
+            app_name: "Demo".into(),
+            title: "Main".into(),
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+
+        let unknown = preflight_window_owner_with(None, 42, |_| {
+            space_calls += 1;
+            Some(true)
+        });
+        assert_eq!(unknown, (WindowOwner::Unknown, None));
+        assert_eq!(space_calls, 0);
+
+        let foreign = preflight_window_owner_with(Some(desc(99)), 42, |_| {
+            space_calls += 1;
+            Some(true)
+        });
+        assert_eq!(
+            foreign,
+            (
+                WindowOwner::ForeignPid {
+                    owner_pid: 99,
+                    owner_app_name: "Demo".into(),
+                },
+                None
+            )
+        );
+        assert_eq!(space_calls, 0);
+
+        let same = preflight_window_owner_with(Some(desc(42)), 42, |w| {
+            space_calls += 1;
+            assert_eq!(w.window_id, 77);
+            Some(false)
+        });
+        assert_eq!(same, (WindowOwner::SamePid, Some(false)));
+        assert_eq!(space_calls, 1);
     }
 
     #[test]

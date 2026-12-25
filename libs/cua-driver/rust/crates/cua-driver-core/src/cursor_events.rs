@@ -97,6 +97,14 @@ fn explicit_session(args: &Value) -> Option<String> {
 }
 
 pub fn begin_tool(name: &str, args: &Value) -> Option<(String, CursorAction)> {
+    begin_tool_with(name, args, emit)
+}
+
+fn begin_tool_with(
+    name: &str,
+    args: &Value,
+    mut emit: impl FnMut(CursorEvent),
+) -> Option<(String, CursorAction)> {
     let session = explicit_session(args)?;
     if let Some(label) = args
         .get("_public_session_label")
@@ -190,6 +198,10 @@ fn pressed_keys(args: &Value) -> Vec<String> {
 }
 
 pub fn end_tool(active: Option<(String, CursorAction)>) {
+    end_tool_with(active, emit);
+}
+
+fn end_tool_with(active: Option<(String, CursorAction)>, mut emit: impl FnMut(CursorEvent)) {
     let Some((session, action)) = active else {
         return;
     };
@@ -214,39 +226,21 @@ fn emit(event: CursorEvent) {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::sync::Mutex;
-
-    fn test_sink_guard() -> std::sync::MutexGuard<'static, ()> {
-        static TEST_SINK: Mutex<()> = Mutex::new(());
-        TEST_SINK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
 
     #[test]
     fn emits_only_for_explicit_session_and_known_tool() {
-        let _guard = test_sink_guard();
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let captured = Arc::clone(&events);
-        install_cursor_event_sink(Arc::new(move |event| {
-            captured
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(event);
-        }));
-
-        assert!(begin_tool("click", &json!({"x":1,"y":2})).is_none());
-        assert!(begin_tool("unknown", &json!({"session":"run"})).is_none());
-        let active = begin_tool(
+        let mut events = Vec::new();
+        assert!(begin_tool_with("click", &json!({"x":1,"y":2}), |e| events.push(e)).is_none());
+        assert!(
+            begin_tool_with("unknown", &json!({"session":"run"}), |e| events.push(e)).is_none()
+        );
+        let active = begin_tool_with(
             "click",
             &json!({"session":"run","x":1,"y":2,"delivery_mode":"background"}),
+            |e| events.push(e),
         );
-        end_tool(active);
+        end_tool_with(active, |e| events.push(e));
 
-        clear_cursor_event_sink();
-        let events = events
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(events.len(), 2);
         assert!(matches!(
             events[0],
@@ -264,37 +258,24 @@ mod tests {
         ));
     }
 
-    fn capture(run: impl FnOnce()) -> Vec<CursorEvent> {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let captured = Arc::clone(&events);
-        install_cursor_event_sink(Arc::new(move |event| {
-            captured
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(event);
-        }));
-        run();
-        clear_cursor_event_sink();
-        let events = events
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        events.clone()
-    }
-
     #[test]
     fn key_combos_follow_their_action_and_bare_keys_emit_none() {
-        let _guard = test_sink_guard();
-        let events = capture(|| {
-            begin_tool(
-                "press_key",
-                &json!({"session":"run","modifiers":["cmd"],"key":"c"}),
-            );
-            begin_tool(
-                "press_key",
-                &json!({"session":"run","key":"v","modifiers":["cmd"]}),
-            );
-            begin_tool("press_key", &json!({"session":"run","key":"return"}));
-            begin_tool("type_text", &json!({"session":"run","text":"cmd+c"}));
+        let mut events = Vec::new();
+        begin_tool_with(
+            "press_key",
+            &json!({"session":"run","modifiers":["cmd"],"key":"c"}),
+            |e| events.push(e),
+        );
+        begin_tool_with(
+            "press_key",
+            &json!({"session":"run","key":"v","modifiers":["cmd"]}),
+            |e| events.push(e),
+        );
+        begin_tool_with("press_key", &json!({"session":"run","key":"return"}), |e| {
+            events.push(e)
+        });
+        begin_tool_with("type_text", &json!({"session":"run","text":"cmd+c"}), |e| {
+            events.push(e)
         });
         let combos: Vec<_> = events
             .iter()
@@ -322,11 +303,15 @@ mod tests {
 
     #[test]
     fn bringing_an_app_forward_is_a_foreground_moment() {
-        let _guard = test_sink_guard();
-        let events = capture(|| {
-            begin_tool("bring_to_front", &json!({"session":"run","pid":1}));
-            begin_tool("launch_app", &json!({"session":"run","bundle_id":"x"}));
+        let mut events = Vec::new();
+        begin_tool_with("bring_to_front", &json!({"session":"run","pid":1}), |e| {
+            events.push(e)
         });
+        begin_tool_with(
+            "launch_app",
+            &json!({"session":"run","bundle_id":"x"}),
+            |e| events.push(e),
+        );
         let deliveries: Vec<_> = events
             .iter()
             .filter_map(|event| match event {
@@ -339,30 +324,19 @@ mod tests {
 
     #[test]
     fn start_session_cursor_motion_is_emitted_before_the_cursor_is_shown() {
-        let _guard = test_sink_guard();
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let captured = Arc::clone(&events);
-        install_cursor_event_sink(Arc::new(move |event| {
-            captured
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(event);
-        }));
-
-        begin_tool(
+        let mut events = Vec::new();
+        begin_tool_with(
             "start_session",
             &json!({"session":"run","cursor_motion":{"style":"spring_settle"}}),
+            |e| events.push(e),
         );
         // An invalid selection never reaches the overlay.
-        begin_tool(
+        begin_tool_with(
             "start_session",
             &json!({"session":"run","cursor_motion":{"style":7}}),
+            |e| events.push(e),
         );
 
-        clear_cursor_event_sink();
-        let events = events
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let selected: Vec<_> = events
             .iter()
             .filter(|event| matches!(event, CursorEvent::SelectMotion { .. }))
@@ -380,20 +354,26 @@ mod tests {
 
     #[test]
     fn start_session_label_visibility_is_emitted_only_when_set() {
-        let _guard = test_sink_guard();
-        let events = capture(|| {
-            begin_tool(
-                "start_session",
-                &json!({"session":"run","cursor_badge":{"show_session_label":false}}),
-            );
-            // Omitted fields keep the session's current value.
-            begin_tool("start_session", &json!({"session":"run"}));
-            begin_tool("start_session", &json!({"session":"run","cursor_badge":{}}));
-            begin_tool(
-                "start_session",
-                &json!({"session":"run","cursor_badge":{"show_session_label":"no"}}),
-            );
+        let mut events = Vec::new();
+        begin_tool_with(
+            "start_session",
+            &json!({"session":"run","cursor_badge":{"show_session_label":false}}),
+            |e| events.push(e),
+        );
+        // Omitted fields keep the session's current value.
+        begin_tool_with("start_session", &json!({"session":"run"}), |e| {
+            events.push(e)
         });
+        begin_tool_with(
+            "start_session",
+            &json!({"session":"run","cursor_badge":{}}),
+            |e| events.push(e),
+        );
+        begin_tool_with(
+            "start_session",
+            &json!({"session":"run","cursor_badge":{"show_session_label":"no"}}),
+            |e| events.push(e),
+        );
         let visibility: Vec<_> = events
             .iter()
             .filter(|event| matches!(event, CursorEvent::SetSessionLabelVisible { .. }))
@@ -414,17 +394,8 @@ mod tests {
 
     #[test]
     fn public_label_metadata_is_emitted_separately_from_private_cursor_key() {
-        let _guard = test_sink_guard();
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let captured = Arc::clone(&events);
-        install_cursor_event_sink(Arc::new(move |event| {
-            captured
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(event);
-        }));
-
-        let active = begin_tool(
+        let mut events = Vec::new();
+        let active = begin_tool_with(
             "click",
             &json!({
                 "session":"__cua_runtime_private:research",
@@ -432,13 +403,10 @@ mod tests {
                 "x":1,
                 "y":2
             }),
+            |e| events.push(e),
         );
-        end_tool(active);
+        end_tool_with(active, |e| events.push(e));
 
-        clear_cursor_event_sink();
-        let events = events
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert!(matches!(
             &events[0],
             CursorEvent::SetSessionLabel { session, label }

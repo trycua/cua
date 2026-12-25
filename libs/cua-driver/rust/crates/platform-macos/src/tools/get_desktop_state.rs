@@ -15,8 +15,27 @@
 //! content part (or a written-out file path), a text summary line, and a
 //! `structuredContent` object.
 
+use cua_driver_core::image_utils::{CapturedImage, ScreenshotEncoding};
 use cua_driver_core::os_backend::DesktopImage;
 use cua_driver_core::protocol::ToolResult;
+
+struct EncodedDesktopImage {
+    png: Vec<u8>,
+    size: (u32, u32),
+    original: (u32, u32),
+}
+
+/// Resize (when `cap > 0` and either edge exceeds `cap`) and encode a captured
+/// desktop frame as PNG in a single pass.
+fn encode_desktop_image(raw: CapturedImage, cap: u32) -> anyhow::Result<EncodedDesktopImage> {
+    let original = raw.dimensions()?;
+    let (png, width, height) = raw.encode(cap, ScreenshotEncoding::Png)?;
+    Ok(EncodedDesktopImage {
+        png,
+        size: (width, height),
+        original,
+    })
+}
 
 impl super::backend::Native {
     pub(super) fn capture_desktop(
@@ -37,15 +56,13 @@ impl super::backend::Native {
             u32::try_from(height)
                 .map_err(|_| ToolResult::error("Desktop screen height is out of range."))?,
         );
-        let (mut png, overlay) =
-            crate::capture::screenshot_display_bytes_excluding_overlay().map_err(capture_failed)?;
-        let original = crate::capture::png_dimensions(&png).map_err(capture_failed)?;
-        let size = if cap > 0 && original.0.max(original.1) > cap {
-            png = crate::capture::resize_png_if_needed(&png, cap).map_err(capture_failed)?;
-            crate::capture::png_dimensions(&png).map_err(capture_failed)?
-        } else {
-            original
-        };
+        let (raw, overlay) =
+            crate::capture::screenshot_display_image_excluding_overlay().map_err(capture_failed)?;
+        let EncodedDesktopImage {
+            png,
+            size,
+            original,
+        } = encode_desktop_image(raw, cap).map_err(capture_failed)?;
         Ok(DesktopImage {
             png,
             size,
@@ -223,5 +240,94 @@ mod tests {
         let failed = capture_failed(anyhow::anyhow!("SCShareableContent::get failed"));
         assert_eq!(failed.is_error, Some(true));
         assert!(failed.structured_content.is_none());
+    }
+
+    #[test]
+    fn single_pass_encode_preserves_dimensions_scaling_and_png_format() {
+        use cua_driver_core::image_utils::RgbaFrame;
+
+        const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+        let make_frame = |width: u32, height: u32| {
+            let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+            for y in 0..height {
+                for x in 0..width {
+                    rgba.extend_from_slice(&[
+                        ((x * 7 + y) & 0xff) as u8,
+                        ((y * 11 + 3) & 0xff) as u8,
+                        ((x ^ y) & 0xff) as u8,
+                        255,
+                    ]);
+                }
+            }
+            RgbaFrame {
+                width,
+                height,
+                rgba,
+            }
+        };
+
+        let legacy_encode = |raw: CapturedImage, cap: u32| {
+            let mut png = raw.into_png().expect("legacy into_png");
+            let original = crate::capture::png_dimensions(&png).expect("legacy original dims");
+            let size = if cap > 0 && original.0.max(original.1) > cap {
+                png = crate::capture::resize_png_if_needed(&png, cap).expect("legacy resize");
+                crate::capture::png_dimensions(&png).expect("legacy resized dims")
+            } else {
+                original
+            };
+            (png, size, original)
+        };
+
+        let cases = [
+            (64, 32, 0),
+            (64, 32, 64),
+            (64, 32, 128),
+            (64, 32, 16),
+            (24, 48, 12),
+            (100, 57, 33),
+        ];
+
+        for (width, height, cap) in cases {
+            let frame = make_frame(width, height);
+            let raw_rgba = CapturedImage::Rgba(frame.clone());
+            let encoded =
+                encode_desktop_image(raw_rgba.clone(), cap).expect("rgba single-pass encode");
+            let (expected_png, expected_size, expected_original) = legacy_encode(raw_rgba, cap);
+
+            assert!(
+                encoded.png.starts_with(PNG_MAGIC),
+                "output must be valid PNG"
+            );
+            assert_eq!(encoded.original, (width, height));
+            assert_eq!(encoded.original, expected_original);
+            assert_eq!(encoded.size, expected_size);
+            assert_eq!(
+                crate::capture::png_dimensions(&encoded.png).expect("ihdr dimensions"),
+                encoded.size
+            );
+            assert_eq!(encoded.png, expected_png);
+
+            // Fallback PNG input preserves exact bytes/dimensions too.
+            let initial_png = CapturedImage::Rgba(frame).into_png().expect("seed png");
+            let raw_png = CapturedImage::Png(initial_png.clone());
+            let from_png = encode_desktop_image(raw_png, cap).expect("png fallback encode");
+            assert!(from_png.png.starts_with(PNG_MAGIC));
+            assert_eq!(from_png.original, expected_original);
+            assert_eq!(from_png.size, expected_size);
+            if cap == 0 || width.max(height) <= cap {
+                assert_eq!(from_png.png, initial_png);
+            } else {
+                assert_eq!(from_png.png, expected_png);
+            }
+        }
+
+        let bad_rgba = CapturedImage::Rgba(RgbaFrame {
+            width: 4,
+            height: 4,
+            rgba: vec![0; 3],
+        });
+        assert!(encode_desktop_image(bad_rgba, 1366).is_err());
+        assert!(encode_desktop_image(CapturedImage::Png(b"not-a-png".to_vec()), 1366).is_err());
     }
 }

@@ -10,7 +10,7 @@
 //! filter, then encodes PNG in memory. No subprocess, temp file, or base64
 //! on the native success path.
 //!
-//! A process-local bounded warm cache (TTL 2s, capacity 32) reuses
+//! A process-local bounded warm cache (TTL 15 s, capacity 32) reuses
 //! `SCContentFilter` + `SCStreamConfiguration` plans across rapid captures of
 //! the same window id so warm hits skip `SCShareableContent::get` and plan
 //! construction. This is not a persistent `SCStream` or frame cache.
@@ -53,13 +53,16 @@
 //! included, goes through ScreenCaptureKit with nothing excluded, the same
 //! image `screencapture -x` takes.
 //!
-//! When no overlay window needs to be excluded, full-display ScreenCaptureKit
-//! captures reuse a single-slot process-local `SCDisplay` cache (TTL 15 s)
-//! keyed by live main display ID, bounds, pixel dimensions, and backing scale
-//! so repeated captures skip redundant `SCShareableContent::get` IPC calls.
-//! Any display change, consent refusal, timeout, or capture failure evicts the
-//! cached handle, and a failed cached capture retries once with a fresh fetch
-//! within the remaining capture deadline.
+//! Full-display ScreenCaptureKit captures reuse a single-slot process-local
+//! `SCDisplay` and optional excluded overlay `SCWindow` cache (TTL 15 s) keyed
+//! by live main display ID, bounds, pixel dimensions, backing scale, and
+//! excluded overlay window ID so repeated captures skip redundant
+//! `SCShareableContent::get` IPC calls. Before reusing a cached overlay
+//! `SCWindow`, the window's owner PID is verified against the current process.
+//! Any display or overlay change, consent refusal, display-wake failure,
+//! timeout, or capture failure evicts the cached handles (dropped outside the
+//! cache mutex inside an autorelease pool), and a failed cached capture retries
+//! once with a fresh fetch within the remaining capture deadline.
 
 mod frame_status;
 pub(crate) use frame_status::frame_status;
@@ -198,6 +201,12 @@ where
         } else {
             false
         }
+    }
+
+    /// Remove and return all cached values so callers can release them outside
+    /// any enclosing mutex (and inside an autorelease pool when needed).
+    fn clear(&mut self) -> Vec<V> {
+        self.map.drain().map(|(_, entry)| entry.value).collect()
     }
 
     fn alloc_seq(&mut self) -> u64 {
@@ -745,7 +754,7 @@ pub(crate) fn cached_window_dimensions(
         .then(|| (plan.config.width(), plan.config.height()))
 }
 
-const WINDOW_PLAN_CACHE_TTL: Duration = Duration::from_secs(2);
+const WINDOW_PLAN_CACHE_TTL: Duration = Duration::from_secs(15);
 const WINDOW_PLAN_CACHE_CAPACITY: usize = 32;
 /// Default unified wall-clock deadline covering the entire window screenshot
 /// attempt across all backends (ScreenCaptureKit, `screencapture`, SkyLight).
@@ -948,6 +957,73 @@ fn lock_window_plan_cache() -> std::sync::MutexGuard<'static, WindowPlanCache> {
     window_plan_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn clear_timed_cache<K, V, R>(cache: &Mutex<TimedCache<K, V>>, release: R)
+where
+    K: Eq + Hash + Clone,
+    R: FnOnce(Vec<V>),
+{
+    let evicted = {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clear()
+    };
+    if !evicted.is_empty() {
+        release(evicted);
+    }
+}
+
+fn invalidate_window_plan_cache() {
+    clear_timed_cache(window_plan_cache(), |evicted| {
+        autoreleasepool(|_| drop(evicted));
+    });
+}
+
+fn invalidate_capture_caches() {
+    invalidate_main_display_cache();
+    invalidate_window_plan_cache();
+}
+
+fn check_capture_consent_with<F, I>(blocked_reason: F, invalidate: I) -> anyhow::Result<()>
+where
+    F: FnOnce() -> Option<String>,
+    I: FnOnce(),
+{
+    match blocked_reason() {
+        Some(reason) => {
+            invalidate();
+            Err(anyhow::anyhow!(reason))
+        }
+        None => Ok(()),
+    }
+}
+
+fn wake_for_capture_with<W, E, I>(wake: W, invalidate: I) -> anyhow::Result<()>
+where
+    W: FnOnce() -> Result<(), E>,
+    E: Into<anyhow::Error>,
+    I: FnOnce(),
+{
+    if let Err(error) = wake() {
+        invalidate();
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn finish_bounded_worker_with<T, I>(
+    result: Result<T, NativeWorkerError>,
+    invalidate: I,
+) -> Result<T, NativeWorkerError>
+where
+    I: FnOnce(),
+{
+    if matches!(result, Err(NativeWorkerError::TimedOut(_))) {
+        invalidate();
+    }
+    result
 }
 
 /// Look up shareable content and build a filter + pixel config for
@@ -1273,15 +1349,6 @@ fn capture_window_from_plan(
     cgimage_to_rgba(&image, &format!("window {window_id}")).map(CapturedImage::Rgba)
 }
 
-/// Encode a ScreenCaptureKit `CGImage` as PNG after checking its geometry.
-fn cgimage_to_png(
-    image: &screencapturekit::screenshot_manager::CGImage,
-    label: &str,
-) -> anyhow::Result<Vec<u8>> {
-    let frame = cgimage_to_rgba(image, label)?;
-    cua_driver_core::image_utils::encode_rgba_to_png(&frame.rgba, frame.width, frame.height)
-}
-
 /// Read a ScreenCaptureKit `CGImage`'s RGBA pixels after checking its geometry.
 fn cgimage_to_rgba(
     image: &screencapturekit::screenshot_manager::CGImage,
@@ -1574,7 +1641,7 @@ fn retry_after_identity_change(
 /// display, `desktopIndependentWindow:` otherwise or when a display-cropped
 /// frame comes back fully transparent) — see module docs for Apple + crate
 /// source URLs. No subprocess/temp/base64. Warm hits reuse a bounded
-/// two-second filter/config plan cache.
+/// 15-second filter/config plan cache.
 fn screenshot_window_bytes_sck_inner(
     window_id: u32,
     deadline: Instant,
@@ -1688,12 +1755,15 @@ fn screenshot_window_bytes_sck_within(
 ) -> Result<CapturedImage, BackendAttemptError> {
     let started = Instant::now();
     let timeout = remaining_budget(deadline).unwrap_or(Duration::ZERO);
-    let image = run_bounded_worker(
-        native_capture_gate(),
-        "cua-sck-window-capture",
-        "ScreenCaptureKit",
-        timeout,
-        move || screenshot_window_bytes_sck_inner(window_id, deadline),
+    let image = finish_bounded_worker_with(
+        run_bounded_worker(
+            native_capture_gate(),
+            "cua-sck-window-capture",
+            "ScreenCaptureKit",
+            timeout,
+            move || screenshot_window_bytes_sck_inner(window_id, deadline),
+        ),
+        invalidate_capture_caches,
     )
     .map_err(|error| {
         let outcome = error.outcome();
@@ -1792,7 +1862,7 @@ pub(crate) fn screenshot_window_image_within(
     let started = Instant::now();
     let consent_timeout = remaining_budget(deadline).unwrap_or(Duration::ZERO);
     if let Some(reason) = crate::capture_consent::capture_blocked_reason_within(consent_timeout) {
-        invalidate_main_display_cache();
+        invalidate_capture_caches();
         let timed_out = reason.starts_with(crate::capture_consent::CONSENT_UNREADABLE_CODE);
         let ms = elapsed_ms(started);
         return WindowCaptureOutcome {
@@ -2010,12 +2080,15 @@ fn screenshot_window_bytes_skylight_within(
     deadline: Instant,
 ) -> Result<CapturedImage, BackendAttemptError> {
     let timeout = remaining_budget(deadline).unwrap_or(Duration::ZERO);
-    run_bounded_worker(
-        skylight_capture_gate(),
-        "cua-skylight-window-capture",
-        "SkyLight",
-        timeout,
-        move || screenshot_window_bytes_skylight(window_id),
+    finish_bounded_worker_with(
+        run_bounded_worker(
+            skylight_capture_gate(),
+            "cua-skylight-window-capture",
+            "SkyLight",
+            timeout,
+            move || screenshot_window_bytes_skylight(window_id),
+        ),
+        invalidate_capture_caches,
     )
     .map_err(|error| BackendAttemptError {
         outcome: error.outcome(),
@@ -2133,20 +2206,24 @@ fn screencapture_command(disabled: bool) -> anyhow::Result<Command> {
 /// Capture the full main display.
 /// Returns raw PNG bytes or an error.
 pub fn screenshot_display_bytes() -> anyhow::Result<Vec<u8>> {
+    screenshot_display_image()?.into_png()
+}
+
+fn screenshot_display_image() -> anyhow::Result<CapturedImage> {
     refuse_without_direct_capture_consent()?;
     display_capture_with(
         screencapture_disabled(),
-        screenshot_display_bytes_tool,
+        || screenshot_display_bytes_tool().map(CapturedImage::Png),
         || run_main_display_sck_worker(None),
     )
 }
 
 /// Picks how to capture the whole display: `screencapture`, or ScreenCaptureKit
 /// when the host turned the tool off.
-fn display_capture_with<T, N>(disabled: bool, tool: T, native: N) -> anyhow::Result<Vec<u8>>
+fn display_capture_with<R, T, N>(disabled: bool, tool: T, native: N) -> anyhow::Result<R>
 where
-    T: FnOnce() -> anyhow::Result<Vec<u8>>,
-    N: FnOnce() -> anyhow::Result<Vec<u8>>,
+    T: FnOnce() -> anyhow::Result<R>,
+    N: FnOnce() -> anyhow::Result<R>,
 {
     if disabled {
         native()
@@ -2193,9 +2270,10 @@ pub const OVERLAY_EXCLUSION_METHOD: &str = "screencapturekit_excluding_windows";
 /// fallback that cannot exclude the overlay.
 const DISPLAY_CAPTURE_NATIVE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long a verified main-display `SCDisplay` handle stays reusable while
-/// the live CoreGraphics display ID, bounds, pixel dimensions, and backing
-/// scale remain unchanged.
+/// How long a verified main-display `SCDisplay` handle (and optional excluded
+/// overlay `SCWindow` handle) stays reusable while the live CoreGraphics
+/// display ID, bounds, pixel dimensions, backing scale, and overlay window ID
+/// remain unchanged.
 const DISPLAY_HANDLE_CACHE_TTL: Duration = Duration::from_secs(15);
 
 fn display_capture_gate() -> &'static NativeCaptureGate {
@@ -2235,22 +2313,62 @@ impl DisplayCaptureIdentity {
     }
 }
 
-struct CachedMainDisplay<H> {
+struct CachedMainDisplayHandles<D, W> {
+    display: std::sync::Arc<D>,
+    overlay: Option<(u32, std::sync::Arc<W>)>,
+}
+
+impl<D, W> Clone for CachedMainDisplayHandles<D, W> {
+    fn clone(&self) -> Self {
+        Self {
+            display: std::sync::Arc::clone(&self.display),
+            overlay: self
+                .overlay
+                .as_ref()
+                .map(|(window_id, window)| (*window_id, std::sync::Arc::clone(window))),
+        }
+    }
+}
+
+impl<D, W> CachedMainDisplayHandles<D, W> {
+    fn overlay_id(&self) -> Option<u32> {
+        self.overlay.as_ref().map(|(window_id, _)| *window_id)
+    }
+
+    fn overlay_handle(&self) -> Option<&W> {
+        self.overlay.as_ref().map(|(_, window)| window.as_ref())
+    }
+
+    fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.display, &other.display)
+            && match (&self.overlay, &other.overlay) {
+                (Some((left_id, left_win)), Some((right_id, right_win))) => {
+                    left_id == right_id && std::sync::Arc::ptr_eq(left_win, right_win)
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+struct CachedMainDisplay<D, W> {
     identity: DisplayCaptureIdentity,
-    handle: std::sync::Arc<H>,
+    handles: CachedMainDisplayHandles<D, W>,
     inserted_at: Instant,
 }
 
-/// Single-slot TTL cache for the main display's retained `SCDisplay` handle.
+/// Single-slot TTL cache for the main display's retained `SCDisplay` handle
+/// and optional excluded overlay `SCWindow` handle.
 ///
-/// Mutating operations return any evicted handle so callers release it outside
-/// the mutex (and inside an Objective-C autorelease pool for `SCDisplay`).
-struct MainDisplayCache<H> {
+/// Mutating operations return any evicted handles so callers release them
+/// outside the mutex (and inside an Objective-C autorelease pool for
+/// ScreenCaptureKit objects).
+struct MainDisplayCache<D, W> {
     ttl: Duration,
-    entry: Option<CachedMainDisplay<H>>,
+    entry: Option<CachedMainDisplay<D, W>>,
 }
 
-impl<H> MainDisplayCache<H> {
+impl<D, W> MainDisplayCache<D, W> {
     const fn new(ttl: Duration) -> Self {
         Self { ttl, entry: None }
     }
@@ -2260,122 +2378,143 @@ impl<H> MainDisplayCache<H> {
         self.entry.is_none()
     }
 
-    /// Return a cloned handle if `identity` matches and the entry age is
-    /// strictly below `ttl`. On TTL expiry or any identity mismatch, evicts the
-    /// stored entry immediately and returns it as the second tuple element so
-    /// the caller can release it outside the lock.
+    /// Return cloned handles if `identity` and `excluded_window_id` match and
+    /// the entry age is strictly below `ttl`. On TTL expiry or any display or
+    /// overlay mismatch, evicts the stored entry immediately and returns it as
+    /// the second tuple element so the caller can release it outside the lock.
+    #[allow(clippy::type_complexity)]
     fn get_at(
         &mut self,
         identity: &DisplayCaptureIdentity,
+        excluded_window_id: Option<u32>,
         now: Instant,
-    ) -> (Option<std::sync::Arc<H>>, Option<std::sync::Arc<H>>) {
+    ) -> (
+        Option<CachedMainDisplayHandles<D, W>>,
+        Option<CachedMainDisplayHandles<D, W>>,
+    ) {
         let is_fresh_match = match self.entry.as_ref() {
             Some(entry) => {
                 let age = now
                     .checked_duration_since(entry.inserted_at)
                     .unwrap_or(Duration::ZERO);
-                entry.identity == *identity && age < self.ttl
+                entry.identity == *identity
+                    && entry.handles.overlay_id() == excluded_window_id
+                    && age < self.ttl
             }
             None => return (None, None),
         };
         if is_fresh_match {
-            let handle = self
-                .entry
-                .as_ref()
-                .map(|entry| std::sync::Arc::clone(&entry.handle));
-            (handle, None)
+            let handles = self.entry.as_ref().map(|entry| entry.handles.clone());
+            (handles, None)
         } else {
-            let evicted = self.entry.take().map(|entry| entry.handle);
+            let evicted = self.entry.take().map(|entry| entry.handles);
             (None, evicted)
         }
     }
 
-    /// Store `handle` for `identity`, returning any replaced handle to release
-    /// outside the lock.
+    /// Store `handles` for `identity`, returning any replaced handles to
+    /// release outside the lock.
     fn insert_at(
         &mut self,
         identity: DisplayCaptureIdentity,
-        handle: std::sync::Arc<H>,
+        handles: CachedMainDisplayHandles<D, W>,
         now: Instant,
-    ) -> Option<std::sync::Arc<H>> {
+    ) -> Option<CachedMainDisplayHandles<D, W>> {
         self.entry
             .replace(CachedMainDisplay {
                 identity,
-                handle,
+                handles,
                 inserted_at: now,
             })
-            .map(|previous| previous.handle)
+            .map(|previous| previous.handles)
     }
 
-    /// Remove the stored entry only when it points to the exact `Arc` in
-    /// `handle`, avoiding clobbering a newer entry inserted concurrently.
-    fn remove_if_ptr_eq(&mut self, handle: &std::sync::Arc<H>) -> Option<std::sync::Arc<H>> {
+    /// Remove the stored entry only when it holds the exact display and overlay
+    /// `Arc` pointers in `handles`, avoiding clobbering a newer entry inserted
+    /// concurrently.
+    fn remove_if_ptr_eq(
+        &mut self,
+        handles: &CachedMainDisplayHandles<D, W>,
+    ) -> Option<CachedMainDisplayHandles<D, W>> {
         let matches = self
             .entry
             .as_ref()
-            .is_some_and(|entry| std::sync::Arc::ptr_eq(&entry.handle, handle));
+            .is_some_and(|entry| entry.handles.ptr_eq(handles));
         if matches {
-            self.entry.take().map(|entry| entry.handle)
+            self.entry.take().map(|entry| entry.handles)
         } else {
             None
         }
     }
 
-    /// Clear any cached handle, returning it to release outside the lock.
-    fn clear(&mut self) -> Option<std::sync::Arc<H>> {
-        self.entry.take().map(|entry| entry.handle)
+    /// Clear any cached handles, returning them to release outside the lock.
+    fn clear(&mut self) -> Option<CachedMainDisplayHandles<D, W>> {
+        self.entry.take().map(|entry| entry.handles)
     }
 }
 
-type CachedDisplayHandle = std::sync::Arc<screencapturekit::shareable_content::SCDisplay>;
+type CachedMainDisplaySckHandles = CachedMainDisplayHandles<
+    screencapturekit::shareable_content::SCDisplay,
+    screencapturekit::shareable_content::SCWindow,
+>;
+type MainDisplaySckCache = MainDisplayCache<
+    screencapturekit::shareable_content::SCDisplay,
+    screencapturekit::shareable_content::SCWindow,
+>;
 
-fn main_display_cache(
-) -> &'static Mutex<MainDisplayCache<screencapturekit::shareable_content::SCDisplay>> {
-    // `SCDisplay` wraps an immutable, Swift/ObjC-retained ScreenCaptureKit
-    // display object and implements `Send + Sync`; `Arc` shares ownership across
+fn main_display_cache() -> &'static Mutex<MainDisplaySckCache> {
+    // `SCDisplay` and `SCWindow` wrap Swift/ObjC-retained ScreenCaptureKit
+    // objects and implement `Send + Sync`; `Arc` shares ownership across
     // captures without holding the mutex during FFI release.
-    static CACHE: Mutex<MainDisplayCache<screencapturekit::shareable_content::SCDisplay>> =
+    static CACHE: Mutex<MainDisplaySckCache> =
         Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
     &CACHE
 }
 
-fn lock_main_display_cache<H>(
-    cache: &Mutex<MainDisplayCache<H>>,
-) -> std::sync::MutexGuard<'_, MainDisplayCache<H>> {
+fn lock_main_display_cache<D, W>(
+    cache: &Mutex<MainDisplayCache<D, W>>,
+) -> std::sync::MutexGuard<'_, MainDisplayCache<D, W>> {
     cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn release_display_handle(handle: CachedDisplayHandle) {
+fn release_display_handles(handles: CachedMainDisplaySckHandles) {
     // Release inside an autorelease pool so callers outside the capture worker
     // thread (such as consent refusal or timeout invalidation) never accumulate
     // autoreleased Objective-C temporaries.
-    autoreleasepool(|_| drop(handle));
+    autoreleasepool(|_| drop(handles));
 }
 
-fn store_main_display_handle(
-    identity: DisplayCaptureIdentity,
-    handle: CachedDisplayHandle,
-    now: Instant,
-) {
-    let replaced = {
-        let mut guard = lock_main_display_cache(main_display_cache());
-        guard.insert_at(identity, handle, now)
+fn clear_main_display_cache<D, W, R>(cache: &Mutex<MainDisplayCache<D, W>>, release: R)
+where
+    R: FnOnce(CachedMainDisplayHandles<D, W>),
+{
+    let evicted = {
+        let mut guard = lock_main_display_cache(cache);
+        guard.clear()
     };
-    if let Some(previous) = replaced {
-        release_display_handle(previous);
+    if let Some(handles) = evicted {
+        release(handles);
     }
 }
 
 fn invalidate_main_display_cache() {
-    let evicted = {
-        let mut guard = lock_main_display_cache(main_display_cache());
-        guard.clear()
-    };
-    if let Some(handle) = evicted {
-        release_display_handle(handle);
-    }
+    clear_main_display_cache(main_display_cache(), release_display_handles);
+}
+
+fn window_owned_by_pid(
+    window: Option<crate::windows::WindowDescription>,
+    expected_pid: Option<i32>,
+) -> bool {
+    expected_pid.is_some_and(|pid| window.is_some_and(|desc| desc.pid == pid))
+}
+
+fn overlay_window_owned_by_self(window_id: u32) -> bool {
+    window_owned_by_pid(
+        crate::windows::describe_window(window_id),
+        i32::try_from(std::process::id()).ok(),
+    )
 }
 
 fn current_main_display_identity() -> DisplayCaptureIdentity {
@@ -2400,16 +2539,23 @@ fn current_main_display_identity() -> DisplayCaptureIdentity {
 
 /// Run a main-display capture through `cache` within `deadline`.
 ///
-/// A fresh entry matching `current_identity()` skips `fetch_display`. If
-/// `capture` fails with a cached handle, that handle is evicted immediately and
-/// the capture retries at most once with a fresh fetch while `deadline` still
-/// has remaining budget. Fresh handles are cached only after `capture` succeeds
-/// while the live identity and deadline still hold.
-fn capture_with_display_cache<H, R, Now, Id, Fetch, Capture, Release>(
-    cache: &Mutex<MainDisplayCache<H>>,
+/// A fresh entry matching `current_identity()` and `excluded_window_id` skips
+/// `fetch_display`. When `excluded_window_id` is `Some(wid)`, a cached entry is
+/// reused only after `overlay_owned_by_self(wid)` confirms outside the cache
+/// mutex that `wid` still belongs to this process; otherwise the cached entry
+/// is evicted and re-enumerated. If `capture` fails with cached handles, those
+/// handles are evicted immediately and the capture retries at most once with a
+/// fresh fetch while `deadline` still has remaining budget. Fresh handles are
+/// cached only after `capture` succeeds while the live display identity,
+/// overlay ownership, and deadline still hold.
+#[allow(clippy::too_many_arguments)]
+fn capture_with_display_cache<D, W, R, Now, Id, Owned, Fetch, Capture, Release>(
+    cache: &Mutex<MainDisplayCache<D, W>>,
+    excluded_window_id: Option<u32>,
     deadline: Instant,
     mut now: Now,
     mut current_identity: Id,
+    mut overlay_owned_by_self: Owned,
     mut fetch_display: Fetch,
     mut capture: Capture,
     mut release: Release,
@@ -2417,34 +2563,57 @@ fn capture_with_display_cache<H, R, Now, Id, Fetch, Capture, Release>(
 where
     Now: FnMut() -> Instant,
     Id: FnMut() -> DisplayCaptureIdentity,
-    Fetch: FnMut(DisplayCaptureIdentity) -> anyhow::Result<std::sync::Arc<H>>,
-    Capture: FnMut(&H) -> anyhow::Result<R>,
-    Release: FnMut(std::sync::Arc<H>),
+    Owned: FnMut(u32) -> bool,
+    Fetch: FnMut(
+        DisplayCaptureIdentity,
+        Option<u32>,
+    ) -> anyhow::Result<CachedMainDisplayHandles<D, W>>,
+    Capture: FnMut(&D, Option<&W>) -> anyhow::Result<R>,
+    Release: FnMut(CachedMainDisplayHandles<D, W>),
 {
     let identity = current_identity();
     let (cached, evicted) = {
         let mut guard = lock_main_display_cache(cache);
-        guard.get_at(&identity, now())
+        guard.get_at(&identity, excluded_window_id, now())
     };
-    if let Some(handle) = evicted {
-        release(handle);
+    if let Some(handles) = evicted {
+        release(handles);
     }
 
-    let first_err = if let Some(cached_handle) = cached {
-        match capture(&cached_handle) {
+    let mut invalidated_cached_overlay = false;
+    let cached = match cached {
+        Some(cached_handles)
+            if excluded_window_id.is_some_and(|wid| !overlay_owned_by_self(wid)) =>
+        {
+            invalidated_cached_overlay = true;
+            let removed = {
+                let mut guard = lock_main_display_cache(cache);
+                guard.remove_if_ptr_eq(&cached_handles)
+            };
+            if let Some(handles) = removed {
+                release(handles);
+            }
+            release(cached_handles);
+            None
+        }
+        other => other,
+    };
+
+    let first_err = if let Some(cached_handles) = cached {
+        match capture(&cached_handles.display, cached_handles.overlay_handle()) {
             Ok(result) => {
-                release(cached_handle);
+                release(cached_handles);
                 return Ok(result);
             }
             Err(err) => {
                 let removed = {
                     let mut guard = lock_main_display_cache(cache);
-                    guard.remove_if_ptr_eq(&cached_handle)
+                    guard.remove_if_ptr_eq(&cached_handles)
                 };
-                if let Some(handle) = removed {
-                    release(handle);
+                if let Some(handles) = removed {
+                    release(handles);
                 }
-                release(cached_handle);
+                release(cached_handles);
                 Some(err)
             }
         }
@@ -2466,21 +2635,21 @@ where
 
     // Re-read the live identity before retrying so a display reconfiguration
     // that caused the cached-handle failure fetches the new display.
-    let fetch_identity = if first_err.is_some() {
+    let fetch_identity = if first_err.is_some() || invalidated_cached_overlay {
         current_identity()
     } else {
         identity
     };
     let fetched_at = now();
-    let fresh = match fetch_display(fetch_identity) {
-        Ok(handle) => handle,
+    let fresh = match fetch_display(fetch_identity, excluded_window_id) {
+        Ok(handles) => handles,
         Err(fetch_err) => {
             let cleared = {
                 let mut guard = lock_main_display_cache(cache);
                 guard.clear()
             };
-            if let Some(handle) = cleared {
-                release(handle);
+            if let Some(handles) = cleared {
+                release(handles);
             }
             return match first_err {
                 Some(err) => Err(anyhow::anyhow!(
@@ -2505,17 +2674,18 @@ where
         };
     }
 
-    match capture(&fresh) {
+    match capture(&fresh.display, fresh.overlay_handle()) {
         Ok(result) => {
             if current_identity() == fetch_identity
+                && excluded_window_id.is_none_or(&mut overlay_owned_by_self)
                 && remaining_budget_at(deadline, now()).is_some()
             {
                 let replaced = {
                     let mut guard = lock_main_display_cache(cache);
-                    guard.insert_at(fetch_identity, std::sync::Arc::clone(&fresh), fetched_at)
+                    guard.insert_at(fetch_identity, fresh.clone(), fetched_at)
                 };
-                if let Some(handle) = replaced {
-                    release(handle);
+                if let Some(handles) = replaced {
+                    release(handles);
                 }
             }
             release(fresh);
@@ -2534,18 +2704,18 @@ where
     }
 }
 
-fn run_main_display_sck_worker(excluded_window_id: Option<u32>) -> anyhow::Result<Vec<u8>> {
+fn run_main_display_sck_worker(excluded_window_id: Option<u32>) -> anyhow::Result<CapturedImage> {
     let deadline = Instant::now() + DISPLAY_CAPTURE_NATIVE_TIMEOUT;
-    let result = run_bounded_worker(
-        display_capture_gate(),
-        "cua-sck-window-capture",
-        "ScreenCaptureKit",
-        DISPLAY_CAPTURE_NATIVE_TIMEOUT,
-        move || screenshot_main_display_sck(excluded_window_id, deadline),
+    let result = finish_bounded_worker_with(
+        run_bounded_worker(
+            display_capture_gate(),
+            "cua-sck-window-capture",
+            "ScreenCaptureKit",
+            DISPLAY_CAPTURE_NATIVE_TIMEOUT,
+            move || screenshot_main_display_sck(excluded_window_id, deadline),
+        ),
+        invalidate_capture_caches,
     );
-    if matches!(result, Err(NativeWorkerError::TimedOut(_))) {
-        invalidate_main_display_cache();
-    }
     result.map_err(NativeWorkerError::into_anyhow)
 }
 
@@ -2576,8 +2746,8 @@ impl cursor_overlay::capture_exclusion::OverlayCaptureExcluder for OverlayExclud
     fn restore(&self, _window_id: u32) {}
 }
 
-/// Capture the main display for the agent with the Driver's cursor overlay
-/// window left out, and report how that went.
+/// Capture the main display for the agent as PNG bytes with the Driver's
+/// cursor overlay window left out, and report how that went.
 ///
 /// `screencapture` cannot leave a window out and costs a process and a file,
 /// so it is only the fallback when ScreenCaptureKit fails.
@@ -2585,33 +2755,47 @@ pub fn screenshot_display_bytes_excluding_overlay() -> anyhow::Result<(
     Vec<u8>,
     cursor_overlay::capture_exclusion::AgentOverlayCapture,
 )> {
+    let (image, overlay) = screenshot_display_image_excluding_overlay()?;
+    Ok((image.into_png()?, overlay))
+}
+
+/// Capture the main display for the agent with the Driver's cursor overlay
+/// window left out, keeping raw RGBA pixels when ScreenCaptureKit succeeds so
+/// callers can resize and encode once via [`CapturedImage::encode`].
+///
+/// `screencapture` cannot leave a window out and costs a process and a file,
+/// so it is only the fallback when ScreenCaptureKit fails.
+pub fn screenshot_display_image_excluding_overlay() -> anyhow::Result<(
+    CapturedImage,
+    cursor_overlay::capture_exclusion::AgentOverlayCapture,
+)> {
     use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
     refuse_without_direct_capture_consent()?;
-    if let Err(error) = crate::display_awake::wake_for_capture() {
-        invalidate_main_display_cache();
-        return Err(error.into());
-    }
+    wake_for_capture_with(
+        crate::display_awake::wake_for_capture,
+        invalidate_capture_caches,
+    )?;
     capture_excluding_overlays(&OverlayExcluder, |overlay| {
         let Some(&overlay_window_id) = overlay else {
             return match run_main_display_sck_worker(None) {
-                Ok(bytes) => Ok((bytes, ResidualCheck::Clean)),
+                Ok(image) => Ok((image, ResidualCheck::Clean)),
                 // With `screencapture` off the fallback is this same capture.
                 Err(error) if screencapture_disabled() => Err(error),
                 Err(error) => {
                     tracing::warn!("ScreenCaptureKit display capture failed: {error:#}");
-                    Ok((screenshot_display_bytes()?, ResidualCheck::Clean))
+                    Ok((screenshot_display_image()?, ResidualCheck::Clean))
                 }
             };
         };
         match run_main_display_sck_worker(Some(overlay_window_id)) {
-            Ok(bytes) => Ok((bytes, ResidualCheck::Clean)),
+            Ok(image) => Ok((image, ResidualCheck::Clean)),
             Err(error) => {
                 tracing::warn!(
                     "ScreenCaptureKit display capture without the overlay failed: {error:#}"
                 );
-                let bytes = screenshot_display_bytes()?;
+                let image = screenshot_display_image()?;
                 Ok((
-                    bytes,
+                    image,
                     ResidualCheck::Residual {
                         reason: format!(
                             "ScreenCaptureKit could not capture the display without the \
@@ -2638,19 +2822,40 @@ fn main_display_from_content(
         })
 }
 
-fn fetch_main_display_sck(identity: DisplayCaptureIdentity) -> anyhow::Result<CachedDisplayHandle> {
+fn fetch_main_display_sck(
+    identity: DisplayCaptureIdentity,
+    excluded_window_id: Option<u32>,
+) -> anyhow::Result<CachedMainDisplaySckHandles> {
     use screencapturekit::prelude::SCShareableContent;
 
     let content = SCShareableContent::get()
         .map_err(|e| anyhow::anyhow!("SCShareableContent::get failed: {e}"))?;
     let display = main_display_from_content(&content, identity.display_id)?;
-    Ok(std::sync::Arc::new(display))
+    let overlay = excluded_window_id
+        .map(|window_id| {
+            let window = content
+                .windows()
+                .into_iter()
+                .find(|window| window.window_id() == window_id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("ScreenCaptureKit does not list the overlay window {window_id}")
+                })?;
+            if !overlay_window_owned_by_self(window_id) {
+                anyhow::bail!("overlay window {window_id} is not owned by this process");
+            }
+            Ok::<_, anyhow::Error>((window_id, std::sync::Arc::new(window)))
+        })
+        .transpose()?;
+    Ok(CachedMainDisplayHandles {
+        display: std::sync::Arc::new(display),
+        overlay,
+    })
 }
 
 fn capture_main_display_with_handle(
     display: &screencapturekit::shareable_content::SCDisplay,
     overlay: Option<&screencapturekit::shareable_content::SCWindow>,
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<CapturedImage> {
     use screencapturekit::prelude::{SCContentFilter, SCStreamConfiguration};
     use screencapturekit::screenshot_manager::SCScreenshotManager;
 
@@ -2679,7 +2884,7 @@ fn capture_main_display_with_handle(
 
     let image = SCScreenshotManager::capture_image(&filter, &config)
         .map_err(|e| anyhow::anyhow!("SCScreenshotManager::capture_image failed: {e}"))?;
-    cgimage_to_png(&image, "main display")
+    cgimage_to_rgba(&image, "main display").map(CapturedImage::Rgba)
 }
 
 /// Main display at native pixel size through a ScreenCaptureKit display
@@ -2688,72 +2893,35 @@ fn capture_main_display_with_handle(
 ///
 /// `SCScreenshotManager.captureImage(in:)` would skip the shareable-content
 /// query, but macOS keeps the `CGImage` and `IOSurface` of every call alive
-/// for the life of the process. When `excluded_window_id` is `None`, repeated
-/// captures reuse the short-TTL cached `SCDisplay` handle keyed by live
-/// CoreGraphics display geometry to avoid redundant `SCShareableContent::get`
-/// IPC round-trips.
+/// for the life of the process. Repeated captures reuse the short-TTL cached
+/// `SCDisplay` and optional excluded overlay `SCWindow` handles keyed by live
+/// CoreGraphics display geometry and `excluded_window_id` (verifying overlay
+/// owner PID before reuse) to avoid redundant `SCShareableContent::get` IPC
+/// round-trips.
 fn screenshot_main_display_sck(
     excluded_window_id: Option<u32>,
     deadline: Instant,
-) -> anyhow::Result<Vec<u8>> {
-    use screencapturekit::prelude::SCShareableContent;
-
-    let Some(overlay_window_id) = excluded_window_id else {
-        return capture_with_display_cache(
-            main_display_cache(),
-            deadline,
-            Instant::now,
-            current_main_display_identity,
-            fetch_main_display_sck,
-            |display| capture_main_display_with_handle(display, None),
-            release_display_handle,
-        );
-    };
-
-    // Excluding the overlay window requires its live `SCWindow` handle from a
-    // fresh `SCShareableContent` snapshot.
-    let identity = current_main_display_identity();
-    let fetched_at = Instant::now();
-    let content = match SCShareableContent::get() {
-        Ok(content) => content,
-        Err(e) => {
-            invalidate_main_display_cache();
-            anyhow::bail!("SCShareableContent::get failed: {e}");
-        }
-    };
-    let display = main_display_from_content(&content, identity.display_id)?;
-    let overlay = content
-        .windows()
-        .into_iter()
-        .find(|window| window.window_id() == overlay_window_id)
-        .ok_or_else(|| {
-            anyhow::anyhow!("ScreenCaptureKit does not list the overlay window {overlay_window_id}")
-        })?;
-
-    match capture_main_display_with_handle(&display, Some(&overlay)) {
-        Ok(bytes) => {
-            if current_main_display_identity() == identity && remaining_budget(deadline).is_some() {
-                store_main_display_handle(identity, std::sync::Arc::new(display), fetched_at);
-            }
-            Ok(bytes)
-        }
-        Err(error) => {
-            invalidate_main_display_cache();
-            Err(error)
-        }
-    }
+) -> anyhow::Result<CapturedImage> {
+    capture_with_display_cache(
+        main_display_cache(),
+        excluded_window_id,
+        deadline,
+        Instant::now,
+        current_main_display_identity,
+        overlay_window_owned_by_self,
+        fetch_main_display_sck,
+        capture_main_display_with_handle,
+        release_display_handles,
+    )
 }
 
 /// Skip an implicit capture that would make macOS show its one-time
 /// direct-capture consent over the user's window (CUA-1792).
 fn refuse_without_direct_capture_consent() -> anyhow::Result<()> {
-    match crate::capture_consent::capture_blocked_reason() {
-        Some(reason) => {
-            invalidate_main_display_cache();
-            Err(anyhow::anyhow!(reason))
-        }
-        None => Ok(()),
-    }
+    check_capture_consent_with(
+        crate::capture_consent::capture_blocked_reason,
+        invalidate_capture_caches,
+    )
 }
 
 /// Take one tiny frame of the main display through ScreenCaptureKit.
@@ -2765,7 +2933,7 @@ fn refuse_without_direct_capture_consent() -> anyhow::Result<()> {
 pub fn capture_probe_frame() -> bool {
     let ok = capture_probe_frame_inner();
     if !ok {
-        invalidate_main_display_cache();
+        invalidate_capture_caches();
     }
     ok
 }
@@ -2992,12 +3160,15 @@ pub fn start_capture_warmup() {
     let _ = capture_warmup().start_async(
         crate::permissions::status::screen_recording_granted,
         crate::capture_consent::direct_capture_consented,
-        || match run_bounded_worker(
-            native_capture_gate(),
-            "cua-sck-warmup-probe",
-            "ScreenCaptureKit",
-            CAPTURE_WARMUP_TIMEOUT,
-            || Ok(capture_probe_frame()),
+        || match finish_bounded_worker_with(
+            run_bounded_worker(
+                native_capture_gate(),
+                "cua-sck-warmup-probe",
+                "ScreenCaptureKit",
+                CAPTURE_WARMUP_TIMEOUT,
+                || Ok(capture_probe_frame()),
+            ),
+            invalidate_capture_caches,
         ) {
             Ok(ready) => Ok(ready),
             Err(NativeWorkerError::TimedOut(_)) => Err("probe_timed_out"),
@@ -4480,19 +4651,47 @@ mod tests {
         )
     }
 
+    fn test_display_handles(
+        display: u32,
+        overlay: Option<(u32, u32)>,
+    ) -> CachedMainDisplayHandles<u32, u32> {
+        CachedMainDisplayHandles {
+            display: Arc::new(display),
+            overlay: overlay.map(|(wid, handle)| (wid, Arc::new(handle))),
+        }
+    }
+
     #[test]
     fn main_display_cache_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<screencapturekit::shareable_content::SCDisplay>();
-        assert_send_sync::<Mutex<MainDisplayCache<screencapturekit::shareable_content::SCDisplay>>>(
+        assert_send_sync::<screencapturekit::shareable_content::SCWindow>();
+        assert_send_sync::<Mutex<MainDisplaySckCache>>();
+    }
+
+    #[test]
+    fn window_plan_cache_ttl_is_fifteen_seconds() {
+        assert_eq!(WINDOW_PLAN_CACHE_TTL, Duration::from_secs(15));
+        let t0 = Instant::now();
+        let mut cache = TimedCache::new(WINDOW_PLAN_CACHE_TTL, WINDOW_PLAN_CACHE_CAPACITY);
+        cache.insert_at(7u32, "plan", t0);
+        assert_eq!(
+            cache.get_cloned_at(&7, t0 + Duration::from_secs(14)),
+            Some("plan")
         );
+        assert_eq!(
+            cache.get_cloned_at(&7, t0 + Duration::from_millis(14_999)),
+            Some("plan")
+        );
+        assert_eq!(cache.get_cloned_at(&7, t0 + Duration::from_secs(15)), None);
+        assert_eq!(cache.len(), 0);
     }
 
     #[test]
     fn main_display_cache_reuses_handle_within_ttl() {
         let t0 = Instant::now();
         let clock = Cell::new(t0);
-        let cache: Mutex<MainDisplayCache<u32>> =
+        let cache: Mutex<MainDisplayCache<u32, u32>> =
             Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
         let id = test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
         let id_neg_zero = test_display_identity(1, -0.0, -0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
@@ -4501,24 +4700,28 @@ mod tests {
 
         let first = capture_with_display_cache(
             &cache,
+            None,
             clock.get() + Duration::from_secs(5),
             || clock.get(),
             || id,
-            |_| {
+            |_| panic!("ownership check must not run without an excluded overlay"),
+            |_, overlay_id| {
+                assert_eq!(overlay_id, None);
                 let next = fetches.get() + 1;
                 fetches.set(next);
-                Ok(Arc::new(next))
+                Ok(test_display_handles(next, None))
             },
-            |handle| {
+            |display, overlay| {
+                assert_eq!(overlay, None);
                 captures.set(captures.get() + 1);
-                Ok(*handle)
+                Ok(*display)
             },
-            |handle| {
+            |handles| {
                 assert!(
                     cache.try_lock().is_ok(),
                     "handle release must run outside the cache lock"
                 );
-                drop(handle);
+                drop(handles);
             },
         )
         .expect("initial capture succeeds");
@@ -4530,17 +4733,20 @@ mod tests {
         clock.set(t0 + DISPLAY_HANDLE_CACHE_TTL - Duration::from_millis(1));
         let second = capture_with_display_cache(
             &cache,
+            None,
             clock.get() + Duration::from_secs(5),
             || clock.get(),
             || id_neg_zero,
-            |_| anyhow::bail!("cache hit must skip SCShareableContent fetch"),
-            |handle| {
+            |_| panic!("ownership check must not run without an excluded overlay"),
+            |_, _| anyhow::bail!("cache hit must skip SCShareableContent fetch"),
+            |display, overlay| {
+                assert_eq!(overlay, None);
                 captures.set(captures.get() + 1);
-                Ok(*handle)
+                Ok(*display)
             },
-            |handle| {
+            |handles| {
                 assert!(cache.try_lock().is_ok());
-                drop(handle);
+                drop(handles);
             },
         )
         .expect("warm cache hit succeeds");
@@ -4550,9 +4756,233 @@ mod tests {
     }
 
     #[test]
+    fn main_display_cache_reuses_overlay_handle_when_owned_by_self() {
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let cache: Mutex<MainDisplayCache<u32, u32>> =
+            Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
+        let id = test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 2.0);
+        let fetches = Cell::new(0u32);
+        let ownership_checks = Cell::new(0u32);
+
+        let first = capture_with_display_cache(
+            &cache,
+            Some(42),
+            clock.get() + Duration::from_secs(5),
+            || clock.get(),
+            || id,
+            |wid| {
+                assert_eq!(wid, 42);
+                assert!(
+                    cache.try_lock().is_ok(),
+                    "overlay ownership check must run outside the cache lock"
+                );
+                ownership_checks.set(ownership_checks.get() + 1);
+                true
+            },
+            |_, overlay_id| {
+                assert_eq!(overlay_id, Some(42));
+                let next = fetches.get() + 1;
+                fetches.set(next);
+                Ok(test_display_handles(next, Some((42, 100 + next))))
+            },
+            |display, overlay| Ok((*display, overlay.copied())),
+            |handles| {
+                assert!(cache.try_lock().is_ok());
+                drop(handles);
+            },
+        )
+        .expect("initial overlay capture succeeds");
+        assert_eq!(first, (1, Some(101)));
+        assert_eq!(fetches.get(), 1);
+        let checks_after_seed = ownership_checks.get();
+
+        clock.set(t0 + Duration::from_secs(10));
+        let second = capture_with_display_cache(
+            &cache,
+            Some(42),
+            clock.get() + Duration::from_secs(5),
+            || clock.get(),
+            || id,
+            |wid| {
+                assert_eq!(wid, 42);
+                assert!(cache.try_lock().is_ok());
+                ownership_checks.set(ownership_checks.get() + 1);
+                true
+            },
+            |_, _| anyhow::bail!("warm overlay hit must skip SCShareableContent fetch"),
+            |display, overlay| Ok((*display, overlay.copied())),
+            |handles| {
+                assert!(cache.try_lock().is_ok());
+                drop(handles);
+            },
+        )
+        .expect("warm overlay hit succeeds");
+        assert_eq!(second, (1, Some(101)));
+        assert_eq!(fetches.get(), 1);
+        assert_eq!(
+            ownership_checks.get(),
+            checks_after_seed + 1,
+            "warm overlay hit must verify owner PID before reusing cached SCWindow"
+        );
+    }
+
+    #[test]
+    fn main_display_cache_invalidates_on_overlay_id_change() {
+        let t0 = Instant::now();
+        let cache: Mutex<MainDisplayCache<u32, u32>> =
+            Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
+        let id = test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
+        let next_gen = Cell::new(0u32);
+        let dropped = std::cell::RefCell::new(Vec::<(u32, Option<u32>)>::new());
+
+        let run = |overlay_id: Option<u32>| {
+            capture_with_display_cache(
+                &cache,
+                overlay_id,
+                t0 + Duration::from_secs(5),
+                || t0,
+                || id,
+                |_| true,
+                |_, requested_overlay| {
+                    assert_eq!(requested_overlay, overlay_id);
+                    let g = next_gen.get() + 1;
+                    next_gen.set(g);
+                    Ok(test_display_handles(
+                        g,
+                        requested_overlay.map(|wid| (wid, 100 + g)),
+                    ))
+                },
+                |display, overlay| Ok((*display, overlay.copied())),
+                |handles| {
+                    assert!(cache.try_lock().is_ok());
+                    let display_dropped = Arc::strong_count(&handles.display) == 1;
+                    let overlay_dropped = handles
+                        .overlay
+                        .as_ref()
+                        .filter(|(_, win)| Arc::strong_count(win) == 1)
+                        .map(|(_, win)| **win);
+                    if display_dropped || overlay_dropped.is_some() {
+                        dropped
+                            .borrow_mut()
+                            .push((*handles.display, overlay_dropped));
+                    }
+                    drop(handles);
+                },
+            )
+            .expect("capture succeeds")
+        };
+
+        assert_eq!(run(Some(42)), (1, Some(101)));
+        assert_eq!(run(Some(42)), (1, Some(101)));
+        assert_eq!(run(Some(43)), (2, Some(102)));
+        assert!(dropped.borrow().contains(&(1, Some(101))));
+
+        // Switching from Some(43) to None evicts and releases both handles.
+        assert_eq!(run(None), (3, None));
+        assert!(dropped.borrow().contains(&(2, Some(102))));
+
+        // Switching from None back to Some(42) re-enumerates both handles.
+        assert_eq!(run(Some(42)), (4, Some(104)));
+        assert!(dropped.borrow().contains(&(3, None)));
+        assert_eq!(next_gen.get(), 4);
+    }
+
+    #[test]
+    fn main_display_cache_invalidates_overlay_on_foreign_or_missing_pid() {
+        let self_window = crate::windows::WindowDescription {
+            window_id: 42,
+            pid: 1234,
+            app_name: String::new(),
+            title: String::new(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 32.0,
+                height: 32.0,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        let mut foreign_window = self_window.clone();
+        foreign_window.pid = 9999;
+        assert!(window_owned_by_pid(Some(self_window.clone()), Some(1234)));
+        assert!(!window_owned_by_pid(Some(foreign_window), Some(1234)));
+        assert!(!window_owned_by_pid(None, Some(1234)));
+        assert!(!window_owned_by_pid(Some(self_window), None));
+
+        let t0 = Instant::now();
+        let cache: Mutex<MainDisplayCache<u32, u32>> =
+            Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
+        let id = test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
+        let owned = Cell::new(true);
+        let fetches = Cell::new(0u32);
+        let dropped = std::cell::RefCell::new(Vec::<(u32, Option<u32>)>::new());
+
+        let run = || {
+            capture_with_display_cache(
+                &cache,
+                Some(42),
+                t0 + Duration::from_secs(5),
+                || t0,
+                || id,
+                |wid| {
+                    assert_eq!(wid, 42);
+                    assert!(cache.try_lock().is_ok());
+                    owned.get()
+                },
+                |_, overlay_id| {
+                    let next = fetches.get() + 1;
+                    fetches.set(next);
+                    Ok(test_display_handles(
+                        next,
+                        overlay_id.map(|wid| (wid, 200 + next)),
+                    ))
+                },
+                |display, overlay| Ok((*display, overlay.copied())),
+                |handles| {
+                    assert!(cache.try_lock().is_ok());
+                    let display_dropped = Arc::strong_count(&handles.display) == 1;
+                    let overlay_dropped = handles
+                        .overlay
+                        .as_ref()
+                        .filter(|(_, win)| Arc::strong_count(win) == 1)
+                        .map(|(_, win)| **win);
+                    if display_dropped || overlay_dropped.is_some() {
+                        dropped
+                            .borrow_mut()
+                            .push((*handles.display, overlay_dropped));
+                    }
+                    drop(handles);
+                },
+            )
+            .expect("capture succeeds")
+        };
+
+        assert_eq!(run(), (1, Some(201)));
+        assert_eq!(fetches.get(), 1);
+
+        // Recycled/foreign PID or missing window invalidates and re-enumerates,
+        // and does not re-cache while ownership remains false.
+        owned.set(false);
+        assert_eq!(run(), (2, Some(202)));
+        assert_eq!(fetches.get(), 2);
+        assert!(dropped.borrow().contains(&(1, Some(201))));
+        assert!(dropped.borrow().contains(&(2, Some(202))));
+        assert!(cache.lock().unwrap().is_empty());
+
+        // Once owned again, a fresh enumeration populates the cache.
+        owned.set(true);
+        assert_eq!(run(), (3, Some(203)));
+        assert_eq!(run(), (3, Some(203)));
+        assert_eq!(fetches.get(), 3);
+    }
+
+    #[test]
     fn main_display_cache_invalidates_on_display_id_or_geometry_change() {
         let t0 = Instant::now();
-        let cache: Mutex<MainDisplayCache<u32>> =
+        let cache: Mutex<MainDisplayCache<u32, u32>> =
             Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
         let base = test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
         let variants = [
@@ -4571,22 +5001,24 @@ mod tests {
         let run = |identity: DisplayCaptureIdentity| {
             capture_with_display_cache(
                 &cache,
+                None,
                 t0 + Duration::from_secs(5),
                 || t0,
                 || identity,
-                |requested| {
+                |_| true,
+                |requested, _| {
                     assert_eq!(requested, identity);
                     let id = next_handle.get() + 1;
                     next_handle.set(id);
-                    Ok(Arc::new(id))
+                    Ok(test_display_handles(id, None))
                 },
-                |handle| Ok(*handle),
-                |handle| {
+                |display, _| Ok(*display),
+                |handles| {
                     assert!(cache.try_lock().is_ok());
-                    if Arc::strong_count(&handle) == 1 {
-                        dropped_ids.borrow_mut().push(*handle);
+                    if Arc::strong_count(&handles.display) == 1 {
+                        dropped_ids.borrow_mut().push(*handles.display);
                     }
-                    drop(handle);
+                    drop(handles);
                 },
             )
             .expect("capture succeeds")
@@ -4613,7 +5045,7 @@ mod tests {
     fn main_display_cache_refetches_on_ttl_expiry() {
         let t0 = Instant::now();
         let clock = Cell::new(t0);
-        let cache: Mutex<MainDisplayCache<u32>> =
+        let cache: Mutex<MainDisplayCache<u32, u32>> =
             Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
         let id = test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
         let fetches = Cell::new(0u32);
@@ -4623,21 +5055,23 @@ mod tests {
             clock.set(now);
             capture_with_display_cache(
                 &cache,
+                None,
                 now + Duration::from_secs(5),
                 || clock.get(),
                 || id,
-                |_| {
+                |_| true,
+                |_, _| {
                     let next = fetches.get() + 1;
                     fetches.set(next);
-                    Ok(Arc::new(next))
+                    Ok(test_display_handles(next, None))
                 },
-                |handle| Ok(*handle),
-                |handle| {
+                |display, _| Ok(*display),
+                |handles| {
                     assert!(cache.try_lock().is_ok());
-                    if Arc::strong_count(&handle) == 1 {
-                        fully_dropped.borrow_mut().push(*handle);
+                    if Arc::strong_count(&handles.display) == 1 {
+                        fully_dropped.borrow_mut().push(*handles.display);
                     }
-                    drop(handle);
+                    drop(handles);
                 },
             )
             .expect("capture succeeds")
@@ -4657,91 +5091,116 @@ mod tests {
     #[test]
     fn main_display_cache_error_invalidates_and_retries_once() {
         let t0 = Instant::now();
-        let cache: Mutex<MainDisplayCache<u32>> =
+        let cache: Mutex<MainDisplayCache<u32, u32>> =
             Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
         let id1 = test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
         let id2 = test_display_identity(2, 0.0, 0.0, 1920.0, 1080.0, 1920, 1080, 1.0);
         let active_id = Cell::new(id1);
         let fetches = Cell::new(0u32);
         let captures = Cell::new(0u32);
-        let dropped = std::cell::RefCell::new(Vec::<u32>::new());
+        let dropped = std::cell::RefCell::new(Vec::<(u32, Option<u32>)>::new());
 
-        // Warm the cache with handle 1 for id1.
+        // Warm the cache with display 1 and overlay 101 for id1.
         let seeded = capture_with_display_cache(
             &cache,
+            Some(42),
             t0 + Duration::from_secs(5),
             || t0,
             || active_id.get(),
-            |_| {
+            |_| true,
+            |_, overlay_id| {
                 let next = fetches.get() + 1;
                 fetches.set(next);
-                Ok(Arc::new(next))
+                Ok(test_display_handles(
+                    next,
+                    overlay_id.map(|wid| (wid, 100 + next)),
+                ))
             },
-            |handle| {
+            |display, overlay| {
                 captures.set(captures.get() + 1);
-                Ok(*handle)
+                Ok((*display, overlay.copied()))
             },
             drop,
         )
         .expect("seed capture succeeds");
-        assert_eq!(seeded, 1);
+        assert_eq!(seeded, (1, Some(101)));
 
-        // Cached handle fails (and live display switches to id2 mid-capture):
-        // evict handle 1, re-read id2, fetch handle 2, retry once, cache handle 2.
+        // Cached handles fail (and live display switches to id2 mid-capture):
+        // evict display 1 + overlay 101, re-read id2, fetch display 2 + overlay
+        // 102, retry once, cache the fresh pair.
         let retried = capture_with_display_cache(
             &cache,
+            Some(42),
             t0 + Duration::from_secs(5),
             || t0 + Duration::from_secs(1),
             || active_id.get(),
-            |requested| {
+            |_| true,
+            |requested, overlay_id| {
                 assert_eq!(
                     requested, id2,
                     "retry must fetch the refreshed live identity"
                 );
+                assert_eq!(overlay_id, Some(42));
                 assert!(
-                    dropped.borrow().contains(&1),
-                    "failed cached handle must be released before fetching fresh handle"
+                    dropped.borrow().contains(&(1, Some(101))),
+                    "failed cached display and overlay handles must be released before refetch"
                 );
                 let next = fetches.get() + 1;
                 fetches.set(next);
-                Ok(Arc::new(next))
+                Ok(test_display_handles(
+                    next,
+                    overlay_id.map(|wid| (wid, 100 + next)),
+                ))
             },
-            |handle| {
+            |display, overlay| {
                 captures.set(captures.get() + 1);
-                if *handle == 1 {
+                if *display == 1 {
                     active_id.set(id2);
                     anyhow::bail!("stale display handle");
                 }
-                Ok(*handle)
+                Ok((*display, overlay.copied()))
             },
-            |handle| {
+            |handles| {
                 assert!(cache.try_lock().is_ok());
-                if Arc::strong_count(&handle) == 1 {
-                    dropped.borrow_mut().push(*handle);
+                let display_dropped = Arc::strong_count(&handles.display) == 1;
+                let overlay_dropped = handles
+                    .overlay
+                    .as_ref()
+                    .filter(|(_, win)| Arc::strong_count(win) == 1)
+                    .map(|(_, win)| **win);
+                if display_dropped || overlay_dropped.is_some() {
+                    dropped
+                        .borrow_mut()
+                        .push((*handles.display, overlay_dropped));
                 }
-                drop(handle);
+                drop(handles);
             },
         )
-        .expect("retry with fresh handle succeeds");
-        assert_eq!(retried, 2);
+        .expect("retry with fresh handles succeeds");
+        assert_eq!(retried, (2, Some(102)));
         assert_eq!(fetches.get(), 2);
         assert_eq!(captures.get(), 3);
 
-        // If both the cached handle and the fresh retry fail, fail without a
+        // If both the cached handles and the fresh retry fail, fail without a
         // third attempt and leave the cache empty.
         let both_failed = capture_with_display_cache(
             &cache,
+            Some(42),
             t0 + Duration::from_secs(5),
             || t0 + Duration::from_secs(2),
             || active_id.get(),
-            |_| {
+            |_| true,
+            |_, overlay_id| {
                 let next = fetches.get() + 1;
                 fetches.set(next);
-                Ok(Arc::new(next))
+                Ok(test_display_handles(
+                    next,
+                    overlay_id.map(|wid| (wid, 100 + next)),
+                ))
             },
-            |handle| -> anyhow::Result<u32> {
+            |display, _| -> anyhow::Result<u32> {
                 captures.set(captures.get() + 1);
-                anyhow::bail!("capture failed for handle {handle}")
+                anyhow::bail!("capture failed for handle {display}")
             },
             drop,
         )
@@ -4759,18 +5218,20 @@ mod tests {
         assert_eq!(captures.get(), 5);
         assert!(cache.lock().unwrap().is_empty());
 
-        // A failure on a cold miss (fresh handle) does not retry.
+        // A failure on a cold miss (fresh handles) does not retry.
         let cold_err = capture_with_display_cache(
             &cache,
+            None,
             t0 + Duration::from_secs(5),
             || t0 + Duration::from_secs(3),
             || active_id.get(),
-            |_| {
+            |_| true,
+            |_, _| {
                 let next = fetches.get() + 1;
                 fetches.set(next);
-                Ok(Arc::new(next))
+                Ok(test_display_handles(next, None))
             },
-            |_| -> anyhow::Result<u32> {
+            |_, _| -> anyhow::Result<u32> {
                 captures.set(captures.get() + 1);
                 anyhow::bail!("cold capture failed")
             },
@@ -4788,25 +5249,30 @@ mod tests {
     fn main_display_cache_respects_deadline_and_mid_flight_identity_change() {
         let t0 = Instant::now();
         let clock = Cell::new(t0);
-        let cache: Mutex<MainDisplayCache<u32>> =
+        let cache: Mutex<MainDisplayCache<u32, u32>> =
             Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
         let id1 = test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
         let id2 = test_display_identity(2, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
-        cache.lock().unwrap().insert_at(id1, Arc::new(1), t0);
+        cache
+            .lock()
+            .unwrap()
+            .insert_at(id1, test_display_handles(1, Some((42, 101))), t0);
 
         // Cached capture fails after deadline expires: evict, do not refetch.
         let fetches = Cell::new(0u32);
         let deadline = t0 + Duration::from_secs(5);
         let err = capture_with_display_cache(
             &cache,
+            Some(42),
             deadline,
             || clock.get(),
             || id1,
-            |_| -> anyhow::Result<Arc<u32>> {
+            |_| true,
+            |_, _| -> anyhow::Result<CachedMainDisplayHandles<u32, u32>> {
                 fetches.set(fetches.get() + 1);
-                Ok(Arc::new(2))
+                Ok(test_display_handles(2, Some((42, 102))))
             },
-            |_| -> anyhow::Result<u32> {
+            |_, _| -> anyhow::Result<u32> {
                 clock.set(deadline);
                 anyhow::bail!("capture failed at deadline")
             },
@@ -4825,13 +5291,15 @@ mod tests {
         let late_deadline = t1 + Duration::from_secs(5);
         let late = capture_with_display_cache(
             &cache,
+            None,
             late_deadline,
             || clock.get(),
             || id1,
-            |_| Ok(Arc::new(3)),
-            |handle| {
+            |_| true,
+            |_, _| Ok(test_display_handles(3, None)),
+            |display, _| {
                 clock.set(late_deadline);
-                Ok(*handle)
+                Ok(*display)
             },
             drop,
         )
@@ -4845,13 +5313,15 @@ mod tests {
         let live_id = Cell::new(id1);
         let ok = capture_with_display_cache(
             &cache,
+            None,
             t2 + Duration::from_secs(5),
             || clock.get(),
             || live_id.get(),
-            |_| Ok(Arc::new(4)),
-            |handle| {
+            |_| true,
+            |_, _| Ok(test_display_handles(4, None)),
+            |display, _| {
                 live_id.set(id2);
-                Ok(*handle)
+                Ok(*display)
             },
             drop,
         )
@@ -4863,29 +5333,139 @@ mod tests {
     #[test]
     fn main_display_cache_clear_and_ptr_eq_eviction() {
         let t0 = Instant::now();
-        let mut cache: MainDisplayCache<u32> = MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL);
+        let mut cache: MainDisplayCache<u32, u32> = MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL);
         let id = test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
-        let first = Arc::new(1);
-        let replacement = Arc::new(2);
+        let shared_display = Arc::new(1);
+        let first = CachedMainDisplayHandles {
+            display: Arc::clone(&shared_display),
+            overlay: Some((42, Arc::new(10))),
+        };
+        let replacement = CachedMainDisplayHandles {
+            display: Arc::clone(&shared_display),
+            overlay: Some((42, Arc::new(20))),
+        };
 
-        assert!(cache.insert_at(id, Arc::clone(&first), t0).is_none());
+        assert!(cache.insert_at(id, first.clone(), t0).is_none());
         let replaced = cache
-            .insert_at(id, Arc::clone(&replacement), t0)
-            .expect("returns replaced handle");
-        assert!(Arc::ptr_eq(&replaced, &first));
+            .insert_at(id, replacement.clone(), t0)
+            .expect("returns replaced handles");
+        assert!(replaced.ptr_eq(&first));
 
-        // Evicting `first` must not drop `replacement`.
+        // Evicting `first` must not drop `replacement` even when display Arc matches.
         assert!(cache.remove_if_ptr_eq(&first).is_none());
-        let (hit, evicted) = cache.get_at(&id, t0);
+        let (hit, evicted) = cache.get_at(&id, Some(42), t0);
         assert!(evicted.is_none());
-        assert!(Arc::ptr_eq(
-            &hit.expect("replacement remains"),
-            &replacement
-        ));
+        assert!(hit.expect("replacement remains").ptr_eq(&replacement));
 
-        // Clear removes and returns the stored handle (e.g. consent refusal).
-        let cleared = cache.clear().expect("clear returns stored handle");
-        assert!(Arc::ptr_eq(&cleared, &replacement));
+        // Clear removes and returns the stored handles (e.g. consent refusal).
+        let cleared = cache.clear().expect("clear returns stored handles");
+        assert!(cleared.ptr_eq(&replacement));
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn capture_caches_clear_on_consent_refusal_wake_failure_and_worker_timeout() {
+        let t0 = Instant::now();
+        let id = test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
+        let display_cache: Mutex<MainDisplayCache<u32, u32>> =
+            Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
+        let plan_cache: Mutex<TimedCache<u32, Arc<u32>>> = Mutex::new(TimedCache::new(
+            WINDOW_PLAN_CACHE_TTL,
+            WINDOW_PLAN_CACHE_CAPACITY,
+        ));
+        let display_releases = Cell::new(0u32);
+        let plan_releases = Cell::new(0u32);
+
+        let seed = || {
+            display_cache.lock().unwrap().insert_at(
+                id,
+                test_display_handles(1, Some((42, 101))),
+                t0,
+            );
+            plan_cache.lock().unwrap().insert_at(10, Arc::new(10), t0);
+            plan_cache.lock().unwrap().insert_at(20, Arc::new(20), t0);
+        };
+        let clear_both = || {
+            clear_main_display_cache(&display_cache, |handles| {
+                assert!(
+                    display_cache.try_lock().is_ok(),
+                    "display handles must drop outside mutex"
+                );
+                assert_eq!(Arc::strong_count(&handles.display), 1);
+                assert_eq!(
+                    handles
+                        .overlay
+                        .as_ref()
+                        .map(|(wid, win)| (*wid, Arc::strong_count(win))),
+                    Some((42, 1))
+                );
+                display_releases.set(display_releases.get() + 1);
+                drop(handles);
+            });
+            clear_timed_cache(&plan_cache, |plans| {
+                assert!(
+                    plan_cache.try_lock().is_ok(),
+                    "window plans must drop outside mutex"
+                );
+                assert_eq!(plans.len(), 2);
+                plan_releases.set(plan_releases.get() + 1);
+                drop(plans);
+            });
+        };
+
+        // Consent allowed preserves both caches; consent refusal clears both.
+        seed();
+        assert!(check_capture_consent_with(|| None, clear_both).is_ok());
+        assert!(!display_cache.lock().unwrap().is_empty());
+        assert_eq!(plan_cache.lock().unwrap().len(), 2);
+        let err = check_capture_consent_with(|| Some("consent denied".into()), clear_both)
+            .expect_err("consent refusal fails");
+        assert!(err.to_string().contains("consent denied"));
+        assert!(display_cache.lock().unwrap().is_empty());
+        assert_eq!(plan_cache.lock().unwrap().len(), 0);
+        assert_eq!((display_releases.get(), plan_releases.get()), (1, 1));
+
+        // Display wake success preserves both; wake failure clears both.
+        seed();
+        assert!(wake_for_capture_with(|| Ok::<(), anyhow::Error>(()), clear_both).is_ok());
+        assert!(!display_cache.lock().unwrap().is_empty());
+        assert_eq!(plan_cache.lock().unwrap().len(), 2);
+        let err = wake_for_capture_with(|| Err(anyhow::anyhow!("display asleep")), clear_both)
+            .expect_err("wake failure fails");
+        assert!(err.to_string().contains("display asleep"));
+        assert!(display_cache.lock().unwrap().is_empty());
+        assert_eq!(plan_cache.lock().unwrap().len(), 0);
+        assert_eq!((display_releases.get(), plan_releases.get()), (2, 2));
+
+        // Worker non-timeout outcomes preserve both; TimedOut clears both.
+        seed();
+        assert!(finish_bounded_worker_with(Ok(1u8), clear_both).is_ok());
+        assert!(finish_bounded_worker_with::<u8, _>(
+            Err(NativeWorkerError::Busy("busy".into())),
+            clear_both,
+        )
+        .is_err());
+        assert!(finish_bounded_worker_with::<u8, _>(
+            Err(NativeWorkerError::Stalled("stalled".into())),
+            clear_both,
+        )
+        .is_err());
+        assert!(finish_bounded_worker_with::<u8, _>(
+            Err(NativeWorkerError::Failed(anyhow::anyhow!("failed"))),
+            clear_both,
+        )
+        .is_err());
+        assert!(!display_cache.lock().unwrap().is_empty());
+        assert_eq!(plan_cache.lock().unwrap().len(), 2);
+        assert!(matches!(
+            finish_bounded_worker_with::<u8, _>(
+                Err(NativeWorkerError::TimedOut("timed out".into())),
+                clear_both,
+            ),
+            Err(NativeWorkerError::TimedOut(_))
+        ));
+        assert!(display_cache.lock().unwrap().is_empty());
+        assert_eq!(plan_cache.lock().unwrap().len(), 0);
+        assert_eq!((display_releases.get(), plan_releases.get()), (3, 3));
     }
 }

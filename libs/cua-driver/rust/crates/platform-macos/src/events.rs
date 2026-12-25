@@ -527,6 +527,7 @@ pub fn watch(target: Window) {
         if !main_queue_available() {
             return;
         }
+        crate::window_change_detector::invalidate_known_windows();
         desktop().seed(
             crate::windows::on_screen_descriptions()
                 .into_iter()

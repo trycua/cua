@@ -409,10 +409,11 @@ impl DesktopState {
         })
     }
 
-    /// Return every `Open` or `Modal` window published strictly after `epoch`,
-    /// together with whether the caller should fall back to a full scan because
-    /// the journal wrapped past `epoch + 1` or recorded a `WindowList` /
-    /// `Disconnected` transition.
+    /// Return every `Open` or `Modal` window with a nonzero id published
+    /// strictly after `epoch`, together with whether the caller should fall
+    /// back to a full scan because the journal wrapped past `epoch + 1` or
+    /// recorded a `WindowList`, `Disconnected`, or zero-id `Open`/`Modal`
+    /// transition.
     pub fn window_events_since(&self, epoch: u64) -> (Vec<Window>, bool) {
         let state = self.lock();
         let mut needs_full_scan = if let Some(&(first, _, _)) = state.changes.front() {
@@ -427,11 +428,52 @@ impl DesktopState {
             }
             match event {
                 Event::Open(w) | Event::Modal(w) if w.id != 0 => opened.push(w),
-                Event::WindowList | Event::Disconnected => needs_full_scan = true,
+                Event::Open(_) | Event::Modal(_) | Event::WindowList | Event::Disconnected => {
+                    needs_full_scan = true;
+                }
                 _ => {}
             }
         }
         (opened, needs_full_scan)
+    }
+
+    /// Return ordered nonzero-id window lifecycle events (`true` for
+    /// `Open`/`Modal`, `false` for `Close`) published strictly after `epoch`,
+    /// paired with the snapshot read under the same lock. Returns `None` when
+    /// disconnected, when the journal wrapped past `epoch + 1`, or when any
+    /// `WindowList`, `Disconnected`, or zero-id `Open`/`Modal` event requires
+    /// a full window-list scan.
+    pub fn window_lifecycle_since(
+        &self,
+        epoch: u64,
+    ) -> Option<(DesktopSnapshot, Vec<(Window, bool)>)> {
+        let state = self.lock();
+        if !state.view.connected {
+            return None;
+        }
+        let wrapped = if let Some(&(first, _, _)) = state.changes.front() {
+            first > epoch.saturating_add(1)
+        } else {
+            state.view.epoch > epoch
+        };
+        if wrapped {
+            return None;
+        }
+        let mut events = Vec::new();
+        for &(at, _, event) in &state.changes {
+            if at <= epoch {
+                continue;
+            }
+            match event {
+                Event::Open(w) | Event::Modal(w) if w.id != 0 => events.push((w, true)),
+                Event::Close(w) if w.id != 0 => events.push((w, false)),
+                Event::Open(_) | Event::Modal(_) | Event::WindowList | Event::Disconnected => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        Some((state.view, events))
     }
 
     /// Only the native callback for this particular subscription may mark
@@ -1275,5 +1317,43 @@ mod tests {
         assert!(switcher.join().unwrap());
         assert!(first_exited.load(Ordering::Acquire));
         assert_eq!(max_concurrent.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn window_events_since_flags_full_scan_for_zero_id_open_modal_window_list_and_disconnect() {
+        let machine = DesktopState::default();
+        machine.publish(Event::Connected);
+        let base = machine.snapshot().epoch;
+
+        let w1 = Window { pid: 7, id: 10 };
+        let w2 = Window { pid: 7, id: 11 };
+        machine.publish(Event::Open(w1));
+        machine.publish(Event::Modal(w2));
+        machine.publish(Event::Close(w1));
+        let (opened, full) = machine.window_events_since(base);
+        assert_eq!(opened, vec![w1, w2]);
+        assert!(!full);
+        let (_, lifecycle) = machine.window_lifecycle_since(base).expect("lifecycle");
+        assert_eq!(lifecycle, vec![(w1, true), (w2, true), (w1, false)]);
+
+        for event in [
+            Event::Open(Window { pid: 7, id: 0 }),
+            Event::Modal(Window { pid: 7, id: 0 }),
+            Event::WindowList,
+            Event::Disconnected,
+        ] {
+            let before = machine.snapshot().epoch;
+            machine.publish(event);
+            let (opened, full) = machine.window_events_since(before);
+            assert!(opened.is_empty(), "{event:?}");
+            assert!(full, "{event:?} must request full scan");
+            assert!(
+                machine.window_lifecycle_since(before).is_none(),
+                "{event:?} must invalidate incremental lifecycle replay"
+            );
+            if event == Event::Disconnected {
+                machine.publish(Event::Connected);
+            }
+        }
     }
 }

@@ -788,6 +788,25 @@ fn effective_prior_front(
     }
 }
 
+/// Choose the `known_front` observation passed to `KeyFocus::suppressed_with_front`
+/// on the raw pixel click path. After a failed AX hit-test dispatch, when
+/// `restore_to` differs from `current_front`, or after `focus_without_raise`,
+/// return `None` so `protect_with_front` reads the live frontmost pid instead
+/// of treating a stale restore target as currently frontmost.
+fn pixel_suppress_known_front(
+    hit_test_attempted: bool,
+    restore_to: Option<i32>,
+    current_front: Option<i32>,
+    known_front: Option<Option<i32>>,
+    focus_without_raise: bool,
+) -> Option<Option<i32>> {
+    if hit_test_attempted || focus_without_raise || restore_to != current_front {
+        None
+    } else {
+        known_front
+    }
+}
+
 /// Return the prior foreground pid that should be restored after a raw
 /// background pixel click.
 ///
@@ -1443,6 +1462,7 @@ impl super::backend::Native {
         // content takes the routed pixel path instead (see
         // `hit_test_acts_on`).
         let mut hit_test_prior_front = None;
+        let mut hit_test_attempted = false;
         if let Some(wid) = window_id.filter(|_| {
             should_run_px_hit_test(
                 origin.is_some(),
@@ -1474,6 +1494,7 @@ impl super::backend::Native {
                         // observation wait.
                         let prior_front = action_snapshot.prior_front();
                         hit_test_prior_front = prior_front;
+                        hit_test_attempted = true;
                         let snapshot = WindowChangeDetector::snapshot_with_windows(
                             prior_front,
                             action_snapshot.on_screen_mut(),
@@ -1710,10 +1731,18 @@ impl super::backend::Native {
             (result.map(|()| clicked.get()), occlusion)
         };
         let stack = action_snapshot.on_screen().as_deref().map(stacked);
+        let suppress_known_front = pixel_suppress_known_front(
+            hit_test_attempted,
+            prior_front,
+            current_front,
+            known_front,
+            focus_without_raise,
+        );
         let result = KEY_FOCUS
-            .suppressed(
+            .suppressed_with_front(
                 (activation_policy == PixelActivationPolicy::SuppressTarget).then_some(pid),
                 prior_front,
+                suppress_known_front,
                 "click.pixel",
                 stack,
                 || spawn_blocking(deliver),
@@ -4151,6 +4180,38 @@ mod tests {
         assert_eq!(effective_prior_front(Some(42), Some(42), 42), Some(42));
         assert_eq!(effective_prior_front(None, Some(42), 42), Some(42));
         assert_eq!(effective_prior_front(Some(10), None, 42), None);
+    }
+
+    #[test]
+    fn pixel_suppress_known_front_drops_cached_front_after_hit_test_fallthrough() {
+        assert_eq!(
+            pixel_suppress_known_front(false, Some(10), Some(10), Some(Some(10)), false),
+            Some(Some(10))
+        );
+        assert_eq!(
+            pixel_suppress_known_front(false, None, None, Some(None), false),
+            Some(None)
+        );
+        // Failed AX hit-test fallthrough forces a live frontmost read even when
+        // restore_to happens to equal current_front.
+        assert_eq!(
+            pixel_suppress_known_front(true, Some(10), Some(10), Some(Some(10)), false),
+            None
+        );
+        // Distinct restore_to (target stole focus) forces a live frontmost read.
+        assert_eq!(
+            pixel_suppress_known_front(true, Some(10), Some(42), Some(Some(42)), false),
+            None
+        );
+        assert_eq!(
+            pixel_suppress_known_front(false, Some(10), Some(42), Some(Some(42)), false),
+            None
+        );
+        // Focus-without-raise mutation also clears known_front.
+        assert_eq!(
+            pixel_suppress_known_front(false, Some(10), Some(10), Some(Some(10)), true),
+            None
+        );
     }
 
     #[test]

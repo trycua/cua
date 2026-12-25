@@ -1996,34 +1996,6 @@ fn screenshot_window_bytes_sck_within(
     Ok(captured)
 }
 
-/// Work out the native pixel size and scale (exactly 1.0 or 2.0) a capture of
-/// `window` would have, without taking one.
-///
-/// `None` means "take the capture": the window is one whose capture size does
-/// not follow from its bounds with certainty, or a capture would be refused
-/// for a missing consent or Screen Recording grant. The capture then answers,
-/// with its own error where it has one. Checks run cheapest first.
-/// Whether `window` could be an attached sheet, child window, or popup whose
-/// WindowServer parent id should be checked before computing its capture size
-/// from its bounds.
-///
-/// Ordinary on-screen, layer-0 windows with a regular non-empty title have no
-/// parent window, so skipping `SLSWindowQueryWindows` avoids two synchronous
-/// WindowServer IPCs per pixel click.
-fn might_be_child_or_sheet(window: &crate::windows::WindowDescription) -> bool {
-    if window.layer != 0 || !window.is_on_screen {
-        return true;
-    }
-    let title = window.title.trim();
-    title.is_empty()
-        || title.eq_ignore_ascii_case("open")
-        || title.eq_ignore_ascii_case("save")
-        || title.eq_ignore_ascii_case("save as")
-        || title.eq_ignore_ascii_case("export")
-        || title.eq_ignore_ascii_case("print")
-        || title.eq_ignore_ascii_case("alert")
-}
-
 struct CachedWindowParent {
     pid: i32,
     windows_epoch: u64,
@@ -2032,13 +2004,23 @@ struct CachedWindowParent {
 }
 
 const WINDOW_PARENT_CACHE_TTL: Duration = Duration::from_secs(5);
+const WINDOW_PARENT_CACHE_CONNECTED_TTL: Duration = Duration::from_secs(60);
 const MAX_WINDOW_PARENT_CACHE_ENTRIES: usize = 64;
+
+fn window_parent_cache_ttl(connected: bool) -> Duration {
+    if connected {
+        WINDOW_PARENT_CACHE_CONNECTED_TTL
+    } else {
+        WINDOW_PARENT_CACHE_TTL
+    }
+}
 
 fn cached_window_parent_with(
     cache: &Mutex<HashMap<u32, CachedWindowParent>>,
     window_id: u32,
     pid: i32,
     windows_epoch: u64,
+    ttl: Duration,
     now: Instant,
     query: impl FnOnce(u32) -> Option<Option<u32>>,
 ) -> Option<Option<u32>> {
@@ -2050,7 +2032,7 @@ fn cached_window_parent_with(
                 && now
                     .checked_duration_since(entry.fetched_at)
                     .unwrap_or(Duration::ZERO)
-                    < WINDOW_PARENT_CACHE_TTL
+                    < ttl
             {
                 return Some(entry.parent);
             }
@@ -2075,25 +2057,32 @@ fn cached_window_parent_with(
     Some(result)
 }
 
+/// Look up `window`'s WindowServer parent id via the `(window_id, pid,
+/// windows_epoch)` cache without guessing from the window title, so titled
+/// AppKit/Chromium/Electron child and modal windows still get accurate
+/// parent checks (#9254).
 fn query_window_parent_cached(window: &crate::windows::WindowDescription) -> Option<Option<u32>> {
-    if !might_be_child_or_sheet(window) {
-        return Some(None);
-    }
     static CACHE: OnceLock<Mutex<HashMap<u32, CachedWindowParent>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let windows_epoch = cua_driver_core::desktop_state::desktop()
-        .snapshot()
-        .windows_epoch;
+    let snap = cua_driver_core::desktop_state::desktop().snapshot();
     cached_window_parent_with(
         cache,
         window.window_id,
         window.pid,
-        windows_epoch,
+        snap.windows_epoch,
+        window_parent_cache_ttl(snap.connected),
         Instant::now(),
         crate::input::skylight::query_window_parent,
     )
 }
 
+/// Work out the native pixel size and scale (exactly 1.0 or 2.0) a capture of
+/// `window` would have, without taking one.
+///
+/// `None` means "take the capture": the window is one whose capture size does
+/// not follow from its bounds with certainty, or a capture would be refused
+/// for a missing consent or Screen Recording grant. The capture then answers,
+/// with its own error where it has one. Checks run cheapest first.
 pub(crate) fn computed_window_size(
     window: &crate::windows::WindowDescription,
 ) -> Option<((u32, u32), f64)> {
@@ -7282,87 +7271,121 @@ mod tests {
     }
 
     #[test]
-    fn might_be_child_or_sheet_and_window_parent_cache_contract() {
-        let make =
-            |title: &str, layer: i32, is_on_screen: bool| crate::windows::WindowDescription {
-                window_id: 10,
-                pid: 50,
-                app_name: "Safari".into(),
-                title: title.into(),
-                bounds: crate::windows::WindowBounds {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 800.0,
-                    height: 600.0,
-                },
-                layer,
-                is_on_screen,
-                alpha: 1.0,
-            };
-        assert!(!might_be_child_or_sheet(&make("Start Page", 0, true)));
-        assert!(!might_be_child_or_sheet(&make(
-            "Untitled — Edited",
-            0,
-            true
-        )));
-        assert!(might_be_child_or_sheet(&make("", 0, true)));
-        assert!(might_be_child_or_sheet(&make("   ", 0, true)));
-        assert!(might_be_child_or_sheet(&make("Start Page", 3, true)));
-        assert!(might_be_child_or_sheet(&make("Start Page", 0, false)));
-        for panel in ["Open", "save", "Save As", "Export", "Print", "Alert"] {
-            assert!(might_be_child_or_sheet(&make(panel, 0, true)), "{panel}");
-        }
+    fn window_parent_cache_contract() {
+        let short_ttl = window_parent_cache_ttl(false);
+        let long_ttl = window_parent_cache_ttl(true);
+        assert_eq!(short_ttl, WINDOW_PARENT_CACHE_TTL);
+        assert_eq!(long_ttl, WINDOW_PARENT_CACHE_CONNECTED_TTL);
 
         let cache = Mutex::new(HashMap::new());
         let t0 = Instant::now();
         let queries = Cell::new(0u32);
         // Failed query (None) is not cached.
         assert_eq!(
-            cached_window_parent_with(&cache, 10, 50, 1, t0, |_| {
+            cached_window_parent_with(&cache, 10, 50, 1, short_ttl, t0, |_| {
                 queries.set(queries.get() + 1);
                 None
             }),
             None
         );
-        // Successful query is cached while (pid, windows_epoch) and TTL match.
+        // Successful query (including titled child/modal windows) is cached
+        // while (pid, windows_epoch) and TTL match.
         assert_eq!(
-            cached_window_parent_with(&cache, 10, 50, 1, t0, |_| {
+            cached_window_parent_with(&cache, 10, 50, 1, short_ttl, t0, |_| {
                 queries.set(queries.get() + 1);
                 Some(None)
             }),
             Some(None)
         );
         assert_eq!(
-            cached_window_parent_with(&cache, 10, 50, 1, t0 + Duration::from_secs(4), |_| {
-                panic!("parent cache must hit when pid, epoch, and TTL match")
-            }),
+            cached_window_parent_with(
+                &cache,
+                10,
+                50,
+                1,
+                short_ttl,
+                t0 + Duration::from_secs(4),
+                |_| { panic!("parent cache must hit when pid, epoch, and TTL match") }
+            ),
             Some(None)
         );
         // Epoch change invalidates immediately.
         assert_eq!(
-            cached_window_parent_with(&cache, 10, 50, 2, t0 + Duration::from_secs(4), |_| {
-                queries.set(queries.get() + 1);
-                Some(Some(99))
-            }),
+            cached_window_parent_with(
+                &cache,
+                10,
+                50,
+                2,
+                short_ttl,
+                t0 + Duration::from_secs(4),
+                |_| {
+                    queries.set(queries.get() + 1);
+                    Some(Some(99))
+                }
+            ),
             Some(Some(99))
         );
         // PID change invalidates immediately.
         assert_eq!(
-            cached_window_parent_with(&cache, 10, 51, 2, t0 + Duration::from_secs(4), |_| {
-                queries.set(queries.get() + 1);
-                Some(None)
-            }),
+            cached_window_parent_with(
+                &cache,
+                10,
+                51,
+                2,
+                short_ttl,
+                t0 + Duration::from_secs(4),
+                |_| {
+                    queries.set(queries.get() + 1);
+                    Some(None)
+                }
+            ),
             Some(None)
         );
-        // TTL expiry refreshes.
+        // Disconnected short TTL expiry refreshes.
         assert_eq!(
-            cached_window_parent_with(&cache, 10, 51, 2, t0 + Duration::from_secs(10), |_| {
-                queries.set(queries.get() + 1);
-                Some(None)
-            }),
+            cached_window_parent_with(
+                &cache,
+                10,
+                51,
+                2,
+                short_ttl,
+                t0 + Duration::from_secs(10),
+                |_| {
+                    queries.set(queries.get() + 1);
+                    Some(None)
+                }
+            ),
             Some(None)
         );
-        assert_eq!(queries.get(), 5);
+        // Connected TTL stays warm while windows_epoch is steady, then expires.
+        assert_eq!(
+            cached_window_parent_with(
+                &cache,
+                10,
+                51,
+                2,
+                long_ttl,
+                t0 + Duration::from_secs(40),
+                |_| { panic!("connected parent cache must stay warm while epoch is steady") }
+            ),
+            Some(None)
+        );
+        assert_eq!(
+            cached_window_parent_with(
+                &cache,
+                10,
+                51,
+                2,
+                long_ttl,
+                t0 + Duration::from_secs(75),
+                |_| {
+                    queries.set(queries.get() + 1);
+                    Some(Some(12))
+                }
+            ),
+            Some(Some(12))
+        );
+        assert_eq!(queries.get(), 6);
     }
 
     #[test]

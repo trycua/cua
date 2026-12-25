@@ -1549,24 +1549,49 @@ fn current_user_pids() -> Option<Vec<i32>> {
         ) -> libc::c_int;
     }
     let uid = unsafe { libc::geteuid() };
-    let needed = unsafe { proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0) };
-    if needed < 0 {
-        return None;
-    }
+    current_user_pids_with(|buf| {
+        let (ptr, len) = match buf {
+            Some(slice) => (
+                slice.as_mut_ptr().cast(),
+                libc::c_int::try_from(std::mem::size_of_val(slice)).ok()?,
+            ),
+            None => (std::ptr::null_mut(), 0),
+        };
+        let ret = unsafe { proc_listpids(PROC_UID_ONLY, uid, ptr, len) };
+        (ret >= 0).then_some(ret as usize)
+    })
+}
+
+fn current_user_pids_with(
+    mut query: impl FnMut(Option<&mut [i32]>) -> Option<usize>,
+) -> Option<Vec<i32>> {
     let pid_size = std::mem::size_of::<i32>();
-    if needed == 0 {
-        return Some(Vec::new());
+    let mut min_capacity = 0usize;
+    // Retry once with a larger buffer if new processes spawned between sizing
+    // and filling; fail closed (`None`) if still filled to capacity so trailing
+    // PIDs can never be silently truncated.
+    for slack in [32usize, 256usize] {
+        let needed = query(None)?;
+        if needed == 0 {
+            return Some(Vec::new());
+        }
+        let capacity = needed
+            .div_ceil(pid_size)
+            .max(min_capacity)
+            .checked_add(slack)?;
+        let cap_bytes = capacity.checked_mul(pid_size)?;
+        let _ = libc::c_int::try_from(cap_bytes).ok()?;
+        let mut pids = vec![0i32; capacity];
+        let written = query(Some(&mut pids))?;
+        if written >= cap_bytes {
+            min_capacity = capacity;
+            continue;
+        }
+        pids.truncate(written / pid_size);
+        pids.retain(|pid| *pid > 0);
+        return Some(pids);
     }
-    let capacity = (needed as usize / pid_size) + 32;
-    let mut pids = vec![0i32; capacity];
-    let buf_bytes = libc::c_int::try_from(capacity * pid_size).ok()?;
-    let written = unsafe { proc_listpids(PROC_UID_ONLY, uid, pids.as_mut_ptr().cast(), buf_bytes) };
-    if written < 0 {
-        return None;
-    }
-    pids.truncate((written as usize) / pid_size);
-    pids.retain(|pid| *pid > 0);
-    Some(pids)
+    None
 }
 
 fn any_open_save_panel_service_for_current_user() -> bool {
@@ -2926,6 +2951,56 @@ mod tests {
             snap.front_process_pid_with(|| panic!("None frontmost must be cached")),
             None
         );
+    }
+
+    #[test]
+    fn current_user_pids_retries_on_full_buffer_and_fails_closed() {
+        let pid_size = std::mem::size_of::<i32>();
+
+        // Fits on first try; filters non-positive PIDs.
+        let ok = current_user_pids_with(|buf| match buf {
+            None => Some(2 * pid_size),
+            Some(slice) => {
+                slice[0] = 0;
+                slice[1] = -3;
+                slice[2] = 42;
+                Some(3 * pid_size)
+            }
+        });
+        assert_eq!(ok, Some(vec![42]));
+
+        // Full buffer on first attempt retries with a strictly larger buffer.
+        let mut seen_caps = Vec::new();
+        let retried = current_user_pids_with(|buf| match buf {
+            None => Some(4 * pid_size),
+            Some(slice) => {
+                seen_caps.push(slice.len());
+                if seen_caps.len() == 1 {
+                    Some(std::mem::size_of_val(slice))
+                } else {
+                    slice[0] = 99;
+                    Some(pid_size)
+                }
+            }
+        });
+        assert_eq!(retried, Some(vec![99]));
+        assert_eq!(seen_caps.len(), 2);
+        assert!(seen_caps[1] > seen_caps[0]);
+
+        // Full buffer on both attempts fails closed (`None`).
+        let mut attempts = 0usize;
+        let truncated = current_user_pids_with(|buf| match buf {
+            None => Some(4 * pid_size),
+            Some(slice) => {
+                attempts += 1;
+                Some(std::mem::size_of_val(slice))
+            }
+        });
+        assert_eq!(attempts, 2);
+        assert_eq!(truncated, None);
+
+        // Query error fails closed.
+        assert_eq!(current_user_pids_with(|_| None), None);
     }
 
     #[test]

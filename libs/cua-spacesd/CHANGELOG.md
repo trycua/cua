@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.23.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.1...cua-spacesd-v0.23.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** stream niri desktops through the Wayland backend ([#9001](https://github.com/trycua/cua/issues/9001)) ([9cbe421](https://github.com/trycua/cua/commit/9cbe42171e92076ccdda1a5854a547ff3b07a7c9)), closes [#6111](https://github.com/trycua/cua/issues/6111)
+
 ## [0.23.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.0...cua-spacesd-v0.23.1) (2026-12-25)
 
 

@@ -480,7 +480,11 @@ impl LockedLedgerFile {
         self.file.set_len(0)?;
         self.file.rewind()?;
         self.file.write_all(&text)?;
-        self.file.sync_data()?;
+        // Only a claim must survive a power loss; losing its removal just makes
+        // the next driver check the flag again.
+        if !ledger.owned.is_empty() {
+            self.file.sync_data()?;
+        }
         Ok(())
     }
 }
@@ -634,10 +638,14 @@ fn read_start_ticks(pid: u32) -> Option<u64> {
 
 /// Field 22 (`starttime`) of `/proc/<pid>/stat`. The command name in field 2
 /// may contain spaces and parentheses, so fields are counted after its last
-/// closing parenthesis.
+/// closing parenthesis. `None` for a process that has exited but that its
+/// parent has not reaped (state `Z` or `X`).
 fn parse_start_ticks(stat: &str) -> Option<u64> {
-    let after_comm = &stat[stat.rfind(')')? + 1..];
-    after_comm.split_whitespace().nth(19)?.parse().ok()
+    let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
+    if matches!(fields.next()?, "Z" | "X") {
+        return None;
+    }
+    fields.nth(18)?.parse().ok()
 }
 
 fn advertise_mode_from<D: AsRef<str>>(
@@ -999,6 +1007,36 @@ mod tests {
             "4242 (a b) c)) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10";
         assert_eq!(parse_start_ticks(stat), Some(987_654));
         assert_eq!(parse_start_ticks("4242 (short) S 1"), None);
+    }
+
+    #[test]
+    fn a_killed_process_its_parent_has_not_reaped_reads_as_dead() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let process = ProcessIdentity {
+            pid: child.id(),
+            start_ticks: super::read_start_ticks(child.id()).unwrap(),
+            boot_id: super::read_boot_id().unwrap(),
+        };
+        assert!(super::HostProcesses.is_alive(&process));
+        child.kill().unwrap();
+        // WNOWAIT returns once the child is a zombie and leaves it one.
+        // SAFETY: `info` is a valid out pointer for the duration of the call.
+        let waited = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        let alive = super::HostProcesses.is_alive(&process);
+        child.wait().unwrap();
+        assert_eq!(waited, 0);
+        assert!(!alive);
     }
 
     #[test]

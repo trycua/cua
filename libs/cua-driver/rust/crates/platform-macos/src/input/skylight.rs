@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::ffi::{c_void, CStr};
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 type Psn = [u8; 8];
@@ -139,12 +139,25 @@ impl KeyFocus {
         self.window.is_some_and(|window| window.is(target))
     }
 
-    /// `target` is key with nothing left to prime. A focused window without
-    /// any focused element is a LibreOffice that has never been active: it
-    /// drops every key until the window is primed (CUA-1767).
-    fn settled_on(self, target: u32) -> bool {
-        self.routes_to(target) && self.element_window.is_some()
+    /// `target` is key with nothing left to prime.
+    ///
+    /// When `require_element_window` is true (LibreOffice/VCL, CUA-1767), a
+    /// focused window without any focused element is a never-active VCL window
+    /// that drops every key until primed. Standard native and web-view apps
+    /// (such as Safari when no form control is focused) routinely report
+    /// `element_window == None` while the window itself is already key, so they
+    /// only require `routes_to(target)`.
+    pub(crate) fn settled_on_with(self, target: u32, require_element_window: bool) -> bool {
+        self.routes_to(target) && (!require_element_window || self.element_window.is_some())
     }
+}
+
+/// Whether `toolkit` requires a focused `AXFocusedUIElement` before treating an
+/// `AXFocusedWindow` match as already settled (LibreOffice/VCL, CUA-1767).
+pub(crate) fn toolkit_requires_focused_element(
+    toolkit: Option<crate::input::pointer_toolkit::PointerReadingToolkit>,
+) -> bool {
+    toolkit == Some(crate::input::pointer_toolkit::PointerReadingToolkit::Vcl)
 }
 
 /// Make `target` the app's key window and PROVE it before any key is posted.
@@ -157,11 +170,23 @@ impl KeyFocus {
 /// field, another document) is not.
 pub fn prime_exact_window_key(
     target: u32,
+    focus: impl FnMut() -> KeyFocus,
+    key_records: impl FnMut() -> bool,
+    ax_focus: impl FnMut() -> bool,
+) -> Result<KeyPrime, String> {
+    prime_exact_window_key_with(target, false, focus, key_records, ax_focus)
+}
+
+/// Like [`prime_exact_window_key`], allowing LibreOffice/VCL callers to require
+/// a non-`None` `element_window` before treating `target` as already settled.
+pub fn prime_exact_window_key_with(
+    target: u32,
+    require_element_window: bool,
     mut focus: impl FnMut() -> KeyFocus,
     mut key_records: impl FnMut() -> bool,
     mut ax_focus: impl FnMut() -> bool,
 ) -> Result<KeyPrime, String> {
-    if focus().settled_on(target) {
+    if focus().settled_on_with(target, require_element_window) {
         return Ok(KeyPrime::AlreadyKey);
     }
     // The records go out at most twice: WindowServer delivers them
@@ -253,7 +278,9 @@ impl WindowKeyScope {
 
 impl Drop for WindowKeyScope {
     fn drop(&mut self) {
-        if self.primed == KeyPrime::AlreadyKey {
+        if self.primed == KeyPrime::AlreadyKey
+            || (self.previous.is_none() && self.order_before.is_empty())
+        {
             return;
         }
         let Some(previous) = restore_target(
@@ -286,9 +313,15 @@ fn set_app_focused_window(pid: pid_t, wid: u32) -> bool {
 
 /// The app's focus as Accessibility reports it.
 fn key_focus_of_pid(pid: pid_t) -> KeyFocus {
+    key_focus_of_pid_for(pid, true)
+}
+
+fn key_focus_of_pid_for(pid: pid_t, read_element_window: bool) -> KeyFocus {
     KeyFocus {
         window: crate::ax::bindings::focused_window_id_of_pid(pid),
-        element_window: crate::ax::bindings::focused_element_window_id_of_pid(pid),
+        element_window: read_element_window
+            .then(|| crate::ax::bindings::focused_element_window_id_of_pid(pid))
+            .flatten(),
     }
 }
 
@@ -332,9 +365,10 @@ fn defocused(current: Option<u32>, target: u32) -> Option<u32> {
 /// The make-key records are handled on the app's main thread, so the change
 /// trails the post; a never-active LibreOffice shows it last, when a focused
 /// element appears. The caller re-reads and decides.
-fn await_key_focus(pid: pid_t, target: u32, budget: Duration) {
+fn await_key_focus(pid: pid_t, target: u32, require_element_window: bool, budget: Duration) {
     desktop().confirm(Instant::now() + budget, || {
-        key_focus_of_pid(pid).settled_on(target)
+        key_focus_of_pid_for(pid, require_element_window)
+            .settled_on_with(target, require_element_window)
     });
 }
 
@@ -406,50 +440,70 @@ fn dismiss_first_run_blocker(pid: pid_t, blocker: u32) -> bool {
 /// is closed first and the confirmation retried once, rather than refusing:
 /// the app has nothing waiting on it and every later key would be refused.
 pub fn enter_exact_window_key(pid: pid_t, target_wid: u32) -> Result<WindowKeyScope, String> {
-    match enter_exact_window_key_once(pid, target_wid) {
+    enter_exact_window_key_for_toolkit(pid, target_wid, crate::input::pointer_toolkit::detect(pid))
+}
+
+/// Like [`enter_exact_window_key`], reusing an already-detected toolkit so
+/// LibreOffice/VCL retains the focused-element priming requirement while other
+/// apps skip priming when `AXFocusedWindow` already matches `target_wid`.
+pub(crate) fn enter_exact_window_key_for_toolkit(
+    pid: pid_t,
+    target_wid: u32,
+    toolkit: Option<crate::input::pointer_toolkit::PointerReadingToolkit>,
+) -> Result<WindowKeyScope, String> {
+    let require_element_window = toolkit_requires_focused_element(toolkit);
+    match enter_exact_window_key_once(pid, target_wid, require_element_window) {
         Err(_)
             if first_run_blocker(pid, target_wid)
                 .is_some_and(|b| dismiss_first_run_blocker(pid, b)) =>
         {
-            enter_exact_window_key_once(pid, target_wid)
+            enter_exact_window_key_once(pid, target_wid, require_element_window)
         }
         other => other,
     }
 }
 
-fn enter_exact_window_key_once(pid: pid_t, target_wid: u32) -> Result<WindowKeyScope, String> {
-    let before = key_focus_of_pid(pid);
+#[allow(clippy::too_many_arguments)]
+fn enter_exact_window_key_with(
+    pid: pid_t,
+    target_wid: u32,
+    require_element_window: bool,
+    mut read_focus: impl FnMut() -> KeyFocus,
+    read_order: impl FnOnce() -> Vec<u32>,
+    mut post_records_for: impl FnMut(Option<u32>) -> bool,
+    ax_focus: impl FnMut() -> bool,
+    describe_blocker: impl FnOnce(u32) -> String,
+) -> Result<WindowKeyScope, String> {
+    let before = read_focus();
     let previous = before.window.map(|window| window.own);
-    let order_before = app_window_order(pid);
-    let primed = prime_exact_window_key(
+    // Check whether the target window is already settled BEFORE querying
+    // `app_window_order` (`CGWindowListCopyWindowInfo`), so already-key windows
+    // perform zero WindowServer IPCs on entry and drop.
+    if before.settled_on_with(target_wid, require_element_window) {
+        return Ok(WindowKeyScope {
+            pid,
+            target: target_wid,
+            previous,
+            order_before: Vec::new(),
+            primed: KeyPrime::AlreadyKey,
+            activation: None,
+        });
+    }
+    let order_before = read_order();
+    let mut initial = Some(before);
+    let primed = prime_exact_window_key_with(
         target_wid,
-        || key_focus_of_pid(pid),
-        || {
-            let ok = post_window_key_records(pid, previous, target_wid);
-            if ok {
-                await_key_focus(pid, target_wid, Duration::from_millis(400));
-            }
-            ok
-        },
-        || {
-            let ok = set_app_focused_window(pid, target_wid);
-            if ok {
-                await_key_focus(pid, target_wid, Duration::from_millis(200));
-            }
-            ok
-        },
+        require_element_window,
+        || initial.take().unwrap_or_else(&mut read_focus),
+        || post_records_for(previous),
+        ax_focus,
     )
     .map_err(|message| {
-        let blocker = key_focus_of_pid(pid)
+        let blocker = read_focus()
             .window
             .map(|window| window.own)
             .filter(|own| *own != target_wid)
-            .map(|own| {
-                let title = crate::windows::describe_window(own)
-                    .map(|info| info.title)
-                    .unwrap_or_default();
-                (own, title)
-            });
+            .map(|own| (own, describe_blocker(own)));
         with_blocker_hint(message, blocker.as_ref().map(|(id, t)| (*id, t.as_str())))
     })?;
     Ok(WindowKeyScope {
@@ -460,6 +514,49 @@ fn enter_exact_window_key_once(pid: pid_t, target_wid: u32) -> Result<WindowKeyS
         primed,
         activation: None,
     })
+}
+
+fn enter_exact_window_key_once(
+    pid: pid_t,
+    target_wid: u32,
+    require_element_window: bool,
+) -> Result<WindowKeyScope, String> {
+    enter_exact_window_key_with(
+        pid,
+        target_wid,
+        require_element_window,
+        || key_focus_of_pid_for(pid, require_element_window),
+        || app_window_order(pid),
+        |previous| {
+            let ok = post_window_key_records(pid, previous, target_wid);
+            if ok {
+                await_key_focus(
+                    pid,
+                    target_wid,
+                    require_element_window,
+                    Duration::from_millis(400),
+                );
+            }
+            ok
+        },
+        || {
+            let ok = set_app_focused_window(pid, target_wid);
+            if ok {
+                await_key_focus(
+                    pid,
+                    target_wid,
+                    require_element_window,
+                    Duration::from_millis(200),
+                );
+            }
+            ok
+        },
+        |own| {
+            crate::windows::describe_window(own)
+                .map(|info| info.title)
+                .unwrap_or_default()
+        },
+    )
 }
 
 // ── WindowServer connection health (CUA-1777) ───────────────────────────────
@@ -635,10 +732,140 @@ fn nonzero_space_id(space_id: Option<u64>) -> Option<u64> {
     space_id.filter(|id| *id != 0)
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct ManagedDisplaySpaces {
     space_to_display_current_space: HashMap<u64, u64>,
     display_current_space: HashMap<String, u64>,
+    /// True when at least one managed display was parsed and every display has
+    /// exactly one Space (matching its active Space).
+    all_displays_single_space: bool,
+}
+
+impl ManagedDisplaySpaces {
+    fn sole_space_id(&self) -> Option<u64> {
+        (self.all_displays_single_space && self.display_current_space.len() == 1)
+            .then(|| self.display_current_space.values().next().copied())
+            .flatten()
+    }
+}
+
+/// Safety TTL for cached managed-display Space metadata in case a process does
+/// not receive `NSWorkspaceActiveSpaceDidChangeNotification` or a Space is
+/// added without switching to it.
+const MANAGED_SPACE_CACHE_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+struct CachedManagedSpaces {
+    fetched_at: Instant,
+    current_space_id: Option<u64>,
+    managed: Arc<ManagedDisplaySpaces>,
+}
+
+struct ManagedSpaceCache {
+    generation: u64,
+    entry: Option<CachedManagedSpaces>,
+}
+
+impl ManagedSpaceCache {
+    const fn new() -> Self {
+        Self {
+            generation: 0,
+            entry: None,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entry = None;
+    }
+}
+
+fn managed_space_cache() -> &'static Mutex<ManagedSpaceCache> {
+    static CACHE: Mutex<ManagedSpaceCache> = Mutex::new(ManagedSpaceCache::new());
+    &CACHE
+}
+
+fn lock_managed_space_cache(
+    cache: &Mutex<ManagedSpaceCache>,
+) -> std::sync::MutexGuard<'_, ManagedSpaceCache> {
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Invalidate the cached managed-display Space map immediately (called on
+/// `NSWorkspaceActiveSpaceDidChangeNotification`, display reconfiguration, and
+/// session activation).
+pub(crate) fn invalidate_space_cache() {
+    lock_managed_space_cache(managed_space_cache()).invalidate();
+}
+
+fn ensure_active_space_observer() {
+    if !crate::session::has_graphic_access() {
+        return;
+    }
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        use objc2_app_kit::{NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification};
+        use objc2_foundation::{NSNotification, NSOperationQueue};
+        use std::ptr::NonNull;
+
+        let queue = unsafe { NSOperationQueue::new() };
+        unsafe { queue.setMaxConcurrentOperationCount(1) };
+        let block = block2::RcBlock::new(|_note: NonNull<NSNotification>| {
+            invalidate_space_cache();
+        });
+        std::mem::forget(unsafe {
+            NSWorkspace::sharedWorkspace()
+                .notificationCenter()
+                .addObserverForName_object_queue_usingBlock(
+                    Some(NSWorkspaceActiveSpaceDidChangeNotification),
+                    None,
+                    Some(&queue),
+                    &block,
+                )
+        });
+    });
+}
+
+fn managed_spaces_snapshot_with<N, F>(
+    cache: &Mutex<ManagedSpaceCache>,
+    ttl: Duration,
+    now: N,
+    fetch: F,
+) -> (Option<u64>, Arc<ManagedDisplaySpaces>)
+where
+    N: Fn() -> Instant,
+    F: FnOnce() -> (Option<u64>, ManagedDisplaySpaces),
+{
+    let generation = {
+        let guard = lock_managed_space_cache(cache);
+        let current = now();
+        if let Some(entry) = guard.entry.as_ref() {
+            let age = current
+                .checked_duration_since(entry.fetched_at)
+                .unwrap_or(Duration::ZERO);
+            if age < ttl {
+                return (entry.current_space_id, Arc::clone(&entry.managed));
+            }
+        }
+        guard.generation
+    };
+    let (current_space_id, managed) = fetch();
+    let cacheable = !managed.display_current_space.is_empty();
+    let managed = Arc::new(managed);
+    if cacheable {
+        let fetched_at = now();
+        let mut guard = lock_managed_space_cache(cache);
+        if guard.generation == generation {
+            guard.entry = Some(CachedManagedSpaces {
+                fetched_at,
+                current_space_id,
+                managed: Arc::clone(&managed),
+            });
+        }
+    }
+    (current_space_id, managed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -709,7 +936,10 @@ fn parse_managed_display_spaces(
     let id64_ref = id64_key.as_concrete_TypeRef() as *const c_void;
     let managed_space_id_ref = managed_space_id_key.as_concrete_TypeRef() as *const c_void;
 
-    let mut parsed = ManagedDisplaySpaces::default();
+    let mut parsed = ManagedDisplaySpaces {
+        all_displays_single_space: true,
+        ..ManagedDisplaySpaces::default()
+    };
     for entry in displays.iter() {
         let entry = *entry;
         if entry.is_null() || unsafe { CFGetTypeID(entry) } != dict_type {
@@ -749,6 +979,9 @@ fn parse_managed_display_spaces(
             return None;
         }
         let spaces: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_get_rule(spaces_ptr as _) };
+        if spaces.len() != 1 {
+            parsed.all_displays_single_space = false;
+        }
         for space_entry in spaces.iter() {
             let space_entry = *space_entry;
             if space_entry.is_null() || unsafe { CFGetTypeID(space_entry) } != dict_type {
@@ -758,6 +991,9 @@ fn parse_managed_display_spaces(
                 unsafe { CFDictionary::wrap_under_get_rule(space_entry as _) };
             let space_id =
                 parse_space_dict_id(&space_dict, id64_ref, managed_space_id_ref, number_type)?;
+            if space_id != current_space {
+                parsed.all_displays_single_space = false;
+            }
             if parsed
                 .space_to_display_current_space
                 .insert(space_id, current_space)
@@ -766,6 +1002,9 @@ fn parse_managed_display_spaces(
                 return None;
             }
         }
+    }
+    if parsed.display_current_space.is_empty() {
+        parsed.all_displays_single_space = false;
     }
 
     Some(parsed)
@@ -786,19 +1025,19 @@ fn load_managed_display_spaces(connection_id: u32) -> ManagedDisplaySpaces {
 }
 
 /// A consistent WindowServer connection and active-Space snapshot for one
-/// enumeration. Never stored across calls so Space switches, display hot-plugs,
-/// and Mission Control transitions are always read live.
+/// enumeration, backed by an event-invalidated managed-display Space cache
+/// (cleared immediately on `NSWorkspaceActiveSpaceDidChangeNotification`,
+/// display reconfiguration, and session activation, with a short safety TTL).
 ///
 /// Space membership is queried one window at a time because
 /// `SLSCopySpacesForWindows` returns the set union for its input window list,
-/// not a positionally aligned result. Managed display → Space mappings are read
-/// once per enumeration via `SLSCopyManagedDisplaySpaces`, avoiding two extra
-/// per-window SkyLight calls for windows confined to a single display.
+/// not a positionally aligned result. When every managed display has exactly
+/// one Space, on-screen windows are unambiguously on the active Space without
+/// calling `SLSCopySpacesForWindows`.
 pub(crate) struct SpaceQuery {
     connection_id: u32,
     current_space_id: Option<u64>,
-    space_to_display_current_space: HashMap<u64, u64>,
-    snapshot_display_current_space: HashMap<String, u64>,
+    managed: Arc<ManagedDisplaySpaces>,
     /// Per-enumeration fallback cache for `SLSManagedDisplayGetCurrentSpace`,
     /// keyed by display identifier.
     live_display_current_space: RefCell<HashMap<String, Option<u64>>>,
@@ -807,14 +1046,22 @@ pub(crate) struct SpaceQuery {
 impl SpaceQuery {
     pub(crate) fn new() -> Option<Self> {
         let connection_id = main_connection_id()?;
-        let managed = load_managed_display_spaces(connection_id);
+        ensure_active_space_observer();
+        let (current_space_id, managed) = managed_spaces_snapshot_with(
+            managed_space_cache(),
+            MANAGED_SPACE_CACHE_TTL,
+            Instant::now,
+            || {
+                let managed = load_managed_display_spaces(connection_id);
+                let current_space_id =
+                    nonzero_space_id(active_space_fn().map(|f| unsafe { f(connection_id) }));
+                (current_space_id, managed)
+            },
+        );
         Some(Self {
             connection_id,
-            current_space_id: nonzero_space_id(
-                active_space_fn().map(|f| unsafe { f(connection_id) }),
-            ),
-            space_to_display_current_space: managed.space_to_display_current_space,
-            snapshot_display_current_space: managed.display_current_space,
+            current_space_id,
+            managed,
             live_display_current_space: RefCell::new(HashMap::new()),
         })
     }
@@ -824,14 +1071,25 @@ impl SpaceQuery {
         Self {
             connection_id: 0,
             current_space_id: None,
-            space_to_display_current_space: managed.space_to_display_current_space,
-            snapshot_display_current_space: managed.display_current_space,
+            managed: Arc::new(managed),
             live_display_current_space: RefCell::new(HashMap::new()),
         }
     }
 
     pub(crate) fn current_space_id(&self) -> Option<u64> {
         self.current_space_id
+    }
+
+    /// True when every managed display has exactly one Space and it matches
+    /// that display's active Space.
+    pub(crate) fn all_displays_single_space(&self) -> bool {
+        self.managed.all_displays_single_space
+    }
+
+    /// The unique Space identifier when there is exactly one managed display
+    /// with exactly one Space.
+    pub(crate) fn sole_space_id(&self) -> Option<u64> {
+        self.managed.sole_space_id()
     }
 
     /// Return every Space containing `window_id`.
@@ -879,7 +1137,8 @@ impl SpaceQuery {
         let mut resolved: Option<u64> = None;
         let mut multi_display = false;
         for &space_id in space_ids {
-            let Some(&current_space) = self.space_to_display_current_space.get(&space_id) else {
+            let Some(&current_space) = self.managed.space_to_display_current_space.get(&space_id)
+            else {
                 return SpaceLookup::Unmapped;
             };
             match resolved {
@@ -910,7 +1169,7 @@ impl SpaceQuery {
             return cached;
         }
         if lookup == SpaceLookup::MultiDisplay {
-            if let Some(&snapshot_space) = self.snapshot_display_current_space.get(&display_id) {
+            if let Some(&snapshot_space) = self.managed.display_current_space.get(&display_id) {
                 return Some(snapshot_space);
             }
         }
@@ -2171,6 +2430,7 @@ mod tests {
                 ("UUID-A".to_owned(), 1),
                 ("UUID-B".to_owned(), 3),
             ]),
+            all_displays_single_space: false,
         };
         let query = SpaceQuery::from_managed_for_test(managed);
 
@@ -2384,14 +2644,15 @@ mod key_prime_tests {
         assert_eq!(r, Ok(KeyPrime::AlreadyKey));
     }
 
-    /// LibreOffice that was never active: AX names the window but no element
-    /// has focus, and keys are dropped. It must be primed, not trusted.
+    /// LibreOffice (VCL) that was never active: AX names the window but no
+    /// element has focus, and keys are dropped. It must be primed, not trusted.
     #[test]
     fn focused_window_without_focused_element_is_primed() {
         let focus = Cell::new(at(Some(7), None));
         let records = Cell::new(0);
-        let r = prime_exact_window_key(
+        let r = super::prime_exact_window_key_with(
             7,
+            true,
             || focus.get(),
             || {
                 records.set(records.get() + 1);
@@ -2402,6 +2663,194 @@ mod key_prime_tests {
         );
         assert_eq!(r, Ok(KeyPrime::KeyRecords));
         assert_eq!(records.get(), 1);
+    }
+
+    /// Standard apps (e.g. Safari with no focused form control) report
+    /// `AXFocusedWindow == target` and `element_window == None`. They must be
+    /// accepted as `AlreadyKey` without posting key-window records or spinning.
+    #[test]
+    fn standard_app_without_focused_element_is_already_key() {
+        assert!(!super::toolkit_requires_focused_element(None));
+        assert!(!super::toolkit_requires_focused_element(Some(
+            crate::input::pointer_toolkit::PointerReadingToolkit::Tk
+        )));
+        assert!(!super::toolkit_requires_focused_element(Some(
+            crate::input::pointer_toolkit::PointerReadingToolkit::GdkQuartz
+        )));
+        assert!(super::toolkit_requires_focused_element(Some(
+            crate::input::pointer_toolkit::PointerReadingToolkit::Vcl
+        )));
+
+        let r = prime_exact_window_key(
+            7,
+            || at(Some(7), None),
+            || panic!("must not post key records for non-VCL app"),
+            || panic!("must not write AXFocusedWindow for non-VCL app"),
+        );
+        assert_eq!(r, Ok(KeyPrime::AlreadyKey));
+    }
+
+    /// `enter_exact_window_key_with` must check `settled_on_with` before reading
+    /// `app_window_order` (`CGWindowListCopyWindowInfo`), and only require
+    /// `element_window` for VCL.
+    #[test]
+    fn enter_exact_window_key_checks_settled_before_window_order() {
+        let order_reads = Cell::new(0);
+        let scope = super::enter_exact_window_key_with(
+            42,
+            7,
+            false,
+            || at(Some(7), None),
+            || {
+                order_reads.set(order_reads.get() + 1);
+                vec![7]
+            },
+            |_| panic!("must not post key records when already settled"),
+            || panic!("must not set AXFocusedWindow when already settled"),
+            |_| panic!("must not describe blocker"),
+        )
+        .expect("already settled");
+        assert!(!scope.posted_records());
+        assert_eq!(
+            order_reads.get(),
+            0,
+            "must skip app_window_order when settled"
+        );
+        drop(scope);
+
+        // LibreOffice/VCL (require_element_window = true) must still prime and read order.
+        let focus = Cell::new(at(Some(7), None));
+        let vcl_orders = Cell::new(0);
+        let vcl_posts = Cell::new(0);
+        let scope = super::enter_exact_window_key_with(
+            42,
+            7,
+            true,
+            || focus.get(),
+            || {
+                vcl_orders.set(vcl_orders.get() + 1);
+                vec![7]
+            },
+            |_| {
+                vcl_posts.set(vcl_posts.get() + 1);
+                focus.set(at(Some(7), Some(7)));
+                true
+            },
+            || panic!("ax"),
+            |_| String::new(),
+        )
+        .expect("vcl primed");
+        assert!(scope.posted_records());
+        assert_eq!(vcl_orders.get(), 1);
+        assert_eq!(vcl_posts.get(), 1);
+        scope.keep();
+    }
+
+    #[test]
+    fn managed_space_cache_hits_invalidates_expires_and_tracks_single_space() {
+        use super::{managed_spaces_snapshot_with, ManagedDisplaySpaces, ManagedSpaceCache};
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        let single = ManagedDisplaySpaces {
+            space_to_display_current_space: HashMap::from([(1, 1)]),
+            display_current_space: HashMap::from([("A".to_owned(), 1)]),
+            all_displays_single_space: true,
+        };
+        assert_eq!(single.sole_space_id(), Some(1));
+
+        let dual_single = ManagedDisplaySpaces {
+            space_to_display_current_space: HashMap::from([(1, 1), (2, 2)]),
+            display_current_space: HashMap::from([("A".to_owned(), 1), ("B".to_owned(), 2)]),
+            all_displays_single_space: true,
+        };
+        assert_eq!(dual_single.sole_space_id(), None);
+        assert!(dual_single.all_displays_single_space);
+
+        let multi = ManagedDisplaySpaces {
+            space_to_display_current_space: HashMap::from([(1, 1), (2, 1)]),
+            display_current_space: HashMap::from([("A".to_owned(), 1)]),
+            all_displays_single_space: false,
+        };
+        assert_eq!(multi.sole_space_id(), None);
+
+        let cache = Mutex::new(ManagedSpaceCache::new());
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let fetches = Cell::new(0u32);
+        let ttl = Duration::from_secs(5);
+
+        // Empty (failed) parses are not cached.
+        let _ = managed_spaces_snapshot_with(
+            &cache,
+            ttl,
+            || clock.get(),
+            || {
+                fetches.set(fetches.get() + 1);
+                (None, ManagedDisplaySpaces::default())
+            },
+        );
+        let (sid, m) = managed_spaces_snapshot_with(
+            &cache,
+            ttl,
+            || clock.get(),
+            || {
+                fetches.set(fetches.get() + 1);
+                (Some(1), single.clone())
+            },
+        );
+        assert_eq!(sid, Some(1));
+        assert!(m.all_displays_single_space);
+        assert_eq!(fetches.get(), 2);
+
+        // Hit within TTL.
+        clock.set(t0 + Duration::from_secs(4));
+        let (sid2, _) = managed_spaces_snapshot_with(
+            &cache,
+            ttl,
+            || clock.get(),
+            || panic!("space cache must hit within TTL"),
+        );
+        assert_eq!(sid2, Some(1));
+
+        // Explicit invalidation forces refetch and blocks stale concurrent writer.
+        cache.lock().unwrap().invalidate();
+        let _ = managed_spaces_snapshot_with(
+            &cache,
+            ttl,
+            || clock.get(),
+            || {
+                fetches.set(fetches.get() + 1);
+                cache.lock().unwrap().invalidate();
+                (Some(99), single.clone())
+            },
+        );
+        let (sid3, _) = managed_spaces_snapshot_with(
+            &cache,
+            ttl,
+            || clock.get(),
+            || {
+                fetches.set(fetches.get() + 1);
+                (Some(2), multi.clone())
+            },
+        );
+        assert_eq!(sid3, Some(2));
+        assert_eq!(fetches.get(), 4);
+
+        // TTL expiry refreshes.
+        clock.set(clock.get() + ttl);
+        let (sid4, _) = managed_spaces_snapshot_with(
+            &cache,
+            ttl,
+            || clock.get(),
+            || {
+                fetches.set(fetches.get() + 1);
+                (Some(1), single.clone())
+            },
+        );
+        assert_eq!(sid4, Some(1));
+        assert_eq!(fetches.get(), 5);
     }
 
     #[test]

@@ -1948,7 +1948,7 @@ impl super::backend::Native {
         let observed_screen_locked = if !matches!(degradation, Degradation::None) {
             let budget =
                 remaining_until(post_capture_deadline).unwrap_or(std::time::Duration::ZERO);
-            Some(run_bounded(budget, crate::session::screen_locked).await)
+            Some(run_bounded(budget, crate::session::screen_locked_fresh).await)
         } else {
             None
         };

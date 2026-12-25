@@ -227,16 +227,34 @@ impl KeyFocus {
     /// exactly as it would without one. `stack` is the window order the caller
     /// has just read, if it has.
     pub fn protect(self, target: i32, stack: Option<&WindowStack>) -> Option<OrderWatch> {
+        self.protect_with_front(target, None, stack)
+    }
+
+    /// Like [`Self::protect`], reusing `known_front` when the caller already
+    /// read the frontmost process during the same action (`Some(front)`), and
+    /// skipping the key-holder query when `target` is already frontmost.
+    pub fn protect_with_front(
+        self,
+        target: i32,
+        known_front: Option<Option<i32>>,
+        stack: Option<&WindowStack>,
+    ) -> Option<OrderWatch> {
         if DesktopMode::foreground() || !self.native.available() {
+            return None;
+        }
+        let front = match known_front {
+            Some(known) => known?,
+            None => self.native.frontmost()?,
+        };
+        if front == target || front == std::process::id() as i32 {
             return None;
         }
         // Listen to the process that holds key focus now. That is the one the
         // window server tells when a menu steals it, and it may be a panel of
         // another app than the one in front. Guard only when it is the app in
         // front: a launcher-style panel would otherwise see the id lookup.
-        let front = self.native.frontmost()?;
         let holder = self.native.key_holder().unwrap_or(front);
-        if holder != front || front == target || front == std::process::id() as i32 {
+        if holder != front {
             return None;
         }
         self.with_keys(|keys| keys.front = Some(front));
@@ -440,13 +458,28 @@ impl KeyFocus {
         origin: &'static str,
         stack: Option<&WindowStack>,
     ) -> FocusGuard {
-        if DesktopMode::foreground() || prior == Some(target) {
+        self.guard_with_front(target, prior, prior.map(Some), origin, stack)
+    }
+
+    /// Like [`Self::guard`], distinguishing the `restore_to` pid passed to
+    /// activation suppression from the caller's live `known_front` observation
+    /// passed to [`Self::protect_with_front`] (`None` reads live frontmost).
+    pub fn guard_with_front(
+        self,
+        target: i32,
+        restore_to: Option<i32>,
+        known_front: Option<Option<i32>>,
+        origin: &'static str,
+        stack: Option<&WindowStack>,
+    ) -> FocusGuard {
+        if DesktopMode::foreground() || restore_to == Some(target) {
             return FocusGuard::default();
         }
         let undo = UndoWatch::arm_on(|| self.desktop());
         FocusGuard {
-            lease: prior.and_then(|prior| self.suppress(Some(target), None, prior, origin, undo)),
-            _key_focus: self.protect(target, stack),
+            lease: restore_to
+                .and_then(|prior| self.suppress(Some(target), None, prior, origin, undo)),
+            _key_focus: self.protect_with_front(target, known_front, stack),
         }
     }
 
@@ -464,12 +497,31 @@ impl KeyFocus {
         F: FnOnce() -> Fut,
         Fut: Future<Output = R>,
     {
-        let guard = match target.filter(|_| !DesktopMode::foreground() && prior != target) {
-            Some(target) => {
-                spawn_blocking(move || self.guard(target, prior, origin, stack.as_ref()))
-                    .await
-                    .unwrap_or_default()
-            }
+        self.suppressed_with_front(target, prior, prior.map(Some), origin, stack, action)
+            .await
+    }
+
+    /// Like [`Self::suppressed`], distinguishing `restore_to` from the caller's
+    /// live `known_front` observation (`None` reads live frontmost).
+    pub async fn suppressed_with_front<F, Fut, R>(
+        self,
+        target: Option<i32>,
+        restore_to: Option<i32>,
+        known_front: Option<Option<i32>>,
+        origin: &'static str,
+        stack: Option<WindowStack>,
+        action: F,
+    ) -> R
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = R>,
+    {
+        let guard = match target.filter(|_| !DesktopMode::foreground() && restore_to != target) {
+            Some(target) => spawn_blocking(move || {
+                self.guard_with_front(target, restore_to, known_front, origin, stack.as_ref())
+            })
+            .await
+            .unwrap_or_default(),
             None => FocusGuard::default(),
         };
         let result = action().await;
@@ -516,6 +568,8 @@ pub(super) mod tests {
         thefts: Vec<i32>,
         next_theft: i32,
         pub(in crate::desktop_state) calls: Vec<String>,
+        frontmost_calls: usize,
+        key_holder_calls: usize,
     }
 
     impl Desk {
@@ -567,6 +621,8 @@ pub(super) mod tests {
                 thefts: Vec::new(),
                 next_theft: 40,
                 calls: Vec::new(),
+                frontmost_calls: 0,
+                key_holder_calls: 0,
             }),
         }));
         let guard = KeyFocus {
@@ -588,13 +644,17 @@ pub(super) mod tests {
             true
         }
         fn frontmost(&self) -> Option<i32> {
-            self.desk().front
+            let mut desk = self.desk();
+            desk.frontmost_calls += 1;
+            desk.front
         }
         fn front_process(&self) -> Option<i32> {
             self.desk().front
         }
         fn key_holder(&self) -> Option<i32> {
-            self.desk().key
+            let mut desk = self.desk();
+            desk.key_holder_calls += 1;
+            desk.key
         }
         fn key_window(&self, pid: i32) -> Option<u32> {
             let desk = self.desk();
@@ -800,6 +860,53 @@ pub(super) mod tests {
             guard.protect(TARGET, None).is_none(),
             "a panel holds key focus"
         );
+    }
+
+    #[test]
+    fn protect_with_front_reuses_known_front_and_skips_key_holder_when_target_frontmost() {
+        let (fake, guard) = desk();
+        // When target is already frontmost, neither frontmost() nor key_holder() runs.
+        assert!(guard
+            .protect_with_front(TARGET, Some(Some(TARGET)), None)
+            .is_none());
+        assert_eq!(fake.desk().frontmost_calls, 0);
+        assert_eq!(fake.desk().key_holder_calls, 0);
+
+        // When known_front is Some(None), frontmost() is not re-read.
+        assert!(guard.protect_with_front(TARGET, Some(None), None).is_none());
+        assert_eq!(fake.desk().frontmost_calls, 0);
+
+        // When another app is known frontmost, frontmost() is skipped and key_holder() runs once.
+        let watch = guard
+            .protect_with_front(TARGET, Some(Some(USER)), None)
+            .expect("guarded");
+        assert_eq!(fake.desk().frontmost_calls, 0);
+        assert_eq!(fake.desk().key_holder_calls, 1);
+        drop(watch);
+    }
+
+    #[test]
+    fn guard_with_front_separates_restore_to_from_live_frontmost() {
+        let (fake, guard) = desk();
+        // Simulate a failed AX hit-test where TARGET is now frontmost while the
+        // suppression lease must still restore USER.
+        {
+            let mut d = fake.desk();
+            d.front = Some(TARGET);
+            d.key = Some(USER);
+        }
+        let lease = guard.guard_with_front(TARGET, Some(USER), None, "test.fallthrough", None);
+        assert_eq!(fake.desk().frontmost_calls, 1);
+        assert_eq!(
+            fake.desk().key_holder_calls,
+            0,
+            "live frontmost is TARGET so key_holder must not be queried for stale USER"
+        );
+        assert!(lease._key_focus.is_none());
+        // Suppression lease still restores USER when TARGET activates.
+        guard.activated(TARGET);
+        assert_eq!(fake.called(&format!("activate {USER} false")), 1);
+        drop(lease);
     }
 
     #[test]

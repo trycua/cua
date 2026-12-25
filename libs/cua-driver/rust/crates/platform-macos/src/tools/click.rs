@@ -760,7 +760,13 @@ fn pixel_activation_policy(
 ) -> PixelActivationPolicy {
     if effective_foreground {
         PixelActivationPolicy::ForegroundAssist
-    } else if button == "left" && has_window && route == PixelClickRoute::BackgroundPid {
+    } else if button == "left"
+        && has_window
+        && matches!(
+            route,
+            PixelClickRoute::BackgroundPid | PixelClickRoute::BackgroundChromium
+        )
+    {
         PixelActivationPolicy::AllowTargetWithoutRaise
     } else {
         PixelActivationPolicy::SuppressTarget
@@ -779,6 +785,25 @@ fn effective_prior_front(
     match preserved_prior {
         Some(prior) if prior != target_pid && current_front == Some(target_pid) => Some(prior),
         _ => current_front,
+    }
+}
+
+/// Choose the `known_front` observation passed to `KeyFocus::suppressed_with_front`
+/// on the raw pixel click path. After a failed AX hit-test dispatch, when
+/// `restore_to` differs from `current_front`, or after `focus_without_raise`,
+/// return `None` so `protect_with_front` reads the live frontmost pid instead
+/// of treating a stale restore target as currently frontmost.
+fn pixel_suppress_known_front(
+    hit_test_attempted: bool,
+    restore_to: Option<i32>,
+    current_front: Option<i32>,
+    known_front: Option<Option<i32>>,
+    focus_without_raise: bool,
+) -> Option<Option<i32>> {
+    if hit_test_attempted || focus_without_raise || restore_to != current_front {
+        None
+    } else {
+        known_front
     }
 }
 
@@ -819,8 +844,29 @@ impl BackgroundPixelFocus {
     /// ordering, so the agent cursor is pinned above the window again.
     pub(super) async fn enter_with_windows(
         undo: cua_driver_core::desktop_state::UndoWatch,
+        target: (i32, u32),
+        prior_front: Option<i32>,
+        cursor_key: &str,
+        on_screen: crate::windows::OnScreenWindows,
+    ) -> Result<Self, ToolResult> {
+        Self::enter_with_front(
+            undo,
+            target,
+            prior_front,
+            None,
+            false,
+            cursor_key,
+            on_screen,
+        )
+        .await
+    }
+
+    pub(super) async fn enter_with_front(
+        undo: cua_driver_core::desktop_state::UndoWatch,
         (pid, wid): (i32, u32),
         prior_front: Option<i32>,
+        known_front: Option<Option<i32>>,
+        target_owner_verified: bool,
         cursor_key: &str,
         on_screen: crate::windows::OnScreenWindows,
     ) -> Result<Self, ToolResult> {
@@ -832,7 +878,12 @@ impl BackgroundPixelFocus {
             prior_key_wid: prior_front.filter(|prior| *prior != pid).and_then(|prior| {
                 crate::input::skylight::key_window_of_pid_with_windows(prior, on_screen.as_deref())
             }),
-            without_raise: crate::input::mouse::prepare_background_pixel_click(pid, wid),
+            without_raise: crate::input::mouse::prepare_background_pixel_click_with(
+                pid,
+                wid,
+                known_front,
+                target_owner_verified,
+            ),
         })
         .await
         .map_err(|error| {
@@ -869,18 +920,24 @@ impl BackgroundPixelFocus {
             return;
         };
         std::thread::sleep(std::time::Duration::from_millis(50));
-        let reactivated =
-            background_pixel_restore_pid(self.prior_front, self.pid, apps::frontmost_pid())
-                .is_some()
-                && self
-                    .undo
-                    .may_undo(crate::hid_activity::user_switched_recently);
-        if reactivated {
+        let observed_front = apps::frontmost_pid();
+        let reactivated = background_pixel_restore_pid(self.prior_front, self.pid, observed_front)
+            .is_some()
+            && self
+                .undo
+                .may_undo(crate::hid_activity::user_switched_recently);
+        let user_is_front = if reactivated {
             let _ = apps::reactivate_app(user);
             let ms = std::time::Duration::from_millis;
             poll_until(ms(300), ms(15), || {
                 (apps::frontmost_pid() == Some(user)).then_some(())
-            });
+            })
+            .is_some()
+        } else {
+            observed_front == Some(user)
+        };
+        if !user_is_front || (!reactivated && !self.without_raise) {
+            return;
         }
         // The prologue leaves the user's window key, but the input can still
         // make the target self-activate, and re-activating the prior app does
@@ -890,9 +947,7 @@ impl BackgroundPixelFocus {
         // their app (AppKit sends it didBecomeActive), which Bench v2 counted
         // as a disturbance after every background pixel click.
         let key_focus = crate::input::skylight::key_focus_pid();
-        if user_focus_needs_restore(reactivated, self.without_raise, key_focus, user)
-            && apps::frontmost_pid() == Some(user)
-        {
+        if user_focus_needs_restore(reactivated, self.without_raise, key_focus, user) {
             crate::input::skylight::restore_focus_after_without_raise(
                 user,
                 self.prior_key_wid,
@@ -1120,6 +1175,7 @@ impl super::backend::Native {
                         cursor_key,
                         prompt,
                         element: Some(origin),
+                        snapshot: crate::windows::ActionWindowSnapshot::default(),
                     };
                     self.dispatch_pixel_click(click, fast_path).await
                 }
@@ -1184,13 +1240,18 @@ impl super::backend::Native {
                 cy *= ratio;
             }
 
+            // One request-scoped WindowServer snapshot shared across framing,
+            // exact-target gating, popup occlusion, focus guard, and detection.
+            let mut action_snapshot = crate::windows::ActionWindowSnapshot::default();
             // One exact-owner lookup and one set of dimensions for admission
             // and translation. Neither step can independently recapture.
             let mut aim = if let Some(wid) = window_id {
-                let frame = match super::px_frame::resolve_or_refuse(pid, wid).await {
-                    Ok(frame) => frame,
-                    Err(refusal) => return refusal,
-                };
+                let (frame, description) =
+                    match super::px_frame::resolve_or_refuse_with_info(pid, wid).await {
+                        Ok(resolved) => resolved,
+                        Err(refusal) => return refusal,
+                    };
+                action_snapshot.seed_window_description(description);
                 if let Some(id) = capture_id {
                     (cx, cy) = match self.state.capture_bindings.admit_window_click(
                         id,
@@ -1231,9 +1292,21 @@ impl super::backend::Native {
             // delivery_mode:"foreground" stays the explicit last resort.
             if let Some(wid) = window_id.filter(|_| !delivery_mode.is_foreground()) {
                 let action = cua_driver_core::background_input::BackgroundAction::WindowPointer;
-                let gate = super::gate_background_window_action(pid, wid, None, action);
-                if let Err(refusal) = gate.await {
-                    return refusal;
+                let initial_window = action_snapshot.cached_window_description(wid).cloned();
+                let outcome = match super::gate_background_window_action_with_window(
+                    pid,
+                    wid,
+                    None,
+                    action,
+                    initial_window,
+                )
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(refusal) => return refusal,
+                };
+                if let Some(window) = outcome.window {
+                    action_snapshot.seed_window_description(window);
                 }
             }
 
@@ -1276,6 +1349,7 @@ impl super::backend::Native {
                 cursor_key,
                 prompt: call.prompt,
                 element: None,
+                snapshot: action_snapshot,
             };
             self.dispatch_pixel_click(click, fast_path).await
         }
@@ -1303,6 +1377,7 @@ impl super::backend::Native {
             cursor_key,
             prompt,
             element: origin,
+            snapshot: mut action_snapshot,
         } = req;
         let window_id = aim.window.map(|(wid, _)| wid);
         let (x, y) = aim.screen;
@@ -1315,35 +1390,58 @@ impl super::backend::Native {
         if let Some(wid) = window_id.filter(|_| Dispatch::draw_cursor()) {
             overlay(cursor_overlay::OverlayCommand::PinAbove(wid.into()));
         }
-        let mut pre_click_windows = crate::windows::OnScreenWindows::default();
 
         // A background pixel click that opens a popup's menu or a context
-        // menu raises its window (see the element path above).
+        // menu raises its window (see the element path above). Retain the
+        // `element_at_screen_position` result so `resolve_hit_test_target`
+        // below reuses it without repeating the cross-process AX hit-test.
+        let mut hit_probe = HitProbe::Unprobed;
         if let Some(select_wid) = window_id.filter(|_| !delivery_mode.is_foreground()) {
             let context = button == "right";
-            let mut windows = std::mem::take(&mut pre_click_windows);
+            let mut windows = std::mem::take(action_snapshot.on_screen_mut());
             let outcome = spawn_blocking(move || unsafe {
-                let refusal = element_at_screen_position(pid, x, y).and_then(|element| {
-                    crate::ax::exact_target::element_window_id(*element)
-                        .filter(|window| window.is(select_wid))?;
-                    super::menu_raise::background_menu_refusal_with_windows(
-                        pid,
-                        select_wid,
-                        None,
-                        *element,
-                        context,
-                        Some(&mut windows),
-                    )
-                });
-                (refusal, windows)
+                let mut waited = false;
+                let (refusal, probe) = match element_at_screen_position(pid, x, y) {
+                    Some(element) => {
+                        let in_target = crate::ax::exact_target::element_window_id(*element)
+                            .is_some_and(|window| window.is(select_wid));
+                        if in_target {
+                            let refusal =
+                                super::menu_raise::background_menu_refusal_with_windows_tracked(
+                                    pid,
+                                    select_wid,
+                                    None,
+                                    *element,
+                                    context,
+                                    Some(&mut windows),
+                                    &mut waited,
+                                );
+                            let probe = if waited {
+                                HitProbe::Unprobed
+                            } else {
+                                HitProbe::InTargetWindow(element)
+                            };
+                            (refusal, probe)
+                        } else {
+                            (None, HitProbe::Empty)
+                        }
+                    }
+                    None => (None, HitProbe::Empty),
+                };
+                (refusal, probe, windows, waited)
             })
             .await
             .ok();
-            if let Some((refusal, windows)) = outcome {
+            if let Some((refusal, probe, windows, waited)) = outcome {
                 if let Some(refusal) = refusal {
                     return refusal;
                 }
-                pre_click_windows = windows;
+                if waited {
+                    action_snapshot.invalidate_after_mutation();
+                } else {
+                    *action_snapshot.on_screen_mut() = windows;
+                }
+                hit_probe = probe;
             }
         }
         // Animate the visual cursor to the click point and wait for it to
@@ -1364,6 +1462,7 @@ impl super::backend::Native {
         // content takes the routed pixel path instead (see
         // `hit_test_acts_on`).
         let mut hit_test_prior_front = None;
+        let mut hit_test_attempted = false;
         if let Some(wid) = window_id.filter(|_| {
             should_run_px_hit_test(
                 origin.is_some(),
@@ -1374,8 +1473,15 @@ impl super::backend::Native {
             )
         }) {
             let focus_only = action == "focus";
-            let target =
-                spawn_blocking(move || resolve_hit_test_target(pid, wid, x, y, focus_only)).await;
+            let target = match hit_probe {
+                HitProbe::Empty => Ok(None),
+                probe => {
+                    spawn_blocking(move || {
+                        resolve_hit_test_target_with_probe(pid, wid, x, y, focus_only, probe)
+                    })
+                    .await
+                }
+            };
             let failure =
                 match target {
                     Ok(Some(target)) => {
@@ -1386,16 +1492,17 @@ impl super::backend::Native {
                         // actionable target so hit-test misses fall through to
                         // the raw pixel path without double-suppression or an
                         // observation wait.
-                        let prior_front = KEY_FOCUS.prior();
+                        let prior_front = action_snapshot.prior_front();
                         hit_test_prior_front = prior_front;
+                        hit_test_attempted = true;
                         let snapshot = WindowChangeDetector::snapshot_with_windows(
                             prior_front,
-                            &mut pre_click_windows,
+                            action_snapshot.on_screen_mut(),
                         );
                         let watch_page = watches_page_after_press();
                         let press =
                             move || dispatch_hit_test_target(pid, target, focus_only, watch_page);
-                        let stack = pre_click_windows.as_deref().map(stacked);
+                        let stack = action_snapshot.on_screen().as_deref().map(stacked);
                         let dispatched = KEY_FOCUS
                             .suppressed(Some(pid), prior_front, "click.px_hit_test", stack, || {
                                 spawn_blocking(press)
@@ -1410,17 +1517,15 @@ impl super::backend::Native {
                         }
                         // The AX dispatch attempt may have mutated window state
                         // before falling through to the routed pixel path.
-                        pre_click_windows.clear();
+                        action_snapshot.invalidate_after_mutation();
                         dispatched.err()
                     }
-                    Ok(None) => {
-                        // Re-read on-screen windows after a cross-process AX probe
-                        // miss so popup occlusion cannot see stale state.
-                        pre_click_windows.clear();
-                        None
-                    }
+                    // The probe above is strictly read-only; keep the
+                    // request-scoped window snapshot intact on a miss instead
+                    // of forcing a full `CGWindowListCopyWindowInfo` rescan.
+                    Ok(None) => None,
                     Err(error) => {
-                        pre_click_windows.clear();
+                        action_snapshot.invalidate_after_mutation();
                         Some(error)
                     }
                 };
@@ -1440,18 +1545,14 @@ impl super::backend::Native {
         // The AX hit-test above presses a popup's own element when AX puts
         // it in this window (Chrome's omnibox rows). A routed event cannot.
         if let Some(wid) = window_id.filter(|_| !fg) {
-            pre_click_windows = match super::refuse_point_under_own_popup_with_windows(
-                pid,
-                wid,
-                x,
-                y,
-                pre_click_windows,
-            )
-            .await
-            {
-                Ok(windows) => windows,
-                Err(refusal) => return refusal,
-            };
+            let windows = std::mem::take(action_snapshot.on_screen_mut());
+            *action_snapshot.on_screen_mut() =
+                match super::refuse_point_under_own_popup_with_windows(pid, wid, x, y, windows)
+                    .await
+                {
+                    Ok(windows) => windows,
+                    Err(refusal) => return refusal,
+                };
         }
         // Background delivery cannot satisfy a toolkit that reads the
         // hardware pointer; refuse before any activation or dispatch.
@@ -1471,47 +1572,55 @@ impl super::backend::Native {
         // A pixel click can land on a "Sign In" button that opens a sheet
         // or a Safari link that activates a new tab — same side-effect
         // shape as the AX path, so we wrap identically.
-        let prior_front = effective_prior_front(hit_test_prior_front, KEY_FOCUS.prior(), pid);
+        let current_front = action_snapshot.prior_front();
+        let known_front = action_snapshot.cached_front_process_pid();
+        let prior_front = effective_prior_front(hit_test_prior_front, current_front, pid);
         let undo = cua_driver_core::desktop_state::UndoWatch::arm();
         let snapshot = match activation_policy {
-            PixelActivationPolicy::SuppressTarget => {
-                WindowChangeDetector::snapshot_with_windows(prior_front, &mut pre_click_windows)
-            }
+            PixelActivationPolicy::SuppressTarget => WindowChangeDetector::snapshot_with_windows(
+                prior_front,
+                action_snapshot.on_screen_mut(),
+            ),
             PixelActivationPolicy::AllowTargetWithoutRaise => {
                 WindowChangeDetector::snapshot_allowing_activation_with_windows(
                     prior_front,
                     pid,
-                    &mut pre_click_windows,
+                    action_snapshot.on_screen_mut(),
                 )
             }
             PixelActivationPolicy::ForegroundAssist => {
                 WindowChangeDetector::snapshot_without_suppression_with_windows(
                     prior_front,
-                    &mut pre_click_windows,
+                    action_snapshot.on_screen_mut(),
                 )
             }
         };
 
         // A raw click can open a menu (a popup drawn without AX, a canvas
         // context menu); keep the user's key focus if it does.
-        let _key_focus = if fg {
+        let _key_focus = if fg || current_front == Some(pid) {
             None
         } else {
-            let stack = pre_click_windows.as_deref().map(stacked);
-            spawn_blocking(move || KEY_FOCUS.protect(pid, stack.as_ref()))
+            let stack = action_snapshot.on_screen().as_deref().map(stacked);
+            spawn_blocking(move || KEY_FOCUS.protect_with_front(pid, known_front, stack.as_ref()))
                 .await
                 .ok()
                 .flatten()
         };
 
+        let target_owner_verified = window_id
+            .and_then(|wid| action_snapshot.cached_window_description(wid))
+            .is_some_and(|w| w.pid == pid);
         let focus = match window_id {
             Some(wid) if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise => {
-                match BackgroundPixelFocus::enter_with_windows(
+                match BackgroundPixelFocus::enter_with_front(
                     undo,
                     (pid, wid),
                     prior_front,
+                    known_front,
+                    target_owner_verified,
                     &cursor_key,
-                    pre_click_windows.clone(),
+                    action_snapshot.on_screen().clone(),
                 )
                 .await
                 {
@@ -1521,12 +1630,13 @@ impl super::backend::Native {
             }
             _ => None,
         };
-        if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
-            // Focus-without-raise may post activation records and sleep to let
-            // AppKit settle; drop the pre-activation snapshot immediately.
-            pre_click_windows.clear();
-        }
         let focus_without_raise = focus.as_ref().is_some_and(|focus| focus.without_raise);
+        if focus_without_raise {
+            // Focus-without-raise posted an activation record and slept to let
+            // AppKit settle; drop the pre-activation snapshot. A no-op (when
+            // the target window was already focused) preserves it.
+            action_snapshot.invalidate_after_mutation();
+        }
 
         // Pulse only after the activation settle so it visually coincides
         // with the real target click rather than the private focus prelude.
@@ -1610,6 +1720,7 @@ impl super::backend::Native {
                         _ => {
                             let delivery = match route {
                                 PixelClickRoute::BackgroundJavaAwt => PidClick::JavaAwt,
+                                PixelClickRoute::BackgroundChromium => PidClick::BackgroundChromium,
                                 _ => PidClick::Background,
                             };
                             click_pid(pid, aim, pointer, count, delivery, &|| true).map(drop)
@@ -1619,11 +1730,19 @@ impl super::backend::Native {
             };
             (result.map(|()| clicked.get()), occlusion)
         };
-        let stack = pre_click_windows.as_deref().map(stacked);
+        let stack = action_snapshot.on_screen().as_deref().map(stacked);
+        let suppress_known_front = pixel_suppress_known_front(
+            hit_test_attempted,
+            prior_front,
+            current_front,
+            known_front,
+            focus_without_raise,
+        );
         let result = KEY_FOCUS
-            .suppressed(
+            .suppressed_with_front(
                 (activation_policy == PixelActivationPolicy::SuppressTarget).then_some(pid),
                 prior_front,
+                suppress_known_front,
                 "click.pixel",
                 stack,
                 || spawn_blocking(deliver),
@@ -1697,6 +1816,24 @@ struct PixelClickRequest {
     cursor_key: String,
     prompt: PromptInput,
     element: Option<PixelElementOrigin>,
+    snapshot: crate::windows::ActionWindowSnapshot,
+}
+
+/// Reusable result of `element_at_screen_position` + `element_window_id`
+/// captured once during the background menu-refusal check and threaded into
+/// `resolve_hit_test_target` without repeating the cross-process AX IPCs.
+enum HitProbe<T = Ax> {
+    Unprobed,
+    Empty,
+    InTargetWindow(T),
+}
+
+fn take_hit_probe<T>(probe: HitProbe<T>, fetch: impl FnOnce() -> Option<T>) -> Option<T> {
+    match probe {
+        HitProbe::Unprobed => fetch(),
+        HitProbe::Empty => None,
+        HitProbe::InTargetWindow(element) => Some(element),
+    }
 }
 
 /// Record a shadow-mode post-activation occlusion verdict without discarding an
@@ -1754,26 +1891,27 @@ enum HitTestTarget {
 
 /// Resolve the actionable AX element under `(screen_x, screen_y)` in
 /// `hit_test_wid` without performing any AX mutation.
-fn resolve_hit_test_target(
+fn resolve_hit_test_target_with_probe(
     pid: i32,
     hit_test_wid: u32,
     screen_x: f64,
     screen_y: f64,
     focus_only: bool,
+    probe: HitProbe,
 ) -> Option<HitTestTarget> {
     unsafe {
-        let hit = element_at_screen_position(pid, screen_x, screen_y)?;
+        let hit = take_hit_probe(probe, || {
+            let candidate = element_at_screen_position(pid, screen_x, screen_y)?;
+            // The pid-scoped hit-test can resolve an element from a
+            // same-process sibling overlapping the requested point.
+            // Require proven ancestry in the requested window before
+            // acting; otherwise fall through to the routed pixel path
+            // (already gated for this exact window).
+            crate::ax::exact_target::element_window_id(*candidate)
+                .is_some_and(|window| window.is(hit_test_wid))
+                .then_some(candidate)
+        })?;
         let element = *hit;
-        // The pid-scoped hit-test can resolve an element from a
-        // same-process sibling overlapping the requested point.
-        // Require proven ancestry in the requested window before
-        // acting; otherwise fall through to the routed pixel path
-        // (already gated for this exact window).
-        if !crate::ax::exact_target::element_window_id(element)
-            .is_some_and(|window| window.is(hit_test_wid))
-        {
-            return None;
-        }
         // An item of an open web popup takes an AXPress: the
         // routed click would close the popup first (#7696).
         let web_path = (!focus_only)
@@ -2159,7 +2297,7 @@ impl ElementClick {
             let bounds = crate::windows::window_bounds_by_id(wid)
                 .ok_or_else(|| anyhow::anyhow!("cannot resolve bounds for window_id {wid}"))?;
             let aim = Aim::over(wid, (cx, cy), &bounds);
-            let delivery = PidClick::routed(foreground);
+            let delivery = PidClick::routed_for_pid(pid, foreground);
             click_pid(pid, aim, button, self.count, delivery, &|| true).map(drop)
         };
         // Re-read after any activation: the early read skips a
@@ -2490,7 +2628,7 @@ fn focus_text_entry(
              Take a fresh snapshot and click it by pixel"
         );
     };
-    let delivery = PidClick::routed(foreground);
+    let delivery = PidClick::routed_for_pid(pid, foreground);
     click_pid(pid, target, PointerButton::Left, 1, delivery, &|| true)?;
     let focused_by_pointer = crate::input::ax_actions::with_confirmed_key_focus(
         Some(element_ptr),
@@ -2590,7 +2728,14 @@ fn perform_ax_click(
                     &unchecked,
                 )?;
             } else {
-                click_pid(pid, target, left, 1, PidClick::routed(foreground), &|| true)?;
+                click_pid(
+                    pid,
+                    target,
+                    left,
+                    1,
+                    PidClick::routed_for_pid(pid, foreground),
+                    &|| true,
+                )?;
             }
             // AppKit may publish a transient AXSelected transition while the
             // event queue is still resolving the gesture. Let it settle before
@@ -2678,7 +2823,7 @@ fn perform_ax_click(
                 element_at_screen_position(pid, target.screen.0, target.screen.1).as_ref()
                     == Some(&aimed)
             };
-            let delivery = PidClick::routed(foreground);
+            let delivery = PidClick::routed_for_pid(pid, foreground);
             if click_pid(pid, target, PointerButton::Left, 1, delivery, &still_aimed)? {
                 return Ok(AxClickOutcome {
                     summary: format!(
@@ -3683,6 +3828,10 @@ mod tests {
             PixelActivationPolicy::ForegroundAssist
         );
         assert_eq!(
+            pixel_activation_policy("left", false, true, PixelClickRoute::BackgroundChromium),
+            PixelActivationPolicy::AllowTargetWithoutRaise
+        );
+        assert_eq!(
             pixel_activation_policy("left", false, true, PixelClickRoute::BackgroundJavaAwt),
             PixelActivationPolicy::SuppressTarget,
             "Java AWT receives background clicks without activate-without-raise"
@@ -3721,6 +3870,29 @@ mod tests {
             None,
             "the target was already in front"
         );
+    }
+
+    #[test]
+    fn take_hit_probe_skips_reprobing_when_already_resolved() {
+        assert_eq!(
+            take_hit_probe::<u32>(HitProbe::Empty, || panic!("must not reprobe on Empty")),
+            None
+        );
+        assert_eq!(
+            take_hit_probe(HitProbe::InTargetWindow(42u32), || {
+                panic!("must not reprobe on InTargetWindow")
+            }),
+            Some(42)
+        );
+        let mut calls = 0usize;
+        assert_eq!(
+            take_hit_probe(HitProbe::Unprobed, || {
+                calls += 1;
+                Some(9u32)
+            }),
+            Some(9)
+        );
+        assert_eq!(calls, 1);
     }
 
     #[test]
@@ -4008,6 +4180,38 @@ mod tests {
         assert_eq!(effective_prior_front(Some(42), Some(42), 42), Some(42));
         assert_eq!(effective_prior_front(None, Some(42), 42), Some(42));
         assert_eq!(effective_prior_front(Some(10), None, 42), None);
+    }
+
+    #[test]
+    fn pixel_suppress_known_front_drops_cached_front_after_hit_test_fallthrough() {
+        assert_eq!(
+            pixel_suppress_known_front(false, Some(10), Some(10), Some(Some(10)), false),
+            Some(Some(10))
+        );
+        assert_eq!(
+            pixel_suppress_known_front(false, None, None, Some(None), false),
+            Some(None)
+        );
+        // Failed AX hit-test fallthrough forces a live frontmost read even when
+        // restore_to happens to equal current_front.
+        assert_eq!(
+            pixel_suppress_known_front(true, Some(10), Some(10), Some(Some(10)), false),
+            None
+        );
+        // Distinct restore_to (target stole focus) forces a live frontmost read.
+        assert_eq!(
+            pixel_suppress_known_front(true, Some(10), Some(42), Some(Some(42)), false),
+            None
+        );
+        assert_eq!(
+            pixel_suppress_known_front(false, Some(10), Some(42), Some(Some(42)), false),
+            None
+        );
+        // Focus-without-raise mutation also clears known_front.
+        assert_eq!(
+            pixel_suppress_known_front(false, Some(10), Some(10), Some(Some(10)), true),
+            None
+        );
     }
 
     #[test]

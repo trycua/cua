@@ -26,6 +26,13 @@ use std::time::Duration;
 /// How long a person has to answer the browser's own debugging prompt.
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Short bound for probing `document.visibilityState` when disambiguating tabs.
+const VISIBILITY_TIMEOUT: Duration = Duration::from_millis(500);
+/// Maximum candidate tabs probed for visibility in one pass; above this limit
+/// binding skips probing and fails closed instead of flooding CDP.
+const MAX_VISIBILITY_PROBE_TABS: usize = 32;
+/// Maximum concurrent visibility probes sent over one CDP WebSocket at a time.
+const VISIBILITY_PROBE_CONCURRENCY: usize = 8;
 
 /// One session's use of one browser. Ending the session removes it, which
 /// closes the connection and ends a browser the driver started.
@@ -112,6 +119,18 @@ pub(super) struct Prepared {
     pub action: PrepareAction,
     pub pid: i64,
     pub created_profile: bool,
+}
+
+#[derive(Debug)]
+pub(super) enum PrepareError {
+    InvalidArguments(String),
+    Refusal(BrowserRefusal),
+}
+
+impl From<BrowserRefusal> for PrepareError {
+    fn from(refusal: BrowserRefusal) -> Self {
+        Self::Refusal(refusal)
+    }
 }
 
 impl BrowserEngine {
@@ -264,10 +283,7 @@ impl BrowserEngine {
 
     // ── Preparing ───────────────────────────────────────────────────────
 
-    pub(super) async fn prepare(
-        &self,
-        request: PrepareRequest,
-    ) -> Result<Prepared, BrowserRefusal> {
+    pub(super) async fn prepare(&self, request: PrepareRequest) -> Result<Prepared, PrepareError> {
         if request.existing_profile {
             return self.attach_existing(request).await;
         }
@@ -335,13 +351,13 @@ impl BrowserEngine {
     }
 
     /// Attach to a browser that holds a person's own profile.
-    async fn attach_existing(&self, request: PrepareRequest) -> Result<Prepared, BrowserRefusal> {
+    async fn attach_existing(&self, request: PrepareRequest) -> Result<Prepared, PrepareError> {
         let (pid, window_id) = match (request.pid, request.window_id, &request.profile) {
             (Some(pid), Some(window_id), None) if !request.allow_launch => (pid, window_id),
-            _ => return Err(BrowserRefusal::new(
-                Code::BrowserConsentRequired,
+            _ => return Err(PrepareError::InvalidArguments(
                 "strategy existing_profile needs the pid and window_id of the running browser, \
-                     and no profile or allow_launch",
+                     and no profile or allow_launch"
+                    .to_owned(),
             )),
         };
         let ask = self.authorize_existing(pid, window_id)?;
@@ -358,8 +374,8 @@ impl BrowserEngine {
         let product = process.classification.product_kind;
         let url = match endpoint::discover(self.platform.as_ref(), pid, &process).await {
             Endpoint::Open(url) => url,
-            Endpoint::Closed => return Err(remote_debugging_off(&process.classification)),
-            Endpoint::Unreadable => return Err(profile_unreadable()),
+            Endpoint::Closed => return Err(remote_debugging_off(&process.classification).into()),
+            Endpoint::Unreadable => return Err(profile_unreadable().into()),
         };
         // A browser started with a debugging port accepts connections as they
         // come. One whose person turned debugging on asks about each.
@@ -369,7 +385,7 @@ impl BrowserEngine {
             .any(|arg| arg.starts_with("--remote-debugging-port"))
             && self.shared(&url).is_none();
         if prompts && !request.foreground && self.platform.prompt_activates(pid) {
-            return Err(prompt_needs_foreground(pid));
+            return Err(prompt_needs_foreground(pid).into());
         }
         if let Some(mode) = ask {
             let consent = self.broker.request(
@@ -554,20 +570,28 @@ impl BrowserEngine {
                 let process = self.cdp_process(pid).await?;
                 let role = process.classification.process_role;
                 if role != BrowserProcessRole::EmbeddedApplication {
-                    return Err(not_attached(&caller.session, pid, window_id));
+                    return Err(self.not_attached(
+                        &caller.session,
+                        pid,
+                        window_id,
+                        &process.classification,
+                    ));
                 }
                 let attached = self.attach_embedded(caller, pid, &process).await?;
                 attached.ok_or_else(|| embedded_app_closed(&caller.session, pid))?
             }
         };
-        let pages = pages_in(&native, alone, list_pages(&conn).await?)?;
+        let allow_visibility_probe = current_dispatch_authorization_context()
+            .as_ref()
+            .and_then(|c| c.capability_manifest())
+            .is_none();
+        let (pages, active) = resolve_pages(&conn, &native, alone, allow_visibility_probe).await?;
         let mut state = self.state.lock().unwrap();
         let previous = state.targets.values().find(|target| {
             target.session == caller.session
                 && target.window_id == window_id
                 && Arc::ptr_eq(&target.conn, &conn)
         });
-        let active = active_page(&native.title, &pages);
         let tabs = pages.iter().enumerate().map(|(index, page)| Tab {
             tab_id: previous
                 .and_then(|target| target.tabs.iter().find(|tab| tab.page == page.id))
@@ -644,6 +668,114 @@ impl BrowserEngine {
             .authorize_browser_url(&url)
             .map_err(|error| BrowserRefusal::new(Code::BrowserOriginOutsideScope, error))
     }
+
+    /// Gate-aware refusal when `get_browser_state` sees an unattached browser.
+    /// Never probes the profile directory, connects to CDP, or requests consent.
+    fn not_attached(
+        &self,
+        session: &str,
+        pid: i64,
+        window_id: u64,
+        class: &BrowserClassification,
+    ) -> BrowserRefusal {
+        let page = remote_debugging_settings_page(class);
+        let isolated_call = json!({
+            "tool": "browser_prepare",
+            "arguments": {
+                "pid": pid,
+                "session": session,
+                "allow_launch": true,
+                "profile": {"mode": "isolated_new"}
+            }
+        });
+        let native_call = json!({
+            "tool": "get_window_state",
+            "arguments": {
+                "pid": pid,
+                "window_id": window_id,
+                "session": session
+            }
+        });
+        let alternatives = json!([isolated_call, native_call]);
+        match self.authorize_existing(pid, window_id) {
+            Ok(_) => BrowserRefusal::new(
+                Code::BrowserConsentRequired,
+                format!(
+                    "Cua is not attached to this browser window yet. Make the browser_prepare call \
+                     in detail.next_call to attach (requires remote debugging on at {page}). It \
+                     attaches, or refuses with nothing changed and says why. Alternatively, call \
+                     browser_prepare with allow_launch:true and profile {{\"mode\":\"isolated_new\"}} \
+                     for a separate browser, or fall back to get_window_state (or computer in \
+                     packed MCP). Do not switch to desktop pointer tools for this page: they move \
+                     the user's pointer."
+                ),
+            )
+            .with_detail(json!({
+                "next_call": {
+                    "tool": "browser_prepare",
+                    "arguments": {
+                        "pid": pid,
+                        "window_id": window_id,
+                        "session": session,
+                        "strategy": {"kind": "existing_profile"}
+                    }
+                },
+                "settings_page": page,
+                "alternatives": alternatives,
+            })),
+            Err(auth_refusal)
+                if auth_refusal
+                    .detail
+                    .as_ref()
+                    .and_then(|detail| detail["reason"].as_str())
+                    == Some("launch_grant_required") =>
+            {
+                let mode = auth_refusal
+                    .detail
+                    .as_ref()
+                    .and_then(|detail| detail["permission_mode"].as_str())
+                    .unwrap_or("standard");
+                BrowserRefusal::new(
+                    Code::BrowserConsentRequired,
+                    format!(
+                        "Cua is not attached to this browser window, and attaching to the user's \
+                         own browser needs --grant existing-profile or an embedding authorization \
+                         host, and the running driver has neither. To attach to it, stop the \
+                         driver (cua-driver stop), restart it with --grant existing-profile, and \
+                         turn remote debugging on at {page}. Otherwise, call browser_prepare with \
+                         allow_launch:true and profile {{\"mode\":\"isolated_new\"}} for a \
+                         separate browser, or fall back to get_window_state (or computer in \
+                         packed MCP). Do not switch to desktop pointer tools for this page: they \
+                         move the user's pointer."
+                    ),
+                )
+                .with_detail(json!({
+                    "reason": "launch_grant_required",
+                    "launch_grant": "existing-profile",
+                    "permission_mode": mode,
+                    "settings_page": page,
+                    "alternatives": alternatives,
+                }))
+            }
+            Err(auth_refusal) => BrowserRefusal::new(
+                Code::BrowserConsentRequired,
+                format!(
+                    "Cua is not attached to this browser window, and existing-profile attachment \
+                     is not authorized: {}. Launch a separate browser with allow_launch:true and \
+                     profile {{\"mode\":\"isolated_new\"}}, or fall back to get_window_state (or \
+                     computer in packed MCP). Attaching to an existing profile also requires \
+                     remote debugging on at {page}. Do not switch to desktop pointer tools for \
+                     this page: they move the user's pointer.",
+                    auth_refusal.message
+                ),
+            )
+            .with_detail(json!({
+                "reason": "existing_profile_not_authorized",
+                "settings_page": page,
+                "alternatives": alternatives,
+            })),
+        }
+    }
 }
 
 // ── Matching browser pages to a native window ───────────────────────────
@@ -654,6 +786,9 @@ struct Page {
     title: String,
     url: String,
     window: Option<(i64, Rect)>,
+    /// `Some(true)` when `document.visibilityState === 'visible'` was observed,
+    /// `Some(false)` when observed hidden, `None` when not probed or unknown.
+    visible: Option<bool>,
 }
 
 async fn list_pages(conn: &CdpConnection) -> Result<Vec<Page>, BrowserRefusal> {
@@ -694,6 +829,7 @@ async fn list_pages(conn: &CdpConnection) -> Result<Vec<Page>, BrowserRefusal> {
                 title: text(&info["title"]),
                 url: text(&info["url"]),
                 window,
+                visible: None,
             }))
         });
     let pages: Result<Vec<_>, _> = join_all(pages).await.into_iter().collect();
@@ -718,12 +854,10 @@ fn shows(native: &str, page: &str) -> bool {
         })
 }
 
-/// The pages of the one browser window that is `native`.
-fn pages_in(
-    native: &NativeWindow,
-    alone: bool,
-    pages: Vec<Page>,
-) -> Result<Vec<Page>, BrowserRefusal> {
+/// Group pages into candidate CDP windows matching `native` by bounds, then
+/// title, then active/visible tab signal (only ruling out windows whose
+/// matching tabs are confirmed hidden).
+fn candidate_windows(native: &NativeWindow, alone: bool, pages: Vec<Page>) -> Vec<Vec<Page>> {
     let mut windows: Vec<Vec<Page>> = Vec::new();
     for page in pages {
         let id = page.window.map(|(id, _)| id);
@@ -746,6 +880,37 @@ fn pages_in(
     if windows.len() > 1 || !(located || alone) {
         windows.retain(titled);
     }
+    if windows.len() > 1 {
+        let any_visible_match = windows.iter().any(|window| {
+            window
+                .iter()
+                .any(|page| page.visible == Some(true) && shows(&native.title, &page.title))
+        });
+        let narrowed: Vec<Vec<Page>> = windows
+            .iter()
+            .filter(|window| {
+                let all_matches_hidden = window
+                    .iter()
+                    .filter(|page| shows(&native.title, &page.title))
+                    .all(|page| page.visible == Some(false));
+                if !all_matches_hidden {
+                    return true;
+                }
+                let shows_other_visible = window
+                    .iter()
+                    .any(|page| page.visible == Some(true) && !shows(&native.title, &page.title));
+                !(any_visible_match || shows_other_visible)
+            })
+            .cloned()
+            .collect();
+        if !narrowed.is_empty() {
+            windows = narrowed;
+        }
+    }
+    windows
+}
+
+fn pick_window(mut windows: Vec<Vec<Page>>) -> Result<Vec<Page>, BrowserRefusal> {
     match windows.len() {
         1 => Ok(windows.remove(0)),
         0 => Err(BrowserRefusal::wrong_target(
@@ -758,34 +923,208 @@ fn pages_in(
     }
 }
 
-/// The position of the page the window shows, when its title tells.
+/// The pages of the one browser window that is `native`.
+#[cfg(test)]
+fn pages_in(
+    native: &NativeWindow,
+    alone: bool,
+    pages: Vec<Page>,
+) -> Result<Vec<Page>, BrowserRefusal> {
+    pick_window(candidate_windows(native, alone, pages))
+}
+
+/// Read `document.visibilityState === 'visible'` for one page without leaving
+/// an extra flattened session attached or blocking behind a JS dialog.
+async fn probe_visibility(conn: &CdpConnection, target: &str) -> Option<bool> {
+    if conn.pages().dialog(target).is_some() {
+        return None;
+    }
+    let (session, temporary, _turn) = match conn.pages().session(target) {
+        Some(session) => {
+            let commands = conn.pages().commands(target);
+            let turn = tokio::time::timeout(VISIBILITY_TIMEOUT, commands.lock_owned())
+                .await
+                .ok()?;
+            if conn.pages().dialog(target).is_some() {
+                return None;
+            }
+            (session, false, Some(turn))
+        }
+        None => {
+            let params = json!({"targetId": target, "flatten": true});
+            let reply = conn
+                .call_with_timeout(None, "Target.attachToTarget", params, VISIBILITY_TIMEOUT)
+                .await
+                .ok()?;
+            let session = reply["sessionId"]
+                .as_str()
+                .filter(|id| !id.is_empty())?
+                .to_owned();
+            (session, true, None)
+        }
+    };
+    let eval = conn
+        .call_with_timeout(
+            Some(&session),
+            "Runtime.evaluate",
+            json!({
+                "expression": "document.visibilityState === 'visible'",
+                "returnByValue": true,
+                "includeCommandLineAPI": false,
+                "awaitPromise": false,
+                "userGesture": false,
+                "silent": true,
+                "timeout": VISIBILITY_TIMEOUT.as_millis() as u64,
+            }),
+            VISIBILITY_TIMEOUT,
+        )
+        .await;
+    if temporary {
+        let _ = conn
+            .call_with_timeout(
+                None,
+                "Target.detachFromTarget",
+                json!({"sessionId": session}),
+                VISIBILITY_TIMEOUT,
+            )
+            .await;
+    }
+    let reply = eval.ok()?;
+    if reply.get("exceptionDetails").is_some() {
+        return None;
+    }
+    reply["result"]["value"].as_bool()
+}
+
+async fn apply_visibility(conn: &CdpConnection, pages: &mut [Page], ids: &[String]) {
+    if ids.is_empty() || ids.len() > MAX_VISIBILITY_PROBE_TABS {
+        return;
+    }
+    let mut results = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(VISIBILITY_PROBE_CONCURRENCY) {
+        let batch = join_all(chunk.iter().map(|id| async move {
+            probe_visibility(conn, id)
+                .await
+                .map(|visible| (id.clone(), visible))
+        }))
+        .await;
+        results.extend(batch.into_iter().flatten());
+    }
+    for page in pages {
+        if let Some(&visible) = results.get(&page.id) {
+            page.visible = Some(visible);
+        }
+    }
+}
+
+/// Resolve the single CDP window and its active tab, probing tab visibility
+/// only when allowed (no active capability manifest) and bounds and title alone
+/// leave more than one window or active tab.
+async fn resolve_pages(
+    conn: &CdpConnection,
+    native: &NativeWindow,
+    alone: bool,
+    allow_visibility_probe: bool,
+) -> Result<(Vec<Page>, Option<usize>), BrowserRefusal> {
+    let mut pages = list_pages(conn).await?;
+    let mut candidates = candidate_windows(native, alone, pages.clone());
+    if allow_visibility_probe && candidates.len() > 1 {
+        let ids: Vec<String> = candidates
+            .iter()
+            .flatten()
+            .filter(|page| page.visible.is_none() && shows(&native.title, &page.title))
+            .map(|page| page.id.clone())
+            .collect();
+        apply_visibility(conn, &mut pages, &ids).await;
+        candidates = candidate_windows(native, alone, pages.clone());
+    }
+    if allow_visibility_probe && candidates.len() > 1 {
+        let any_visible_match = candidates
+            .iter()
+            .flatten()
+            .any(|page| page.visible == Some(true) && shows(&native.title, &page.title));
+        if !any_visible_match {
+            // An occluded window can report every tab hidden while a visible
+            // sibling displays a different tab; probe remaining tabs to check.
+            let ids: Vec<String> = candidates
+                .iter()
+                .flatten()
+                .filter(|page| page.visible.is_none())
+                .map(|page| page.id.clone())
+                .collect();
+            apply_visibility(conn, &mut pages, &ids).await;
+            candidates = candidate_windows(native, alone, pages);
+        }
+    }
+    let mut window = pick_window(candidates)?;
+    let mut active = active_page(&native.title, &window);
+    if allow_visibility_probe && active.is_none() && window.len() > 1 {
+        let mut ids: Vec<String> = window
+            .iter()
+            .filter(|page| page.visible.is_none() && shows(&native.title, &page.title))
+            .map(|page| page.id.clone())
+            .collect();
+        if ids.is_empty() && !window.iter().any(|page| shows(&native.title, &page.title)) {
+            ids = window
+                .iter()
+                .filter(|page| page.visible.is_none())
+                .map(|page| page.id.clone())
+                .collect();
+        }
+        apply_visibility(conn, &mut window, &ids).await;
+        active = active_page(&native.title, &window);
+    }
+    Ok((window, active))
+}
+
+/// The position of the page the window shows: prefers the unique visible tab
+/// when known, then falls back to the longest uniquely matched title.
 fn active_page(native: &str, pages: &[Page]) -> Option<usize> {
     if pages.len() == 1 {
         return Some(0);
     }
-    let shown = |page: &&Page| shows(native, &page.title);
-    let longest = pages.iter().filter(shown).map(|p| p.title.len()).max()?;
-    let mut matches = pages
+    let visible: Vec<usize> = pages
         .iter()
         .enumerate()
-        .filter(|(_, page)| page.title.len() == longest && shown(page));
-    let (index, _) = matches.next()?;
+        .filter(|(_, page)| page.visible == Some(true))
+        .map(|(index, _)| index)
+        .collect();
+    if visible.len() == 1 {
+        return Some(visible[0]);
+    }
+    let candidates: Vec<usize> = if visible.is_empty() {
+        (0..pages.len()).collect()
+    } else {
+        visible
+    };
+    let shown = |index: usize| shows(native, &pages[index].title);
+    let longest = candidates
+        .iter()
+        .copied()
+        .filter(|&index| shown(index))
+        .map(|index| pages[index].title.len())
+        .max()?;
+    let mut matches = candidates
+        .iter()
+        .copied()
+        .filter(|&index| pages[index].title.len() == longest && shown(index));
+    let index = matches.next()?;
     matches.next().is_none().then_some(index)
 }
 
 // ── Refusals that name the next step ────────────────────────────────────
 
-fn not_attached(session: &str, pid: i64, window_id: u64) -> BrowserRefusal {
-    BrowserRefusal::new(
-        Code::BrowserConsentRequired,
-        "Cua is not attached to this browser window yet. Make the browser_prepare call in \
-         detail.next_call. It attaches, or refuses with nothing changed and says why. Do not \
-         switch to desktop pointer tools for this page: they move the user's pointer.",
-    )
-    .with_detail(json!({"next_call":{"tool":"browser_prepare", "arguments":{
-        "pid":pid, "window_id":window_id, "session":session,
-        "strategy":{"kind":"existing_profile"}
-    }}}))
+fn remote_debugging_settings_page(class: &BrowserClassification) -> String {
+    let scheme = match class.product_kind {
+        BrowserProduct::MicrosoftEdge => "edge",
+        BrowserProduct::Brave => "brave",
+        BrowserProduct::Helium => "helium",
+        BrowserProduct::Vivaldi => "vivaldi",
+        BrowserProduct::Opera => "opera",
+        BrowserProduct::Dia => "dia",
+        _ => "chrome",
+    };
+    format!("{scheme}://inspect/#remote-debugging")
 }
 
 fn embedded_app_closed(session: &str, pid: i64) -> BrowserRefusal {
@@ -815,16 +1154,7 @@ fn remote_debugging_off(class: &BrowserClassification) -> BrowserRefusal {
         )
         .with_detail(json!({"reason":"embedded_application_endpoint_closed"}));
     }
-    let scheme = match class.product_kind {
-        BrowserProduct::MicrosoftEdge => "edge",
-        BrowserProduct::Brave => "brave",
-        BrowserProduct::Helium => "helium",
-        BrowserProduct::Vivaldi => "vivaldi",
-        BrowserProduct::Opera => "opera",
-        BrowserProduct::Dia => "dia",
-        _ => "chrome",
-    };
-    let page = format!("{scheme}://inspect/#remote-debugging");
+    let page = remote_debugging_settings_page(class);
     BrowserRefusal::new(
         Code::BrowserRequiresSetup,
         format!(
@@ -890,6 +1220,17 @@ mod tests {
             title: title.into(),
             url: String::new(),
             window,
+            visible: None,
+        }
+    }
+
+    fn page_vis(id: &str, title: &str, window: Option<(i64, Rect)>, visible: Option<bool>) -> Page {
+        Page {
+            id: id.into(),
+            title: title.into(),
+            url: String::new(),
+            window,
+            visible,
         }
     }
 
@@ -963,5 +1304,155 @@ mod tests {
         assert_eq!(active("Mail - Chrome", &["Mail", "Mail"]), None);
         assert_eq!(active("Chrome", &["Mail", "Docs"]), None);
         assert_eq!(active("", &["Mail"]), Some(0));
+    }
+
+    #[test]
+    fn same_bounds_windows_disambiguate_by_active_visible_tab() {
+        let win_a = Some((1, at(0.0)));
+        let win_b = Some((2, at(0.0)));
+        // Window A displays Inbox; Window B has Inbox in an inactive background tab.
+        let pages = [
+            page_vis("a1", "Inbox", win_a, Some(true)),
+            page_vis("a2", "Notes", win_a, Some(false)),
+            page_vis("b1", "Inbox", win_b, Some(false)),
+            page_vis("b2", "Docs", win_b, Some(true)),
+        ];
+        assert_eq!(
+            matched(&native("Inbox - Google Chrome"), false, &pages).unwrap(),
+            "Inbox,Notes"
+        );
+        // Only the title-matching tabs probed (non-matching tabs stay None).
+        let partial = [
+            page_vis("a1", "Inbox", win_a, Some(true)),
+            page_vis("a2", "Notes", win_a, None),
+            page_vis("b1", "Inbox", win_b, Some(false)),
+            page_vis("b2", "Docs", win_b, None),
+        ];
+        assert_eq!(
+            matched(&native("Inbox - Google Chrome"), false, &partial).unwrap(),
+            "Inbox,Notes"
+        );
+        // Occluded Window A has all tabs hidden while Window B visibly shows Docs.
+        let occluded = [
+            page_vis("a1", "Inbox", win_a, Some(false)),
+            page_vis("a2", "Notes", win_a, Some(false)),
+            page_vis("b1", "Inbox", win_b, Some(false)),
+            page_vis("b2", "Docs", win_b, Some(true)),
+        ];
+        assert_eq!(
+            matched(&native("Inbox - Google Chrome"), false, &occluded).unwrap(),
+            "Inbox,Notes"
+        );
+        // Both windows visibly showing Inbox remain ambiguous.
+        let both_visible = [
+            page_vis("a1", "Inbox", win_a, Some(true)),
+            page_vis("b1", "Inbox", win_b, Some(true)),
+        ];
+        assert_eq!(
+            matched(&native("Inbox"), false, &both_visible),
+            Err(Code::BrowserBindingAmbiguous)
+        );
+        // Unknown visibility on Window B fails closed instead of guessing Window A.
+        let unknown_sibling = [
+            page_vis("a1", "Inbox", win_a, Some(true)),
+            page_vis("b1", "Inbox", win_b, None),
+        ];
+        assert_eq!(
+            matched(&native("Inbox"), false, &unknown_sibling),
+            Err(Code::BrowserBindingAmbiguous)
+        );
+    }
+
+    #[test]
+    fn active_page_prefers_unique_visible_tab_before_title_fallback() {
+        let dup_visible = [
+            page_vis("t1", "Mail", None, Some(false)),
+            page_vis("t2", "Mail", None, Some(true)),
+        ];
+        assert_eq!(active_page("Mail - Chrome", &dup_visible), Some(1));
+        let occluded = [
+            page_vis("t1", "Mail", None, Some(false)),
+            page_vis("t2", "Docs", None, Some(false)),
+        ];
+        assert_eq!(active_page("Docs - Chrome", &occluded), Some(1));
+        let visible_without_title = [
+            page_vis("t1", "Mail", None, Some(true)),
+            page_vis("t2", "Docs", None, Some(false)),
+        ];
+        assert_eq!(
+            active_page("Google Chrome", &visible_without_title),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_visibility_skips_above_cap_and_bounds_concurrency() {
+        use super::super::mock_cdp::{MockCdpServer, MockReply};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attach_calls = Arc::new(AtomicUsize::new(0));
+        let eval_calls = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let (a, e, cur, peak) = (
+            attach_calls.clone(),
+            eval_calls.clone(),
+            in_flight.clone(),
+            max_in_flight.clone(),
+        );
+        let server = MockCdpServer::start(Arc::new(move |call| match call.method.as_str() {
+            "Target.attachToTarget" => {
+                a.fetch_add(1, Ordering::SeqCst);
+                let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(active, Ordering::SeqCst);
+                let target = call.params["targetId"].as_str().unwrap();
+                MockReply::ok(json!({"sessionId": format!("s-{target}")}))
+            }
+            "Runtime.evaluate" => {
+                e.fetch_add(1, Ordering::SeqCst);
+                let is_first = call.session_id.as_deref() == Some("s-t0");
+                MockReply::ok(json!({"result": {"value": is_first}}))
+            }
+            "Target.detachFromTarget" => {
+                cur.fetch_sub(1, Ordering::SeqCst);
+                MockReply::ok(json!({}))
+            }
+            other => MockReply::method_not_found(other),
+        }))
+        .await;
+        let conn = CdpConnection::connect(&server.ws_url()).await.unwrap();
+
+        let make_pages = |count: usize| -> (Vec<Page>, Vec<String>) {
+            let pages: Vec<Page> = (0..count)
+                .map(|i| page_vis(&format!("t{i}"), "Tab", Some((1, at(0.0))), None))
+                .collect();
+            let ids = pages.iter().map(|p| p.id.clone()).collect();
+            (pages, ids)
+        };
+
+        // Above the 32-tab cap: skip probing completely and fail closed (visible stays None).
+        let (mut over_pages, over_ids) = make_pages(MAX_VISIBILITY_PROBE_TABS + 1);
+        apply_visibility(&conn, &mut over_pages, &over_ids).await;
+        assert_eq!(attach_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(eval_calls.load(Ordering::SeqCst), 0);
+        assert!(over_pages.iter().all(|p| p.visible.is_none()));
+
+        // At the 32-tab cap: probe in bounded chunks of at most 8 concurrent probes.
+        let (mut at_pages, at_ids) = make_pages(MAX_VISIBILITY_PROBE_TABS);
+        apply_visibility(&conn, &mut at_pages, &at_ids).await;
+        assert_eq!(
+            attach_calls.load(Ordering::SeqCst),
+            MAX_VISIBILITY_PROBE_TABS
+        );
+        assert_eq!(eval_calls.load(Ordering::SeqCst), MAX_VISIBILITY_PROBE_TABS);
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) <= VISIBILITY_PROBE_CONCURRENCY,
+            "peak in-flight probes {} exceeded chunk cap {}",
+            max_in_flight.load(Ordering::SeqCst),
+            VISIBILITY_PROBE_CONCURRENCY
+        );
+        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+        assert_eq!(at_pages[0].visible, Some(true));
+        assert!(at_pages[1..].iter().all(|p| p.visible == Some(false)));
     }
 }

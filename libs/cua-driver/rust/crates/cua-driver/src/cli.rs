@@ -1996,21 +1996,79 @@ where
     })
 }
 
+/// Check that every `--grant` requested by the caller is already active on a
+/// running daemon. Fails closed when the daemon is unreachable, omits
+/// `launch_grants` (older daemon), or lacks any requested grant.
+fn verify_running_daemon_grants(
+    socket_path: &str,
+    requested: &[String],
+    read_active: impl FnOnce() -> anyhow::Result<Option<std::collections::BTreeSet<String>>>,
+) -> anyhow::Result<()> {
+    use cua_driver_core::authorization::{launch_grant_cli_name, normalize_launch_grant};
+
+    let mut needed = std::collections::BTreeSet::new();
+    for grant in requested {
+        let canonical = normalize_launch_grant(grant).map_err(anyhow::Error::msg)?;
+        needed.insert(canonical);
+    }
+    let active = match read_active() {
+        Ok(Some(active)) => active,
+        Ok(None) => anyhow::bail!(
+            "--grant configures a newly launched runtime and the daemon already listening on \
+             {socket_path} did not report active launch_grants; run `cua-driver stop` and restart \
+             it with the same --grant option"
+        ),
+        Err(error) => anyhow::bail!(
+            "--grant configures a newly launched runtime and could not verify active grants on \
+             the daemon already listening on {socket_path} ({error}); run `cua-driver stop` and \
+             restart it with the same --grant option"
+        ),
+    };
+    let missing: Vec<&str> = needed
+        .iter()
+        .copied()
+        .filter(|grant| !active.contains(*grant))
+        .map(launch_grant_cli_name)
+        .collect();
+    if !missing.is_empty() {
+        let flags = missing
+            .iter()
+            .map(|grant| format!("--grant {grant}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        anyhow::bail!(
+            "daemon already listening on {socket_path} is missing requested grant(s): {}; \
+             --grant configures a newly launched runtime and cannot modify it. Run \
+             `cua-driver stop` and restart it with `{flags}`",
+            missing.join(", ")
+        );
+    }
+    Ok(())
+}
+
 /// Use the same endpoint, grant and embedded-host rules on startup and recovery.
 pub(crate) fn ensure_mcp_daemon(
     socket_path: &str,
     grants: &[String],
     on_startup: impl FnOnce(McpDaemonStartup, bool, &'static str),
 ) -> anyhow::Result<()> {
+    for grant in grants {
+        cua_driver_core::authorization::normalize_launch_grant(grant)
+            .map_err(anyhow::Error::msg)?;
+    }
     let mut on_startup = Some(on_startup);
     let already_running = crate::serve::is_daemon_listening(socket_path);
     if already_running && !grants.is_empty() {
-        if let Some(on_startup) = on_startup.take() {
-            on_startup(McpDaemonStartup::AlreadyRunning, false, "none");
+        let result = verify_running_daemon_grants(socket_path, grants, || {
+            cua_driver_core::daemon::request_authorization_status(socket_path)
+                .map(|status| cua_driver_core::authorization::launch_grants_from_status(&status))
+        });
+        if let Err(error) = result {
+            if let Some(on_startup) = on_startup.take() {
+                on_startup(McpDaemonStartup::AlreadyRunning, false, "none");
+            }
+            return Err(error);
         }
-        anyhow::bail!(
-            "--grant configures a newly launched runtime and cannot modify the daemon already listening on {socket_path}; restart it with the same --grant option"
-        );
     }
     let mut daemon = McpDaemonStartup::AlreadyRunning;
     if !already_running {
@@ -6716,6 +6774,155 @@ mod tests {
         ] {
             assert_eq!(parse(argv).err().as_deref(), Some(error), "{argv:?}");
         }
+    }
+
+    #[test]
+    fn verify_running_daemon_grants_is_idempotent_and_fails_closed() {
+        use std::collections::BTreeSet;
+        let with_grant = || Ok(Some(BTreeSet::from([String::from("existing_profile")])));
+        let empty = || Ok(Some(BTreeSet::new()));
+
+        assert!(
+            verify_running_daemon_grants("/s", &args(&["existing-profile"]), with_grant).is_ok()
+        );
+        assert!(verify_running_daemon_grants(
+            "/s",
+            &args(&["existing_profile", "existing-profile"]),
+            with_grant,
+        )
+        .is_ok());
+
+        let missing = verify_running_daemon_grants("/s", &args(&["existing-profile"]), empty)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing.contains("missing requested grant(s): existing-profile"),
+            "{missing}"
+        );
+        assert!(missing.contains("cua-driver stop"), "{missing}");
+        assert!(missing.contains("--grant existing-profile"), "{missing}");
+
+        let omitted = verify_running_daemon_grants("/s", &args(&["existing-profile"]), || Ok(None))
+            .unwrap_err()
+            .to_string();
+        assert!(omitted.contains("launch_grants"), "{omitted}");
+
+        let unreachable = verify_running_daemon_grants("/s", &args(&["existing-profile"]), || {
+            Err(anyhow::anyhow!("timeout"))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(unreachable.contains("could not verify"), "{unreachable}");
+
+        let unknown = verify_running_daemon_grants("/s", &args(&["bogus"]), || {
+            panic!("unknown grant should fail before querying daemon")
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(unknown.contains("unknown launch grant"), "{unknown}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_mcp_daemon_accepts_running_daemon_with_matching_grant_and_rejects_missing() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        fn spawn_status_server(
+            socket_path: &std::path::Path,
+            payload: serde_json::Value,
+        ) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+            let listener = UnixListener::bind(socket_path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = stop.clone();
+            let handle = std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ =
+                                stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+                            let mut line = String::new();
+                            let read = BufReader::new(&stream).read_line(&mut line);
+                            if read.is_ok_and(|n| n > 0) {
+                                let reply = if line.contains("\"list\"") {
+                                    serde_json::json!({"ok": true, "result": []})
+                                } else if line.contains("\"authorization_status\"") {
+                                    serde_json::json!({"ok": true, "result": payload})
+                                } else {
+                                    continue;
+                                };
+                                let _ = writeln!(stream, "{reply}");
+                                let _ = stream.flush();
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (stop, handle)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ok_sock = dir.path().join("ok.sock");
+        let (stop_ok, handle_ok) = spawn_status_server(
+            &ok_sock,
+            serde_json::json!({"launch_grants": ["existing_profile"]}),
+        );
+        assert!(crate::serve::is_daemon_listening(ok_sock.to_str().unwrap()));
+        let mut recorded = None;
+        let res = ensure_mcp_daemon(
+            ok_sock.to_str().unwrap(),
+            &args(&["existing-profile"]),
+            |startup, success, _| recorded = Some((startup, success)),
+        );
+        stop_ok.store(true, Ordering::Relaxed);
+        let _ = handle_ok.join();
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(recorded, Some((McpDaemonStartup::AlreadyRunning, true)));
+
+        let miss_sock = dir.path().join("miss.sock");
+        let (stop_miss, handle_miss) =
+            spawn_status_server(&miss_sock, serde_json::json!({"launch_grants": []}));
+        assert!(crate::serve::is_daemon_listening(
+            miss_sock.to_str().unwrap()
+        ));
+        let mut recorded = None;
+        let err = ensure_mcp_daemon(
+            miss_sock.to_str().unwrap(),
+            &args(&["existing-profile"]),
+            |startup, success, _| recorded = Some((startup, success)),
+        )
+        .unwrap_err()
+        .to_string();
+        stop_miss.store(true, Ordering::Relaxed);
+        let _ = handle_miss.join();
+        assert!(err.contains("existing-profile"), "{err}");
+        assert_eq!(recorded, Some((McpDaemonStartup::AlreadyRunning, false)));
+    }
+
+    #[test]
+    fn ensure_mcp_daemon_rejects_unknown_grant_when_daemon_not_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("absent.sock");
+        let mut called = false;
+        let err = ensure_mcp_daemon(
+            absent.to_str().unwrap(),
+            &args(&["existing-profile", "bogus-grant"]),
+            |_, _, _| called = true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown launch grant"), "{err}");
+        assert!(err.contains("bogus-grant"), "{err}");
+        assert!(!called, "invalid grant must fail before daemon startup");
+        assert!(!absent.exists());
     }
 
     #[test]

@@ -111,12 +111,7 @@ const TOPICS: &[Topic] = &[
     Topic {
         name: "browser",
         summary: "browser setup, window binding and tab CDP commands",
-        parts: &[
-            any("BROWSER.md", "Choose the page-aware route first"),
-            any("BROWSER.md", "1. Select an exact native window"),
-            any("BROWSER.md", "3. Work on the bound tab"),
-            any("BROWSER.md", "Recovery"),
-        ],
+        parts: &[any("BROWSER.md", "Browser automation")],
     },
     Topic {
         name: "permissions",
@@ -441,6 +436,43 @@ mod tests {
                         "{name}: section {heading:?} missing from the text"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn browser_topic_returns_the_complete_browser_guide_with_setup_and_refusals() {
+        let raw = embedded_file("BROWSER.md").unwrap().trim_end();
+        for platform in Platform::ALL {
+            let guide = guide_for("browser", platform).unwrap();
+            assert!(
+                guide.text.contains(raw),
+                "browser guide drifted out of sync with BROWSER.md on {platform:?}"
+            );
+            for expected in [
+                "## 1. Isolated browser",
+                "## 2. Existing-profile setup",
+                "## 3. Native fallback",
+                "## 4. Refusals and recovery",
+                "--grant existing-profile",
+                "chrome://inspect/#remote-debugging",
+                "isolated_new",
+                "remote_debugging_off",
+                "launch_grant_required",
+                "browser_profile_unreadable",
+                "browser_consent_revoked",
+                "prompt_needs_foreground",
+                "get_window_state",
+                "computer",
+                "CLI named session",
+                "browser_prepare",
+                "get_browser_state",
+                "browser_cdp",
+            ] {
+                assert!(
+                    guide.text.contains(expected),
+                    "browser guide missing {expected:?} on {platform:?}"
+                );
             }
         }
     }

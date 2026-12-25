@@ -19,7 +19,7 @@ pub mod types;
 #[cfg(test)]
 mod v2_tests;
 
-pub use endpoint::node_inspector_ws_url;
+pub use endpoint::{node_inspector_ws_url, probe_active_port, ActivePortStatus, ACTIVE_PORT};
 pub use engine::BrowserEngine;
 pub use platform::BrowserPlatform;
 pub use refusal::{BrowserRefusal, BrowserRefusalCode};

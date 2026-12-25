@@ -4,7 +4,7 @@
 //! `browser_prepare`, `get_browser_state` and `browser_cdp`.
 
 use super::cdp_ws::{CdpConnection, CdpMethodPolicy, ContextGone};
-use super::engine::{BrowserEngine, Caller, PrepareAction, PrepareRequest};
+use super::engine::{BrowserEngine, Caller, PrepareAction, PrepareError, PrepareRequest};
 use super::launch::IsolatedProfile;
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 use super::session_schema;
@@ -243,15 +243,28 @@ impl BrowserPrepareTool {
     }
 }
 
+fn invalid_prepare_arguments(detail: &str) -> ToolResult {
+    ToolResult::error(format!("browser_prepare: {detail}")).with_structured(
+        json!({"code":"invalid_arguments", "tool":"browser_prepare", "detail":detail}),
+    )
+}
+
 fn prepare_request(args: &Value) -> Result<PrepareRequest, ToolResult> {
     let given = |name: &str| args.get(name).filter(|value| !value.is_null());
     let profile = given("profile")
         .map(|value| serde_json::from_value::<IsolatedProfile>(value.clone()))
         .transpose()
-        .map_err(|error| ToolResult::error(format!("invalid browser profile request: {error}")))?;
+        .map_err(|error| {
+            invalid_prepare_arguments(&format!("invalid browser profile request: {error}"))
+        })?;
     let strategy = given("strategy");
-    if strategy.is_some_and(|strategy| strategy["kind"] != "existing_profile") {
-        return Err(ToolResult::error(
+    if strategy.is_some_and(|strategy| {
+        !strategy.as_object().is_some_and(|object| {
+            object.len() == 1
+                && object.get("kind").and_then(Value::as_str) == Some("existing_profile")
+        })
+    }) {
+        return Err(invalid_prepare_arguments(
             "invalid browser preparation strategy. Pass an object: \"strategy\": {\"kind\": \
              \"existing_profile\"}, with pid and window_id from list_windows.",
         ));
@@ -260,6 +273,7 @@ fn prepare_request(args: &Value) -> Result<PrepareRequest, ToolResult> {
     let launches = strategy.is_none() && profile.is_some() && allow_launch;
     let pid = match args.get("pid") {
         None if launches => None,
+        _ if strategy.is_some() => args.opt_i64("pid"),
         _ => Some(args.require_i64("pid")?),
     };
     Ok(PrepareRequest {
@@ -288,7 +302,12 @@ impl Tool for BrowserPrepareTool {
         let named = matches!(request.profile, Some(IsolatedProfile::IsolatedNamed { .. }));
         let prepared = match self.engine.prepare(request).await {
             Ok(prepared) => prepared,
-            Err(refusal) if refusal.code == BrowserRefusalCode::BackgroundUnavailable => {
+            Err(PrepareError::InvalidArguments(detail)) => {
+                return invalid_prepare_arguments(&detail);
+            }
+            Err(PrepareError::Refusal(refusal))
+                if refusal.code == BrowserRefusalCode::BackgroundUnavailable =>
+            {
                 return crate::delivery::background_unavailable_result_with_suggestion(
                     format!("browser_prepare refused: {}", refusal.message),
                     refusal.code.as_str(),
@@ -299,7 +318,7 @@ impl Tool for BrowserPrepareTool {
                      delivery_mode:\"foreground\" only if that fails and nobody is using the screen.",
                 )
             }
-            Err(refusal) => return refusal.to_tool_result(),
+            Err(PrepareError::Refusal(refusal)) => return refusal.to_tool_result(),
         };
         let launched = prepared.action == PrepareAction::LaunchedIsolatedBrowser;
         let message = match prepared.action {

@@ -11,8 +11,25 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Chromium writes its port and WebSocket path to this file in its profile.
-pub(super) const ACTIVE_PORT: &str = "DevToolsActivePort";
+pub const ACTIVE_PORT: &str = "DevToolsActivePort";
 const MAX_DISCOVERY_BYTES: usize = 256 * 1024;
+const MAX_ACTIVE_PORT_BYTES: u64 = 4096;
+
+/// Read-only inspection result for a browser profile's `DevToolsActivePort` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivePortStatus {
+    /// File exists, is readable, and names a loopback browser endpoint on this
+    /// port. The WebSocket path token is omitted so diagnostics never leak it.
+    Readable(u16),
+    /// File exists and is readable, but does not parse as a browser endpoint.
+    Invalid,
+    /// The file (or its parent profile directory) does not exist.
+    NotFound,
+    /// The OS denied read access to the file or its parent profile directory.
+    PermissionDenied,
+    /// Another I/O error occurred while reading the file.
+    Error(String),
+}
 
 /// The WebSocket path of a Chromium browser endpoint, never a page's.
 fn browser_path(path: &str) -> Option<&str> {
@@ -34,6 +51,43 @@ pub(super) fn active_port(profile: &Path) -> Option<(u16, String)> {
     let text = std::fs::read_to_string(profile.join(ACTIVE_PORT)).ok()?;
     let (port, path) = parse_active_port(&text)?;
     Some((port, format!("ws://127.0.0.1:{port}{path}")))
+}
+
+/// Inspect `profile/DevToolsActivePort` without modifying the filesystem or
+/// connecting to the endpoint. Opens directly (never gated on `exists()`) so
+/// OS-level `PermissionDenied` on the profile folder is preserved.
+pub fn probe_active_port(profile: &Path) -> ActivePortStatus {
+    use std::io::Read as _;
+
+    let path = profile.join(ACTIVE_PORT);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = match options.open(&path) {
+        Ok(file) => file,
+        Err(error) => {
+            return match error.kind() {
+                std::io::ErrorKind::NotFound => ActivePortStatus::NotFound,
+                std::io::ErrorKind::PermissionDenied => ActivePortStatus::PermissionDenied,
+                _ => ActivePortStatus::Error(error.to_string()),
+            };
+        }
+    };
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return ActivePortStatus::Invalid;
+    }
+    let mut text = String::new();
+    match file.take(MAX_ACTIVE_PORT_BYTES).read_to_string(&mut text) {
+        Ok(_) => match parse_active_port(&text) {
+            Some((port, _)) => ActivePortStatus::Readable(port),
+            None => ActivePortStatus::Invalid,
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            ActivePortStatus::PermissionDenied
+        }
+        Err(error) => ActivePortStatus::Error(error.to_string()),
+    }
 }
 
 fn profile_argument(args: &[String]) -> Option<PathBuf> {
@@ -208,5 +262,33 @@ mod tests {
             browser_ws_url(port).await,
             Some(format!("ws://127.0.0.1:{port}/devtools/browser/b"))
         );
+    }
+
+    #[test]
+    fn probe_active_port_distinguishes_absent_readable_invalid_and_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(probe_active_port(dir.path()), ActivePortStatus::NotFound);
+
+        let file = dir.path().join(ACTIVE_PORT);
+        std::fs::write(&file, "9222\n/devtools/browser/secret-token-123\n").unwrap();
+        let status = probe_active_port(dir.path());
+        assert_eq!(status, ActivePortStatus::Readable(9222));
+        assert!(!format!("{status:?}").contains("secret-token-123"));
+
+        std::fs::write(&file, "not-a-port\n/devtools/browser/x\n").unwrap();
+        assert_eq!(probe_active_port(dir.path()), ActivePortStatus::Invalid);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::read(&file).is_err() {
+                assert_eq!(
+                    probe_active_port(dir.path()),
+                    ActivePortStatus::PermissionDenied
+                );
+            }
+            let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+        }
     }
 }

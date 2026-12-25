@@ -1066,6 +1066,24 @@ fn an_unanswered_browser_prompt_asks_the_user_to_allow_and_retries_the_attach() 
         json!({"status": "refused", "refusal": {"code": "browser_consent_required"}}),
     );
     assert!(hint.hint.contains("Retrying will not"), "{}", hint.hint);
+
+    // A gate-aware get_browser_state refusal must not synthesize a doomed
+    // existing_profile browser_prepare next_call.
+    let missing = hint_for(
+        "get_browser_state",
+        &window_seed(),
+        true,
+        json!({"status": "refused", "refusal": {
+            "code": "browser_consent_required",
+            "detail": {"reason": "launch_grant_required", "launch_grant": "existing-profile"},
+        }}),
+    );
+    assert!(
+        missing.hint.contains("--grant existing-profile"),
+        "{}",
+        missing.hint
+    );
+    assert_eq!(call_value(&missing)["tool"], "get_window_state");
 }
 
 #[test]

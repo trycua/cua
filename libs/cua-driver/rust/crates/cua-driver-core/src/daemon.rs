@@ -126,6 +126,19 @@ impl DaemonRequest {
             client_kind: None,
         }
     }
+
+    /// Asks a daemon for its read-only, content-free authorization state
+    /// (including permission mode and active launch grants).
+    pub fn authorization_status() -> Self {
+        Self {
+            method: "authorization_status".into(),
+            name: None,
+            args: None,
+            session_id: None,
+            observation_origin: Some(ToolObservationOrigin::Direct),
+            client_kind: None,
+        }
+    }
 }
 
 impl DaemonResponse {
@@ -322,6 +335,17 @@ pub fn send_request(socket_path: &str, request: &DaemonRequest) -> anyhow::Resul
     exchange(socket_path, request, REPLY_DEADLINE)
 }
 
+/// Send one newline-delimited request bounded by `reply_deadline` across
+/// connect, write, and read.
+#[cfg(any(unix, windows))]
+pub fn send_request_with_timeout(
+    socket_path: &str,
+    request: &DaemonRequest,
+    reply_deadline: Duration,
+) -> anyhow::Result<DaemonResponse> {
+    exchange(socket_path, request, reply_deadline)
+}
+
 #[cfg(any(unix, windows))]
 fn exchange(
     socket_path: &str,
@@ -352,6 +376,34 @@ fn exchange(
 #[cfg(not(any(unix, windows)))]
 pub fn send_request(socket_path: &str, _request: &DaemonRequest) -> anyhow::Result<DaemonResponse> {
     anyhow::bail!("daemon client not supported on this platform (socket path: {socket_path})");
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn send_request_with_timeout(
+    socket_path: &str,
+    _request: &DaemonRequest,
+    _reply_deadline: Duration,
+) -> anyhow::Result<DaemonResponse> {
+    anyhow::bail!("daemon client not supported on this platform (socket path: {socket_path})");
+}
+
+/// Query a running daemon's read-only authorization status with a short
+/// deadline so startup and `doctor` probes never hang behind a wedged daemon.
+pub fn request_authorization_status(socket_path: &str) -> anyhow::Result<serde_json::Value> {
+    let response = send_request_with_timeout(
+        socket_path,
+        &DaemonRequest::authorization_status(),
+        PRESENCE_REPLY_DEADLINE,
+    )?;
+    if !response.ok {
+        anyhow::bail!(
+            "daemon authorization_status request failed: {}",
+            response.error.unwrap_or_else(|| "unknown error".into())
+        );
+    }
+    response
+        .result
+        .ok_or_else(|| anyhow::anyhow!("daemon authorization_status response omitted result"))
 }
 
 #[cfg(test)]

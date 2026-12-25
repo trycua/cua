@@ -636,7 +636,9 @@ fn send_click_synthesized_mods_impl(
     modifiers: &[&str],
     mode: ClickMode,
 ) -> Result<()> {
-    let activate = mode != ClickMode::NonActivating;
+    // Desktop clicks let Windows route the screen point without changing focus first.
+    let activate = mode == ClickMode::Window;
+    let restack = mode == ClickMode::NonActivating;
     let target = HWND(target as *mut _);
     if target.0.is_null() {
         bail!("invalid target hwnd");
@@ -729,17 +731,12 @@ fn send_click_synthesized_mods_impl(
         };
         // Only a non-activating send raises the target above other windows.
         let was_topmost =
-            !activate && (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0 != 0;
+            restack && (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0 != 0;
         let dispatch = cua_driver_core::desktop_state::Dispatch::current();
         let reuse_foreground_guard = activate
             && !DesktopMode::foreground()
             && dispatch.has_active_foreground_worker(target.0 as u64);
-        let _worker = if mode == ClickMode::Desktop {
-            if !crate::input::force_foreground_assisted(target).0 {
-                refuse_foreground!("desktop target not active");
-            }
-            None
-        } else if reuse_foreground_guard {
+        let _worker = if mode == ClickMode::Desktop || reuse_foreground_guard {
             None
         } else {
             Some(crate::focus::pointer(target, prev_fg, activate)?)
@@ -761,8 +758,8 @@ fn send_click_synthesized_mods_impl(
         let visible_before = foreground_target
             .map(|target| crate::win32::visible_windows(target.pid))
             .unwrap_or_default();
-        let noactivate = (!activate).then(|| crate::input::NoActivateGuard::arm(target));
-        if !activate {
+        let noactivate = restack.then(|| crate::input::NoActivateGuard::arm(target));
+        if restack {
             let _ = SetWindowPos(
                 target,
                 Some(HWND_TOPMOST),
@@ -840,7 +837,7 @@ fn send_click_synthesized_mods_impl(
             }
         }
 
-        if !activate {
+        if restack {
             restore_order(target, prev_fg, was_topmost);
         }
         if let Some(previous) = prev_cursor {

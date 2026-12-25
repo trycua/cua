@@ -78,7 +78,7 @@ browser_cdp '{"session":"run-1","target_id":"bt-1","tab_id":"tab-1","method":"Pa
 browser_cdp '{"session":"run-1","target_id":"bt-1","tab_id":"tab-1","method":"Runtime.evaluate","params":{"expression":"document.title","returnByValue":true}}'
 ```
 
-- Replies carry `status: "ok"`, `nav_epoch`, and `result` (or `interrupted_by_navigation: true` when a document replacement occurred—re-read before retrying).
+- Replies carry `status: "ok"`, `nav_epoch`, and `result` (or `interrupted_by_navigation: true` when a document replacement occurred; re-read before retrying).
 - Use `Page.getFrameTree` for the committed top-frame URL, `Accessibility.getFullAXTree` for the page tree, `Page.captureScreenshot` (`{"format":"png"}`) for a viewport screenshot, and `Runtime.callFunctionOn` with arguments for data values (discard object IDs after navigation or reconnect).
 - Use `Input.insertText`, `Input.dispatchKeyEvent`, and `Input.dispatchMouseEvent` (viewport CSS pixels) for input. Background mode refuses input that would activate the window; pass `delivery_mode: "foreground"` only when authorized.
 - For a blocking JS dialog, inspect `refusal.detail.dialog` and call `Page.handleJavaScriptDialog` with `{"accept":true}` or `{"accept":false}` when authorized. For clipboard transfer, use `clipboard_write` and verify with `clipboard_read` when permitted.
@@ -97,7 +97,7 @@ When browser attachment is unavailable, refused in the background, or disallowed
 
 - **Default MCP:** select the PID with `apps({"select":PID})` and use `computer`.
 - **CLI and legacy MCP:** read the window with `get_window_state` and act via `element_token` (`set_value`, `click`, `invoke_menu`). If the first read shows only browser chrome, read again.
-- Never fall back to desktop-target pointer tools for a web page—they move the user's real pointer.
+- Never fall back to desktop-target pointer tools for a web page. They move the user's real pointer.
 
 ## 4. Refusals and recovery
 

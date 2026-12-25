@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.35.6](https://github.com/trycua/cua/compare/cua-sdk-v0.35.5...cua-sdk-v0.35.6) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua:** defer Lume start metadata until the VM exists ([#10393](https://github.com/trycua/cua/issues/10393)) ([8fd0647](https://github.com/trycua/cua/commit/8fd0647a582631508764f226ae37d8e8a8479495))
+
+
+### Performance Improvements
+
+* **cua-cli:** stop loading the system certificates in every command ([#10348](https://github.com/trycua/cua/issues/10348)) ([54508c4](https://github.com/trycua/cua/commit/54508c4e2d0f79311071ee10650dddd7c9dc1bcb))
+
 ## [0.35.5](https://github.com/trycua/cua/compare/cua-sdk-v0.35.4...cua-sdk-v0.35.5) (2026-12-25)
 
 

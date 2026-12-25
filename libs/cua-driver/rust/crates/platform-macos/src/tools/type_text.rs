@@ -274,7 +274,9 @@ impl super::backend::Native {
         // helper windows. Wrap so callers see them in the result suffix
         // and the wildcard suppressor catches reflex activations.
         let prior_front = focus_guard::prior_front();
-        let snapshot = WindowChangeDetector::snapshot(prior_front);
+        let mut pre_type_windows = crate::windows::OnScreenWindows::default();
+        let snapshot =
+            WindowChangeDetector::snapshot_with_windows(prior_front, &mut pre_type_windows);
 
         // Terminal-emulator short-circuit: when the target pid belongs
         // to a known terminal (Ghostty / Terminal.app / iTerm2 / …), the
@@ -286,10 +288,11 @@ impl super::backend::Native {
         let blocking_policy = keyboard_policy.clone();
         let prompt = call.prompt;
         let native_guard = element_guard.clone();
-        let result = focus_guard::with_focus_suppressed(
+        let result = focus_guard::with_focus_suppressed_with_windows(
             (!delivery_mode.is_foreground()).then_some(pid),
             prior_front,
             "type_text.AXSelectedText",
+            pre_type_windows,
             || async move {
                 spawn_blocking(move || {
                     let _native_guard = native_guard;
@@ -892,7 +895,8 @@ async fn background_keyboard_policy(
     let action = super::window_keyboard_action(BackgroundAction::InsertText);
     let (facts, decision) = match spawn_blocking(move || {
         let element_ptr = element_guard.as_ref().map(|guard| guard.as_ptr());
-        let mut source = super::LiveFactSource::new(pid, window_id, element_ptr);
+        let mut source =
+            super::LiveFactSource::for_action(pid, window_id, element_ptr, action, locked_input);
         let (facts, decision, _) = cua_driver_core::background_retry::decide_with_retry(
             &mut source,
             cua_driver_core::background_retry::RetryPolicy::DEFAULT,
@@ -3826,5 +3830,55 @@ mod tests {
             || start + CLOCK_STEP * reads.get(),
         );
         (outcome, reads.get())
+    }
+
+    #[test]
+    fn live_fact_source_for_action_and_pre_type_snapshot_contract() {
+        use cua_driver_core::background_input::BackgroundAction;
+
+        let unlocked_exact = crate::tools::LiveFactSource::for_action(
+            42,
+            7,
+            None,
+            BackgroundAction::ExactWindowKeys,
+            false,
+        );
+        assert!(!unlocked_exact.count_competing_keyboard);
+        assert!(!unlocked_exact.count_locked_siblings);
+
+        let locked_insert = crate::tools::LiveFactSource::for_action(
+            42,
+            7,
+            None,
+            BackgroundAction::InsertText,
+            true,
+        );
+        assert!(locked_insert.count_competing_keyboard);
+        assert!(locked_insert.count_locked_siblings);
+
+        let mut cache = crate::windows::OnScreenWindows::default();
+        let mut captures = 0usize;
+        let _ = cache.get_or_capture_with(|| {
+            captures += 1;
+            vec![crate::windows::WindowDescription {
+                window_id: 7,
+                pid: 42,
+                app_name: "App".into(),
+                title: "Doc".into(),
+                bounds: crate::windows::WindowBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 400.0,
+                    height: 300.0,
+                },
+                layer: 0,
+                is_on_screen: true,
+                alpha: 1.0,
+            }]
+        });
+        assert_eq!(captures, 1);
+        assert_eq!(cache.clone().as_deref().expect("reused").len(), 1);
+        cache.clear();
+        assert!(cache.as_deref().is_none());
     }
 }

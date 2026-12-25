@@ -525,9 +525,32 @@ impl Snapshot {
     }
 }
 
+/// Filter raw on-screen window descriptions to layer-0 entries without
+/// building z-index maps or sorting.
+fn layer0_host_windows(descriptions: Vec<WindowDescription>) -> Vec<WindowInfo> {
+    descriptions
+        .into_iter()
+        .filter(|w| w.layer == 0)
+        .map(|w| WindowInfo {
+            window_id: w.window_id,
+            pid: w.pid,
+            app_name: w.app_name,
+            title: w.title,
+            bounds: w.bounds,
+            layer: w.layer,
+            z_index: None,
+            is_on_screen: w.is_on_screen,
+            current_space_id: None,
+            on_current_space: None,
+            space_ids: None,
+            kind: Default::default(),
+        })
+        .collect()
+}
+
 /// The host's visible layer-0 windows.
 fn host_windows() -> Vec<WindowInfo> {
-    windows::visible_windows_without_spaces()
+    layer0_host_windows(windows::on_screen_descriptions())
 }
 
 /// Sample visible layer-0 windows and the frontmost pid.
@@ -1227,5 +1250,31 @@ mod tests {
         assert_eq!(opened.new_windows[0].app_name, "Other");
         assert_eq!(opened.new_windows[0].title, "Dialog");
         desktop().end_detached();
+    }
+
+    #[test]
+    fn layer0_host_windows_matches_layer0_filter_without_z_index() {
+        let mut off_screen = desc(5, 9, 0, "Hidden", "Off");
+        off_screen.is_on_screen = false;
+        let filtered = layer0_host_windows(vec![
+            desc(1, 7, 101, "App", "Menu"),
+            desc(2, 7, 0, "App", "Main"),
+            desc(3, 8, -1, "Desktop", "Wallpaper"),
+            desc(4, 8, 25, "Status", "Bar"),
+            off_screen,
+            desc(6, 9, 0, "Editor", "Doc"),
+        ]);
+        let ids: Vec<u32> = filtered.iter().map(|w| w.window_id).collect();
+        assert_eq!(ids, vec![2, 5, 6]);
+        assert_eq!(filtered[0].pid, 7);
+        assert_eq!(filtered[0].app_name, "App");
+        assert_eq!(filtered[0].title, "Main");
+        assert_eq!(filtered[0].layer, 0);
+        assert!(filtered[0].z_index.is_none());
+        assert!(filtered[0].current_space_id.is_none());
+        assert!(filtered[0].on_current_space.is_none());
+        assert!(filtered[0].space_ids.is_none());
+        assert!(!filtered[1].is_on_screen);
+        assert_eq!(filtered[2].title, "Doc");
     }
 }

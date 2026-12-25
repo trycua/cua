@@ -727,26 +727,9 @@ pub(crate) fn key_scope_or_refusal(
 /// press is routed to `window_id` by number, so it would land on the window
 /// under the popup the caller sees. Foreground delivery is not checked: it
 /// goes through the HID tap and hits the surface on top.
-pub(crate) async fn refuse_point_under_own_popup(
-    pid: i32,
-    window_id: u32,
-    x: f64,
-    y: f64,
-) -> Result<(), cua_driver_core::protocol::ToolResult> {
-    refuse_point_under_own_popup_with_windows(
-        pid,
-        window_id,
-        x,
-        y,
-        crate::windows::OnScreenWindows::default(),
-    )
-    .await
-    .map(|_| ())
-}
-
-/// Like [`refuse_point_under_own_popup`], reusing or populating a
-/// request-scoped on-screen snapshot so subsequent pre-action checks avoid
-/// repeating `CGWindowListCopyWindowInfo`.
+///
+/// Reuses or populates a request-scoped on-screen snapshot so subsequent
+/// pre-action checks avoid repeating `CGWindowListCopyWindowInfo`.
 pub(crate) async fn refuse_point_under_own_popup_with_windows(
     pid: i32,
     window_id: u32,

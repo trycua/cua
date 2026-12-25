@@ -962,8 +962,7 @@ pub fn drag_foreground(
     let (from, to) = (drag.from.screen, drag.to.screen);
     // The drag presses at its start and releases at its end; either landing
     // on a prompt would answer it.
-    crate::security_prompt::refuse_point(prompt, from.0, from.1)?;
-    crate::security_prompt::refuse_point(prompt, to.0, to.1)?;
+    crate::security_prompt::refuse_points(prompt, &[from, to])?;
     let step_delay = Duration::from_millis(drag.duration_ms / drag.steps.max(1) as u64);
 
     with_global_modifier_keys(drag.modifiers, |flags| {

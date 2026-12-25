@@ -130,6 +130,7 @@ impl super::backend::Native {
         // A toolkit that reads the hardware pointer (Tk) or drops routed
         // mouse events (LibreOffice VCL) cannot take a background gesture;
         // refuse before any activation or dispatch.
+        let mut pre_drag_windows = crate::windows::OnScreenWindows::default();
         if !fg {
             if let Err(refusal) = super::pixel_route::resolve(
                 pid,
@@ -142,11 +143,18 @@ impl super::backend::Native {
             {
                 return refusal;
             }
-            if let Err(refusal) =
-                super::refuse_point_under_own_popup(pid, wid, from_sx, from_sy).await
+            pre_drag_windows = match super::refuse_point_under_own_popup_with_windows(
+                pid,
+                wid,
+                from_sx,
+                from_sy,
+                pre_drag_windows,
+            )
+            .await
             {
-                return refusal;
-            }
+                Ok(windows) => windows,
+                Err(refusal) => return refusal,
+            };
             // Chromium reads a mouse event's held buttons from the hardware
             // state, which a window-routed press does not change, so an
             // Electron page sees the drag moves with buttons == 0, releases
@@ -170,6 +178,8 @@ impl super::backend::Native {
         }
 
         // Animate agent cursor along drag path (start → end).
+        // `animate_cursor_to` queues the glide on the overlay thread without
+        // blocking or altering app window stacking.
         crate::cursor::overlay::send_command(
             cursor_key.clone(),
             cursor_overlay::OverlayCommand::PinAbove(wid as u64),
@@ -186,7 +196,11 @@ impl super::backend::Native {
         let snapshot = if fg {
             WindowChangeDetector::snapshot(prior_front)
         } else {
-            WindowChangeDetector::snapshot_allowing_activation(prior_front, pid)
+            WindowChangeDetector::snapshot_allowing_activation_with_windows(
+                prior_front,
+                pid,
+                &mut pre_drag_windows,
+            )
         };
 
         // Background prologue, as for a background pixel click: keep the
@@ -195,15 +209,29 @@ impl super::backend::Native {
         let _key_focus = if fg {
             None
         } else {
-            spawn_blocking(move || crate::key_focus_guard::protect(pid))
-                .await
-                .ok()
-                .flatten()
+            let guard_windows = pre_drag_windows.clone();
+            spawn_blocking(move || {
+                crate::key_focus_guard::protect_with_windows(pid, guard_windows.as_deref())
+            })
+            .await
+            .ok()
+            .flatten()
         };
+        // Move/drop `pre_drag_windows` here so the snapshot cannot be reused
+        // after `BackgroundPixelFocus::enter_with_windows` activates or sleeps.
         let focus = if fg {
+            drop(pre_drag_windows);
             None
         } else {
-            match BackgroundPixelFocus::enter(undo, (pid, wid), prior_front, &cursor_key).await {
+            match BackgroundPixelFocus::enter_with_windows(
+                undo,
+                (pid, wid),
+                prior_front,
+                &cursor_key,
+                pre_drag_windows,
+            )
+            .await
+            {
                 Ok(focus) => Some(focus),
                 Err(refusal) => return refusal,
             }
@@ -792,5 +820,53 @@ mod tests {
         let other = delivery_failed(anyhow::anyhow!("window never focused"));
         assert_eq!(other.is_error, Some(true));
         assert!(other.structured_content.is_none());
+    }
+
+    #[test]
+    fn pre_drag_snapshot_reuses_single_capture_and_recaptures_after_clear() {
+        let make_desc = |window_id, pid, layer, title: &str| crate::windows::WindowDescription {
+            window_id,
+            pid,
+            app_name: "App".into(),
+            title: title.into(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        let mut cache = crate::windows::OnScreenWindows::default();
+        let mut captures = 0usize;
+        let initial = cache.get_or_capture_with(|| {
+            captures += 1;
+            vec![make_desc(1, 10, 0, "Front"), make_desc(2, 42, 0, "Target")]
+        });
+        assert_eq!(initial.len(), 2);
+        let shared = cache.clone();
+        let reused = shared.as_deref().expect("snapshot shared via clone");
+        assert!(!crate::key_focus_guard::target_above_front_descriptions(
+            reused, 42, 10
+        ));
+        assert_eq!(
+            crate::windows::frontmost_visible_layer0_window_id(reused, 10),
+            Some(1)
+        );
+        assert_eq!(captures, 1);
+
+        // Clearing across a mutating/activating boundary drops the snapshot.
+        cache.clear();
+        assert!(cache.as_deref().is_none());
+        let refreshed = cache.get_or_capture_with(|| {
+            captures += 1;
+            vec![make_desc(2, 42, 0, "Target"), make_desc(1, 10, 0, "Front")]
+        });
+        assert!(crate::key_focus_guard::target_above_front_descriptions(
+            refreshed, 42, 10
+        ));
+        assert_eq!(captures, 2);
     }
 }

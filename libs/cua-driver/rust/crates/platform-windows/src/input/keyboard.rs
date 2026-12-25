@@ -2038,6 +2038,117 @@ mod extended_key_tests {
 }
 
 #[cfg(test)]
+mod punctuation_chord_layout_tests {
+    use super::*;
+    use std::hint::black_box;
+    use windows::core::HSTRING;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayoutList, LoadKeyboardLayoutW, UnloadKeyboardLayout, KLF_NOTELLSHELL,
+    };
+
+    fn loaded_layouts() -> Vec<HKL> {
+        let mut layouts = vec![HKL::default(); unsafe { GetKeyboardLayoutList(None) } as usize];
+        let count = unsafe { GetKeyboardLayoutList(Some(&mut layouts)) };
+        layouts.truncate(count as usize);
+        layouts
+    }
+
+    /// Loads a layout without activating it and unloads it on drop, unless the
+    /// session already had it.
+    struct Layout {
+        hkl: HKL,
+        added: bool,
+    }
+
+    impl Layout {
+        fn load(klid: &str) -> Self {
+            let before = loaded_layouts();
+            let hkl = unsafe { LoadKeyboardLayoutW(&HSTRING::from(klid), KLF_NOTELLSHELL) }
+                .expect("load keyboard layout");
+            let layout = Self {
+                hkl,
+                added: !before.contains(&hkl),
+            };
+            // Windows returns the default layout when it cannot load this one.
+            let language = u32::from_str_radix(klid, 16).unwrap() as u16;
+            assert_eq!(hkl.0 as usize as u16, language, "{klid} was not loaded");
+            layout
+        }
+    }
+
+    impl Drop for Layout {
+        fn drop(&mut self) {
+            if self.added {
+                let _ = unsafe { UnloadKeyboardLayout(self.hkl) };
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "loads keyboard layouts into the session; ci-rust-windows.yml selects it"]
+    fn punctuation_chords_resolve_on_real_layouts() {
+        for (klid, chords) in [
+            // Russian
+            (
+                "00000419",
+                &[
+                    ("[", 0xDB),
+                    ("]", 0xDD),
+                    (";", 0xBA),
+                    ("'", 0xDE),
+                    ("`", 0xC0),
+                    (",", 0xBC),
+                    (".", 0xBE),
+                    ("/", 0xBF),
+                    ("-", 0xBD),
+                    ("=", 0xBB),
+                ][..],
+            ),
+            // UK
+            (
+                "00000809",
+                &[("'", 0xC0), ("`", 0xDF), ("[", 0xDB), ("/", 0xBF)],
+            ),
+            // German
+            (
+                "00000407",
+                &[("/", 0xBF), ("=", 0xBB), ("-", 0xBD), (".", 0xBE)],
+            ),
+            // French AZERTY
+            ("0000040C", &[(";", 0xBE), (",", 0xBC), ("=", 0xBB)]),
+        ] {
+            let layout = Layout::load(klid);
+            for &(key, expected) in chords {
+                let Some(Press::Key { vk, scan }) = punctuation_chord_on_layout(key, || layout.hkl)
+                else {
+                    panic!("{klid} {key}: not resolved as a key");
+                };
+                assert_eq!(vk.0, expected, "{klid} {key}");
+                assert_ne!(scan, 0, "{klid} {key}");
+            }
+        }
+
+        const CALLS: u32 = 1000;
+        let start = Instant::now();
+        for _ in 0..CALLS {
+            let vk = key_name_to_vk(black_box("/")).expect("resolve '/'");
+            black_box(unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) });
+        }
+        let without_target = start.elapsed() / CALLS;
+        let target = unsafe { GetForegroundWindow() };
+        let start = Instant::now();
+        for _ in 0..CALLS {
+            let _ = black_box(resolve_press(target, black_box("/"), &["ctrl"]).expect("ctrl+/"));
+        }
+        let on_target = start.elapsed() / CALLS;
+        eprintln!(
+            "ctrl+/ mean per call: {without_target:?} on the driver thread's layout, \
+             {on_target:?} on the target's layout (target {target:?})"
+        );
+    }
+}
+
+#[cfg(test)]
 mod text_unit_tests {
     use super::*;
 

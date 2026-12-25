@@ -30,6 +30,14 @@ Authority=Developer ID Certification Authority
 Authority=Apple Root CA
 TeamIdentifier={TEAM}
 """
+SIGNED_HELPER_DETAILS = f"""Executable=/x
+Identifier=com.trycua.driver.launch-helper
+CodeDirectory v=20500 size=62557 flags=0x12000(library-validation,runtime) hashes=1944+7 location=embedded
+Authority=Developer ID Application: Cua AI, Inc. ({TEAM})
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+TeamIdentifier={TEAM}
+"""
 ADHOC_DETAILS = """Identifier=cua_driver-98a9f20745f8bdbc
 CodeDirectory v=20400 size=264984 flags=0x20002(adhoc,linker-signed) hashes=8277+0 location=embedded
 TeamIdentifier=not set
@@ -67,6 +75,8 @@ def make_darwin_artifacts(root: Path, version: str = VERSION, *, omit: str = "")
                 _add(tar, f"{stage}/CuaDriver.app/Contents/Info.plist", b"<plist/>")
                 _add(tar, f"{stage}/CuaDriver.app/Contents/MacOS/cua-driver")
                 _add(tar, f"{stage}/CuaDriver.app/Contents/MacOS/cua-cursor-theme")
+                if omit != "cua-launch-helper":
+                    _add(tar, f"{stage}/CuaDriver.app/Contents/Helpers/cua-launch-helper")
     with tarfile.open(root / f"cua-driver-rs-{version}-darwin-universal-binary.tar.gz", "w:gz") as tar:
         for name in STANDALONE_MACHO:
             if name != omit:
@@ -121,7 +131,12 @@ class FakeMacTools:
             requirement = self.requirement or gate.expected_designated_requirement(self.team)
             return CommandResult(0, f"Executable={target}\ndesignated => {requirement}\n")
         if tool == "codesign":
-            details = ADHOC_DETAILS if adhoc else SIGNED_DETAILS.replace(TEAM, self.team)
+            if adhoc:
+                details = ADHOC_DETAILS
+            elif target.name == "cua-launch-helper":
+                details = SIGNED_HELPER_DETAILS.replace(TEAM, self.team)
+            else:
+                details = SIGNED_DETAILS.replace(TEAM, self.team)
             return CommandResult(0, details)
         if tool == "spctl":
             if not self.notarized:
@@ -472,6 +487,7 @@ def _add_darwin_slim_and_arch_archives(root: Path, version: str = VERSION) -> No
             _add(tar, f"{cli_stage}/CuaDriver.app/Contents/Info.plist", b"<plist/>")
             _add(tar, f"{cli_stage}/CuaDriver.app/Contents/MacOS/cua-driver")
             _add(tar, f"{cli_stage}/CuaDriver.app/Contents/MacOS/cua-cursor-theme")
+            _add(tar, f"{cli_stage}/CuaDriver.app/Contents/Helpers/cua-launch-helper")
             _add(tar, f"{cli_stage}/LICENSE", b"MIT")
             _add(tar, f"{cli_stage}/THIRD_PARTY_NOTICES.md", b"notices")
         with tarfile.open(root / f"cua-driver-rs-{version}-darwin-{arch}-binary.tar.gz", "w:gz") as tar:
@@ -512,6 +528,34 @@ def test_macos_unsigned_slim_app_or_arch_sdk_fails_closed(tmp_path: Path) -> Non
     assert any("darwin-arm64-binary.tar.gz:libcua_driver_sdk.dylib" in f for f in unsigned_sdk.failures)
     unsigned_app = verify_macos(root, VERSION, run=FakeMacTools(notarized=False))
     assert any("darwin-arm64-cli.tar.gz:CuaDriver.app" in f for f in unsigned_app.failures)
+
+
+def test_missing_or_misconfigured_launch_helper_fails_unless_legacy(tmp_path: Path) -> None:
+    root = make_darwin_artifacts(tmp_path / "missing-helper", omit="cua-launch-helper")
+    missing = verify_macos(root, VERSION, run=FakeMacTools())
+    assert len(missing.failures) == 3
+    assert all(
+        "CuaDriver.app: Contents/Helpers/cua-launch-helper is missing" in f
+        for f in missing.failures
+    )
+    legacy = verify_macos(root, VERSION, legacy_unsigned_node_runtime=True, run=FakeMacTools())
+    assert legacy.failures == []
+
+    full = make_darwin_artifacts(tmp_path / "wrong-helper-id")
+    base = FakeMacTools()
+
+    def wrong_helper(argv):
+        if argv[0] == "codesign" and "-dvv" in argv and Path(argv[-1]).name == "cua-launch-helper":
+            return CommandResult(0, SIGNED_DETAILS)
+        return base(argv)
+
+    bad = verify_macos(full, VERSION, run=wrong_helper)
+    assert len(bad.failures) == 3
+    assert all(
+        "signing identifier is not com.trycua.driver.launch-helper" in f
+        and "library validation is not enabled" in f
+        for f in bad.failures
+    )
 
 
 def test_windows_slim_cli_archives_are_verified(tmp_path: Path) -> None:

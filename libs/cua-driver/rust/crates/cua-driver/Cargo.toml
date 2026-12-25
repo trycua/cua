@@ -10,6 +10,10 @@ default-run = "cua-driver"
 name = "cua-driver"
 path = "src/main.rs"
 
+[[bin]]
+name = "cua-launch-helper"
+path = "src/bin/cua_launch_helper.rs"
+
 [dependencies]
 tokio = { workspace = true }
 serde = { workspace = true }

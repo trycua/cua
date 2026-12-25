@@ -195,6 +195,7 @@ def test_roundtrip_and_rejection_of_stale_or_corrupt_binaries(desktop, monkeypat
         if not windows:
             expected.extend(["-p", "cursor-theme-cli"])
             (release / ("cua-cursor-theme" + desktop.EXE)).write_bytes(b"cursor")
+            (release / ("cua-launch-helper" + desktop.EXE)).write_bytes(b"helper")
         assert args == expected
         (release / ("cua-driver" + desktop.EXE)).write_bytes(b"binary")
 
@@ -211,6 +212,7 @@ def test_roundtrip_and_rejection_of_stale_or_corrupt_binaries(desktop, monkeypat
     assert (release / ("cua-driver" + desktop.EXE)).read_bytes() == b"binary"
     if not windows:
         assert (release / ("cua-cursor-theme" + desktop.EXE)).read_bytes() == b"cursor"
+        assert (release / ("cua-launch-helper" + desktop.EXE)).read_bytes() == b"helper"
     shutil.rmtree(release)
     monkeypatch.setattr(shutil, "copyfileobj", lambda src, dest: dest.write(b"corrupt"))
     with pytest.raises(ValueError, match="corrupt"):

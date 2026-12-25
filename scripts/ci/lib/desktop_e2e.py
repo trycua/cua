@@ -143,6 +143,8 @@ def transfer(mode, part, lanes):
         names = ["cua-driver"]
         if HOST != "win32" and lanes != "queue":
             names.append("cua-cursor-theme")
+        if HOST == "darwin" and lanes != "queue":
+            names.append("cua-launch-helper")
         paths = {name: TARGET / "release" / (name + EXE) for name in names}
     else:
         paths = test_paths(lanes)

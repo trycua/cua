@@ -160,6 +160,7 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
         "cua_driver_node_runtime.node",
         "cua_driver_abi.h",
         "CuaDriver.app/Contents/Info.plist",
+        "CuaDriver.app/Contents/Helpers/cua-launch-helper",
         "CuaDriver.app/Contents/MacOS/cua-driver",
         "CuaDriver.app/Contents/MacOS/cua-cursor-theme",
         "CuaDriver.app/Contents/Resources/AppIcon.icns",
@@ -174,6 +175,7 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
         "cua-cursor-theme",
         "libcua_driver_sdk.dylib",
         "cua_driver_node_runtime.node",
+        "CuaDriver.app/Contents/Helpers/cua-launch-helper",
         "CuaDriver.app/Contents/MacOS/cua-driver",
         "CuaDriver.app/Contents/MacOS/cua-cursor-theme",
     )
@@ -186,6 +188,7 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
                 (
                     f"{stage}/cua-driver",
                     f"{stage}/cua-cursor-theme",
+                    f"{stage}/CuaDriver.app/Contents/Helpers/cua-launch-helper",
                     f"{stage}/CuaDriver.app/Contents/MacOS/cua-driver",
                     f"{stage}/CuaDriver.app/Contents/MacOS/cua-cursor-theme",
                 ),
@@ -197,11 +200,13 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
 
     macos_app_payload = (
         "CuaDriver.app/Contents/Info.plist",
+        "CuaDriver.app/Contents/Helpers/cua-launch-helper",
         "CuaDriver.app/Contents/MacOS/cua-driver",
         "CuaDriver.app/Contents/MacOS/cua-cursor-theme",
         "CuaDriver.app/Contents/Resources/AppIcon.icns",
     )
     macos_app_binaries = (
+        "CuaDriver.app/Contents/Helpers/cua-launch-helper",
         "CuaDriver.app/Contents/MacOS/cua-driver",
         "CuaDriver.app/Contents/MacOS/cua-cursor-theme",
     )

@@ -59,6 +59,8 @@ WINDOWS_ARCHES = ("x86_64", "arm64")
 NODE_RUNTIME = "cua_driver_node_runtime.node"
 SIGNED_MACHO_FILES = ("cua-driver", "cua-cursor-theme", "libcua_driver_sdk.dylib", NODE_RUNTIME)
 APP_EXECUTABLES = ("Contents/MacOS/cua-driver", "Contents/MacOS/cua-cursor-theme")
+LAUNCH_HELPER_EXECUTABLE = "Contents/Helpers/cua-launch-helper"
+LAUNCH_HELPER_IDENTIFIER = "com.trycua.driver.launch-helper"
 PE_SUFFIXES = (".exe", ".dll", ".node")
 
 
@@ -108,7 +110,15 @@ def _team_pattern(team_id: str) -> re.Pattern[str]:
 
 
 def check_developer_id_signature(
-    path: Path, label: str, team_id: str, run: Runner, report: Report, *, deep: bool
+    path: Path,
+    label: str,
+    team_id: str,
+    run: Runner,
+    report: Report,
+    *,
+    deep: bool,
+    identifier: str | None = None,
+    require_library_validation: bool = False,
 ) -> bool:
     """codesign --verify plus identity details shared by apps and bare Mach-O."""
     verify = ["codesign", "--verify", "--strict", "--verbose=2"]
@@ -133,6 +143,16 @@ def check_developer_id_signature(
         problems.append("leaf authority is not a Developer ID Application certificate")
     if not re.search(r"^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*\bruntime\b", details.output, re.MULTILINE):
         problems.append("hardened runtime is not enabled")
+    if require_library_validation and not re.search(
+        r"^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*\blibrary-validation\b",
+        details.output,
+        re.MULTILINE,
+    ):
+        problems.append("library validation is not enabled")
+    if identifier is not None and not re.search(
+        rf"^Identifier={re.escape(identifier)}$", details.output, re.MULTILINE
+    ):
+        problems.append(f"signing identifier is not {identifier}")
     if re.search(r"^CodeDirectory .*\badhoc\b", details.output, re.MULTILINE):
         problems.append("signature is ad hoc")
     if problems:
@@ -235,6 +255,47 @@ def _extract_tar(archive: Path, destination: Path, run: Runner) -> bool:
     return result.returncode == 0
 
 
+def _verify_app_bundle(
+    app: Path,
+    name: str,
+    team_id: str,
+    run: Runner,
+    report: Report,
+    *,
+    legacy_unsigned_node_runtime: bool,
+) -> None:
+    if not app.is_dir():
+        report.fail(f"{name}: CuaDriver.app is missing")
+        return
+    label = f"{name}:CuaDriver.app"
+    if check_developer_id_signature(app, label, team_id, run, report, deep=True):
+        check_designated_requirement(app, label, team_id, run, report)
+        check_notarized(app, label, team_id, run, report, assessment="exec")
+    for executable in APP_EXECUTABLES:
+        inner = app / executable
+        if inner.is_file():
+            check_developer_id_signature(
+                inner, f"{label}/{executable}", team_id, run, report, deep=False
+            )
+        else:
+            report.fail(f"{label}: {executable} is missing")
+    if not legacy_unsigned_node_runtime:
+        helper = app / LAUNCH_HELPER_EXECUTABLE
+        if helper.is_file():
+            check_developer_id_signature(
+                helper,
+                f"{label}/{LAUNCH_HELPER_EXECUTABLE}",
+                team_id,
+                run,
+                report,
+                deep=False,
+                identifier=LAUNCH_HELPER_IDENTIFIER,
+                require_library_validation=True,
+            )
+        else:
+            report.fail(f"{label}: {LAUNCH_HELPER_EXECUTABLE} is missing")
+
+
 def verify_macos(
     artifacts: Path,
     version: str,
@@ -287,45 +348,25 @@ def verify_macos(
             elif name.endswith("-cli.tar.gz"):
                 root = destination / name.removesuffix(".tar.gz")
                 verify_bare_files = False
-                app = root / "CuaDriver.app"
-                if not app.is_dir():
-                    report.fail(f"{name}: CuaDriver.app is missing")
-                else:
-                    label = f"{name}:CuaDriver.app"
-                    if check_developer_id_signature(
-                        app, label, team_id, run, report, deep=True
-                    ):
-                        check_designated_requirement(app, label, team_id, run, report)
-                        check_notarized(app, label, team_id, run, report, assessment="exec")
-                    for executable in APP_EXECUTABLES:
-                        inner = app / executable
-                        if inner.is_file():
-                            check_developer_id_signature(
-                                inner, f"{label}/{executable}", team_id, run, report, deep=False
-                            )
-                        else:
-                            report.fail(f"{label}: {executable} is missing")
+                _verify_app_bundle(
+                    root / "CuaDriver.app",
+                    name,
+                    team_id,
+                    run,
+                    report,
+                    legacy_unsigned_node_runtime=legacy_unsigned_node_runtime,
+                )
             else:
                 root = destination / name.removesuffix(".tar.gz")
                 verify_bare_files = True
-                app = root / "CuaDriver.app"
-                if not app.is_dir():
-                    report.fail(f"{name}: CuaDriver.app is missing")
-                else:
-                    label = f"{name}:CuaDriver.app"
-                    if check_developer_id_signature(
-                        app, label, team_id, run, report, deep=True
-                    ):
-                        check_designated_requirement(app, label, team_id, run, report)
-                        check_notarized(app, label, team_id, run, report, assessment="exec")
-                    for executable in APP_EXECUTABLES:
-                        inner = app / executable
-                        if inner.is_file():
-                            check_developer_id_signature(
-                                inner, f"{label}/{executable}", team_id, run, report, deep=False
-                            )
-                        else:
-                            report.fail(f"{label}: {executable} is missing")
+                _verify_app_bundle(
+                    root / "CuaDriver.app",
+                    name,
+                    team_id,
+                    run,
+                    report,
+                    legacy_unsigned_node_runtime=legacy_unsigned_node_runtime,
+                )
             if verify_bare_files:
                 for file_name in signed_files:
                     target = root / file_name

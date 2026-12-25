@@ -39,8 +39,7 @@ pub fn install(t: Arc<dyn Transport>) -> bool {
     TRANSPORT.set(t).is_ok()
 }
 
-/// The client events are sent with: shared, so a process that sends none
-/// (most `cua` commands) never reads the OS roots for it.
+/// Only the first event from a signed-in account needs to read the OS roots.
 const HTTP: cua_auth::http::Shape = cua_auth::http::Shape {
     connect_timeout: Duration::from_secs(10),
     timeout: Duration::from_secs(10),
@@ -48,7 +47,14 @@ const HTTP: cua_auth::http::Shape = cua_auth::http::Shape {
 };
 
 /// The relay: `POST <relay>/v1/push/events` with the signed-in account.
-pub struct RelayTransport;
+#[derive(Default)]
+pub struct RelayTransport {}
+
+impl RelayTransport {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
 
 impl Transport for RelayTransport {
     fn send(&self, event: PushEvent) -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -114,7 +120,7 @@ impl cua_host::AccountTokens for SessionTokens {
 /// the two hooks that see the events.
 pub fn register() {
     if !cua_home::is_test_process() {
-        install(Arc::new(RelayTransport));
+        install(Arc::new(RelayTransport::new()));
     }
     crate::thread::set_append_hook(Box::new(on_entries));
     crate::persistent::notify::set_sink(Box::new(on_notification));

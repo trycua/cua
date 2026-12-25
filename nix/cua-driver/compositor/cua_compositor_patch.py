@@ -766,7 +766,7 @@ static const char *cua_handle_cmd(struct tinywl_server *server, char *line) {
 		if (!cua_desktop_motion(server, x, y, &empty) && !empty) return "no-pointer-resource";
 		if (cmd[0] == 'p') {
 			wlr_seat_pointer_notify_button(server->seat, cua_now_ms(), btn,
-				pr ? WLR_BUTTON_PRESSED : WLR_BUTTON_RELEASED);
+				pr ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
 			wlr_seat_pointer_notify_frame(server->seat);
 		}
 		return NULL;

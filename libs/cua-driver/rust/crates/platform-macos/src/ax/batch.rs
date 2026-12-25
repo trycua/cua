@@ -436,7 +436,7 @@ mod tests {
         use super::NodeAttributes;
         use core_foundation::{
             array::CFArray,
-            base::{CFRetain, CFType, CFTypeRef, TCFType},
+            base::{CFType, CFTypeRef, TCFType},
             boolean::CFBoolean,
             number::CFNumber,
             string::CFString,
@@ -466,10 +466,9 @@ mod tests {
             })
             .collect();
         let reply = CFArray::from_CFTypes(&slots);
-        // NodeAttributes owns its reply under the create rule and releases it
-        // on drop, so hand it a reference of its own.
-        unsafe { CFRetain(reply.as_CFTypeRef()) };
-        let attrs = NodeAttributes::Batch(reply.as_concrete_TypeRef());
+        // NodeAttributes owns its CFArray and releases it on drop; `to_untyped`
+        // retains a separate reference so `reply` stays alive for the check below.
+        let attrs = NodeAttributes::Batch(reply.to_untyped());
 
         unsafe {
             assert_eq!(attrs.string(NodeAttr::Role).as_deref(), Some("AXButton"));

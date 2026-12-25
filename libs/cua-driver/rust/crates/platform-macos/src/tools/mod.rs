@@ -73,9 +73,8 @@ fn pid_window_target_candidates(pid: i64) -> Vec<WindowTargetCandidate> {
     let Ok(pid) = i32::try_from(pid) else {
         return Vec::new();
     };
-    let enumeration = crate::windows::all_windows_with_space_snapshot();
+    let enumeration = crate::windows::pid_layer0_windows_with_space_snapshot(pid);
     let mut windows = enumeration.windows;
-    windows.retain(|window| window.pid == pid);
     crate::window_kind::classify(&mut windows, enumeration.current_space_id.is_some());
     window_target_candidates_for_pid(windows, pid)
 }
@@ -512,7 +511,7 @@ fn decide_background_window_action_blocking(
         ExactWindowTarget,
     };
     let target = ExactWindowTarget { pid, window_id };
-    let mut source = LiveFactSource::new(pid, window_id, element_ptr);
+    let mut source = LiveFactSource::for_action(pid, window_id, element_ptr, action, locked_input);
     let (facts, decision, _) = cua_driver_core::background_retry::decide_with_retry(
         &mut source,
         cua_driver_core::background_retry::RetryPolicy::DEFAULT,
@@ -553,6 +552,8 @@ pub(crate) struct LiveFactSource {
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
+    count_competing_keyboard: bool,
+    count_locked_siblings: bool,
     started: std::time::Instant,
 }
 
@@ -562,14 +563,40 @@ impl LiveFactSource {
             pid,
             window_id,
             element_ptr,
+            count_competing_keyboard: true,
+            count_locked_siblings: true,
             started: std::time::Instant::now(),
+        }
+    }
+
+    fn for_action(
+        pid: i32,
+        window_id: u32,
+        element_ptr: Option<usize>,
+        action: cua_driver_core::background_input::BackgroundAction,
+        locked_input: bool,
+    ) -> Self {
+        use cua_driver_core::background_input::BackgroundAction;
+        Self {
+            count_competing_keyboard: matches!(
+                action,
+                BackgroundAction::InsertText | BackgroundAction::GenericKey
+            ),
+            count_locked_siblings: locked_input,
+            ..Self::new(pid, window_id, element_ptr)
         }
     }
 }
 
 impl cua_driver_core::background_retry::FactSource for LiveFactSource {
     fn gather(&mut self) -> cua_driver_core::background_input::BackgroundTargetFacts {
-        crate::ax::exact_target::gather_background_facts(self.pid, self.window_id, self.element_ptr)
+        crate::ax::exact_target::gather_background_facts_for(
+            self.pid,
+            self.window_id,
+            self.element_ptr,
+            self.count_competing_keyboard,
+            self.count_locked_siblings,
+        )
     }
     fn elapsed(&mut self) -> std::time::Duration {
         self.started.elapsed()
@@ -706,14 +733,41 @@ pub(crate) async fn refuse_point_under_own_popup(
     x: f64,
     y: f64,
 ) -> Result<(), cua_driver_core::protocol::ToolResult> {
-    let cover = tokio::task::spawn_blocking(move || {
-        crate::windows::same_app_surface_over(pid, window_id, x, y)
+    refuse_point_under_own_popup_with_windows(
+        pid,
+        window_id,
+        x,
+        y,
+        crate::windows::OnScreenWindows::default(),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Like [`refuse_point_under_own_popup`], reusing or populating a
+/// request-scoped on-screen snapshot so subsequent pre-action checks avoid
+/// repeating `CGWindowListCopyWindowInfo`.
+pub(crate) async fn refuse_point_under_own_popup_with_windows(
+    pid: i32,
+    window_id: u32,
+    x: f64,
+    y: f64,
+    mut windows: crate::windows::OnScreenWindows,
+) -> Result<crate::windows::OnScreenWindows, cua_driver_core::protocol::ToolResult> {
+    let (cover, windows) = tokio::task::spawn_blocking(move || {
+        let cover = crate::windows::same_app_surface_over_in(
+            windows.get_or_capture(),
+            pid,
+            window_id,
+            x,
+            y,
+        );
+        (cover, windows)
     })
     .await
-    .ok()
-    .flatten();
+    .unwrap_or_else(|_| (None, crate::windows::OnScreenWindows::default()));
     let Some(cover) = cover else {
-        return Ok(());
+        return Ok(windows);
     };
     // The popup's own id may resolve to no AXWindow; name the window whose
     // tree holds its items (#7672).

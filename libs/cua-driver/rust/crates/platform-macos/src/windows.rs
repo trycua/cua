@@ -124,16 +124,10 @@ pub(crate) fn describe_window(window_id: u32) -> Option<WindowDescription> {
     if window.layer >= 0 {
         return Some(window);
     }
-    enumerate_windows(
-        kCGWindowListExcludeDesktopElements,
-        LayerFilter::AnyLayer,
-        Some(window.pid),
-        false,
-    )
-    .windows
-    .iter()
-    .any(|listed| listed.window_id == window_id)
-    .then_some(window)
+    descriptions(kCGWindowListExcludeDesktopElements)
+        .iter()
+        .any(|listed| listed.window_id == window_id)
+        .then_some(window)
 }
 
 /// Enumerate all windows (including off-screen).
@@ -181,6 +175,16 @@ fn visible_layer0(spaces: bool) -> WindowEnumeration {
         LayerFilter::ZeroOnly,
         None,
         spaces,
+    )
+}
+
+pub(crate) fn pid_layer0_windows_with_space_snapshot(pid: i32) -> WindowEnumeration {
+    enumerate_windows_inner(
+        kCGWindowListExcludeDesktopElements,
+        LayerFilter::ZeroOnly,
+        Some(pid),
+        true,
+        false,
     )
 }
 
@@ -255,13 +259,16 @@ pub(crate) fn on_screen_windows_any_layer() -> Vec<WindowInfo> {
 /// top (Chrome's omnibox dropdown, a context menu), and the click goes to the
 /// window underneath it instead (issue #4242). Such a surface is untitled or
 /// above the normal window layer.
-pub(crate) fn same_app_surface_over(
+/// [`same_app_surface_over_in`] resolves the popup or menu of `pid` drawn over
+/// `target` at screen point `(x, y)` from an already-captured front-to-back
+/// on-screen window list.
+pub(crate) fn same_app_surface_over_in(
+    windows: &[WindowDescription],
     pid: i32,
     target: u32,
     x: f64,
     y: f64,
 ) -> Option<WindowDescription> {
-    let windows = on_screen_descriptions();
     let probe = PopupProbe {
         pid,
         target,
@@ -270,9 +277,9 @@ pub(crate) fn same_app_surface_over(
         has_graphic_access: crate::session::has_graphic_access(),
     };
     resolve_surface_over(
-        &windows,
+        windows,
         probe,
-        || appkit_mouse_hit(&windows, pid, target, x, y),
+        || appkit_mouse_hit(windows, pid, target, x, y),
         |below| crate::input::skylight::window_at_point_below(x, y, below),
     )
 }
@@ -431,9 +438,57 @@ fn appkit_mouse_hit_on_main(
     .cloned()
 }
 
+/// Request-scoped, lazily captured front-to-back snapshot of every on-screen
+/// window (`kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements`).
+///
+/// Shared across strictly contiguous pre-action checks inside a single tool
+/// invocation so each check avoids repeating `CGWindowListCopyWindowInfo`.
+/// Never stored across calls or reused after any sleep, activation, or input
+/// dispatch.
+#[derive(Clone, Default)]
+pub(crate) struct OnScreenWindows(Option<std::sync::Arc<[WindowDescription]>>);
+
+impl OnScreenWindows {
+    /// Return the captured slice without querying WindowServer.
+    pub(crate) fn as_deref(&self) -> Option<&[WindowDescription]> {
+        self.0.as_deref()
+    }
+
+    /// Return the captured slice, invoking `capture` once if empty.
+    pub(crate) fn get_or_capture_with(
+        &mut self,
+        capture: impl FnOnce() -> Vec<WindowDescription>,
+    ) -> &[WindowDescription] {
+        self.0
+            .get_or_insert_with(|| std::sync::Arc::from(capture().into_boxed_slice()))
+    }
+
+    /// Return the captured slice, querying WindowServer once if empty.
+    pub(crate) fn get_or_capture(&mut self) -> &[WindowDescription] {
+        self.get_or_capture_with(on_screen_descriptions)
+    }
+
+    /// Discard any captured snapshot before a sleeping or mutating step.
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
 /// Every on-screen window, front to back, as WindowServer describes it.
-fn on_screen_descriptions() -> Vec<WindowDescription> {
+pub(crate) fn on_screen_descriptions() -> Vec<WindowDescription> {
     descriptions(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements)
+}
+
+/// Frontmost on-screen layer-0 window id of `pid` from a front-to-back
+/// on-screen description list.
+pub(crate) fn frontmost_visible_layer0_window_id(
+    windows: &[WindowDescription],
+    pid: i32,
+) -> Option<u32> {
+    windows
+        .iter()
+        .find(|w| w.pid == pid && w.layer == 0 && w.is_on_screen)
+        .map(|w| w.window_id)
 }
 
 /// Every window `options` selects, as WindowServer describes it.
@@ -935,6 +990,20 @@ fn enumerate_windows(
     pid_filter: Option<i32>,
     spaces: bool,
 ) -> WindowEnumeration {
+    enumerate_windows_inner(options, layers, pid_filter, spaces, true)
+}
+
+fn should_fetch_live_z_order(options: u32, live_z_order: bool) -> bool {
+    live_z_order && options & kCGWindowListOptionOnScreenOnly == 0
+}
+
+fn enumerate_windows_inner(
+    options: u32,
+    layers: LayerFilter,
+    pid_filter: Option<i32>,
+    spaces: bool,
+    live_z_order: bool,
+) -> WindowEnumeration {
     use core_foundation::{
         array::CFArray,
         base::{CFTypeRef, TCFType},
@@ -996,13 +1065,15 @@ fn enumerate_windows(
         });
     }
 
-    let live_front_to_back = if options & kCGWindowListOptionOnScreenOnly == 0 {
-        on_screen_window_ids(options)
-    } else {
-        results.iter().map(|w| w.window_id).collect()
-    };
-    apply_live_z_order(&mut results, &live_front_to_back);
-    normalize_z_indices(&mut results);
+    if live_z_order {
+        let live_front_to_back = if should_fetch_live_z_order(options, live_z_order) {
+            on_screen_window_ids(options)
+        } else {
+            results.iter().map(|w| w.window_id).collect()
+        };
+        apply_live_z_order(&mut results, &live_front_to_back);
+        normalize_z_indices(&mut results);
+    }
 
     if let Some(query) = &space_query {
         for window in &mut results {
@@ -1362,7 +1433,10 @@ const MENU_WINDOW_LAYER: i32 = 101;
 /// The ids of the menu windows `pid` has on screen; `None` when
 /// WindowServer's window list could not be read (unknown, never "no menu").
 pub(crate) fn menu_window_ids(pid: i32) -> Option<Vec<u32>> {
-    let windows = all_windows_any_layer();
+    menu_window_ids_in(&descriptions(kCGWindowListExcludeDesktopElements), pid)
+}
+
+fn menu_window_ids_in(windows: &[WindowDescription], pid: i32) -> Option<Vec<u32>> {
     (!windows.is_empty()).then(|| {
         windows
             .iter()
@@ -2400,5 +2474,132 @@ mod tests {
             &[desc(100, MODAL_PANEL_LAYER, true, 1.0, 400.0, 300.0)],
             100,
         ));
+    }
+
+    #[test]
+    fn on_screen_windows_captures_once_and_re_captures_after_clear() {
+        let mut cache = OnScreenWindows::default();
+        assert!(cache.as_deref().is_none());
+
+        let mut calls = 0usize;
+        let first_ptr = {
+            let slice = cache.get_or_capture_with(|| {
+                calls += 1;
+                vec![cover_window(10, 42, 0, 1.0, 0.0)]
+            });
+            assert_eq!(slice.len(), 1);
+            slice.as_ptr()
+        };
+        assert_eq!(calls, 1);
+
+        let second_ptr = cache
+            .get_or_capture_with(|| panic!("second read must reuse the cached snapshot"))
+            .as_ptr();
+        assert_eq!(first_ptr, second_ptr);
+        assert_eq!(cache.as_deref().expect("cached").len(), 1);
+
+        // Clearing before a mutating or sleeping step forces a fresh read.
+        cache.clear();
+        assert!(cache.as_deref().is_none());
+        let refreshed = cache.get_or_capture_with(|| {
+            calls += 1;
+            vec![
+                cover_window(10, 42, 0, 1.0, 0.0),
+                cover_window(11, 42, 0, 1.0, 200.0),
+            ]
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(refreshed.len(), 2);
+    }
+
+    #[test]
+    fn frontmost_visible_layer0_window_id_picks_first_on_screen_layer0() {
+        let mut off_screen = cover_window(1, 42, 0, 1.0, 0.0);
+        off_screen.is_on_screen = false;
+        let windows = vec![
+            cover_window(2, 99, 0, 1.0, 0.0),
+            cover_window(3, 42, 101, 1.0, 0.0),
+            off_screen,
+            cover_window(4, 42, 0, 1.0, 0.0),
+            cover_window(5, 42, 0, 1.0, 0.0),
+        ];
+        assert_eq!(frontmost_visible_layer0_window_id(&windows, 42), Some(4));
+        assert_eq!(frontmost_visible_layer0_window_id(&windows, 7), None);
+    }
+
+    #[test]
+    fn menu_window_ids_in_filters_on_screen_menus_and_treats_empty_as_unknown() {
+        assert_eq!(menu_window_ids_in(&[], 42), None);
+        let mut off_screen_menu = cover_window(12, 42, MENU_WINDOW_LAYER, 1.0, 0.0);
+        off_screen_menu.is_on_screen = false;
+        let windows = vec![
+            cover_window(10, 42, 0, 1.0, 0.0),
+            cover_window(11, 42, MENU_WINDOW_LAYER, 1.0, 0.0),
+            off_screen_menu,
+            cover_window(13, 99, MENU_WINDOW_LAYER, 1.0, 0.0),
+        ];
+        assert_eq!(menu_window_ids_in(&windows, 42), Some(vec![11]));
+        assert_eq!(menu_window_ids_in(&windows, 7), Some(vec![]));
+    }
+
+    #[test]
+    fn should_fetch_live_z_order_only_for_ordered_all_window_queries() {
+        assert!(should_fetch_live_z_order(
+            kCGWindowListExcludeDesktopElements,
+            true
+        ));
+        assert!(!should_fetch_live_z_order(
+            kCGWindowListExcludeDesktopElements,
+            false
+        ));
+        assert!(!should_fetch_live_z_order(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            true
+        ));
+    }
+
+    #[test]
+    fn shared_on_screen_snapshot_reused_for_popup_occlusion_detection() {
+        let mut cache = OnScreenWindows::default();
+        let mut calls = 0usize;
+        let popup = cover_window(50, 42, 101, 1.0, 0.0);
+        let target = WindowDescription {
+            title: "Main".into(),
+            ..cover_window(10, 42, 0, 1.0, 0.0)
+        };
+        let capture = || {
+            calls += 1;
+            vec![popup.clone(), target.clone()]
+        };
+
+        let first = resolve_surface_over(
+            cache.get_or_capture_with(capture),
+            PopupProbe {
+                pid: 42,
+                target: 10,
+                x: 50.0,
+                y: 50.0,
+                has_graphic_access: false,
+            },
+            || None,
+            |_| None,
+        );
+        assert_eq!(first.map(|w| w.window_id), Some(50));
+
+        // Second check against the same snapshot does not recapture.
+        let second = resolve_surface_over(
+            cache.get_or_capture_with(|| panic!("must reuse shared snapshot")),
+            PopupProbe {
+                pid: 42,
+                target: 10,
+                x: 50.0,
+                y: 50.0,
+                has_graphic_access: false,
+            },
+            || None,
+            |_| None,
+        );
+        assert_eq!(second.map(|w| w.window_id), Some(50));
+        assert_eq!(calls, 1);
     }
 }

@@ -291,7 +291,19 @@ unsafe fn hit_info(hit: AXUIElementRef) -> HitInfo {
 /// it, and foreground delivery raises the window first, so that is checked
 /// after activation by [`ensure_uncovered`].
 fn window_observation(window_id: u32, want: &WindowFingerprint) -> WindowObservation {
-    let Some(info) = crate::windows::describe_window(window_id) else {
+    window_observation_with(
+        crate::windows::describe_window(window_id),
+        want,
+        crate::windows::on_current_space_for_description,
+    )
+}
+
+fn window_observation_with(
+    info: Option<crate::windows::WindowDescription>,
+    want: &WindowFingerprint,
+    on_current_space: impl FnOnce(&crate::windows::WindowDescription) -> Option<bool>,
+) -> WindowObservation {
+    let Some(info) = info else {
         return WindowObservation {
             exists: false,
             pid: want.pid,
@@ -303,14 +315,14 @@ fn window_observation(window_id: u32, want: &WindowFingerprint) -> WindowObserva
         };
     };
     let b = &info.bounds;
+    let visible = info.is_on_screen && on_current_space(&info) != Some(false);
     WindowObservation {
         exists: true,
         pid: info.pid,
         frame: Rect::new(b.x, b.y, b.width, b.height),
         // A scale change shows as a size change in pixels; points are enough.
         scale: want.scale,
-        visible: info.is_on_screen
-            && crate::windows::window_on_current_space_by_id(window_id) != Some(false),
+        visible,
         pid_at_point: None,
         covered_at_point: None,
     }
@@ -1059,6 +1071,113 @@ mod tests {
                 panic!("must not check enclosing text for non-link")
             }),
             HitOutcome::Other
+        );
+    }
+
+    #[test]
+    fn window_observation_reuses_single_description_and_preserves_refusals() {
+        let want = WindowFingerprint {
+            window_id: 7,
+            pid: 42,
+            frame: Rect::new(10.0, 20.0, 800.0, 600.0),
+            scale: 2.0,
+        };
+        let desc = |pid, is_on_screen, x, y, width, height| crate::windows::WindowDescription {
+            window_id: 7,
+            pid,
+            app_name: "App".into(),
+            title: "Main".into(),
+            bounds: crate::windows::WindowBounds {
+                x,
+                y,
+                width,
+                height,
+            },
+            layer: 0,
+            is_on_screen,
+            alpha: 1.0,
+        };
+
+        // Missing window skips space lookup and refuses.
+        let missing = window_observation_with(None, &want, |_| {
+            panic!("missing window must not query Space membership")
+        });
+        assert_eq!(
+            verify_window(&want, &missing, PointerDelivery::Background),
+            Verdict::refuse(Reason::WindowChanged, "the window is gone")
+        );
+
+        // Off-screen window skips space lookup and refuses as NotVisible.
+        let off_screen = window_observation_with(
+            Some(desc(42, false, 10.0, 20.0, 800.0, 600.0)),
+            &want,
+            |_| panic!("off-screen window must not query Space membership"),
+        );
+        assert_eq!(
+            verify_window(&want, &off_screen, PointerDelivery::Background),
+            Verdict::refuse(
+                Reason::NotVisible,
+                "the window is minimized or not on screen"
+            )
+        );
+
+        // Off-Space window calls space lookup once on the existing description.
+        let mut space_calls = 0usize;
+        let off_space = window_observation_with(
+            Some(desc(42, true, 10.0, 20.0, 800.0, 600.0)),
+            &want,
+            |info| {
+                space_calls += 1;
+                assert_eq!(info.window_id, 7);
+                Some(false)
+            },
+        );
+        assert_eq!(space_calls, 1);
+        assert_eq!(
+            verify_window(&want, &off_space, PointerDelivery::Background),
+            Verdict::refuse(
+                Reason::NotVisible,
+                "the window is minimized or not on screen"
+            )
+        );
+
+        // Foreign PID refuses as WindowChanged.
+        let foreign = window_observation_with(
+            Some(desc(99, true, 10.0, 20.0, 800.0, 600.0)),
+            &want,
+            |_| Some(true),
+        );
+        assert_eq!(
+            verify_window(&want, &foreign, PointerDelivery::Background),
+            Verdict::refuse(
+                Reason::WindowChanged,
+                "the window belongs to another process now"
+            )
+        );
+
+        // Resized window refuses on both background and screen delivery.
+        let resized = window_observation_with(
+            Some(desc(42, true, 10.0, 20.0, 640.0, 480.0)),
+            &want,
+            |_| Some(true),
+        );
+        assert_eq!(
+            verify_window(&want, &resized, PointerDelivery::Background),
+            Verdict::refuse(
+                Reason::WindowChanged,
+                "the window was 800x600 and is now 640x480"
+            )
+        );
+
+        // Moved window refuses on foreground (screen) delivery.
+        let moved = window_observation_with(
+            Some(desc(42, true, 100.0, 200.0, 800.0, 600.0)),
+            &want,
+            |_| Some(true),
+        );
+        assert_eq!(
+            verify_window(&want, &moved, PointerDelivery::Screen),
+            Verdict::refuse(Reason::WindowChanged, "the window moved")
         );
     }
 }

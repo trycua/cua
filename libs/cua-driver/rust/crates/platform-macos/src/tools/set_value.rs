@@ -1956,11 +1956,12 @@ impl std::error::Error for PopupMenuWouldRaise {}
 /// open a popup menu that raises the window: a Chromium `<select>` always
 /// (its window stays raised), any other popup button while another app's
 /// window covers its window. A Chromium page-drawn dropdown is never refused.
-pub(super) fn background_popup_open_refusal(
+pub(super) fn background_popup_open_refusal_with_windows(
     pid: i32,
     window_id: u32,
     element_index: Option<usize>,
     element: AXUIElementRef,
+    windows: Option<&mut crate::windows::OnScreenWindows>,
 ) -> Option<cua_driver_core::protocol::ToolResult> {
     if is_chromium_web_popup(pid, window_id, element) {
         // A page-drawn dropdown opens its list in the page, which raises no
@@ -1968,7 +1969,8 @@ pub(super) fn background_popup_open_refusal(
         return popup_has_menu_children(element)
             .then(|| chromium_select_open_refusal(pid, window_id, element_index, element));
     }
-    if popup_menu_is_open(element) || !crate::key_focus_guard::menu_open_would_raise(pid, window_id)
+    if popup_menu_is_open(element)
+        || !crate::key_focus_guard::menu_open_would_raise_with_windows(pid, window_id, windows)
     {
         return None;
     }

@@ -924,16 +924,25 @@ impl Drop for InAppActivation {
 /// The CGWindowID of `pid`'s key window: its `AXFocusedWindow`, else its
 /// frontmost on-screen layer-0 window.
 pub fn key_window_of_pid(pid: pid_t) -> Option<u32> {
+    key_window_of_pid_with_windows(pid, None)
+}
+
+/// Like [`key_window_of_pid`], reusing a front-to-back on-screen snapshot when
+/// `AXFocusedWindow` is absent.
+pub(crate) fn key_window_of_pid_with_windows(
+    pid: pid_t,
+    on_screen: Option<&[crate::windows::WindowDescription]>,
+) -> Option<u32> {
     use crate::ax::bindings::{ax_get_window_id, copy_element_attr, Ax};
     let focused = Ax::app(pid)
         .and_then(|app| unsafe { copy_element_attr(*app, "AXFocusedWindow") })
         .and_then(|window| unsafe { ax_get_window_id(*window) });
-    focused.or_else(|| {
-        crate::windows::visible_windows()
-            .into_iter()
-            .filter(|w| w.pid == pid && w.layer == 0 && w.is_on_screen)
-            .max_by_key(|w| w.z_index)
-            .map(|w| w.window_id)
+    focused.or_else(|| match on_screen {
+        Some(windows) => crate::windows::frontmost_visible_layer0_window_id(windows, pid),
+        None => crate::windows::frontmost_visible_layer0_window_id(
+            &crate::windows::on_screen_descriptions(),
+            pid,
+        ),
     })
 }
 

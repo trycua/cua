@@ -39,37 +39,28 @@ pub fn install(t: Arc<dyn Transport>) -> bool {
     TRANSPORT.set(t).is_ok()
 }
 
+/// The client events are sent with: shared, so a process that sends none
+/// (most `cua` commands) never reads the OS roots for it.
+const HTTP: cua_auth::http::Shape = cua_auth::http::Shape {
+    connect_timeout: Duration::from_secs(10),
+    timeout: Duration::from_secs(10),
+    user_agent: Some("cua-spaces"),
+};
+
 /// The relay: `POST <relay>/v1/push/events` with the signed-in account.
-pub struct RelayTransport {
-    http: reqwest::Client,
-}
-
-impl RelayTransport {
-    pub fn new() -> RelayTransport {
-        RelayTransport {
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .user_agent("cua-spaces")
-                .build()
-                .unwrap_or_default(),
-        }
-    }
-}
-
-impl Default for RelayTransport {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+pub struct RelayTransport;
 
 impl Transport for RelayTransport {
     fn send(&self, event: PushEvent) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        let http = self.http.clone();
         Box::pin(async move {
             let session = std::sync::Arc::new(cua_auth::Session::from_env());
             // Not signed in: there is no account to push to.
             let Ok(token) = session.access_token(false).await else {
                 return;
+            };
+            let http = match cua_auth::http::shared_async(HTTP).await {
+                Ok(http) => http,
+                Err(e) => return tracing::debug!("push event not sent: {e}"),
             };
             let relay = cua_host::relay::relay_url_from_env();
             let url = format!("{}/v1/push/events", relay.trim_end_matches('/'));
@@ -123,7 +114,7 @@ impl cua_host::AccountTokens for SessionTokens {
 /// the two hooks that see the events.
 pub fn register() {
     if !cua_home::is_test_process() {
-        install(Arc::new(RelayTransport::new()));
+        install(Arc::new(RelayTransport));
     }
     crate::thread::set_append_hook(Box::new(on_entries));
     crate::persistent::notify::set_sink(Box::new(on_notification));

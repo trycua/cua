@@ -22,8 +22,9 @@
 //! (one started from a system unit) treats the session as GNOME when
 //! `org.gnome.Shell` has an owner on the session bus. Cinnamon cannot safely
 //! receive even that reduced signal: its settings daemon derives toolkit
-//! accessibility from the screen-reader setting and can enter a high-frequency settings write loop when
-//! they disagree. Cinnamon therefore receives no advertisement by default.
+//! accessibility from the screen-reader setting and can enter a high-frequency
+//! settings write loop when they disagree. Cinnamon therefore receives no
+//! advertisement by default.
 //! Other desktops retain the Chromium signal for compatibility, and a caller
 //! can choose either policy explicitly with `CUA_DRIVER_RS_A11Y_ADVERTISE_MODE`.
 //!
@@ -102,36 +103,9 @@ fn desktop_name(env: Option<String>, gnome_shell: impl FnOnce() -> bool) -> Opti
     env.or_else(|| gnome_shell().then(|| "GNOME".to_owned()))
 }
 
-/// Whether `org.gnome.Shell` has an owner on the session bus, asked from a
-/// thread of its own so `block_on` cannot nest in a caller's Tokio runtime.
+/// Whether GNOME Shell runs in this session. A bus that cannot say counts as no.
 fn gnome_shell_on_session_bus() -> bool {
-    std::thread::Builder::new()
-        .name("cua-a11y-desktop".into())
-        .spawn(|| {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .ok()?;
-            let owned = runtime.block_on(async {
-                tokio::time::timeout(GNOME_SHELL_PROBE_TIMEOUT, async {
-                    let bus = zbus::Connection::session().await.ok()?;
-                    let dbus = zbus::fdo::DBusProxy::new(&bus).await.ok()?;
-                    let shell = zbus::names::BusName::try_from("org.gnome.Shell").ok()?;
-                    dbus.name_has_owner(shell).await.ok()
-                })
-                .await
-                .ok()
-                .flatten()
-            });
-            // A connect stuck on a full bus socket sits on the blocking pool,
-            // which a plain runtime drop would wait for past the timeout.
-            runtime.shutdown_background();
-            owned
-        })
-        .ok()
-        .and_then(|thread| thread.join().ok())
-        .flatten()
-        .unwrap_or(false)
+    crate::session_bus::has_owner("org.gnome.Shell", GNOME_SHELL_PROBE_TIMEOUT).unwrap_or(false)
 }
 
 async fn advertise_accessibility(mode: AdvertiseMode) -> anyhow::Result<()> {

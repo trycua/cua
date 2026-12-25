@@ -7,6 +7,7 @@
 //! (via ChildWindowFromPointEx), so the message never reaches the top-level
 //! chrome that would call SetForegroundWindow in response to WM_LBUTTONDOWN.
 
+use crate::foreground_error::{refuse_foreground, ForegroundError};
 use anyhow::{anyhow, bail, Result};
 use cua_driver_core::desktop_state::{desktop, Dispatch};
 use std::thread::sleep;
@@ -759,10 +760,9 @@ fn send_click_synthesized_mods_impl(
             && !DesktopMode::foreground()
             && dispatch.has_active_foreground_worker(target.0 as u64);
         let _worker = if mode == ClickMode::Desktop {
-            anyhow::ensure!(
-                crate::input::force_foreground_assisted(target).0,
-                "foreground_unavailable: desktop target not active"
-            );
+            if !crate::input::force_foreground_assisted(target).0 {
+                refuse_foreground!("desktop target not active");
+            }
             None
         } else if reuse_foreground_guard {
             None
@@ -773,8 +773,8 @@ fn send_click_synthesized_mods_impl(
         let foreground_target = if activate {
             match crate::win32::capture_foreground_target(target.0 as usize as u64) {
                 Some(target) => Some(target),
-                None => bail!(
-                    "foreground_unavailable: exact target HWND {:?} disappeared before mouse \
+                None => refuse_foreground!(
+                    "exact target HWND {:?} disappeared before mouse \
                      input could be sent",
                     target.0
                 ),
@@ -782,6 +782,10 @@ fn send_click_synthesized_mods_impl(
         } else {
             None
         };
+        // What the click opens, as opposed to what was there before it.
+        let visible_before = foreground_target
+            .map(|target| crate::win32::visible_windows(target.pid))
+            .unwrap_or_default();
         let noactivate = (!activate).then(|| crate::input::NoActivateGuard::arm(target));
         if !activate {
             let _ = SetWindowPos(
@@ -802,8 +806,8 @@ fn send_click_synthesized_mods_impl(
             let mut clip = RECT::default();
             let clip = GetClipCursor(&mut clip).ok().map(|()| clip);
             if cursor_clip_excludes_point(clip, sx, sy) {
-                bail!(
-                    "foreground_unavailable: Windows cursor clip excludes requested point ({sx}, {sy}); no mouse input was sent"
+                refuse_foreground!(
+                    "Windows cursor clip excludes requested point ({sx}, {sy}); no mouse input was sent"
                 );
             }
         }
@@ -889,15 +893,16 @@ fn send_click_synthesized_mods_impl(
             let actual = GetForegroundWindow();
             if !crate::win32::foreground_after_click_matches(
                 foreground_target.expect("foreground target captured before input"),
+                &visible_before,
                 actual.0 as usize as u64,
             ) {
-                bail!(
-                    "foreground_unavailable: exact target HWND {:?} or a verified same-process \
-                     post-action window was not foreground after the click \
-                     (actual foreground HWND {:?})",
-                    target.0,
-                    actual.0
-                );
+                return Err(ForegroundError::Changed(format!(
+                    "the click was sent to HWND {:?}, and HWND {:?}, which that window did not \
+                     open, is in front now. Do not repeat the click before reading the windows \
+                     again.",
+                    target.0, actual.0
+                ))
+                .into());
             }
         }
     }
@@ -907,8 +912,8 @@ fn send_click_synthesized_mods_impl(
 
 fn verify_window_click_position(sx: i32, sy: i32, actual: Option<POINT>) -> Result<()> {
     if !actual.is_some_and(|p| p.x == sx && p.y == sy) {
-        bail!(
-            "foreground_unavailable: could not verify cursor placement at ({sx}, {sy}); \
+        refuse_foreground!(
+            "could not verify cursor placement at ({sx}, {sy}); \
              no mouse buttons or modifiers were sent"
         );
     }
@@ -1130,8 +1135,8 @@ fn send_drag_synthesized_impl(
                         x: sx_from,
                         y: sy_from,
                     });
-                    bail!(
-                        "foreground_unavailable: the drag start ({sx_from},{sy_from}) is covered \
+                    refuse_foreground!(
+                        "the drag start ({sx_from},{sy_from}) is covered \
                          by HWND {:?}, not target HWND {:?}; no mouse input was sent",
                         GetAncestor(owner, GA_ROOT).0,
                         target.0

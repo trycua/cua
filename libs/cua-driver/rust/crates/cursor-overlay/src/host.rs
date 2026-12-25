@@ -5,8 +5,11 @@
 //! waiting for a frame, and the platform's renderer thread drains them into
 //! the keyed [`RenderMap`] that both sides read.
 
+use std::io::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use cua_driver_core::agent_cursor::{
     overlay_suppressed, overlay_unavailable_from_try_send, OverlayHostTracker,
@@ -33,6 +36,72 @@ pub struct Overlay<S, P, M = OverlayMsg> {
     pub receiver: Mutex<Option<Receiver<M>>>,
     /// `None` before initialization and once the renderer stopped.
     pub map: Mutex<Option<RenderMap<S, P>>>,
+    /// Another window was raised over the pin target, so the overlay has to go
+    /// above it again although neither the target nor a pixel changed.
+    pub repin: Request,
+    /// The displays or their scaling changed.
+    pub refit: Request,
+}
+
+/// Work any thread, or a window procedure in the middle of a frame, leaves for
+/// the renderer's next frame.
+#[derive(Default)]
+pub struct Request(AtomicBool);
+
+impl Request {
+    pub fn raise(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn is_raised(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn take(&self) -> bool {
+        self.0.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// Appends the measured frame rate once a second to the file named by
+/// `CUA_DRIVER_RS_OVERLAY_FPS_FILE`. Diagnostic only.
+pub struct FrameLog {
+    path: Option<std::ffi::OsString>,
+    since: Option<Instant>,
+    frames: u32,
+}
+
+impl FrameLog {
+    pub fn from_env() -> Self {
+        Self {
+            path: std::env::var_os("CUA_DRIVER_RS_OVERLAY_FPS_FILE"),
+            since: None,
+            frames: 0,
+        }
+    }
+
+    pub fn frame(&mut self, now: Instant, cursors: impl FnOnce() -> usize) {
+        let Some(path) = &self.path else { return };
+        self.frames += 1;
+        let elapsed = now.duration_since(*self.since.get_or_insert(now));
+        if elapsed < Duration::from_secs(1) {
+            return;
+        }
+        let (secs, frames) = (elapsed.as_secs_f64(), f64::from(self.frames));
+        let file = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(path);
+        if let Ok(mut file) = file {
+            let _ = writeln!(
+                file,
+                "overlay fps={:.1} avg_dt_ms={:.1} cursors={}",
+                frames / secs,
+                secs * 1000.0 / frames,
+                cursors()
+            );
+        }
+        (self.since, self.frames) = (Some(now), 0);
+    }
 }
 
 impl<S, P, M> Default for Overlay<S, P, M> {
@@ -48,6 +117,8 @@ impl<S, P, M> Overlay<S, P, M> {
             queue: OnceLock::new(),
             receiver: Mutex::new(None),
             map: Mutex::new(None),
+            repin: Request(AtomicBool::new(false)),
+            refit: Request(AtomicBool::new(false)),
         }
     }
 
@@ -96,6 +167,12 @@ impl<S: RenderEntry, P, M: From<OverlayMsg>> Overlay<S, P, M> {
         self.queue
             .get()
             .is_some_and(|tx| tx.try_send(msg.into()).is_ok())
+    }
+
+    /// Raise `request` and wake a parked renderer for it.
+    pub fn ask(&self, request: &Request) {
+        request.raise();
+        self.post(OverlayMsg::Wake);
     }
 
     /// Queue `cmd` for `key`'s cursor, unless it has none (see [`draws_cursor`]).

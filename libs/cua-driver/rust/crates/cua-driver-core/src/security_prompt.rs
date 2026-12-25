@@ -52,8 +52,9 @@ pub const SECURITY_PROMPT_PROTECTED: &str = "security_prompt_protected";
 pub const ALLOW_ARG: &str = "_security_prompt_input_allowed";
 
 /// Whether this call may send input to a security or consent prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PromptInput {
+    #[default]
     Refuse,
     Allow,
 }

@@ -2,17 +2,17 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use cua_driver_core::protocol::ToolResult;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::impl_::{
-    desktop_frame_requested, desktop_frame_unmapped, desktop_input_space, desktop_to_window_local,
+    desktop_frame_unmapped, desktop_input_space, desktop_to_window_local,
     explicit_keyboard_cursor_target, foreground_budget, foreground_hyprland_refusal,
     hyprland_foreground, hyprland_input_result, input_error_result, is_webkitgtk_embedder,
     isolated_hyprland_background, isolated_hyprland_refusal, isolated_hyprland_result,
-    isolated_hyprland_task_error, keyboard_window_center, named_session_cursor_key,
-    prove_token_element, resolve_cursor_key, resolve_element_local_coords,
-    reveal_pointer_action_for, screenshot_scale, spawn_blocking_bounded, spawn_isolated_hyprland,
-    stale_observed_element, synthetic_pointer_is_dropped, unavailable_chromium_background,
+    isolated_hyprland_task_error, keyboard_window_center, prove_token_element, resolve_cursor_key,
+    resolve_element_local_coords, reveal_pointer_action_for, screenshot_scale,
+    spawn_blocking_bounded, spawn_isolated_hyprland, stale_observed_element,
+    synthetic_pointer_is_dropped, unavailable_chromium_background,
     unavailable_synthetic_pointer_background, unavailable_wayland_focused_input_background,
     unavailable_webkit_background, window_local_to_screen, window_screen_center,
 };
@@ -61,7 +61,7 @@ fn coordinate_scroll_scale(
 }
 
 async fn foreground_hyprland_scroll(
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     pid: u32,
     xid: u64,
     actions: Vec<crate::wayland::hyprland_input::Action>,
@@ -69,8 +69,8 @@ async fn foreground_hyprland_scroll(
     if !crate::wayland::hyprland_input::enabled() {
         return foreground_hyprland_refusal("production Hyprland input plugin is unavailable");
     }
-    let owner = named_session_cursor_key(args);
-    let (_cancellation, dispatch) = match spawn_isolated_hyprland(args, move |cancellation| {
+    let owner = call.named_cursor().map(str::to_owned);
+    let (_cancellation, dispatch) = match spawn_isolated_hyprland(call, move |cancellation| {
         crate::wayland::hyprland_input::execute_foreground_scroll(
             owner,
             pid,
@@ -214,7 +214,7 @@ fn atspi_scroll_outcomes_preserve_uncertainty_and_acknowledged_count() {
         assert_eq!(
             public["delivery"]["delivered_count"],
             if acknowledged == 0 {
-                Value::Null
+                serde_json::Value::Null
             } else {
                 json!(acknowledged)
             }
@@ -229,21 +229,21 @@ impl super::backend::Native {
     ) -> ToolResult {
         use cua_driver_core::os_backend::{Input, Scroll};
         let Input {
-            args,
+            call,
             action,
             desktop,
             pid,
             window_id,
             element: resolved,
             point,
-            delivery,
         } = input;
+        let delivery = call.delivery;
         let Scroll {
             direction,
             by,
             amount,
         } = action;
-        let cursor_id = resolve_cursor_key(&args);
+        let cursor_id = resolve_cursor_key(&call);
         use cua_driver_contract::ScrollDirection;
         let button = match direction {
             ScrollDirection::Up => 4,
@@ -264,7 +264,7 @@ impl super::backend::Native {
                 Ok(space) => space,
                 Err(error) => return ToolResult::error(error.to_string()),
             };
-            if named_session_cursor_key(&args).is_some() {
+            if call.named_cursor().is_some() {
                 let (overlay_x, overlay_y) = space.to_layout(x, y);
                 reveal_pointer_action_for(
                     &self.state,
@@ -313,7 +313,7 @@ impl super::backend::Native {
         };
         let isolated_background = isolated_hyprland_background(delivery);
         let pixel_target = match point {
-            Some((x, y)) if desktop_frame_requested(&args) => {
+            Some((x, y)) if call.desktop_frame => {
                 // Desktop-frame pixels (from get_desktop_state) against a named
                 // window: map into the window-local frame the pipeline expects.
                 match cua_driver_core::desktop_state::spawn_blocking(move || {
@@ -335,7 +335,7 @@ impl super::backend::Native {
                     .then(|| unavailable_wayland_focused_input_background(delivery, true))
                     .flatten();
                 let ratio = match coordinate_scroll_scale(native_refusal, || {
-                    screenshot_scale(&self.state, &args, pid, Some(xid))
+                    screenshot_scale(&self.state, &call, pid, Some(xid))
                 }) {
                     Ok(ratio) => ratio,
                     Err(refusal) => return refusal,
@@ -344,7 +344,7 @@ impl super::backend::Native {
             }
             None => None,
         };
-        if named_session_cursor_key(&args).is_some() {
+        if call.named_cursor().is_some() {
             let element = token.clone();
             let visual_target = cua_driver_core::desktop_state::spawn_blocking(move || {
                 explicit_keyboard_cursor_target(pid, xid, element.as_ref(), pixel_target)
@@ -435,7 +435,7 @@ impl super::backend::Native {
                 Ok(actions) => actions,
                 Err(error) => return foreground_hyprland_refusal(error.to_string()),
             };
-            return foreground_hyprland_scroll(&args, pid, xid, actions).await;
+            return foreground_hyprland_scroll(&call, pid, xid, actions).await;
         }
         if isolated_background {
             if xid_opt.is_none() {
@@ -443,10 +443,10 @@ impl super::backend::Native {
                     "an exact window_id or window-bound element token is required",
                 );
             }
-            let owner = named_session_cursor_key(&args);
+            let owner = call.named_cursor().map(str::to_owned);
             let element = token.clone();
             let (_cancellation, dispatch) =
-                match spawn_isolated_hyprland(&args, move |cancellation| {
+                match spawn_isolated_hyprland(&call, move |cancellation| {
                     let point = if let Some(element) = &element {
                         let (_, x, y) = resolve_element_local_coords(pid, element, Some(xid))?;
                         Some((x, y))

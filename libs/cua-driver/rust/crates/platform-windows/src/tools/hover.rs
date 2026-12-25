@@ -16,10 +16,11 @@ impl Native {
         hover: cua_driver_core::os_backend::Hover,
     ) -> ToolResult {
         let cua_driver_core::os_backend::Hover {
-            args,
+            call,
             point: (x, y),
             desktop,
             window,
+            ..
         } = hover;
         if desktop {
             return match crate::input::mouse::move_cursor_desktop(x as i32, y as i32) {
@@ -28,13 +29,13 @@ impl Native {
                 ))
                 .with_action_record(ActionExecutionRecord::cursor_move(
                     ActionTransport::WindowsSetCursorPos,
-                    &args,
+                    &call,
                 )),
                 Err(error) => ToolResult::error(error.to_string()),
             };
         }
         let (x, y) = if let Some(window) = window {
-            match self.window_point(&args, window.pid, window.id, (x, y), None) {
+            match self.window_point(&call, window.pid, window.id, (x, y), None) {
                 Ok((sx, sy)) => (f64::from(sx), f64::from(sy)),
                 Err(refusal) => return refusal,
             }
@@ -43,7 +44,7 @@ impl Native {
         };
         // The trusted dispatch boundary always supplies a lifecycle key,
         // including for an unnamed implicit session.
-        let cursor_key = resolve_cursor_key(&args);
+        let cursor_key = resolve_cursor_key(&call);
         if !cursor_key.is_empty() {
             self.state
                 .cursor_registry
@@ -59,7 +60,7 @@ impl Native {
         ToolResult::text(format!("Agent cursor '{shown}' moved to ({x:.1}, {y:.1})."))
             .with_action_record(ActionExecutionRecord::cursor_move(
                 ActionTransport::AgentCursorOverlay,
-                &args,
+                &call,
             ))
     }
 }

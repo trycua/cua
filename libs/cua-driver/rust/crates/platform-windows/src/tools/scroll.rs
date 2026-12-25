@@ -13,15 +13,15 @@ impl super::backend::Native {
     ) -> ToolResult {
         use cua_driver_core::os_backend::{Input, Scroll};
         let Input {
-            args,
+            call,
             action,
             desktop,
             pid,
             window_id,
             element: resolved,
             point,
-            delivery,
         } = input;
+        let delivery = call.delivery;
         let Scroll {
             direction,
             by,
@@ -193,7 +193,7 @@ impl super::backend::Native {
             let center = if let Some((x, y)) = point {
                 let (x, y) = match super::scroll_coordinates::window_bitmap_point(
                     &self.state.snapshots,
-                    &args,
+                    &call,
                     pid,
                     hwnd,
                     x,

@@ -7,14 +7,14 @@ use cua_driver_core::tool::Tool;
 use serde_json::json;
 
 use super::impl_::{
-    coordinate_scale, desktop_frame_requested, desktop_frame_unmapped, desktop_input_space,
-    desktop_to_window_local, foreground_budget, foreground_hyprland_refusal, hyprland_foreground,
-    hyprland_input_result, input_error_result, isolated_hyprland_background,
-    isolated_hyprland_refusal, isolated_hyprland_result, isolated_hyprland_task_error,
+    coordinate_scale, desktop_frame_unmapped, desktop_input_space, desktop_to_window_local,
+    foreground_budget, foreground_hyprland_refusal, hyprland_foreground, hyprland_input_result,
+    input_error_result, isolated_hyprland_background, isolated_hyprland_refusal,
+    isolated_hyprland_result, isolated_hyprland_task_error,
     keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs,
-    named_session_cursor_key, overlay_glide_to_for, overlay_snap_to_for, parse_mouse_button,
-    press_x11_drag_start, resolve_cursor_key, screenshot_scale, spawn_blocking_bounded,
-    spawn_isolated_hyprland, synthetic_pointer_is_dropped, unavailable_chromium_background,
+    overlay_glide_to_for, overlay_snap_to_for, parse_mouse_button, press_x11_drag_start,
+    resolve_cursor_key, screenshot_scale, spawn_blocking_bounded, spawn_isolated_hyprland,
+    synthetic_pointer_is_dropped, unavailable_chromium_background,
     unavailable_synthetic_pointer_background, unavailable_wayland_focused_input_background,
     unavailable_webkit_background, window_local_to_screen, PointerRoute,
 };
@@ -153,7 +153,7 @@ fn wayland_modified_drag_refusal() -> ToolResult {
 impl super::backend::Native {
     pub(super) async fn deliver_drag(&self, drag: cua_driver_core::os_backend::Drag) -> ToolResult {
         let cua_driver_core::os_backend::Drag {
-            args,
+            call,
             pid,
             window_id,
             points,
@@ -161,10 +161,10 @@ impl super::backend::Native {
             modifiers,
             duration_ms,
             steps,
-            delivery,
         } = drag;
+        let delivery = call.delivery;
         let [(from_x, from_y), (to_x, to_y)] = points;
-        let cursor_id = resolve_cursor_key(&args);
+        let cursor_id = resolve_cursor_key(&call);
         let button = parse_mouse_button(&button_str);
         let Some(pid) = pid else {
             let wayland = crate::wayland::is_wayland();
@@ -267,12 +267,12 @@ impl super::backend::Native {
             None
         };
 
-        let desktop_frame = desktop_frame_requested(&args);
+        let desktop_frame = call.desktop_frame;
         let scale = match coordinate_scale(native_refusal, || {
             if desktop_frame {
                 Ok(1.0)
             } else {
-                screenshot_scale(&self.state, &args, pid, Some(xid))
+                screenshot_scale(&self.state, &call, pid, Some(xid))
             }
         }) {
             Ok(scale) => scale,
@@ -302,7 +302,7 @@ impl super::backend::Native {
         }
 
         if hyprland_foreground(delivery) {
-            if button_str != "left" || args.get("modifier").is_some_and(|value| !value.is_null()) {
+            if button_str != "left" || !modifiers.is_empty() {
                 return foreground_hyprland_refusal(
                     "foreground drag supports only an unmodified left button",
                 );
@@ -312,7 +312,7 @@ impl super::backend::Native {
                     "production Hyprland input plugin is unavailable",
                 );
             }
-            let owner = named_session_cursor_key(&args);
+            let owner = call.named_cursor().map(str::to_owned);
             let points = crate::wayland::window_local_to_output(
                 xid,
                 from_x.round() as i32,
@@ -332,7 +332,7 @@ impl super::backend::Native {
             };
             let (started, acknowledged) = tokio::sync::oneshot::channel();
             let (_cancellation, mut dispatch) =
-                match spawn_isolated_hyprland(&args, move |cancellation| {
+                match spawn_isolated_hyprland(&call, move |cancellation| {
                     crate::wayland::hyprland_input::execute_foreground_with_started(
                         owner,
                         pid,
@@ -377,12 +377,12 @@ impl super::backend::Native {
         }
 
         if isolated_background {
-            if button_str != "left" || args.get("modifier").is_some_and(|value| !value.is_null()) {
+            if button_str != "left" || !modifiers.is_empty() {
                 return isolated_hyprland_refusal(
                     "isolated drag supports only an unmodified left button",
                 );
             }
-            let owner = named_session_cursor_key(&args);
+            let owner = call.named_cursor().map(str::to_owned);
             let points = crate::wayland::window_local_to_output(
                 xid,
                 from_x.round() as i32,
@@ -402,7 +402,7 @@ impl super::backend::Native {
             };
             let (started, acknowledged) = tokio::sync::oneshot::channel();
             let (_cancellation, mut dispatch) =
-                match spawn_isolated_hyprland(&args, move |cancellation| {
+                match spawn_isolated_hyprland(&call, move |cancellation| {
                     crate::wayland::hyprland_input::execute_with_started(
                         owner,
                         pid,

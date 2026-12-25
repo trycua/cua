@@ -11,7 +11,6 @@
 //! disabled in the background.
 
 use cua_driver_core::protocol::ToolResult;
-use serde_json::Value;
 
 use crate::apps;
 use crate::ax::bindings::{
@@ -389,7 +388,7 @@ pub(super) enum BackgroundMenuDispatch {
 
 pub(super) struct BackgroundMenuTarget<'a> {
     pub state: &'a std::sync::Arc<super::ToolState>,
-    pub args: &'a Value,
+    pub call: &'a cua_driver_core::call::Call,
     pub pid: i32,
     pub window_id: u32,
     pub modifiers: &'a [String],
@@ -405,8 +404,6 @@ pub(super) struct BackgroundMenuTarget<'a> {
 /// keeps the item disabled. No key events are sent on this route.
 ///
 /// `focus_ax` focuses an AX element target and refuses when it cannot.
-/// Call this before taking a background mutation lease for `pid`:
-/// `invoke_menu::run_in_background` takes its own.
 pub(super) async fn try_run_background_menu_equivalent<F>(
     target: BackgroundMenuTarget<'_>,
     focus_ax: F,
@@ -472,29 +469,27 @@ where
         (None, None) => None,
     };
     if let Some((x, y, native_pixels)) = focus_xy {
-        let lease = match super::gate_background_window_action(
+        let gate = super::gate_background_window_action(
             pid,
             wid,
             element_ptr,
             super::window_keyboard_action(
                 cua_driver_core::background_input::BackgroundAction::GenericKey,
             ),
-        )
-        .await
-        {
-            Ok(lease) => lease,
-            Err(refusal) => return BackgroundMenuDispatch::Handled(refusal),
-        };
+        );
+        if let Err(refusal) = gate.await {
+            return BackgroundMenuDispatch::Handled(refusal);
+        }
 
         let click = cua_driver_core::os_backend::FocusClick {
             pid: pid as u32,
             window_id: Some(wid.into()),
             point: (x, y),
             native: native_pixels,
-            parent: target.args,
+            parent: target.call,
         };
         let element = target.element_guard.as_ref().filter(|_| native_pixels);
-        let focus_result = super::focus_by_pixel(target.state, click, false, Some(&lease), element)
+        let focus_result = super::focus_by_pixel(target.state, click, false, element)
             .await
             .map(super::PixelFocusOutcome::acted);
         match focus_result {

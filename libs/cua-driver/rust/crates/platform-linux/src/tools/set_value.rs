@@ -26,13 +26,13 @@ impl super::backend::Native {
         input: cua_driver_core::os_backend::Input<Self, String>,
     ) -> ToolResult {
         let cua_driver_core::os_backend::Input {
-            args,
+            call,
             action: value,
             pid,
             element: resolved,
-            delivery,
             ..
         } = input;
+        let delivery = call.delivery;
         let xid = match &resolved {
             cua_driver_core::element_token::ResolvedElement::Element { window_id, .. } => {
                 *window_id
@@ -58,10 +58,10 @@ impl super::backend::Native {
         let value_for_task = value.clone();
         let xid_opt = Some(xid);
 
-        let cursor_id = resolve_cursor_key(&args);
+        let cursor_id = resolve_cursor_key(&call);
         position_named_session_keyboard_cursor(
             &self.state,
-            &args,
+            &call,
             pid,
             xid,
             Some(token.clone()),

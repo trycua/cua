@@ -1070,7 +1070,7 @@ mod tests {
                 use cua_driver_contract::Platform::{Linux, Macos, Windows};
                 let visible = !overlay_suppressed(key);
                 for platform in [Linux, Macos, Windows] {
-                    let id = crate::agent_cursor::input_cursor_key(&args, platform);
+                    let id = crate::call::Call::parse(&args).cursor_key(platform);
                     assert_eq!(id, if visible { key } else { "" });
                 }
                 visible

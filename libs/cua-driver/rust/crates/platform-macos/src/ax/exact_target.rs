@@ -416,13 +416,28 @@ fn resolve_owning_window<E>(
     }
 }
 
-/// The same parent chain proves sheet coverage and whether a press can
-/// affect a web page. Keep the window only for a live AXWebArea ancestor.
+/// Whether an attached sheet covers an element, and what holds one that is
+/// clear.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SheetTarget<E> {
     Blocked,
-    Clear,
-    Web(E),
+    Clear(Host<E>),
+}
+
+/// What the walk that proved an element clear of sheets passed on its way up.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Host<E> {
+    /// The window, when the element sits in its web page (a live
+    /// `AXWebArea`), so a press on it can change the page.
+    pub(crate) web_window: Option<E>,
+    /// The nearest sheet around the element: the one its buttons close.
+    pub(crate) sheet: Option<E>,
+}
+
+impl Host<Ax> {
+    pub(crate) fn sheet_window_id(&self) -> Option<u32> {
+        self.sheet.as_ref().and_then(window_id_of)
+    }
 }
 
 /// Whether an attached sheet blocks `element` from input.
@@ -444,7 +459,7 @@ pub(crate) fn sheet_target(element: &Ax) -> Option<SheetTarget<Ax>> {
 
 /// The ancestry walk behind [`sheet_target`], over any element
 /// type so tests can drive it with a fake tree.
-fn inspect_ancestry<E: PartialEq>(
+fn inspect_ancestry<E: PartialEq + Clone>(
     start: E,
     role: impl Fn(&E) -> Option<String>,
     parent: impl Fn(&E) -> Option<E>,
@@ -452,6 +467,7 @@ fn inspect_ancestry<E: PartialEq>(
     children: impl Fn(&E) -> Option<Vec<E>>,
 ) -> Option<SheetTarget<E>> {
     let mut web = false;
+    let mut sheet = None;
     let mut ancestry = vec![start];
     for _ in 0..MAX_ANCESTRY_DEPTH {
         let current = ancestry.last()?;
@@ -465,17 +481,18 @@ fn inspect_ancestry<E: PartialEq>(
             }
         }
         if matches!(current_role.as_str(), "AXWindow" | "AXApplication") {
-            return Some(if web && current_role == "AXWindow" {
-                SheetTarget::Web(ancestry.pop()?)
-            } else {
-                SheetTarget::Clear
-            });
+            let web_window = (web && current_role == "AXWindow").then(|| current.clone());
+            return Some(SheetTarget::Clear(Host { web_window, sheet }));
+        }
+        if current_role == "AXSheet" {
+            sheet.get_or_insert_with(|| current.clone());
         }
         let Some(next) = parent(current) else {
             // A context or Catalyst menu has no parent and draws above every
             // window, so no sheet can cover it.
+            let web_window = None;
             return (current_role == "AXMenu" && absent(current, "AXParent"))
-                .then_some(SheetTarget::Clear);
+                .then_some(SheetTarget::Clear(Host { web_window, sheet }));
         };
         if ancestry.contains(&next) {
             return None;
@@ -983,6 +1000,7 @@ mod tests {
             current_space_id: None,
             on_current_space: None,
             space_ids: None,
+            kind: Default::default(),
         };
         let sole = [window(7, 0, 400.0)];
         assert_eq!(super::locked_on_screen_siblings(7, sole.clone()), Some(0));
@@ -1189,7 +1207,10 @@ mod tests {
 
     #[test]
     fn only_an_unblocked_web_descendant_supplies_a_page_window() {
-        use super::SheetTarget::*;
+        let clear = |web_window| {
+            let sheet = None;
+            super::SheetTarget::Clear(super::Host { web_window, sheet })
+        };
         let tree = [
             ("AXWindow", None),
             ("AXWebArea", Some(0)),
@@ -1197,10 +1218,30 @@ mod tests {
             ("AXButton", Some(0)),
             ("AXSheet", Some(0)),
         ];
-        assert_eq!(inspect(&tree[..4], 2, |_| false), Some(Web(0)));
+        assert_eq!(inspect(&tree[..4], 2, |_| false), Some(clear(Some(0))));
         // A web sibling is not an ancestor of a browser toolbar button.
-        assert_eq!(inspect(&tree[..4], 3, |_| false), Some(Clear));
-        assert_eq!(inspect(&tree, 2, |_| false), Some(Blocked));
+        assert_eq!(inspect(&tree[..4], 3, |_| false), Some(clear(None)));
+        assert_eq!(blocked(&tree, 2), Some(true));
+    }
+
+    /// #10318: an alert button addressed through the window, or through the
+    /// sheet the alert is attached to, closes the alert's own sheet.
+    #[test]
+    fn a_clear_element_names_the_nearest_sheet_around_it() {
+        let tree = [
+            ("AXWindow", None),
+            ("AXSheet", Some(0)),
+            ("AXButton", Some(0)),
+            ("AXSheet", Some(1)),
+            ("AXGroup", Some(3)),
+            ("AXButton", Some(4)),
+        ];
+        let sheet_of = |tree, start| match inspect(tree, start, |_| false) {
+            Some(super::SheetTarget::Clear(host)) => host.sheet,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(sheet_of(&tree, 5), Some(3));
+        assert_eq!(sheet_of(&[tree[0], ("AXButton", Some(0))], 1), None);
     }
 
     #[test]

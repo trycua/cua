@@ -4,7 +4,7 @@
 use cua_driver_contract::Platform;
 use cua_driver_core::accessibility::Projection;
 use cua_driver_core::os_backend::WindowImage;
-use cua_driver_core::snapshot_store::SnapshotFrameInput;
+use cua_driver_core::snapshot_store::{FrameUpdate, WindowGeometry};
 
 use cua_driver_core::protocol::ToolResult;
 use serde_json::json;
@@ -195,17 +195,18 @@ impl super::backend::Native {
         request: cua_driver_core::os_backend::WindowRead,
     ) -> ToolResult {
         let cua_driver_core::os_backend::WindowRead {
-            args,
+            call,
             pid,
             window_id,
-            session_id,
+            timeout_ms,
             screenshot_out_file,
             should_capture,
             max_image_dimension,
-            encoding: _,
             defaults: walk_defaults,
             view,
+            ..
         } = request;
+        let session_id = call.session().map(str::to_owned);
         let max_elements = view.key.max_elements;
         let observation_only = view.observation_only;
         let want_tree = view.options.tree_read;
@@ -213,7 +214,7 @@ impl super::backend::Native {
         let max_depth = view.key.max_depth.unwrap_or(crate::uia::DEFAULT_MAX_DEPTH);
         let max_dim = max_image_dimension
             .unwrap_or_else(|| self.state.config.read().unwrap().max_image_dimension);
-        let timeout_ms = walk_defaults.resolve_timeout(args.get("timeout_ms"), None);
+        let timeout_ms = walk_defaults.resolve_timeout(timeout_ms, None);
         // Validate window belongs to pid — Swift's hard error. The exact HWND is
         // probed through Win32 first; the desktop-wide UIA union (2 s deadline)
         // is consulted only on a miss (#4416).
@@ -256,6 +257,9 @@ impl super::backend::Native {
             window.width,
             window.height,
         ));
+        let geometry = crate::win32::window_display_scale(hwnd).map(|scale| {
+            WindowGeometry::new((f64::from(window.width), f64::from(window.height)), scale)
+        });
         let state = self.state.clone();
         let q = view.key.query.clone();
         let out_file = screenshot_out_file.clone();
@@ -384,19 +388,15 @@ impl super::backend::Native {
             Ok((screenshot_opt, screenshot_err, screenshot_timed_out, composited, frame)) => {
                 let mut content = Vec::new();
                 let mut structured = json!({ "window_id": hwnd, "pid": pid });
-                let frame_input = if let Some((image, _)) = screenshot_opt.as_ref() {
-                    SnapshotFrameInput::Captured {
-                        scale: image.capture_scale(),
-                        window_size: None,
-                    }
-                } else if screenshot_err.is_some() {
-                    SnapshotFrameInput::Failed {
-                        code: "px_capture_unavailable".to_owned(),
-                        timed_out: screenshot_timed_out,
-                    }
-                } else {
-                    SnapshotFrameInput::Omitted { window_size: None }
-                };
+                let frame_input = FrameUpdate::of_read(
+                    screenshot_opt
+                        .as_ref()
+                        .map(|(image, _)| image.capture_scale()),
+                    screenshot_err
+                        .as_ref()
+                        .map(|_| ("px_capture_unavailable", screenshot_timed_out)),
+                    geometry,
+                );
                 let (walked, payload) = tree_result
                     .map(|(tr, payload, walk, occluded)| ((tr, walk, occluded), payload))
                     .unzip();
@@ -507,7 +507,7 @@ impl super::backend::Native {
                                 }
                             };
                             match bridge.publish(
-                                &args,
+                                &call,
                                 png,
                                 crate::capture_admission::WindowsCaptureTarget::Window {
                                     pid,

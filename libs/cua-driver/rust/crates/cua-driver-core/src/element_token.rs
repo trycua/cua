@@ -39,6 +39,7 @@ pub fn parse_snapshot_handle(handle: &str) -> Option<u32> {
 pub enum ResolvedElement<T> {
     None,
     Element {
+        snapshot_id: u32,
         window_id: u64,
         element_index: usize,
         element: T,
@@ -56,6 +57,7 @@ impl<T> ResolvedElement<T> {
                 window_id,
                 element_index,
                 element,
+                ..
             } => (Some(element_index), Some(window_id), Some(element)),
         }
     }

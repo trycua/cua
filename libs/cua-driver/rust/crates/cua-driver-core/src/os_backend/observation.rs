@@ -6,10 +6,12 @@
 
 use super::OsBackend;
 use crate::{
+    call::Call,
     image_utils::ScreenshotEncoding,
     protocol::{Content, ToolResult},
-    snapshot_store::{SnapshotFrameInput, SnapshotPayload, SnapshotStore, SnapshotUpdate},
+    snapshot_store::{FrameUpdate, Rows, SnapshotPayload, SnapshotStore, SnapshotUpdate},
     tool_args::{desktop_state_input, ArgsExt},
+    tool_schema,
     walk_defaults::{self, WalkDefaults, WalkLimits},
     window_state_view::{self, ViewContext, ViewKey, ViewOptions},
 };
@@ -27,12 +29,16 @@ fn output_path(platform: Platform, path: String) -> String {
 }
 
 pub struct WindowRead {
-    pub args: Value,
+    pub call: Call,
     pub pid: u32,
     pub window_id: Option<u64>,
-    pub session_id: Option<String>,
+    /// The caller's own limit on the tree walk.
+    pub timeout_ms: Option<u64>,
+    pub capture_timeout_ms: u64,
     pub screenshot_out_file: Option<String>,
     pub should_capture: bool,
+    /// A `since` read that did not say whether it wants a screenshot.
+    pub optional_capture: bool,
     pub max_image_dimension: Option<u32>,
     pub encoding: ScreenshotEncoding,
     pub defaults: WalkDefaults,
@@ -48,11 +54,11 @@ pub struct WindowView {
 
 impl WindowRead {
     pub(super) fn parse(
-        args: Value,
+        args: &Value,
         platform: Platform,
         limits: WalkLimits,
     ) -> Result<Self, ToolResult> {
-        let display_only = window_state_view::display_only(&args)?;
+        let display_only = window_state_view::display_only(args)?;
         let observation_only = display_only || args["_observation_only"] == true;
         let pid = args.require_u32("pid")?;
         let window_id = match platform {
@@ -67,11 +73,14 @@ impl WindowRead {
                 ).with_structured(json!({"code":"invalid_arguments"}))
             })
         }).transpose()?;
-        let options = ViewOptions::from_args(&args)?;
+        let options = ViewOptions::from_args(args)?;
         let screenshot_out_file = args
             .opt_str("screenshot_out_file")
             .map(|p| output_path(platform, p));
         let should_capture = args["include_screenshot"] != false || screenshot_out_file.is_some();
+        let optional_capture = args.get("include_screenshot").is_none()
+            && args.get("screenshot_out_file").is_none()
+            && args.get("since").is_some_and(|since| !since.is_null());
         if !options.tree_read && !should_capture {
             return Err(ToolResult::error(
                 "Nothing to return: both include_accessibility_tree:false and \
@@ -90,19 +99,33 @@ impl WindowRead {
                 "code": "invalid_arguments", "tool": "get_window_state", "detail": detail,
             }))
         })?;
+        // Only the macOS capture has a deadline of its own.
+        let capture_timeout_ms = tool_schema::parse_capture_timeout_ms(
+            args.get("capture_timeout_ms")
+                .filter(|_| platform == Platform::Macos),
+        )
+        .map_err(|detail| {
+            ToolResult::error(detail.clone()).with_structured(json!({
+                "code": "invalid_arguments", "tool": "get_window_state", "detail": detail,
+            }))
+        })?;
         let defaults = walk_defaults::active();
         let key = ViewKey {
             query: args.opt_str("query"),
-            max_elements: options.max_elements(&args, limits, defaults, observation_only),
-            max_depth: options.max_depth(&args, limits, defaults, observation_only),
+            max_elements: options.max_elements(args, limits, defaults, observation_only),
+            max_depth: options.max_depth(args, limits, defaults, observation_only),
         };
         Ok(Self {
             pid,
             window_id,
-            session_id: args.opt_str("_session_id"),
-            args,
+            call: Call::parse(args),
+            timeout_ms: args
+                .get("timeout_ms")
+                .map(|ms| tool_schema::resolve_timeout_ms(Some(ms))),
+            capture_timeout_ms,
             screenshot_out_file,
             should_capture,
+            optional_capture,
             max_image_dimension,
             encoding,
             defaults,
@@ -117,18 +140,18 @@ impl WindowRead {
 }
 
 impl WindowView {
-    pub fn snapshot<S: SnapshotPayload + Default>(
+    pub fn snapshot<S: SnapshotPayload>(
         &self,
         store: &SnapshotStore<S>,
         (pid, window_id): (i32, u64),
         session: Option<&str>,
-        tree: Option<S>,
-        frame: SnapshotFrameInput,
+        rows: impl Into<Rows<S>>,
+        frame: FrameUpdate,
     ) -> SnapshotUpdate {
         if self.observation_only {
             return SnapshotUpdate::default();
         }
-        store.record_read(pid, window_id, session, tree, frame)
+        store.record_read(pid, window_id, session, rows.into(), frame)
     }
 
     pub fn finish(
@@ -188,7 +211,8 @@ pub struct DesktopImage {
 }
 
 pub(super) async fn desktop<B: OsBackend>(os: &B, args: Value) -> Result<ToolResult, ToolResult> {
-    let input = desktop_state_input(args.clone())?;
+    let call = Call::parse(&args);
+    let input = desktop_state_input(args)?;
     match input.metadata_only {
         Some(DesktopMetadata::Display) => return Ok(os.display_info().await),
         Some(DesktopMetadata::Pointer) => return Ok(os.pointer_location().await),
@@ -199,8 +223,7 @@ pub(super) async fn desktop<B: OsBackend>(os: &B, args: Value) -> Result<ToolRes
         .map(|path| output_path(B::PLATFORM, path));
     let os = os.clone();
     crate::desktop_state::spawn_blocking(move || {
-        let session = args.get("_session_id").and_then(Value::as_str);
-        let image = os.capture(session, input.max_image_dimension)?;
+        let image = os.capture(call.session(), input.max_image_dimension)?;
         let (w, h) = image.size;
         let (sw, sh) = image.screen;
         let mut content = Vec::with_capacity(2);
@@ -217,7 +240,7 @@ pub(super) async fn desktop<B: OsBackend>(os: &B, args: Value) -> Result<ToolRes
         } else {
             image.screen
         };
-        if let Some(id) = os.publish_desktop(&args, image.png, image.size, native)? {
+        if let Some(id) = os.publish_desktop(&call, image.png, image.size, native)? {
             data["capture_id"] = json!(id);
         }
         data["platform"] = json!(B::PLATFORM);
@@ -398,6 +421,47 @@ impl SnapshotUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::snapshot_store::WindowGeometry;
+    use crate::snapshot_test_support::Payload;
+
+    /// Read a window with a screenshot, read it again without one, then resolve
+    /// a click's pixels: they still refer to the image the caller holds, unless
+    /// the window changed size or scale in between.
+    #[test]
+    fn a_click_after_a_tree_only_read_uses_the_earlier_screenshot() {
+        const SIZE: ((f64, f64), f64) = ((800., 600.), 1.);
+        let limits = WalkLimits {
+            max_elements: 20,
+            max_depth: None,
+        };
+        let click = Call::parse(&json!({"pid":1,"window_id":2,"x":40,"y":30,"_session_id":"a"}));
+        for platform in [Platform::Linux, Platform::Windows, Platform::Macos] {
+            let store = SnapshotStore::new();
+            let read = |screenshot: bool, (size, display_scale)| {
+                let args = json!({
+                    "pid": 1, "window_id": 2, "include_screenshot": screenshot, "_session_id": "a",
+                });
+                let read = WindowRead::parse(&args, platform, limits).unwrap();
+                let scale = read.should_capture.then_some(2.);
+                let geometry = Some(WindowGeometry::new(size, display_scale));
+                let frame = FrameUpdate::of_read(scale, None, geometry);
+                let rows = Rows::Replace(Payload(vec![1]));
+                read.view
+                    .snapshot(&store, (1, 2), read.call.session(), rows, frame);
+            };
+            let resolve = || store.screenshot_scale(1, Some(2), &click);
+            for changed in [((900., 600.), 1.), ((800., 600.), 2.)] {
+                read(true, SIZE);
+                read(false, SIZE);
+                assert_eq!(resolve().unwrap(), 2., "{platform:?}");
+                read(false, changed);
+                let refused = resolve().unwrap_err().structured_content.unwrap();
+                assert_eq!(refused["code"], "screenshot_context_missing");
+                assert_eq!(refused["reason"], "window_resized");
+                assert_eq!(refused["effect"], "refused");
+            }
+        }
+    }
 
     #[test]
     fn file_and_inline_captures_share_one_transform_and_one_payload() {
@@ -409,7 +473,7 @@ mod tests {
         };
         for platform in [Platform::Linux, Platform::Windows, Platform::Macos] {
             let args = json!({"pid":1,"window_id":2,"include_accessibility_tree":false,"include_screenshot":false});
-            assert!(WindowRead::parse(args.clone(), platform, limits).is_err());
+            assert!(WindowRead::parse(&args, platform, limits).is_err());
             for file in [false, true] {
                 let mut args = args.clone();
                 if file {
@@ -417,7 +481,7 @@ mod tests {
                 } else {
                     args["include_screenshot"] = json!(true);
                 }
-                let read = WindowRead::parse(args, platform, limits).unwrap();
+                let read = WindowRead::parse(&args, platform, limits).unwrap();
                 assert!(read.should_capture);
                 let mut shot = WindowImage::encode(
                     b"png",

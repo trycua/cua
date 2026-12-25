@@ -424,6 +424,20 @@ pub fn web_content_pending(pid: i32) -> bool {
     pending(cached.as_ref(), process_start_stamp(pid))
 }
 
+/// A window read found page content, so the app has built its page tree
+/// whatever the app-wide look said: that one misses windows on another Space
+/// (#10314). Later reads stop waiting for the tree and asking for it again.
+pub fn web_content_seen(pid: i32) {
+    let stamp = process_start_stamp(pid);
+    if let Ok(mut state) = ENABLEMENT_STATE.lock() {
+        if let Some(cached) = state.get_mut(&pid) {
+            if pending(Some(cached), stamp) {
+                cached.wait = Wait::Complete;
+            }
+        }
+    }
+}
+
 /// Whether this process lifetime accepted the Chromium accessibility opt-in,
 /// i.e. its windows hold Chromium web content.
 pub(super) fn chromium_web_process(pid: i32) -> bool {
@@ -869,6 +883,26 @@ mod tests {
             Attempt::Skip,
             "once the page tree appears the process needs nothing more"
         );
+    }
+
+    /// #10314: the page tree of a window on another Space.
+    #[test]
+    fn page_content_found_by_a_read_ends_the_wait_for_it() {
+        let pid = std::process::id() as i32;
+        let timed_out = ProcessEnablement {
+            stamp: process_start_stamp(pid).unwrap(),
+            wait: Wait::TimedOut {
+                attempts: 1,
+                attempted_at: Instant::now(),
+            },
+        };
+        let previous = ENABLEMENT_STATE.lock().unwrap().insert(pid, timed_out);
+        assert!(web_content_pending(pid));
+        web_content_seen(pid);
+        assert!(!web_content_pending(pid));
+        let mut state = ENABLEMENT_STATE.lock().unwrap();
+        assert_eq!(state.remove(&pid).unwrap().wait, Wait::Complete);
+        state.extend(previous.map(|previous| (pid, previous)));
     }
 
     #[test]

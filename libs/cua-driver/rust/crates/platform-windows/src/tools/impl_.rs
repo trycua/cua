@@ -44,17 +44,16 @@ pub(crate) fn pin_overlay_above(key: &str, hwnd: u64) {
 /// never affect the input result.
 pub(crate) async fn position_keyboard_cursor(
     state: &ToolState,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     hwnd: u64,
     explicit: Option<(f64, f64)>,
 ) {
-    if cursor_overlay::named_session_cursor_key(args).is_none() {
+    let Some(cursor_key) = call.named_cursor() else {
         return;
-    }
-    let cursor_key = resolve_cursor_key(args);
+    };
     let remembered = state
         .cursor_registry
-        .get(&cursor_key)
+        .get(cursor_key)
         .and_then(|cursor| cursor.x.zip(cursor.y));
     let (window_center, pointer) =
         if cursor_overlay::keyboard_cursor_target(explicit, remembered, None, None).is_none() {
@@ -69,10 +68,10 @@ pub(crate) async fn position_keyboard_cursor(
         return;
     };
     if hwnd != 0 {
-        pin_overlay_above(&cursor_key, hwnd);
+        pin_overlay_above(cursor_key, hwnd);
     }
-    overlay_glide_to(&cursor_key, x, y, None);
-    state.cursor_registry.remember_position(&cursor_key, x, y);
+    overlay_glide_to(cursor_key, x, y, None);
+    state.cursor_registry.remember_position(cursor_key, x, y);
 }
 
 fn pointer_position() -> Option<(f64, f64)> {
@@ -589,20 +588,9 @@ fn pid_window_guarded<T: Tool + 'static>(
     })
 }
 
-/// Cursor sentinel for a direct platform call without lifecycle metadata.
-/// Normal runtime dispatch supplies either a named or implicit session key.
-#[cfg(test)]
-pub(crate) const NO_CURSOR: &str = "";
-
-/// Resolve the cursor key for a tool invocation, or `NO_CURSOR` (`""`) for an
-/// anonymous call.
-///
-/// A cursor is tied to the lifecycle session selected at the trusted dispatch
-/// boundary. Precedence: explicit `session`, trusted implicit `_session_id`,
-/// then the legacy `cursor_id` alias. A direct platform invocation that has no
-/// lifecycle metadata remains cursor-less.
-pub(crate) fn resolve_cursor_key(args: &Value) -> String {
-    cua_driver_core::agent_cursor::input_cursor_key(args, cua_driver_contract::Platform::Windows)
+/// The cursor this call moves. A call without a lifecycle session has none.
+pub(crate) fn resolve_cursor_key(call: &cua_driver_core::call::Call) -> String {
+    call.cursor_key(cua_driver_contract::Platform::Windows)
 }
 
 pub(super) fn cursor_controls(state: &ToolState) -> cursor_overlay::tools::SessionCursors {
@@ -670,13 +658,13 @@ impl ToolState {
 
 pub(crate) fn screenshot_scale(
     state: &ToolState,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     pid: u32,
     window_id: Option<u64>,
 ) -> Result<f64, ToolResult> {
     state
         .snapshots
-        .screenshot_scale(pid as i32, window_id, args)
+        .screenshot_scale(pid as i32, window_id, call)
 }
 
 /// Split a `launch_path` round-tripped from `list_apps` into a single
@@ -768,7 +756,7 @@ pub(super) async fn keyboard_target(
     pid: u32,
     window_id: Option<u64>,
     point: Option<(f64, f64)>,
-    parent: &Value,
+    parent: &cua_driver_core::call::Call,
     foreground: bool,
 ) -> Result<u64, ToolResult> {
     let hwnd = input_window(pid, window_id).await?;
@@ -900,8 +888,8 @@ where
         .err()
         .map(|error| format!("; UIA SetFocus failed: {error}"))
         .unwrap_or_default();
-    anyhow::bail!(
-        "foreground_unavailable: Windows did not confirm keyboard focus on exact UIA element \
+    crate::foreground_error::refuse_foreground!(
+        "Windows did not confirm keyboard focus on exact UIA element \
          [{element_index}] in HWND 0x{hwnd:x}{detail}; no keyboard input was sent"
     )
 }
@@ -1133,7 +1121,10 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         None,
         super::get_window_state::WALK_LIMITS,
         cursor_overlay::cursor_options::SavedCursorDefaults,
-        |args| crate::overlay::is_enabled(&resolve_cursor_key(args)),
+        |args| {
+            let call = cua_driver_core::call::Call::parse(args);
+            crate::overlay::is_enabled(&resolve_cursor_key(&call))
+        },
     );
     let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(
         std::sync::Arc::new(crate::browser_platform::WindowsBrowserPlatform),
@@ -1144,28 +1135,6 @@ pub(crate) fn build_registry_with_provider_and_overlay(
     r.register_recording_tools();
     r.register_session_tools();
     r
-}
-
-#[cfg(test)]
-mod cursor_key_resolution_tests {
-    use super::{resolve_cursor_key, NO_CURSOR};
-    use serde_json::json;
-
-    /// Precedence is core `tool_args::session_key`'s contract; Windows only
-    /// owns the cursor-less fallback for a direct call without lifecycle
-    /// metadata.
-    #[test]
-    fn anonymous_direct_call_is_cursor_less() {
-        assert_eq!(resolve_cursor_key(&json!({ "pid": 1 })), NO_CURSOR);
-        assert_eq!(
-            resolve_cursor_key(&json!({ "session": "", "cursor_id": "" })),
-            NO_CURSOR
-        );
-        assert_eq!(
-            resolve_cursor_key(&json!({ "_session_id": "mcp-1-2" })),
-            "mcp-1-2"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -1320,7 +1289,7 @@ mod modal_glide_tests {
             .tool(cua_driver_core::os_backend::Operation::Click)
             .invoke(serde_json::json!({
                 "pid":std::process::id(), "window_id":hwnd, "session":"hover-test",
-                "button":"none", "x":12, "y":15, "_native_coordinates":true
+                "button":"none", "x":12, "y":15, "_native_window_pixels":true
             }))
             .await;
         unsafe { DestroyWindow(window).unwrap() };

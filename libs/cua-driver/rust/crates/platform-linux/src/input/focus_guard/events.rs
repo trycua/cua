@@ -9,7 +9,7 @@ use super::X;
 use anyhow::Result;
 use cua_driver_core::desktop_state::{desktop, Event, Window};
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::time::Duration;
 use x11rb::connection::Connection;
 use x11rb::protocol::{
     damage::{ConnectionExt as _, ReportLevel},
@@ -18,24 +18,20 @@ use x11rb::protocol::{
     Event as XEvent,
 };
 
-pub(crate) fn start() -> Result<()> {
-    static THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
-    let mut slot = THREAD.lock().unwrap_or_else(|p| p.into_inner());
-    if slot.as_ref().is_some_and(|t| !t.is_finished()) {
-        return Ok(());
-    }
-    let source = Source::open()?;
-    *slot = Some(
-        std::thread::Builder::new()
-            .name("cua-x11-events".into())
-            .spawn(move || {
-                if let Err(error) = source.run() {
-                    desktop().publish(Event::Disconnected);
-                    tracing::warn!(%error, "X11 desktop subscription ended");
-                }
-            })?,
-    );
-    Ok(())
+/// Whether desktop events arrive. Opening the source reads every client, so
+/// the first caller waits longer than a round trip.
+pub(crate) fn start() -> bool {
+    desktop().feed("cua-x11-events", 0, Duration::from_secs(2), |ready| {
+        let ended = Source::open().and_then(|source| {
+            if ready.up(true, || {}) {
+                source.run()?;
+            }
+            Ok(())
+        });
+        if let Err(error) = ended {
+            tracing::warn!(%error, "X11 desktop subscription ended");
+        }
+    })
 }
 
 struct Client {
@@ -184,7 +180,6 @@ impl Source {
     }
 
     fn run(mut self) -> Result<()> {
-        desktop().publish(Event::Connected);
         loop {
             let event = match self.x.conn.wait_for_event()? {
                 XEvent::PropertyNotify(e) if e.window == self.x.root => {

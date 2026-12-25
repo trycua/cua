@@ -128,28 +128,6 @@ pub fn cursor_session(args: &serde_json::Value) -> Option<&str> {
         .find_map(|k| args.get(k)?.as_str().filter(|s| !s.is_empty()))
 }
 
-/// An empty key suppresses native placement, animation and render commands
-/// before any work is scheduled. Cursor identity on the isolated route
-/// keeps each platform's anonymous and legacy-session behavior.
-pub fn input_cursor_key(
-    args: &serde_json::Value,
-    platform: cua_driver_contract::Platform,
-) -> String {
-    use cua_driver_contract::Platform;
-    if !crate::desktop_state::Dispatch::draw_cursor() {
-        return String::new();
-    }
-    match platform {
-        Platform::Linux => crate::tool_args::resolve_session_key(args),
-        Platform::Windows => crate::tool_args::session_key(args).unwrap_or_default(),
-        Platform::Macos => cursor_session(args).map(str::to_owned).unwrap_or_else(|| {
-            static ID: OnceLock<String> = OnceLock::new();
-            ID.get_or_init(|| format!("auto-{:x}", std::process::id()))
-                .clone()
-        }),
-    }
-}
-
 pub(crate) fn explicit_cursor(args: &serde_json::Value) -> bool {
     let Some(key) = cursor_session(args) else {
         return false;

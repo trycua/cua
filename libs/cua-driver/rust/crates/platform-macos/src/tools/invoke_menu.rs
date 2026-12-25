@@ -615,21 +615,15 @@ impl PressAdmission {
 
 /// Run `work` on the blocking pool with an admission that is cancelled when
 /// this future is dropped, so a worker that outlives its call presses nothing.
-/// A press already admitted cannot be recalled, so the worker shares the pid's
-/// mutation lease and holds the desktop lane until it returns: the next action
-/// waits for it rather than running beside it.
+/// A press already admitted cannot be recalled, so the worker holds the desktop
+/// lane until it returns: the next action waits for it rather than running
+/// beside it.
 async fn run_admitted<T: Send + 'static>(
-    mutation: Arc<super::BackgroundMutationLease>,
     work: impl FnOnce(&PressAdmission) -> T + Send + 'static,
 ) -> Result<T, tokio::task::JoinError> {
     let admission = PressAdmission::default();
     let _cancel = CancelOnDrop(admission.clone());
-    let lane = cua_driver_core::tool::DesktopLease::current();
-    cua_driver_core::desktop_state::spawn_blocking(move || {
-        let _held = (mutation, lane);
-        work(&admission)
-    })
-    .await
+    cua_driver_core::desktop_state::spawn_blocking(move || work(&admission)).await
 }
 
 /// What the background route knows about the pressed item.
@@ -1201,8 +1195,7 @@ impl MenuRequest {
 ///
 /// `make_key`: first make `window_id` the app's key window inside the app
 /// (no activation, no raise), as `press_key` does (CUA-1767), and leave it key,
-/// as a click on it would. Done in the admitted worker, under the pid's
-/// mutation lease, and skipped when the app has come to the front since the
+/// as a click on it would. Done in the admitted worker, and skipped when the app has come to the front since the
 /// route was chosen or the window already is the menu context.
 pub(super) async fn run_in_background(
     pid: i32,
@@ -1211,7 +1204,6 @@ pub(super) async fn run_in_background(
     request: MenuRequest,
     make_key: bool,
 ) -> ToolResult {
-    let mutation = Arc::new(super::acquire_background_mutation(pid).await);
     let document = cua_driver_core::desktop_state::spawn_blocking(move || {
         document_path_of_window(pid, window_id)
     })
@@ -1226,7 +1218,7 @@ pub(super) async fn run_in_background(
         MenuRequest::KeyEquivalent(_, combo) => Some(combo.clone()),
         MenuRequest::Path => None,
     };
-    let outcome = run_admitted(mutation.clone(), move |admission| {
+    let outcome = run_admitted(move |admission| {
         let _key_focus = crate::key_focus_guard::protect(pid);
         let mut menu_left_open = false;
         let scope = if make_key {
@@ -2091,8 +2083,7 @@ mod tests {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let (pressed_tx, pressed_rx) = std::sync::mpsc::channel();
-        let mutation = Arc::new(super::super::acquire_background_mutation(-92_002).await);
-        let call = tokio::spawn(run_admitted(mutation, move |admission| {
+        let call = tokio::spawn(run_admitted(move |admission| {
             let _ = started_tx.send(());
             let _ = release_rx.recv();
             let _ = pressed_tx.send(admission.admit(|| ()).is_ok());
@@ -2106,27 +2097,27 @@ mod tests {
         assert!(!pressed, "a worker whose call was dropped pressed the item");
     }
 
-    /// The next action on the same pid waits for a dropped call's worker to
-    /// finish its press, instead of running beside it.
+    /// The next action waits for a dropped call's worker to finish its press,
+    /// instead of running beside it.
     #[tokio::test]
-    async fn a_dropped_call_keeps_the_pid_until_its_worker_returns() {
-        let pid = -92_001;
+    async fn a_dropped_call_keeps_the_desktop_until_its_worker_returns() {
+        use cua_driver_core::tool::DesktopCall;
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        // The call holds the pid's lease while it awaits the worker, as
-        // run_in_background does.
         let call = tokio::spawn(async move {
-            let mutation = Arc::new(super::super::acquire_background_mutation(pid).await);
-            run_admitted(mutation.clone(), move |_| {
+            let Ok(lane) = DesktopCall::acquire().await else {
+                panic!("the desktop lane is free")
+            };
+            lane.scope(run_admitted(move |_| {
                 let _ = started_tx.send(());
                 let _ = release_rx.recv();
-            })
+            }))
             .await
         });
         started_rx.await.unwrap();
         call.abort();
         assert!(call.await.unwrap_err().is_cancelled());
-        let mut next = tokio::spawn(super::super::acquire_background_mutation(pid));
+        let mut next = tokio::spawn(DesktopCall::acquire());
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut next)
                 .await
@@ -2134,16 +2125,16 @@ mod tests {
             "the next action started while the dropped call's worker still ran"
         );
         release_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), next)
-            .await
-            .expect("the next action starts once the worker returns")
-            .unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(5), next).await;
+        assert!(next
+            .expect("starts once the worker returns")
+            .unwrap()
+            .is_ok());
     }
 
     #[tokio::test]
     async fn a_live_background_call_presses_once() {
-        let mutation = Arc::new(super::super::acquire_background_mutation(-92_003).await);
-        let pressed = run_admitted(mutation, |admission| admission.admit(|| 7))
+        let pressed = run_admitted(|admission| admission.admit(|| 7))
             .await
             .unwrap();
         assert!(matches!(pressed, Ok(7)));

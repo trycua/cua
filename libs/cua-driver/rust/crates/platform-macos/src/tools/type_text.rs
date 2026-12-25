@@ -29,7 +29,6 @@
 
 use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::protocol::ToolResult;
-use serde_json::Value;
 
 use crate::apps;
 use crate::ax::bindings::{
@@ -86,22 +85,25 @@ fn key_forwarder_delivery_error(
 impl super::backend::Native {
     pub(super) async fn deliver_type_text(
         &self,
-        input: cua_driver_core::os_backend::Input<Self, String>,
+        input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Text>,
     ) -> ToolResult {
-        use cua_driver_core::tool_args::ArgsExt;
         let cua_driver_core::os_backend::Input {
-            args,
+            call,
             action,
             desktop,
             pid,
             window_id,
             element: resolved,
             point,
-            delivery,
         } = input;
-        let text = action;
+        let cua_driver_core::os_backend::Text {
+            text,
+            delay_ms,
+            locked: locked_input,
+        } = action;
+        let delay_ms = delay_ms.unwrap_or(DEFAULT_DELAY_MS);
         if desktop {
-            let delay_ms = args.u64_or("delay_ms", DEFAULT_DELAY_MS).min(200);
+            let delay_ms = delay_ms.min(200);
             if let Some(refusal) = synthesis_preflight(
                 TextDeliveryRoute::UnicodeSynthesis,
                 text.chars().count(),
@@ -109,8 +111,8 @@ impl super::backend::Native {
             ) {
                 return synthesis_refusal_result("hid", &refusal, AxAttempt::NotAttempted);
             }
-            super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &args).await;
-            let prompt = PromptInput::from_args(&args);
+            super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &call).await;
+            let prompt = call.prompt;
             let result = spawn_blocking(move || {
                 crate::input::keyboard::type_text_global(prompt, &text, delay_ms)
             })
@@ -129,13 +131,12 @@ impl super::backend::Native {
             };
         }
         let pid = pid as i32;
-        let delivery_mode = delivery;
+        let delivery_mode = call.delivery;
         let (element_index, window_id, element_guard) = resolved.into_parts(window_id);
         let window_id = match super::native_window_id(window_id) {
             Ok(window_id) => window_id,
             Err(error) => return error,
         };
-        let delay_ms = args.u64_or("delay_ms", DEFAULT_DELAY_MS);
 
         if let Some(error) = key_forwarder_delivery_error(
             crate::input::keyboard::key_forwarder_for_pid(pid),
@@ -157,16 +158,15 @@ impl super::backend::Native {
         // AX write only (exact element, no CGEvent fallback), or a structured
         // refusal. delivery_mode:"foreground" stays the caller's explicit
         // last resort and is not gated here.
-        let locked_input = args.get("locked_input").and_then(Value::as_bool) == Some(true);
-        let (_mutation_lease, keyboard_policy, under_lock) = match window_id {
+        let (keyboard_policy, under_lock) = match window_id {
             Some(wid) if !delivery_mode.is_foreground() => {
                 let gate_element_ptr = element_guard.as_ref().map(|(g, _)| g.as_ptr());
                 match background_keyboard_policy(pid, wid, gate_element_ptr, locked_input).await {
-                    Ok((lease, policy, under_lock)) => (Some(lease), policy, under_lock),
+                    Ok(admitted) => admitted,
                     Err(refusal_result) => return refusal_result,
                 }
             }
-            _ => (None, BackgroundKeyboardPolicy::Allowed, false),
+            _ => (BackgroundKeyboardPolicy::Allowed, false),
         };
         if let (Some((element, _)), Some(wid)) = (element_guard.as_ref(), window_id) {
             if let Some(refusal) = super::refuse_if_disabled(
@@ -207,11 +207,10 @@ impl super::backend::Native {
                     pid: pid as u32,
                     window_id: window_id.map(u64::from),
                     point,
-                    parent: &args,
+                    parent: &call,
                     native: false,
                 },
                 delivery_mode.is_foreground(),
-                _mutation_lease.as_ref(),
                 None,
             )
             .await
@@ -260,10 +259,10 @@ impl super::backend::Native {
         }
 
         if let (Some((element, _)), Some(wid)) = (element_guard.as_ref(), window_id) {
-            super::cursor_tools::position_element_cursor(&self.state, &args, wid, element).await;
+            super::cursor_tools::position_element_cursor(&self.state, &call, wid, element).await;
         }
         if element_guard.is_none() && !used_pixel_focus {
-            super::cursor_tools::position_keyboard_cursor(&self.state, &args, window_id, None)
+            super::cursor_tools::position_keyboard_cursor(&self.state, &call, window_id, None)
                 .await;
         }
         let text_clone = text.clone();
@@ -285,7 +284,7 @@ impl super::backend::Native {
         let is_terminal_target = crate::terminal::is_terminal_pid(pid);
 
         let blocking_policy = keyboard_policy.clone();
-        let prompt = PromptInput::from_args(&args);
+        let prompt = call.prompt;
         let native_guard = element_guard.clone();
         let result = focus_guard::with_focus_suppressed(
             (!delivery_mode.is_foreground()).then_some(pid),
@@ -872,19 +871,11 @@ async fn background_keyboard_policy(
     window_id: u32,
     element_ptr: Option<usize>,
     locked_input: bool,
-) -> Result<
-    (
-        super::BackgroundMutationLease,
-        BackgroundKeyboardPolicy,
-        bool,
-    ),
-    ToolResult,
-> {
+) -> Result<(BackgroundKeyboardPolicy, bool), ToolResult> {
     use cua_driver_core::background_input::{
         decide_background_input, decide_background_input_under_lock, BackgroundAction,
         BackgroundInputDecision, ExactWindowTarget,
     };
-    let lease = super::acquire_background_mutation(pid).await;
     let element_guard =
         element_ptr.map(|ptr| unsafe { crate::ax::snapshot::RetainedElement::retain(ptr) });
     let target = ExactWindowTarget { pid, window_id };
@@ -918,7 +909,6 @@ async fn background_keyboard_policy(
     };
     match decision {
         BackgroundInputDecision::Execute { .. } => Ok((
-            lease,
             BackgroundKeyboardPolicy::Allowed,
             locked_input && facts.screen_locked,
         )),
@@ -927,11 +917,7 @@ async fn background_keyboard_policy(
                 && decide_background_input(target, &facts, BackgroundAction::AxSemantic)
                     .is_execute();
             if semantic_available {
-                Ok((
-                    lease,
-                    BackgroundKeyboardPolicy::SemanticOnly(refusal),
-                    false,
-                ))
+                Ok((BackgroundKeyboardPolicy::SemanticOnly(refusal), false))
             } else {
                 Err(super::background_refusal_result(pid, window_id, &refusal))
             }

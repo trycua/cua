@@ -4,6 +4,7 @@
 use super::batch::{NodeAttr, NodeAttributes};
 use super::bindings::{copy_action_names_checked, AXUIElementRef, Ax};
 use super::tree::{AXNode, AX_MESSAGING_TIMEOUT_SECONDS};
+use cua_driver_core::accessibility::TextColumns;
 use cua_driver_core::snapshot_store::{SnapshotPayload, SnapshotStore};
 
 /// What a snapshot showed the caller about one element: the attributes that
@@ -17,15 +18,6 @@ pub struct ObservedIdentity {
 }
 
 impl ObservedIdentity {
-    fn from_node(node: &AXNode) -> Self {
-        Self {
-            role: node.role.clone(),
-            title: node.title.clone(),
-            description: node.description.clone(),
-            identifier: node.identifier.clone(),
-        }
-    }
-
     unsafe fn read(attrs: &NodeAttributes) -> Option<Self> {
         let role = attrs.string(NodeAttr::Role)?;
         let title = attrs.string(NodeAttr::Title);
@@ -115,36 +107,56 @@ impl RetainedElement {
     }
 }
 
-/// The indexed elements of one read, in token index order. An element without
-/// an observed identity never passes
+/// The indexed elements of one read, in token index order: their handles, and
+/// the role, title, description and identifier the caller saw. An element
+/// without an observed identity never passes
 /// [`RetainedElement::observed_identity_is_current`].
 #[derive(Default)]
-pub struct AxSnapshot(pub Vec<RetainedElement>);
+pub struct AxSnapshot {
+    handles: Vec<Option<Ax>>,
+    observed: TextColumns<4>,
+}
 
 impl AxSnapshot {
     pub fn from_nodes(nodes: &[AXNode]) -> Self {
-        Self(
-            nodes
-                .iter()
-                .filter(|node| node.element_index.is_some())
-                .map(|node| {
-                    RetainedElement(
-                        node.element.clone(),
-                        Some(ObservedIdentity::from_node(node)),
-                    )
-                })
-                .collect(),
-        )
+        let mut snapshot = Self::default();
+        for node in nodes.iter().filter(|node| node.element_index.is_some()) {
+            snapshot.handles.push(node.element.clone());
+            snapshot.observed.push([
+                Some(&node.role),
+                node.title.as_deref(),
+                node.description.as_deref(),
+                node.identifier.as_deref(),
+            ]);
+        }
+        snapshot
+    }
+
+    /// Handles alone, with no observed identity.
+    pub fn from_handles(elements: Vec<RetainedElement>) -> Self {
+        Self {
+            handles: elements.into_iter().map(|element| element.0).collect(),
+            observed: TextColumns::default(),
+        }
     }
 }
 
 impl SnapshotPayload for AxSnapshot {
     type Element = RetainedElement;
     fn len(&self) -> usize {
-        self.0.len()
+        self.handles.len()
     }
     fn retain(&self, index: usize) -> Option<RetainedElement> {
-        self.0.get(index).cloned()
+        let handle = self.handles.get(index)?.clone();
+        let [role, title, description, identifier] =
+            self.observed.row(index).map(|text| text.map(str::to_owned));
+        let observed = role.map(|role| ObservedIdentity {
+            role,
+            title,
+            description,
+            identifier,
+        });
+        Some(RetainedElement(handle, observed))
     }
 }
 
@@ -171,7 +183,7 @@ mod tests {
     }
 
     fn payload(ptr: usize) -> AxSnapshot {
-        AxSnapshot(vec![unsafe { RetainedElement::retain(ptr) }])
+        AxSnapshot::from_handles(vec![unsafe { RetainedElement::retain(ptr) }])
     }
 
     #[test]

@@ -58,7 +58,7 @@
       "type": "boolean"
      },
      "full_output": {
-      "description": "Both trees, all metadata and platform walk limits unless overridden. Incompatible with since. Default false.",
+      "description": "Both trees, all metadata, uncut text and platform walk limits unless overridden. Incompatible with since. Default false.",
       "type": "boolean"
      },
      "include_accessibility_tree": {

@@ -27,6 +27,7 @@ use cua_driver_core::action_record::{
     ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
     EvidenceKind, RequestedDelivery,
 };
+use cua_driver_core::desktop_state::DesktopMode;
 use cua_driver_core::protocol::ToolResult;
 
 use crate::ax::bindings::{
@@ -44,7 +45,7 @@ impl super::backend::Native {
         input: cua_driver_core::os_backend::Input<Self, String>,
     ) -> ToolResult {
         let cua_driver_core::os_backend::Input {
-            args,
+            call,
             action: value,
             pid,
             element: resolved,
@@ -55,6 +56,7 @@ impl super::backend::Native {
             window_id,
             element_index,
             element: element_guard,
+            ..
         } = resolved
         else {
             unreachable!("set_value validates element_token")
@@ -68,24 +70,15 @@ impl super::backend::Native {
         // that the retained element still belongs to the requested exact
         // window immediately before any cursor or AX work; a cache hit alone
         // is not delivery proof after a window lifecycle or Space change.
-        let direct = cua_driver_core::desktop_state::DesktopMode::foreground();
-        let _mutation_lease = if direct {
-            None
-        } else {
-            Some(
-                match super::gate_background_window_action(
-                    pid,
-                    window_id,
-                    Some(element_ptr),
-                    cua_driver_core::background_input::BackgroundAction::AxSemantic,
-                )
-                .await
-                {
-                    Ok(lease) => lease,
-                    Err(refusal_result) => return refusal_result,
-                },
-            )
-        };
+        let direct = DesktopMode::foreground();
+        if !direct {
+            let action = cua_driver_core::background_input::BackgroundAction::AxSemantic;
+            let gate =
+                super::gate_background_window_action(pid, window_id, Some(element_ptr), action);
+            if let Err(refusal) = gate.await {
+                return refusal;
+            }
+        }
         if let Some(refusal) =
             super::refuse_if_disabled(pid, window_id, &element_guard, "set_value", direct).await
         {
@@ -146,19 +139,11 @@ impl super::backend::Native {
         .ok()
         .flatten();
         if let Some(target) = calc_target {
-            return calc_set_value(
-                _mutation_lease.as_ref(),
-                pid,
-                window_id,
-                element_index,
-                element_guard,
-                target,
-                value,
-            )
-            .await;
+            return calc_set_value(pid, window_id, element_index, element_guard, target, value)
+                .await;
         }
 
-        super::cursor_tools::position_element_cursor(&self.state, &args, window_id, &element_guard)
+        super::cursor_tools::position_element_cursor(&self.state, &call, window_id, &element_guard)
             .await;
 
         // An AXValue read-back is not ground truth for web content. Chromium,
@@ -178,7 +163,7 @@ impl super::backend::Native {
         let webkit_field = ax_echo_surface && !super::type_text::is_chromium_embedder(pid);
 
         let plan = match resolve_write_plan(
-            _mutation_lease.as_ref(),
+            pid,
             window_id,
             element_guard.clone(),
             &value,
@@ -197,12 +182,6 @@ impl super::backend::Native {
         // child option which can trigger app activation in some setups.
         let prior_front = focus_guard::prior_front();
         let snapshot = WindowChangeDetector::snapshot(prior_front);
-        // The mutation lease is shared with the worker, which takes and
-        // restores the key window: a cancelled call keeps it until the worker
-        // is done, and a finished one keeps it through cleanup and the
-        // window-change wait below.
-        let _mutation_lease = std::sync::Arc::new(_mutation_lease);
-        let worker_lease = std::sync::Arc::clone(&_mutation_lease);
         let undone_before = crate::key_focus_guard::undone();
         let value_for_refusal = value.clone();
 
@@ -212,7 +191,6 @@ impl super::backend::Native {
             "set_value.AXValue",
             || async move {
                 cua_driver_core::desktop_state::spawn_blocking(move || {
-                    let lease = worker_lease;
                     let key_scope = take_key_window(pid, window_id, &plan)?;
                     let outcome = set_value_blocking(
                         element_guard.as_ptr(),
@@ -224,7 +202,6 @@ impl super::backend::Native {
                         webkit_field,
                     );
                     drop(key_scope);
-                    drop(lease);
                     Ok(outcome)
                 })
                 .await
@@ -322,7 +299,6 @@ const CALC_MULTI_ENTRY: &str = "A cell takes one entry: the value has a Tab or R
 /// `set_value` on a Calc cell (or its Name Box) through keys posted to its
 /// window: Name Box, address, Return, then the value and Return.
 async fn calc_set_value(
-    lease: Option<&super::BackgroundMutationLease>,
     pid: i32,
     window_id: u32,
     element_index: usize,
@@ -347,17 +323,9 @@ async fn calc_set_value(
             (address.clone(), Some(value.clone()))
         }
     };
-    if let Some(lease) = lease {
-        if let Err(refusal) = lease
-            .gate_again(
-                window_id,
-                None,
-                super::window_keyboard_action(
-                    cua_driver_core::background_input::BackgroundAction::GenericKey,
-                ),
-            )
-            .await
-        {
+    if !DesktopMode::foreground() {
+        let gate = super::gate_background_window_action(pid, window_id, None, retype_action());
+        if let Err(refusal) = gate.await {
             return refusal;
         }
     }
@@ -763,8 +731,12 @@ fn write_plan(role: &str, subrole: &str, advertised: &[String], value: &str) -> 
     }
 }
 
+fn retype_action() -> cua_driver_core::background_input::BackgroundAction {
+    super::window_keyboard_action(cua_driver_core::background_input::BackgroundAction::GenericKey)
+}
+
 async fn resolve_write_plan(
-    lease: Option<&super::BackgroundMutationLease>,
+    pid: i32,
     window_id: u32,
     element_guard: crate::ax::snapshot::RetainedElement,
     value: &str,
@@ -798,17 +770,12 @@ async fn resolve_write_plan(
     if !matches!(plan, WritePlan::ValueThenKey(_) | WritePlan::Retype(_)) {
         return Ok(plan);
     }
-    let Some(lease) = lease else { return Ok(plan) };
-    let Err(refusal) = lease
-        .gate_again(
-            window_id,
-            Some(element_ptr),
-            super::window_keyboard_action(
-                cua_driver_core::background_input::BackgroundAction::GenericKey,
-            ),
-        )
-        .await
-    else {
+    if DesktopMode::foreground() {
+        return Ok(plan);
+    }
+    let gate =
+        |action| super::gate_background_window_action(pid, window_id, Some(element_ptr), action);
+    let Err(refusal) = gate(retype_action()).await else {
         return Ok(plan);
     };
     let Some(fallback) = refused_keystroke_plan(&plan, &advertised) else {
@@ -816,13 +783,7 @@ async fn resolve_write_plan(
     };
     // The fallback is an AX action, gated last as its own route: a refusal
     // that holds for both routes (target lost, screen locked) stands.
-    lease
-        .gate_again(
-            window_id,
-            Some(element_ptr),
-            cua_driver_core::background_input::BackgroundAction::AxSemantic,
-        )
-        .await?;
+    gate(cua_driver_core::background_input::BackgroundAction::AxSemantic).await?;
     Ok(fallback)
 }
 

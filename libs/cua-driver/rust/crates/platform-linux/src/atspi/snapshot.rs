@@ -26,8 +26,9 @@
 
 use super::native::{self, ObjectRef};
 use super::{AtspiIdentity, AtspiNode};
+use cua_driver_core::accessibility::TextColumns;
 use cua_driver_core::snapshot_store::{SnapshotPayload, SnapshotStore};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,10 +58,88 @@ pub struct CachedElement {
     pub bounds: Option<(i32, i32, u32, u32)>,
 }
 
+/// The elements of one read in index order: the numbers a point hit or an index
+/// lookup scans, beside the text only a resolved element needs.
 #[derive(Default)]
-pub struct AtspiSnapshot {
-    elements: Arc<HashMap<usize, CachedElement>>,
+struct Elements {
+    rows: Vec<Row>,
+    /// Role; bus name, path, frame bus name and frame path of the identity;
+    /// bus and path of the object reference.
+    text: TextColumns<7>,
 }
+
+struct Row {
+    index: usize,
+    key: u64,
+    bounds: Option<(i32, i32, u32, u32)>,
+    disabled: bool,
+    in_web_content: bool,
+}
+
+impl Elements {
+    fn new(nodes: &[AtspiNode], bounds: &[(usize, i32, i32, u32, u32)]) -> Self {
+        // The last node or frame to claim an index holds it.
+        let nodes: BTreeMap<_, _> = nodes
+            .iter()
+            .filter_map(|node| {
+                let (index, identity) = node.snapshot_address()?;
+                Some((index, (node, identity)))
+            })
+            .collect();
+        let bounds: HashMap<_, _> = bounds
+            .iter()
+            .map(|&(index, x, y, w, h)| (index, (x, y, w, h)))
+            .collect();
+        let mut elements = Self::default();
+        for (index, (node, identity)) in nodes {
+            elements.rows.push(Row {
+                index,
+                key: node.element_key,
+                bounds: bounds.get(&index).copied(),
+                disabled: node.enabled == Some(false),
+                in_web_content: node.in_web_content,
+            });
+            let object = node.object_ref.as_ref();
+            elements.text.push([
+                Some(&node.role),
+                Some(&identity.bus_name),
+                Some(&identity.path),
+                Some(&identity.frame_bus_name),
+                Some(&identity.frame_path),
+                object.map(|object| object.bus.as_str()),
+                object.map(|object| object.path.as_str()),
+            ]);
+        }
+        elements
+    }
+
+    fn find(&self, index: usize) -> Option<CachedElement> {
+        let at = self.rows.binary_search_by_key(&index, |row| row.index);
+        self.element(at.ok()?)
+    }
+
+    fn element(&self, at: usize) -> Option<CachedElement> {
+        let row = self.rows.get(at)?;
+        let [role, bus_name, path, frame_bus_name, frame_path, bus, object] =
+            self.text.row(at).map(|text| text.map(str::to_owned));
+        Some(CachedElement {
+            key: row.key,
+            identity: AtspiIdentity {
+                bus_name: bus_name?,
+                path: path?,
+                frame_bus_name: frame_bus_name?,
+                frame_path: frame_path?,
+            },
+            object_ref: bus.zip(object).map(|(bus, path)| ObjectRef { bus, path }),
+            role: role?,
+            disabled: row.disabled,
+            in_web_content: row.in_web_content,
+            bounds: row.bounds,
+        })
+    }
+}
+
+pub struct AtspiSnapshot(Arc<Elements>);
 
 impl AtspiSnapshot {
     pub fn from_nodes(nodes: &[AtspiNode]) -> Self {
@@ -73,42 +152,17 @@ impl AtspiSnapshot {
         nodes: &[AtspiNode],
         bounds: &[(usize, i32, i32, u32, u32)],
     ) -> Self {
-        let mut elements: HashMap<usize, CachedElement> = nodes
-            .iter()
-            .filter_map(|node| {
-                let (index, identity) = node.snapshot_address()?;
-                Some((
-                    index,
-                    CachedElement {
-                        key: node.element_key,
-                        identity: identity.clone(),
-                        object_ref: node.object_ref.clone(),
-                        role: node.role.clone(),
-                        disabled: node.enabled == Some(false),
-                        in_web_content: node.in_web_content,
-                        bounds: None,
-                    },
-                ))
-            })
-            .collect();
-        for &(idx, x, y, w, h) in bounds {
-            if let Some(element) = elements.get_mut(&idx) {
-                element.bounds = Some((x, y, w, h));
-            }
-        }
-        Self {
-            elements: Arc::new(elements),
-        }
+        Self(Arc::new(Elements::new(nodes, bounds)))
     }
 }
 
 impl SnapshotPayload for AtspiSnapshot {
     type Element = CachedElement;
     fn len(&self) -> usize {
-        self.elements.len()
+        self.0.rows.len()
     }
     fn retain(&self, index: usize) -> Option<CachedElement> {
-        self.elements.get(&index).cloned()
+        self.0.find(index)
     }
 }
 
@@ -116,7 +170,7 @@ pub type Snapshots = SnapshotStore<AtspiSnapshot>;
 
 // -- (pid, xid) side index ----------------------------------------------------
 
-type SideIndex = HashMap<CacheKey, Arc<HashMap<usize, CachedElement>>>;
+type SideIndex = HashMap<CacheKey, Arc<Elements>>;
 
 fn store() -> &'static Mutex<SideIndex> {
     static STORE: OnceLock<Mutex<SideIndex>> = OnceLock::new();
@@ -135,7 +189,7 @@ pub(crate) fn update_snapshot(
     store()
         .lock()
         .unwrap()
-        .insert(CacheKey { pid, xid }, snapshot.elements.clone());
+        .insert(CacheKey { pid, xid }, snapshot.0.clone());
     snapshot
 }
 
@@ -145,7 +199,7 @@ pub(crate) fn forget_window(pid: u32, xid: u64) {
     store().lock().unwrap().remove(&CacheKey { pid, xid });
 }
 
-fn snapshot_for(pid: u32, xid: Option<u64>) -> Option<Arc<HashMap<usize, CachedElement>>> {
+fn snapshot_for(pid: u32, xid: Option<u64>) -> Option<Arc<Elements>> {
     let store = store().lock().unwrap();
     match xid {
         Some(xid) => store.get(&CacheKey { pid, xid }).cloned(),
@@ -160,7 +214,7 @@ fn snapshot_for(pid: u32, xid: Option<u64>) -> Option<Arc<HashMap<usize, CachedE
 /// The cached element at `idx` for (pid, xid); with `xid == None`, the first
 /// snapshot recorded for `pid`.
 pub(crate) fn cached_element(pid: u32, xid: Option<u64>, idx: usize) -> Option<CachedElement> {
-    snapshot_for(pid, xid)?.get(&idx).cloned()
+    snapshot_for(pid, xid)?.find(idx)
 }
 
 /// Hit-test a *screen* point against the cached frames of (pid, xid): the
@@ -168,25 +222,21 @@ pub(crate) fn cached_element(pid: u32, xid: Option<u64>, idx: usize) -> Option<C
 /// element index and its cached identity.
 pub(crate) fn hit_test(pid: u32, xid: u64, sx: i32, sy: i32) -> Option<(usize, CachedElement)> {
     let elements = snapshot_for(pid, Some(xid))?;
-    let mut indexed: Vec<(&usize, &CachedElement)> = elements.iter().collect();
-    indexed.sort_by_key(|(idx, _)| **idx);
-    let frames: Vec<(usize, i32, i32, u32, u32, bool)> = indexed
+    let frames: Vec<(usize, i32, i32, u32, u32, bool)> = elements
+        .rows
         .iter()
         .enumerate()
-        .filter_map(|(pos, (_, e))| {
-            let (x, y, w, h) = e.bounds?;
+        .filter_map(|(at, row)| {
+            let (x, y, w, h) = row.bounds.filter(|_| !row.disabled)?;
+            let role = elements.text.row(at)[0]?;
             // The application's own frame is never the control under a
             // point; leave such a hit to the live descent.
-            (w > 0
-                && h > 0
-                && !e.disabled
-                && !crate::at_point_policy::is_top_level_shell_role(&e.role))
-            .then_some((pos, x, y, w, h, native::is_passive_role(&e.role)))
+            (w > 0 && h > 0 && !crate::at_point_policy::is_top_level_shell_role(role))
+                .then(|| (at, x, y, w, h, native::is_passive_role(role)))
         })
         .collect();
-    let pos = native::select_click_target(&frames, sx, sy)?;
-    let (idx, element) = indexed[pos];
-    Some((*idx, element.clone()))
+    let at = native::select_click_target(&frames, sx, sy)?;
+    Some((elements.rows[at].index, elements.element(at)?))
 }
 
 #[cfg(test)]

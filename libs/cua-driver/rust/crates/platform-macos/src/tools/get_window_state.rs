@@ -4,7 +4,7 @@
 use cua_driver_contract::Platform;
 use cua_driver_core::accessibility::Projection;
 use cua_driver_core::os_backend::WindowImage;
-use cua_driver_core::snapshot_store::SnapshotFrameInput;
+use cua_driver_core::snapshot_store::{FrameUpdate, Rows, WindowGeometry};
 
 #[cfg(test)]
 use cua_driver_core::tool::Tool;
@@ -99,26 +99,21 @@ fn append_screenshot_unavailable_note(
     }
 }
 
-fn snapshot_frame_input(
+fn frame_update(
     screenshot_resize_scale: Option<f64>,
-    window_size: Option<(f64, f64)>,
+    geometry: Option<WindowGeometry>,
     screenshot_frame_error: Option<&super::px_frame::PxFrameError>,
     capture_timed_out: bool,
-) -> SnapshotFrameInput {
-    if let Some(scale) = screenshot_resize_scale {
-        SnapshotFrameInput::Captured { scale, window_size }
-    } else if let Some(error) = screenshot_frame_error {
-        SnapshotFrameInput::Failed {
-            code: screenshot_error_code(error).to_owned(),
-            timed_out: capture_timed_out
-                && matches!(
-                    error,
-                    super::px_frame::PxFrameError::CaptureUnavailable { .. }
-                ),
-        }
-    } else {
-        SnapshotFrameInput::Omitted { window_size }
-    }
+) -> FrameUpdate {
+    let failed = screenshot_frame_error.map(|error| {
+        let timed_out = capture_timed_out
+            && matches!(
+                error,
+                super::px_frame::PxFrameError::CaptureUnavailable { .. }
+            );
+        (screenshot_error_code(error), timed_out)
+    });
+    FrameUpdate::of_read(screenshot_resize_scale, failed, geometry)
 }
 
 fn record_screenshot_only_failure(
@@ -133,8 +128,8 @@ fn record_screenshot_only_failure(
         snapshots,
         (target.0, u64::from(target.1)),
         session_id,
-        None,
-        snapshot_frame_input(None, None, Some(error), capture_timed_out),
+        Rows::Keep,
+        frame_update(None, None, Some(error), capture_timed_out),
     )
 }
 
@@ -369,10 +364,13 @@ fn off_space_staleness_note(
 /// A Chromium or Electron app that accepted the accessibility opt-in but has
 /// not built its page tree yet shows browser chrome only. A freshly launched
 /// Chrome can take over a minute (#7698); say so instead of returning a
-/// chrome-only tree with no explanation. Only a read that walked the tree
-/// gets the note.
-fn web_content_pending_note(tree_read: bool, pending: bool) -> Option<&'static str> {
-    (tree_read && pending).then_some(
+/// chrome-only tree with no explanation. Only a read that walked the tree and
+/// found no page content gets the note.
+fn web_content_pending_note(
+    tree: Option<&[crate::ax::tree::AXNode]>,
+    pending: bool,
+) -> Option<&'static str> {
+    (pending && !tree?.iter().any(crate::ax::tree::AXNode::is_page_content)).then_some(
         "This app has not exposed its page content to accessibility yet, so the tree \
          holds browser chrome only (toolbar, address bar, menus). The driver asked it \
          to build the page tree and checks again on every read; a freshly launched \
@@ -444,17 +442,20 @@ impl super::backend::Native {
         request: cua_driver_core::os_backend::WindowRead,
     ) -> ToolResult {
         let cua_driver_core::os_backend::WindowRead {
-            args,
+            call,
             pid,
             window_id,
-            session_id,
+            timeout_ms,
+            capture_timeout_ms,
             screenshot_out_file,
             should_capture,
+            optional_capture,
             max_image_dimension,
             encoding,
             defaults: walk_defaults,
             view,
         } = request;
+        let session_id = call.session().map(str::to_owned);
         let call_started = std::time::Instant::now();
         let max_elements = view.key.max_elements;
         let observation_only = view.observation_only;
@@ -468,19 +469,7 @@ impl super::backend::Native {
             .key
             .max_depth
             .unwrap_or(crate::ax::tree::DEFAULT_MAX_DEPTH);
-        let timeout_ms = walk_defaults.resolve_timeout(args.get("timeout_ms"), None);
-        let capture_timeout_ms = match cua_driver_core::tool_schema::parse_capture_timeout_ms(
-            args.get("capture_timeout_ms"),
-        ) {
-            Ok(ms) => ms,
-            Err(detail) => {
-                return ToolResult::error(detail.clone()).with_structured(serde_json::json!({
-                    "code": "invalid_arguments",
-                    "tool": "get_window_state",
-                    "detail": detail,
-                }));
-            }
-        };
+        let timeout_ms = walk_defaults.resolve_timeout(timeout_ms, None);
         let jpeg = encoding != cua_driver_core::image_utils::ScreenshotEncoding::Png;
         // Issue #2237: pre-flight the requested window against WindowServer
         // BEFORE the (timeout_ms-bounded) AX walk. An id that no window carries, or
@@ -518,13 +507,13 @@ impl super::backend::Native {
         };
         // Fast path `on`: re-reads skip the screenshot unless asked for one.
         let should_capture = should_capture
-            && !cua_driver_core::fast_path::wire::skip_reread_screenshot(
-                &self.state.guard_store,
-                &args,
-                session_id.as_deref(),
-                pid,
-                u64::from(window_id),
-            );
+            && !(optional_capture
+                && cua_driver_core::fast_path::wire::skip_reread_screenshot(
+                    &self.state.guard_store,
+                    session_id.as_deref(),
+                    pid,
+                    u64::from(window_id),
+                ));
         // Start the screenshot grab before the tree walk so the two overlap:
         // ScreenCaptureKit and the accessibility walk use independent system
         // services, and the read otherwise pays for them one after the other.
@@ -593,14 +582,6 @@ impl super::backend::Native {
         // `window_scope` is None only when no window_id was requested, which
         // this tool never does — so treat that as resolved.
         let scope_matched = window_scope.as_ref().is_none_or(|s| s.is_matched());
-
-        let removed = (!scope_matched && !observation_only)
-            .then(|| {
-                self.state
-                    .snapshots
-                    .remove(pid, u64::from(window_id), session_id.as_deref())
-            })
-            .flatten();
 
         // Capture the screenshot and deliver it alongside the tree — the
         // grounding frame the agent cross-checks the (sometimes-lying) tree
@@ -841,41 +822,39 @@ impl super::backend::Native {
             capture_trace.timed_out,
         );
 
-        // Window size in points: the captured bounds, or, for an omitted
-        // screenshot read, a cheap WindowServer lookup. An omitted read keeps
-        // the last screenshot's pixel frame while the window keeps this size; a
-        // failed capture never inherits a prior frame.
-        let window_size = screenshot_frame
-            .as_ref()
-            .map(|(bounds, _)| (bounds.width, bounds.height))
-            .or_else(|| {
-                (prepared_snapshot.is_some()
-                    && !observation_only
-                    && screenshot_frame_error.is_none())
-                .then(|| crate::windows::window_bounds_by_id(window_id))
-                .flatten()
-                .map(|bounds| (bounds.width, bounds.height))
+        // The size the image was validated against, or the live one when this
+        // read took no image. Both use the live display's scale.
+        let geometry = (!observation_only && screenshot_frame_error.is_none())
+            .then(|| crate::windows::describe_window(window_id))
+            .flatten()
+            .map(|live| {
+                let scale = crate::capture::window_display_scale(&live);
+                let bounds = screenshot_frame
+                    .as_ref()
+                    .map_or(live.bounds, |(captured, _)| captured.clone());
+                WindowGeometry::new((bounds.width, bounds.height), scale)
             });
-        let frame_input = snapshot_frame_input(
+        let frame_input = frame_update(
             screenshot_resize_scale,
-            window_size,
+            geometry,
             screenshot_frame_error.as_ref(),
             capture_trace.timed_out,
         );
         // A screenshot-only read adds an image but no new element rows, so it
-        // refreshes the current snapshot's frame and keeps its tokens valid.
-        let mut update = if scope_matched {
-            view.snapshot(
-                &self.state.snapshots,
-                (pid, u64::from(window_id)),
-                session_id.as_deref(),
-                prepared_snapshot,
-                frame_input,
-            )
-        } else {
-            Default::default()
+        // refreshes the frame and keeps the current tokens valid. A walk that
+        // could not find this window vouches for neither rows nor a new image.
+        let (rows, frame_input) = match (scope_matched, should_capture) {
+            (true, _) => (prepared_snapshot.into(), frame_input),
+            (false, false) => (Rows::Retire, frame_input),
+            (false, true) => (Rows::Retire, FrameUpdate::Omitted { geometry: None }),
         };
-        update.invalidated.extend(removed);
+        let update = view.snapshot(
+            &self.state.snapshots,
+            (pid, u64::from(window_id)),
+            session_id.as_deref(),
+            rows,
+            frame_input,
+        );
         let snapshot_id = update.id;
         if let (Some(sid), Some(tree)) = (snapshot_id, tree_result.as_ref()) {
             if !observation_only {
@@ -901,7 +880,7 @@ impl super::backend::Native {
         let capture_id = match (snapshot_id, screenshot.as_mut().filter(|_| !jpeg)) {
             (Some(_), Some(shot)) => {
                 match self.state.capture_bindings.publish_window(
-                    &args,
+                    &call,
                     pid,
                     window_id,
                     std::mem::take(&mut shot.bytes),
@@ -1137,8 +1116,11 @@ impl super::backend::Native {
             structured["off_space_staleness"] = serde_json::json!(note);
             content.push(Content::text(note));
         }
+        if nodes.iter().any(crate::ax::tree::AXNode::is_page_content) {
+            crate::ax::enablement::web_content_seen(pid);
+        }
         if let Some(note) = web_content_pending_note(
-            tree_result.is_some(),
+            tree_result.as_ref().map(|tree| tree.nodes.as_slice()),
             crate::ax::enablement::web_content_pending(pid),
         ) {
             structured["web_content_pending"] = serde_json::json!(note);
@@ -2107,6 +2089,12 @@ mod tests {
             .all(|part| matches!(part, Content::Text { .. })));
     }
 
+    const GEOMETRY: Option<WindowGeometry> = Some(WindowGeometry {
+        width: 800.0,
+        height: 600.0,
+        display_scale: 2.0,
+    });
+
     #[test]
     fn failed_capture_keeps_tree_valid_emits_notice_and_records_capture_failed() {
         use super::super::px_frame::{self, PxFrameError};
@@ -2148,29 +2136,26 @@ mod tests {
         append_screenshot_unavailable_note(&mut omitted_content, true, true, None, false);
         assert_eq!(omitted_content.len(), 1);
         assert_eq!(
-            snapshot_frame_input(Some(2.0), Some((800.0, 600.0)), None, false),
-            SnapshotFrameInput::Captured {
+            frame_update(Some(2.0), GEOMETRY, None, false),
+            FrameUpdate::Captured {
                 scale: 2.0,
-                window_size: Some((800.0, 600.0)),
+                geometry: GEOMETRY,
             }
         );
         assert_eq!(
-            snapshot_frame_input(None, Some((800.0, 600.0)), None, false),
-            SnapshotFrameInput::Omitted {
-                window_size: Some((800.0, 600.0)),
-            }
+            frame_update(None, GEOMETRY, None, false),
+            FrameUpdate::Omitted { geometry: GEOMETRY }
         );
 
         let state = ToolState::new(false, false, None);
         // Seed a prior captured frame at the same logical size to verify a failed
         // capture does not carry it over.
-        state.snapshots.publish_sized_for_session(
+        state.snapshots.record_read(
             42,
             7,
-            AxSnapshot::from_nodes(&[]),
             Some("s1"),
-            Some(2.0),
-            Some((800.0, 600.0)),
+            Rows::Replace(AxSnapshot::from_nodes(&[])),
+            frame_update(Some(2.0), GEOMETRY, None, false),
         );
 
         for (timed_out, error, expected_code) in [
@@ -2210,7 +2195,7 @@ mod tests {
                 "window_id=7 pid=42 elements=1\n\n- [0] AXButton \"OK\"",
             )];
             append_screenshot_unavailable_note(&mut content, true, false, Some(&error), timed_out);
-            let frame_input = snapshot_frame_input(None, None, Some(&error), timed_out);
+            let frame_input = frame_update(None, None, Some(&error), timed_out);
             let update = view.snapshot(
                 &state.snapshots,
                 (42, 7),
@@ -2327,7 +2312,7 @@ mod tests {
             (42, 7),
             Some("s1"),
             Some(AxSnapshot::from_nodes(&[])),
-            snapshot_frame_input(None, None, Some(&error), trace.timed_out),
+            frame_update(None, None, Some(&error), trace.timed_out),
         );
         let refusal = state
             .snapshots
@@ -2350,21 +2335,21 @@ mod tests {
             window_state_view::{ViewKey, ViewOptions},
         };
 
-        // Only CaptureUnavailable propagates timed_out = true into SnapshotFrameInput::Failed.
+        // Only CaptureUnavailable propagates timed_out = true into FrameUpdate::Failed.
         assert_eq!(
-            snapshot_frame_input(
+            frame_update(
                 None,
                 None,
                 Some(&PxFrameError::WindowNotFound { window_id: 7 }),
                 true,
             ),
-            SnapshotFrameInput::Failed {
+            FrameUpdate::Failed {
                 code: "px_window_not_found".into(),
                 timed_out: false,
             }
         );
         assert_eq!(
-            snapshot_frame_input(
+            frame_update(
                 None,
                 None,
                 Some(&PxFrameError::FrameMismatch {
@@ -2378,13 +2363,13 @@ mod tests {
                 }),
                 true,
             ),
-            SnapshotFrameInput::Failed {
+            FrameUpdate::Failed {
                 code: "px_frame_mismatch".into(),
                 timed_out: false,
             }
         );
         assert_eq!(
-            snapshot_frame_input(
+            frame_update(
                 None,
                 None,
                 Some(&PxFrameError::CaptureUnavailable {
@@ -2393,7 +2378,7 @@ mod tests {
                 }),
                 true,
             ),
-            SnapshotFrameInput::Failed {
+            FrameUpdate::Failed {
                 code: "px_capture_unavailable".into(),
                 timed_out: true,
             }
@@ -2413,25 +2398,14 @@ mod tests {
 
         let state = ToolState::new(false, false, None);
         let nodes = vec![node(Some(0), "AXButton", Some("OK"), 0, None, None, vec![])];
-        let (sid, _) = state
-            .snapshots
-            .publish_sized_for_session(
-                42,
-                7,
-                AxSnapshot::from_nodes(&nodes),
-                Some("s1"),
-                Some(2.0),
-                Some((800.0, 600.0)),
-            )
-            .expect("publish s1 snapshot");
-        state.snapshots.publish_sized_for_session(
-            42,
-            7,
-            AxSnapshot::from_nodes(&nodes),
-            Some("s2"),
-            Some(2.0),
-            Some((800.0, 600.0)),
-        );
+        let [sid, _] = ["s1", "s2"].map(|session| {
+            let rows = AxSnapshot::from_nodes(&nodes);
+            let published =
+                state
+                    .snapshots
+                    .publish_for_session(42, 7, rows, Some(session), Some(2.0));
+            published.expect("publish snapshot").0
+        });
 
         let unavailable = PxFrameError::CaptureUnavailable {
             window_id: 7,
@@ -2587,12 +2561,20 @@ mod tests {
     }
 
     #[test]
-    fn only_a_tree_read_of_a_pending_web_app_gets_the_page_tree_note() {
-        let note = web_content_pending_note(true, true).unwrap();
+    fn only_a_pending_web_app_whose_tree_holds_no_page_gets_the_page_tree_note() {
+        let row = |role: &str, in_web_content| crate::ax::tree::AXNode {
+            in_web_content,
+            ..node(None, role, None, 0, None, None, vec![])
+        };
+        let chrome = [row("AXToolbar", false), row("AXWebArea", true)];
+        let note = web_content_pending_note(Some(&chrome), true).unwrap();
         assert!(note.contains("--force-renderer-accessibility"));
         assert!(note.contains("checks again on every read"));
-        assert!(web_content_pending_note(false, true).is_none());
-        assert!(web_content_pending_note(true, false).is_none());
+        assert!(web_content_pending_note(None, true).is_none());
+        assert!(web_content_pending_note(Some(&chrome), false).is_none());
+        // #10314: the note claimed a page was missing above its own headings.
+        let page = [row("AXWebArea", true), row("AXHeading", true)];
+        assert!(web_content_pending_note(Some(&page), true).is_none());
     }
 
     #[test]

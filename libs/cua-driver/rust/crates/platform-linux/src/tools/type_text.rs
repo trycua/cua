@@ -20,12 +20,11 @@ use super::impl_::{
     input_error_result, is_chromium_embedder, is_popup_keyboard_grab, is_terminal_process,
     is_webkitgtk_embedder, isolated_hyprland_background, isolated_hyprland_refusal,
     isolated_hyprland_result, isolated_hyprland_task_error,
-    keys_refused_for_focused_app_while_action_runs, named_session_cursor_key,
-    position_named_session_keyboard_cursor, prove_token_element, refuse_if_disabled,
-    resolve_cursor_key, spawn_blocking_bounded, spawn_isolated_hyprland, stale_observed_element,
-    text_typing_budget, unavailable_chromium_background,
-    unavailable_wayland_focused_input_background, unavailable_webkit_keyboard_background,
-    with_cleanup_warning, KeyRoute,
+    keys_refused_for_focused_app_while_action_runs, position_named_session_keyboard_cursor,
+    prove_token_element, refuse_if_disabled, resolve_cursor_key, spawn_blocking_bounded,
+    spawn_isolated_hyprland, stale_observed_element, text_typing_budget,
+    unavailable_chromium_background, unavailable_wayland_focused_input_background,
+    unavailable_webkit_keyboard_background, with_cleanup_warning, KeyRoute,
 };
 
 /// What the Qt5 synthetic-focus workaround did: the AT-SPI write's own
@@ -323,26 +322,26 @@ fn type_text_wayland_foreground_uses_target_foreground_after_background_refusal(
 impl super::backend::Native {
     pub(super) async fn deliver_type_text(
         &self,
-        input: cua_driver_core::os_backend::Input<Self, String>,
+        input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Text>,
     ) -> ToolResult {
         let resolved_elem_idx = input.index();
         let cua_driver_core::os_backend::Input {
-            args,
+            call,
             action,
             desktop,
             pid,
             window_id,
             element: resolved,
             point,
-            delivery,
         } = input;
-        let text = action;
-        let pacing = crate::input::TypePacing::from_args(&args);
+        let delivery = call.delivery;
+        let cua_driver_core::os_backend::Text { text, delay_ms, .. } = action;
+        let pacing = crate::input::TypePacing::requested(delay_ms);
         if desktop {
             if let Some(refusal) = keys_refused_for_focused_app_while_action_runs().await {
                 return refusal;
             }
-            position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
+            position_named_session_keyboard_cursor(&self.state, &call, 0, 0, None, None, false)
                 .await;
             let wayland = crate::wayland::is_wayland();
             let path = if wayland { "wayland_focused" } else { "xtest" };
@@ -380,10 +379,7 @@ impl super::backend::Native {
             return refusal;
         }
 
-        if isolated_hyprland_background(delivery)
-            && resolved_elem_idx.is_none()
-            && args.get("x").is_none()
-            && args.get("y").is_none()
+        if isolated_hyprland_background(delivery) && resolved_elem_idx.is_none() && point.is_none()
         {
             if xid_opt.is_none() {
                 return isolated_hyprland_refusal(
@@ -395,11 +391,11 @@ impl super::backend::Native {
                 Ok(_) => return isolated_hyprland_refusal("background text must not be empty"),
                 Err(error) => return isolated_hyprland_refusal(error.to_string()),
             }
-            position_named_session_keyboard_cursor(&self.state, &args, pid, xid, None, None, true)
+            position_named_session_keyboard_cursor(&self.state, &call, pid, xid, None, None, true)
                 .await;
-            let owner = named_session_cursor_key(&args);
+            let owner = call.named_cursor().map(str::to_owned);
             let (_cancellation, dispatch) =
-                match spawn_isolated_hyprland(&args, move |cancellation| {
+                match spawn_isolated_hyprland(&call, move |cancellation| {
                     crate::wayland::hyprland_input::execute_background_text(
                         owner,
                         pid,
@@ -452,7 +448,7 @@ impl super::backend::Native {
                     if let Ok(Ok(written)) = written {
                         position_named_session_keyboard_cursor(
                             &self.state,
-                            &args,
+                            &call,
                             pid,
                             xid,
                             token.clone(),
@@ -478,15 +474,15 @@ impl super::backend::Native {
                 Err(error) => return foreground_hyprland_refusal(error.to_string()),
             }
             if let Err(error) =
-                focus_hyprland_foreground(&self.state, &args, pid, xid, token.clone(), point).await
+                focus_hyprland_foreground(&self.state, &call, pid, xid, token.clone(), point).await
             {
                 return error;
             }
-            if named_session_cursor_key(&args).is_some() {
+            if call.named_cursor().is_some() {
                 if point.is_none() {
                     position_named_session_keyboard_cursor(
                         &self.state,
-                        &args,
+                        &call,
                         pid,
                         xid,
                         token.clone(),
@@ -496,11 +492,11 @@ impl super::backend::Native {
                     .await;
                 }
             } else {
-                announce_keyboard_target(&args, pid, xid, token.clone(), point).await;
+                announce_keyboard_target(&call, pid, xid, token.clone(), point).await;
             }
-            let owner = named_session_cursor_key(&args);
+            let owner = call.named_cursor().map(str::to_owned);
             let (_cancellation, dispatch) =
-                match spawn_isolated_hyprland(&args, move |cancellation| {
+                match spawn_isolated_hyprland(&call, move |cancellation| {
                     crate::wayland::hyprland_input::execute_foreground_text(
                         owner,
                         pid,
@@ -530,7 +526,7 @@ impl super::backend::Native {
 
         position_named_session_keyboard_cursor(
             &self.state,
-            &args,
+            &call,
             pid,
             xid,
             token.clone(),
@@ -583,7 +579,7 @@ impl super::backend::Native {
         // compositor's focused toplevel, so keys reach the addressed control.
         if crate::wayland::is_inject_mode() {
             if let Err(error) =
-                focus_nested_inject_target(&self.state, &args, pid, xid, token.clone(), point).await
+                focus_nested_inject_target(&self.state, &call, pid, xid, token.clone(), point).await
             {
                 return error;
             }
@@ -623,7 +619,7 @@ impl super::backend::Native {
                 Some(xid),
                 point,
                 delivery.is_foreground(),
-                &args,
+                &call,
             )
             .await
             {
@@ -895,7 +891,7 @@ impl super::backend::Native {
             let text_len = text.chars().count();
             let text_t = text.clone();
             let foreground = delivery.is_foreground();
-            let cursor_id = resolve_cursor_key(&args);
+            let cursor_id = resolve_cursor_key(&call);
             let result = spawn_blocking_bounded(
                 "type_text terminal",
                 text_typing_budget(&text) + paced_extra(text_len, pacing),
@@ -1009,7 +1005,7 @@ impl super::backend::Native {
             && crate::input::real_keyboard_input_available()
         {
             let text_b = text.clone();
-            let cursor_id = resolve_cursor_key(&args);
+            let cursor_id = resolve_cursor_key(&call);
             let result = spawn_blocking_bounded(
                 "background type_text",
                 text_typing_budget(&text) + paced_extra(text_len, pacing),
@@ -1047,7 +1043,7 @@ impl super::backend::Native {
                 // types there. The XI2 virtual master keyboard delivers them
                 // without touching the user's focus; terminals take the pty.
                 let text_b = text.clone();
-                let cursor_id = resolve_cursor_key(&args);
+                let cursor_id = resolve_cursor_key(&call);
                 let result = spawn_blocking_bounded(
                     "background type_text",
                     text_typing_budget(&text) + paced_extra(text_len, pacing),
@@ -1214,7 +1210,7 @@ impl super::backend::Native {
             Path(&'static str),
             BackgroundUnavailable,
         }
-        let cursor_id = resolve_cursor_key(&args);
+        let cursor_id = resolve_cursor_key(&call);
         let text_fallback = text.clone();
         let result = spawn_blocking_bounded(
             "type_text",

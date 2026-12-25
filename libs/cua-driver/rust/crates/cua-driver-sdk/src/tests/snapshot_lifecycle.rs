@@ -314,7 +314,7 @@ mod native {
                 let id = cache.publish(
                     731_348,
                     u64::from(window),
-                    AxSnapshot(vec![unsafe { RetainedElement::retain(*ptr) }]),
+                    AxSnapshot::from_handles(vec![unsafe { RetainedElement::retain(*ptr) }]),
                 );
                 if window == 0 {
                     *oldest = Some(token_for(id, 0));

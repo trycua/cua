@@ -18,7 +18,7 @@
 //! * **Pixel path** (`x`, `y`): synthesises CGEvent mouse clicks and posts them to
 //!   the target pid.
 
-use crate::ax::exact_target::{sheet_target, SheetTarget};
+use crate::ax::exact_target::{sheet_target, Host, SheetTarget};
 use crate::ax::snapshot::{ClickTarget, RetainedElement};
 
 use cua_driver_core::background_input::BackgroundAction;
@@ -97,11 +97,10 @@ impl StaleTarget {
     }
 }
 
-/// Check modal coverage and keep the web window from the same AX walk.
-fn ensure_sheet_target(element: &RetainedElement) -> anyhow::Result<Option<Ax>> {
+/// Check modal coverage and keep what holds the element from the same AX walk.
+fn ensure_sheet_target(element: &RetainedElement) -> anyhow::Result<Host<Ax>> {
     match element.ax().and_then(sheet_target) {
-        Some(SheetTarget::Clear) => Ok(None),
-        Some(SheetTarget::Web(window)) => Ok(Some(window)),
+        Some(SheetTarget::Clear(host)) => Ok(host),
         Some(SheetTarget::Blocked) | None => anyhow::bail!(StaleTarget::SheetBlocked),
     }
 }
@@ -615,8 +614,9 @@ fn press_error_may_have_opened_sheet(err: crate::ax::bindings::AXError) -> bool 
 /// proves the press reached the app and changed modal state (#8432).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ErroringPressWindowOutcome {
-    /// The pressed window disappeared from WindowServer.
-    Closed,
+    /// This window, the pressed one or the element's own sheet, disappeared
+    /// from WindowServer.
+    Closed(u32),
     /// An attached modal sheet opened over the pressed element, which was
     /// proven clear of sheets immediately before the press.
     OpenedSheet,
@@ -632,24 +632,24 @@ fn window_closed(description: Option<&crate::windows::WindowDescription>) -> boo
     description.is_none()
 }
 
-/// Whether an erroring press closed its own window or, before `timeout`,
-/// opened an attached modal sheet over the target. A window that was already
-/// gone when the press ran (closed between the snapshot and the press) did not
-/// transition because of the press, so a dead element's error is not polled or
-/// reported as landed.
+/// Whether an erroring press closed one of the element's windows or, before
+/// `timeout`, opened an attached modal sheet over the target. A window that was
+/// already gone when the press ran (closed between the snapshot and the press)
+/// did not transition because of the press, so a dead element's error is not
+/// polled or reported as landed.
 fn press_window_outcome(
-    open_before_press: bool,
-    mut window_exists: impl FnMut() -> bool,
+    open_before_press: &[u32],
+    mut is_open: impl FnMut(&u32) -> bool,
     mut sheet_blocks_target: impl FnMut() -> bool,
     timeout: std::time::Duration,
     poll: std::time::Duration,
 ) -> Option<ErroringPressWindowOutcome> {
-    if !open_before_press {
+    if open_before_press.is_empty() {
         return None;
     }
     poll_until(timeout, poll, || {
-        if !window_exists() {
-            return Some(ErroringPressWindowOutcome::Closed);
+        if let Some(closed) = open_before_press.iter().find(|id| !is_open(id)) {
+            return Some(ErroringPressWindowOutcome::Closed(*closed));
         }
         sheet_blocks_target().then_some(ErroringPressWindowOutcome::OpenedSheet)
     })
@@ -916,24 +916,23 @@ impl super::backend::Native {
         fast_path: &mut Option<Value>,
     ) -> ToolResult {
         use cua_driver_core::os_backend::{Click, Input};
-        use cua_driver_core::tool_args::ArgsExt;
         let Input {
-            args,
+            call,
             desktop,
             pid,
             window_id,
             element: resolved,
             point,
-            delivery,
             action:
                 Click {
                     button,
                     count,
                     modifiers,
                     action,
-                    capture_id,
+                    debug_image_out,
                 },
         } = input;
+        let capture_id = call.capture_id.as_deref();
         if desktop {
             let (sx_shot, sy_shot) = point.expect("desktop click requires a point");
             // ── Desktop-screenshot pixels → logical screen points ──────────────
@@ -947,11 +946,11 @@ impl super::backend::Native {
             // window-under-point hit test (logical CGWindow bounds), the cursor
             // warp, and the CGEvent post — operates in LOGICAL screen points,
             // so native pixels must be divided by the backing scale.
-            let (sx, sy) = if let Some(ref capture_id) = capture_id {
+            let (sx, sy) = if let Some(capture_id) = capture_id {
                 match self
                     .state
                     .capture_bindings
-                    .admit_desktop_click(capture_id, &args, sx_shot, sy_shot)
+                    .admit_desktop_click(capture_id, &call, sx_shot, sy_shot)
                 {
                     Ok(point) => point,
                     Err(refusal) => return refusal,
@@ -960,13 +959,13 @@ impl super::backend::Native {
                 super::desktop_screenshot_point(sx_shot, sy_shot)
             };
             if let Some(refusal) =
-                super::desktop_pointer_guard::check("click", &args, vec![(sx, sy)]).await
+                super::desktop_pointer_guard::check("click", &call, vec![(sx, sy)]).await
             {
                 return refusal;
             }
             // Glide the session's agent cursor to the screen point for visibility.
             if Dispatch::draw_cursor() {
-                let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
+                let cursor_key = super::cursor_tools::resolve_cursor_key(&call);
                 crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), sx, sy, None);
                 self.state
                     .cursor_registry
@@ -976,7 +975,7 @@ impl super::backend::Native {
                 self.state.cursor_registry.note_press(&cursor_key, sx, sy);
             }
             let pointer = button_named(&button).unwrap_or(PointerButton::Left);
-            let prompt = PromptInput::from_args(&args);
+            let prompt = call.prompt;
             let result = spawn_blocking(move || {
                 // Desktop scope is explicitly foreground and vision-driven: post
                 // at the global HID tap so WindowServer delivers to the window
@@ -1015,21 +1014,25 @@ impl super::backend::Native {
         }
 
         let pid = pid as i32;
-        let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
+        let cursor_key = super::cursor_tools::resolve_cursor_key(&call);
+        let snapshot_id = match &resolved {
+            cua_driver_core::element_token::ResolvedElement::Element { snapshot_id, .. } => {
+                Some(*snapshot_id)
+            }
+            cua_driver_core::element_token::ResolvedElement::None => None,
+        };
         let (element_index, window_id, element_guard) = resolved.into_parts(window_id);
         let window_id = match super::native_window_id(window_id) {
             Ok(window_id) => window_id,
             Err(error) => return error,
         };
-        let (x, y) = point.unzip();
         if element_guard.is_none() {
             if let Err(error) = validate_click_action(&action, None) {
                 return ToolResult::error(format!("click: {error}"));
             }
         }
         let button_str = button;
-        let delivery_mode = delivery;
-        let debug_image_out = args.opt_str("debug_image_out");
+        let delivery_mode = call.delivery;
 
         // PID-routed key transitions can look correct for one AX poll and then
         // collapse to a plain click once AppKit resolves the gesture. Refuse
@@ -1050,19 +1053,15 @@ impl super::backend::Native {
             }));
         }
 
-        if let (Some(idx), Some(wid), Some(element_guard)) =
-            (element_index, window_id, element_guard)
+        if let (Some(snapshot_id), Some(idx), Some(wid), Some(element_guard)) =
+            (snapshot_id, element_index, window_id, element_guard)
         {
             let foreground = delivery_mode.is_foreground();
-            let lease = if foreground {
-                None
-            } else {
-                Some(super::acquire_background_mutation(pid).await)
-            };
-            let prompt = PromptInput::from_args(&args);
+            let prompt = call.prompt;
             let click = ElementClick {
                 pid,
                 wid,
+                snapshot_id,
                 idx,
                 element: element_guard,
                 foreground,
@@ -1074,19 +1073,16 @@ impl super::backend::Native {
                 prompt,
             };
             let state = self.state.clone();
-            // Keep the lease and retained element on the worker through
-            // dispatch and handback, even if the async caller goes away. A link
-            // without AXPress hands the lease right back, so ownership stays
-            // unbroken across the pixel-click handoff.
+            // The worker keeps the desktop lane and the retained element through
+            // dispatch and handback, even if the async caller goes away.
             match spawn_blocking(move || {
                 let mut summary = None;
-                let outcome = click.run(&state, &args, &mut summary);
-                let lease = lease.filter(|_| outcome.is_ok());
-                (outcome, summary, lease)
+                let outcome = click.run(&state, &mut summary);
+                (outcome, summary)
             })
             .await
             {
-                Ok((outcome, summary, lease)) => {
+                Ok((outcome, summary)) => {
                     *fast_path = summary;
                     let (aim, origin) = match outcome {
                         Ok(link) => link,
@@ -1104,11 +1100,12 @@ impl super::backend::Native {
                         prompt,
                         element: Some(origin),
                     };
-                    self.dispatch_pixel_click(click, lease, fast_path).await
+                    self.dispatch_pixel_click(click, fast_path).await
                 }
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             }
-        } else if let (Some(mut cx), Some(mut cy)) = (x, y) {
+        } else {
+            let (mut cx, mut cy) = point.expect("a click has an element or a point");
             // ── Pixel path ─────────────────────────────────────────────────
 
             if capture_id.is_some() && debug_image_out.is_some() {
@@ -1130,7 +1127,7 @@ impl super::backend::Native {
                         // matches the resize the calling session sees in
                         // get_window_state (precedence: session override > global).
                         let max_dim = self.state.session_config.effective_max_image_dimension(
-                            args.opt_str("_session_id").as_deref(),
+                            call.session(),
                             &self.state.config.read().unwrap(),
                         );
                         let dbg_path_c = dbg_path.clone();
@@ -1158,7 +1155,7 @@ impl super::backend::Native {
             }
 
             if capture_id.is_none() {
-                let ratio = match super::screenshot_scale(&self.state, &args, pid, window_id) {
+                let ratio = match super::screenshot_scale(&self.state, &call, pid, window_id) {
                     Ok(ratio) => ratio,
                     Err(refusal) => return refusal,
                 };
@@ -1173,10 +1170,10 @@ impl super::backend::Native {
                     Ok(frame) => frame,
                     Err(refusal) => return refusal,
                 };
-                if let Some(id) = &capture_id {
+                if let Some(id) = capture_id {
                     (cx, cy) = match self.state.capture_bindings.admit_window_click(
                         id,
-                        &args,
+                        &call,
                         pid,
                         wid,
                         frame.native_size,
@@ -1211,34 +1208,20 @@ impl super::backend::Native {
             // hit-test or routed events land on a same-process sibling. Gate
             // BEFORE the AX hit-test backend and any cursor/dispatch work.
             // delivery_mode:"foreground" stays the explicit last resort.
-            let mutation_lease = if !delivery_mode.is_foreground()
-                && !crate::background_mutation::held_by_current_task(pid)
-            {
-                if let Some(wid) = window_id {
-                    match super::gate_background_window_action(
-                        pid,
-                        wid,
-                        None,
-                        cua_driver_core::background_input::BackgroundAction::WindowPointer,
-                    )
-                    .await
-                    {
-                        Ok(lease) => Some(lease),
-                        Err(refusal_result) => return refusal_result,
-                    }
-                } else {
-                    None
+            if let Some(wid) = window_id.filter(|_| !delivery_mode.is_foreground()) {
+                let action = cua_driver_core::background_input::BackgroundAction::WindowPointer;
+                let gate = super::gate_background_window_action(pid, wid, None, action);
+                if let Err(refusal) = gate.await {
+                    return refusal;
                 }
-            } else {
-                None
-            };
+            }
 
             // Fast path: window guards, then the AX or pixel check at the
             // point, before the cursor moves (so hover cannot change the crop).
             if let Some((wid, local)) = aim.window {
                 match crate::fast_path_guard::guard_pixel(
                     self.state.guard_store.clone(),
-                    args.opt_str("_session_id"),
+                    call.session().map(str::to_owned),
                     "click",
                     pid,
                     wid,
@@ -1268,13 +1251,10 @@ impl super::backend::Native {
                 modifiers,
                 delivery_mode,
                 cursor_key,
-                prompt: PromptInput::from_args(&args),
+                prompt: call.prompt,
                 element: None,
             };
-            self.dispatch_pixel_click(click, mutation_lease, fast_path)
-                .await
-        } else {
-            ToolResult::error("Provide either element_token or (x + y). pid is required for x,y clicks; an element_token carries its own pid.")
+            self.dispatch_pixel_click(click, fast_path).await
         }
     }
 
@@ -1287,7 +1267,6 @@ impl super::backend::Native {
     async fn dispatch_pixel_click(
         &self,
         req: PixelClickRequest,
-        _mutation_lease: Option<super::BackgroundMutationLease>,
         fast_path: &mut Option<Value>,
     ) -> ToolResult {
         let PixelClickRequest {
@@ -1735,9 +1714,9 @@ fn dispatch_hit_test_target(
     match target {
         HitTestTarget::WebPopupItem { item, role } => {
             let page = match watch_page.then(|| sheet_target(&item)).flatten() {
-                Some(SheetTarget::Web(window)) => {
+                Some(SheetTarget::Clear(host)) => host.web_window.and_then(|window| {
                     crate::ax::web_effect::PageProbe::before_press(pid, &role, window)
-                }
+                }),
                 _ => None,
             };
             let pressed_at = std::time::Instant::now();
@@ -1831,6 +1810,7 @@ enum NoopSuspicion {
 struct ElementClick {
     pid: i32,
     wid: u32,
+    snapshot_id: u32,
     idx: usize,
     element: RetainedElement,
     action: String,
@@ -1867,7 +1847,6 @@ impl ElementClick {
     fn run(
         mut self,
         state: &ToolState,
-        args: &Value,
         fast_path: &mut Option<Value>,
     ) -> Result<(Aim, PixelElementOrigin), ToolResult> {
         let (pid, wid, idx) = (self.pid, self.wid, self.idx);
@@ -1906,7 +1885,7 @@ impl ElementClick {
             &state.guard_store,
             pid,
             wid,
-            args,
+            (self.snapshot_id, idx),
             ptr,
             &target,
             pointer.is_some() || route_link_to_pixel,
@@ -1920,6 +1899,7 @@ impl ElementClick {
         let in_web_content = if self.foreground || route_link_to_pixel {
             ensure_sheet_target(&self.element)
                 .map_err(|_| StaleTarget::SheetBlocked.refusal())?
+                .web_window
                 .is_some()
         } else {
             false
@@ -2629,9 +2609,15 @@ fn perform_ax_click(
         .then(|| unsafe { window_before_open(element) })
         .flatten();
     let primed = !foreground && prime_key_window_for_background_press(click, ax_action, prior)?;
-    let web_window = ensure_sheet_target(&click.element)?;
-    let probe = watch_page && !foreground && ax_action == "AXPress" && web_window.is_some();
-    let page = web_window
+    let host = ensure_sheet_target(&click.element)?;
+    // The windows this press can close: the addressed one and, when that is
+    // only the parent, the sheet the element is in (#10318). A cached owner
+    // cannot prove either was still open at the press, and only a transition
+    // turns an error into a verified close.
+    let own_sheet = host.sheet_window_id().filter(|own| *own != window_id);
+    let probe = watch_page && !foreground && ax_action == "AXPress" && host.web_window.is_some();
+    let page = host
+        .web_window
         .filter(|_| probe)
         .and_then(|window| crate::ax::web_effect::PageProbe::before_press(pid, role, window));
     // A control that already shows a menu gives the wait nothing to see.
@@ -2653,10 +2639,9 @@ fn perform_ax_click(
         ensure_observed_identity(&click.element)?;
         crate::input::ax_actions::ensure_ax_action_enabled(element_ptr, ax_action)?;
     }
-    // A cached owner cannot prove this window was still open at the
-    // press. Only a transition can turn an error into a verified close.
-    let window_open_before_press =
-        !window_closed(crate::windows::describe_window(window_id).as_ref());
+    let is_open = |id: &u32| !window_closed(crate::windows::describe_window(*id).as_ref());
+    let mut open_before_press: Vec<u32> = own_sheet.into_iter().chain([window_id]).collect();
+    open_before_press.retain(is_open);
     Dispatch::current().admit()?;
     let pressed_at = std::time::Instant::now();
     let err = unsafe { perform_action(element, ax_action) };
@@ -2724,8 +2709,8 @@ fn perform_ax_click(
         // ran; reporting it as failed invites a dangerous retry.
         let check_opened_sheet = press_error_may_have_opened_sheet(err);
         if let Some(outcome) = press_window_outcome(
-            window_open_before_press,
-            || !window_closed(crate::windows::describe_window(window_id).as_ref()),
+            &open_before_press,
+            is_open,
             || {
                 check_opened_sheet
                     && matches!(
@@ -2737,8 +2722,8 @@ fn perform_ax_click(
             SELECTION_READBACK_POLL,
         ) {
             let summary = match outcome {
-                ErroringPressWindowOutcome::Closed => format!(
-                    "Performed {ax_action} on [{idx}] {role} \"{title}\"; its window {window_id} \
+                ErroringPressWindowOutcome::Closed(closed) => format!(
+                    "Performed {ax_action} on [{idx}] {role} \"{title}\"; its window {closed} \
                      closed, although the app returned AX error {err}. Read the app's windows \
                      before acting again."
                 ),
@@ -3337,18 +3322,35 @@ mod tests {
     fn only_a_window_open_before_the_press_counts_as_closed_or_sheet_blocked_by_it() {
         let tick = std::time::Duration::from_millis(1);
         assert_eq!(
-            press_window_outcome(true, || false, || false, tick, tick),
-            Some(ErroringPressWindowOutcome::Closed)
+            press_window_outcome(&[7], |_| false, || false, tick, tick),
+            Some(ErroringPressWindowOutcome::Closed(7))
         );
         assert_eq!(
-            press_window_outcome(true, || true, || true, tick, tick),
+            press_window_outcome(&[7], |_| true, || true, tick, tick),
             Some(ErroringPressWindowOutcome::OpenedSheet)
         );
         // Already gone before the press: not its doing, and not even polled.
         let polled = || panic!("a window missing before the press must not be polled");
         assert_eq!(
-            press_window_outcome(false, polled, polled, tick, tick),
+            press_window_outcome(&[], |_| polled(), polled, tick, tick),
             None
+        );
+    }
+
+    /// #10318: pressing an alert button through a snapshot of the window the
+    /// alert is attached to closes the alert, not that window.
+    #[test]
+    fn a_sheet_button_addressed_through_the_parent_window_closes_its_own_sheet() {
+        let tick = std::time::Duration::from_millis(1);
+        let (parent, alert) = (596, 597);
+        assert_eq!(
+            press_window_outcome(&[alert, parent], |id| *id == parent, || false, tick, tick),
+            Some(ErroringPressWindowOutcome::Closed(alert))
+        );
+        assert_eq!(
+            press_window_outcome(&[alert, parent], |_| true, || false, tick, tick),
+            None,
+            "the alert is still open"
         );
     }
 
@@ -3390,8 +3392,8 @@ mod tests {
         let mut close_reads = 0;
         assert_eq!(
             press_window_outcome(
-                true,
-                || {
+                &[7],
+                |_| {
                     close_reads += 1;
                     close_reads < 3
                 },
@@ -3399,13 +3401,13 @@ mod tests {
                 std::time::Duration::from_millis(200),
                 tick,
             ),
-            Some(ErroringPressWindowOutcome::Closed)
+            Some(ErroringPressWindowOutcome::Closed(7))
         );
         let mut sheet_reads = 0;
         assert_eq!(
             press_window_outcome(
-                true,
-                || true,
+                &[7],
+                |_| true,
                 || {
                     sheet_reads += 1;
                     sheet_reads >= 3
@@ -3418,18 +3420,18 @@ mod tests {
         // Closing takes precedence over sheet detection on the same tick.
         assert_eq!(
             press_window_outcome(
-                true,
-                || false,
+                &[7],
+                |_| false,
                 || panic!("a closed window must return Closed before checking sheet state"),
                 std::time::Duration::from_millis(200),
                 tick,
             ),
-            Some(ErroringPressWindowOutcome::Closed)
+            Some(ErroringPressWindowOutcome::Closed(7))
         );
         assert_eq!(
             press_window_outcome(
-                true,
-                || true,
+                &[7],
+                |_| true,
                 || false,
                 std::time::Duration::from_millis(5),
                 tick,

@@ -923,7 +923,7 @@ impl FocusSnapshot {
             let budget = crate::interaction::operation_deadline(remaining)
                 .saturating_duration_since(Instant::now());
             if !budget.is_zero() {
-                let _ = events::start();
+                events::start();
                 let seen = std::cell::Cell::new(desktop().snapshot().epoch);
                 wait_for_activity(
                     budget,
@@ -1677,7 +1677,7 @@ mod tests {
     fn popup_observation_and_desktop_agree_when_only_the_child_names_its_owner() -> Result<()> {
         use x11rb::wrapper::ConnectionExt as _;
         let _lock = crate::test_env::x11_focus_lock().blocking_lock();
-        events::start()?;
+        assert!(events::start());
         let x = X::open()?;
         let c = &x.conn;
         let pid = std::process::id();

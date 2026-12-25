@@ -153,22 +153,17 @@ pub fn gray_from_captured(img: &crate::image_utils::CapturedImage) -> Option<Gra
     }
 }
 
-/// Design (e): with the mode `on`, a re-read (`since` given) that did not
-/// ask for a screenshot is tree-only, unless the window's tree is sparse
+/// Design (e): with the mode `on`, a re-read that did not ask for a
+/// screenshot ([`crate::os_backend::WindowRead::optional_capture`]) is tree-only, unless the window's tree is sparse
 /// (under 10 elements or mostly 1-pt frames), where the picture is the
 /// only reliable state.
 pub fn skip_reread_screenshot(
     store: &GuardStore,
-    args: &Value,
     session: Option<&str>,
     pid: i32,
     window_id: u64,
 ) -> bool {
-    if !mode().deltas()
-        || args.get("include_screenshot").is_some()
-        || args.get("screenshot_out_file").is_some()
-        || args.get("since").is_none_or(Value::is_null)
-    {
+    if !mode().deltas() {
         return false;
     }
     match store.latest_stats(session, pid, window_id) {

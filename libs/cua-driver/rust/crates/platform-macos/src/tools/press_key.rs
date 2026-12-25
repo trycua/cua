@@ -16,7 +16,6 @@ use crate::ax::exact_target::addressed_or_focused;
 use crate::focus_guard;
 use crate::window_change_detector::WindowChangeDetector;
 use cua_driver_core::pacing::poll_until;
-use cua_driver_core::security_prompt::PromptInput;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct AxKeyState {
@@ -40,23 +39,13 @@ fn map_delivery_outcome(result: anyhow::Result<bool>) -> PressKeyDeliveryOutcome
 }
 
 fn validate_post_target(pid: i32) -> anyhow::Result<()> {
-    if pid <= 0 {
-        anyhow::bail!("target pid {pid} is invalid");
-    }
     // Both SLEventPostToPid and CGEventPostToPid are void APIs. A successful
     // call proves only that the request was accepted for posting, not that the
     // target consumed it. Reject the one positive pre-post failure oracle macOS
-    // exposes: a process that no longer exists. EPERM still proves liveness.
-    let status = unsafe { libc::kill(pid, 0) };
-    if status == 0 {
-        return Ok(());
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::EPERM) {
-        Ok(())
-    } else {
-        anyhow::bail!("target pid {pid} is not available for event posting: {error}")
-    }
+    // exposes: a process that no longer exists.
+    crate::apps::process_exists(pid).map_err(|error| {
+        anyhow::anyhow!("target pid {pid} is not available for event posting: {error}")
+    })
 }
 
 fn read_ax_key_state(pid: i32, window_id: Option<u32>, element_ptr: usize) -> Option<AxKeyState> {
@@ -306,20 +295,23 @@ impl super::backend::Native {
         input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Key>,
     ) -> ToolResult {
         let cua_driver_core::os_backend::Input {
-            args,
+            call,
             action,
             desktop,
             pid,
             window_id,
             element: resolved,
             point,
-            delivery,
         } = input;
-        let cua_driver_core::os_backend::Key { key, modifiers } = action;
+        let cua_driver_core::os_backend::Key {
+            key,
+            modifiers,
+            locked: locked_input,
+        } = action;
         if desktop {
             let key_for_input = key.clone();
-            super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &args).await;
-            let prompt = PromptInput::from_args(&args);
+            super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &call).await;
+            let prompt = call.prompt;
             let result = spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::keyboard::press_key_global(prompt, &key_for_input, &modifier_refs)
@@ -339,7 +331,7 @@ impl super::backend::Native {
             };
         }
         let pid = pid as i32;
-        let delivery_mode = delivery;
+        let delivery_mode = call.delivery;
         let mut modifiers = modifiers;
         let key_raw = key;
         let (element_index, window_id, pre_focus_guard) = resolved.into_parts(window_id);
@@ -410,8 +402,6 @@ impl super::backend::Native {
             }
         }
 
-        let locked_input = args.get("locked_input").and_then(Value::as_bool) == Some(true);
-
         // ── Menu key equivalents in a background app (#7892) ──
         // Background key events never reach a native app's menu key
         // equivalents (cmd+a Select All in TextEdit). Such a
@@ -425,7 +415,7 @@ impl super::backend::Native {
                 match super::menu_equivalent::try_run_background_menu_equivalent(
                     super::menu_equivalent::BackgroundMenuTarget {
                         state: &self.state,
-                        args: &args,
+                        call: &call,
                         pid,
                         window_id: wid,
                         modifiers: &modifiers,
@@ -489,27 +479,19 @@ impl super::backend::Native {
             }
         }
 
-        let (_mutation_lease, under_lock) = if !fg {
-            if let Some(wid) = window_id {
-                match super::gate_background_keys(
-                    pid,
-                    wid,
-                    pre_focus_ptr,
-                    super::window_keyboard_action(
-                        cua_driver_core::background_input::BackgroundAction::GenericKey,
-                    ),
-                    locked_input,
-                )
-                .await
+        let under_lock = match window_id.filter(|_| !fg) {
+            Some(wid) => {
+                let action = super::window_keyboard_action(
+                    cua_driver_core::background_input::BackgroundAction::GenericKey,
+                );
+                match super::gate_background_keys(pid, wid, pre_focus_ptr, action, locked_input)
+                    .await
                 {
-                    Ok((lease, under_lock)) => (Some(lease), under_lock),
-                    Err(refusal_result) => return refusal_result,
+                    Ok(under_lock) => under_lock,
+                    Err(refusal) => return refusal,
                 }
-            } else {
-                (None, false)
             }
-        } else {
-            (None, false)
+            None => false,
         };
 
         // The addressed window must be the app's confirmed key window before
@@ -538,11 +520,10 @@ impl super::backend::Native {
                     pid: pid as u32,
                     window_id: window_id.map(u64::from),
                     point,
-                    parent: &args,
+                    parent: &call,
                     native: false,
                 },
                 fg,
-                _mutation_lease.as_ref(),
                 None,
             )
             .await
@@ -557,7 +538,7 @@ impl super::backend::Native {
         if !px_focus {
             super::cursor_tools::position_keyboard_cursor(
                 &self.state,
-                &args,
+                &call,
                 window_id,
                 pre_focus_guard.as_ref(),
             )
@@ -574,7 +555,7 @@ impl super::backend::Native {
         // wildcard snapshot suppressor and the targeted FocusGuard lease.
         let prior_front = focus_guard::prior_front();
         let snapshot = WindowChangeDetector::snapshot(prior_front);
-        let prompt = PromptInput::from_args(&args);
+        let prompt = call.prompt;
 
         let result = focus_guard::with_focus_suppressed(
             (!fg).then_some(pid),

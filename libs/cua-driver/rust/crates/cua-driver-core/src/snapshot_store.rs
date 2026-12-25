@@ -35,50 +35,81 @@ pub struct SnapshotUpdate {
     pub invalidated: Vec<u32>,
 }
 
-/// Screenshot frame outcome recorded alongside a window snapshot.
+/// What a screenshot's pixels are measured against: the window's size and the
+/// scale of the display it is on. An image taken at one geometry maps to the
+/// wrong place at another.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowGeometry {
+    pub width: f64,
+    pub height: f64,
+    pub display_scale: f64,
+}
+
+impl WindowGeometry {
+    pub fn new((width, height): (f64, f64), display_scale: f64) -> Self {
+        Self {
+            width,
+            height,
+            display_scale,
+        }
+    }
+
+    fn matches(self, other: Self) -> bool {
+        (self.width - other.width).abs() < 0.5
+            && (self.height - other.height).abs() < 0.5
+            && (self.display_scale - other.display_scale).abs() < 1e-3
+    }
+}
+
+/// What one window read learned about the window's screenshot frame.
 #[derive(Clone, Debug, PartialEq)]
-pub enum SnapshotFrameInput {
+pub enum FrameUpdate {
     /// A verified screenshot was delivered at `scale` (native / delivered
-    /// image width) with an optional logical window size in points.
+    /// image width).
     Captured {
         scale: f64,
-        window_size: Option<(f64, f64)>,
+        geometry: Option<WindowGeometry>,
     },
-    /// No screenshot was requested for this read (for example
-    /// `include_screenshot: false`). Preserves the prior same-session frame
-    /// only when both the prior and current window sizes are known and match
-    /// within 0.5 pt.
-    Omitted { window_size: Option<(f64, f64)> },
+    /// No screenshot was requested (for example `include_screenshot: false`).
+    /// The caller's last image still describes the window while its geometry
+    /// is known and unchanged.
+    Omitted { geometry: Option<WindowGeometry> },
     /// A requested screenshot failed or could not be validated. Never inherits
     /// a prior frame.
     Failed { code: String, timed_out: bool },
 }
 
-impl SnapshotFrameInput {
-    fn from_optional(scale: Option<f64>, window_size: Option<(f64, f64)>) -> Self {
-        match scale {
-            Some(scale) => Self::Captured { scale, window_size },
-            None => Self::Omitted { window_size },
+impl FrameUpdate {
+    /// The frame of a read that delivered an image at `scale`, failed to with
+    /// an error code and whether it timed out, or asked for none.
+    pub fn of_read(
+        scale: Option<f64>,
+        failed: Option<(&str, bool)>,
+        geometry: Option<WindowGeometry>,
+    ) -> Self {
+        match (scale, failed) {
+            (Some(scale), _) => Self::Captured { scale, geometry },
+            (None, Some((code, timed_out))) => Self::Failed {
+                code: code.to_owned(),
+                timed_out,
+            },
+            (None, None) => Self::Omitted { geometry },
         }
     }
 }
 
-#[derive(Clone, Debug)]
-enum SnapshotFrame {
-    Captured(ScreenshotFrame),
-    Missing(MissingFrame),
+/// What one window read did to the rows element tokens name.
+pub enum Rows<S> {
+    /// The read walked no tree, so the current rows stand.
+    Keep,
+    Replace(S),
+    /// The walk could not be tied to this window, so its rows are stale.
+    Retire,
 }
 
-impl SnapshotFrame {
-    fn as_captured(&self) -> Option<ScreenshotFrame> {
-        match self {
-            Self::Captured(frame) => Some(*frame),
-            Self::Missing(_) => None,
-        }
-    }
-
-    fn is_captured(&self) -> bool {
-        matches!(self, Self::Captured(_))
+impl<S> From<Option<S>> for Rows<S> {
+    fn from(walked: Option<S>) -> Self {
+        walked.map_or(Self::Keep, Self::Replace)
     }
 }
 
@@ -89,64 +120,94 @@ struct Snapshot<S> {
     /// its own latest snapshot of a window, so another session's read never
     /// retires this one's tokens.
     session: Option<String>,
-    frame: SnapshotFrame,
-    semantic: bool,
     payload: S,
 }
 
-impl<S> Snapshot<S> {
-    fn is_for(&self, session: Option<&str>, window_id: u64) -> bool {
-        self.session.as_deref() == session && self.window_id == window_id
-    }
+/// The image a session's window pixels refer to, or why there is none. It
+/// outlives the rows of the read that delivered it: a later tree read checks
+/// it and does not replace it.
+struct WindowFrame {
+    window_id: u64,
+    session: Option<String>,
+    frame: Result<CoordinateFrame, MissingFrame>,
+}
 
-    fn screenshot(&self, session: Option<&str>) -> Option<ScreenshotContext> {
-        let frame = self
-            .frame
-            .as_captured()
-            .filter(|_| self.session.as_deref() == session)?;
-        Some(ScreenshotContext {
-            snapshot_id: self.id,
-            window_id: self.window_id,
-            frame_id: frame.frame_id,
-            scale: frame.scale,
-        })
-    }
+/// A record one session holds for one window. A process keeps the most
+/// recent [`LRU_CAP_PER_PID`] of each kind per session.
+trait SessionWindow: Sized {
+    fn key(&self) -> (Option<&str>, u64);
 
-    fn missing_frame(&self) -> &MissingFrame {
-        match &self.frame {
-            SnapshotFrame::Missing(why) => why,
-            SnapshotFrame::Captured(_) => &MissingFrame::OtherSession,
+    /// Take the current record of the window and, when that frees no room,
+    /// the session's oldest one.
+    fn make_room(lane: &mut Vec<Self>, session: Option<&str>, window_id: u64) -> Vec<Self> {
+        let mut taken = Vec::new();
+        if let Some(at) = lane.iter().position(|e| e.key() == (session, window_id)) {
+            taken.push(lane.remove(at));
         }
+        let owned = |entry: &Self| entry.key().0 == session;
+        if lane.iter().filter(|entry| owned(entry)).count() == LRU_CAP_PER_PID {
+            taken.extend(lane.iter().position(owned).map(|at| lane.remove(at)));
+        }
+        taken
     }
 }
 
-/// The screenshot a snapshot's pixel coordinates refer to.
+impl<S> SessionWindow for Snapshot<S> {
+    fn key(&self) -> (Option<&str>, u64) {
+        (self.session.as_deref(), self.window_id)
+    }
+}
+
+impl SessionWindow for WindowFrame {
+    fn key(&self) -> (Option<&str>, u64) {
+        (self.session.as_deref(), self.window_id)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
-struct ScreenshotFrame {
-    /// Minted for every new image, so a refresh at an unchanged scale still
-    /// retires contexts taken against the image it replaced.
-    frame_id: u64,
-    scale: f64,
-    /// Window size in points when the screenshot was taken. A tree-only read
-    /// keeps the screenshot frame only while the window still has this size.
-    window_size: Option<(f64, f64)>,
+struct CoordinateFrame {
+    context: ScreenshotContext,
+    geometry: Option<WindowGeometry>,
 }
 
-impl ScreenshotFrame {
-    fn new(scale: f64, window_size: Option<(f64, f64)>) -> Self {
-        static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
-        Self {
-            frame_id: NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed),
-            scale,
-            window_size,
+impl FrameUpdate {
+    fn apply(
+        self,
+        previous: Option<Result<CoordinateFrame, MissingFrame>>,
+    ) -> Result<CoordinateFrame, MissingFrame> {
+        match self {
+            Self::Captured { scale, geometry } => {
+                static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
+                Ok(CoordinateFrame {
+                    context: ScreenshotContext {
+                        frame_id: NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed),
+                        scale,
+                    },
+                    geometry,
+                })
+            }
+            Self::Failed { code, timed_out } => {
+                Err(MissingFrame::CaptureFailed { code, timed_out })
+            }
+            Self::Omitted { geometry } => {
+                let previous = previous
+                    .and_then(Result::ok)
+                    .ok_or(MissingFrame::NoScreenshot)?;
+                match previous.geometry.zip(geometry) {
+                    Some((then, now)) if then.matches(now) => Ok(previous),
+                    Some(_) => Err(MissingFrame::WindowResized),
+                    None => Err(MissingFrame::NoScreenshot),
+                }
+            }
         }
     }
 }
 
+/// The screenshot a session's pixel coordinates refer to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScreenshotContext {
-    pub snapshot_id: u32,
-    pub window_id: u64,
+    /// Minted for every new image, so a refresh at an unchanged scale still
+    /// retires contexts taken against the image it replaced.
     pub frame_id: u64,
     pub scale: f64,
 }
@@ -161,7 +222,7 @@ enum MissingFrame {
     /// prior frame on an omitted-screenshot read.
     NoScreenshot,
     /// The window's latest read omitted a screenshot and the window changed
-    /// size since the previous captured frame.
+    /// size, or moved to a display of another scale, since the last image.
     WindowResized,
     /// The latest requested screenshot failed or could not be validated.
     CaptureFailed { code: String, timed_out: bool },
@@ -210,7 +271,7 @@ fn screenshot_context_refusal(
         ),
         MissingFrame::WindowResized => format!(
             "No screenshot frame for {window}: its latest read omitted a screenshot and the \
-             window changed size since the last capture. Call {read} with the default screenshot \
+             window changed size or display scale since the last capture. Call {read} with the default screenshot \
              and take x,y from that image."
         ),
         MissingFrame::CaptureFailed { code, timed_out } => {
@@ -502,6 +563,7 @@ struct ReadRecord {
 /// Everything one runtime remembers about published snapshots.
 struct SnapshotState<S> {
     lanes: HashMap<i32, Vec<Snapshot<S>>>,
+    frames: HashMap<i32, Vec<WindowFrame>>,
     /// Element reads a caller has made of a window: `(session, pid, window)`
     /// -> how many reads printed rows. A bare row number names a read only
     /// while its caller has read that window exactly once, because a second
@@ -519,6 +581,7 @@ impl<S> SnapshotState<S> {
     fn new() -> Self {
         Self {
             lanes: HashMap::new(),
+            frames: HashMap::new(),
             reads: HashMap::new(),
             retired: VecDeque::new(),
         }
@@ -537,16 +600,63 @@ impl<S> SnapshotState<S> {
     }
 
     /// `session`'s current snapshot of the window.
-    fn snapshot_mut(
+    fn snapshot(&self, pid: i32, window_id: u64, session: Option<&str>) -> Option<&Snapshot<S>> {
+        self.lane(pid)
+            .iter()
+            .find(|snapshot| snapshot.key() == (session, window_id))
+    }
+
+    fn update_frame(
         &mut self,
         pid: i32,
         window_id: u64,
         session: Option<&str>,
-    ) -> Option<&mut Snapshot<S>> {
-        self.lanes
-            .get_mut(&pid)?
-            .iter_mut()
-            .find(|snapshot| snapshot.is_for(session, window_id))
+        update: FrameUpdate,
+    ) {
+        let lane = self.frames.entry(pid).or_default();
+        let previous = WindowFrame::make_room(lane, session, window_id)
+            .into_iter()
+            .find(|entry| entry.window_id == window_id)
+            .map(|entry| entry.frame);
+        lane.push(WindowFrame {
+            window_id,
+            session: session.map(str::to_owned),
+            frame: update.apply(previous),
+        });
+    }
+
+    /// Publish the rows of one read. Other sessions' snapshots of the window
+    /// stay current. The retired snapshots are returned so their native
+    /// handles are released outside the lock.
+    fn publish(
+        &mut self,
+        pid: i32,
+        window_id: u64,
+        session: Option<&str>,
+        payload: S,
+    ) -> (u32, Vec<Snapshot<S>>) {
+        let lane = self.lanes.entry(pid).or_default();
+        let retired = Snapshot::make_room(lane, session, window_id);
+        let id = crate::element_token::mint_snapshot_id();
+        lane.push(Snapshot {
+            id,
+            window_id,
+            session: session.map(str::to_owned),
+            payload,
+        });
+        self.remember_retired(pid, retired.iter().map(|snapshot| snapshot.id));
+        // Only a read that printed rows can leave a bare row number behind,
+        // so only those count.
+        let read = self
+            .reads
+            .entry((session.unwrap_or_default().to_owned(), pid, window_id))
+            .or_insert(ReadRecord {
+                snapshot_id: id,
+                reads: 0,
+            });
+        read.snapshot_id = id;
+        read.reads = read.reads.saturating_add(1);
+        (id, retired)
     }
 
     fn remember_retired(&mut self, pid: i32, ids: impl IntoIterator<Item = u32>) {
@@ -556,6 +666,33 @@ impl<S> SnapshotState<S> {
             }
             self.retired.push_back((id, pid));
         }
+    }
+
+    /// Take the snapshots whose `(session, window)` matches, in one process or
+    /// all of them.
+    fn retire(
+        &mut self,
+        only: Option<i32>,
+        matches: impl Fn((Option<&str>, u64)) -> bool,
+    ) -> Vec<Snapshot<S>> {
+        let mut retired = Vec::new();
+        let mut ids = Vec::new();
+        for (&pid, lane) in &mut self.lanes {
+            if only.is_some_and(|only| only != pid) {
+                continue;
+            }
+            let (gone, kept): (Vec<_>, _) = std::mem::take(lane)
+                .into_iter()
+                .partition(|snapshot| matches(snapshot.key()));
+            *lane = kept;
+            ids.extend(gone.iter().map(|snapshot| (pid, snapshot.id)));
+            retired.extend(gone);
+        }
+        self.lanes.retain(|_, lane| !lane.is_empty());
+        for (pid, id) in ids {
+            self.remember_retired(pid, [id]);
+        }
+        retired
     }
 
     /// The current snapshots `session` holds for `pid`, in the shape every
@@ -650,253 +787,75 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
             .0
     }
 
-    /// Publish the latest runtime-owned snapshot and its screenshot coordinate frame,
-    /// returning its id and the ids of the snapshots it replaced or evicted.
-    ///
-    /// `screenshot_scale` is the native-image-width / delivered-image-width ratio.
-    /// A `None` scale deliberately records that the latest observation did not
-    /// deliver an actionable screenshot. Publications completing after their
-    /// owning session ended are discarded instead of resurrecting retired state.
+    /// Publish rows and an optional screenshot `scale` (native / delivered
+    /// image width) of unknown geometry, returning the snapshot id and the ids
+    /// it retired. `None` when the session already ended.
     pub fn publish_for_session(
         &self,
         pid: i32,
         window_id: u64,
         payload: S,
         session: Option<&str>,
-        screenshot_scale: Option<f64>,
+        scale: Option<f64>,
     ) -> Option<(u32, Vec<u32>)> {
-        Some(Self::replace_snapshot(
-            self.lock_session(session)?,
-            pid,
-            window_id,
-            payload,
-            session,
-            SnapshotFrameInput::from_optional(screenshot_scale, None),
-            true,
-        ))
+        let geometry = None;
+        let frame = scale.map_or(FrameUpdate::Omitted { geometry }, |scale| {
+            FrameUpdate::Captured { scale, geometry }
+        });
+        let update = self.record_read(pid, window_id, session, Rows::Replace(payload), frame);
+        Some((update.id?, update.invalidated))
     }
 
-    /// [`Self::publish_for_session`] that also records the window's size in
-    /// points (`window_size`), so later reads can tell whether the screenshot
-    /// frame still applies.
-    ///
-    /// * With a `screenshot_scale`, the size is stored with the new frame.
-    /// * Without one (a tree-only read), the new snapshot keeps the replaced
-    ///   snapshot's screenshot frame when that frame belongs to the same
-    ///   session and was taken at the same window size. Window-relative pixels
-    ///   off that screenshot still land where they did, so a pixel action
-    ///   after a tree-only re-read is not refused. A resized window, an
-    ///   unknown size or another session's frame retires the frame as before.
-    pub fn publish_sized_for_session(
-        &self,
-        pid: i32,
-        window_id: u64,
-        payload: S,
-        session: Option<&str>,
-        screenshot_scale: Option<f64>,
-        window_size: Option<(f64, f64)>,
-    ) -> Option<(u32, Vec<u32>)> {
-        Some(Self::replace_snapshot(
-            self.lock_session(session)?,
-            pid,
-            window_id,
-            payload,
-            session,
-            SnapshotFrameInput::from_optional(screenshot_scale, window_size),
-            true,
-        ))
-    }
-
-    fn lock_session(
-        &self,
-        session: Option<&str>,
-    ) -> Option<std::sync::MutexGuard<'_, SnapshotState<S>>> {
-        let inner = self.inner.lock().unwrap();
-        (!session.is_some_and(crate::session::is_session_ended)).then_some(inner)
-    }
-
-    /// Publish a walk, refresh a screenshot in place, record a failed capture,
-    /// or record a first capture. Choose while holding the lane lock so a
-    /// concurrent tree publication cannot be replaced by an empty capture
-    /// between checks.
-    pub(crate) fn record_read(
+    /// Record what one window read learned about the window's rows and its
+    /// screenshot frame. Both change under one lock, but neither replaces the
+    /// other: a screenshot-only read keeps the rows, and a tree-only read
+    /// keeps the frame while the window's geometry holds. A read completing
+    /// after its session ended is discarded instead of resurrecting it.
+    pub fn record_read(
         &self,
         pid: i32,
         window_id: u64,
         session: Option<&str>,
-        tree: Option<S>,
-        frame: SnapshotFrameInput,
-    ) -> SnapshotUpdate
-    where
-        S: Default,
-    {
-        if tree.is_none() && matches!(frame, SnapshotFrameInput::Omitted { .. }) {
+        rows: Rows<S>,
+        frame: FrameUpdate,
+    ) -> SnapshotUpdate {
+        let mut inner = self.inner.lock().unwrap();
+        if session.is_some_and(crate::session::is_session_ended) {
             return SnapshotUpdate::default();
         }
-        let Some(mut inner) = self.lock_session(session) else {
-            return SnapshotUpdate::default();
-        };
-        if tree.is_none() {
-            match &frame {
-                SnapshotFrameInput::Captured { scale, window_size } => {
-                    if let Some(snapshot) = inner
-                        .snapshot_mut(pid, window_id, session)
-                        .filter(|s| s.semantic && !s.payload.is_empty())
-                    {
-                        snapshot.frame =
-                            SnapshotFrame::Captured(ScreenshotFrame::new(*scale, *window_size));
-                        return SnapshotUpdate {
-                            id: Some(snapshot.id),
-                            refreshed: true,
-                            invalidated: Vec::new(),
-                        };
-                    }
-                }
-                SnapshotFrameInput::Failed { code, timed_out } => {
-                    if let Some(snapshot) = inner.snapshot_mut(pid, window_id, session) {
-                        snapshot.frame = SnapshotFrame::Missing(MissingFrame::CaptureFailed {
-                            code: code.clone(),
-                            timed_out: *timed_out,
-                        });
-                    }
-                    return SnapshotUpdate::default();
-                }
-                SnapshotFrameInput::Omitted { .. } => unreachable!(),
-            }
-        }
-        let semantic = tree.is_some();
-        let (id, invalidated) = Self::replace_snapshot(
-            inner,
-            pid,
-            window_id,
-            tree.unwrap_or_default(),
-            session,
-            frame,
-            semantic,
-        );
-        SnapshotUpdate {
-            id: Some(id),
-            refreshed: false,
-            invalidated,
-        }
-    }
-
-    /// Publish screenshot/capture state without claiming that an accessibility
-    /// walk has completed for this window.
-    pub fn publish_capture_for_session(
-        &self,
-        pid: i32,
-        window_id: u64,
-        payload: S,
-        session: Option<&str>,
-        screenshot_scale: Option<f64>,
-    ) -> Option<(u32, Vec<u32>)> {
-        Some(Self::replace_snapshot(
-            self.lock_session(session)?,
-            pid,
-            window_id,
-            payload,
-            session,
-            SnapshotFrameInput::from_optional(screenshot_scale, None),
-            false,
-        ))
-    }
-
-    fn replace_snapshot(
-        mut inner: std::sync::MutexGuard<'_, SnapshotState<S>>,
-        pid: i32,
-        window_id: u64,
-        payload: S,
-        session: Option<&str>,
-        frame_input: SnapshotFrameInput,
-        semantic: bool,
-    ) -> (u32, Vec<u32>) {
-        let (id, retired, invalidated) = {
-            // The new snapshot replaces this session's current one of the
-            // window, so the lane borrow has to end before the bookkeeping
-            // below. Other sessions' snapshots of the window stay current.
-            let (id, retired_here) = {
-                let lane = inner.lanes.entry(pid).or_default();
-                let mut retired = Vec::new();
-                if let Some(position) = lane
-                    .iter()
-                    .position(|entry| entry.is_for(session, window_id))
-                {
-                    retired.push(lane.remove(position));
-                }
-                // A new screenshot brings its own frame. A tree-only read
-                // (`Omitted`) keeps the replaced snapshot's frame, and its
-                // frame id, while the window keeps its size: it is the same
-                // image. A `Failed` capture never inherits a prior frame.
-                let frame = match frame_input {
-                    SnapshotFrameInput::Captured { scale, window_size } => {
-                        SnapshotFrame::Captured(ScreenshotFrame::new(scale, window_size))
-                    }
-                    SnapshotFrameInput::Omitted { window_size } => match (
-                        retired
-                            .first()
-                            .and_then(|previous| previous.frame.as_captured()),
-                        window_size,
-                    ) {
-                        (Some(previous), Some(now)) => match previous.window_size {
-                            Some(then)
-                                if (then.0 - now.0).abs() < 0.5 && (then.1 - now.1).abs() < 0.5 =>
-                            {
-                                SnapshotFrame::Captured(previous)
-                            }
-                            Some(_) => SnapshotFrame::Missing(MissingFrame::WindowResized),
-                            None => SnapshotFrame::Missing(MissingFrame::NoScreenshot),
-                        },
-                        _ => SnapshotFrame::Missing(MissingFrame::NoScreenshot),
-                    },
-                    SnapshotFrameInput::Failed { code, timed_out } => {
-                        SnapshotFrame::Missing(MissingFrame::CaptureFailed { code, timed_out })
-                    }
-                };
-                let owned = |entry: &Snapshot<S>| entry.session.as_deref() == session;
-                if lane.iter().filter(|entry| owned(entry)).count() == LRU_CAP_PER_PID {
-                    if let Some(oldest) = lane.iter().position(owned) {
-                        retired.push(lane.remove(oldest));
-                    }
-                }
-                let id = crate::element_token::mint_snapshot_id();
-                lane.push(Snapshot {
+        let captured = matches!(frame, FrameUpdate::Captured { .. });
+        inner.update_frame(pid, window_id, session, frame);
+        let (id, retired) = match rows {
+            Rows::Keep => {
+                let id = inner
+                    .snapshot(pid, window_id, session)
+                    .filter(|snapshot| captured && !snapshot.payload.is_empty())
+                    .map(|snapshot| snapshot.id);
+                return SnapshotUpdate {
                     id,
-                    window_id,
-                    session: session.map(str::to_owned),
-                    frame,
-                    semantic,
-                    payload,
-                });
-                (id, retired)
-            };
-            let invalidated: Vec<u32> = retired_here.iter().map(|snapshot| snapshot.id).collect();
-            inner.remember_retired(pid, invalidated.iter().copied());
-            // Only a read that printed rows can leave a bare row number
-            // behind, so only those count. A screenshot-only capture mints no
-            // rows, and a screenshot-only refresh keeps the snapshot (and so
-            // its rows) in place without publishing at all.
-            if semantic {
-                let read = inner
-                    .reads
-                    .entry((session.unwrap_or_default().to_owned(), pid, window_id))
-                    .or_insert(ReadRecord {
-                        snapshot_id: id,
-                        reads: 0,
-                    });
-                read.snapshot_id = id;
-                read.reads = read.reads.saturating_add(1);
+                    refreshed: id.is_some(),
+                    invalidated: Vec::new(),
+                };
             }
-            (id, retired_here, invalidated)
+            Rows::Replace(payload) => {
+                let (id, retired) = inner.publish(pid, window_id, session, payload);
+                (Some(id), retired)
+            }
+            Rows::Retire => (
+                None,
+                inner.retire(Some(pid), |key| key == (session, window_id)),
+            ),
         };
         drop(inner);
-        drop(retired);
-        (id, invalidated)
+        SnapshotUpdate {
+            id,
+            refreshed: false,
+            invalidated: retired.iter().map(|snapshot| snapshot.id).collect(),
+        }
     }
 
-    /// Resolve the screenshot transform from the same authoritative latest
-    /// snapshot used for element tokens. Without a window, every snapshot of
-    /// the process must agree on one transform owned by this session.
+    /// The image `session`'s window pixels refer to. Without a window, every
+    /// window the session read in the process must agree on one transform.
     pub fn screenshot_context(
         &self,
         pid: i32,
@@ -904,46 +863,45 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         session: Option<&str>,
     ) -> Result<ScreenshotContext, ToolResult> {
         let inner = self.inner.lock().unwrap();
-        let lane = inner.session_lane(pid, session);
-        match window_id {
-            Some(window_id) => {
-                let Some(snapshot) = lane.iter().find(|snapshot| snapshot.window_id == window_id)
-                else {
-                    let others_have_one = inner.lane(pid).iter().any(|snapshot| {
-                        snapshot.window_id == window_id && snapshot.frame.is_captured()
-                    });
-                    let why = if others_have_one {
-                        MissingFrame::OtherSession
-                    } else {
-                        MissingFrame::WindowNeverRead
-                    };
-                    return Err(screenshot_context_refusal(Some(pid), Some(window_id), &why));
-                };
-                snapshot.screenshot(session).ok_or_else(|| {
-                    screenshot_context_refusal(Some(pid), Some(window_id), snapshot.missing_frame())
-                })
-            }
+        let lane = inner.frames.get(&pid).map_or(&[][..], Vec::as_slice);
+        let mut own = lane.iter().filter(|entry| entry.key().0 == session);
+        let frame = match window_id {
+            Some(window_id) => own
+                .find(|entry| entry.window_id == window_id)
+                .map(|entry| entry.frame.clone())
+                .unwrap_or_else(|| {
+                    Err(
+                        if lane
+                            .iter()
+                            .any(|entry| entry.window_id == window_id && entry.frame.is_ok())
+                        {
+                            MissingFrame::OtherSession
+                        } else {
+                            MissingFrame::WindowNeverRead
+                        },
+                    )
+                }),
             None => {
-                let mut contexts = lane.iter().map(|snapshot| snapshot.screenshot(session));
-                contexts
-                    .next()
-                    .flatten()
-                    .filter(|first| {
-                        contexts.all(|context| {
-                            context
-                                .is_some_and(|context| (context.scale - first.scale).abs() < 1e-9)
-                        })
-                    })
-                    .ok_or_else(|| {
-                        let why = match lane.as_slice() {
-                            [] => MissingFrame::WindowNeverRead,
-                            [only] => only.missing_frame().clone(),
-                            _ => MissingFrame::Ambiguous,
-                        };
-                        screenshot_context_refusal(Some(pid), None, &why)
-                    })
+                let mut frames = own.map(|entry| &entry.frame);
+                match (frames.next().cloned(), frames.collect::<Vec<_>>()) {
+                    (None, _) => Err(MissingFrame::WindowNeverRead),
+                    (Some(only), rest) if rest.is_empty() => only,
+                    (Some(Ok(first)), rest)
+                        if rest.iter().all(|other| {
+                            other.as_ref().is_ok_and(|other| {
+                                (other.context.scale - first.context.scale).abs() < 1e-9
+                            })
+                        }) =>
+                    {
+                        Ok(first)
+                    }
+                    _ => Err(MissingFrame::Ambiguous),
+                }
             }
-        }
+        };
+        frame
+            .map(|frame| frame.context)
+            .map_err(|why| screenshot_context_refusal(Some(pid), window_id, &why))
     }
 
     /// The native-image / delivered-image scale for a window-relative pixel
@@ -954,41 +912,27 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         &self,
         pid: i32,
         window_id: Option<u64>,
-        args: &serde_json::Value,
+        call: &crate::call::Call,
     ) -> Result<f64, ToolResult> {
-        if args.get(NATIVE_WINDOW_PIXELS_ARG) == Some(&serde_json::Value::Bool(true)) {
+        if call.pixels == crate::call::Pixels::Native {
             return Ok(1.0);
         }
-        self.screenshot_context(
-            pid,
-            window_id,
-            args.get("_session_id").and_then(serde_json::Value::as_str),
-        )
-        .map(|context| context.scale)
+        self.screenshot_context(pid, window_id, call.session())
+            .map(|context| context.scale)
     }
 
+    /// Drop everything an ended session read, returning how many snapshots
+    /// that retired.
     pub fn retire_session_screenshots(&self, session: &str) -> usize {
         let retired = {
             let mut inner = self.inner.lock().unwrap();
-            let mut retired = Vec::new();
-            let mut retired_ids: Vec<(i32, u32)> = Vec::new();
-            for (pid, lane) in inner.lanes.iter_mut() {
-                let (owned, kept) = std::mem::take(lane)
-                    .into_iter()
-                    .partition(|snapshot| snapshot.session.as_deref() == Some(session));
-                *lane = kept;
-                retired_ids.extend(owned.iter().map(|snapshot| (*pid, snapshot.id)));
-                retired.extend::<Vec<_>>(owned);
-            }
-            inner.lanes.retain(|_, lane| !lane.is_empty());
-            for (pid, id) in retired_ids {
-                inner.remember_retired(pid, [id]);
-            }
-            retired
+            inner.frames.retain(|_, lane| {
+                lane.retain(|entry| entry.key().0 != Some(session));
+                !lane.is_empty()
+            });
+            inner.retire(None, |(owner, _)| owner == Some(session))
         };
-        let count = retired.len();
-        drop(retired);
-        count
+        retired.len()
     }
 
     pub fn window_for_snapshot(&self, pid: i32, snapshot_id: u32) -> Option<u64> {
@@ -1000,30 +944,6 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
             .iter()
             .find(|entry| entry.id == snapshot_id)
             .map(|entry| entry.window_id)
-    }
-
-    /// Whether this runtime has already published any snapshot for the window.
-    pub fn contains_window(&self, pid: i32, window_id: u64) -> bool {
-        self.inner
-            .lock()
-            .unwrap()
-            .lanes
-            .get(&pid)
-            .is_some_and(|lane| lane.iter().any(|entry| entry.window_id == window_id))
-    }
-
-    /// Whether an accessibility/semantic snapshot has been published for the
-    /// window. Screenshot-only previews deliberately do not satisfy this.
-    pub fn contains_semantic_window(&self, pid: i32, window_id: u64) -> bool {
-        self.inner
-            .lock()
-            .unwrap()
-            .lanes
-            .get(&pid)
-            .is_some_and(|lane| {
-                lane.iter()
-                    .any(|entry| entry.window_id == window_id && entry.semantic)
-            })
     }
 
     /// The pid an `element_token` was minted for, found without the caller
@@ -1180,36 +1100,18 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
             .retain(element_index)
             .ok_or_else(|| out_of_range_refusal(snapshot, element_index))?;
         Ok(ResolvedElement::Element {
+            snapshot_id: snapshot.id,
             window_id: snapshot.window_id,
             element_index,
             element,
         })
     }
 
-    /// Drop `session`'s current snapshot of the window, returning its id.
-    /// Other sessions' snapshots of the window stay current.
-    pub fn remove(&self, pid: i32, window_id: u64, session: Option<&str>) -> Option<u32> {
-        let retired = {
-            let mut inner = self.inner.lock().unwrap();
-            let removed = inner.lanes.get_mut(&pid).and_then(|lane| {
-                let position = lane
-                    .iter()
-                    .position(|entry| entry.is_for(session, window_id))?;
-                Some(lane.remove(position))
-            });
-            let id = removed.as_ref().map(|snapshot| snapshot.id);
-            if let Some(id) = id {
-                inner.remember_retired(pid, [id]);
-            }
-            removed
-        };
-        retired.map(|snapshot| snapshot.id)
-    }
-
     pub fn clear(&self) -> usize {
         let retired = {
             let mut inner = self.inner.lock().unwrap();
             let lanes = std::mem::take(&mut inner.lanes);
+            inner.frames.clear();
             inner.reads.clear();
             inner.retired.clear();
             lanes
@@ -1507,28 +1409,6 @@ mod tests {
             .is_err());
     }
 
-    #[test]
-    fn semantic_membership_ignores_capture_only_publication() {
-        let cache = SnapshotStore::new();
-        assert!(!cache.contains_window(9, 99));
-        assert!(!cache.contains_semantic_window(9, 99));
-
-        cache
-            .publish_capture_for_session(9, 99, Payload(vec![]), None, Some(1.0))
-            .unwrap();
-        assert!(cache.contains_window(9, 99));
-        assert!(!cache.contains_semantic_window(9, 99));
-
-        cache.publish(9, 99, Payload(vec![]));
-        assert!(cache.contains_semantic_window(9, 99));
-        assert!(!cache.contains_semantic_window(9, 100));
-        assert!(!cache.contains_semantic_window(10, 99));
-
-        cache.remove(9, 99, None);
-        assert!(!cache.contains_window(9, 99));
-        assert!(!cache.contains_semantic_window(9, 99));
-    }
-
     fn token_refusal(cache: &SnapshotStore<Payload>, pid: i32, token: &str) -> serde_json::Value {
         cache
             .resolve(pid, &serde_json::json!({ "element_token": token }))
@@ -1673,7 +1553,7 @@ mod tests {
     fn a_retired_snapshot_still_attributes_its_token() {
         let cache = SnapshotStore::new();
         let first = cache.publish(7, 42, Payload(vec![1]));
-        cache.remove(7, 42, None);
+        retire(&cache, 7, 42, None);
         let owner = cache.token_owner(&serde_json::json!({ "element_token": token_for(first, 0) }));
         assert_eq!(owner.pid, Some(7));
         assert!(owner.current.is_empty(), "the lane was removed");
@@ -1756,6 +1636,18 @@ mod tests {
         });
     }
 
+    fn retire<S: SnapshotPayload>(
+        cache: &SnapshotStore<S>,
+        pid: i32,
+        window: u64,
+        session: Option<&str>,
+    ) -> Vec<u32> {
+        let frame = FrameUpdate::Omitted { geometry: None };
+        cache
+            .record_read(pid, window, session, Rows::Retire, frame)
+            .invalidated
+    }
+
     fn refusal_code(result: ToolResult) -> String {
         result.structured_content.unwrap()["code"]
             .as_str()
@@ -1803,7 +1695,7 @@ mod tests {
             args.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            args
+            crate::call::Call::parse(&args)
         };
         let refusal = cache
             .screenshot_scale(10, Some(20), &session(serde_json::json!({})))
@@ -1860,81 +1752,113 @@ mod tests {
         );
     }
 
+    const SIZE: Option<WindowGeometry> = geometry(900.0, 680.0, 1.0);
+
+    const fn geometry(width: f64, height: f64, display_scale: f64) -> Option<WindowGeometry> {
+        Some(WindowGeometry {
+            width,
+            height,
+            display_scale,
+        })
+    }
+
+    fn captured(scale: f64, geometry: Option<WindowGeometry>) -> FrameUpdate {
+        FrameUpdate::Captured { scale, geometry }
+    }
+
+    fn rows(len: usize) -> Rows<Payload> {
+        Rows::Replace(Payload((0..len).collect()))
+    }
+
     #[test]
-    fn tree_only_read_keeps_the_screenshot_frame_while_the_window_keeps_its_size() {
+    fn a_tree_read_keeps_the_image_while_the_window_geometry_holds() {
         let cache = SnapshotStore::new();
-        let size = Some((900.0, 680.0));
-        cache.publish_sized_for_session(10, 20, Payload(vec![1]), Some("a"), Some(2.0), size);
-        let image = current_frame(&cache, "a").frame_id;
-        cache.publish_sized_for_session(10, 20, Payload(vec![1, 2]), Some("a"), None, size);
-        assert_eq!(scale(&cache, 20, "a"), Some(2.0), "same size: frame kept");
-        assert_eq!(current_frame(&cache, "a").frame_id, image, "same image");
-        cache.publish_sized_for_session(10, 20, Payload(vec![1]), Some("a"), None, size);
-        assert_eq!(
-            scale(&cache, 20, "a"),
-            Some(2.0),
-            "kept across repeated tree reads"
-        );
-
-        cache.publish_sized_for_session(
-            10,
-            20,
-            Payload(vec![1]),
-            Some("a"),
-            None,
-            Some((901.0, 680.0)),
-        );
-        assert_eq!(scale(&cache, 20, "a"), None, "resized: frame retired");
-
-        cache.publish_sized_for_session(10, 20, Payload(vec![1]), Some("a"), Some(1.0), size);
-        cache.publish_sized_for_session(10, 20, Payload(vec![1]), Some("b"), None, size);
-        assert_eq!(
-            scale(&cache, 20, "a"),
-            Some(1.0),
-            "another session's tree read leaves a's frame"
-        );
+        let tree = |session, geometry| {
+            cache.record_read(
+                10,
+                20,
+                Some(session),
+                rows(1),
+                FrameUpdate::Omitted { geometry },
+            );
+        };
+        let image = |scale| {
+            cache.record_read(10, 20, Some("a"), rows(1), captured(scale, SIZE));
+            current_frame(&cache, "a")
+        };
+        let reason = || {
+            let refused = cache
+                .screenshot_context(10, Some(20), Some("a"))
+                .unwrap_err();
+            refused.structured_content.unwrap()["reason"].clone()
+        };
+        let first = image(2.0);
+        for unchanged in [SIZE, geometry(900.4, 679.6, 1.0), SIZE] {
+            tree("a", unchanged);
+            assert_eq!(
+                current_frame(&cache, "a"),
+                first,
+                "same image and transform"
+            );
+        }
+        for changed in [geometry(901.0, 680.0, 1.0), geometry(900.0, 680.0, 2.0)] {
+            image(2.0);
+            tree("a", changed);
+            assert_eq!(reason(), "window_resized");
+            tree("a", SIZE);
+            assert_eq!(reason(), "no_screenshot", "a retired image never returns");
+        }
+        image(1.0);
+        tree("b", SIZE);
+        assert_eq!(scale(&cache, 20, "a"), Some(1.0));
         assert_eq!(
             scale(&cache, 20, "b"),
             None,
             "never inherits a foreign frame"
         );
+        tree("a", None);
+        assert_eq!(reason(), "no_screenshot", "unknown geometry proves nothing");
+    }
 
-        cache.publish_sized_for_session(10, 20, Payload(vec![1]), Some("a"), Some(1.0), size);
-        cache.publish_sized_for_session(10, 20, Payload(vec![1]), Some("a"), None, None);
-        assert_eq!(scale(&cache, 20, "a"), None, "unknown size: frame retired");
+    #[test]
+    fn the_image_outlives_rows_that_could_not_be_tied_to_the_window() {
+        let cache = SnapshotStore::new();
+        let id = cache
+            .record_read(10, 20, Some("a"), rows(2), captured(2.0, SIZE))
+            .id
+            .unwrap();
+        let geometry = SIZE;
+        let update = cache.record_read(
+            10,
+            20,
+            Some("a"),
+            Rows::Retire,
+            FrameUpdate::Omitted { geometry },
+        );
+        assert_eq!((update.id, update.invalidated), (None, vec![id]));
+        assert_eq!(scale(&cache, 20, "a"), Some(2.0));
+        let token = serde_json::json!({ "element_token": token_for(id, 0) });
+        assert!(cache.resolve(10, &token).is_err());
     }
 
     #[test]
     fn screenshot_only_read_refreshes_the_frame_and_keeps_tokens() {
         let cache = SnapshotStore::new();
-        let first = cache.record_read(
-            10,
-            20,
-            Some("a"),
-            None,
-            SnapshotFrameInput::Captured {
-                scale: 1.0,
-                window_size: None,
-            },
+        let capture = |window, scale| {
+            cache.record_read(10, window, Some("a"), Rows::Keep, captured(scale, None))
+        };
+        let first = capture(20, 1.0);
+        assert!(
+            first.id.is_none() && !first.refreshed,
+            "an image has no rows"
         );
-        assert!(first.id.is_some());
-        assert!(!first.refreshed);
-        assert!(!cache.contains_semantic_window(10, 20));
         assert_eq!(scale(&cache, 20, "a"), Some(1.0));
-        let (id, _) = cache
-            .publish_sized_for_session(10, 20, Payload(vec![5, 6, 7]), Some("a"), None, None)
+        let (id, invalidated) = cache
+            .publish_for_session(10, 20, Payload(vec![5, 6, 7]), Some("a"), None)
             .unwrap();
+        assert!(invalidated.is_empty());
         assert_eq!(scale(&cache, 20, "a"), None);
-        let update = cache.record_read(
-            10,
-            20,
-            Some("a"),
-            None,
-            SnapshotFrameInput::Captured {
-                scale: 2.0,
-                window_size: Some((10.0, 10.0)),
-            },
-        );
+        let update = capture(20, 2.0);
         assert!(update.refreshed && update.invalidated.is_empty());
         assert_eq!(update.id, Some(id));
         assert_eq!(scale(&cache, 20, "a"), Some(2.0));
@@ -1943,284 +1867,58 @@ mod tests {
             cache.resolve(10, &token).unwrap(),
             ResolvedElement::Element { element: 7, .. }
         ));
-
-        // A capture-only snapshot has no rows to keep.
-        let old = cache.record_read(
-            10,
-            21,
-            Some("a"),
-            None,
-            SnapshotFrameInput::Captured {
-                scale: 1.0,
-                window_size: None,
-            },
-        );
-        let new = cache.record_read(
-            10,
-            21,
-            Some("a"),
-            None,
-            SnapshotFrameInput::Captured {
-                scale: 2.0,
-                window_size: None,
-            },
-        );
-        assert!(!new.refreshed);
-        assert_ne!(old.id, new.id);
-        assert_eq!(new.invalidated, [old.id.unwrap()]);
-        assert!(!cache.contains_semantic_window(10, 21));
     }
 
     #[test]
-    fn snapshot_frame_input_distinguishes_failed_resized_and_omitted_reads() {
+    fn a_failed_capture_retires_the_image_and_says_why() {
         let cache = SnapshotStore::new();
-        let size = (900.0, 680.0);
+        let fail = |window, rows, code: &str, timed_out| {
+            let code = code.to_owned();
+            let failed = FrameUpdate::Failed { code, timed_out };
+            cache.record_read(10, window, Some("a"), rows, failed)
+        };
+        let refusal = |window| {
+            let refused = cache.screenshot_context(10, window, Some("a")).unwrap_err();
+            let text = crate::snapshot_test_support::text(&refused);
+            assert!(!text.contains("changed size"), "{text}");
+            (refused.structured_content.unwrap(), text)
+        };
 
-        // (a) Failed on a never-captured window reports capture_failed with error details
-        // and never blames a window resize.
-        cache.record_read(
-            10,
-            30,
-            Some("a"),
-            Some(Payload(vec![1])),
-            SnapshotFrameInput::Failed {
-                code: "px_capture_unavailable".into(),
-                timed_out: true,
-            },
-        );
-        let refused = cache
-            .screenshot_context(10, Some(30), Some("a"))
-            .unwrap_err();
-        let structured = refused.structured_content.clone().unwrap();
-        let text = crate::snapshot_test_support::text(&refused);
-        assert_eq!(structured["code"], "screenshot_context_missing");
-        assert_eq!(structured["effect"], "refused");
-        assert_eq!(structured["reason"], "capture_failed");
-        assert_eq!(structured["capture_error_code"], "px_capture_unavailable");
-        assert_eq!(structured["capture_timed_out"], true);
-        assert!(structured.get("hint").is_none());
-        assert!(!text.contains("changed size"), "{text}");
-        assert!(text.contains("timed out"), "{text}");
-        assert!(text.contains("capture_timeout_ms"), "{text}");
-        assert!(text.contains("screenshot_frame_valid"), "{text}");
+        fail(30, rows(1), "px_capture_unavailable", true);
+        let (data, text) = refusal(Some(30));
+        assert_eq!(data["code"], "screenshot_context_missing");
+        assert_eq!(data["effect"], "refused");
+        assert_eq!(data["reason"], "capture_failed");
+        assert_eq!(data["capture_error_code"], "px_capture_unavailable");
+        assert_eq!(data["capture_timed_out"], true);
+        assert!(data.get("hint").is_none());
+        for part in ["timed out", "capture_timeout_ms", "screenshot_frame_valid"] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert_eq!(refusal(None).0["reason"], "capture_failed");
 
-        // Window-less lookup with one failed snapshot surfaces capture_failed too.
-        let windowless = cache.screenshot_context(10, None, Some("a")).unwrap_err();
-        assert_eq!(
-            windowless.structured_content.unwrap()["reason"],
-            "capture_failed"
-        );
-
-        // Non-timeout failure omits timeout guidance and sets capture_timed_out: false.
-        cache.record_read(
-            10,
-            31,
-            Some("a"),
-            Some(Payload(vec![1])),
-            SnapshotFrameInput::Failed {
-                code: "px_frame_mismatch".into(),
-                timed_out: false,
-            },
-        );
-        let refused = cache
-            .screenshot_context(10, Some(31), Some("a"))
-            .unwrap_err();
-        let structured = refused.structured_content.clone().unwrap();
-        let text = crate::snapshot_test_support::text(&refused);
-        assert_eq!(structured["reason"], "capture_failed");
-        assert_eq!(structured["capture_error_code"], "px_frame_mismatch");
-        assert_eq!(structured["capture_timed_out"], false);
-        assert!(!text.contains("changed size"), "{text}");
+        fail(31, rows(1), "px_frame_mismatch", false);
+        let (data, text) = refusal(Some(31));
+        assert_eq!(data["capture_error_code"], "px_frame_mismatch");
+        assert_eq!(data["capture_timed_out"], false);
         assert!(!text.contains("capture_timeout_ms"), "{text}");
         assert!(text.contains("px_frame_mismatch"), "{text}");
+        assert_eq!(refusal(None).0["reason"], "ambiguous_window");
 
-        // Window-less lookup with multiple snapshots stays ambiguous.
-        let ambiguous = cache.screenshot_context(10, None, Some("a")).unwrap_err();
-        assert_eq!(
-            ambiguous.structured_content.unwrap()["reason"],
-            "ambiguous_window"
-        );
-
-        // (b) Failed on an already-captured window retires the stale frame even at the
-        // same logical size, and leaves other sessions untouched.
-        cache.record_read(
-            10,
-            32,
-            Some("a"),
-            Some(Payload(vec![1])),
-            SnapshotFrameInput::Captured {
-                scale: 2.0,
-                window_size: Some(size),
-            },
-        );
-        cache.record_read(
-            10,
-            32,
-            Some("b"),
-            Some(Payload(vec![1])),
-            SnapshotFrameInput::Captured {
-                scale: 2.0,
-                window_size: Some(size),
-            },
-        );
-        assert_eq!(scale(&cache, 32, "a"), Some(2.0));
-        cache.record_read(
-            10,
-            32,
-            Some("a"),
-            Some(Payload(vec![1, 2])),
-            SnapshotFrameInput::Failed {
-                code: "px_capture_unavailable".into(),
-                timed_out: true,
-            },
-        );
-        let refused = cache
-            .screenshot_context(10, Some(32), Some("a"))
-            .unwrap_err();
-        assert_eq!(
-            refused.structured_content.unwrap()["reason"],
-            "capture_failed"
-        );
-        assert_eq!(
-            scale(&cache, 32, "b"),
-            Some(2.0),
-            "another session's frame stays intact"
-        );
-
-        // Screenshot-only failure retires the prior frame while keeping semantic tokens valid.
-        let captured = cache.record_read(
-            10,
-            33,
-            Some("a"),
-            Some(Payload(vec![42])),
-            SnapshotFrameInput::Captured {
-                scale: 1.0,
-                window_size: Some(size),
-            },
-        );
-        let sid = captured.id.unwrap();
-        let update = cache.record_read(
-            10,
-            33,
-            Some("a"),
-            None,
-            SnapshotFrameInput::Failed {
-                code: "px_capture_unavailable".into(),
-                timed_out: false,
-            },
-        );
+        // A screenshot-only failure leaves the rows and other sessions alone.
+        for session in ["a", "b"] {
+            cache.record_read(10, 32, Some(session), rows(1), captured(2.0, SIZE));
+        }
+        let id = cache
+            .record_read(10, 32, Some("a"), rows(1), captured(2.0, SIZE))
+            .id
+            .unwrap();
+        let update = fail(32, Rows::Keep, "px_capture_unavailable", false);
         assert!(update.id.is_none() && !update.refreshed && update.invalidated.is_empty());
-        assert!(matches!(
-            cache
-                .resolve(
-                    10,
-                    &serde_json::json!({ "element_token": token_for(sid, 0), "_session_id": "a" }),
-                )
-                .unwrap(),
-            ResolvedElement::Element { element: 42, .. }
-        ));
-        let refused = cache
-            .screenshot_context(10, Some(33), Some("a"))
-            .unwrap_err();
-        assert_eq!(
-            refused.structured_content.unwrap()["reason"],
-            "capture_failed"
-        );
-
-        // (c) Omitted at same size keeps frame; different size -> window_resized;
-        // unknown size or no prior frame -> no_screenshot without resize blame.
-        cache.record_read(
-            10,
-            34,
-            Some("a"),
-            Some(Payload(vec![1])),
-            SnapshotFrameInput::Captured {
-                scale: 2.0,
-                window_size: Some(size),
-            },
-        );
-        let prior_frame = cache.screenshot_context(10, Some(34), Some("a")).unwrap();
-        cache.record_read(
-            10,
-            34,
-            Some("a"),
-            Some(Payload(vec![1, 2])),
-            SnapshotFrameInput::Omitted {
-                window_size: Some((900.4, 679.6)),
-            },
-        );
-        assert_eq!(
-            cache
-                .screenshot_context(10, Some(34), Some("a"))
-                .unwrap()
-                .frame_id,
-            prior_frame.frame_id,
-            "same size within 0.5 pt preserves prior frame"
-        );
-
-        cache.record_read(
-            10,
-            34,
-            Some("a"),
-            Some(Payload(vec![1, 2])),
-            SnapshotFrameInput::Omitted {
-                window_size: Some((901.0, 680.0)),
-            },
-        );
-        let resized = cache
-            .screenshot_context(10, Some(34), Some("a"))
-            .unwrap_err();
-        let resized_text = crate::snapshot_test_support::text(&resized);
-        assert_eq!(
-            resized.structured_content.unwrap()["reason"],
-            "window_resized"
-        );
-        assert!(resized_text.contains("changed size"), "{resized_text}");
-
-        // Unknown size after a captured frame retires it as no_screenshot, not window_resized.
-        cache.record_read(
-            10,
-            34,
-            Some("a"),
-            Some(Payload(vec![1])),
-            SnapshotFrameInput::Captured {
-                scale: 2.0,
-                window_size: Some(size),
-            },
-        );
-        cache.record_read(
-            10,
-            34,
-            Some("a"),
-            Some(Payload(vec![1])),
-            SnapshotFrameInput::Omitted { window_size: None },
-        );
-        let unknown = cache
-            .screenshot_context(10, Some(34), Some("a"))
-            .unwrap_err();
-        let unknown_text = crate::snapshot_test_support::text(&unknown);
-        assert_eq!(
-            unknown.structured_content.unwrap()["reason"],
-            "no_screenshot"
-        );
-        assert!(!unknown_text.contains("changed size"), "{unknown_text}");
-
-        // Omitted on a never-captured window reports no_screenshot without resize blame.
-        cache.record_read(
-            10,
-            35,
-            Some("a"),
-            Some(Payload(vec![1])),
-            SnapshotFrameInput::Omitted {
-                window_size: Some(size),
-            },
-        );
-        let never = cache
-            .screenshot_context(10, Some(35), Some("a"))
-            .unwrap_err();
-        let never_text = crate::snapshot_test_support::text(&never);
-        assert_eq!(never.structured_content.unwrap()["reason"], "no_screenshot");
-        assert!(!never_text.contains("changed size"), "{never_text}");
+        assert_eq!(refusal(Some(32)).0["reason"], "capture_failed");
+        assert_eq!(scale(&cache, 32, "b"), Some(2.0));
+        let token = serde_json::json!({ "element_token": token_for(id, 0), "_session_id": "a" });
+        assert!(cache.resolve(10, &token).is_ok());
     }
 
     #[test]
@@ -2270,7 +1968,8 @@ mod tests {
             ResolvedElement::Element {
                 window_id: 20,
                 element_index: 2,
-                element: 102
+                element: 102,
+                ..
             }
         ));
 
@@ -2469,16 +2168,7 @@ mod tests {
         // b's screenshot-only refresh updates b's frame, not a's snapshot.
         assert_eq!(
             cache
-                .record_read(
-                    10,
-                    100,
-                    Some("b"),
-                    None,
-                    SnapshotFrameInput::Captured {
-                        scale: 3.0,
-                        window_size: None,
-                    },
-                )
+                .record_read(10, 100, Some("b"), Rows::Keep, captured(3.0, None))
                 .id,
             Some(theirs)
         );
@@ -2491,7 +2181,7 @@ mod tests {
         }
         // b's unscoped read of the window drops b's snapshot only.
         cache.publish_for_session(10, 100, Payload(vec![4]), Some("b"), None);
-        assert!(cache.remove(10, 100, Some("b")).is_some());
+        assert_eq!(retire(&cache, 10, 100, Some("b")).len(), 1);
         assert!(matches!(
             cache
                 .resolve(10, &as_session(token_for(mine, 0), "a"))
@@ -2581,21 +2271,6 @@ mod tests {
             refused.structured_content.unwrap()["refusal"]["code"],
             "invalid_element_token"
         );
-    }
-
-    #[test]
-    fn window_relative_pixels_require_a_current_snapshot() {
-        let cache = SnapshotStore::<Payload>::new();
-        assert_eq!(scale(&cache, 20, "client-a"), None);
-        cache.publish_for_session(10, 20, Payload(vec![]), Some("client-a"), Some(2.0));
-        cache.remove(10, 20, Some("client-b"));
-        assert_eq!(
-            scale(&cache, 20, "client-a"),
-            Some(2.0),
-            "b removes only b's"
-        );
-        cache.remove(10, 20, Some("client-a"));
-        assert_eq!(scale(&cache, 20, "client-a"), None);
     }
 
     #[test]
@@ -2771,7 +2446,7 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 0);
         cache.publish(1, 1, payload());
         assert_eq!(drops.load(Ordering::SeqCst), 1);
-        cache.remove(1, 1, None);
+        retire(&cache, 1, 1, None);
         assert_eq!(drops.load(Ordering::SeqCst), 2);
         cache.publish(1, 1, payload());
         cache.clear();
@@ -2790,7 +2465,7 @@ mod tests {
             cache.resolve(42, &token).unwrap(),
             ResolvedElement::Element { window_id, element: 20, .. } if window_id == high
         ));
-        cache.remove(42, high, None);
+        retire(&cache, 42, high, None);
         assert!(cache.resolve(42, &token).is_err());
         assert!(matches!(
             cache

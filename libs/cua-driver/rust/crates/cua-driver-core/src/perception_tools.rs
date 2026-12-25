@@ -678,14 +678,16 @@ mod tests {
             service,
             PerceptionClient::unavailable(),
             Arc::new(move |args| {
-                resolve_service.binding_from_args(args).map_err(|error| {
-                    crate::perception_client::error(
-                        VisualParseErrorCode::CaptureGenerationMismatch,
-                        "capture session binding is unavailable",
-                        false,
-                        Some(error.to_string()),
-                    )
-                })
+                resolve_service
+                    .session_binding(args["_session_id"].as_str())
+                    .map_err(|error| {
+                        crate::perception_client::error(
+                            VisualParseErrorCode::CaptureGenerationMismatch,
+                            "capture session binding is unavailable",
+                            false,
+                            Some(error.to_string()),
+                        )
+                    })
             }),
         );
 

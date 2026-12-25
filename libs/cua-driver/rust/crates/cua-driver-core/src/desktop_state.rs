@@ -10,10 +10,10 @@ use crate::tool::DesktopLease;
 pub(crate) use background::acquired;
 use background::Owner;
 pub use background::{
-    desktop, request, BackgroundMachine as DesktopState, Decision, DesktopSnapshot, DesktopUpdate,
-    DesktopWatch, Event, FocusCleanupError, FocusOps, FrameHandle, Mode, OnDialog, OrderWatch,
-    PendingRelease, Release, Repaint, SuppressionFlags, SuppressionLease, UndoWatch, Window,
-    Worker, MAX_BORROW_DURATION, MAX_IDLE_GAP,
+    desktop, request, BackgroundMachine as DesktopState, Bounds, Decision, DesktopSnapshot,
+    DesktopUpdate, DesktopWatch, Event, FocusCleanupError, FocusOps, ForegroundHold, FrameHandle,
+    Mode, OnDialog, OrderWatch, PendingRelease, Ready, Release, Repaint, SuppressionFlags,
+    SuppressionLease, UndoWatch, Window, Worker, MAX_BORROW_DURATION, MAX_IDLE_GAP,
 };
 use std::future::Future;
 use std::sync::{Arc, OnceLock};

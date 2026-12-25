@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use cua_driver_core::protocol::ToolResult;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::impl_::{element_target_rect, overlay_glide_to, pin_overlay_above, resolve_cursor_key};
 
@@ -12,14 +12,14 @@ impl super::backend::Native {
         input: cua_driver_core::os_backend::Input<Self, String>,
     ) -> ToolResult {
         let cua_driver_core::os_backend::Input {
-            args,
+            call,
             action: value,
             pid,
             element: resolved,
-            delivery,
             ..
         } = input;
-        let cursor_key = resolve_cursor_key(&args);
+        let delivery = call.delivery;
+        let cursor_key = resolve_cursor_key(&call);
         let (index, window_id, admitted) = resolved.into_parts(None);
 
         if let (Some(hwnd), Some(_), Some(elem)) = (window_id, index, admitted.as_ref()) {
@@ -195,10 +195,10 @@ impl super::backend::Native {
             ))
             .with_structured(json!({ "path": "ax", "verified": false, "effect": "unverifiable" })),
             Ok(Ok(SetValueRoute::Win32Combo { combo, write })) => {
-                win32_combo_set_value_result(idx, &value, combo, write, &args)
+                win32_combo_set_value_result(idx, &value, combo, write, call.requested_delivery())
             }
             Ok(Ok(SetValueRoute::Win32Edit { edit, write })) => {
-                win32_edit_set_value_result(idx, &value, edit, write, &args)
+                win32_edit_set_value_result(idx, &value, edit, write, call.requested_delivery())
             }
             Ok(Err(e)) => ToolResult::error(e.to_string()),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -229,11 +229,11 @@ fn win32_edit_set_value_result(
     value: &str,
     edit: crate::win32::edit::Edit,
     write: crate::win32::edit::EditWrite,
-    args: &Value,
+    requested: cua_driver_core::action_record::RequestedDelivery,
 ) -> ToolResult {
     use cua_driver_core::action_record::{
         ActionEffect, ActionEvidence, ActionExecutionRecordBuilder, ActionTransport,
-        ActualDelivery, EvidenceKind, RequestedDelivery,
+        ActualDelivery, EvidenceKind,
     };
     let kind = if edit.multiline {
         "multiline edit control"
@@ -263,10 +263,6 @@ fn win32_edit_set_value_result(
     } else {
         format!("✅ Set {kind} [{idx}] (EM_REPLACESEL, EN_CHANGE). Read back '{seen}'.")
     };
-    let requested = match args.get("delivery_mode").and_then(Value::as_str) {
-        Some("foreground") => RequestedDelivery::Foreground,
-        _ => RequestedDelivery::Background,
-    };
     let record = ActionExecutionRecordBuilder::new(
         ActionEffect::Confirmed,
         ActionTransport::WindowsPostMessage,
@@ -290,12 +286,12 @@ fn win32_combo_set_value_result(
     value: &str,
     combo: crate::win32::combo::Combo,
     write: crate::win32::combo::ComboWrite,
-    args: &Value,
+    requested: cua_driver_core::action_record::RequestedDelivery,
 ) -> ToolResult {
     use crate::win32::combo::ComboWrite;
     use cua_driver_core::action_record::{
         ActionEffect, ActionEvidence, ActionExecutionRecordBuilder, ActionTransport,
-        ActualDelivery, EvidenceKind, RequestedDelivery,
+        ActualDelivery, EvidenceKind,
     };
     let kind = if combo.editable {
         "editable combo box"
@@ -345,10 +341,6 @@ fn win32_combo_set_value_result(
             "Sent '{value}' to the {kind} [{idx}] ({how}), but it reads back '{seen}' \
              (selected index {readback_index:?}). Check with get_window_state."
         )
-    };
-    let requested = match args.get("delivery_mode").and_then(Value::as_str) {
-        Some("foreground") => RequestedDelivery::Foreground,
-        _ => RequestedDelivery::Background,
     };
     let effect = if verified {
         ActionEffect::Confirmed

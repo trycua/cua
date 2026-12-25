@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::foreground_error::foreground_input_error;
 use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::protocol::ToolResult;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::impl_::{
     element_target_rect, focus_cached_element_for_foreground, overlay_glide_to, pin_overlay_above,
@@ -13,32 +14,29 @@ use super::impl_::{
 impl super::backend::Native {
     pub(super) async fn deliver_type_text(
         &self,
-        input: cua_driver_core::os_backend::Input<Self, String>,
+        input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Text>,
     ) -> ToolResult {
         let cua_driver_core::os_backend::Input {
-            args,
+            call,
             action,
             desktop,
             pid,
             window_id,
             element: resolved,
             point,
-            delivery,
         } = input;
-        let text = action;
+        let delivery = call.delivery;
+        let cua_driver_core::os_backend::Text { text, delay_ms, .. } = action;
         use crate::input::delivery::EventKind;
-        let cursor_key = resolve_cursor_key(&args);
+        let cursor_key = resolve_cursor_key(&call);
         if desktop {
             let hwnd = match crate::input::mouse::foreground_window() {
                 Ok(hwnd) => hwnd,
                 Err(error) => return ToolResult::error(error.to_string()),
             };
-            position_keyboard_cursor(&self.state, &args, hwnd, None).await;
+            position_keyboard_cursor(&self.state, &call, hwnd, None).await;
             let text_len = text.chars().count();
-            if args.get("element_token").is_none()
-                && args.get("x").is_none()
-                && args.get("y").is_none()
-            {
+            if point.is_none() {
                 if let Some(result) = try_focused_document_route(hwnd, None, &text, text_len).await
                 {
                     return result;
@@ -54,7 +52,7 @@ impl super::backend::Native {
                     "scope": "desktop", "path": "SendInput", "characters": text_len,
                     "effect": "unverifiable"
                 })),
-                Ok(Err(error)) => crate::typing_turn::foreground_input_error(error),
+                Ok(Err(error)) => foreground_input_error(error, hwnd),
                 Err(error) => ToolResult::error(format!("desktop type task failed: {error}")),
             };
         }
@@ -64,14 +62,14 @@ impl super::backend::Native {
             return refusal;
         }
 
-        let delay_ms = cua_driver_core::pacing::delay_from_args(&args);
+        let delay_ms = cua_driver_core::pacing::delay(delay_ms);
         let px_focus = point.is_some();
         let hwnd = match super::impl_::keyboard_target(
             self,
             pid,
             hwnd_opt,
             point,
-            &args,
+            &call,
             delivery.is_foreground(),
         )
         .await
@@ -111,12 +109,10 @@ impl super::backend::Native {
             self.state
                 .cursor_registry
                 .remember_position(&cursor_key, cx as f64, cy as f64);
-        } else if args.get("x").and_then(Value::as_f64).is_none()
-            || args.get("y").and_then(Value::as_f64).is_none()
-        {
+        } else if point.is_none() {
             // Untargeted text still gives a named session visible feedback:
             // its remembered position, or the window centre on the first action.
-            position_keyboard_cursor(&self.state, &args, hwnd, None).await;
+            position_keyboard_cursor(&self.state, &call, hwnd, None).await;
         }
         let text_len = text.chars().count();
 
@@ -165,11 +161,7 @@ impl super::backend::Native {
         // rejected (daemon not at UIAccess integrity), it returns an error
         // rather than a false success.
         if delivery == DeliveryMode::Foreground {
-            if elem_idx.is_none()
-                && args.get("element_token").is_none()
-                && args.get("x").is_none()
-                && args.get("y").is_none()
-            {
+            if elem_idx.is_none() && point.is_none() {
                 if let Some(result) =
                     try_focused_document_route(hwnd, Some(pid), &text, text_len).await
                 {
@@ -239,7 +231,7 @@ impl super::backend::Native {
                     // foreground IS the escalated rung (mirrors macOS PATH_KEY_EVENTS_FG).
                     "effect": "unverifiable",
                 })),
-                Ok(Err(e)) => crate::typing_turn::foreground_input_error(e),
+                Ok(Err(e)) => foreground_input_error(e, hwnd),
                 Err(e)     => ToolResult::error(format!("Task error: {e}")),
             };
         }

@@ -36,17 +36,19 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "windows")]
+use std::time::Duration;
 use std::time::Instant;
 
 use cua_driver_core::agent_cursor::OverlayUnavailableReason;
 use cua_driver_core::cursor_hook::{self, CursorHookEvent};
 
-#[cfg(target_os = "windows")]
-use cursor_overlay::SurfaceFit;
 use cursor_overlay::{
     CursorConfig, CursorKey, CursorViews, KeyedOverlayCommand, MsgOutcome, Overlay, OverlayCommand,
     OverlayMsg, RenderEntry, RenderStateCore, ScreenFrame, SurfaceGeometry, ZOrderEnforcer,
 };
+#[cfg(target_os = "windows")]
+use cursor_overlay::{FrameLog, PinSlot, SurfaceFit};
 
 pub(crate) use cursor_overlay::draws_cursor;
 
@@ -672,7 +674,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
             map.platform = WinScreen::new(virt_x, virt_y, virt_w, virt_h);
             map.platform.queue = Some(rx);
             let applied = map.platform.geometry();
-            SURFACE_FIT.with(|fit| *fit.borrow_mut() = SurfaceFit::new(applied));
+            RENDERER.with_borrow_mut(|renderer| renderer.fit = SurfaceFit::new(applied));
         }
     }
 
@@ -904,7 +906,7 @@ fn cursor_pad_for_scale(scale: f32) -> i32 {
 /// its motion effects (trail, glow, magnet target glow, click ripple), which
 /// `paint_cursor_with_scales` draws into the same surface and which can reach
 /// far past `CURSOR_PAD`. `composite_dirty` keeps this frame's union in
-/// `PREV_DIRTY`, so the next frame clears and re-presents the area an effect
+/// `Renderer::prev_dirty`, so the next frame clears and re-presents the area an effect
 /// covered after it shrinks, moves to a lower-DPI monitor, or ends. `None` when
 /// the cursor paints nothing.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -1025,6 +1027,9 @@ struct WinSurface {
     h: i32,
     virt_x: i32,
     virt_y: i32,
+    /// The first present must push the full surface to establish the layered
+    /// window's backing store.
+    presented: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -1069,6 +1074,7 @@ impl WinSurface {
             h,
             virt_x,
             virt_y,
+            presented: false,
         })
     }
 
@@ -1165,126 +1171,118 @@ fn composite_into_pixmap(
     current
 }
 
+/// What the overlay thread keeps between frames.
+#[cfg(target_os = "windows")]
+struct Renderer {
+    /// The geometry the overlay window was last fitted to.
+    fit: SurfaceFit,
+    /// `None` while the loop is parked at the IDLE cadence (freed to keep idle
+    /// memory flat).
+    surface: Option<WinSurface>,
+    /// Window-local region painted by the previous frame. It survives surface
+    /// teardown, so the first frame after a re-park clears the stale cursor
+    /// pixels the DWM still displays.
+    prev_dirty: Option<DirtyRect>,
+    pin: PinSlot,
+    frames: FrameLog,
+}
+
 #[cfg(target_os = "windows")]
 thread_local! {
-    /// The geometry the overlay window was last fitted to. Overlay-thread
-    /// only; seeded in `run_overlay_thread`.
-    static SURFACE_FIT: std::cell::RefCell<SurfaceFit> =
-        std::cell::RefCell::new(SurfaceFit::new(None));
-    /// Set by `WM_DPICHANGED` / `WM_DISPLAYCHANGE` so the next `WM_TIMER`
-    /// refreshes virtual-screen bounds and per-monitor DPI scales immediately
-    /// instead of waiting for `SURFACE_REFIT_INTERVAL`.
-    static DISPLAY_CONFIG_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The persistent render surface. Overlay-thread only. `None` while the
-    /// loop is parked at the IDLE cadence (freed to keep idle memory flat).
-    static SURFACE: std::cell::RefCell<Option<WinSurface>> =
-        const { std::cell::RefCell::new(None) };
-    /// Window-local region painted by the previous rendered frame. Survives
-    /// surface teardown so the first frame after a re-park correctly clears
-    /// the stale cursor pixels the DWM is still displaying.
-    static PREV_DIRTY: std::cell::Cell<Option<DirtyRect>> =
-        const { std::cell::Cell::new(None) };
-    /// The first `UpdateLayeredWindowIndirect` for each newly-created surface
-    /// must push the full surface to establish the layered-window backing
-    /// store. Surface recreation and idle teardown reset this flag.
-    static FIRST_PRESENT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-    /// The pin target the overlay was last put above, and when that slot was
-    /// last asserted (ms since the epoch).
-    static PINNED: std::cell::Cell<(Option<u64>, u64)> = const { std::cell::Cell::new((None, 0)) };
+    static RENDERER: std::cell::RefCell<Renderer> = std::cell::RefCell::new(Renderer {
+        fit: SurfaceFit::new(None),
+        surface: None,
+        prev_dirty: None,
+        pin: PinSlot::default(),
+        frames: FrameLog::from_env(),
+    });
 }
 
 /// Paint this frame's cursors into the persistent surface and return the
 /// window-local region that must be pushed to the screen (`None` = nothing
 /// painted and nothing stale to erase — skip the present entirely).
 #[cfg(target_os = "windows")]
-fn composite_dirty(map: &RenderMap) -> Option<DirtyRect> {
+fn composite_dirty(renderer: &mut Renderer, map: &RenderMap) -> Option<DirtyRect> {
     let screen = &map.platform;
     let (w, h) = (screen.virt_w.max(1), screen.virt_h.max(1));
-    SURFACE.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.as_ref().map(|s| (s.virt_x, s.virt_y, s.w, s.h))
-            != Some((screen.virt_x, screen.virt_y, w, h))
-        {
-            *slot = unsafe { WinSurface::create(screen.virt_x, screen.virt_y, w, h) };
-            FIRST_PRESENT.with(|first| first.set(true));
-        }
-        let surf = slot.as_mut()?;
-
-        let prev = PREV_DIRTY
-            .with(std::cell::Cell::get)
-            .and_then(|r| r.clamped(w, h));
-        let current = composite_into_pixmap(&mut surf.pixmap, map, prev);
-        PREV_DIRTY.with(|p| p.set(current));
-
-        let upload = DirtyRect::union(prev, current)?;
-        surf.swizzle_rect(upload);
-        Some(upload)
-    })
+    let slot = &mut renderer.surface;
+    if slot.as_ref().map(|s| (s.virt_x, s.virt_y, s.w, s.h))
+        != Some((screen.virt_x, screen.virt_y, w, h))
+    {
+        *slot = unsafe { WinSurface::create(screen.virt_x, screen.virt_y, w, h) };
+    }
+    let surf = slot.as_mut()?;
+    let prev = renderer.prev_dirty.and_then(|r| r.clamped(w, h));
+    let current = composite_into_pixmap(&mut surf.pixmap, map, prev);
+    renderer.prev_dirty = current;
+    let upload = DirtyRect::union(prev, current)?;
+    surf.swizzle_rect(upload);
+    Some(upload)
 }
 
 /// Push `dirty` from the persistent surface to the layered window via
 /// `UpdateLayeredWindowIndirect`. The DWM copies the region into its own
 /// backing store, so the surface itself may be freed afterwards.
 #[cfg(target_os = "windows")]
-unsafe fn present_surface(hwnd: windows::Win32::Foundation::HWND, dirty: DirtyRect) {
+unsafe fn present_surface(
+    hwnd: windows::Win32::Foundation::HWND,
+    surf: &mut WinSurface,
+    dirty: DirtyRect,
+) {
     use windows::Win32::Foundation::{COLORREF, POINT, RECT, SIZE};
     use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC, BLENDFUNCTION, HDC};
     use windows::Win32::UI::WindowsAndMessaging::{
         UpdateLayeredWindowIndirect, ULW_ALPHA, UPDATELAYEREDWINDOWINFO,
     };
 
-    SURFACE.with(|cell| {
-        let slot = cell.borrow();
-        let Some(surf) = slot.as_ref() else { return };
-        let dirty = if FIRST_PRESENT.with(std::cell::Cell::get) {
-            DirtyRect {
-                x0: 0,
-                y0: 0,
-                x1: surf.w,
-                y1: surf.h,
-            }
-        } else {
-            dirty
-        };
-        let hdc_screen = GetDC(None);
-        let pt_dst = POINT {
-            x: surf.virt_x,
-            y: surf.virt_y,
-        };
-        let sz = SIZE {
-            cx: surf.w,
-            cy: surf.h,
-        };
-        let pt_src = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: 0, // AC_SRC_OVER
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: 1, // AC_SRC_ALPHA
-        };
-        let rc_dirty = RECT {
-            left: dirty.x0,
-            top: dirty.y0,
-            right: dirty.x1,
-            bottom: dirty.y1,
-        };
-        let info = UPDATELAYEREDWINDOWINFO {
-            cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
-            hdcDst: hdc_screen,
-            pptDst: &pt_dst,
-            psize: &sz,
-            hdcSrc: HDC(surf.hdc_mem as *mut _),
-            pptSrc: &pt_src,
-            crKey: COLORREF(0),
-            pblend: &blend,
-            dwFlags: ULW_ALPHA,
-            prcDirty: &rc_dirty,
-        };
-        if UpdateLayeredWindowIndirect(hwnd, &info).as_bool() {
-            FIRST_PRESENT.with(|f| f.set(false));
+    let dirty = if !surf.presented {
+        DirtyRect {
+            x0: 0,
+            y0: 0,
+            x1: surf.w,
+            y1: surf.h,
         }
-        ReleaseDC(None, hdc_screen);
-    });
+    } else {
+        dirty
+    };
+    let hdc_screen = GetDC(None);
+    let pt_dst = POINT {
+        x: surf.virt_x,
+        y: surf.virt_y,
+    };
+    let sz = SIZE {
+        cx: surf.w,
+        cy: surf.h,
+    };
+    let pt_src = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: 0, // AC_SRC_OVER
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: 1, // AC_SRC_ALPHA
+    };
+    let rc_dirty = RECT {
+        left: dirty.x0,
+        top: dirty.y0,
+        right: dirty.x1,
+        bottom: dirty.y1,
+    };
+    let info = UPDATELAYEREDWINDOWINFO {
+        cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+        hdcDst: hdc_screen,
+        pptDst: &pt_dst,
+        psize: &sz,
+        hdcSrc: HDC(surf.hdc_mem as *mut _),
+        pptSrc: &pt_src,
+        crKey: COLORREF(0),
+        pblend: &blend,
+        dwFlags: ULW_ALPHA,
+        prcDirty: &rc_dirty,
+    };
+    if UpdateLayeredWindowIndirect(hwnd, &info).as_bool() {
+        surf.presented = true;
+    }
+    ReleaseDC(None, hdc_screen);
 }
 
 // ── Idle render gate (issue #1808) ────────────────────────────────────────
@@ -1431,48 +1429,10 @@ unsafe extern "system" fn wnd_proc(
 
     match msg {
         WM_TIMER => {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-
-            // ── Optional overlay-FPS probe ───────────────────────────────────
-            // Set CUA_DRIVER_RS_OVERLAY_FPS_FILE=<path> to append a measured
-            // render-FPS line ~once/sec. Diagnostic only; when the env var is
-            // unset this is a single OnceLock read + branch (no behaviour change).
-            {
-                use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-                static FPS_PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-                static FPS_FRAMES: AtomicU64 = AtomicU64::new(0);
-                static FPS_LAST: AtomicU64 = AtomicU64::new(0);
-                if let Some(path) =
-                    FPS_PATH.get_or_init(|| std::env::var("CUA_DRIVER_RS_OVERLAY_FPS_FILE").ok())
-                {
-                    let n = FPS_FRAMES.fetch_add(1, Relaxed) + 1;
-                    let last = FPS_LAST.load(Relaxed);
-                    if last == 0 {
-                        FPS_LAST.store(now_ms, Relaxed);
-                    } else if now_ms.wrapping_sub(last) >= 1000 {
-                        let secs = (now_ms - last) as f64 / 1000.0;
-                        let fps = n as f64 / secs.max(1e-3);
-                        let cursors = OVERLAY.read(|map| map.cursors.len()).unwrap_or(0);
-                        if let Ok(mut f) = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(path)
-                        {
-                            use std::io::Write;
-                            let _ = writeln!(
-                                f,
-                                "overlay fps={fps:.1} avg_dt_ms={:.1} cursors={cursors}",
-                                secs * 1000.0 / n as f64
-                            );
-                        }
-                        FPS_FRAMES.store(0, Relaxed);
-                        FPS_LAST.store(now_ms, Relaxed);
-                    }
-                }
-            }
+            RENDERER.with_borrow_mut(|renderer| {
+                let cursors = || OVERLAY.read(|map| map.cursors.len()).unwrap_or(0);
+                renderer.frames.frame(Instant::now(), cursors);
+            });
 
             // ── Drain commands, tick all cursors, maybe composite one pixmap ─
             // Measure real dt from last tick — Windows timer resolution defaults
@@ -1522,23 +1482,19 @@ unsafe extern "system" fn wnd_proc(
                     // single virtual-screen HWND only receives `WM_DPICHANGED`
                     // for its primary monitor, so polling `monitors` alongside
                     // `SurfaceFit` also catches secondary-monitor DPI changes).
-                    let display_dirty = DISPLAY_CONFIG_DIRTY.with(|dirty| dirty.replace(false));
-                    let (refit, dpi_changed) = SURFACE_FIT.with(|fit| {
-                        let mut fit = fit.borrow_mut();
-                        if !display_dirty && !fit.due(now) {
+                    let displays_changed = OVERLAY.refit.take();
+                    let (refit, dpi_changed) = RENDERER.with_borrow_mut(|renderer| {
+                        if !displays_changed && !renderer.fit.due(now) {
                             return (false, false);
                         }
-                        let refit = match fit.observe(now, virtual_screen_geometry()) {
-                            Some(geometry) => {
-                                map.platform.refit(geometry);
-                                true
-                            }
-                            None => false,
-                        };
+                        let refit = renderer.fit.observe(now, virtual_screen_geometry());
+                        if let Some(geometry) = refit {
+                            map.platform.refit(geometry);
+                        }
                         let fallback_scale = window_dpi_scale(Some(hwnd));
                         let monitors = enumerate_monitor_dpis(fallback_scale);
                         let dpi_changed = map.platform.update_monitors(monitors, fallback_scale);
-                        (refit, dpi_changed)
+                        (refit.is_some(), dpi_changed)
                     });
 
                     for (k, rs) in map.cursors.iter_mut() {
@@ -1639,7 +1595,7 @@ unsafe extern "system" fn wnd_proc(
                         // each cursor's artwork and badge by its owning
                         // monitor's effective DPI while keeping coordinates in
                         // 1:1 physical virtual-screen pixels.
-                        let upload = composite_dirty(map);
+                        let upload = RENDERER.with_borrow_mut(|r| composite_dirty(r, map));
 
                         (upload, pinned, needs_tick, needs_hover_poll)
                     }
@@ -1649,7 +1605,11 @@ unsafe extern "system" fn wnd_proc(
             };
 
             if let Some(dirty) = upload {
-                unsafe { present_surface(hwnd, dirty) };
+                RENDERER.with_borrow_mut(|renderer| {
+                    if let Some(surface) = &mut renderer.surface {
+                        unsafe { present_surface(hwnd, surface, dirty) };
+                    }
+                });
             }
 
             // Z-order maintenance, delegated to the cross-platform
@@ -1670,12 +1630,14 @@ unsafe extern "system" fn wnd_proc(
             let enforcer = WinZOrderEnforcer {
                 hwnd_isize: hwnd.0 as isize,
             };
-            let (last_pin, last_asserted) = PINNED.get();
-            let due = now_ms.wrapping_sub(last_asserted) >= 80;
-            if pinned_wid != last_pin
-                || (due && (upload.is_some() || !enforcer.is_settled(pinned_wid)))
-            {
-                PINNED.set((pinned_wid, now_ms));
+            let period = Duration::from_millis(80);
+            let repin = RENDERER.with_borrow_mut(|renderer| {
+                let may_have_left = || upload.is_some() || !enforcer.is_settled(pinned_wid);
+                renderer
+                    .pin
+                    .due(pinned_wid, Instant::now(), period, false, may_have_left)
+            });
+            if repin {
                 enforcer.reassert(pinned_wid);
             }
 
@@ -1704,27 +1666,22 @@ unsafe extern "system" fn wnd_proc(
                 if desired_ms == TIMER_MS_IDLE {
                     // Parked: free the render surface (pixmap + DIB, tens of
                     // MB on a large desktop). The DWM keeps its own copy of
-                    // the layered window's contents, and PREV_DIRTY survives
-                    // so the next rendered frame clears any stale cursor
-                    // pixels before presenting.
-                    SURFACE.with(|cell| {
-                        cell.borrow_mut().take();
-                    });
-                    FIRST_PRESENT.with(|first| first.set(true));
+                    // the layered window's contents.
+                    RENDERER.with_borrow_mut(|renderer| renderer.surface = None);
                 }
             }
 
             LRESULT(0)
         }
         WM_DPICHANGED => {
-            DISPLAY_CONFIG_DIRTY.with(|dirty| dirty.set(true));
+            OVERLAY.refit.raise();
             wake_overlay();
             // Keep the overlay spanning the full physical virtual screen; do
             // not adopt the single-monitor suggested rect in `lparam`.
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
-            DISPLAY_CONFIG_DIRTY.with(|dirty| dirty.set(true));
+            OVERLAY.refit.raise();
             wake_overlay();
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }

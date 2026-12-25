@@ -56,7 +56,7 @@ impl Tool for Probe {
             ToolResult::text("hover done").with_action_record(
                 crate::action_record::ActionExecutionRecord::cursor_move(
                     crate::action_record::ActionTransport::AgentCursorOverlay,
-                    &args,
+                    &crate::call::Call::parse(&args),
                 ),
             )
         } else {

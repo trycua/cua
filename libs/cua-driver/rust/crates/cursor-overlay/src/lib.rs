@@ -36,7 +36,9 @@ pub mod z_order;
 pub use badge_glyphs::{BadgeChip, BadgeGlyph};
 pub use badge_mode::BadgeMode;
 pub use cursor_options::{CursorOptions, RotateMode};
-pub use host::{controllable, draws_cursor, install_event_sink, CursorViews, Overlay};
+pub use host::{
+    controllable, draws_cursor, install_event_sink, CursorViews, FrameLog, Overlay, Request,
+};
 pub use motion::{
     MotionConfig, MotionEffects, MotionStyle, MotionTiming, ResolvedEffects, Spring,
     DEFAULT_FIXED_MS,
@@ -71,7 +73,7 @@ pub use theme_artifact::{
 };
 #[cfg(feature = "theme-authoring")]
 pub use theme_artifact::{encode_theme, install_artifact, uninstall_theme};
-pub use z_order::ZOrderEnforcer;
+pub use z_order::{PinSlot, ZOrderEnforcer};
 
 /// Configuration assembled from CLI arguments and passed to every
 /// platform backend when it initialises the overlay window.
@@ -434,16 +436,6 @@ pub enum OverlayCommand {
 // requested coordinate at every heading and backing scale.
 pub use cua_cursor_motion::{anchor_for_pointer, pointer_for_anchor, POINTER_ANCHOR_OFFSET};
 
-/// Cursor key for a named session's keyboard and text feedback: the explicit
-/// `session` label, else the trusted lifecycle `_session_id`. Anonymous calls
-/// return `None` and keep their existing behavior.
-pub fn named_session_cursor_key(args: &serde_json::Value) -> Option<String> {
-    if !cua_driver_core::desktop_state::Dispatch::draw_cursor() {
-        return None;
-    }
-    cua_driver_core::agent_cursor::cursor_session(args).map(str::to_owned)
-}
-
 /// Where a keyboard or text action places its session cursor: the explicit
 /// element or pixel target, else the cursor's remembered position, else the
 /// target window's centre, else the current pointer. Non-finite points are
@@ -521,24 +513,6 @@ mod pointer_tracking_tests {
         assert!(sibling.get());
         drop(sibling_guard);
         assert!(!sibling.get());
-    }
-
-    #[test]
-    fn named_sessions_opt_into_keyboard_cursor_positioning() {
-        use serde_json::json;
-        assert_eq!(
-            named_session_cursor_key(&json!({"session": "editing-run"})).as_deref(),
-            Some("editing-run")
-        );
-        assert_eq!(
-            named_session_cursor_key(&json!({"_session_id": "implicit"})).as_deref(),
-            Some("implicit")
-        );
-        assert_eq!(
-            named_session_cursor_key(&json!({"cursor_id": "legacy"})),
-            None
-        );
-        assert_eq!(named_session_cursor_key(&json!({"session": ""})), None);
     }
 
     #[test]

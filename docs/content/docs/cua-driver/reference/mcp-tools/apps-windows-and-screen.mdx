@@ -475,7 +475,7 @@ Cross-check the image. Click in delivered screenshot pixels (centre of screensho
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="get_window_state--display_only"></span>`display_only` | `boolean` |  | Default false. With include_accessibility_tree:false, returns pixels for display without registering an action capture or replacing the agent snapshot. The image cannot ground input actions. |
-| <span id="get_window_state--full_output"></span>`full_output` | `boolean` |  | Both trees, all metadata and platform walk limits unless overridden. Incompatible with since. Default false. |
+| <span id="get_window_state--full_output"></span>`full_output` | `boolean` |  | Both trees, all metadata, uncut text and platform walk limits unless overridden. Incompatible with since. Default false. |
 | <span id="get_window_state--include_accessibility_tree"></span>`include_accessibility_tree` | `boolean` |  | Default true. False returns only the screenshot and window metadata, preserving existing tokens. At least one of tree or screenshot is required. |
 | <span id="get_window_state--max_image_dimension"></span>`max_image_dimension` | `integer` |  | Override the screenshot long-edge limit in pixels. 0 gives native resolution. Minimum: 0. |
 | <span id="get_window_state--query"></span>`query` | `string` |  | Case-insensitive substring (a\|b for either). Returns matching rows and ancestors with original indices. Compare returned_element_count and total_element_count. |

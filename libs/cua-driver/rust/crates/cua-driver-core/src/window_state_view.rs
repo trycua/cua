@@ -34,6 +34,13 @@ use std::time::{Duration, Instant};
 /// renders 40-100K characters for an ordinary window.
 pub const DEFAULT_MAX_ELEMENTS: usize = 250;
 
+/// Characters of one static text that a Markdown row shows without
+/// `full_output`. A single long description could otherwise crowd the controls
+/// out of the caller's context (#10314).
+const STATIC_TEXT_CHARS: usize = 500;
+/// Text a user reads but cannot edit, on macOS, Windows and Linux.
+const STATIC_TEXT_ROLES: [&str; 5] = ["AXStaticText", "Text", "label", "static", "paragraph"];
+
 /// Snapshots remembered per (pid, window) for `since`.
 const STORE_PER_WINDOW: usize = 8;
 /// Snapshots remembered across all windows.
@@ -96,7 +103,7 @@ pub fn schema_properties() -> Value {
         },
         "full_output": {
             "type": "boolean",
-            "description": "Both trees, all metadata and platform walk limits unless overridden. Incompatible with since. Default false."
+            "description": "Both trees, all metadata, uncut text and platform walk limits unless overridden. Incompatible with since. Default false."
         },
         "display_only": {
             "type": "boolean",
@@ -382,6 +389,9 @@ pub fn apply(
         .get("snapshot_id")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    // Read before the rows are dropped. Diffs and revisions keep comparing
+    // whole texts, so a change past the cut still shows as a changed row.
+    let long_texts = long_static_texts(structured);
 
     // `since:"latest"` names this window's most recent read of the same view.
     let since_resolved = opts.since.as_deref().map(|since| {
@@ -505,8 +515,84 @@ pub fn apply(
         }
     }
 
-    rewrite_tree_block(content, &md, &header_extra, &body);
+    let shown = cut_static_texts(&body, &long_texts);
+    if shown != body {
+        header_extra.push_str(&format!(
+            "\ntexts over {STATIC_TEXT_CHARS} characters are cut; full_output:true returns them whole."
+        ));
+        for key in ["tree_markdown", "tree_diff"] {
+            if let Some(Value::String(text)) = structured.get_mut(key) {
+                *text = cut_static_texts(text, &long_texts);
+            }
+        }
+    }
+    rewrite_tree_block(content, &md, &header_extra, &shown);
     drop_walk_diagnostics(opts, structured);
+}
+
+/// The long static texts of a read, longest first, each with what a Markdown
+/// row shows instead.
+fn long_static_texts(structured: &Value) -> Vec<(String, String)> {
+    let mut texts = std::collections::BTreeMap::new();
+    let rows = ["elements", "observations"]
+        .into_iter()
+        .filter_map(|key| structured.get(key)?.as_array())
+        .flatten()
+        .filter(|row| {
+            let role = row.get("role").and_then(Value::as_str);
+            role.is_some_and(|role| STATIC_TEXT_ROLES.contains(&role))
+        });
+    for row in rows {
+        for key in ["label", "value", "title", "description"] {
+            let Some(text) = row.get(key).and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some((end, _)) = text.char_indices().nth(STATIC_TEXT_CHARS) {
+                let rest = text[end..].chars().count();
+                texts.insert(text, format!("{}… (+{rest} characters)", &text[..end]));
+            }
+        }
+    }
+    let mut texts: Vec<_> = texts
+        .into_iter()
+        .map(|(text, cut)| (text.to_owned(), cut))
+        .collect();
+    texts.sort_by_key(|(text, _)| std::cmp::Reverse(text.len()));
+    texts
+}
+
+/// Cut `long_texts` in the static text rows of `shown`. An editable field that
+/// holds the same text keeps it.
+fn cut_static_texts(shown: &str, long_texts: &[(String, String)]) -> String {
+    let mut shown = shown.to_owned();
+    for (text, cut) in long_texts {
+        let mut out = String::with_capacity(shown.len());
+        let mut rest = 0;
+        for (at, _) in shown.match_indices(text.as_str()) {
+            let line = shown[..at].rfind('\n').map_or(0, |newline| newline + 1);
+            if is_static_text_row(&shown[line..at]) {
+                out.push_str(&shown[rest..at]);
+                out.push_str(cut);
+                rest = at + text.len();
+            }
+        }
+        out.push_str(&shown[rest..]);
+        shown = out;
+    }
+    shown
+}
+
+/// Whether `line` starts a tree or diff row of a static text role.
+fn is_static_text_row(line: &str) -> bool {
+    let row = line.trim_start().trim_start_matches(['-', '+', '~']);
+    let mut words = row.split_whitespace().skip_while(|word| {
+        word.strip_prefix('[')
+            .and_then(|word| word.strip_suffix(']'))
+            .is_some_and(|index| index.parse::<u64>().is_ok())
+    });
+    words
+        .next()
+        .is_some_and(|role| STATIC_TEXT_ROLES.contains(&role))
 }
 
 /// A `query` that matched no row would otherwise return a bare header over an
@@ -1896,7 +1982,8 @@ mod tests {
                 ResolvedElement::Element {
                     window_id: 7,
                     element_index: 1,
-                    element: 1
+                    element: 1,
+                    ..
                 }
             ));
             let wrong_window = json!({"element_token": format!("{handle}:1"), "window_id": 8});
@@ -1984,6 +2071,52 @@ mod tests {
             json!([{"role": "AXStaticText", "depth": 1, "value": "6"}])
         );
         assert!(!text_of(&content).contains("AXButton"));
+    }
+
+    /// #10314: one marketplace description filled a whole filtered read.
+    #[test]
+    fn a_long_static_text_is_cut_in_the_markdown_unless_full_output_is_asked_for() {
+        let long = format!("Über\n- {} end", "long ".repeat(400));
+        let md = |text: &str| {
+            format!(
+                "- AXWindow \"Store\"\n  - AXStaticText = \"{text}\"\n  \
+                 - [1] AXTextArea = \"{text}\"\n  - [2] AXButton \"Install\"\n"
+            )
+        };
+        let read = |args, sid: &str, text: &str| {
+            let (mut content, mut s) = payload(sid, &md(text));
+            s["elements"] = json!([{"element_index": 1, "role": "AXTextArea", "value": "draft"}]);
+            s["observations"] = json!([{"role": "AXStaticText", "depth": 1, "value": text}]);
+            apply(&opts(args), &ctx(7044), &mut content, &mut s);
+            (text_of(&content), s)
+        };
+        let whole = |shown: &str| shown.matches(&long).count();
+        let (text, s) = read(json!({"full_output": true}), "s00000441", &long);
+        assert_eq!(whole(&text), 2);
+        assert_eq!(whole(s["tree_markdown"].as_str().unwrap()), 2);
+
+        let rest = long.chars().count() - STATIC_TEXT_CHARS;
+        let (text, s) = read(json!({}), "s00000442", &long);
+        for shown in [text.as_str(), s["tree_markdown"].as_str().unwrap()] {
+            assert!(
+                shown.contains(&format!("… (+{rest} characters)\"\n")),
+                "{shown}"
+            );
+            assert!(shown.contains("[2] AXButton \"Install\""));
+            // The editable field keeps the same text whole.
+            assert_eq!(whole(shown), 1);
+            assert!(shown.contains(&format!("AXTextArea = \"{long}\"")));
+        }
+        assert!(text.contains("full_output:true returns them whole"));
+
+        // The structured rows keep the text for programs that read them.
+        let (_, s) = read(json!({"tree_format": "elements"}), "s00000443", &long);
+        assert_eq!(s["observations"][0]["value"], long.as_str());
+
+        // A change past the cut is still a change.
+        let grown = format!("{long} more");
+        let (_, s) = read(json!({"since": "s00000442"}), "s00000444", &grown);
+        assert_ne!(s["since_status"], "no_change");
     }
 
     #[test]

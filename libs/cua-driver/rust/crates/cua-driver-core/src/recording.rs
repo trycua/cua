@@ -441,6 +441,7 @@ pub fn recorded_element<S: crate::snapshot_store::SnapshotPayload>(
         window_id,
         element_index,
         element,
+        ..
     } = store.resolve(pid, args).ok()?
     else {
         return None;

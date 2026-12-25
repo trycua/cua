@@ -184,7 +184,7 @@ impl DriverService for DriverServiceImpl {
         &self,
         _request: Request<ListToolsRequest>,
     ) -> Result<Response<ListToolsResponse>, Status> {
-        let list = self.tools()?.tools_list();
+        let list = self.tools()?.tools_list().await;
         Ok(Response::new(ListToolsResponse {
             tools: tool_infos(&list),
             contract_version: list
@@ -205,7 +205,7 @@ impl DriverService for DriverServiceImpl {
         let principal = caller(&request).principal;
         let body = request.into_inner();
         let tools = self.tools()?.clone();
-        let list = tools.tools_list();
+        let list = tools.admission_inventory();
         let known = list
             .get("tools")
             .and_then(Value::as_array)

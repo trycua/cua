@@ -261,8 +261,12 @@ struct RecordingProvider {
 
 #[async_trait::async_trait]
 impl ToolProvider for RecordingProvider {
-    fn tools_list(&self) -> Value {
-        serde_json::json!({"tools": []})
+    async fn tools_list(&self) -> Value {
+        self.admission_inventory().into_owned()
+    }
+
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, Value> {
+        std::borrow::Cow::Owned(serde_json::json!({"tools": []}))
     }
 
     async fn invoke_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {

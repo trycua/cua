@@ -238,7 +238,7 @@ fn skill_request(req: &Request) -> bool {
 /// Every request except a tool call. Resource reads see the last published
 /// preview or the compiled-in skill pack and have no access to the actor or
 /// its SDK, so they are served even while a call runs.
-fn answer(
+async fn answer(
     req: &Request,
     id: Value,
     viewer: &mut preview::Viewer,
@@ -248,18 +248,19 @@ fn answer(
     era: mcp_wire::ProtocolEra,
 ) -> Response {
     if let Some(d) = desktop.filter(|d| d.registry.is_some()) {
-        return mcp_wire::handle_metadata_request(req, id.clone()).unwrap_or_else(|| {
-            match req.method.as_str() {
-                "tools/list" => Response::ok(id, d.direct.sdk.tools_list()),
-                "initialize" if era == mcp_wire::ProtocolEra::Legacy => {
-                    Response::ok(id, initialize_result())
-                }
-                "tools/call" if busy => {
-                    Response::error(id, -32000, "A call is in progress. No actions queued.")
-                }
-                method => Response::method_not_found(id, method),
+        if let Some(reply) = mcp_wire::handle_metadata_request(req, id.clone()) {
+            return reply;
+        }
+        return match req.method.as_str() {
+            "tools/list" => Response::ok(id, d.direct.sdk.tools_list().await),
+            "initialize" if era == mcp_wire::ProtocolEra::Legacy => {
+                Response::ok(id, initialize_result())
             }
-        });
+            "tools/call" if busy => {
+                Response::error(id, -32000, "A call is in progress. No actions queued.")
+            }
+            method => Response::method_not_found(id, method),
+        };
     }
     let browser = desktop.and_then(|d| d.browser.as_ref());
     let desktop = desktop.is_some();
@@ -306,6 +307,25 @@ fn answer(
         }
         method => Response::method_not_found(id, method),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_metadata(
+    out: &Output,
+    req: &Request,
+    id: Value,
+    viewer: &mut preview::Viewer,
+    tools: &Value,
+    desktop: Option<&Desktop>,
+    busy: bool,
+    era: mcp_wire::ProtocolEra,
+) -> Result<()> {
+    let streaming = viewer.streaming();
+    let reply = answer(req, id, viewer, tools, desktop, busy, era).await;
+    if streaming && !viewer.streaming() {
+        out.clear_preview();
+    }
+    out.send(mcp_wire::finish_response(era, &req.method, reply))
 }
 
 fn read_stdin() -> mpsc::Receiver<Message> {
@@ -446,14 +466,6 @@ async fn requests(
     let mut observed =
         desktop.is_none() || registry.is_some_and(|d| matches!(d.registry, Some(Registry::Cli)));
     let mut guard = cua_driver_core::desktop_state::desktop().subscribe();
-    let metadata = |req: &Request, id, viewer: &mut preview::Viewer, busy, era| {
-        let streaming = viewer.streaming();
-        let reply = answer(req, id, viewer, &tools, desktop, busy, era);
-        if streaming && !viewer.streaming() {
-            out.clear_preview();
-        }
-        out.send(mcp_wire::finish_response(era, &req.method, reply))
-    };
     let mut warned = None;
     loop {
         let check = viewer.streaming() && live.ready().is_some_and(|(v, _)| Some(v.id) != warned);
@@ -522,7 +534,7 @@ async fn requests(
                     observed = true;
                 }
             }
-            metadata(&req, id, &mut viewer, false, era)?;
+            send_metadata(out, &req, id, &mut viewer, &tools, desktop, false, era).await?;
             continue;
         }
         // An interrupted worker can still be unwinding a native call.
@@ -625,7 +637,17 @@ async fn requests(
                             Dispatch::Cancel => break Err(None),
                             Dispatch::Stop(stop) => break Err(Some(stop)),
                             Dispatch::Request(other) => {
-                                metadata(&other.request, other.id, &mut viewer, true, other.era)?;
+                                send_metadata(
+                                    out,
+                                    &other.request,
+                                    other.id,
+                                    &mut viewer,
+                                    &tools,
+                                    desktop,
+                                    true,
+                                    other.era,
+                                )
+                                .await?;
                             }
                             Dispatch::Ignore => {}
                         }

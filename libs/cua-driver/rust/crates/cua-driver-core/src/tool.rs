@@ -1132,7 +1132,7 @@ pub trait Tool: Send + Sync {
     /// takes effect on the next list without a restart, so the note only
     /// saves an agent from spending turns on calls that cannot work. The
     /// default is no note.
-    fn list_description_note(&self) -> Option<String> {
+    async fn list_description_note(&self) -> Option<String> {
         None
     }
 
@@ -1806,7 +1806,11 @@ impl ToolRegistry {
     }
 
     pub fn tools_list(&self) -> Value {
-        self.tools_list_with_notes(false)
+        let list: Vec<Value> = self
+            .listable_tools()
+            .map(|tool| tool.def().to_list_entry())
+            .collect();
+        Self::tools_list_envelope(list)
     }
 
     /// The list a connected client receives: `tools_list` plus each tool's
@@ -1814,28 +1818,28 @@ impl ToolRegistry {
     /// and generated documentation use `tools_list`, so what they publish does
     /// not depend on what happens to be installed on the machine that built
     /// them.
-    pub fn tools_list_live(&self) -> Value {
-        self.tools_list_with_notes(true)
+    pub async fn tools_list_live(&self) -> Value {
+        let mut list = Vec::with_capacity(self.order.len());
+        for tool in self.listable_tools() {
+            let mut entry = tool.def().to_list_entry();
+            if let Some(note) = tool.list_description_note().await {
+                if let Some(description) = entry["description"].as_str() {
+                    entry["description"] = Value::String(format!("{note} {description}"));
+                }
+            }
+            list.push(entry);
+        }
+        Self::tools_list_envelope(list)
     }
 
-    fn tools_list_with_notes(&self, live: bool) -> Value {
-        let list: Vec<Value> = self
-            .order
+    fn listable_tools(&self) -> impl Iterator<Item = &dyn Tool> {
+        self.order
             .iter()
             .filter(|name| crate::policy::is_tool_listable(name))
-            .filter_map(|name| self.tools.get(name))
-            .map(|tool| {
-                let mut entry = tool.def().to_list_entry();
-                if live {
-                    if let Some(note) = tool.list_description_note() {
-                        if let Some(description) = entry["description"].as_str() {
-                            entry["description"] = Value::String(format!("{note} {description}"));
-                        }
-                    }
-                }
-                entry
-            })
-            .collect();
+            .filter_map(|name| self.tools.get(name).map(Box::as_ref))
+    }
+
+    fn tools_list_envelope(list: Vec<Value>) -> Value {
         // `capability_version` is the contract version for the
         // capability tokens claimed by each tool entry. Bumped on
         // BREAKING vocabulary changes only; additive changes (new

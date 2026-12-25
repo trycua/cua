@@ -76,11 +76,11 @@ impl Tool for ParseVisualRegionsTool {
         &self.def
     }
 
-    fn list_description_note(&self) -> Option<String> {
-        // `current_blocking` re-verifies only when the install fingerprint
-        // changed, so listing stays cheap and an install shows up on the next
-        // list without a restart.
-        (!self.client.current_blocking().is_available()).then(|| NOT_INSTALLED_LIST_NOTE.to_owned())
+    async fn list_description_note(&self) -> Option<String> {
+        // `current` re-verifies off the async executor only when the install
+        // fingerprint changed, so listing stays cheap and an install shows up
+        // on the next list without a restart.
+        (!self.client.current().await.is_available()).then(|| NOT_INSTALLED_LIST_NOTE.to_owned())
     }
 
     async fn protected_resource_scope(
@@ -794,19 +794,23 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tools_list_says_so_while_the_extension_is_missing_and_stops_when_it_is_installed() {
+    #[tokio::test]
+    async fn tools_list_says_so_while_the_extension_is_missing_and_stops_when_it_is_installed() {
         let service = Arc::new(CaptureService::default());
         let binding = service.current_binding("session-a").unwrap();
         let resolve: CaptureBindingResolver = Arc::new(move |_| Ok(binding.clone()));
         let description = |client: PerceptionClient| {
-            let tool = ParseVisualRegionsTool::new(service.clone(), client, resolve.clone());
-            let mut registry = ToolRegistry::new();
-            registry.register(Box::new(tool));
-            registry.tools_list_live()["tools"][0]["description"]
-                .as_str()
-                .unwrap()
-                .to_owned()
+            let service = service.clone();
+            let resolve = resolve.clone();
+            async move {
+                let tool = ParseVisualRegionsTool::new(service, client, resolve);
+                let mut registry = ToolRegistry::new();
+                registry.register(Box::new(tool));
+                registry.tools_list_live().await["tools"][0]["description"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            }
         };
         {
             let tool = ParseVisualRegionsTool::new(
@@ -825,7 +829,7 @@ mod tests {
                 "inspection and generated docs must not depend on what is installed"
             );
         }
-        let missing = description(PerceptionClient::unavailable());
+        let missing = description(PerceptionClient::unavailable()).await;
         assert!(
             missing.starts_with("Not available now: the optional cua-perception extension"),
             "{missing}"
@@ -835,7 +839,7 @@ mod tests {
                 "/definitely/not/a/perception-worker",
             ))
             .unwrap();
-        let present = description(installed);
+        let present = description(installed).await;
         assert!(!present.contains("Not available now"), "{present}");
         assert!(
             missing.ends_with(&present),
@@ -913,8 +917,8 @@ mod tests {
         assert_eq!(resolver.resolutions.load(Ordering::SeqCst), 3);
     }
 
-    #[test]
-    fn static_listing_and_admission_skip_live_resolver() {
+    #[tokio::test]
+    async fn static_listing_and_admission_skip_live_resolver() {
         use crate::server::ToolProvider as _;
 
         let service = Arc::new(CaptureService::default());
@@ -952,7 +956,7 @@ mod tests {
             "ToolRegistry::admission_inventory must not trigger blocking live resolution"
         );
 
-        let live_missing = registry.tools_list_live()["tools"][0]["description"]
+        let live_missing = registry.tools_list_live().await["tools"][0]["description"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -963,7 +967,7 @@ mod tests {
         assert!(!live_missing.contains("zoom"), "{live_missing}");
         assert_eq!(resolver.resolutions.load(Ordering::SeqCst), 1);
 
-        let _ = registry.tools_list_live();
+        let _ = registry.tools_list_live().await;
         assert_eq!(
             resolver.resolutions.load(Ordering::SeqCst),
             1,
@@ -971,7 +975,7 @@ mod tests {
         );
 
         *resolver.installed.lock().unwrap() = Some("/definitely/not/a/perception-worker".into());
-        let live_installed = registry.tools_list_live()["tools"][0]["description"]
+        let live_installed = registry.tools_list_live().await["tools"][0]["description"]
             .as_str()
             .unwrap()
             .to_owned();

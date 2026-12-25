@@ -798,6 +798,21 @@ const DRAG_SESSION_TICK: Duration = Duration::from_millis(16);
 /// waits between path steps.
 const DRAG_SESSION_POLL: Duration = Duration::from_millis(4);
 
+/// Longest wait of a background drag for the user to let go of a mouse button.
+const USER_RELEASE_WAIT: Duration = Duration::from_secs(2);
+const USER_RELEASE_POLL: Duration = Duration::from_millis(4);
+
+/// Wait until the user holds no mouse button, for at most `cap`. The wait is
+/// zero when none is held.
+///
+/// `+[NSEvent pressedMouseButtons]` reads the hardware, not the events posted
+/// to a pid. While the user holds a button, WebKit takes the release of a
+/// background drag for one more move: the page gets no `pointerup` and goes on
+/// dragging.
+fn await_user_release(cap: Duration, mut held: impl FnMut() -> bool) -> bool {
+    pacing::poll_until(cap, USER_RELEASE_POLL, || (!held()).then_some(())).is_some()
+}
+
 /// The complete background drag gesture, as data.
 ///
 /// The Chromium primer, then one down, `steps` interpolated drags and one up.
@@ -888,6 +903,9 @@ pub fn drag_background(
     for step in plan {
         if session.is_some() && step.kind == PointerKind::Dragged {
             continue;
+        }
+        if !step.is_primer() && step.kind == PointerKind::Up {
+            await_user_release(USER_RELEASE_WAIT, crate::focus_guard::user_button_held);
         }
         gesture.post(&step)?;
         if !step.is_primer() && step.kind != PointerKind::Up {
@@ -1998,6 +2016,21 @@ mod tests {
         assert_eq!(outcome, BackgroundDragOutcome::DragSession { ended: false });
         assert_eq!(capture.posted().last().unwrap().event, "LeftMouseUp");
         assert_eq!(capture.locations().last(), Some(&(100.0, 0.0)));
+    }
+
+    #[test]
+    fn a_drag_release_waits_only_while_the_user_holds_a_button() {
+        let mut reads = 0;
+        let free = || {
+            reads += 1;
+            false
+        };
+        assert!(await_user_release(Duration::from_secs(5), free));
+        assert_eq!(reads, 1, "no wait when no button is held");
+        let mut held = [true, true, false].into_iter();
+        let let_go = || held.next().expect("the wait ends at the first release");
+        assert!(await_user_release(Duration::from_secs(5), let_go));
+        assert!(!await_user_release(Duration::from_millis(10), || true));
     }
 
     /// Every global-HID pointer primitive checks for a security prompt before

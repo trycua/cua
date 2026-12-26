@@ -1593,12 +1593,16 @@ identifier:                 com.trycua.driver
         assert_eq!(checks[1].scope, TccScope::User);
         assert_eq!(checks[1].outcome, TccDbOutcome::PermissionDenied);
 
-        let recorded = calls.borrow();
-        assert_eq!(recorded.len(), 2);
-        assert_eq!(recorded[0][0], SQLITE3);
-        assert!(recorded[0].contains(&"-readonly".to_owned()));
-        assert_eq!(recorded[0][recorded[0].len() - 2], sys_db.to_string_lossy());
-        assert_eq!(recorded[1][recorded[1].len() - 2], usr_db.to_string_lossy());
+        // Drop the immutable borrow before calling `run` again (for example,
+        // `read_tcc_databases(None, &run)` on hosts where `SYSTEM_TCC_DB` is readable).
+        {
+            let recorded = calls.borrow();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0][0], SQLITE3);
+            assert!(recorded[0].contains(&"-readonly".to_owned()));
+            assert_eq!(recorded[0][recorded[0].len() - 2], sys_db.to_string_lossy());
+            assert_eq!(recorded[1][recorded[1].len() - 2], usr_db.to_string_lossy());
+        }
 
         // Missing DB does not invoke sqlite3 and does not create a file.
         let missing = read_tcc_db(TccScope::User, &missing_db, &run);
@@ -1622,6 +1626,13 @@ identifier:                 com.trycua.driver
             TccDbOutcome::Error("Error: database is locked".to_owned())
         );
 
+        // Re-invoking `run` after checking `recorded` exercises `calls.borrow_mut()`
+        // unconditionally, even on hosts where `SYSTEM_TCC_DB` cannot be opened.
+        let system_only = read_tcc_databases_at(&sys_db, None, &run);
+        assert_eq!(system_only.len(), 1);
+        assert_eq!(system_only[0].scope, TccScope::System);
+        assert_eq!(calls.borrow().len(), 3);
+
         // Unset HOME still records the system DB check and an explicit HOME-unset user check.
         let no_home = read_tcc_databases(None, &run);
         assert_eq!(no_home.len(), 2);
@@ -1632,6 +1643,12 @@ identifier:                 com.trycua.driver
             no_home[1].outcome,
             TccDbOutcome::Error("HOME is not set".to_owned())
         );
+        let recorded = calls.borrow();
+        if let Some(call) = recorded.get(3) {
+            assert_eq!(call[0], SQLITE3);
+            assert!(call.contains(&"-readonly".to_owned()));
+            assert_eq!(call[call.len() - 2], SYSTEM_TCC_DB);
+        }
     }
 
     #[test]

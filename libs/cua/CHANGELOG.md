@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.35.10](https://github.com/trycua/cua/compare/cua-sdk-v0.35.9...cua-sdk-v0.35.10) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cua-cli:** encode member credential names for storage ([#10503](https://github.com/trycua/cua/issues/10503)) ([61f8d5a](https://github.com/trycua/cua/commit/61f8d5ad8154cd34dbcca5379f38ae0ae2e632a5))
+* **cua-sdk:** accept unset runtime paths in doctor ([#10502](https://github.com/trycua/cua/issues/10502)) ([ffeb7c8](https://github.com/trycua/cua/commit/ffeb7c8939055bf7c5e13ab1ef885d9af9770057))
+* **cua-volume:** read current content on a bucket without versioning ([#10506](https://github.com/trycua/cua/issues/10506)) ([ab9484b](https://github.com/trycua/cua/commit/ab9484b71e478f5b15c3f5ab88e12ae77f77620a))
+* **cua:** unblock agent home save and restore in macOS Spaces ([#10505](https://github.com/trycua/cua/issues/10505)) ([5ad88b9](https://github.com/trycua/cua/commit/5ad88b9257f6fe0433bfec6671421b9836fc3bf7))
+* **runtime:** setup lume starts the pinned built-in Lume its plan names ([#10504](https://github.com/trycua/cua/issues/10504)) ([02985d0](https://github.com/trycua/cua/commit/02985d05642c1c7f482ad7c7ffbf46362040ece4))
+
 ## [0.35.9](https://github.com/trycua/cua/compare/cua-sdk-v0.35.8...cua-sdk-v0.35.9) (2026-12-26)
 
 

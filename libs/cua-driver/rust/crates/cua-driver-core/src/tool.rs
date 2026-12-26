@@ -2166,7 +2166,8 @@ impl ToolRegistry {
             .as_ref()
             .filter(|_| is_physical_desktop_action(name))
         {
-            if let Err(nack) = preemption.check_action(&public_args, preemption_session.as_deref()) {
+            if let Err(nack) = preemption.check_action(&public_args, preemption_session.as_deref())
+            {
                 return nack.to_tool_result();
             }
         }

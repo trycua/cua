@@ -336,8 +336,7 @@ impl Plan {
                 report["phase"] = json!("preempted");
                 report["message"] = json!(message);
                 (report, message)
-            } else if started.elapsed() >= Duration::from_millis(MAX_BATCH_MS)
-            {
+            } else if started.elapsed() >= Duration::from_millis(MAX_BATCH_MS) {
                 let message = format!(
                     "the batch used its {} s budget before this step",
                     MAX_BATCH_MS / 1000

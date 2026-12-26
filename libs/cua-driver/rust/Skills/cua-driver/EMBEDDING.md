@@ -325,6 +325,49 @@ it:
 Set `CUA_DRIVER_INPUT_PACING=fixed` at trusted launch to always use the fixed
 waits. `EmbeddedCuaDriverHost` admits this variable too. Linux and Windows
 ignore it.
+## Yielding to the person at the machine (macOS)
+
+Set `CUA_DRIVER_HUMAN_PREEMPTION=1` at trusted launch to make agent input give
+way to the person using the Mac, and to let them stop the agent by pressing
+Escape twice. It is off by default. `EmbeddedCuaDriverHost` admits it. Linux
+and Windows ignore it.
+
+The driver needs Input Monitoring to see the person's input. It only checks for
+the permission and never prompts, so your app has to request it. Without the
+permission, input is delivered as if the variable were unset.
+
+While it is on, an action the driver refuses has sent nothing. The result's
+`code` says why:
+
+| `code`                                  | Meaning                                                                                   | What to do                                                      |
+| --------------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `human_preempted`                       | The person used the pointer in the last 350 ms, or clicked, scrolled or typed in the last 500 ms. | Wait `quiet_period_remaining_ms`, then retry.                   |
+| `reobserve_required_after_interruption` | The person used the machine since this session last read the window, and the action is addressed by pixel or is a later step of a `run_steps` batch. | Read the window, then plan again.                               |
+| `double_escape_abort`                   | The person pressed Escape twice within 400 ms.                                            | Read the window and check with the person before acting again.   |
+
+- **What a double Escape stops.** Every session. A gesture in progress stops at
+  its next event, and the driver releases the keys and buttons it holds down. A
+  request that was running, including a `run_steps` batch, sends nothing more:
+  no input, accessibility action, window activation, browser command, script or
+  app launch. Giving focus back and closing a menu the driver opened still
+  happen.
+- **What it cannot take back.** A script, app launch or browser command that was
+  already handed over runs to its end.
+- **What it leaves alone.** An interactive input session passes on input that a
+  person sends, so it keeps running.
+- **Browsers and apps.** Preparing a browser, commands that act on a page,
+  `launch_app` and `kill_app` are refused only after a double Escape. They do not
+  wait for the person to stop using the machine.
+- **How a session continues.** It has to be refused with `double_escape_abort`
+  and then read the window with `get_window_state` or `get_desktop_state`, or a
+  browser page (`Accessibility.getFullAXTree` or `Page.captureScreenshot`).
+  After a page read, an action addressed by pixel still needs a read of the
+  window. Each session does this for itself, and so does each connection that
+  uses it. A `cua-driver call` without a `session` is a new session every time,
+  so it stays refused: name one to continue.
+- **Secure input.** While an app has macOS secure input on, for example in a
+  password field, macOS does not report key presses to the driver. A double
+  Escape is not seen then.
 
 ## The `screencapture` fallback (macOS)
 

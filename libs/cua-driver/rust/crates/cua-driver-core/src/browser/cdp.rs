@@ -22,7 +22,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 pub(super) const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// A renderer stopped by a dialog nobody has seen cannot answer Page.enable.
 const SUBSCRIBE_TIMEOUT: Duration = Duration::from_millis(750);
@@ -63,6 +63,34 @@ impl CdpMethodPolicy {
             _ => return false,
         };
         commands.split(' ').any(|allowed| allowed == command)
+    }
+}
+
+/// Whether a command a caller sends to a page acts on it. Reads do not, nor
+/// does letting go of a key, button or touch that is already down.
+pub(crate) fn acts_on_page(method: &str, params: &Value) -> bool {
+    let kind = params["type"].as_str().unwrap_or_default();
+    match method {
+        "Input.dispatchKeyEvent" => kind != "keyUp",
+        "Input.dispatchMouseEvent" => kind != "mouseReleased",
+        "Input.dispatchTouchEvent" => !matches!(kind, "touchEnd" | "touchCancel"),
+        "Runtime.evaluate" => !super::is_internal_view_params(params),
+        "Runtime.getProperties" | "Runtime.releaseObject" | "Runtime.releaseObjectGroup" => false,
+        "DOM.focus" | "DOM.scrollIntoViewIfNeeded" => true,
+        "Page.captureScreenshot"
+        | "Page.getFrameTree"
+        | "Page.getLayoutMetrics"
+        | "Page.getNavigationHistory" => false,
+        _ => !method.starts_with("Accessibility.") && !method.starts_with("DOM."),
+    }
+}
+
+/// Whether a `browser_cdp` call shows its caller the page as it is now.
+pub(crate) fn shows_page(args: &Value) -> bool {
+    match args["method"].as_str().unwrap_or_default() {
+        "Accessibility.getFullAXTree" | "Page.captureScreenshot" => true,
+        "Runtime.evaluate" => super::is_internal_view_params(&args["params"]),
+        _ => false,
     }
 }
 
@@ -275,6 +303,9 @@ pub enum CdpError {
     Refused(String, i64, String),
     #[error("{0}")]
     Lost(String),
+    /// The person stopped the agent before the command was sent.
+    #[error("{0}")]
+    Stopped(String),
 }
 
 impl CdpError {
@@ -526,14 +557,16 @@ impl CdpConnection {
     }
 
     /// Send one command to a page. Stops waiting when a dialog opens, which
-    /// blocks the reply until it is handled. The command itself is always sent.
+    /// blocks the reply until it is handled. The command is sent for a caller,
+    /// as in [`Self::call_for_caller`].
     pub(super) async fn call_until_dialog(
         &self,
         page: &Page,
         method: &str,
         params: Value,
     ) -> Result<Result<Value, CdpError>, Dialog> {
-        let sent = match self.send(Some(&page.session), method, params).await {
+        let sent = self.send(Some(&page.session), method, params, true).await;
+        let sent = match sent {
             Ok(sent) => sent,
             Err(error) => return Ok(Err(error)),
         };
@@ -543,7 +576,21 @@ impl CdpConnection {
         }
     }
 
-    /// Send one command and return its `result`.
+    /// Send a command the agent asked for. A double Escape holds it back up to
+    /// the moment it is written, if it acts on the page.
+    pub async fn call_for_caller(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Result<Value, CdpError> {
+        let sent = self.send(session, method, params, true).await?;
+        sent.reply(limit).await
+    }
+
+    /// Send one command of the driver's own, a read or cleanup, and return its
+    /// `result`. A double Escape does not hold it back.
     pub async fn call(
         &self,
         session: Option<&str>,
@@ -561,7 +608,7 @@ impl CdpConnection {
         params: Value,
         limit: Duration,
     ) -> Result<Value, CdpError> {
-        let sent = self.send(session, method, params).await?;
+        let sent = self.send(session, method, params, false).await?;
         sent.reply(limit).await
     }
 
@@ -570,6 +617,7 @@ impl CdpConnection {
         session: Option<&str>,
         method: &'a str,
         params: Value,
+        for_caller: bool,
     ) -> Result<Sent<'a>, CdpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply, receiver) = oneshot::channel();
@@ -592,7 +640,17 @@ impl CdpConnection {
             command["sessionId"] = json!(session);
         }
         let message = Message::Text(command.to_string());
-        let written = self.writer.lock().await.send(message).await;
+        let mut writer = self.writer.lock().await;
+        // Checked only now: the person may have stopped the agent while this
+        // command waited for its turn.
+        if for_caller {
+            if let Err(stopped) = crate::desktop_state::check_abort() {
+                if acts_on_page(method, &command["params"]) {
+                    return Err(CdpError::Stopped(stopped.to_string()));
+                }
+            }
+        }
+        let written = writer.send(message).await;
         written.map_err(|error| CdpError::Lost(error.to_string()))?;
         Ok(sent)
     }

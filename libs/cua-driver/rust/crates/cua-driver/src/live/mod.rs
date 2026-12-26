@@ -27,12 +27,15 @@ pub(crate) use transport::to_stdio;
 use anyhow::{bail, ensure, Context, Result};
 use camera::{Camera, FrameCheck};
 use cua_driver_contract::ActionEffect;
-use cua_driver_core::desktop_state::FocusCleanupError;
+use cua_driver_core::{
+    desktop_state::{Dispatch, FocusCleanupError},
+    preemption,
+};
 use cua_driver_sdk::{CuaDriver, ImageContent, ToolResult};
 use journal::Journal;
 use program::{Turn, View};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 pub use lanes::LiveGrant as Grant;
@@ -85,18 +88,20 @@ fn scope_label(args: &mut Value, scope: &str, transport: &str) {
     }
 }
 
+/// The actor and the control lookup keep separate snapshots but are one agent:
+/// a double Escape stops both, and one read after it clears both. The preview
+/// is the viewer's, so its reads answer nothing on the agent's behalf.
+fn is_agent_call(args: &Value) -> bool {
+    args["session"] != "live-preview"
+}
+
 /// An SDK call outside any target, such as listing apps.
 async fn invoke(driver: &Driver, name: &str, mut args: Value) -> Result<ToolResult> {
     // SDK futures contain the platform dispatch tree. Keep it out of the
     // enclosing turn, watch and select futures on the daemon worker stack.
     // The actor still owns the call and drops it synchronously on Stop.
-    use cua_driver_core::desktop_state::DesktopMode;
-    let mode = if driver.foreground {
-        DesktopMode::Foreground
-    } else {
-        DesktopMode::Background
-    };
-    mode.scope(async {
+    let agent = is_agent_call(&args);
+    let call = async {
         Ok(match &driver.transport {
             Some(transport) => {
                 scope_label(&mut args, &driver.scope, transport);
@@ -105,8 +110,24 @@ async fn invoke(driver: &Driver, name: &str, mut args: Value) -> Result<ToolResu
             }
             None => Box::pin(driver.sdk.call_tool(name.into(), args.to_string())).await?,
         })
-    })
-    .await
+    };
+    scoped(driver, agent, call).await
+}
+
+/// Run a call in the connection's delivery mode and, for human preemption, as
+/// the connection's one agent.
+async fn scoped<F: Future>(driver: &Driver, agent: bool, call: F) -> F::Output {
+    use cua_driver_core::desktop_state::DesktopMode;
+    let mode = if driver.foreground {
+        DesktopMode::Foreground
+    } else {
+        DesktopMode::Background
+    };
+    let mut dispatch = Dispatch::current();
+    if agent && preemption::armed().is_some() {
+        dispatch = dispatch.with_preemption_caller(driver.scope.clone());
+    }
+    dispatch.scope(async { mode.scope(call).await }).await
 }
 
 async fn call(driver: &Driver, name: &str, args: Value) -> Result<ToolResult> {
@@ -122,25 +143,18 @@ async fn call(driver: &Driver, name: &str, args: Value) -> Result<ToolResult> {
 /// `view.js` snapshot. All caller-supplied steps must use [`call`].
 async fn call_browser_view(driver: &Driver, mut args: Value) -> Result<ToolResult> {
     driver.target.verify()?;
-    use cua_driver_core::desktop_state::DesktopMode;
-    let mode = if driver.foreground {
-        DesktopMode::Foreground
-    } else {
-        DesktopMode::Background
+    let view = async {
+        let transport = driver
+            .transport
+            .as_deref()
+            .context("internal browser view requires a desktop transport session")?;
+        scope_label(&mut args, &driver.scope, transport);
+        crate::proxy::stamp_direct_session_identity(&mut args, transport);
+        Box::pin(driver.sdk.call_browser_view_from_trusted_adapter(args))
+            .await
+            .map_err(anyhow::Error::from)
     };
-    let result = mode
-        .scope(async {
-            let transport = driver
-                .transport
-                .as_deref()
-                .context("internal browser view requires a desktop transport session")?;
-            scope_label(&mut args, &driver.scope, transport);
-            crate::proxy::stamp_direct_session_identity(&mut args, transport);
-            Box::pin(driver.sdk.call_browser_view_from_trusted_adapter(args))
-                .await
-                .map_err(anyhow::Error::from)
-        })
-        .await;
+    let result = scoped(driver, true, view).await;
     driver.target.verify()?;
     result
 }
@@ -256,6 +270,12 @@ struct Live {
     scoped: bool,
     #[cfg(feature = "experimental-realtime")]
     push: bool,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        preemption::forget_caller(&self.driver.scope);
+    }
 }
 
 // macOS can attribute the capture indicator and passive autocomplete

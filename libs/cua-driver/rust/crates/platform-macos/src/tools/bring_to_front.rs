@@ -16,7 +16,7 @@ use cua_driver_core::pacing::poll_until;
 #[cfg(test)]
 use cua_driver_core::tool::Tool;
 use cua_driver_core::{
-    desktop_state::{desktop, DesktopSnapshot, Window},
+    desktop_state::{check_abort, desktop, DesktopSnapshot, Window},
     protocol::ToolResult,
     tool::DesktopLease,
 };
@@ -302,6 +302,12 @@ fn wait_for_exact_window(
     }
 }
 
+/// Ask `app` through Cocoa to become active, unless the person stopped the
+/// agent.
+fn activate(app: &NSRunningApplication, options: NSApplicationActivationOptions) -> bool {
+    check_abort().is_ok() && unsafe { app.activateWithOptions(options) }
+}
+
 /// Activate `pid` and make `window_id` its key window exactly as
 /// `bring_to_front` does (SkyLight process front, exact make-key, Cocoa
 /// activation, AX raise), then wait for the exact postcondition. Blocking.
@@ -316,9 +322,10 @@ pub(crate) fn activate_exact_window_blocking(pid: i32, window_id: u32) -> bool {
     let before = desktop().snapshot();
     crate::input::skylight::set_front_process_persistently(pid, window_id);
     crate::input::skylight::make_exact_window_key(pid, window_id);
-    unsafe {
-        app.activateWithOptions(NSApplicationActivationOptions::NSApplicationActivateAllWindows)
-    };
+    activate(
+        &app,
+        NSApplicationActivationOptions::NSApplicationActivateAllWindows,
+    );
     crate::apps::invalidate_frontmost_pid_cache();
     raise_exact_window_of_pid(pid, window_id);
     let observation = wait_for_exact_window(pid, window_id, before);
@@ -498,8 +505,7 @@ impl super::backend::Native {
                 || {
                     let native_key_requested =
                         crate::input::skylight::make_exact_window_key(pid, window_id);
-                    let cocoa_accepted =
-                        unsafe { app.activateWithOptions(NSApplicationActivationOptions::empty()) };
+                    let cocoa_accepted = activate(&app, NSApplicationActivationOptions::empty());
                     crate::apps::invalidate_frontmost_pid_cache();
                     native_key_requested || cocoa_accepted
                 },
@@ -518,11 +524,10 @@ impl super::backend::Native {
                 crate::input::skylight::set_front_process_persistently(pid, window_id);
             let skylight_exact_accepted =
                 crate::input::skylight::make_exact_window_key(pid, window_id);
-            let cocoa_accepted = unsafe {
-                app.activateWithOptions(
-                    NSApplicationActivationOptions::NSApplicationActivateAllWindows,
-                )
-            };
+            let cocoa_accepted = activate(
+                &app,
+                NSApplicationActivationOptions::NSApplicationActivateAllWindows,
+            );
             crate::apps::invalidate_frontmost_pid_cache();
             let ax_window_requested = raise_exact_window_of_pid(pid, window_id);
             let path = match (
@@ -555,9 +560,10 @@ impl super::backend::Native {
             );
         }
 
-        let request_accepted = unsafe {
-            app.activateWithOptions(NSApplicationActivationOptions::NSApplicationActivateAllWindows)
-        };
+        let request_accepted = activate(
+            &app,
+            NSApplicationActivationOptions::NSApplicationActivateAllWindows,
+        );
         crate::apps::invalidate_frontmost_pid_cache();
         let activated = await_process(|| crate::apps::frontmost_pid_fresh() == Some(pid));
         let structured = json!({

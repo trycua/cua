@@ -4,7 +4,7 @@
 //! `browser_prepare`, `get_browser_state` and `browser_cdp`: one tool type
 //! that parses the arguments, asks the engine and formats its answer.
 
-use super::cdp::{CdpConnection, CdpMethodPolicy, Dialog};
+use super::cdp::{CdpConnection, CdpError, CdpMethodPolicy, Dialog, CALL_TIMEOUT};
 use super::session::{refuse, BrowserEngine, BrowserRefusalCode as Code};
 use super::session::{Caller, IsolatedProfile, Preparation, Prepared};
 use crate::protocol::ToolResult;
@@ -463,7 +463,9 @@ impl BrowserTool {
                 return Err(ToolResult::error(message));
             }
             (Some(open), true) => {
-                let result = cdp.call(Some(&page.session), method, params).await;
+                let session = Some(page.session.as_str());
+                let result = cdp.call_for_caller(session, method, params, CALL_TIMEOUT);
+                let result = result.await;
                 if result.is_ok() {
                     page.dialog_handled(open.id);
                 }
@@ -474,6 +476,9 @@ impl BrowserTool {
                 .await
                 .map_err(|open| blocked(&open))?,
         };
+        if let Err(CdpError::Stopped(message)) = &result {
+            return Err(refuse(Code::DoubleEscapeAbort, message).into());
+        }
         // Evaluated code and input can replace the document as well as
         // Page.navigate, so the events decide whether one did.
         let interrupted = result.as_ref().is_err_and(|error| error.document_gone());

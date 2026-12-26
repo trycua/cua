@@ -7,8 +7,13 @@
 //! test binary and its tests take turns.
 
 use cua_driver_core::authorization::PermissionMode;
+use cua_driver_core::browser::{
+    register_browser_tools, view_params, BrowserChild, BrowserClassification, BrowserEngine,
+    BrowserPlatform, BrowserProcess, BrowserProduct, CdpConnection, NativeWindow,
+    ProcessFingerprint, Rect,
+};
 use cua_driver_core::desktop_state::{
-    self, check_abort, desktop, outside_stop, Dispatch, Event, Window,
+    self, check_abort, desktop, outside_stop, stoppable, Dispatch, Event, Window,
 };
 use cua_driver_core::preemption::{
     self, monotonic_now_ms, PhysicalEventKind, PhysicalInputEvent, PreemptionConfig,
@@ -73,19 +78,27 @@ struct Harness {
     registry: Arc<ToolRegistry>,
     context: Arc<EffectiveAuthorizationContext>,
     clicks: Arc<AtomicUsize>,
+    /// Browser commands, app launches and app exits.
+    others: Arc<AtomicUsize>,
     during_click: During,
     during_read: During,
+    during_launch: During,
 }
 
 fn harness() -> Harness {
     let mut registry = ToolRegistry::new();
     registry.register_session_tools();
     let clicks = Arc::new(AtomicUsize::new(0));
-    let [during_click, during_read]: [During; 2] = Default::default();
+    let others = Arc::new(AtomicUsize::new(0));
+    let [during_click, during_read, during_launch]: [During; 3] = Default::default();
     for (name, calls, during) in [
         ("click", clicks.clone(), &during_click),
         ("get_window_state", Arc::default(), &during_read),
         ("get_desktop_state", Arc::default(), &During::default()),
+        ("browser_prepare", others.clone(), &During::default()),
+        ("browser_cdp", others.clone(), &During::default()),
+        ("launch_app", others.clone(), &during_launch),
+        ("kill_app", others.clone(), &During::default()),
     ] {
         registry.register(Box::new(Stub {
             def: ToolDef {
@@ -103,7 +116,7 @@ fn harness() -> Harness {
                         "y": {"type": "number"},
                     },
                 }),
-                read_only: name != "click",
+                read_only: name.starts_with("get_"),
                 destructive: false,
                 idempotent: false,
                 open_world: false,
@@ -118,8 +131,10 @@ fn harness() -> Harness {
         registry,
         context: unrestricted_context(),
         clicks,
+        others,
         during_click,
         during_read,
+        during_launch,
     }
 }
 
@@ -711,5 +726,320 @@ async fn work_with_no_request_is_held_back_only_while_the_stop_lasts() {
     quiet().await;
     told_then_read(&h, window("reader")).await;
     assert!(check_abort().is_ok());
+    preemption::disarm();
+}
+
+fn page(session: &str, method: &str, params: Value) -> Value {
+    json!({"session": session, "target_id": "t", "tab_id": "p", "method": method, "params": params})
+}
+
+/// Calls that act on a browser or an app, but not on the desktop.
+fn browser_and_app_calls(session: &str) -> [(&'static str, Value); 4] {
+    [
+        ("browser_prepare", json!({"session": session})),
+        (
+            "browser_cdp",
+            page(session, "Page.navigate", json!({"url": "about:blank"})),
+        ),
+        ("launch_app", json!({"session": session, "name": "Notes"})),
+        ("kill_app", json!({"session": session, "pid": 42})),
+    ]
+}
+
+#[tokio::test]
+async fn browser_and_app_calls_stop_on_a_double_escape_but_not_for_a_busy_person() {
+    let _turn = TURN.lock().await;
+    let controller = arm_with_quiet_period(60_000);
+    let h = harness();
+
+    controller.record_physical_event(human(PhysicalEventKind::PointerMove));
+    for (tool, args) in browser_and_app_calls("apps") {
+        let sent = call(&h, tool, args).await;
+        assert_ne!(sent.is_error, Some(true), "{tool}: {sent:?}");
+    }
+    assert_eq!(h.others.load(Ordering::SeqCst), 4);
+
+    double_escape(&controller);
+    for (tool, args) in browser_and_app_calls("apps") {
+        let refused = call(&h, tool, args).await;
+        assert_eq!(
+            code(&refused).as_deref(),
+            Some("double_escape_abort"),
+            "{tool}"
+        );
+    }
+    assert_eq!(h.others.load(Ordering::SeqCst), 4);
+
+    // Letting go of a button on a page still goes out.
+    let up = page(
+        "apps",
+        "Input.dispatchMouseEvent",
+        json!({"type": "mouseReleased"}),
+    );
+    let sent = call(&h, "browser_cdp", up).await;
+    assert_ne!(sent.is_error, Some(true), "{sent:?}");
+    assert!(controller.kill_switch_engaged());
+    preemption::disarm();
+}
+
+#[tokio::test]
+async fn reading_a_page_lifts_the_stop_but_does_not_vouch_for_the_screen() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+    double_escape(&controller);
+    quiet().await;
+
+    let navigate = || page("web", "Page.navigate", json!({"url": "about:blank"}));
+    let view = || page("web", "Runtime.evaluate", view_params(None));
+    // A read before the caller was told lifts nothing.
+    call(&h, "browser_cdp", view()).await;
+    let refused = call(&h, "browser_cdp", navigate()).await;
+    assert_eq!(code(&refused).as_deref(), Some("double_escape_abort"));
+
+    let read = call(&h, "browser_cdp", view()).await;
+    assert_ne!(read.is_error, Some(true), "{read:?}");
+    let sent = call(&h, "browser_cdp", navigate()).await;
+    assert_ne!(sent.is_error, Some(true), "{sent:?}");
+
+    let refused = call(&h, "click", pixel("web")).await;
+    assert_eq!(
+        code(&refused).as_deref(),
+        Some("reobserve_required_after_interruption")
+    );
+    preemption::disarm();
+}
+
+#[tokio::test]
+async fn a_launch_that_was_running_stays_stopped() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+    let (person, other) = (controller.clone(), h.clone());
+    let checks = Arc::new(Mutex::new(Vec::new()));
+    let seen = checks.clone();
+    set(&h.during_launch, async move {
+        let check = || seen.lock().unwrap().push(check_abort().is_ok());
+        check();
+        double_escape(&person);
+        quiet().await;
+        tokio::spawn(async move { told_then_read(&other, window("other")).await })
+            .await
+            .unwrap();
+        assert!(!person.kill_switch_engaged());
+        check();
+    });
+    call(&h, "launch_app", json!({"session": "launching"})).await;
+    assert_eq!(*checks.lock().unwrap(), [true, false]);
+    preemption::disarm();
+}
+
+/// A DevTools socket that reads nothing until told to, then hands over the
+/// method of every command it got.
+async fn slow_browser() -> (
+    String,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "ws://127.0.0.1:{}/devtools/browser/test",
+        listener.local_addr().unwrap().port()
+    );
+    let (go, wait) = tokio::sync::oneshot::channel::<()>();
+    let (seen, methods) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let unbounded = WebSocketConfig {
+            max_frame_size: None,
+            max_message_size: None,
+            ..Default::default()
+        };
+        let accept = tokio_tungstenite::accept_async_with_config(stream, Some(unbounded));
+        let mut socket = accept.await.unwrap();
+        let _ = wait.await;
+        while let Some(Ok(frame)) = socket.next().await {
+            if let Ok(text) = frame.into_text() {
+                let command: Value = serde_json::from_str(&text).unwrap_or_default();
+                let method = command["method"].as_str().unwrap_or_default();
+                let _ = seen.send(method.to_owned());
+            }
+        }
+    });
+    (url, go, methods)
+}
+
+#[tokio::test]
+async fn a_queued_browser_command_of_a_stopped_request_is_never_written() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+    let (url, go, mut methods) = slow_browser().await;
+    let cdp = Arc::new(CdpConnection::connect(&url).await.unwrap());
+    let limit = Duration::from_millis(200);
+
+    // More than the socket buffers, so it holds the writer until it is read.
+    let writer = cdp.clone();
+    let blocking = tokio::spawn(async move {
+        let params = json!({"padding": "x".repeat(32 << 20)});
+        writer
+            .call_with_timeout(None, "Blocking", params, limit)
+            .await
+    });
+    quiet().await;
+
+    let commands = [
+        ("Page.navigate", json!({})),
+        ("Input.dispatchMouseEvent", json!({"type": "mouseReleased"})),
+        ("Page.captureScreenshot", json!({})),
+    ];
+    let queued = commands.map(|(method, params)| {
+        let cdp = cdp.clone();
+        tokio::spawn(stoppable(async move {
+            let sent = cdp.call_for_caller(None, method, params, limit).await;
+            sent.unwrap_err().to_string()
+        }))
+    });
+    quiet().await;
+    double_escape(&controller);
+    quiet().await;
+    told_then_read(&h, window("other")).await;
+    assert!(!controller.kill_switch_engaged());
+    go.send(()).unwrap();
+
+    let [navigate, release, screenshot] = queued;
+    let stopped = navigate.await.unwrap();
+    assert!(stopped.contains("Escape twice"), "{stopped}");
+    // The release and the read were written, and nobody answers here.
+    assert!(release.await.unwrap().contains("timed out"));
+    assert!(screenshot.await.unwrap().contains("timed out"));
+    let _ = blocking.await.unwrap();
+    drop(cdp);
+    let mut written = Vec::new();
+    while let Some(method) = methods.recv().await {
+        written.push(method);
+    }
+    assert_eq!(
+        written,
+        [
+            "Blocking",
+            "Input.dispatchMouseEvent",
+            "Page.captureScreenshot"
+        ]
+    );
+    preemption::disarm();
+}
+
+/// A machine whose person presses Escape twice while the driver looks around.
+struct Interrupted {
+    profile: std::path::PathBuf,
+    port: u16,
+    launches: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl BrowserPlatform for Interrupted {
+    fn executables(&self) -> Vec<std::path::PathBuf> {
+        double_escape(&preemption::armed().unwrap());
+        vec![std::env::current_exe().unwrap()]
+    }
+
+    fn default_profile(&self, _: BrowserProduct) -> Option<std::path::PathBuf> {
+        Some(self.profile.clone())
+    }
+
+    async fn process(&self, _: i64) -> Option<BrowserProcess> {
+        Some(BrowserProcess {
+            classification: BrowserClassification::of("Google Chrome", false, &[]),
+            args: Vec::new(),
+        })
+    }
+
+    async fn process_fingerprint(&self, pid: i64) -> Option<ProcessFingerprint> {
+        Some(ProcessFingerprint {
+            pid,
+            start_time: Some(1),
+            executable: None,
+        })
+    }
+
+    async fn windows(&self, _: i64) -> Option<Vec<NativeWindow>> {
+        double_escape(&preemption::armed().unwrap());
+        Some(vec![NativeWindow {
+            id: 7,
+            title: "New Tab".to_owned(),
+            bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+        }])
+    }
+
+    async fn listening_ports(&self, _: i64) -> Vec<u16> {
+        vec![self.port]
+    }
+
+    fn launch(&self, _: std::process::Command) -> std::io::Result<Box<dyn BrowserChild>> {
+        self.launches.fetch_add(1, Ordering::SeqCst);
+        Err(std::io::Error::other("launched after the stop"))
+    }
+}
+
+#[tokio::test]
+async fn a_stop_while_preparing_starts_no_browser_and_raises_no_prompt() {
+    let _turn = TURN.lock().await;
+    let profile = tempfile::tempdir().unwrap();
+    let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = endpoint.local_addr().unwrap().port();
+    std::fs::write(
+        profile.path().join("DevToolsActivePort"),
+        format!("{port}\n/devtools/browser/test"),
+    )
+    .unwrap();
+    let launches = Arc::new(AtomicUsize::new(0));
+    let platform = Interrupted {
+        profile: profile.path().to_owned(),
+        port,
+        launches: launches.clone(),
+    };
+    let mut registry = ToolRegistry::new();
+    let engine = BrowserEngine::new_with_runtime_services(
+        Arc::new(platform),
+        registry.approval_broker(),
+        registry.protected_resource_ownership(),
+    );
+    register_browser_tools(&engine, &mut registry);
+    let registry = Arc::new(registry);
+    registry.init_self_weak();
+
+    for (session, mut args) in [
+        (
+            "launches",
+            json!({"allow_launch": true, "profile": {"mode": "isolated_new"}}),
+        ),
+        (
+            "attaches",
+            json!({"pid": 42, "window_id": 7, "strategy": {"kind": "existing_profile"}}),
+        ),
+    ] {
+        // Not stopped yet, so the call is admitted.
+        arm();
+        args["session"] = json!(session);
+        let refused = registry
+            .invoke_with_context("browser_prepare", args, unrestricted_context())
+            .await;
+        assert_eq!(
+            code(&refused).as_deref(),
+            Some("double_escape_abort"),
+            "{session}: {refused:?}"
+        );
+    }
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+    let dialed = tokio::time::timeout(Duration::from_millis(50), endpoint.accept()).await;
+    assert!(dialed.is_err(), "the browser was asked for its prompt");
     preemption::disarm();
 }

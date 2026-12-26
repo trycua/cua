@@ -50,7 +50,7 @@ pub(crate) async fn execute_main(javascript: &str, pid: i32) -> anyhow::Result<S
     let url = inspector(pid).await?;
     let connection = CdpConnection::connect(&url).await?;
     let reply = connection
-        .call_with_timeout(
+        .call_for_caller(
             None,
             "Runtime.evaluate",
             serde_json::json!({

@@ -65,16 +65,20 @@ pub(super) struct Owner {
 
 impl Default for Owner {
     fn default() -> Self {
+        Self::since(crate::preemption::aborts_seen())
+    }
+}
+
+impl Owner {
+    fn since(aborts_seen: u64) -> Self {
         Self {
-            aborts_seen: crate::preemption::aborts_seen(),
+            aborts_seen,
             attached: OnceLock::new(),
             stopped: OnceLock::new(),
             failure: OnceLock::new(),
         }
     }
-}
 
-impl Owner {
     /// Refuse further input once the request was stopped.
     fn go(&self) -> Result<()> {
         match self.stopped.get() {
@@ -481,7 +485,19 @@ impl Dispatch {
     /// Whether the person stopped the agent since this request began. This is
     /// the whole check for a send that must not touch the request's loan.
     pub fn check_abort(&self) -> Result<()> {
-        crate::preemption::admit_send_since(self.owner.as_ref().map(|owner| owner.aborts_seen))
+        crate::preemption::admit_send_since(self.began_at())
+    }
+
+    /// The latest double Escape when the work this belongs to began.
+    pub(super) fn began_at(&self) -> Option<u64> {
+        let owner = self.owner.as_ref();
+        owner.map(|owner| owner.aborts_seen).or(self.aborts_seen)
+    }
+
+    /// The request this belongs to, or a new one for it.
+    fn take_owner(&mut self) -> Arc<Owner> {
+        let new = || Arc::new(self.aborts_seen.map_or_else(Owner::default, Owner::since));
+        self.owner.take().unwrap_or_else(new)
     }
 
     /// The refusal for a further action of a request the person stopped.
@@ -489,8 +505,8 @@ impl Dispatch {
         &self,
         preemption: &crate::preemption::PreemptionController,
     ) -> Result<(), crate::preemption::PreemptionNack> {
-        self.owner.as_ref().map_or(Ok(()), |owner| {
-            preemption.check_not_stopped_since(owner.aborts_seen)
+        self.began_at().map_or(Ok(()), |aborts_seen| {
+            preemption.check_not_stopped_since(aborts_seen)
         })
     }
 
@@ -623,7 +639,7 @@ pub async fn request<F: Future>(future: F) -> Result<F::Output> {
     if context.owner.is_some() {
         return Ok(future.await);
     }
-    let owner = Arc::new(Owner::default());
+    let owner = context.take_owner();
     context.owner = Some(owner.clone());
     let _cancel = Cancel(context.clone());
     let result = context.scope(future).await;
@@ -662,12 +678,12 @@ impl Worker {
         mode: Mode,
         restore: impl FnOnce(Release) -> Result<Option<OnDialog>> + Send + 'static,
     ) -> Result<Self> {
-        let context = Dispatch::current();
+        let mut context = Dispatch::current();
         if context.mode == DesktopMode::Foreground {
             return Self::direct();
         }
         let single = context.owner.is_none();
-        let owner = context.owner.unwrap_or_default();
+        let owner = context.take_owner();
         let attached = *owner.attached.get_or_init(|| true);
         ensure!(attached, "input interrupted: request ended");
         let desktop = desktop();
@@ -724,14 +740,14 @@ impl Worker {
     /// Keep the normal cancellation and input-lane obligations, with no
     /// timer, activation watcher, prior window or restoration callback.
     pub fn direct() -> Result<Self> {
-        let context = Dispatch::current();
+        let mut context = Dispatch::current();
         ensure!(
             context.mode == DesktopMode::Foreground,
             "foreground desktop required"
         );
         context.check()?;
         Ok(Self {
-            owner: context.owner.unwrap_or_default(),
+            owner: context.take_owner(),
             mode: context.mode,
             single: false,
             first: true,

@@ -107,7 +107,7 @@ async fn invoke(
             | "SetSessionLabel",
             [value],
         ) => send!((value.as_str(),)),
-        ("GetRects" | "GetVersion" | "Capture" | "HideCursor", []) => send!(()),
+        ("GetRects" | "GetKeyboard" | "GetVersion" | "Capture" | "HideCursor", []) => send!(()),
         ("Activate", [id]) => send!((parse_u32(id)?,)),
         ("MoveCursor" | "ClickPulse", [x, y]) => {
             send!((parse_i32(x)?, parse_i32(y)?))
@@ -126,7 +126,7 @@ async fn invoke(
     };
     let body = reply.body();
     let decoded = match member {
-        "GetRects" => body.deserialize::<String>().ok(),
+        "GetRects" | "GetKeyboard" => body.deserialize::<String>().ok(),
         "GetNameOwner" | "Capture" | "CaptureWindow" => body
             .deserialize::<String>()
             .ok()

@@ -8,6 +8,7 @@
 use super::capture::{surface_identity_unproven, WindowMinimized};
 use super::compositor::{with_registration_hint, Body, Focused, Listing, WaylandCompositor};
 use super::{gate, kwin_access, kwin_capture, kwin_gate, kwin_helper};
+use crate::capture::DisplayCoverage;
 use crate::input::Request;
 use crate::routes::Outcome;
 use crate::x11::WindowInfo;
@@ -139,6 +140,14 @@ impl WaylandCompositor for Adapter {
         .map_or(Outcome::NotApplicable, |frame| {
             Outcome::Done(CapturedImage::Rgba(frame))
         })
+    }
+
+    fn display_coverage(&self) -> DisplayCoverage {
+        if kwin_capture::hides_caller_windows() {
+            DisplayCoverage::ScreenWithoutOwnWindows
+        } else {
+            DisplayCoverage::Screen
+        }
     }
 
     /// KWin's portal/libei input goes to whatever holds focus when it lands,

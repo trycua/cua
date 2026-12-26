@@ -53,6 +53,8 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
     execute_case(case, |evidence| {
         let mut driver = spawn_driver();
         *evidence = recording_evidence(driver.recording_dir());
+        // Started before the cursor moves: the badge it must see soon fades.
+        let mut screen = wayland_session().then(spawn_screen_reader);
 
         // Capture the empty desktop before declaring the explicit session.
         // `start_session` may revive and materialize the session-owned overlay
@@ -151,7 +153,8 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
             }),
         );
 
-        let cursor_png = capture_cursor_oracle_png(&mut driver, width, height);
+        let cursor_png =
+            capture_cursor_oracle_png(screen.as_mut().unwrap_or(&mut driver), width, height);
         let cursor_frame = image::load_from_memory(&cursor_png)
             .expect("decode cursor desktop screenshot")
             .to_rgba8();
@@ -1340,16 +1343,11 @@ fn assert_driver_capture_excludes_overlay(
 ) {
     let (driver_png, _, _, report) = capture_desktop_png_with_report(driver);
     let status = report["status"].as_str().unwrap_or("missing");
-    if wayland_session() {
-        assert_eq!(
-            status, "not_excluded",
-            "a Wayland desktop capture must report that it could not exclude the overlay: \
-             {report}"
-        );
-        return;
-    }
-    assert_eq!(
-        status, "excluded",
+    // Only some Wayland compositors can leave the overlay out. Wherever one
+    // can not, the capture must say so, and must not say so elsewhere.
+    let admits_overlay = wayland_session() && status == "not_excluded";
+    assert!(
+        admits_overlay || status == "excluded",
         "desktop capture did not exclude the agent cursor overlay: {report}"
     );
     let driver_frame = image::load_from_memory(&driver_png)
@@ -1380,6 +1378,13 @@ fn assert_driver_capture_excludes_overlay(
         overlay_pixels >= 36,
         "the cursor oracle no longer shows the overlay ({overlay_pixels} pixels)"
     );
+    if admits_overlay {
+        assert!(
+            desktop_pixels < overlay_pixels,
+            "driver desktop capture is free of the overlay it reports: {report}"
+        );
+        return;
+    }
     assert!(
         desktop_pixels * 10 >= overlay_pixels * 9,
         "driver desktop capture still shows the agent cursor overlay: only {desktop_pixels} \
@@ -1474,9 +1479,10 @@ fn capture_desktop_png_with_report(
 fn capture_cursor_oracle_png(driver: &mut McpDriver, width: f64, height: f64) -> Vec<u8> {
     #[cfg(target_os = "linux")]
     {
-        // Native Wayland has no X11 DISPLAY to hand to x11grab. The driver's
-        // display capture is the composed-screen oracle for that lane; keep
-        // ffmpeg only for the canonical X11 path where it is available.
+        // Native Wayland has no X11 DISPLAY to hand to x11grab. The display
+        // capture of the screen reader, another driver than the one under test,
+        // is the composed-screen oracle for that lane; keep ffmpeg only for the
+        // canonical X11 path where it is available.
         if std::env::var_os("WAYLAND_DISPLAY").is_some() {
             return capture_desktop_png(driver).0;
         }
@@ -1605,6 +1611,13 @@ fn settle(milliseconds: u64) {
     std::thread::sleep(Duration::from_millis(milliseconds));
 }
 
+/// A second driver, without an overlay of its own, to see what a user sees in a
+/// Wayland session: KWin leaves the windows of the process that asks out of its
+/// captures, and grants them to no other program.
+fn spawn_screen_reader() -> McpDriver {
+    McpDriver::spawn_unrecorded().expect("start the driver that reads the screen")
+}
+
 fn spawn_driver() -> McpDriver {
     spawn_driver_named(CELL_ID)
 }
@@ -1647,10 +1660,8 @@ fn platform_route() -> DriverRoute {
 
 #[cfg(target_os = "linux")]
 fn platform_route() -> DriverRoute {
-    if std::env::var_os("CUA_INJECT_SOCKET").is_some() {
-        DriverRoute::LinuxCuaCompositorInject
-    } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        DriverRoute::LinuxWaylandVirtualPointer
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        cua_driver_testkit::e2e::wayland_input_route()
     } else {
         DriverRoute::LinuxXTest
     }

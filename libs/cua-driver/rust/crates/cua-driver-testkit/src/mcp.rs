@@ -169,6 +169,11 @@ impl McpDriver {
         Self::spawn_internal(&[], &["mcp", "--socket", socket], None, false, false)
     }
 
+    /// The socket of the daemon behind this driver, for another client of it.
+    pub fn socket(&self) -> &str {
+        &self.socket
+    }
+
     pub fn spawn_peer_unrecorded(&self) -> Option<Self> {
         Self::spawn_daemon_proxy_unrecorded(&self.socket)
     }

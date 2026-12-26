@@ -345,13 +345,17 @@ struct DesktopFacts {
 
 impl DesktopFacts {
     fn read(req: Request<'_>) -> Self {
-        let keyboard_known = EIS_REPORTS_KEYBOARD.load(Ordering::Acquire);
+        let (active_layout, lock_keys) = if EIS_REPORTS_KEYBOARD.load(Ordering::Acquire) {
+            (None, None)
+        } else if let Some((layout, locks)) = super::shell_helper::keyboard() {
+            (layout, Some(locks))
+        } else {
+            (super::kwin_helper::active_layout(), lock_keys())
+        };
         Self {
             x11_app_may_have_focus: x11_app_may_have_focus(),
-            active_layout: (!keyboard_known)
-                .then(super::kwin_helper::active_layout)
-                .flatten(),
-            lock_keys: (!keyboard_known).then(lock_keys).flatten(),
+            active_layout,
+            lock_keys,
             window_bound: req.gate.is_some(),
         }
     }
@@ -1571,8 +1575,10 @@ fn keyboard_now(
         None if map.num_layouts() <= 1 => 0,
         None => {
             return Err(refused(format!(
-                "the keymap has {} layouts and the compositor doesn't say which is active",
-                map.num_layouts()
+                "the keymap has {} layouts and the compositor doesn't say which is active; on \
+                 GNOME, the Cua Driver helper reports it since API {}",
+                map.num_layouts(),
+                super::shell_helper::KEYBOARD_API_VERSION
             )))
         }
     };
@@ -2807,7 +2813,8 @@ mod typing_route_tests {
         assert_eq!(
             result.unwrap_err().to_string(),
             "foreground_unavailable: the keymap has 2 layouts and the compositor doesn't say \
-             which is active; nothing was typed"
+             which is active; on GNOME, the Cua Driver helper reports it since API 14; nothing \
+             was typed"
         );
         assert_eq!(events, []);
     }

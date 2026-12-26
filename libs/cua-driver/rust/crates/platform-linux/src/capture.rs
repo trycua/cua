@@ -1018,6 +1018,9 @@ pub enum DisplayCoverage {
     /// What the screen shows.
     #[default]
     Screen,
+    /// What the screen shows without this process's own windows, the agent
+    /// cursor overlay among them.
+    ScreenWithoutOwnWindows,
     /// The X11 top-level windows only: the X server refused to read its root
     /// window (rootless Xwayland), and no compositor route captured the
     /// screen, as on WSLg's Weston. Native Wayland windows are missing.
@@ -1028,7 +1031,7 @@ impl DisplayCoverage {
     /// The `capture_coverage` value a tool reports for a partial capture.
     pub fn wire_name(self) -> &'static str {
         match self {
-            Self::Screen => "screen",
+            Self::Screen | Self::ScreenWithoutOwnWindows => "screen",
             Self::X11WindowsOnly => "x11_windows_only",
         }
     }

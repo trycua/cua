@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use cua_driver_testkit::e2e::{
     execute_case, native_background_case, native_foreground_case, native_readonly_case,
-    recording_evidence, CaseSpec, Delivery, DisplayServer, DriverRoute, Evidence, Observation,
-    OracleKind, RefusalCode, Targeting,
+    recording_evidence, wayland_input_route, CaseSpec, Delivery, DisplayServer, DriverRoute,
+    Evidence, Observation, OracleKind, RefusalCode, Targeting,
 };
 use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::run_with_background_oracles;
@@ -411,7 +411,7 @@ fn harness_gtk3_modified_click_preserves_selection() {
             "gtk3",
             "modified_click_selection",
             Targeting::Ax,
-            DriverRoute::LinuxWaylandVirtualPointer,
+            wayland_input_route(),
         )
         .expecting_refusal(vec![RefusalCode::BackgroundUnavailable])
     } else {
@@ -1462,10 +1462,8 @@ fn run_catalog_row(row: CatalogRow) {
             DriverRoute::LinuxAtSpiAction
         } else if row.delivery == Delivery::Background && hyprland_agent_seats() {
             DriverRoute::LinuxHyprlandIsolatedInput
-        } else if std::env::var_os("CUA_INJECT_SOCKET").is_some() {
-            DriverRoute::LinuxCuaCompositorInject
         } else {
-            DriverRoute::LinuxWaylandVirtualPointer
+            wayland_input_route()
         }
     } else {
         row.route

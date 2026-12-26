@@ -414,9 +414,24 @@ authoritative frame and buffer geometry, observation, capture, and verified
 target activation. A portal/libei grant persists until the user revokes it, so
 subsequent driver processes do not reopen the consent dialog.
 KDE requires the optional Cua KWin helper with its input gate (protocol 2),
-built against the host's KWin; no canonical row builds it yet. Portal
-availability by itself is not evidence that input can be sent safely to a
-named window.
+built against the host's KWin. Portal availability by itself is not evidence
+that input can be sent safely to a named window.
+The `gnome` and `kde` lanes run GNOME Shell on Mutter's headless backend and
+KWin on its virtual backend, with the distribution's portal and PipeWire. Their
+observer reads focus, stacking and geometry from the compositor's Cua helper,
+which the driver reads too, so those two lanes have no second source for window
+state; delivery is still judged by the fixture's own state. The runner consents
+once per session, by pressing the button of the portal's real dialog, and every
+test's daemon starts from that grant. Neither lane runs the GTK4 selection
+fixture, which is X11-only, and GNOME has no overlay-idle rows, because Mutter
+has no layer shell. Both limits are written to the artifacts as typed
+limitations.
+On KDE two shared contracts differ. A right or double click addressed by element
+must refuse with `foreground_unavailable` in the foreground, because the KWin
+input gate takes only a point the caller verified; the same gestures by pixel are
+delivered. And the typed SDK cell uses the daemon that launched the fixture
+instead of an in-process runtime, as on macOS: KWin grants its interfaces only to
+the registered driver binary.
 Standard Wayland does not expose the physical pointer position, so canonical
 Wayland rows do not claim the real-cursor preservation oracle. Focus, full
 occlusion, sentinel input isolation, liveness, and fixture-state oracles remain

@@ -137,16 +137,19 @@ The canonical GUI runners execute the complete Rust harness catalog:
 Linux X11/session: scripts/ci/linux/run-rust-e2e.sh
 Linux Sway:        scripts/ci/linux/run-rust-e2e-wayland.sh
 Linux niri:        CUA_E2E_WAYLAND_SESSION=niri scripts/ci/linux/run-rust-e2e-wayland.sh
+Linux GNOME:       CUA_E2E_WAYLAND_SESSION=gnome scripts/ci/linux/run-rust-e2e-wayland.sh
+Linux KDE:         CUA_E2E_WAYLAND_SESSION=kde scripts/ci/linux/run-rust-e2e-wayland.sh
 Linux nested:      scripts/ci/linux/run-rust-e2e-inject.sh
-Linux GNOME/KDE:   scripts/ci/linux/run-rust-e2e-desktop.sh <gnome|kde>
+Linux own login:   scripts/ci/linux/run-rust-e2e-desktop.sh <gnome|kde>
 Linux real Xorg:   scripts/ci/linux/run-rust-e2e-desktop.sh xorg
 Windows:           .\scripts\ci\windows\run-rust-e2e.ps1 -RequireGui
 macOS:             scripts/ci/macos/run-rust-e2e.sh
 ```
 
-The Sway runner creates a controlled stock-wlroots session; Nix owns the Linux
-source/package gate and the optional nested `cua-compositor` session. GNOME,
-KDE, real Xorg, Windows, and macOS use an existing graphical login (Windows:
+The Wayland runner creates a controlled session: stock wlroots, niri, or a
+headless GNOME Shell or KWin. Nix owns the Linux source/package gate and the
+optional nested `cua-compositor` session. The `run-rust-e2e-desktop.sh` runner,
+Windows, and macOS use an existing graphical login (Windows:
 an interactive console or RDP session; macOS: a logged-in session with
 Accessibility and Screen Recording). See
 [`docs/test-harnesses-guide.md`](docs/test-harnesses-guide.md) and, for macOS in

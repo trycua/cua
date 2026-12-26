@@ -32,8 +32,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use cua_driver_testkit::e2e::{
-    execute_case, recording_evidence, CaseSpec, Delivery, DriverRoute, Evidence, Observation,
-    OracleKind, Scope, Targeting,
+    execute_case, recording_evidence, wayland_input_route, CaseSpec, Delivery, Evidence,
+    Observation, OracleKind, Scope, Targeting,
 };
 use cua_driver_testkit::{harness_app, Driver, McpDriver};
 use serde::Serialize;
@@ -547,7 +547,7 @@ fn wayland_presentation_feedback_attributes_action_latency_across_the_boundary()
         Targeting::Px,
         Delivery::Foreground,
         Scope::Window,
-        DriverRoute::LinuxWaylandVirtualPointer,
+        wayland_input_route(),
         vec![OracleKind::FixtureState],
     );
     execute_case(case, |evidence| {

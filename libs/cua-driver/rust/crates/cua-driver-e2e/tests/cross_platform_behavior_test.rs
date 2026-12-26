@@ -1169,6 +1169,21 @@ fn run_pointer_action(
     if let Some(code) = background_refusal_code(&response, delivery) {
         return refused_without_fixture_mutation(fixture, &journal_before, code, &response);
     }
+    if delivery == "foreground" && addressing == "ax" && kwin_gates_element_gesture(action) {
+        assert!(
+            response.is_error()
+                && response.structured()["code"] == "foreground_unavailable"
+                && response.structured()["effect"] == "refused"
+                && response
+                    .text()
+                    .contains("its compositor accepts only a verified point"),
+            "{}: {action} by element did not refuse exactly: {}",
+            fixture.name,
+            response.raw
+        );
+        let code = RefusalCode::ForegroundUnavailable;
+        return refused_without_fixture_mutation(fixture, &journal_before, code, &response);
+    }
     assert!(
         !response.is_error(),
         "{}: {action} {addressing}/{delivery} failed: {}",
@@ -1186,6 +1201,13 @@ fn run_pointer_action(
         );
     }
     delivered_observation()
+}
+
+/// Whether KWin leaves this gesture on an element without a route. AT-SPI has no
+/// such action, and KWin's input gate takes only a point the caller verified,
+/// not one the driver derives from the element's frame.
+fn kwin_gates_element_gesture(action: &str) -> bool {
+    matches!(action, "right_click" | "double_click") && cua_driver_testkit::e2e::kwin_session()
 }
 
 fn delivered_observation() -> Observation {
@@ -1288,8 +1310,14 @@ fn run_typed_sdk_native_window(fixture: &mut Fixture) -> Observation {
             .expect("canonical macOS harness must specify its authorized daemon socket");
         CuaDriver::connect(Some(socket)).expect("connect SDK to authorized macOS daemon")
     };
+    // KWin grants its interfaces to the registered driver only, and a window
+    // handle there belongs to the process that listed the window, so the SDK
+    // talks to the daemon that listed the fixture's.
     #[cfg(not(target_os = "macos"))]
-    let sdk = {
+    let sdk = if cua_driver_testkit::e2e::kwin_session() {
+        CuaDriver::connect(Some(fixture.driver.socket().to_owned()))
+            .expect("connect SDK to the fixture's KWin daemon")
+    } else {
         use cua_driver_sdk::{
             ConfiguredDriverOptions, RuntimeAuthorizationOptions, SessionPermissionMode,
         };
@@ -2051,10 +2079,15 @@ fn shared_case_with_native_hyprland(
             }
             _ => Vec::new(),
         }
+    } else if delivery_kind == Delivery::Foreground
+        && targeting == Targeting::Ax
+        && kwin_gates_element_gesture(action)
+    {
+        vec![RefusalCode::ForegroundUnavailable]
     } else {
         Vec::new()
     };
-    let expected_background_refusal = !expected_refusals.is_empty();
+    let expected_refusal = !expected_refusals.is_empty();
     let mut oracles = vec![OracleKind::FixtureState];
     if delivery_kind == Delivery::Background {
         oracles.extend([
@@ -2067,7 +2100,7 @@ fn shared_case_with_native_hyprland(
         {
             oracles.push(OracleKind::Cursor);
         }
-        if !expected_background_refusal
+        if !expected_refusal
             && cfg!(target_os = "windows")
             && (matches!(action, "press_key" | "hotkey" | "type_submit")
                 || (action == "type_text" && targeting == Targeting::Px))
@@ -2119,7 +2152,7 @@ fn shared_case_with_native_hyprland(
         route,
         oracles,
     );
-    if expected_background_refusal {
+    if expected_refusal {
         case.expecting_refusal(expected_refusals)
     } else {
         case

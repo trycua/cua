@@ -278,6 +278,8 @@ allowed, and the desktop-side-effect oracles pass.
 | Linux X11 Harness E2E | Nix X11 session | `scripts/ci/linux/run-rust-e2e.sh` |
 | Linux Sway Harness E2E | Controlled wlroots session | `scripts/ci/linux/run-rust-e2e-wayland.sh` |
 | Linux niri Harness E2E | Nested niri in a headless cage | `CUA_E2E_WAYLAND_SESSION=niri scripts/ci/linux/run-rust-e2e-wayland.sh` |
+| Linux GNOME Harness E2E | Headless GNOME Shell 46 on Ubuntu 24.04 | `CUA_E2E_WAYLAND_SESSION=gnome scripts/ci/linux/run-rust-e2e-wayland.sh` |
+| Linux KDE Harness E2E | Headless KWin 6 on the current Ubuntu runner | `CUA_E2E_WAYLAND_SESSION=kde scripts/ci/linux/run-rust-e2e-wayland.sh` |
 | Linux nested-compositor E2E | Controlled experimental session | `scripts/ci/linux/run-rust-e2e-inject.sh` |
 | Linux representative desktop E2E | Existing GNOME, KDE, or Xorg login | `scripts/ci/linux/run-rust-e2e-desktop.sh <desktop>` |
 | macOS Harness E2E | Maintainer Lume SIP-off worker with a logged-in session and inherited grants, or a disposable worker prepared with the checked-in macOS consent seed helper | `libs/cua-driver/tests/runners/macos-lume/run-all.sh` |

@@ -137,12 +137,15 @@ if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
   export CUA_ATSPI_DEBUG=1
 fi
 
-if [[ -n "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" ]]; then
+if [[ -n "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" \
+    && "${CUA_E2E_COMPOSITOR}" != gnome-mutter && "${CUA_E2E_COMPOSITOR}" != kwin ]]; then
   command -v wf-recorder >/dev/null || { echo "wf-recorder is required for native Wayland E2E videos" >&2; exit 1; }
   command -v grim >/dev/null || { echo "grim is required for native Wayland capture fallback" >&2; exit 1; }
   command -v wtype >/dev/null || { echo "wtype is required for native Wayland keyboard input" >&2; exit 1; }
 else
-  command -v ffmpeg >/dev/null || { echo "ffmpeg is required for X11 E2E trajectory videos" >&2; exit 1; }
+  # Mutter and KWin have no wlroots protocols: the driver encodes their frames
+  # with ffmpeg, as it does on X11.
+  command -v ffmpeg >/dev/null || { echo "ffmpeg is required for X11, GNOME, and KDE E2E trajectory videos" >&2; exit 1; }
 fi
 command -v ffprobe >/dev/null || { echo "ffprobe is required for E2E trajectory validation" >&2; exit 1; }
 command -v jq >/dev/null || { echo "jq is required for E2E ownership validation" >&2; exit 1; }
@@ -222,6 +225,11 @@ for fixture in "${required_fixtures[@]}"; do
   fi
 done
 
+if [[ -n "${CUA_E2E_OPERATOR_SETUP:-}" ]]; then
+  echo "[SETUP] One-time grants of this desktop's user"
+  "${CUA_E2E_OPERATOR_SETUP}"
+fi
+
 FAILURE_COUNT=0
 
 run_report() {
@@ -271,6 +279,23 @@ run_test() {
   fi
 }
 
+record_overlay_limitation() {
+  local display_server="$1" reason="$2"
+  jq -n \
+    --arg display_server "${display_server}" \
+    --arg reason "${reason}" \
+    '{
+      schema: "cua-e2e-limitation-v1",
+      platform: "linux",
+      display_server: $display_server,
+      harness: "wayland-overlay",
+      test: "wayland-overlay-idle",
+      status: "not_applicable",
+      reason: $reason
+    }' > "${ARTIFACT_DIR}/wayland-overlay-idle-limitation.json"
+  echo "[LIMITATION] wayland-overlay-idle: ${reason}"
+}
+
 if [[ "${RUN_SHARED_CHECKS}" == 1 ]]; then
   run_test protected-permission-prompt-socket \
     "${test_runner[@]}" test -p cua-driver "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
@@ -314,16 +339,23 @@ fi
 
 if [[ "${SUITE}" == native || "${SUITE}" == all ]]; then
   if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
-    run_test wayland-overlay-idle-no-overlay \
-      "${test_runner[@]}" test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
-        --test wayland_overlay_idle_test -- \
-        --ignored --exact no_overlay_flag_never_starts_wayland_overlay_thread \
-        --nocapture --test-threads=1
-    run_test wayland-overlay-idle-recovery \
-      "${test_runner[@]}" test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
-        --test wayland_overlay_idle_test -- \
-        --ignored --exact wayland_overlay_quiesces_and_recovers_after_capture_and_cursor_activity \
-        --nocapture --test-threads=1
+    if [[ "${CUA_E2E_COMPOSITOR}" == gnome-mutter ]]; then
+      # Mutter has no layer shell: GNOME Shell draws the cursor through the
+      # Shell helper, so the overlay thread these cases watch never starts.
+      record_overlay_limitation wayland \
+        "Mutter has no layer shell, so the driver's Wayland overlay thread never starts on GNOME; the Shell helper draws the agent cursor, which agent-cursor-showcase covers."
+    else
+      run_test wayland-overlay-idle-no-overlay \
+        "${test_runner[@]}" test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+          --test wayland_overlay_idle_test -- \
+          --ignored --exact no_overlay_flag_never_starts_wayland_overlay_thread \
+          --nocapture --test-threads=1
+      run_test wayland-overlay-idle-recovery \
+        "${test_runner[@]}" test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+          --test wayland_overlay_idle_test -- \
+          --ignored --exact wayland_overlay_quiesces_and_recovers_after_capture_and_cursor_activity \
+          --nocapture --test-threads=1
+    fi
 
     # Native Wayland only, matching the condition under which this
     # fixture is built and required above. The XWayland lane exports
@@ -389,19 +421,8 @@ if [[ "${SUITE}" == native || "${SUITE}" == all ]]; then
     # X11 never starts the Wayland layer-shell overlay thread, so its absence
     # there proves nothing about --no-overlay. Record the limitation instead
     # of reporting a vacuous pass.
-    limitation="The Wayland overlay lifecycle cases need a native Wayland session; X11 cannot start the layer-shell overlay thread."
-    jq -n \
-      --arg reason "${limitation}" \
-      '{
-        schema: "cua-e2e-limitation-v1",
-        platform: "linux",
-        display_server: "x11",
-        harness: "wayland-overlay",
-        test: "wayland-overlay-idle",
-        status: "not_applicable",
-        reason: $reason
-      }' > "${ARTIFACT_DIR}/wayland-overlay-idle-limitation.json"
-    echo "[LIMITATION] wayland-overlay-idle: ${limitation}"
+    record_overlay_limitation x11 \
+      "The Wayland overlay lifecycle cases need a native Wayland session; X11 cannot start the layer-shell overlay thread."
   fi
   run_test agent-cursor-showcase \
     "${test_runner[@]}" test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
@@ -417,10 +438,10 @@ if [[ "${SUITE}" == native || "${SUITE}" == all ]]; then
         --test harness_gtk4_test -- \
         --ignored --nocapture --test-threads=1
   else
-    # The GTK4 selection fixture is explicitly X11-only. Native Sway runs
-    # headless pixman and cannot initialize its EGL renderer, so record the
-    # typed environment limitation instead of manufacturing a pass/failure.
-    limitation="X11-only GTK4 fixture is not run in native Wayland/Sway; GTK4 coverage runs in the canonical X11 lane."
+    # The GTK4 selection fixture is explicitly X11-only, and a headless
+    # software session cannot initialize its EGL renderer, so record the typed
+    # environment limitation instead of manufacturing a pass/failure.
+    limitation="X11-only GTK4 fixture is not run in native Wayland sessions; GTK4 coverage runs in the canonical X11 lane."
     jq -n \
       --arg reason "${limitation}" \
       '{

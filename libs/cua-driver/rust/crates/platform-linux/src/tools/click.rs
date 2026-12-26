@@ -717,14 +717,35 @@ fn wayland_element_click(
     crate::wayland::click_window(req, pid, xid, (x, y), aim, count, button)
 }
 
+const NO_WAYLAND_POINTER: &str =
+    "foreground_unavailable: this Wayland element has no pointer fallback (";
+const NO_WAYLAND_POINTER_SUGGESTION: &str =
+    "Use invoke_menu for a menu command or click a verified pixel with x and y.";
+
 fn no_wayland_pointer(reason: impl std::fmt::Display) -> anyhow::Error {
     let reason = reason.to_string();
     let reason = reason
         .strip_prefix("foreground_unavailable: ")
         .unwrap_or(&reason);
-    anyhow::anyhow!(
-        "foreground_unavailable: this Wayland element has no pointer fallback ({reason}). Use invoke_menu for a menu command or click a verified pixel with x and y."
-    )
+    anyhow::anyhow!("{NO_WAYLAND_POINTER}{reason}). {NO_WAYLAND_POINTER_SUGGESTION}")
+}
+
+/// The result of a failed [`wayland_element_click`]. An element without a point
+/// is refused before any input goes out, so the action record must say so and
+/// not that nobody could check the effect. Raising the window doesn't help it.
+fn wayland_element_click_error(error: anyhow::Error) -> ToolResult {
+    let text = error.to_string();
+    let mut result = input_error_result(error);
+    if !text.starts_with(NO_WAYLAND_POINTER) {
+        return result;
+    }
+    if let Some(structured) = result.structured_content.as_mut() {
+        structured["effect"] = json!("refused");
+        if crate::wayland::compositor::refusal_suggestion(&text).is_none() {
+            structured["suggestion"] = json!(NO_WAYLAND_POINTER_SUGGESTION);
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1619,7 +1640,7 @@ impl super::backend::Native {
                             crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
                         )
                     }
-                    Ok(Err(error)) => input_error_result(error),
+                    Ok(Err(error)) => wayland_element_click_error(error),
                     Err(error) => ToolResult::error(format!("Task error: {error}")),
                 };
             }

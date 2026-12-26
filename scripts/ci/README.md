@@ -130,7 +130,7 @@ never certify.
 | `libs/cua-driver/tests/runners/macos-lume/run-all.sh` | Logged-in, TCC-authorized Lume worker; every complete run includes the standalone-browser matrix | Canonical: macOS |
 | `scripts/ci/macos/run-rust-e2e.sh` | Called by the Lume wrapper and the hosted macOS script | Matrix implementation behind the macOS rows; refuses to run without the wrapper's unrestricted daemon |
 | `scripts/ci/run-rust-standalone-browser-e2e.sh`, `scripts/ci/windows/run-rust-standalone-browser-e2e.ps1` | `e2e-rust-standalone-browsers.yml`; the macOS Lume wrapper runs it as well | Scoped gate for browser-facing changes. Each OS builds the driver, test binary, report binary and Electron sentinel once. Linux X11 runs Chrome, Brave and Helium with `CUA_E2E_PREBUILT_DIR`. Windows runs Chrome and Edge with `-PrebuiltDir`. |
-| `scripts/ci/linux/run-rust-e2e-wayland.sh`, `run-rust-e2e-inject.sh` | `e2e-rust-linux-wayland.yml` (`sway`, `sway-xwayland`, `cua-compositor`, `niri`) | Scoped gate: native Wayland compositor lanes, kept separate from X11 |
+| `scripts/ci/linux/run-rust-e2e-wayland.sh`, `run-rust-e2e-inject.sh` | `e2e-rust-linux-wayland.yml` (`sway`, `sway-xwayland`, `cua-compositor`, `niri`, `gnome`, `kde`) | Scoped gate: native Wayland compositor lanes, kept separate from X11 |
 | `run-rust-e2e.sh` in a native Hyprland desktop, plus the allowlisted `hyprland_*` rows | Maintainer's prepared native Hyprland desktop | Scoped gate: native Hyprland; no automated lane |
 | `scripts/ci/macos/run-hosted-rust-e2e.sh` | `e2e-rust-macos.yml` with `mode=hosted` | Supporting: supplemental hosted macOS matrix; does not replace Lume |
 | `scripts/ci/linux/run-rust-e2e-desktop.sh` | Representative GNOME or KDE maintainer desktop | Supporting: environment coverage |
@@ -296,7 +296,7 @@ with each measurement.
 | Runner                          | Session                                                            | Canonical command |
 | ------------------------------- | ------------------------------------------------------------------ | ----------------- |
 | `linux/run-rust-e2e.sh`         | Existing Linux X11 or Wayland desktop                              | no selector       |
-| `linux/run-rust-e2e-wayland.sh` | Headless native Sway, or nested niri with `CUA_E2E_WAYLAND_SESSION=niri` | no selector |
+| `linux/run-rust-e2e-wayland.sh` | Headless native Sway; nested niri, headless GNOME or headless KDE with `CUA_E2E_WAYLAND_SESSION=niri`, `gnome` or `kde` | no selector |
 | `linux/run-rust-e2e-inject.sh`  | Nested `cua-compositor` session                                    | no selector       |
 | `linux/run-rust-e2e-desktop.sh` | Existing representative Linux desktop                              | no selector       |
 | `windows/run-rust-e2e.ps1`      | Windows console/RDP user session                                   | `-RequireGui`     |
@@ -402,6 +402,31 @@ physical pixels, so at 1.5 they are 626x520 logical inside a 1280x720 output. Th
 0.6.0, which otherwise binds `linux-dmabuf` version 4 that a GPU-less niri does
 not offer.
 
+Run the GNOME and KDE lanes with `CUA_E2E_WAYLAND_SESSION=gnome` or `kde`. They
+use distribution packages, not a Nix shell: a desktop's Shell, portal backend,
+settings schemas and plugins have to match each other. The `Install` step of
+`e2e-rust-linux-wayland.yml` lists them. `gnome` runs on Ubuntu 24.04, whose
+GNOME Shell 46 is a release the driver's Shell helper supports (45 to 49), and
+`kde` on the current Ubuntu runner. Both start the compositor on one virtual
+1920x1080 monitor with its own session bus, AT-SPI bus, PipeWire, desktop portal
+and configuration directories, and touch nothing in the caller's home.
+
+- GNOME installs the bundled `winrects@cua` helper for that session, waits until
+  the Shell has finished starting, and closes the overview it opens in.
+- KWin needs a render node, since it serves captures only when it composites
+  with OpenGL. The workflow loads the kernel's `vgem` device for that. The
+  wrapper builds the Cua KWin helper against the installed KWin and loads it from
+  a private plugin directory.
+
+Input, and on KDE video too, goes through the desktop portal, which asks the user
+once. `setup-wayland-e2e-operator.sh` does what a user does: it runs
+`cua-driver kwin-capture on` on KDE, makes the driver open each portal dialog,
+and has `approve-portal-consent.py` press the real dialog's own button through
+its accessibility tree. The portal and its dialog are not stubbed, and a dialog
+that never opens or has changed fails the run. The restore tokens the portal
+hands out are copied into every test's isolated home, the way one user's later
+sessions share them.
+
 Every Wayland mode unsets inherited `WAYLAND_SOCKET`, `NIRI_SOCKET`,
 `SWAYSOCK`, `I3SOCK`, `HYPRLAND_INSTANCE_SIGNATURE`,
 `DBUS_SESSION_BUS_ADDRESS`, and `AT_SPI_BUS_ADDRESS` before it starts its
@@ -415,7 +440,7 @@ the host's activation, so run the wrapper from the Nix shells.
 Run the nested compositor wrapper through
 `nix develop .#cua-driver-inject-e2e`. This environment is experimental and
 proves only the private compositor-owned route. Use `run-rust-e2e-desktop.sh`
-for maintainer checks on representative GNOME, KDE, or real-Xorg sessions.
+for maintainer checks on an existing GNOME, KDE, or real-Xorg login.
 
 The GitHub-hosted Windows workflow is canonical when its strict preflight proves
 an interactive desktop. The workflow also accepts a runner label so maintainers

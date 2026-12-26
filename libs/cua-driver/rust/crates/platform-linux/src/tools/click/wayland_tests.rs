@@ -5,13 +5,17 @@
 //! case runs in a child process whose session names only that fake. Its
 //! `DISPLAY` has no server, so a click that turned to X11 would fail.
 
-use super::{wayland_element_click, wayland_element_refusal};
+use super::{
+    no_wayland_pointer, wayland_element_click, wayland_element_click_error, wayland_element_refusal,
+};
 use crate::atspi::snapshot::CachedElement;
 use crate::atspi::{AtspiIdentity, TokenElement};
 use crate::input::delivery::DeliveryMode;
 use crate::input::Request;
 use crate::wayland::fake_pointer::{serve, OutputSpec, VptrReq};
 use crate::wayland::niri::test_support as niri;
+use cua_driver_contract::ActionEffect;
+use cua_driver_core::action_record::ActionExecutionRecord;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -228,6 +232,30 @@ fn landed(events: &[VptrReq]) -> ((u32, u32), Vec<(u32, u32)>) {
 fn pointer_use(display: &mpsc::Receiver<Vec<VptrReq>>) -> Option<Vec<VptrReq>> {
     let mut used = std::iter::from_fn(|| display.recv_timeout(Duration::from_millis(300)).ok());
     used.find(|events| !events.is_empty())
+}
+
+#[test]
+fn an_element_without_a_point_is_recorded_as_refused_and_a_failed_click_is_not() {
+    let effect = |error| {
+        let result = wayland_element_click_error(error)
+            .structured_content
+            .unwrap();
+        let args = json!({"pid": 1, "element_token": "s1:2", "button": "right", "delivery_mode": "foreground"});
+        let record = ActionExecutionRecord::from_legacy("click", &args, &result).unwrap();
+        (result, record.effect)
+    };
+    let (refused, recorded) = effect(no_wayland_pointer("its window is unknown"));
+    assert_eq!(recorded, ActionEffect::Refused);
+    assert_eq!(refused["code"], "foreground_unavailable");
+    let suggestion = refused["suggestion"].as_str().unwrap();
+    assert!(
+        suggestion.contains("click a verified pixel"),
+        "{suggestion}"
+    );
+
+    let moved = "foreground_unavailable: focus left the window while the click went out";
+    let (_, recorded) = effect(anyhow::anyhow!(moved));
+    assert_eq!(recorded, ActionEffect::Unverifiable);
 }
 
 #[test]

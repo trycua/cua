@@ -14,6 +14,7 @@
 use super::frame::{DesktopFrame, DesktopSnapshot};
 use super::gate::{AimedPoint, InputGate, PointerTarget};
 use super::keyboard_route::{Keyboard, KeyboardVia};
+use crate::capture::DisplayCoverage;
 use crate::input::Request;
 use crate::routes::{
     allow_generic_foreground, try_routes, Backend, Outcome, FOREGROUND_ROUTES, INPUT_GATES,
@@ -167,6 +168,11 @@ pub(super) trait WaylandCompositor: Sync {
 
     fn capture_display(&self) -> Outcome<CapturedImage> {
         Outcome::NotApplicable
+    }
+
+    /// What [`Self::capture_display`] shows, asked after it succeeded.
+    fn display_coverage(&self) -> DisplayCoverage {
+        DisplayCoverage::Screen
     }
 
     /// The pixels of one output, oriented to the layout.

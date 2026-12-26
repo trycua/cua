@@ -2029,7 +2029,7 @@ fn kwin_surface_origin(
 /// Maximum allowed client-side shadow margin on any edge (in logical pixels),
 /// keeping normal toolkit drop shadows while rejecting oversized `wl_buffer`
 /// surfaces.
-const MAX_KWIN_SHADOW_MARGIN: i32 = 256;
+const MAX_SHADOW_MARGIN: i32 = 256;
 
 /// [`kwin_surface_origin`] for a client that draws its own shadow around the
 /// window, from where KWin's helper places its surface. The toolkit's frame is
@@ -2069,10 +2069,87 @@ fn kwin_shadowed_surface_origin(
         && window.h > 0
         && [left, top, right, bottom]
             .into_iter()
-            .all(|margin| (0..=MAX_KWIN_SHADOW_MARGIN).contains(&margin));
+            .all(|margin| (0..=MAX_SHADOW_MARGIN).contains(&margin));
     let whole = (frame.0, frame.1) == (0, 0) && near(frame, (0, 0, surface.w, surface.h));
     (around && (whole || near(frame, (left, top, window.w, window.h))))
         .then_some((surface.x, surface.y))
+}
+
+/// Where a client's Window extents start on a GNOME desktop, from its toplevel's
+/// own Screen extents and where Mutter puts that window. A native Wayland client
+/// doesn't know its place on screen, so its toplevel starts at (0,0): with the
+/// size of its whole surface, shadow included (GTK 3, Chromium), or of the
+/// window Mutter manages (GTK 4). `None` for anything else, such as an XWayland
+/// client, whose own Screen extents are right.
+fn mutter_surface_origin(
+    toplevel: (i32, i32, i32, i32),
+    placement: crate::wayland::shell_helper::Placement,
+) -> Option<(i32, i32)> {
+    let (0, 0, width, height) = toplevel else {
+        return None;
+    };
+    let (x, y, window_width, window_height) = placement.frame;
+    let sides = width.checked_sub(i32::try_from(window_width).ok()?)?;
+    let ends = height.checked_sub(i32::try_from(window_height).ok()?)?;
+    // Mutter's geometry is rounded under a display scale.
+    if sides.abs() <= 1 && ends.abs() <= 1 {
+        return Some((x, y));
+    }
+    let left = x.checked_sub(placement.surface.0)?;
+    let top = y.checked_sub(placement.surface.1)?;
+    [left, top, sides.checked_sub(left)?, ends.checked_sub(top)?]
+        .into_iter()
+        .all(|margin| (0..=MAX_SHADOW_MARGIN).contains(&margin))
+        .then_some(placement.surface)
+}
+
+/// [`mutter_surface_origin`] of the window `xid`. `None` off GNOME, or without
+/// a Shell helper that places the window.
+async fn mutter_origin(
+    pid: u32,
+    xid: u64,
+    toplevel: Option<&AccessibleProxy<'_>>,
+) -> Option<(i32, i32)> {
+    let toplevel = toplevel?;
+    let placement = bounded_blocking(move || {
+        exact_wayland_origin_required(xid)
+            .then(|| crate::wayland::shell_helper::window_placement(pid, xid))
+            .flatten()
+    })
+    .await
+    .flatten()?;
+    mutter_surface_origin(extents_in(toplevel, CoordType::Screen).await?, placement)
+}
+
+/// The toplevel `acc` is in: its ancestor right below the application.
+async fn toplevel_of<'a>(
+    conn: &'a AccessibilityConnection,
+    acc: &AccessibleProxy<'a>,
+) -> Option<AccessibleProxy<'a>> {
+    let mut node = acc.clone();
+    for _ in 0..MAX_TOPLEVEL_DISTANCE {
+        let parent = RawObjectRef::from_atspi(&call(node.parent()).await?.ok()?)?;
+        let parent = call(accessible_for(conn, &parent)).await?.ok()?;
+        if call(parent.get_role()).await?.ok()? == atspi::Role::Application {
+            return Some(node);
+        }
+        node = parent;
+    }
+    None
+}
+
+/// Ancestors [`toplevel_of`] visits before it gives up on a broken tree.
+const MAX_TOPLEVEL_DISTANCE: usize = 64;
+
+/// The toplevel of the scoped window in a walk.
+fn scoped_toplevel<'a, 'b>(
+    visited: &'a [Visited<'b>],
+    scoped_frame: Option<usize>,
+) -> Option<&'a Visited<'b>> {
+    let scope = scoped_frame?;
+    visited
+        .iter()
+        .find(|node| node.frame_ordinal == scope && node.depth == 0 && node.has_component)
 }
 
 #[derive(Clone, Copy)]
@@ -2240,6 +2317,66 @@ fn xwayland_surface_origin(
         window.0.checked_add(border)?,
         window.1.checked_add(title_bar.max(0))?,
     ))
+}
+
+#[cfg(test)]
+mod mutter_surface_origin_tests {
+    use super::{mutter_surface_origin, MAX_SHADOW_MARGIN};
+    use crate::wayland::shell_helper::Placement;
+
+    // Toplevels of the harness apps on GNOME Shell 46, as measured.
+    const GTK3: Placement = Placement {
+        frame: (118, 128, 560, 757),
+        surface: (92, 105),
+    };
+    const CHROMIUM: Placement = Placement {
+        frame: (678, 128, 896, 736),
+        surface: (656, 109),
+    };
+    const GTK4: Placement = Placement {
+        frame: (118, 885, 420, 187),
+        surface: (104, 873),
+    };
+
+    #[test]
+    fn extents_start_where_the_rectangle_the_toolkit_means_does() {
+        assert_eq!(
+            mutter_surface_origin((0, 0, 612, 809), GTK3),
+            Some((92, 105))
+        );
+        assert_eq!(
+            mutter_surface_origin((0, 0, 940, 780), CHROMIUM),
+            Some((656, 109))
+        );
+        assert_eq!(
+            mutter_surface_origin((0, 0, 420, 187), GTK4),
+            Some((118, 885))
+        );
+        // A maximized or tiled window has no shadow.
+        let flush = Placement {
+            frame: (0, 32, 1920, 1048),
+            surface: (0, 32),
+        };
+        assert_eq!(
+            mutter_surface_origin((0, 0, 1920, 1048), flush),
+            Some((0, 32))
+        );
+    }
+
+    #[test]
+    fn a_client_that_knows_its_place_or_does_not_fit_has_no_origin_here() {
+        let (x, y) = GTK3.surface;
+        for toplevel in [
+            (x, y, 612, 809),
+            (0, 0, 0, 0),
+            (0, 0, 585, 809),
+            (0, 0, 612, 779),
+            (0, 0, 560 + 26 + MAX_SHADOW_MARGIN + 1, 809),
+            (0, 0, i32::MIN, i32::MAX),
+        ] {
+            assert_eq!(mutter_surface_origin(toplevel, GTK3), None, "{toplevel:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -8744,7 +8881,8 @@ pub fn element_bounds_ref(
         ));
     }
     let offset = window_to_screen_offset(pid, xid, None);
-    require_exact_origin(offset, xid, exact_wayland_origin_required(xid))?;
+    let on_gnome = exact_wayland_origin_required(xid);
+    require_exact_origin(offset, xid, on_gnome)?;
     let coord = if offset.is_some() {
         CoordType::Window
     } else {
@@ -8769,6 +8907,14 @@ pub fn element_bounds_ref(
                 Some(Err(e)) => return Err(anyhow!("Component unavailable: {e}")),
                 None => return Err(anyhow!("cached element did not answer in time")),
             };
+            let mutter_surface = if on_gnome {
+                let toplevel = toplevel_of(conn, &acc).await;
+                mutter_origin(pid, xid, toplevel.as_ref()).await
+            } else {
+                None
+            };
+            let offset = mutter_surface.or(offset);
+            let origin_attested = origin_attested || mutter_surface.is_some();
             if coord == CoordType::Window {
                 if let Some(Ok(raw)) = call(component.get_extents(CoordType::Screen)).await {
                     if screen_answer_overrides_window(raw, display, origin_attested) {
@@ -11708,6 +11854,8 @@ fn element_bounds_by_walk(pid: u32, xid: u64, idx: usize) -> Result<(i32, i32, u
             } = collect_visited_bounded(conn, pid, xid, None, None)
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
+            let toplevel = scoped_toplevel(&visited, scoped_frame).map(|node| &node.acc);
+            let offset = mutter_origin(pid, xid, toplevel).await.or(offset);
             let web_document_origin = web_document_origin_for_visited(&visited, pid, xid, None)
                 .await
                 .unwrap_or((0, 0));
@@ -12189,9 +12337,19 @@ async fn web_document_origin_for_visited(
         Surface::Sway { content } => Some(content),
         _ => None,
     });
-    let document_is_separate = visited.iter().any(|node| {
-        scoped_frame.is_none_or(|scope| node.frame_ordinal == scope) && node.web_view.is_some()
-    });
+    let web_view = visited
+        .iter()
+        .filter(|node| scoped_frame.is_none_or(|scope| node.frame_ordinal == scope))
+        .find_map(|node| node.web_view);
+    let document_is_separate = web_view.is_some();
+    if let Some(view) = web_view {
+        if bounded_blocking(move || exact_wayland_origin_required(xid)).await? {
+            let toplevel = top_level_component_node(visited, scoped_frame)?;
+            let toplevel = extents_in(&toplevel.acc, CoordType::Screen).await?;
+            let shifts = web_view_shifts(visited, scoped_frame).await;
+            return web_view_origin(*shifts.get(&view)?, toplevel);
+        }
+    }
     // Only a correlated AX frame proves these document dimensions belong to
     // the named client; an application-wide walk could select a sibling.
     let hyprland_window = if document_is_separate
@@ -12641,7 +12799,7 @@ fn lone_top_level_proves_window(pid: u32, xid: u64) -> bool {
         pid,
         xid,
         crate::wayland::shell_helper::gnome_shell_session,
-        || crate::wayland::shell_helper::trusted_window_ids_for_pid(pid),
+        || crate::wayland::shell_helper::trusted_top_level_ids_for_pid(pid),
     )
 }
 
@@ -12672,7 +12830,7 @@ fn window_scope_proven(pid: u32, xid: u64, scoped_frame: Option<usize>) -> bool 
         scoped_frame,
         false,
         crate::wayland::shell_helper::gnome_shell_session,
-        || crate::wayland::shell_helper::trusted_window_ids_for_pid(pid),
+        || crate::wayland::shell_helper::trusted_top_level_ids_for_pid(pid),
     )
 }
 
@@ -12703,7 +12861,7 @@ fn gnome_window_bound_element(
     if xid == 0 || !crate::wayland::is_wayland() || crate::wayland::hyprland::is_session() {
         return Ok(());
     }
-    let shell_windows = crate::wayland::shell_helper::trusted_window_ids_for_pid(pid);
+    let shell_windows = crate::wayland::shell_helper::trusted_top_level_ids_for_pid(pid);
     if shell_windows.is_none() && !crate::wayland::shell_helper::gnome_shell_session() {
         return Ok(());
     }
@@ -12815,7 +12973,7 @@ pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Res
         if xid == 0 || !crate::wayland::is_wayland() || crate::wayland::hyprland::is_session() {
             return Ok(false);
         }
-        let windows = crate::wayland::shell_helper::trusted_window_ids_for_pid(pid);
+        let windows = crate::wayland::shell_helper::trusted_top_level_ids_for_pid(pid);
         if windows.is_none() && !crate::wayland::shell_helper::gnome_shell_session() {
             return Ok(false);
         }
@@ -12908,7 +13066,7 @@ async fn kwin_origin(
     if pid == 0 || xid == 0 || !crate::wayland::is_wayland() {
         return None;
     }
-    let scope = scoped_frame?;
+    let root = scoped_toplevel(visited, scoped_frame)?;
     if !kwin_capture::listed(xid) || kwin_capture::popup_owner(xid).is_some() {
         return None;
     }
@@ -12920,9 +13078,6 @@ async fn kwin_origin(
     {
         return None;
     }
-    let root = visited
-        .iter()
-        .find(|node| node.frame_ordinal == scope && node.depth == 0 && node.has_component)?;
     let frame = extents_in(&root.acc, CoordType::Screen).await?;
     bounded_blocking(move || {
         if !kwin_capture::knows_window(xid) || kwin_capture::popup_owner(xid).is_some() {
@@ -12994,6 +13149,18 @@ fn translation(from: (i32, i32, i32, i32), to: (i32, i32, i32, i32)) -> Option<(
     Some((to.0.checked_sub(from.0)?, to.1.checked_sub(from.1)?))
 }
 
+/// Where a web view is in its toplevel, from its entry in [`web_view_shifts`] and
+/// the toplevel's Screen extents. A page's Window extents start at the view, not
+/// at the toplevel like those of the widgets around it, so a GNOME window's
+/// origin (see [`mutter_origin`]) leaves out the shadow and header bar the client
+/// draws around the page.
+fn web_view_origin(shift: (i32, i32), toplevel: (i32, i32, i32, i32)) -> Option<(i32, i32)> {
+    Some((
+        shift.0.checked_sub(toplevel.0)?,
+        shift.1.checked_sub(toplevel.1)?,
+    ))
+}
+
 /// What to add to a node's Window extents for its `wanted` ones, or `None` to
 /// ask for `wanted` itself. A view's own scroll bars are outside its page and
 /// answer Window like Screen, so the page's offset is not theirs.
@@ -13050,7 +13217,13 @@ async fn element_and_display_bounds(
             Some(KwinOrigin::Screen { scale }) => (None, true, scale),
             None => (None, false, None),
         };
-    let offset = kwin_surface.or(offset);
+    let mutter_surface = mutter_origin(
+        pid,
+        xid,
+        scoped_toplevel(visited, scoped_frame).map(|node| &node.acc),
+    )
+    .await;
+    let offset = kwin_surface.or(mutter_surface).or(offset);
     if crate::wayland::is_wayland()
         && (crate::wayland::hyprland::is_session() || crate::wayland::niri::is_session())
         && (offset.is_none() || scoped_frame.is_none())
@@ -13235,6 +13408,7 @@ async fn element_and_display_bounds(
     // calls instead of serializing thousands of unrealized menu components.
     // Preserve original indices, all extents checks, and per-call timeouts.
     let origin_attested = kwin_surface.is_some()
+        || mutter_surface.is_some()
         || bounded_blocking(move || native_wayland_origin_attested(pid, xid))
             .await
             .unwrap_or(false);
@@ -13650,7 +13824,9 @@ mod screen_extents_tests {
 
 #[cfg(test)]
 mod screen_override_tests {
-    use super::{project_screen_extents, screen_answer_overrides_window};
+    use super::{
+        project_screen_extents, screen_answer_overrides_window, translation, web_view_origin,
+    };
 
     #[test]
     fn attested_origin_rejects_window_local_screen_answer() {
@@ -13707,6 +13883,23 @@ mod screen_override_tests {
             project_screen_extents((i32::MIN, i32::MIN, 1, 1), (955, 349), None),
             None
         );
+    }
+
+    #[test]
+    fn a_page_on_gnome_is_below_its_windows_shadow_and_header_bar() {
+        // A Tauri window on GNOME Shell 46: Mutter puts its surface at (33,92)
+        // and the visible window, 26 px in and 23 px down, at (59,115).
+        let toplevel = (0, 0, 952, 849);
+        let shift = translation((0, 0, 900, 760), (26, 60, 900, 760)).unwrap();
+        let view = web_view_origin(shift, toplevel);
+        assert_eq!(
+            project_screen_extents((0, 0, 900, 760), (33, 92), view),
+            Some((59, 152, 900, 760))
+        );
+        // A client that knows its place says it for the toplevel too.
+        let placed = web_view_origin((shift.0 + 300, shift.1 + 200), (300, 200, 952, 849));
+        assert_eq!(placed, view);
+        assert_eq!(web_view_origin((i32::MIN, 0), (1, 0, 1, 1)), None);
     }
 
     #[test]

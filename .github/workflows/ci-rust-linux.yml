@@ -232,6 +232,12 @@ jobs:
           ../../../scripts/ci/linux/with-rootless-xwayland.sh \
             cargo test -p platform-linux --lib --locked -- --ignored --exact \
             capture::tests::live_desktop_capture_shows_stacked_windows_at_their_screen_position
+      - name: Run X11 desktop video regression
+        working-directory: libs/cua-driver/rust
+        run: |
+          xvfb-run -a --server-args="-screen 0 1280x800x24" \
+            cargo test -p platform-linux --lib --locked -- --ignored --exact \
+            video::tests::live_x11_video_shows_the_desktop_with_its_pointer
       - name: Run X11 launch_app client-list wake regression
         working-directory: libs/cua-driver/rust
         run: |

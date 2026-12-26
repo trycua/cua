@@ -4,11 +4,12 @@
 use std::{path::Path, process::Command, sync::Arc};
 
 use cua_driver_core::{
+    image_utils::{CapturedImage, RgbaFrame},
     recording::{
         tools::{get_recording_state, start_recording, stop_recording},
         RecordingSession,
     },
-    video::{ffmpeg::FfmpegVideoBackendFactory, set_video_backend_factory},
+    video::{ffmpeg, set_video_backend},
 };
 use serde_json::{json, Value};
 
@@ -123,7 +124,7 @@ async fn shutdown_timeout_stops_the_encoder_behind_a_shim() {
     let directory = tempfile::tempdir().unwrap();
     let started = Instant::now();
     let (response, _) = record_with_encoder(directory.path()).await;
-    // The fixture encoder ignores `q` for 60 s; returning well before that
+    // The fixture encoder ignores the end of its input for 60 s; returning well before that
     // means stop did not wait for it to exit on its own.
     assert!(started.elapsed() < Duration::from_secs(40), "{response}");
     assert!(
@@ -182,7 +183,15 @@ fn run_in_child_process(test_name: &str, mode: &str) {
 }
 
 async fn record_with_encoder(output_dir: &Path) -> (Value, Value) {
-    set_video_backend_factory(Box::new(FfmpegVideoBackendFactory));
+    set_video_backend(|output_path| {
+        ffmpeg::record(output_path, 30, || {
+            Ok(CapturedImage::Rgba(RgbaFrame {
+                width: 4,
+                height: 2,
+                rgba: vec![0; 4 * 2 * 4],
+            }))
+        })
+    });
     let session = Arc::new(RecordingSession::new());
     let started = start_recording(
         &session,

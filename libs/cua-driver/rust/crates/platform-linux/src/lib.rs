@@ -99,7 +99,7 @@ pub mod recording_hooks;
 pub mod security_prompt;
 
 #[cfg(target_os = "linux")]
-pub mod video_wayland;
+mod video;
 
 #[cfg(target_os = "linux")]
 pub mod wayland;

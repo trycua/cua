@@ -1035,15 +1035,9 @@ impl DisplayCoverage {
 }
 
 pub(crate) fn pixels(image: CapturedImage) -> Result<image::RgbaImage> {
-    match image {
-        CapturedImage::Rgba(frame) => {
-            image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
-                .ok_or_else(|| anyhow::anyhow!("incomplete RGBA capture"))
-        }
-        CapturedImage::Png(png) => {
-            Ok(image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.into_rgba8())
-        }
-    }
+    let frame = image.into_rgba()?;
+    image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
+        .ok_or_else(|| anyhow::anyhow!("incomplete RGBA capture"))
 }
 
 pub(crate) fn rgba_frame(image: image::RgbaImage) -> RgbaFrame {
@@ -1052,6 +1046,19 @@ pub(crate) fn rgba_frame(image: image::RgbaImage) -> RgbaFrame {
         height: image.height(),
         rgba: image.into_raw(),
     }
+}
+
+/// The root window as it looks now, at video rate: through the persistent
+/// sessions that read windows, where [`screenshot_display_x11`] starts a
+/// process per call. A recording shows a locked screen as the user sees it, so
+/// this has no lock check.
+pub(crate) fn screenshot_root(root: u32) -> Result<CapturedImage> {
+    capture_window_with_backends(
+        u64::from(root),
+        capture_via_xshm,
+        capture_via_persistent_xgetimage,
+        capture_via_import,
+    )
 }
 
 pub(crate) fn screenshot_display_x11() -> Result<(CapturedImage, DisplayCoverage)> {

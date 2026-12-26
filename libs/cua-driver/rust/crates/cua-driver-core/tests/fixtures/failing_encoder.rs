@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use std::io::{self, Read};
+use std::io;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -31,26 +31,22 @@ fn main() {
         pid_file.push(".encoder-pid");
         std::fs::write(pid_file, std::process::id().to_string()).unwrap();
     }
-    let mut byte = [0];
-    while io::stdin().read_exact(&mut byte).is_ok() {
-        if byte[0] == b'q' {
-            match mode.as_str() {
-                "timeout" | "shim" => std::thread::sleep(Duration::from_secs(60)),
-                // A clean shutdown slower than three seconds, as when a
-                // stalled desktop grab delays the encoder reading `q`.
-                "slow" => {
-                    std::thread::sleep(Duration::from_millis(4500));
-                    std::fs::write(&output, b"finalized").unwrap();
-                    std::process::exit(0);
-                }
-                "success" => {
-                    std::fs::write(&output, b"fixture video").unwrap();
-                    std::process::exit(0);
-                }
-                _ => {}
-            }
-            std::process::exit(23);
+    // ffmpeg finishes its file once its input ends.
+    io::copy(&mut io::stdin(), &mut io::sink()).unwrap();
+    match mode.as_str() {
+        "timeout" | "shim" => std::thread::sleep(Duration::from_secs(60)),
+        // A clean shutdown slower than three seconds, as when a stalled
+        // desktop capture delays the encoder.
+        "slow" => {
+            std::thread::sleep(Duration::from_millis(4500));
+            std::fs::write(&output, b"finalized").unwrap();
+            return;
         }
+        "success" => {
+            std::fs::write(&output, b"fixture video").unwrap();
+            return;
+        }
+        _ => {}
     }
-    std::process::exit(24);
+    std::process::exit(23);
 }

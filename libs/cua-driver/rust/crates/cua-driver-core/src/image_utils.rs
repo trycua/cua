@@ -183,6 +183,28 @@ impl CapturedImage {
         }
     }
 
+    /// The capture as pixels, decoding a PNG.
+    pub fn into_rgba(self) -> Result<RgbaFrame> {
+        let frame = match self {
+            Self::Rgba(frame) => frame,
+            Self::Png(bytes) => {
+                let image = image::load_from_memory_with_format(&bytes, ImageFormat::Png)?;
+                let image = image.into_rgba8();
+                RgbaFrame {
+                    width: image.width(),
+                    height: image.height(),
+                    rgba: image.into_raw(),
+                }
+            }
+        };
+        let (w, h) = (frame.width, frame.height);
+        ensure_rgba_len(frame.rgba.len(), w, h, "CapturedImage::into_rgba")?;
+        if w == 0 || h == 0 {
+            bail!("CapturedImage::into_rgba: invalid dimensions w={w} h={h}");
+        }
+        Ok(frame)
+    }
+
     /// Downscale so neither edge exceeds `max_dim` (`0`: no cap) and encode.
     /// Returns the bytes and their dimensions.
     ///

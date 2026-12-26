@@ -6,23 +6,9 @@
 use crate::tools::backend::Native;
 use cua_driver_core::image_utils::CapturedImage;
 use cua_driver_core::recording::{
-    recorded_element, video::ffmpeg::FfmpegVideoBackendFactory, EvidenceSource, StateCaptureBudget,
-    CAPTURE_FAILED, TARGET_UNAVAILABLE,
+    recorded_element, EvidenceSource, StateCaptureBudget, CAPTURE_FAILED, TARGET_UNAVAILABLE,
 };
-use cua_driver_core::video::{VideoBackend, VideoBackendFactory};
 use serde_json::Value;
-
-pub(crate) struct LinuxVideoBackendFactory;
-
-impl VideoBackendFactory for LinuxVideoBackendFactory {
-    fn start(&self, output_path: &std::path::Path) -> anyhow::Result<Box<dyn VideoBackend>> {
-        if crate::wayland::is_wayland() {
-            crate::video_wayland::WaylandVideoBackendFactory.start(output_path)
-        } else {
-            FfmpegVideoBackendFactory.start(output_path)
-        }
-    }
-}
 
 impl EvidenceSource for Native {
     fn screenshot(

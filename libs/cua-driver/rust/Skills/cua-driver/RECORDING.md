@@ -51,10 +51,10 @@ assuming the convenience command supports every raw-tool argument.
 
 - macOS video uses ScreenCaptureKit/SCRecordingOutput (macOS 15+), under the
   responsible runtime's grant. Permission status is not proof of live capture.
-- Windows video uses ffmpeg `gdigrab`; the runtime must be in the interactive
-  desktop session.
-- Linux X11 video uses ffmpeg `x11grab`. Native Wayland routes by compositor:
-  GNOME uses the trusted Shell helper frames, wlroots compositors use
+- Windows video covers every monitor and needs ffmpeg; the runtime must be in
+  the interactive desktop session.
+- Linux X11 video covers the X screen and needs ffmpeg. Native Wayland routes by
+  compositor: GNOME uses the trusted Shell helper frames, wlroots compositors use
   `wf-recorder`, and compositors without wlr-screencopy (KDE/KWin) use the
   xdg-desktop-portal ScreenCast, which needs a `portal-capture` build, the
   PipeWire client library (`libpipewire-0.3-0`), and a one-time monitor grant

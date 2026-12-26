@@ -1601,7 +1601,7 @@ pub(crate) unsafe fn element_ptr_holds_keyboard_focus_sync(
         .is_some_and(|focused| !in_window(**focused));
     let focused_is_target_or_descendant = !focused_in_other_window
         && focused
-            .is_some_and(|focused| crate::fast_path_guard::is_self_or_ancestor(*focused, target));
+            .is_some_and(|focused| crate::ax::bindings::is_self_or_ancestor(*focused, target));
     let target_reports_focus = !focused_in_other_window
         && !focused_is_target_or_descendant
         && !require_app_focus
@@ -1700,7 +1700,7 @@ async fn focused_element_holds_point(
             let hit = element_at_screen_position(pid, screen_x, screen_y).filter(in_window);
             let hit = hit.as_ref();
             let focused_within_hit =
-                hit.is_some_and(|hit| crate::fast_path_guard::is_self_or_ancestor(*focused, **hit));
+                hit.is_some_and(|hit| crate::ax::bindings::is_self_or_ancestor(*focused, **hit));
             let hit_reports_focus =
                 hit.is_some_and(|hit| copy_bool_attr(**hit, "AXFocused") == Some(true));
             let hit_is_web_document = (focused_within_hit || hit_reports_focus)
@@ -1796,8 +1796,6 @@ pub struct ToolState {
     pub snapshots: Arc<Snapshots>,
     pub cursor_registry: Arc<CursorRegistry>,
     pub(crate) capture_bindings: Arc<capture_binding::MacCaptureBindings>,
-    /// The runtime registry's fast-path guard store.
-    pub(crate) guard_store: Arc<cua_driver_core::fast_path::store::GuardStore>,
     /// Global, disk-persisted config — the base layer and the only one the
     /// anonymous session / CLI writes.
     pub config: Arc<std::sync::RwLock<DriverConfig>>,
@@ -1832,7 +1830,6 @@ impl ToolState {
     ) -> Self {
         Self::new_with_runtime_services(
             Arc::new(cua_driver_core::capture_runtime::CaptureService::default()),
-            Arc::new(cua_driver_core::fast_path::store::GuardStore::new()),
             cursor_overlay_available,
             None,
             host_owns_permission_ux,
@@ -1842,7 +1839,6 @@ impl ToolState {
 
     fn new_with_runtime_services(
         capture_service: Arc<cua_driver_core::capture_runtime::CaptureService>,
-        guard_store: Arc<cua_driver_core::fast_path::store::GuardStore>,
         cursor_overlay_available: bool,
         cursor_overlay_unavailable_reason: Option<
             cua_driver_core::agent_cursor::OverlayUnavailableReason,
@@ -1861,7 +1857,6 @@ impl ToolState {
             snapshots: Arc::new(Snapshots::new()),
             cursor_registry: Arc::new(CursorRegistry::new()),
             capture_bindings: Arc::new(capture_binding::MacCaptureBindings::new(capture_service)),
-            guard_store,
             // Load persisted config from ~/.cua-driver/config.json so that
             // `cua-driver config set` changes carry over into MCP sessions.
             config: Arc::new(std::sync::RwLock::new(DriverConfig::load(
@@ -1927,7 +1922,6 @@ pub(crate) fn register_all_with_overlay_reason(
     cua_driver_core::desktop_state::desktop().install(crate::events::watch);
     let state = Arc::new(ToolState::new_with_runtime_services(
         registry.capture_service(),
-        registry.guard_store(),
         cursor_overlay_available,
         cursor_overlay_unavailable_reason,
         host_owns_permission_ux,
@@ -2246,7 +2240,6 @@ mod cursor_overlay_facility_tests {
         use cua_driver_core::agent_cursor::OverlayUnavailableReason;
         let state = Arc::new(ToolState::new_with_runtime_services(
             Arc::new(cua_driver_core::capture_runtime::CaptureService::default()),
-            Arc::new(cua_driver_core::fast_path::store::GuardStore::new()),
             false,
             Some(OverlayUnavailableReason::NoGraphicAccess),
             false,

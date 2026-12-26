@@ -37,8 +37,6 @@ pub struct WindowRead {
     pub capture_timeout_ms: u64,
     pub screenshot_out_file: Option<String>,
     pub should_capture: bool,
-    /// A `since` read that did not say whether it wants a screenshot.
-    pub optional_capture: bool,
     pub max_image_dimension: Option<u32>,
     pub encoding: ScreenshotEncoding,
     pub defaults: WalkDefaults,
@@ -78,9 +76,6 @@ impl WindowRead {
             .opt_str("screenshot_out_file")
             .map(|p| output_path(platform, p));
         let should_capture = args["include_screenshot"] != false || screenshot_out_file.is_some();
-        let optional_capture = args.get("include_screenshot").is_none()
-            && args.get("screenshot_out_file").is_none()
-            && args.get("since").is_some_and(|since| !since.is_null());
         if !options.tree_read && !should_capture {
             return Err(ToolResult::error(
                 "Nothing to return: both include_accessibility_tree:false and \
@@ -125,7 +120,6 @@ impl WindowRead {
             capture_timeout_ms,
             screenshot_out_file,
             should_capture,
-            optional_capture,
             max_image_dimension,
             encoding,
             defaults,

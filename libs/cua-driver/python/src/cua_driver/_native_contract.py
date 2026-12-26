@@ -1626,7 +1626,7 @@ class _UniffiFfiConverterOptionalTypeActionNextCall(_UniffiConverterRustBuffer):
 
 @dataclass
 class ActionResult:
-    def __init__(self, *, effect:ActionEffect, route:ActionRoute, delivery:typing.Optional[ActionDelivery], evidence:typing.Optional[typing.List[ActionEvidence]], escalation:typing.Optional[ActionEscalation], summary:typing.Optional[str], error:typing.Optional[ActionError], committed:typing.Optional[ActionCommit] = _DEFAULT, hint:typing.Optional[str], next_call:typing.Optional[ActionNextCall], fast_path:typing.Optional[str]):
+    def __init__(self, *, effect:ActionEffect, route:ActionRoute, delivery:typing.Optional[ActionDelivery], evidence:typing.Optional[typing.List[ActionEvidence]], escalation:typing.Optional[ActionEscalation], summary:typing.Optional[str], error:typing.Optional[ActionError], committed:typing.Optional[ActionCommit] = _DEFAULT, hint:typing.Optional[str], next_call:typing.Optional[ActionNextCall]):
         self.effect = effect
         self.route = route
         self.delivery = delivery
@@ -1640,13 +1640,12 @@ class ActionResult:
             self.committed = committed
         self.hint = hint
         self.next_call = next_call
-        self.fast_path = fast_path
 
 
 
 
     def __str__(self):
-        return "ActionResult(effect={}, route={}, delivery={}, evidence={}, escalation={}, summary={}, error={}, committed={}, hint={}, next_call={}, fast_path={})".format(self.effect, self.route, self.delivery, self.evidence, self.escalation, self.summary, self.error, self.committed, self.hint, self.next_call, self.fast_path)
+        return "ActionResult(effect={}, route={}, delivery={}, evidence={}, escalation={}, summary={}, error={}, committed={}, hint={}, next_call={})".format(self.effect, self.route, self.delivery, self.evidence, self.escalation, self.summary, self.error, self.committed, self.hint, self.next_call)
     def __eq__(self, other):
         if self.effect != other.effect:
             return False
@@ -1668,8 +1667,6 @@ class ActionResult:
             return False
         if self.next_call != other.next_call:
             return False
-        if self.fast_path != other.fast_path:
-            return False
         return True
 
 class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
@@ -1686,7 +1683,6 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
             committed=_UniffiFfiConverterOptionalTypeActionCommit.read(buf),
             hint=_UniffiFfiConverterOptionalString.read(buf),
             next_call=_UniffiFfiConverterOptionalTypeActionNextCall.read(buf),
-            fast_path=_UniffiFfiConverterOptionalString.read(buf),
         )
 
     @staticmethod
@@ -1701,7 +1697,6 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalTypeActionCommit.check_lower(value.committed)
         _UniffiFfiConverterOptionalString.check_lower(value.hint)
         _UniffiFfiConverterOptionalTypeActionNextCall.check_lower(value.next_call)
-        _UniffiFfiConverterOptionalString.check_lower(value.fast_path)
 
     @staticmethod
     def write(value, buf):
@@ -1715,7 +1710,6 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalTypeActionCommit.write(value.committed, buf)
         _UniffiFfiConverterOptionalString.write(value.hint, buf)
         _UniffiFfiConverterOptionalTypeActionNextCall.write(value.next_call, buf)
-        _UniffiFfiConverterOptionalString.write(value.fast_path, buf)
 
 class _UniffiFfiConverterBoolean:
     @classmethod

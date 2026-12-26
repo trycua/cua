@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! The macOS window list under
-//! [`cua_driver_core::fast_path::desktop_pointer`].
+//! The macOS window list under [`cua_driver_core::desktop_pointer`].
 
 use crate::windows::{on_screen_descriptions, WindowDescription};
 use cua_driver_core::{
-    fast_path::desktop_pointer::{self, WindowUnderPoint},
+    desktop_pointer::{self, WindowUnderPoint},
     protocol::ToolResult,
 };
 

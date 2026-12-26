@@ -566,14 +566,7 @@ export type ActionResult = {
      * The call that moves the task forward, always safe to run as is (a read,
      * or a call that keeps the user's window where it is).
      */
-    nextCall?: ActionNextCall,
-    /**
-     * Present only when the `fast_path` config key is `on`: the check cost,
-     * the target class and the changed regions since the last read, as one
-     * JSON object. Absent when the flag is off, so default results are
-     * unchanged.
-     */
-    fastPath?: string
+    nextCall?: ActionNextCall
 }
 
 /**
@@ -607,8 +600,7 @@ const FfiConverterTypeActionResult = (() => {
                 error: FfiConverterOptionalTypeActionError.read(from),
                 committed: FfiConverterOptionalTypeActionCommit.read(from),
                 hint: FfiConverterOptionalString.read(from),
-                nextCall: FfiConverterOptionalTypeActionNextCall.read(from),
-                fastPath: FfiConverterOptionalString.read(from)
+                nextCall: FfiConverterOptionalTypeActionNextCall.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
@@ -622,7 +614,6 @@ const FfiConverterTypeActionResult = (() => {
             FfiConverterOptionalTypeActionCommit.write(value.committed, into);
             FfiConverterOptionalString.write(value.hint, into);
             FfiConverterOptionalTypeActionNextCall.write(value.nextCall, into);
-            FfiConverterOptionalString.write(value.fastPath, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterTypeActionEffect.allocationSize(value.effect) +
@@ -634,8 +625,7 @@ const FfiConverterTypeActionResult = (() => {
              FfiConverterOptionalTypeActionError.allocationSize(value.error) +
              FfiConverterOptionalTypeActionCommit.allocationSize(value.committed) +
              FfiConverterOptionalString.allocationSize(value.hint) +
-             FfiConverterOptionalTypeActionNextCall.allocationSize(value.nextCall) +
-             FfiConverterOptionalString.allocationSize(value.fastPath);
+             FfiConverterOptionalTypeActionNextCall.allocationSize(value.nextCall);
 
         }
     };

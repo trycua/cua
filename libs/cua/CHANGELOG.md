@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.35.11](https://github.com/trycua/cua/compare/cua-sdk-v0.35.10...cua-sdk-v0.35.11) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cua-cli:** run cua do shell in cmd.exe on Windows and say why it failed ([#10529](https://github.com/trycua/cua/issues/10529)) ([2254557](https://github.com/trycua/cua/commit/225455703074e7fd7addc10f8a494401756d1e38))
+* **cua-daemon:** stop background writers from recreating deleted homes ([#10534](https://github.com/trycua/cua/issues/10534)) ([53b7e12](https://github.com/trycua/cua/commit/53b7e12267795a20765ab8bf33c6507fb0e740d7))
+
 ## [0.35.10](https://github.com/trycua/cua/compare/cua-sdk-v0.35.9...cua-sdk-v0.35.10) (2026-12-26)
 
 

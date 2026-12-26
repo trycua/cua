@@ -123,9 +123,11 @@ impl KeyFocusNative for WindowServer {
         } else {
             NSApplicationActivationOptions(0)
         };
+        skylight::invalidate_primed_key_windows();
         let activated =
             unsafe { NSRunningApplication::runningApplicationWithProcessIdentifier(pid) }
                 .is_some_and(|app| unsafe { app.activateWithOptions(options) });
+        skylight::invalidate_primed_key_windows();
         crate::apps::invalidate_frontmost_pid_cache();
         activated
     }

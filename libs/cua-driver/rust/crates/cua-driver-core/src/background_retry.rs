@@ -42,6 +42,10 @@ pub struct RetryPolicy {
     pub unproven_regathers: u32,
     /// Pause between those gathers (3 x 100 ms is about 300 ms).
     pub unproven_pause: Duration,
+    /// Longest total wait for unproven/unknown facts before refusing. Prevents
+    /// slow WindowServer or accessibility reads under load from stretching
+    /// `unproven_regathers` past a bounded wall-clock ceiling.
+    pub unproven_budget: Duration,
     /// Longest total wait for an application that answers no accessibility
     /// request. Probing a blocked application costs one messaging timeout, so
     /// the last probe may end a little after this.
@@ -54,6 +58,7 @@ impl RetryPolicy {
     pub const DEFAULT: RetryPolicy = RetryPolicy {
         unproven_regathers: 3,
         unproven_pause: Duration::from_millis(100),
+        unproven_budget: Duration::from_millis(5_000),
         unresponsive_budget: Duration::from_millis(5_000),
         unresponsive_pause: Duration::from_millis(250),
     };
@@ -131,7 +136,9 @@ pub fn decide_with_retry<S: FactSource>(
                     continue;
                 }
             }
-            Some(Transient::Unproven) if regathers < policy.unproven_regathers => {
+            Some(Transient::Unproven)
+                if regathers < policy.unproven_regathers && elapsed < policy.unproven_budget =>
+            {
                 regathers += 1;
                 source.pause(policy.unproven_pause);
                 continue;
@@ -388,5 +395,27 @@ mod tests {
             let (decision, _) = run(&mut script, action);
             assert!(decision.is_execute(), "{action:?}");
         }
+    }
+
+    #[test]
+    fn unproven_regathers_stop_when_elapsed_reaches_budget() {
+        let unreadable = BackgroundTargetFacts {
+            app_hidden: None,
+            ..good()
+        };
+        // Gather 1 ends at 3_000 ms (< 5_000 ms), pauses 100 ms, gather 2 ends
+        // at 6_100 ms (>= 5_000 ms) and stops instead of running all 4 gathers.
+        let mut script = Script::new(vec![unreadable.clone()], 3_000);
+        let (decision, report) = run(&mut script, BackgroundAction::WindowPointer);
+        assert_eq!(code(&decision), refusal_codes::MINIMIZED_OR_HIDDEN);
+        assert_eq!(report.gathers, 2);
+        assert_eq!(report.waited, Duration::from_millis(6_100));
+
+        // A single gather that already exhausts the budget stops immediately.
+        let mut exhausted = Script::new(vec![unreadable], 5_000);
+        let (decision, report) = run(&mut exhausted, BackgroundAction::WindowPointer);
+        assert_eq!(code(&decision), refusal_codes::MINIMIZED_OR_HIDDEN);
+        assert_eq!(report.gathers, 1);
+        assert_eq!(report.waited, Duration::from_millis(5_000));
     }
 }

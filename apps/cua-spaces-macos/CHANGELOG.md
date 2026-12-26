@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.45.23](https://github.com/trycua/cua/compare/cua-spaces-v0.45.22...cua-spaces-v0.45.23) (2026-12-26)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.35.11 in Cua Spaces ([#10557](https://github.com/trycua/cua/issues/10557)) ([5bce56c](https://github.com/trycua/cua/commit/5bce56c022a4f12bd46ea218a57e1358a05b824f))
+
+## [0.45.22](https://github.com/trycua/cua/compare/cua-spaces-v0.45.21...cua-spaces-v0.45.22) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cua-cli:** run cua do shell in cmd.exe on Windows and say why it failed ([#10529](https://github.com/trycua/cua/issues/10529)) ([2254557](https://github.com/trycua/cua/commit/225455703074e7fd7addc10f8a494401756d1e38))
+* **cua-daemon:** stop background writers from recreating deleted homes ([#10534](https://github.com/trycua/cua/issues/10534)) ([53b7e12](https://github.com/trycua/cua/commit/53b7e12267795a20765ab8bf33c6507fb0e740d7))
+
+## [0.45.21](https://github.com/trycua/cua/compare/cua-spaces-v0.45.20...cua-spaces-v0.45.21) (2026-12-26)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.35.10 in Cua Spaces ([#10523](https://github.com/trycua/cua/issues/10523)) ([adfb5df](https://github.com/trycua/cua/commit/adfb5df53d740082be76fc1779f723cfe658b9ec))
+
 ## [0.45.20](https://github.com/trycua/cua/compare/cua-spaces-v0.45.19...cua-spaces-v0.45.20) (2026-12-26)
 
 

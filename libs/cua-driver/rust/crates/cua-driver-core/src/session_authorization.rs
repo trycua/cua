@@ -505,7 +505,11 @@ impl SessionAuthorizationRegistry {
             Arc::new(clock),
         );
         let mut table = sessions();
-        table.delegated.retain(|bound| !bound.is_expired());
+        // Prune only this runtime scope so another runtime's delegation cannot
+        // evict an expired entry before its owning registry revokes it.
+        table
+            .delegated
+            .retain(|bound| bound.runtime_scope != self.runtime_scope || !bound.is_expired());
         if table.delegated.iter().any(|bound| {
             bound.runtime_scope == self.runtime_scope
                 && (bound.public_session() == context.public_session()
@@ -838,6 +842,39 @@ mod tests {
             );
         }
         assert_eq!(registry.revoke_all(), 0);
+    }
+
+    #[test]
+    fn delegating_in_one_runtime_does_not_evict_another_runtimes_expired_context() {
+        let runtime_a = registry([PermissionMode::Standard]);
+        let runtime_b = registry([PermissionMode::Standard]);
+
+        let active_a = runtime_a
+            .delegate(request(PermissionMode::Standard))
+            .unwrap();
+        let idle_a = runtime_a
+            .delegate(labelled("b", PermissionMode::Standard))
+            .unwrap();
+        idle_a.backdate_idle_for_test(Duration::from_secs(31));
+        assert_eq!(idle_a.phase(), AuthorizationPhase::IdleExpired);
+
+        let idle_b = runtime_b
+            .delegate(labelled("b", PermissionMode::Standard))
+            .unwrap();
+        idle_b.backdate_idle_for_test(Duration::from_secs(31));
+        assert_eq!(idle_b.phase(), AuthorizationPhase::IdleExpired);
+
+        let context_b = runtime_b
+            .delegate(labelled("b", PermissionMode::Standard))
+            .expect("expired label in the same runtime must be pruned and rebound");
+        assert!(!context_b.is_expired());
+
+        assert_eq!(runtime_a.revoke_all(), 2);
+        assert_eq!(active_a.phase(), AuthorizationPhase::Revoked);
+        assert_eq!(idle_a.phase(), AuthorizationPhase::Revoked);
+        assert_eq!(runtime_b.revoke_all(), 1);
+        assert_eq!(context_b.phase(), AuthorizationPhase::Revoked);
+        assert_eq!(idle_b.phase(), AuthorizationPhase::IdleExpired);
     }
 
     #[cfg(feature = "yaml")]

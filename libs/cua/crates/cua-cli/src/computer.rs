@@ -3,6 +3,7 @@
 //! keyboard, clipboard, windows (`WindowsService`) and accessibility
 //! (`AccessibilityService`).
 
+use crate::shell;
 use cua_sdk::{CuaError, SpacesdClient};
 use cua_spacesd_client::{KeySpec, pb};
 use std::sync::Arc;
@@ -233,13 +234,15 @@ impl Computer {
         Ok((n.width as f64 / s, n.height as f64 / s))
     }
 
-    /// Runs a shell line.
+    /// Runs a line in the guest's shell (`/bin/sh`, `cmd.exe` on Windows).
     pub async fn shell(
         &self,
         line: &str,
         timeout_ms: Option<u32>,
     ) -> Result<cua_sdk::ProcessOutput, CuaError> {
-        self.env.sh(line.to_string(), timeout_ms).await
+        let mut cmd = shell::command_of(&shell::line_argv(&self.env, line).await);
+        cmd.timeout_ms = timeout_ms;
+        self.env.run(cmd).await
     }
 
     // ----------------------------------------------------------- windows

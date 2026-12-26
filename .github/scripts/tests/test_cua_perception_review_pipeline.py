@@ -154,7 +154,7 @@ def test_review_pipeline_binds_current_pr_head_and_authenticated_supplied_model(
     assert "actions/artifacts/$REVIEWED_ARTIFACT_ID" in text
     assert "browser_download_url" not in text
     assert text.index("differ from the reviewed size or SHA-256") < text.index(
-        "Generate an ephemeral review trust root"
+        "Generate an ephemeral review signing key"
     )
     assert 'test "$EVENT_HEAD_SHA" = "$REQUESTED_SHA"' in text
     assert 'test "$GITHUB_SHA" = "$REQUESTED_SHA"' in text

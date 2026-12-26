@@ -22,7 +22,6 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 | [`check_permissions`](#check_permissions) | Report TCC permission status and Secure Event Input state. | macOS, Linux, Windows |
 | [`health_report`](#health_report) | Single-call end-to-end driver diagnostics. | macOS, Linux, Windows |
 | [`check_for_update`](#check_for_update) | Check the saved stable/nightly Cua Driver channel for a release on GitHub. | macOS, Linux, Windows |
-| [`install_extension`](#install_extension) | Preview or install one Driver-managed optional extension. | macOS, Linux, Windows |
 | [`get_guide`](#get_guide) | Read Cua Driver guidance on demand, taken from the guide bundled with this driver (no skill install needed). | macOS, Linux, Windows |
 
 Served by `cua-driver mcp`; see [MCP tools](/cua-driver/reference/mcp-tools) for every tool.
@@ -117,7 +116,7 @@ Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 
 ## Configuration and maintenance tools
 
-Configuration, permissions, health, updates, extensions and on-demand guides.
+Configuration, permissions, health, updates and on-demand guides.
 
 ### `get_config`
 
@@ -336,24 +335,6 @@ Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="check_for_update--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
-
-### `install_extension`
-
-Preview or install one Driver-managed optional extension. The first call without confirm returns the exact signed artifact, destination, license, source, and trust plan without mutation. Re-call with confirm=true to perform that exact verified installation.
-
-Effect: destructive. Platforms: macOS, Linux, Windows.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="install_extension--confirm"></span>`confirm` | `boolean` |  | Install the previewed extension. Omit or false for a read-only plan. |
-| <span id="install_extension--name"></span>`name` | `"perception"` | required | Extension to preview or install. Only perception (the local visual-region parser used by parse_visual_regions) is available. |
-| <span id="install_extension--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
-
-**Example arguments**
-
-```json
-{"name":"perception"}
-```
 
 ### `get_guide`
 

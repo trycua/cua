@@ -17,7 +17,8 @@ path = "src/bin/cua_launch_helper.rs"
 [dependencies]
 tokio = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# raw_value: a release catalog is signed over its payload text as sent.
+serde_json = { workspace = true, features = ["raw_value"] }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -48,7 +49,8 @@ toml_edit = "0.25"
 # pre-release tags (`-dev`, `-rc.1`) sort below their corresponding release
 # and we never recommend a pre-release as an "update".
 semver = "1"
-# Tarball extraction for `cua-driver skills install`. The verb fetches a
+# Tarball extraction for `cua-driver perception install` and
+# `cua-driver skills install`. The latter fetches a
 # versioned `cua-driver-rs-v<v>-skills.tar.gz` release asset from GitHub
 # and unpacks it under `<HomeDir>/skills/cua-driver-rs/`. `tar` is the
 # canonical streaming TAR reader; `flate2` provides gzip decoding (pulled
@@ -58,10 +60,7 @@ tar = { version = "0.4", default-features = false }
 flate2 = "1"
 sha2 = { workspace = true }
 ring = "0.17"
-fs2 = { workspace = true }
-cap-std = "4.0.3"
-cap-fs-ext = "4.0.3"
-rustix = { version = "1.1", features = ["fs", "process"] }
+rustix = { version = "1.1", features = ["process"] }
 image = { workspace = true }
 # Use image's existing decoder on a borrowed JPEG header in the frame worker.
 zune-jpeg = "0.5.5"
@@ -88,6 +87,7 @@ platform-windows = { path = "../platform-windows" }
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_System_Threading",
 ] }
 
@@ -99,10 +99,6 @@ default = []
 # Opt-in display-only frame push, structural interrupts and direct cursor
 # motion. The live core and its MCP surfaces ship in the default build.
 experimental-realtime = []
-# Local review builds may replace the production extension trust root with an
-# explicitly supplied Ed25519 public key. The build script rejects release
-# profiles and missing/invalid overrides; ordinary artifacts never enable it.
-review-trust-root = []
 # GNOME/KDE portal input and PipeWire capture both ship in ordinary Linux
 # releases. The combined name stays as a compatibility alias for downstream
 # builds.

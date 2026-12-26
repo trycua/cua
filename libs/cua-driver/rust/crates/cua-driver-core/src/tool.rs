@@ -992,7 +992,6 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         "stop_recording" => &["recording.stop"],
         "get_recording_state" => &["recording.state"],
         "run_steps" => &["input.batch"],
-        "install_extension" => &["extension.install"],
 
         // ── browser-tool v1 (exact-or-refused CDP surface) ───────────
         // Additive tokens; see `crate::browser` for semantics. The
@@ -3110,15 +3109,6 @@ impl ToolRegistry {
                         .to_owned(),
                 )
             }
-            "install_extension" if args.get("confirm").and_then(Value::as_bool) == Some(true) => (
-                serde_json::json!({
-                    "kind": "extension_install",
-                    "extension": "perception",
-                    "direction": "local_catalog_to_driver",
-                }),
-                "Allow Cua to install the reviewed perception extension into the Driver home"
-                    .to_owned(),
-            ),
             _ => {
                 return Err(protected_scope_refusal(
                     "the file-transfer operation has no reviewed exact scope",
@@ -7701,7 +7691,6 @@ mod capability_tests {
         "start_recording",
         "stop_recording",
         "get_recording_state",
-        "install_extension",
         // misc
         "check_for_update",
         "get_guide",
@@ -7781,7 +7770,6 @@ mod capability_tests {
         "recording.start",
         "recording.stop",
         "recording.state",
-        "extension.install",
         "visual.regions.parse",
         // Browser binding and CDP
         "browser.state",

@@ -305,7 +305,13 @@ fn wait_for_exact_window(
 /// Ask `app` through Cocoa to become active, unless the person stopped the
 /// agent.
 fn activate(app: &NSRunningApplication, options: NSApplicationActivationOptions) -> bool {
-    check_abort().is_ok() && unsafe { app.activateWithOptions(options) }
+    if check_abort().is_err() {
+        return false;
+    }
+    crate::input::skylight::invalidate_primed_key_windows();
+    let accepted = unsafe { app.activateWithOptions(options) };
+    crate::input::skylight::invalidate_primed_key_windows();
+    accepted
 }
 
 /// Activate `pid` and make `window_id` its key window exactly as
@@ -340,7 +346,9 @@ pub(crate) fn reactivate_application(pid: i32) -> bool {
     let Ok(app) = running_application(pid) else {
         return false;
     };
+    crate::input::skylight::invalidate_primed_key_windows();
     let activated = unsafe { app.activateWithOptions(NSApplicationActivationOptions::empty()) };
+    crate::input::skylight::invalidate_primed_key_windows();
     crate::apps::invalidate_frontmost_pid_cache();
     activated
 }

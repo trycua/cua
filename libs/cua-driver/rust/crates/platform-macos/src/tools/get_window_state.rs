@@ -1636,6 +1636,7 @@ impl LiveBackgroundFactsSource {
                 self.pid,
                 **app,
                 Some(self.deadline),
+                crate::ax::enablement::WebContentWaitBudget::CallerDeadline,
             )
         };
         self.chromium_ax_ensured = true;
@@ -1943,8 +1944,11 @@ impl super::backend::Native {
         let preflight_budget =
             preflight_timeout_budget(should_capture, want_tree, timeout_ms, capture_timeout_ms);
         // A launching app is waited on for up to `timeout_ms` before the walk's
-        // own `timeout_ms` starts (see `ax::launch`).
-        let backstop = std::time::Duration::from_millis(timeout_ms) * 2 + AX_WALK_BACKSTOP_GRACE;
+        // own `timeout_ms` starts (see `ax::launch`), and a freshly opted-in
+        // Chromium process gets `WEB_CONTENT_WAIT` to build its page tree.
+        let backstop = std::time::Duration::from_millis(timeout_ms) * 2
+            + crate::ax::enablement::WEB_CONTENT_WAIT
+            + AX_WALK_BACKSTOP_GRACE;
         let spawn_walk = |walk_owner: crate::windows::WindowOwner| {
             let q = view.key.query.clone();
             // A search, a driver-internal check and a full read look at every
@@ -1964,6 +1968,7 @@ impl super::backend::Native {
                     max_depth,
                     cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements),
                     every_row,
+                    crate::ax::tree::WalkPacing::Interactive,
                 );
                 let payload = crate::ax::snapshot::AxSnapshot::from_nodes(&tree.nodes);
                 (tree, payload)
@@ -5072,6 +5077,33 @@ mod tests {
         assert_eq!(element["placeholder"], "Search chatrooms, participants");
         assert_eq!(element["subrole"], "AXSearchField");
         assert_eq!(element["value"], "Search-like AXValue");
+    }
+
+    #[test]
+    fn element_help_survives_protocol_conformance() {
+        for help in [Some("  Open settings\n"), Some("Open"), Some(" \n\t"), None] {
+            let mut button = node(Some(0), "AXButton", Some("Open"), 1, None, None, vec![]);
+            button.description = Some("Open".into());
+            button.help = help.map(str::to_owned);
+            let wire = cua_driver_core::mcp_result::conforming_tool_result(
+                "get_window_state",
+                serde_json::json!({
+                    "content": [],
+                    "isError": false,
+                    "structuredContent": {
+                        "pid": 7,
+                        "window_id": 9,
+                        "elements": [button.row().element(None).unwrap()],
+                    }
+                }),
+            );
+            assert_eq!(wire["isError"], false, "{wire}");
+            let element = &wire["structuredContent"]["elements"][0];
+            match help.map(str::trim).filter(|value| !value.is_empty()) {
+                Some(expected) => assert_eq!(element["help"], expected),
+                None => assert!(element.get("help").is_none()),
+            }
+        }
     }
 
     #[test]

@@ -318,9 +318,11 @@ fn focus_ax_window(pid: i32, window_id: u32) -> Result<(), String> {
         let target = listed_window(*app, window_id)
             .map(bounded)
             .ok_or("invoke_menu: target accessibility window is unavailable")?;
+        crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
         let _ = perform_action(*target, "AXRaise");
         let _ = set_bool_attr_true(*target, "AXMain");
         let _ = set_bool_attr_true(*target, "AXFocused");
+        crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
     }
     Ok(())
 }

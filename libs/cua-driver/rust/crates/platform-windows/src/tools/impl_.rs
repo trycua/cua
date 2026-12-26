@@ -194,7 +194,7 @@ pub(crate) fn resolve_onscreen_point_with_scroll(
     Err(element_not_visible(message))
 }
 
-fn element_not_visible(message: String) -> ToolResult {
+pub(super) fn element_not_visible(message: String) -> ToolResult {
     ToolResult::error(message.clone()).with_structured(json!({
         "status": "refused",
         "code": "element_not_visible",
@@ -329,7 +329,7 @@ async fn read_is_enabled(
     .ok()
 }
 
-fn is_enabled_refusal(
+pub(super) fn is_enabled_refusal(
     read: Result<Option<bool>, ()>,
     refuse_disabled: bool,
     pid: u32,

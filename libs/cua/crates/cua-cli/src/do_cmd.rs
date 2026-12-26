@@ -1064,10 +1064,18 @@ impl Run<'_> {
                 }
                 let o = c.shell(&line, Some(120_000)).await?;
                 let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                let code = o.exit.code.unwrap_or(if o.exit.success { 0 } else { 1 });
+                let failure = crate::shell::failure(&o.exit);
+                let code = failure
+                    .as_ref()
+                    .map_or_else(|| crate::shell::exit_code(&o), |(code, _)| *code);
                 if code != 0 {
                     let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                    let detail = if stderr.is_empty() { stdout } else { stderr };
+                    let output = if stderr.is_empty() { stdout } else { stderr };
+                    let detail = match failure {
+                        Some((_, why)) if output.is_empty() => why,
+                        Some((_, why)) => format!("{why}\n{output}"),
+                        None => output,
+                    };
                     return Err(Exit(1, format!("exit {code}: {detail}")));
                 }
                 self.record(None, "shell", json!({"command": line}), None)

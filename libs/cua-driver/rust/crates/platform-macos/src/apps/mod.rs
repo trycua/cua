@@ -25,7 +25,7 @@ use std::{
     process::Command,
     sync::{
         mpsc::{self, SyncSender},
-        Mutex, Once,
+        Mutex, Once, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -1148,8 +1148,14 @@ pub(crate) fn invalidate_frontmost_pid_cache() {
     lock_frontmost_pid_cache(frontmost_pid_cache()).invalidate();
 }
 
+#[cfg(test)]
+pub(crate) fn frontmost_pid_cache_generation() -> u64 {
+    lock_frontmost_pid_cache(frontmost_pid_cache()).generation
+}
+
 pub(crate) fn handle_workspace_invalidation_notification(name: &str) {
     invalidate_frontmost_pid_cache();
+    crate::input::skylight::invalidate_primed_key_windows();
     if WORKSPACE_WINDOW_INVALIDATION_NOTIFICATIONS.contains(&name) {
         crate::windows::invalidate_window_description_cache();
     }
@@ -1193,6 +1199,7 @@ pub(crate) fn ensure_frontmost_pid_observer() -> bool {
         // Mark installed only after every observer is registered so no
         // transition is missed between installation and the first cached read.
         lock_frontmost_pid_cache(frontmost_pid_cache()).mark_observer_installed();
+        crate::input::skylight::invalidate_primed_key_windows();
     });
     true
 }
@@ -1290,6 +1297,7 @@ pub fn activate_pid(pid: i32) -> bool {
 /// background process.
 pub fn reactivate_app(pid: i32) -> bool {
     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+    crate::input::skylight::invalidate_primed_key_windows();
     let activated = unsafe {
         match NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
             Some(app) => app.activateWithOptions(NSApplicationActivationOptions(0)),
@@ -1297,11 +1305,138 @@ pub fn reactivate_app(pid: i32) -> bool {
         }
     };
     invalidate_frontmost_pid_cache();
+    crate::input::skylight::invalidate_primed_key_windows();
     activated
+}
+
+/// Default capacity for per-process `(pid, start_stamp)` metadata LRU caches,
+/// matching `ToolkitCache`.
+const PROCESS_METADATA_CACHE_CAPACITY: usize = 128;
+
+pub(crate) type ProcessStartStamp = (u64, u64);
+
+struct CachedProcessMetadata<T> {
+    stamp: ProcessStartStamp,
+    value: T,
+    last_used: u64,
+}
+
+/// Bounded LRU cache for per-process metadata keyed by `pid` and validated
+/// against the kernel start stamp so PID reuse cannot inherit a stale entry.
+pub(crate) struct ProcessMetadataCache<T> {
+    capacity: usize,
+    clock: u64,
+    entries: std::collections::HashMap<i32, CachedProcessMetadata<T>>,
+}
+
+impl<T: Clone> ProcessMetadataCache<T> {
+    pub(crate) fn new() -> Self {
+        Self::with_capacity(PROCESS_METADATA_CACHE_CAPACITY)
+    }
+
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            clock: 0,
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    fn lookup(&mut self, pid: i32, stamp: ProcessStartStamp) -> Option<T> {
+        let entry = self.entries.get_mut(&pid)?;
+        if entry.stamp != stamp {
+            self.entries.remove(&pid);
+            return None;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        Some(entry.value.clone())
+    }
+
+    fn remember(&mut self, pid: i32, stamp: ProcessStartStamp, value: T) {
+        if self.capacity == 0 {
+            return;
+        }
+        if !self.entries.contains_key(&pid) && self.entries.len() >= self.capacity {
+            if let Some((&oldest_pid, _)) =
+                self.entries.iter().min_by_key(|(_, entry)| entry.last_used)
+            {
+                self.entries.remove(&oldest_pid);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(
+            pid,
+            CachedProcessMetadata {
+                stamp,
+                value,
+                last_used: self.clock,
+            },
+        );
+    }
+
+    /// Look up `pid` by `(pid, read_stamp(pid))`, probing outside `cache` on a
+    /// miss and storing the value only when `probe` yields `Some(_)` and the
+    /// start stamp matches again afterward. When `read_stamp(pid)` returns
+    /// `None`, bypasses the cache without storing (fail closed).
+    pub(crate) fn get_or_probe(
+        cache: &Mutex<Self>,
+        pid: i32,
+        read_stamp: impl Fn(i32) -> Option<ProcessStartStamp>,
+        probe: impl FnOnce(i32) -> Option<T>,
+    ) -> Option<T> {
+        let Some(stamp) = read_stamp(pid) else {
+            return probe(pid);
+        };
+        if let Some(hit) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup(pid, stamp)
+        {
+            return Some(hit);
+        }
+        let value = probe(pid)?;
+        if read_stamp(pid) == Some(stamp) {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remember(pid, stamp, value.clone());
+        }
+        Some(value)
+    }
+}
+
+fn bundle_id_cache() -> &'static Mutex<ProcessMetadataCache<String>> {
+    static CACHE: OnceLock<Mutex<ProcessMetadataCache<String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ProcessMetadataCache::new()))
+}
+
+fn bundle_id_for_pid_live(pid: i32) -> Option<String> {
+    use objc2_app_kit::NSRunningApplication;
+    unsafe {
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+        let ns = app.bundleIdentifier()?;
+        Some(ns.to_string())
+    }
+}
+
+fn bundle_id_for_pid_cached_with(
+    cache: &Mutex<ProcessMetadataCache<String>>,
+    pid: i32,
+    read_stamp: impl Fn(i32) -> Option<ProcessStartStamp>,
+    probe: impl FnOnce(i32) -> Option<String>,
+) -> Option<String> {
+    ProcessMetadataCache::get_or_probe(cache, pid, read_stamp, probe)
 }
 
 /// Return the bundle identifier of the running process for `pid`, via
 /// `NSRunningApplication.runningApplicationWithProcessIdentifier(pid)?.bundleIdentifier`.
+///
+/// Positive bundle identifiers are cached in a bounded LRU map keyed by
+/// `(pid, process_start_stamp)`. `None` results are never cached so a process
+/// queried before LaunchServices check-in (or during a transient lookup miss)
+/// is re-checked on the next call, and calls whose start stamp cannot be read
+/// or changes mid-probe bypass the cache.
 ///
 /// Returns `None` when:
 /// - the pid is unknown to NSWorkspace (non-AppKit processes, e.g. raw
@@ -1312,12 +1447,12 @@ pub fn reactivate_app(pid: i32) -> bool {
 /// Used by [`crate::terminal::is_terminal_pid`] to route `type_text` past
 /// the AX path when the target window belongs to a terminal emulator.
 pub fn bundle_id_for_pid(pid: i32) -> Option<String> {
-    use objc2_app_kit::NSRunningApplication;
-    unsafe {
-        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
-        let ns = app.bundleIdentifier()?;
-        Some(ns.to_string())
-    }
+    bundle_id_for_pid_cached_with(
+        bundle_id_cache(),
+        pid,
+        crate::ax::enablement::process_start_stamp,
+        bundle_id_for_pid_live,
+    )
 }
 
 /// The `.app` bundle path of the running process `pid`, if it has one.
@@ -2314,5 +2449,156 @@ mod tests {
             Some(93)
         );
         assert_eq!(probes.get(), 10);
+    }
+
+    #[test]
+    fn bundle_id_cache_hits_evicts_lru_and_handles_pid_reuse_and_missing_stamp() {
+        use std::cell::{Cell, RefCell};
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        let cache = Mutex::new(super::ProcessMetadataCache::<String>::with_capacity(2));
+        let stamps = RefCell::new(HashMap::from([
+            (10, (100u64, 1u64)),
+            (20, (100u64, 2u64)),
+            (30, (100u64, 3u64)),
+        ]));
+        let read_stamp = |pid| stamps.borrow().get(&pid).copied();
+        let probes = Cell::new(0usize);
+
+        // Missing start stamp fails closed: probes live and never stores.
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 99, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some("com.example.nostamp".to_owned())
+            }),
+            Some("com.example.nostamp".to_owned())
+        );
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 99, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some("com.example.nostamp".to_owned())
+            }),
+            Some("com.example.nostamp".to_owned())
+        );
+        assert_eq!(probes.get(), 2);
+        assert!(cache.lock().unwrap().entries.is_empty());
+
+        // `None` is not cached, so a subsequent check-in is observed and cached.
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                None
+            }),
+            None
+        );
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some("com.example.ten".to_owned())
+            }),
+            Some("com.example.ten".to_owned())
+        );
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                panic!("bundle_id cache must hit for matching (pid, stamp)")
+            }),
+            Some("com.example.ten".to_owned())
+        );
+        assert_eq!(probes.get(), 4);
+
+        // Fill capacity (2), touch pid 10 so pid 20 is LRU, then insert pid 30.
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 20, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some("com.example.twenty".to_owned())
+            }),
+            Some("com.example.twenty".to_owned())
+        );
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                panic!("pid 10 should still be cached")
+            }),
+            Some("com.example.ten".to_owned())
+        );
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 30, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some("com.example.thirty".to_owned())
+            }),
+            Some("com.example.thirty".to_owned())
+        );
+        assert_eq!(cache.lock().unwrap().entries.len(), 2);
+        // pid 10 stayed warm; pid 20 was evicted.
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                panic!("recently used pid 10 must not be evicted")
+            }),
+            Some("com.example.ten".to_owned())
+        );
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 20, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some("com.example.twenty".to_owned())
+            }),
+            Some("com.example.twenty".to_owned())
+        );
+        assert_eq!(probes.get(), 7);
+
+        // PID reuse (new start stamp) misses and replaces without evicting pid 20.
+        stamps.borrow_mut().insert(10, (200, 9));
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some("com.example.reused".to_owned())
+            }),
+            Some("com.example.reused".to_owned())
+        );
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 20, read_stamp, |_| {
+                panic!("replacing reused pid 10 must not evict pid 20")
+            }),
+            Some("com.example.twenty".to_owned())
+        );
+        assert_eq!(probes.get(), 8);
+
+        // Mid-probe stamp change (PID exited/reused while probing) is not stored.
+        stamps.borrow_mut().insert(10, (300, 1));
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                stamps.borrow_mut().insert(10, (301, 2));
+                Some("com.example.stale".to_owned())
+            }),
+            Some("com.example.stale".to_owned())
+        );
+        assert!(!cache.lock().unwrap().entries.contains_key(&10));
+        assert_eq!(probes.get(), 9);
+
+        // Dropping the start stamp for a cached pid bypasses its stale entry.
+        stamps.borrow_mut().remove(&20);
+        assert_eq!(
+            super::bundle_id_for_pid_cached_with(&cache, 20, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                None
+            }),
+            None
+        );
+        assert_eq!(probes.get(), 10);
+
+        // Default cache stays bounded at PROCESS_METADATA_CACHE_CAPACITY.
+        let bounded = Mutex::new(super::ProcessMetadataCache::<String>::new());
+        for pid in 1..=(super::PROCESS_METADATA_CACHE_CAPACITY as i32 + 16) {
+            let _ = super::bundle_id_for_pid_cached_with(
+                &bounded,
+                pid,
+                |p| Some((1, p as u64)),
+                |p| Some(format!("com.example.p{p}")),
+            );
+        }
+        assert_eq!(
+            bounded.lock().unwrap().entries.len(),
+            super::PROCESS_METADATA_CACHE_CAPACITY
+        );
     }
 }

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import base64
 from hashlib import sha256
 import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 
@@ -924,7 +926,7 @@ def test_workflows_are_valid_and_candidate_workflow_cannot_publish() -> None:
     assert parsed["jobs"]["sign"]["environment"] == "cua-perception-candidate-signing"
 
 
-def test_trust_root_and_rfc8032_vector_match_extension_manager_contract() -> None:
+def test_trust_root_and_rfc8032_vector_match_the_driver_installer() -> None:
     trust = json.loads((CONTROL / "trust-root.json").read_text())
     vector = json.loads((CONTROL / "ed25519-test-vector.json").read_text())
     Draft202012Validator(json.loads((CONTROL / "trust-root.schema.json").read_text())).validate(
@@ -932,6 +934,12 @@ def test_trust_root_and_rfc8032_vector_match_extension_manager_contract() -> Non
     )
     assert trust["activeKeyId"] == "cua-extension-ed25519-2026-09"
     assert trust["keys"][0]["publicKeyBase64"] == "6S31PpMbieaGirpl5r3sNRlsV1ufOPyw6It0oxmNkoo="
+    installer = (
+        ROOT / "libs/cua-driver/rust/crates/cua-driver/src/perception_install.rs"
+    ).read_text()
+    pinned = installer.split("const PUBLISHER_KEY: [u8; 32] = [", 1)[1].split("];", 1)[0]
+    pinned_key = bytes(int(byte, 16) for byte in re.findall(r"0x([0-9a-f]{2})", pinned))
+    assert base64.b64encode(pinned_key).decode() == trust["keys"][0]["publicKeyBase64"]
     assert trust["rotation"]["privateKeysStoredInRepository"] is False
     assert trust["keys"][0]["validFromUnix"] == 1790208000
     assert trust["keys"][0]["validUntilUnix"] == 2082758400

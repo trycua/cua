@@ -1062,7 +1062,7 @@
       "type": "integer"
      },
      "value": {
-      "description": "New value. Written through AT-SPI EditableText/Value when the element exposes them; otherwise (GTK2 spin scales, VCL spin buttons) the field is clicked with the session's real pointer, its text selected and replaced through the virtual keyboard and committed with Tab, then read back.",
+      "description": "New value. Written through AT-SPI EditableText/Value when the element exposes them; otherwise (GTK2 spin scales, VCL spin buttons, and Qt line edits and spin boxes, whose accessibility write would skip their validator) the field is clicked with the session's real pointer, its text selected and replaced through the virtual keyboard and committed with Tab, then read back.",
       "type": "string"
      },
      "window_id": {
@@ -2347,37 +2347,6 @@
    },
    "name": "check_for_update",
    "read_only": true
-  },
-  {
-   "description": "Preview or install one Driver-managed optional extension. The first call without confirm returns the exact signed artifact, destination, license, source, and trust plan without mutation. Re-call with confirm=true to perform that exact verified installation.",
-   "destructive": true,
-   "idempotent": false,
-   "input_schema": {
-    "additionalProperties": false,
-    "properties": {
-     "confirm": {
-      "description": "Install the previewed extension. Omit or false for a read-only plan.",
-      "type": "boolean"
-     },
-     "name": {
-      "description": "Extension to preview or install. Only perception (the local visual-region parser used by parse_visual_regions) is available.",
-      "enum": [
-       "perception"
-      ],
-      "type": "string"
-     },
-     "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
-      "type": "string"
-     }
-    },
-    "required": [
-     "name"
-    ],
-    "type": "object"
-   },
-   "name": "install_extension",
-   "read_only": false
   },
   {
    "description": "Parse one immutable registered capture into model-neutral text and icon regions.",

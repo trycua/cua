@@ -350,7 +350,7 @@ Set value of an AT-SPI element via SetValue action.
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="set_value--linux--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` | `"background"` | Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus. |
-| <span id="set_value--linux--value"></span>`value` | `string` | required | New value. Written through AT-SPI EditableText/Value when the element exposes them; otherwise (GTK2 spin scales, VCL spin buttons) the field is clicked with the session's real pointer, its text selected and replaced through the virtual keyboard and committed with Tab, then read back. |
+| <span id="set_value--linux--value"></span>`value` | `string` | required | New value. Written through AT-SPI EditableText/Value when the element exposes them; otherwise (GTK2 spin scales, VCL spin buttons, and Qt line edits and spin boxes, whose accessibility write would skip their validator) the field is clicked with the session's real pointer, its text selected and replaced through the virtual keyboard and committed with Tab, then read back. |
 | <span id="set_value--linux--window_id"></span>`window_id` | `integer` |  | Omit when element_token is supplied (the token carries it). |
 
 </Tab>

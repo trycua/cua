@@ -62,8 +62,8 @@ static PERCEPTION_CLIENT_RESOLVER: OnceLock<
 > = OnceLock::new();
 
 /// Configure the binary-owned resolver for optional installed perception.
-/// Every runtime consults it per `parse_visual_regions` request, so extension
-/// install, update, and removal take effect on a running Driver. Language SDKs
+/// Every runtime consults it per `parse_visual_regions` request, so installing
+/// or removing the worker takes effect on a running Driver. Language SDKs
 /// without a binary host retain the typed unavailable tool.
 #[doc(hidden)]
 pub fn configure_perception_client_resolver(

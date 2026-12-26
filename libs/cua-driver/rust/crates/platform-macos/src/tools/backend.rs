@@ -70,7 +70,15 @@ impl OsBackend for Native {
         self.move_pointer(hover).await
     }
     async fn press_key(&self, input: Input<Self, Key>) -> ToolResult {
-        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
+        let _invalidate = if !input.desktop
+            && input.point.is_none()
+            && !input.call.delivery.is_foreground()
+            && !input.action.locked
+        {
+            crate::windows::InvalidateWindowCacheGuard::on_drop()
+        } else {
+            crate::windows::InvalidateWindowCacheGuard::new()
+        };
         self.deliver_press_key(input).await
     }
     async fn type_text(&self, input: Input<Self, Text>) -> ToolResult {

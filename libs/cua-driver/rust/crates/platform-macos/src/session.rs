@@ -184,9 +184,19 @@ where
 /// unlocked action. Every notification only invalidates the cached unlocked
 /// entry so the next check confirms lock state live. Safe to call from any
 /// thread; no-op without graphic access.
-pub(crate) fn install_screen_lock_observer() {
+pub(crate) fn handle_screen_lock_invalidation() {
+    lock_screen_lock_cache(screen_lock_cache()).invalidate();
+    crate::input::skylight::invalidate_primed_key_windows();
+}
+
+pub(crate) fn install_screen_lock_observer() -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.load(Ordering::Acquire) {
+        return true;
+    }
     if !has_graphic_access() {
-        return;
+        return false;
     }
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
@@ -214,7 +224,7 @@ pub(crate) fn install_screen_lock_observer() {
         };
 
         fn on_invalidated() {
-            lock_screen_lock_cache(screen_lock_cache()).invalidate();
+            handle_screen_lock_invalidation();
         }
         fn on_session_became_active() {
             lock_screen_lock_cache(screen_lock_cache()).invalidate();
@@ -250,7 +260,10 @@ pub(crate) fn install_screen_lock_observer() {
         // Mark installed only after observers are registered so no lock
         // transition is missed between installation and the first cached read.
         lock_screen_lock_cache(screen_lock_cache()).mark_observer_installed();
+        crate::input::skylight::invalidate_primed_key_windows();
+        INSTALLED.store(true, Ordering::Release);
     });
+    INSTALLED.load(Ordering::Acquire)
 }
 
 fn read_screen_locked_live() -> bool {

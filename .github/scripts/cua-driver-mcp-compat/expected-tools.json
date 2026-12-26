@@ -30,7 +30,6 @@
     "get_session",
     "get_window_state",
     "health_report",
-    "install_extension",
     "invoke_menu",
     "kill_app",
     "launch_app",

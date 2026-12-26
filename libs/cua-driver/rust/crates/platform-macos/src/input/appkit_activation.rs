@@ -118,7 +118,9 @@ fn post_appkit_event(pid: i32, window_id: u32, subtype: i16) {
             let cg: *mut std::ffi::c_void = msg_send![event, CGEvent];
             if !cg.is_null() {
                 tag(cg);
+                crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
                 CGEventPostToPid(pid, cg);
+                crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
                 crate::apps::invalidate_frontmost_pid_cache();
             }
         });
@@ -284,7 +286,9 @@ fn post_ns_mouse_event(
             CGEventSetIntegerValueField(cg, WINDOW_UNDER_POINTER, window_id as i64);
             CGEventSetIntegerValueField(cg, WINDOW_UNDER_POINTER_THAT_CAN_HANDLE, window_id as i64);
             tag(cg);
+            crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
             CGEventPostToPid(pid, cg);
+            crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
             crate::apps::invalidate_frontmost_pid_cache();
             true
         })

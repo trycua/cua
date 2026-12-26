@@ -23,6 +23,38 @@ pub fn command_of(argv: &[String]) -> SpacesdCommand {
     }
 }
 
+/// Whether the guest of `env` is Windows (no `/bin/sh`: its shell is `cmd.exe`).
+pub async fn is_windows(env: &SpacesdClient) -> bool {
+    env.capabilities()
+        .await
+        .is_ok_and(|c| c.os_family.eq_ignore_ascii_case("windows"))
+}
+
+/// The argv that runs `line` with `/bin/sh -c`.
+pub fn sh_argv(line: &str) -> Vec<String> {
+    vec!["/bin/sh".into(), "-c".into(), line.into()]
+}
+
+/// `cmd.exe /d /s /c "line"`: `/s` keeps the quotes of the line as typed.
+pub fn windows_argv(line: &str) -> Vec<String> {
+    vec![
+        "cmd.exe".into(),
+        "/d".into(),
+        "/s".into(),
+        "/c".into(),
+        line.into(),
+    ]
+}
+
+/// The argv that runs `line` in the shell of `env`'s guest.
+pub async fn line_argv(env: &SpacesdClient, line: &str) -> Vec<String> {
+    if is_windows(env).await {
+        windows_argv(line)
+    } else {
+        sh_argv(line)
+    }
+}
+
 /// Runs argv to completion, streaming nothing; prints stdout/stderr and
 /// returns the exit code.
 pub async fn exec(
@@ -51,6 +83,10 @@ pub async fn exec_with(
     let o = env.run(with_opts(command_of(argv), opts)).await?;
     out.write_all(&o.stdout).ok();
     std::io::stderr().write_all(&o.stderr).ok();
+    if let Some((code, why)) = failure(&o.exit) {
+        eprintln!("cua: {why}");
+        return Ok(code);
+    }
     Ok(exit_code(&o))
 }
 
@@ -266,13 +302,9 @@ where
                 return Ok(1);
             };
             if let Some(exit) = ev.exit {
-                if let Some(e) = &exit.error {
-                    let _ = writeln!(err, "cua: {e}");
-                    return Ok(127);
-                }
-                if exit.timed_out {
-                    let _ = writeln!(err, "cua: timed out");
-                    return Ok(124);
+                if let Some((code, why)) = failure(&exit) {
+                    let _ = writeln!(err, "cua: {why}");
+                    return Ok(code);
                 }
                 return Ok(match (exit.code, &exit.signal) {
                     (Some(c), _) => c,
@@ -293,6 +325,15 @@ where
         }
     }
     .await
+}
+
+/// Exit code and reason of a command that did not run to its own end: 127
+/// when the guest could not start it, 124 when its time limit stopped it.
+pub fn failure(exit: &cua_sdk::ExitInfo) -> Option<(i32, String)> {
+    if let Some(e) = &exit.error {
+        return Some((127, e.clone()));
+    }
+    exit.timed_out.then(|| (124, "timed out".into()))
 }
 
 /// Exit code of a finished process.
@@ -359,7 +400,7 @@ impl Drop for RawMode {
 
 /// An interactive PTY session: raw local terminal, window-size tracking,
 /// stdin forwarded byte for byte. Runs `command` (default: the login
-/// shell, `/bin/sh -i` fallback).
+/// shell, `/bin/sh -i` fallback; `cmd.exe` on a Windows guest).
 pub async fn interactive(
     env: &SpacesdClient,
     command: Option<Vec<String>>,
@@ -367,13 +408,11 @@ pub async fn interactive(
     rows: Option<u32>,
 ) -> Result<i32, CuaError> {
     let (c, r) = terminal_size();
-    let argv = command.filter(|c| !c.is_empty()).unwrap_or_else(|| {
-        vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            "exec ${SHELL:-/bin/sh} -i".into(),
-        ]
-    });
+    let argv = match command.filter(|c| !c.is_empty()) {
+        Some(c) => c,
+        None if is_windows(env).await => vec!["cmd.exe".into()],
+        None => sh_argv("exec ${SHELL:-/bin/sh} -i"),
+    };
     let mut cmd = command_of(&argv);
     cmd.stdin = true;
     cmd.pty = Some(PtySize {
@@ -423,10 +462,12 @@ pub async fn interactive(
         })
     };
     let mut code = 0;
+    let mut failed = None;
     let result = async {
         while let Some(ev) = p.next_event().await? {
             if let Some(exit) = ev.exit {
                 code = exit.code.unwrap_or(1);
+                failed = failure(&exit);
                 break;
             }
             let mut o = std::io::stdout();
@@ -441,6 +482,10 @@ pub async fn interactive(
     resize.abort();
     drop(raw);
     result?;
+    if let Some((code, why)) = failed {
+        eprintln!("cua: {why}");
+        return Ok(code);
+    }
     Ok(code)
 }
 
@@ -449,6 +494,7 @@ mod tests {
     use super::*;
     use cua_daemon::fixtures;
     use cua_sdk::{Cua, CuaConfig};
+    use cua_spacesd_client::pb;
     use std::{sync::Arc, time::Duration};
     use tokio::sync::mpsc::unbounded_channel;
 
@@ -593,6 +639,44 @@ mod tests {
         let (code, _, err) = run(&env, &["nope"], StreamOpts::default(), b"").await;
         assert_eq!(code, 127, "{err}");
         assert!(err.contains("executable not found"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shell_line_runs_in_the_guests_own_shell() {
+        for (family, want) in [
+            (pb::OsFamily::Linux, &["/bin/sh", "-c", "echo hi"][..]),
+            (
+                pb::OsFamily::Windows,
+                &["cmd.exe", "/d", "/s", "/c", "echo hi"][..],
+            ),
+        ] {
+            let fx = fixtures::start_env(Some("t"), None).await;
+            *fx.mock.state.os.lock().unwrap() = Some(Some(pb::OperatingSystem {
+                family: family as i32,
+                ..Default::default()
+            }));
+            let computer = crate::computer::Computer::new(client(&fx.url).await);
+            computer.shell("echo hi", Some(5_000)).await.unwrap();
+            let started = fx.mock.state.started_processes();
+            let cfg = started.last().unwrap().config.clone().unwrap();
+            assert_eq!([vec![cfg.command], cfg.args].concat(), want, "{family:?}");
+            assert!(cfg.timeout.is_some(), "the time limit is kept");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_command_that_did_not_start_or_ran_out_of_time_says_why() {
+        let fx = fixtures::start_env(Some("t"), None).await;
+        let computer = crate::computer::Computer::new(client(&fx.url).await);
+        let o = computer.shell("nope", Some(5_000)).await.unwrap();
+        assert_eq!(
+            failure(&o.exit),
+            Some((127, "executable not found: nope".into()))
+        );
+        let o = computer.shell("sleep 5000", Some(50)).await.unwrap();
+        assert_eq!(failure(&o.exit), Some((124, "timed out".into())));
+        let o = computer.shell("fail 7", Some(5_000)).await.unwrap();
+        assert_eq!((failure(&o.exit), exit_code(&o)), (None, 7));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -828,6 +828,12 @@ request merge, release, or deployment.
 Recorded on 2026-09-29. All exit gates in the test and acceptance plan have
 recorded evidence.
 
+Update, 2026-12-26: `cua-driver perception install`, `status`, and `remove`
+replaced the generic extension lifecycle described above, because perception
+stayed its only extension. On Windows a Job Object replaced the AppContainer
+sandbox. The [extension contract](../../libs/cua-driver/docs/perception-extension.md)
+describes the current behavior.
+
 Shipped:
 
 - [x] Driver capture registry, `parse_visual_regions`, the generic extension

@@ -22,7 +22,8 @@
 //!   that is still running kills and waits for it, so no zombie remains.
 //!
 //! This is process ownership, not a security boundary. Sandboxed children
-//! (`perception_client::containment`) build their own spawn.
+//! (`perception_client::containment`) build their own spawn; on Windows they
+//! share `resume_suspended`.
 
 use std::ffi::OsStr;
 use std::io::{self, Read};
@@ -388,6 +389,9 @@ pub(crate) fn process_group_target(pid: u32) -> Option<i32> {
 }
 
 #[cfg(windows)]
+pub(crate) use win::resume_suspended;
+
+#[cfg(windows)]
 mod win {
     use std::ffi::{OsStr, OsString};
     use std::io;
@@ -457,7 +461,7 @@ mod win {
         let started = unsafe {
             AssignProcessToJobObject(job.handle(), HANDLE(child.as_raw_handle() as _))
                 .map_err(io::Error::from)
-                .and_then(|()| resume(child.id()))
+                .and_then(|()| resume_suspended(child.id()))
         };
         if let Err(error) = started {
             let _ = child.kill();
@@ -469,7 +473,7 @@ mod win {
 
     /// Resume the only thread of a process created suspended. `Child` does
     /// not expose its primary thread handle, so find it by owner pid.
-    unsafe fn resume(pid: u32) -> io::Result<()> {
+    pub(crate) unsafe fn resume_suspended(pid: u32) -> io::Result<()> {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)?;
         let mut entry = THREADENTRY32 {
             dwSize: std::mem::size_of::<THREADENTRY32>() as u32,

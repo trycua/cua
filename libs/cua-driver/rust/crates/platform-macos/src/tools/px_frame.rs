@@ -127,19 +127,60 @@ pub fn resolve_window_px_frame(window_id: u32) -> Result<WindowPxFrame, PxFrameE
     resolve(None, window_id)
 }
 
-fn resolve(pid: Option<i32>, window_id: u32) -> Result<WindowPxFrame, PxFrameError> {
-    resolve_with_info(pid, window_id).map(|(frame, _)| frame)
+/// Which tier supplied a resolved [`WindowPxFrame`]'s native pixel dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PxFrameSource {
+    Cached,
+    Computed,
+    Captured,
+}
+
+impl PxFrameSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Cached => "cached",
+            Self::Computed => "computed",
+            Self::Captured => "captured",
+        }
+    }
+}
+
+/// Outcome of inspecting the cached snapshot capture plan before falling back
+/// to `computed_window_size` or a live capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedDimensionsLookup {
+    /// A usable cached dimension pair.
+    Hit((u32, u32)),
+    /// No usable cached entry (miss, ineligible, or unverified snapshot);
+    /// `computed_window_size` may still resolve the frame without a capture.
+    Miss,
+    /// A shared background certainty guard failed (attached child or
+    /// unreadable parent, Open/Save panel, missing direct-capture consent, or
+    /// revoked Screen Recording). `computed_window_size` enforces the same
+    /// predicates and would return `None`, so skip it straight to capture.
+    GuardFailed,
 }
 
 fn resolve_with_info(
     pid: Option<i32>,
     window_id: u32,
-) -> Result<(WindowPxFrame, crate::windows::WindowDescription), PxFrameError> {
+) -> Result<
+    (
+        WindowPxFrame,
+        PxFrameSource,
+        crate::windows::WindowDescription,
+    ),
+    PxFrameError,
+> {
     let info = crate::windows::describe_window(window_id)
         .filter(|w| valid_window_info(w, pid))
         .ok_or(PxFrameError::WindowNotFound { window_id })?;
-    let (frame, _) = resolve_frame_for_info(window_id, &info)?;
-    Ok((frame, info))
+    let (frame, source) = resolve_frame_for_info(window_id, &info)?;
+    Ok((frame, source, info))
+}
+
+fn resolve(pid: Option<i32>, window_id: u32) -> Result<WindowPxFrame, PxFrameError> {
+    resolve_with_info(pid, window_id).map(|(frame, _, _)| frame)
 }
 
 fn valid_window_info(window: &crate::windows::WindowDescription, pid: Option<i32>) -> bool {
@@ -160,31 +201,41 @@ fn cached_dimensions_for_window_with(
     is_open_save_panel: impl FnOnce(&crate::windows::WindowDescription) -> bool,
     has_direct_capture_consent: impl FnOnce() -> bool,
     screen_recording_granted: impl FnOnce() -> bool,
-) -> Option<(u32, u32)> {
+) -> CachedDimensionsLookup {
     if !cached_dimensions_eligible(info, foreground) {
-        return None;
+        return CachedDimensionsLookup::Miss;
     }
-    let entry = cached(info)?;
-    if !foreground
-        && (!entry.verified_snapshot
-            || query_parent(info) != Some(None)
+    let Some(entry) = cached(info) else {
+        return CachedDimensionsLookup::Miss;
+    };
+    if !foreground {
+        if !entry.verified_snapshot {
+            return CachedDimensionsLookup::Miss;
+        }
+        if query_parent(info) != Some(None)
             || is_open_save_panel(info)
             || !has_direct_capture_consent()
-            || !screen_recording_granted())
-    {
-        return None;
+            || !screen_recording_granted()
+        {
+            return CachedDimensionsLookup::GuardFailed;
+        }
     }
-    Some(entry.size)
+    CachedDimensionsLookup::Hit(entry.size)
 }
 
 /// Reuse `capture::cached_window_dimensions` (which validates exact
 /// `WindowCaptureIdentity`: mode, PID, layer, visibility, bounds, display, and
 /// backing scale) in both foreground and background modes. In background mode,
-/// off-screen, non-layer-0, transparent, unverified-snapshot, attached-child
-/// (or unreadable-parent), Open/Save panel, unconsented, and ungranted
-/// Screen Recording windows still fall through to `computed_window_size` /
-/// `capture_window_dimensions` (matching `#10390`, `#2237`, and `#9254`).
-fn cached_dimensions_for_window(info: &crate::windows::WindowDescription) -> Option<(u32, u32)> {
+/// off-screen, non-layer-0, transparent, and unverified-snapshot windows return
+/// [`CachedDimensionsLookup::Miss`] so `computed_window_size` may still resolve
+/// them; attached-child (or unreadable-parent), Open/Save panel, unconsented,
+/// and ungranted Screen Recording windows return
+/// [`CachedDimensionsLookup::GuardFailed`] so the caller skips directly to
+/// `capture_window_dimensions` without repeating those shared predicates
+/// (matching `#10390`, `#2237`, and `#9254`).
+fn cached_dimensions_for_window(
+    info: &crate::windows::WindowDescription,
+) -> CachedDimensionsLookup {
     cached_dimensions_for_window_with(
         info,
         cua_driver_core::desktop_state::DesktopMode::foreground(),
@@ -199,12 +250,11 @@ fn cached_dimensions_for_window(info: &crate::windows::WindowDescription) -> Opt
 fn resolve_frame_for_info(
     window_id: u32,
     info: &crate::windows::WindowDescription,
-) -> Result<(WindowPxFrame, bool), PxFrameError> {
-    let cached = cached_dimensions_for_window(info);
+) -> Result<(WindowPxFrame, PxFrameSource), PxFrameError> {
     resolve_frame_for_info_with(
         window_id,
         info,
-        || cached,
+        || cached_dimensions_for_window(info),
         || crate::capture::computed_window_size(info),
         || capture_window_dimensions(window_id, info),
     )
@@ -213,17 +263,18 @@ fn resolve_frame_for_info(
 fn resolve_frame_for_info_with(
     window_id: u32,
     info: &crate::windows::WindowDescription,
-    cached_size: impl FnOnce() -> Option<(u32, u32)>,
+    cached_size: impl FnOnce() -> CachedDimensionsLookup,
     computed_size: impl FnOnce() -> Option<((u32, u32), f64)>,
     capture_size: impl FnOnce() -> Result<(u32, u32), PxFrameError>,
-) -> Result<(WindowPxFrame, bool), PxFrameError> {
+) -> Result<(WindowPxFrame, PxFrameSource), PxFrameError> {
     let cached = cached_size();
     // The computed scale comes from the display, not from pixels, so there is
     // no capture of another surface to pair with these bounds and nothing for
     // `validate_capture_frame` to check. Sheets, panels and every other window
     // where a capture can disagree with the bounds (#2237, #9254) are measured
-    // below instead.
-    if cached.is_none() {
+    // below instead. Skip `computed_size` when a shared background guard
+    // already failed during `cached_size`.
+    if cached == CachedDimensionsLookup::Miss {
         if let Some((native_size, scale)) = computed_size() {
             return Ok((
                 WindowPxFrame {
@@ -231,15 +282,17 @@ fn resolve_frame_for_info_with(
                     scale,
                     native_size,
                 },
-                false,
+                PxFrameSource::Computed,
             ));
         }
     }
     // Keep raw pixels on a miss. Encoding a PNG to immediately decode its
     // dimensions used to dominate this branch.
-    let (native_size, captured) = match cached {
-        Some(size) => (size, false),
-        None => (capture_size()?, true),
+    let (native_size, source) = match cached {
+        CachedDimensionsLookup::Hit(size) => (size, PxFrameSource::Cached),
+        CachedDimensionsLookup::Miss | CachedDimensionsLookup::GuardFailed => {
+            (capture_size()?, PxFrameSource::Captured)
+        }
     };
     let bounds = info.bounds.clone();
     let scale = validate_capture_frame(window_id, &bounds, native_size.0, native_size.1)?;
@@ -249,7 +302,7 @@ fn resolve_frame_for_info_with(
             scale,
             native_size,
         },
-        captured,
+        source,
     ))
 }
 
@@ -274,22 +327,22 @@ fn capture_window_dimensions(
     })
 }
 
+type ResolvedOnScreenFrame = (
+    WindowPxFrame,
+    PxFrameSource,
+    crate::windows::WindowDescription,
+    Option<Vec<crate::windows::WindowDescription>>,
+);
+
 fn resolve_with_on_screen_via(
     pid: Option<i32>,
     window_id: u32,
     list_on_screen: impl FnOnce() -> Vec<crate::windows::WindowDescription>,
     describe: impl FnOnce(u32) -> Option<crate::windows::WindowDescription>,
-    cached_size: impl FnOnce(&crate::windows::WindowDescription) -> Option<(u32, u32)>,
+    cached_size: impl FnOnce(&crate::windows::WindowDescription) -> CachedDimensionsLookup,
     computed_size: impl FnOnce(&crate::windows::WindowDescription) -> Option<((u32, u32), f64)>,
     capture_size: impl FnOnce(&crate::windows::WindowDescription) -> Result<(u32, u32), PxFrameError>,
-) -> Result<
-    (
-        WindowPxFrame,
-        crate::windows::WindowDescription,
-        Option<Vec<crate::windows::WindowDescription>>,
-    ),
-    PxFrameError,
-> {
+) -> Result<ResolvedOnScreenFrame, PxFrameError> {
     if window_id == 0 {
         return Err(PxFrameError::WindowNotFound { window_id });
     }
@@ -308,7 +361,7 @@ fn resolve_with_on_screen_via(
     if !valid_window_info(&info, pid) {
         return Err(PxFrameError::WindowNotFound { window_id });
     }
-    let (frame, captured) = resolve_frame_for_info_with(
+    let (frame, source) = resolve_frame_for_info_with(
         window_id,
         &info,
         || cached_size(&info),
@@ -319,7 +372,13 @@ fn resolve_with_on_screen_via(
     // may have blocked/yielded) or to `describe_window` (meaning `window_id`
     // was absent from `listed` at layer >= 0), so downstream occlusion checks
     // always read fresh.
-    Ok((frame, info, (from_listed && !captured).then_some(listed)))
+    let captured = source == PxFrameSource::Captured;
+    Ok((
+        frame,
+        source,
+        info,
+        (from_listed && !captured).then_some(listed),
+    ))
 }
 
 /// The shared refusal for a pixel action whose window cannot be framed.
@@ -405,18 +464,26 @@ pub fn error_structured(error: &PxFrameError) -> serde_json::Value {
 /// Resolve the frame off the async path, mapping both the task error and the
 /// refusal onto a `ToolResult` the caller can return directly.
 pub async fn resolve_or_refuse(pid: i32, window_id: u32) -> Result<WindowPxFrame, ToolResult> {
-    resolve_or_refuse_with_info(pid, window_id)
+    resolve_or_refuse_with_info_and_source(pid, window_id)
         .await
-        .map(|(frame, _)| frame)
+        .map(|(frame, _, _)| frame)
 }
 
-/// Like [`resolve_or_refuse`], returning the verified `WindowDescription` so
-/// the caller can seed a request-scoped `ActionWindowSnapshot` without a second
-/// `describe_window` IPC in the background gate.
-pub(crate) async fn resolve_or_refuse_with_info(
+/// Like [`resolve_or_refuse`], returning the resolution tier and verified
+/// `WindowDescription` so callers can record telemetry and seed a
+/// request-scoped `ActionWindowSnapshot` without a second `describe_window`
+/// IPC in the background gate.
+pub(crate) async fn resolve_or_refuse_with_info_and_source(
     pid: i32,
     window_id: u32,
-) -> Result<(WindowPxFrame, crate::windows::WindowDescription), ToolResult> {
+) -> Result<
+    (
+        WindowPxFrame,
+        PxFrameSource,
+        crate::windows::WindowDescription,
+    ),
+    ToolResult,
+> {
     match cua_driver_core::desktop_state::spawn_blocking(move || {
         resolve_with_info(Some(pid), window_id)
     })
@@ -430,9 +497,10 @@ pub(crate) async fn resolve_or_refuse_with_info(
     }
 }
 
-/// Like [`resolve_or_refuse_with_info`], capturing `on_screen_descriptions()`
-/// once and extracting `window_id` from it so background pixel clicks do not
-/// issue separate `describe_window` and `on_screen_descriptions` IPCs.
+/// Like [`resolve_or_refuse_with_info_and_source`], capturing
+/// `on_screen_descriptions()` once and extracting `window_id` from it so
+/// background pixel clicks do not issue separate `describe_window` and
+/// `on_screen_descriptions` IPCs.
 ///
 /// Falls back to `describe_window` when `window_id` is absent from the
 /// on-screen layer `>= 0` list, and returns an empty `OnScreenWindows` if a
@@ -443,6 +511,7 @@ pub(crate) async fn resolve_or_refuse_with_on_screen(
 ) -> Result<
     (
         WindowPxFrame,
+        PxFrameSource,
         crate::windows::WindowDescription,
         crate::windows::OnScreenWindows,
     ),
@@ -451,7 +520,7 @@ pub(crate) async fn resolve_or_refuse_with_on_screen(
     match cua_driver_core::desktop_state::spawn_blocking(move || {
         let snap = cua_driver_core::desktop_state::desktop().snapshot();
         let stamp = (snap.windows_epoch, snap.epoch);
-        let (frame, info, listed) = resolve_with_on_screen_via(
+        let (frame, source, info, listed) = resolve_with_on_screen_via(
             Some(pid),
             window_id,
             crate::windows::on_screen_descriptions,
@@ -464,7 +533,7 @@ pub(crate) async fn resolve_or_refuse_with_on_screen(
             Some(windows) => crate::windows::OnScreenWindows::from_captured(windows, stamp),
             None => crate::windows::OnScreenWindows::default(),
         };
-        Ok((frame, info, on_screen))
+        Ok((frame, source, info, on_screen))
     })
     .await
     {
@@ -601,7 +670,7 @@ mod tests {
         // On-screen layer-0 window: 1 list call, 0 describe calls, snapshot retained.
         let mut list_calls = 0usize;
         let on_screen = make(10, 42, 0, true);
-        let (frame, info, kept) = resolve_with_on_screen_via(
+        let (frame, source, info, kept) = resolve_with_on_screen_via(
             Some(42),
             10,
             || {
@@ -609,33 +678,35 @@ mod tests {
                 vec![on_screen.clone()]
             },
             |_| panic!("must not call describe_window when window is listed at layer >= 0"),
-            |_| None,
+            |_| CachedDimensionsLookup::Miss,
             |_| Some(((800, 600), 2.0)),
             |_| panic!("must not capture when computed_window_size succeeds"),
         )
         .expect("resolved from on-screen list");
         assert_eq!(list_calls, 1);
+        assert_eq!(source, PxFrameSource::Computed);
         assert_eq!(frame.scale, 2.0);
         assert_eq!(info.window_id, 10);
         assert_eq!(kept.as_ref().map(Vec::len), Some(1));
 
         // Capture fallback discards the pre-capture on-screen list.
-        let (_, _, kept_after_capture) = resolve_with_on_screen_via(
+        let (_, capture_source, _, kept_after_capture) = resolve_with_on_screen_via(
             Some(42),
             10,
             || vec![on_screen.clone()],
             |_| panic!("must not call describe_window"),
-            |_| None,
+            |_| CachedDimensionsLookup::Miss,
             |_| None,
             |_| Ok((800, 600)),
         )
         .expect("resolved via capture");
+        assert_eq!(capture_source, PxFrameSource::Captured);
         assert!(kept_after_capture.is_none());
 
         // Off-screen window falls back to describe_window and discards the list.
         let mut describe_calls = 0usize;
         let off_screen = make(11, 42, 0, false);
-        let (_, info, kept_offscreen) = resolve_with_on_screen_via(
+        let (_, _, info, kept_offscreen) = resolve_with_on_screen_via(
             Some(42),
             11,
             Vec::new,
@@ -644,7 +715,7 @@ mod tests {
                 assert_eq!(id, 11);
                 Some(off_screen.clone())
             },
-            |_| None,
+            |_| CachedDimensionsLookup::Miss,
             |_| Some(((400, 300), 1.0)),
             |_| panic!("no capture expected"),
         )
@@ -664,7 +735,7 @@ mod tests {
                 neg_describe_calls += 1;
                 Some(neg_layer.clone())
             },
-            |_| None,
+            |_| CachedDimensionsLookup::Miss,
             |_| Some(((400, 300), 1.0)),
             |_| panic!("no capture expected"),
         )
@@ -678,7 +749,7 @@ mod tests {
                 10,
                 || vec![on_screen],
                 |_| None,
-                |_| None,
+                |_| CachedDimensionsLookup::Miss,
                 |_| Some(((800, 600), 2.0)),
                 |_| panic!("no capture expected"),
             )
@@ -693,7 +764,7 @@ mod tests {
                 0,
                 || panic!("zero id must not query on-screen list"),
                 |_| panic!("zero id must not call describe_window"),
-                |_| None,
+                |_| CachedDimensionsLookup::Miss,
                 |_| None,
                 |_| panic!("no capture expected"),
             )
@@ -743,8 +814,8 @@ mod tests {
             || true,
             || true,
         );
-        assert_eq!(dims, Some((800, 600)));
-        let (resolved, captured) = resolve_frame_for_info_with(
+        assert_eq!(dims, CachedDimensionsLookup::Hit((800, 600)));
+        let (resolved, source) = resolve_frame_for_info_with(
             77,
             &normal,
             || dims,
@@ -752,7 +823,7 @@ mod tests {
             || panic!("must not capture on cached hit"),
         )
         .expect("resolved from cached dimensions");
-        assert!(!captured);
+        assert_eq!(source, PxFrameSource::Cached);
         assert_eq!(resolved.scale, 2.0);
         assert_eq!(resolved.native_size, (800, 600));
 
@@ -788,7 +859,7 @@ mod tests {
                 || panic!("must not check consent on cache miss"),
                 || panic!("must not check Screen Recording on cache miss"),
             ),
-            None
+            CachedDimensionsLookup::Miss
         );
 
         // Unverified cached snapshot fails closed before probing parent/panel/TCC.
@@ -802,10 +873,11 @@ mod tests {
                 || panic!("must not check consent for unverified snapshot"),
                 || panic!("must not check Screen Recording for unverified snapshot"),
             ),
-            None
+            CachedDimensionsLookup::Miss
         );
 
-        // Attached child/sheet window or unavailable parent query fails closed.
+        // Attached child/sheet window or unavailable parent query fails closed
+        // and marks `GuardFailed` so `computed_window_size` is skipped.
         for parent in [Some(Some(99)), None] {
             assert_eq!(
                 cached_dimensions_for_window_with(
@@ -817,7 +889,7 @@ mod tests {
                     || panic!("must not check consent for parent {parent:?}"),
                     || panic!("must not check Screen Recording for parent {parent:?}"),
                 ),
-                None
+                CachedDimensionsLookup::GuardFailed
             );
         }
 
@@ -832,7 +904,7 @@ mod tests {
                 || panic!("must not check consent for Open/Save panel"),
                 || panic!("must not check Screen Recording for Open/Save panel"),
             ),
-            None
+            CachedDimensionsLookup::GuardFailed
         );
 
         // Missing direct-capture consent fails closed before checking Screen Recording.
@@ -846,7 +918,7 @@ mod tests {
                 || false,
                 || panic!("must not check Screen Recording without consent"),
             ),
-            None
+            CachedDimensionsLookup::GuardFailed
         );
 
         // Revoked Screen Recording fails closed.
@@ -860,7 +932,7 @@ mod tests {
                 || true,
                 || false,
             ),
-            None
+            CachedDimensionsLookup::GuardFailed
         );
 
         // Non-layer-0, off-screen, and transparent windows are ineligible for
@@ -876,7 +948,7 @@ mod tests {
                     || panic!("ineligible background window must skip consent lookup"),
                     || panic!("ineligible background window must skip Screen Recording lookup"),
                 ),
-                None
+                CachedDimensionsLookup::Miss
             );
             // Foreground mode preserves existing unconditional cached reuse
             // without running background-only guards.
@@ -890,8 +962,130 @@ mod tests {
                     || panic!("foreground reuse must not check consent"),
                     || panic!("foreground reuse must not check Screen Recording"),
                 ),
-                Some((800, 600))
+                CachedDimensionsLookup::Hit((800, 600))
             );
         }
+    }
+
+    #[test]
+    fn px_frame_evaluates_shared_guards_once_and_skips_computed_on_guard_failure() {
+        use crate::capture::CachedWindowDimensions;
+        use std::cell::Cell;
+
+        let normal = crate::windows::WindowDescription {
+            window_id: 88,
+            pid: 42,
+            app_name: "App".into(),
+            title: "Main".into(),
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        let verified = CachedWindowDimensions {
+            size: (800, 600),
+            verified_snapshot: true,
+        };
+
+        // Case 1: parent query returns None -> evaluated once, computed skipped,
+        // falls straight through to capture.
+        let parent_calls = Cell::new(0usize);
+        let panel_calls = Cell::new(0usize);
+        let capture_calls = Cell::new(0usize);
+        let (frame, source) = resolve_frame_for_info_with(
+            88,
+            &normal,
+            || {
+                cached_dimensions_for_window_with(
+                    &normal,
+                    false,
+                    |_| Some(verified),
+                    |_| {
+                        parent_calls.set(parent_calls.get() + 1);
+                        None
+                    },
+                    |_| {
+                        panel_calls.set(panel_calls.get() + 1);
+                        false
+                    },
+                    || true,
+                    || true,
+                )
+            },
+            || panic!("computed_window_size must be skipped when parent guard fails"),
+            || {
+                capture_calls.set(capture_calls.get() + 1);
+                Ok((800, 600))
+            },
+        )
+        .expect("captured after parent guard failure");
+        assert_eq!(parent_calls.get(), 1);
+        assert_eq!(panel_calls.get(), 0);
+        assert_eq!(capture_calls.get(), 1);
+        assert_eq!(source, PxFrameSource::Captured);
+        assert_eq!(frame.scale, 2.0);
+
+        // Case 2: Open/Save panel returns true -> each evaluated once, computed skipped.
+        let parent_calls = Cell::new(0usize);
+        let panel_calls = Cell::new(0usize);
+        let (_, source) = resolve_frame_for_info_with(
+            88,
+            &normal,
+            || {
+                cached_dimensions_for_window_with(
+                    &normal,
+                    false,
+                    |_| Some(verified),
+                    |_| {
+                        parent_calls.set(parent_calls.get() + 1);
+                        Some(None)
+                    },
+                    |_| {
+                        panel_calls.set(panel_calls.get() + 1);
+                        true
+                    },
+                    || true,
+                    || true,
+                )
+            },
+            || panic!("computed_window_size must be skipped when Open/Save panel guard fails"),
+            || Ok((800, 600)),
+        )
+        .expect("captured after panel guard failure");
+        assert_eq!(parent_calls.get(), 1);
+        assert_eq!(panel_calls.get(), 1);
+        assert_eq!(source, PxFrameSource::Captured);
+
+        // Case 3: unverified cached snapshot -> guards skipped on cached lookup,
+        // `computed_window_size` still runs and resolves without capture.
+        let (_, source) = resolve_frame_for_info_with(
+            88,
+            &normal,
+            || {
+                cached_dimensions_for_window_with(
+                    &normal,
+                    false,
+                    |_| {
+                        Some(CachedWindowDimensions {
+                            size: (800, 600),
+                            verified_snapshot: false,
+                        })
+                    },
+                    |_| panic!("must not query parent for unverified snapshot"),
+                    |_| panic!("must not probe panel for unverified snapshot"),
+                    || true,
+                    || true,
+                )
+            },
+            || Some(((800, 600), 2.0)),
+            || panic!("must not capture when computed succeeds"),
+        )
+        .expect("computed after unverified cached miss");
+        assert_eq!(source, PxFrameSource::Computed);
     }
 }

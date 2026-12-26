@@ -910,6 +910,7 @@ impl BackgroundPixelFocus {
     /// overwrite a different app here; the wildcard suppression lease handles
     /// genuine side effects.
     pub(super) async fn restore(self) {
+        apps::invalidate_frontmost_pid_cache();
         if self.prior_front != Some(self.pid) {
             let _ = spawn_blocking(move || self.restore_blocking()).await;
         }
@@ -920,7 +921,8 @@ impl BackgroundPixelFocus {
             return;
         };
         std::thread::sleep(std::time::Duration::from_millis(50));
-        let observed_front = apps::frontmost_pid();
+        apps::invalidate_frontmost_pid_cache();
+        let observed_front = apps::frontmost_pid_fresh();
         let reactivated = background_pixel_restore_pid(self.prior_front, self.pid, observed_front)
             .is_some()
             && self
@@ -930,7 +932,7 @@ impl BackgroundPixelFocus {
             let _ = apps::reactivate_app(user);
             let ms = std::time::Duration::from_millis;
             poll_until(ms(300), ms(15), || {
-                (apps::frontmost_pid() == Some(user)).then_some(())
+                (apps::frontmost_pid_fresh() == Some(user)).then_some(())
             })
             .is_some()
         } else {
@@ -1070,6 +1072,7 @@ impl super::backend::Native {
                 )
             })
             .await;
+            apps::invalidate_frontmost_pid_cache();
             let button_label = match button.as_str() {
                 "right" => "right-click",
                 "middle" => "middle-click",
@@ -1508,16 +1511,20 @@ impl super::backend::Native {
                                 spawn_blocking(press)
                             })
                             .await;
+                        apps::invalidate_frontmost_pid_cache();
                         let changes = snapshot.detect_async().await;
+                        apps::invalidate_frontmost_pid_cache();
                         if let Some(result) = dispatched.as_ref().ok().and_then(|outcome| {
                             hit_test_press_result(outcome, focus_only, &changes)
                         }) {
                             overlay(cursor_overlay::OverlayCommand::ClickPulse { x, y });
                             return result;
                         }
-                        // The AX dispatch attempt may have mutated window state
-                        // before falling through to the routed pixel path.
+                        // The AX dispatch attempt may have mutated window or
+                        // focus state before falling through to the routed
+                        // pixel path.
                         action_snapshot.invalidate_after_mutation();
+                        apps::invalidate_frontmost_pid_cache();
                         dispatched.err()
                     }
                     // The probe above is strictly read-only; keep the
@@ -1526,6 +1533,7 @@ impl super::backend::Native {
                     Ok(None) => None,
                     Err(error) => {
                         action_snapshot.invalidate_after_mutation();
+                        apps::invalidate_frontmost_pid_cache();
                         Some(error)
                     }
                 };
@@ -1749,11 +1757,13 @@ impl super::backend::Native {
             )
             .await;
 
+        apps::invalidate_frontmost_pid_cache();
         if let Some(focus) = focus {
             focus.restore().await;
         }
 
         let changes = snapshot.detect_async().await;
+        apps::invalidate_frontmost_pid_cache();
 
         let (result, occlusion) = match result {
             Ok(delivered) => delivered,
@@ -2230,8 +2240,10 @@ impl ElementClick {
         if let Some(guard) = guard {
             guard.finish();
         }
+        apps::invalidate_frontmost_pid_cache();
         let acted_at = std::time::Instant::now();
         let changes = snapshot.detect();
+        apps::invalidate_frontmost_pid_cache();
         let result = match result {
             Ok((
                 AxClickOutcome {

@@ -428,9 +428,11 @@ fn handle_raw_event(raw: RawAxEvent) {
             };
             Event::Focus(Window { pid, id })
         }
-        "AXFocusedWindowChanged" | "AXApplicationActivated" | "AXApplicationDeactivated" => {
+        "AXApplicationActivated" | "AXApplicationDeactivated" => {
+            crate::apps::invalidate_frontmost_pid_cache();
             Event::Configure(Window { pid, id: 0 })
         }
+        "AXFocusedWindowChanged" => Event::Configure(Window { pid, id: 0 }),
         // `_AXUIElementGetWindow` maps child controls (e.g. DOM text nodes
         // reflowing while typing in Electron) to their enclosing window id,
         // and Chromium can emit spurious AXMoved/AXResized notifications on

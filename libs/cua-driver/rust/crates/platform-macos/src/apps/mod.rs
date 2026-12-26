@@ -23,8 +23,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     ffi::c_void,
     process::Command,
-    sync::mpsc::{self, SyncSender},
-    time::Duration,
+    sync::{
+        mpsc::{self, SyncSender},
+        Mutex, Once,
+    },
+    time::{Duration, Instant},
 };
 
 /// `Ok` while `pid` names a process. An app LaunchServices reports as already
@@ -1056,15 +1059,191 @@ fn read_app_plist(plist_path: &std::path::Path) -> Option<AppInfo> {
     })
 }
 
+/// Safety TTL for the cached frontmost process pid while `NSWorkspace`
+/// activation, deactivation, hide, terminate, and session-switch observers are
+/// registered.
+const FRONTMOST_PID_CACHE_TTL: Duration = Duration::from_secs(10);
+
+const FRONTMOST_PID_INVALIDATION_NOTIFICATIONS: &[&str] = &[
+    "NSWorkspaceDidActivateApplicationNotification",
+    "NSWorkspaceDidDeactivateApplicationNotification",
+    "NSWorkspaceDidHideApplicationNotification",
+    "NSWorkspaceDidTerminateApplicationNotification",
+    "NSWorkspaceSessionDidBecomeActiveNotification",
+    "NSWorkspaceSessionDidResignActiveNotification",
+];
+
+struct FrontmostPidCache {
+    /// Incremented on every notification, explicit invalidation, or live
+    /// `None` probe so a concurrent `_SLPSGetFrontProcess` read started before
+    /// the transition cannot write a stale pid back.
+    generation: u64,
+    entry: Option<(i32, Instant)>,
+    observer_installed: bool,
+}
+
+impl FrontmostPidCache {
+    const fn new() -> Self {
+        Self {
+            generation: 0,
+            entry: None,
+            observer_installed: false,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entry = None;
+    }
+
+    fn record_probe(&mut self, generation: u64, pid: Option<i32>, fetched_at: Instant) {
+        if self.generation == generation && self.observer_installed {
+            if let Some(pid) = pid {
+                self.entry = Some((pid, fetched_at));
+            } else {
+                // Never cache `None`: clear any prior entry and bump
+                // `generation` so a concurrent pre-`None` read cannot restore it.
+                self.invalidate();
+            }
+        }
+    }
+
+    fn mark_observer_installed(&mut self) {
+        if !self.observer_installed {
+            self.observer_installed = true;
+            self.invalidate();
+        }
+    }
+}
+
+fn frontmost_pid_cache() -> &'static Mutex<FrontmostPidCache> {
+    static CACHE: Mutex<FrontmostPidCache> = Mutex::new(FrontmostPidCache::new());
+    &CACHE
+}
+
+fn lock_frontmost_pid_cache(
+    cache: &Mutex<FrontmostPidCache>,
+) -> std::sync::MutexGuard<'_, FrontmostPidCache> {
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Immediately invalidate the cached frontmost process pid (called on
+/// `NSWorkspace` activation/deactivation/hide/terminate/session notifications,
+/// AX activation events, driver-initiated focus or activation changes, and
+/// mutating input dispatch).
+pub(crate) fn invalidate_frontmost_pid_cache() {
+    lock_frontmost_pid_cache(frontmost_pid_cache()).invalidate();
+}
+
+fn install_frontmost_pid_observer() {
+    if !crate::session::has_graphic_access() {
+        return;
+    }
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        use objc2_app_kit::NSWorkspace;
+        use objc2_foundation::{NSNotification, NSOperationQueue, NSString};
+        use std::ptr::NonNull;
+
+        let queue = unsafe { NSOperationQueue::new() };
+        unsafe { queue.setMaxConcurrentOperationCount(1) };
+        let workspace_center = unsafe { NSWorkspace::sharedWorkspace().notificationCenter() };
+        for &name in FRONTMOST_PID_INVALIDATION_NOTIFICATIONS {
+            let ns_name = NSString::from_str(name);
+            let block = block2::RcBlock::new(|_note: NonNull<NSNotification>| {
+                invalidate_frontmost_pid_cache();
+            });
+            std::mem::forget(unsafe {
+                workspace_center.addObserverForName_object_queue_usingBlock(
+                    Some(&ns_name),
+                    None,
+                    Some(&queue),
+                    &block,
+                )
+            });
+        }
+        // Mark installed only after every observer is registered so no
+        // transition is missed between installation and the first cached read.
+        lock_frontmost_pid_cache(frontmost_pid_cache()).mark_observer_installed();
+    });
+}
+
+fn frontmost_pid_cached_with<N, F>(
+    cache: &Mutex<FrontmostPidCache>,
+    ttl: Duration,
+    now: N,
+    probe: F,
+) -> Option<i32>
+where
+    N: Fn() -> Instant,
+    F: FnOnce() -> Option<i32>,
+{
+    let (generation, should_store) = {
+        let guard = lock_frontmost_pid_cache(cache);
+        if guard.observer_installed {
+            let current = now();
+            if let Some((pid, fetched_at)) = guard.entry {
+                let age = current
+                    .checked_duration_since(fetched_at)
+                    .unwrap_or(Duration::ZERO);
+                if age < ttl {
+                    return Some(pid);
+                }
+            }
+        }
+        (guard.generation, guard.observer_installed)
+    };
+    let pid = probe();
+    if should_store {
+        let fetched_at = now();
+        lock_frontmost_pid_cache(cache).record_probe(generation, pid, fetched_at);
+    }
+    pid
+}
+
+fn frontmost_pid_fresh_with<N, F>(cache: &Mutex<FrontmostPidCache>, now: N, probe: F) -> Option<i32>
+where
+    N: Fn() -> Instant,
+    F: FnOnce() -> Option<i32>,
+{
+    let generation = lock_frontmost_pid_cache(cache).generation;
+    let pid = probe();
+    let fetched_at = now();
+    lock_frontmost_pid_cache(cache).record_probe(generation, pid, fetched_at);
+    pid
+}
+
 /// Return the pid of the process WindowServer has frontmost now. `None` if
 /// there isn't one (rare — e.g. screensaver).
 ///
-/// Not `NSWorkspace.frontmostApplication`: AppKit updates that value only when
-/// this process's main run loop delivers activation notices. A daemon without
-/// the cursor overlay (`serve --no-overlay`, `mcp --direct`) runs no such loop,
-/// so it kept the app that was in front at its first read (#5045).
+/// Backed by `_SLPSGetFrontProcess` rather than
+/// `NSWorkspace.frontmostApplication` (which updates only on the main run loop,
+/// #5045), served through a generation-guarded, event-invalidated cache (10 s
+/// safety TTL) while `NSWorkspace` activation, deactivation, hide, terminate,
+/// and session observers are registered on a private serial `NSOperationQueue`. Callers
+/// polling or restoring focus immediately after an activation call
+/// [`frontmost_pid_fresh`].
 pub fn frontmost_pid() -> Option<i32> {
-    crate::input::skylight::front_process_pid()
+    install_frontmost_pid_observer();
+    frontmost_pid_cached_with(
+        frontmost_pid_cache(),
+        FRONTMOST_PID_CACHE_TTL,
+        Instant::now,
+        crate::input::skylight::front_process_pid,
+    )
+}
+
+/// Uncached read of WindowServer's frontmost process pid via
+/// `_SLPSGetFrontProcess`, refreshing the cache if the observer is installed
+/// and no invalidation occurred while the read was in flight.
+pub(crate) fn frontmost_pid_fresh() -> Option<i32> {
+    frontmost_pid_fresh_with(
+        frontmost_pid_cache(),
+        Instant::now,
+        crate::input::skylight::front_process_pid,
+    )
 }
 
 /// Activate the app with `pid` at the driver's request (see
@@ -1081,12 +1260,14 @@ pub fn activate_pid(pid: i32) -> bool {
 /// background process.
 pub fn reactivate_app(pid: i32) -> bool {
     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
-    unsafe {
+    let activated = unsafe {
         match NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
             Some(app) => app.activateWithOptions(NSApplicationActivationOptions(0)),
             None => false,
         }
-    }
+    };
+    invalidate_frontmost_pid_cache();
+    activated
 }
 
 /// Return the bundle identifier of the running process for `pid`, via
@@ -1910,5 +2091,198 @@ mod tests {
             1,
             "cold cache scanned more than once"
         );
+    }
+
+    #[test]
+    fn frontmost_pid_cache_hits_expires_invalidates_and_guards_generation() {
+        use std::cell::Cell;
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        for name in [
+            "NSWorkspaceDidActivateApplicationNotification",
+            "NSWorkspaceDidDeactivateApplicationNotification",
+            "NSWorkspaceDidHideApplicationNotification",
+            "NSWorkspaceDidTerminateApplicationNotification",
+            "NSWorkspaceSessionDidBecomeActiveNotification",
+            "NSWorkspaceSessionDidResignActiveNotification",
+        ] {
+            assert!(
+                super::FRONTMOST_PID_INVALIDATION_NOTIFICATIONS.contains(&name),
+                "{name}"
+            );
+        }
+        assert_eq!(super::FRONTMOST_PID_CACHE_TTL, Duration::from_secs(10));
+
+        let cache = Mutex::new(super::FrontmostPidCache::new());
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let probes = Cell::new(0u32);
+        let ttl = super::FRONTMOST_PID_CACHE_TTL;
+
+        // Before observer installation, every read probes live and does not cache.
+        for _ in 0..2 {
+            assert_eq!(
+                super::frontmost_pid_cached_with(
+                    &cache,
+                    ttl,
+                    || clock.get(),
+                    || {
+                        probes.set(probes.get() + 1);
+                        Some(42)
+                    },
+                ),
+                Some(42)
+            );
+        }
+        assert_eq!(probes.get(), 2);
+
+        // Once installed, positive reads cache and hit within TTL.
+        super::lock_frontmost_pid_cache(&cache).mark_observer_installed();
+        assert_eq!(
+            super::frontmost_pid_cached_with(
+                &cache,
+                ttl,
+                || clock.get(),
+                || {
+                    probes.set(probes.get() + 1);
+                    Some(42)
+                },
+            ),
+            Some(42)
+        );
+        clock.set(t0 + Duration::from_secs(9));
+        assert_eq!(
+            super::frontmost_pid_cached_with(
+                &cache,
+                ttl,
+                || clock.get(),
+                || panic!("frontmost_pid cache must hit within TTL"),
+            ),
+            Some(42)
+        );
+        assert_eq!(probes.get(), 3);
+
+        // Invalidation clears the entry and forces a live probe.
+        super::lock_frontmost_pid_cache(&cache).invalidate();
+        assert_eq!(
+            super::frontmost_pid_cached_with(
+                &cache,
+                ttl,
+                || clock.get(),
+                || {
+                    probes.set(probes.get() + 1);
+                    Some(77)
+                },
+            ),
+            Some(77)
+        );
+        assert_eq!(probes.get(), 4);
+
+        // Concurrent invalidation during an in-flight probe blocks stale writeback.
+        super::lock_frontmost_pid_cache(&cache).invalidate();
+        let stale = super::frontmost_pid_cached_with(
+            &cache,
+            ttl,
+            || clock.get(),
+            || {
+                super::lock_frontmost_pid_cache(&cache).invalidate();
+                Some(77)
+            },
+        );
+        assert_eq!(stale, Some(77));
+        assert_eq!(
+            super::frontmost_pid_cached_with(
+                &cache,
+                ttl,
+                || clock.get(),
+                || {
+                    probes.set(probes.get() + 1);
+                    Some(88)
+                },
+            ),
+            Some(88)
+        );
+        assert_eq!(probes.get(), 5);
+
+        // `None` is never cached and clears any prior cached pid.
+        assert_eq!(
+            super::frontmost_pid_fresh_with(
+                &cache,
+                || clock.get(),
+                || {
+                    probes.set(probes.get() + 1);
+                    None
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            super::frontmost_pid_cached_with(
+                &cache,
+                ttl,
+                || clock.get(),
+                || {
+                    probes.set(probes.get() + 1);
+                    Some(91)
+                },
+            ),
+            Some(91)
+        );
+        assert_eq!(probes.get(), 7);
+
+        // `frontmost_pid_fresh_with` always probes live and refreshes the cache
+        // only when no concurrent invalidation raced it.
+        assert_eq!(
+            super::frontmost_pid_fresh_with(
+                &cache,
+                || clock.get(),
+                || {
+                    probes.set(probes.get() + 1);
+                    super::lock_frontmost_pid_cache(&cache).invalidate();
+                    Some(91)
+                },
+            ),
+            Some(91)
+        );
+        assert!(super::lock_frontmost_pid_cache(&cache).entry.is_none());
+        assert_eq!(probes.get(), 8);
+        assert_eq!(
+            super::frontmost_pid_fresh_with(
+                &cache,
+                || clock.get(),
+                || {
+                    probes.set(probes.get() + 1);
+                    Some(92)
+                },
+            ),
+            Some(92)
+        );
+        assert_eq!(
+            super::frontmost_pid_cached_with(
+                &cache,
+                ttl,
+                || clock.get(),
+                || panic!("fresh read must refresh cached pid"),
+            ),
+            Some(92)
+        );
+        assert_eq!(probes.get(), 9);
+
+        // TTL expiry triggers a fresh probe.
+        clock.set(clock.get() + ttl);
+        assert_eq!(
+            super::frontmost_pid_cached_with(
+                &cache,
+                ttl,
+                || clock.get(),
+                || {
+                    probes.set(probes.get() + 1);
+                    Some(93)
+                },
+            ),
+            Some(93)
+        );
+        assert_eq!(probes.get(), 10);
     }
 }

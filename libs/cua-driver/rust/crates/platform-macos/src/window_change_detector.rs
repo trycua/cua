@@ -633,7 +633,7 @@ impl Snapshot {
             timeout,
             plan,
             observe_host,
-            apps::frontmost_pid,
+            apps::frontmost_pid_fresh,
             windows::describe_window,
         )
     }
@@ -659,7 +659,7 @@ impl Snapshot {
             timeout,
             report,
             observe,
-            apps::frontmost_pid,
+            apps::frontmost_pid_fresh,
             windows::describe_window,
         )
     }
@@ -920,7 +920,7 @@ fn host_windows() -> Vec<WindowInfo> {
 
 /// Sample visible layer-0 windows and the frontmost pid.
 fn observe_host() -> (Vec<WindowInfo>, Option<i32>) {
-    (host_windows(), apps::frontmost_pid())
+    (host_windows(), apps::frontmost_pid_fresh())
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────

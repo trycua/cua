@@ -765,9 +765,12 @@ unsafe extern "C" fn display_reconfiguration_callback(
     invalidate_active_display_cache();
 }
 
-fn ensure_display_reconfiguration_callback() {
+pub(crate) fn ensure_display_reconfiguration_callback() -> bool {
+    if !crate::session::has_graphic_access() {
+        return false;
+    }
     static REGISTERED: OnceLock<bool> = OnceLock::new();
-    let _ = REGISTERED.get_or_init(|| {
+    *REGISTERED.get_or_init(|| {
         // SAFETY: `display_reconfiguration_callback` is a stateless `extern "C"`
         // function that only clears a process-local cache mutex (without making
         // any CoreGraphics calls) and never dereferences `user_info`.
@@ -786,7 +789,13 @@ fn ensure_display_reconfiguration_callback() {
         } else {
             true
         }
-    });
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn trigger_display_reconfiguration_for_test() {
+    // SAFETY: passing null user_info matches our registered callback contract.
+    unsafe { display_reconfiguration_callback(1, 0, std::ptr::null()) };
 }
 
 fn active_display_snapshot_with<N, F>(

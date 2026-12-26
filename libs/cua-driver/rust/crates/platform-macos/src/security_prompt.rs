@@ -148,7 +148,7 @@ pub fn refuse_frontmost_keys(input: PromptInput) -> Result<(), PromptProtected> 
     if let Some(shown) = fixture::shown() {
         return Err(shown.refusal());
     }
-    let Some(pid) = crate::apps::frontmost_pid() else {
+    let Some(pid) = crate::apps::frontmost_pid_fresh() else {
         return Ok(());
     };
     refuse_pid(input, pid).map_err(|_| Owner::of(pid).refusal())

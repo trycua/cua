@@ -685,6 +685,7 @@ unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOu
     let _: () = msg_send![window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
     let _: () = msg_send![window, orderFrontRegardless];
     let _: () = msg_send![app, activateIgnoringOtherApps: true];
+    crate::apps::invalidate_frontmost_pid_cache();
 
     let timer = schedule_timer(target, TICK.as_secs_f64(), objc2::sel!(pollTick:));
     let follow_timer = schedule_timer(target, FOLLOW_INTERVAL, objc2::sel!(followTick:));

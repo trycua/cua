@@ -21,7 +21,10 @@ use core_foundation::{
     },
     boolean::CFBoolean,
     number::CFNumber,
-    string::{CFString as CFStr, CFStringGetCharacters, CFStringRef},
+    string::{
+        kCFStringEncodingASCII, CFString as CFStr, CFStringGetCStringPtr, CFStringGetCharacters,
+        CFStringRef,
+    },
 };
 use std::os::raw::{c_int, c_void};
 
@@ -344,13 +347,28 @@ pub unsafe fn copy_string_attr(element: AXUIElementRef, attr_name: &str) -> Opti
 /// A CFString's text, with U+FFFD for each unpaired surrogate. An app can cut an
 /// emoji in half, and `to_string` panics on the half that is left.
 pub(crate) fn lossy_string(string: &CFStr) -> String {
-    let length = string.char_len();
-    let mut utf16 = vec![0u16; length as usize];
-    let range = CFRange::init(0, length);
-    unsafe {
-        CFStringGetCharacters(string.as_concrete_TypeRef(), range, utf16.as_mut_ptr());
+    let raw = string.as_concrete_TypeRef();
+    let length = string.char_len() as usize;
+    let ascii = unsafe { CFStringGetCStringPtr(raw, kCFStringEncodingASCII) };
+    if !ascii.is_null() {
+        // SAFETY: an ASCII string has one byte, itself valid UTF-8, per UTF-16 unit.
+        return unsafe {
+            String::from_utf8_unchecked(std::slice::from_raw_parts(ascii.cast(), length).to_vec())
+        };
     }
-    String::from_utf16_lossy(&utf16)
+    // Short names such as roles skip the heap: a snapshot reads thousands.
+    let mut short = [0u16; 32];
+    let mut long = Vec::new();
+    let utf16 = if length <= short.len() {
+        &mut short[..length]
+    } else {
+        long.resize(length, 0);
+        &mut long[..]
+    };
+    unsafe {
+        CFStringGetCharacters(raw, CFRange::init(0, length as CFIndex), utf16.as_mut_ptr());
+    }
+    String::from_utf16_lossy(utf16)
 }
 
 /// A CFString, empty included; anything else (a number, kCFNull, the AXError
@@ -1846,6 +1864,8 @@ mod tests {
             (&[0xDE00, 0x48, 0x69][..], "\u{FFFD}Hi"),
             (&[0x48, 0xD83D, 0xDE00][..], "H\u{1F600}"),
             (&[][..], ""),
+            (&[0x48; 40][..], &"H".repeat(40)),
+            (&[0xD83D; 40][..], &"\u{FFFD}".repeat(40)),
         ] {
             let value = unsafe {
                 CFStr::wrap_under_create_rule(CFStringCreateWithCharacters(

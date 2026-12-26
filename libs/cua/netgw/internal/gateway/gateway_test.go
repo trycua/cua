@@ -574,3 +574,52 @@ func TestForwardsReachTheGuest(t *testing.T) {
 	defer c.Close()
 	roundTrip(t, c)
 }
+
+func TestVfkitGatewayIPAliasesHostIP(t *testing.T) {
+	port := echo(t, "127.0.0.1:0")
+	other := echo(t, "127.0.0.1:0")
+	h := newHarnessWith(t, `{"version":1,"default_accept":false,"rules":[
+		{"net":"`+hostIP+`/32","ports":[`+itoa(port)+`],"accept":true},
+		{"net":"`+hostIP+`/32","accept":false,"reason":"default:host-loopback"}]}`, func(c *config.Config) {
+		c.Listen.Vfkit = "unixgram://unused"
+	})
+	t.Cleanup(func() { h.gw.Close() })
+
+	// `host.` resolves to gwIP under vfkit so macOS NECP Local Network Privacy does not drop it.
+	if got, ok := h.gw.dns.localName(HostName); !ok || got.String() != gwIP {
+		t.Fatalf("localName(host.) = %v, %v; want %s, true", got, ok, gwIP)
+	}
+
+	// Allowed HostIP port is reachable via gwIP.
+	c, err := h.dialTCP(gwIP, port)
+	if err != nil {
+		t.Fatalf("dial gwIP:%d: %v", port, err)
+	}
+	roundTrip(t, c)
+	c.Close()
+
+	// Unlisted port on gwIP is still blocked under HostIP rules.
+	_, err = h.dialTCP(gwIP, other)
+	refused(t, err)
+	h.waitEvent(events.Blocked, policy.ReasonHostLoopback, gwIP+":"+itoa(other))
+
+	// DNS on gwIP:53 still answers locally (even when default_accept is false).
+	d := h.dialUDP(gwIP, 53)
+	defer d.Close()
+	_ = d.SetDeadline(time.Now().Add(5 * time.Second))
+	q := new(dns.Msg)
+	q.SetQuestion(HostName, dns.TypeA)
+	wire, _ := q.Pack()
+	if _, err := d.Write(wire); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 1500)
+	n, err := d.Read(buf)
+	if err != nil {
+		t.Fatalf("dns on %s:53: %v", gwIP, err)
+	}
+	m := new(dns.Msg)
+	if err := m.Unpack(buf[:n]); err != nil || len(m.Answer) != 1 || m.Answer[0].(*dns.A).A.String() != gwIP {
+		t.Fatalf("dns answer: %v %v", m, err)
+	}
+}

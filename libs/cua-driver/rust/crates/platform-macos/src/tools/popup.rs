@@ -10,8 +10,8 @@
 //! would raise the window, so the item is chosen in the closed popup by typing
 //! its title.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::cell::OnceCell;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use cua_driver_core::desktop_state::{check_abort, desktop, outside_stop, Dispatch};
@@ -19,8 +19,8 @@ use cua_driver_core::pacing::poll_until;
 use cua_driver_core::protocol::ToolResult;
 
 use crate::ax::bindings::{
-    copy_bool_attr, copy_children, copy_children_checked, copy_string_attr, kAXErrorAPIDisabled,
-    kAXErrorSuccess, perform_action, AXError, AXUIElementRef, Ax,
+    copy_bool_attr, copy_children, copy_children_checked, copy_string_attr, kAXErrorSuccess,
+    perform_action, AXUIElementRef, Ax,
 };
 use crate::key_focus_guard::menu_would_raise;
 use crate::windows::{menu_window_ids, new_menu_windows};
@@ -643,40 +643,55 @@ fn select_chromium_popup_by_typeahead(
 /// to the request that asked for it, and is not sent once that is stopped.
 struct OpeningPress {
     press: Option<std::thread::JoinHandle<()>>,
-    /// Set when the press never reached the app. A menu that is open then is
-    /// the person's, not this call's to close.
-    withheld: Arc<AtomicBool>,
+    /// The thread's one answer, given right before the press: whether it goes
+    /// out.
+    admission: mpsc::Receiver<bool>,
+    sent: OnceCell<bool>,
 }
 
 impl OpeningPress {
     fn start(popup: AXUIElementRef) -> Self {
         let request = Dispatch::current();
         let popup = unsafe { Ax::retain(popup) };
-        Self::run(move || {
-            let Some(popup) = popup else {
-                return kAXErrorAPIDisabled;
-            };
-            popup.set_timeout(POPUP_PRESS_TIMEOUT_SECONDS);
-            let error = request.run(|| unsafe { perform_action(*popup, "AXPress") });
-            popup.set_timeout(0.0);
-            error
-        })
+        let admitted = popup.is_some();
+        Self::run(
+            move || admitted && request.check_abort().is_ok(),
+            move || {
+                if let Some(popup) = popup {
+                    popup.set_timeout(POPUP_PRESS_TIMEOUT_SECONDS);
+                    // Admitted just now, and counted as sent from then on.
+                    let _ = outside_stop(|| unsafe { perform_action(*popup, "AXPress") });
+                    popup.set_timeout(0.0);
+                }
+            },
+        )
     }
 
-    fn run(press: impl FnOnce() -> AXError + Send + 'static) -> Self {
-        let withheld = Arc::new(AtomicBool::new(false));
-        let result = withheld.clone();
+    fn run(
+        admit: impl FnOnce() -> bool + Send + 'static,
+        press: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        let (answer, admission) = mpsc::channel();
         let press = std::thread::spawn(move || {
-            result.store(press() == kAXErrorAPIDisabled, Ordering::Release);
+            let admitted = admit();
+            let _ = answer.send(admitted);
+            if admitted {
+                press();
+            }
         });
         Self {
             press: Some(press),
-            withheld,
+            admission,
+            sent: OnceCell::new(),
         }
     }
 
-    fn withheld(&self) -> bool {
-        self.withheld.load(Ordering::Acquire)
+    /// Whether the press went out, once the thread has decided. If it did not,
+    /// a menu that is open is the person's, not this call's to close.
+    fn sent(&self) -> bool {
+        *self
+            .sent
+            .get_or_init(|| self.admission.recv().unwrap_or(false))
     }
 }
 
@@ -746,13 +761,13 @@ pub(super) fn select_popup_option(
     };
     let opened_menu = opening.is_some();
     let dismiss = || {
-        if opening.as_ref().is_some_and(|press| !press.withheld()) {
+        if opening.as_ref().is_some_and(OpeningPress::sent) {
             outside_stop(|| dismiss_popup_menu(element, pid));
         }
     };
     if !listed {
         await_popup_options(element, value, already_open, &mut options);
-        if opening.as_ref().is_some_and(OpeningPress::withheld) {
+        if opening.as_ref().is_some_and(|press| !press.sent()) {
             check_abort()?;
         }
         if options.is_empty() {
@@ -1121,18 +1136,20 @@ mod tests {
     }
 
     #[test]
-    fn a_menu_is_this_calls_to_close_only_if_its_press_was_sent() {
-        use crate::ax::bindings::{kAXErrorAPIDisabled, kAXErrorCannotComplete, kAXErrorSuccess};
-        // A press that times out has opened the menu all the same.
-        for (error, withheld) in [
-            (kAXErrorSuccess, false),
-            (kAXErrorCannotComplete, false),
-            (kAXErrorAPIDisabled, true),
-        ] {
-            let press = super::OpeningPress::run(move || error);
-            let result = press.withheld.clone();
+    fn a_menu_is_this_calls_to_close_only_once_its_press_was_sent() {
+        for admitted in [true, false] {
+            let (decide, held) = std::sync::mpsc::channel::<()>();
+            let (pressing, pressed) = std::sync::mpsc::channel::<()>();
+            let press = super::OpeningPress::run(
+                move || held.recv().is_ok() && admitted,
+                move || pressing.send(()).unwrap(),
+            );
+            // While the press is undecided, so is whose menu is open.
+            assert!(press.admission.try_recv().is_err());
+            decide.send(()).unwrap();
+            assert_eq!(press.sent(), admitted);
             drop(press);
-            assert_eq!(result.load(std::sync::atomic::Ordering::Acquire), withheld);
+            assert_eq!(pressed.try_recv().is_ok(), admitted);
         }
     }
 

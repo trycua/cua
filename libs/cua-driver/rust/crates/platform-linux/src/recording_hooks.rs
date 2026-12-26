@@ -1,192 +1,180 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Application-state snapshots used by trajectory recording on Linux.
+//! What trajectory recording photographs and walks on Linux.
 
-#[cfg(target_os = "linux")]
-#[cfg(target_os = "linux")]
+use crate::tools::backend::Native;
+use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::recording::{
+    recorded_element, video::ffmpeg::FfmpegVideoBackendFactory, EvidenceSource, StateCaptureBudget,
+    CAPTURE_FAILED, TARGET_UNAVAILABLE,
+};
 use cua_driver_core::video::{VideoBackend, VideoBackendFactory};
+use serde_json::Value;
 
-#[cfg(target_os = "linux")]
-pub(crate) fn install() {
-    cua_driver_core::recording::set_classified_screenshot_fn(screenshot_for_recording);
-    cua_driver_core::recording::set_budgeted_ax_snapshot_fn(app_state_json_for);
-    cua_driver_core::recording::set_element_bounds_fn(element_window_local_xy);
-    cua_driver_core::video::set_video_backend_factory(Box::new(LinuxVideoBackendFactory));
-}
+pub(crate) struct LinuxVideoBackendFactory;
 
-#[cfg(target_os = "linux")]
-struct LinuxVideoBackendFactory;
-
-#[cfg(target_os = "linux")]
 impl VideoBackendFactory for LinuxVideoBackendFactory {
     fn start(&self, output_path: &std::path::Path) -> anyhow::Result<Box<dyn VideoBackend>> {
         if crate::wayland::is_wayland() {
             crate::video_wayland::WaylandVideoBackendFactory.start(output_path)
         } else {
-            cua_driver_core::video_ffmpeg::FfmpegVideoBackendFactory.start(output_path)
+            FfmpegVideoBackendFactory.start(output_path)
         }
     }
 }
 
-/// Per-turn application state for trajectory recording, walked under the
-/// shared `get_window_state` budget. The walk reports the shared walk fields so
-/// the turn evidence says when the tree is partial.
-#[cfg(target_os = "linux")]
-pub fn app_state_json_for(
-    window_id: Option<u64>,
-    pid: Option<i64>,
-    budget: cua_driver_core::recording::StateCaptureBudget,
-) -> Option<Vec<u8>> {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        return std::thread::spawn(move || app_state_json_for_blocking(window_id, pid, budget))
-            .join()
-            .ok()
-            .flatten();
+impl EvidenceSource for Native {
+    fn screenshot(
+        &self,
+        window_id: Option<u64>,
+        pid: Option<i64>,
+    ) -> Result<CapturedImage, &'static str> {
+        let desktop = crate::desktop::desktop();
+        let window = |xid| desktop.capture_window(xid, None).ok();
+        let pid = pid.and_then(|pid| u32::try_from(pid).ok());
+        let windows = || crate::wayland::list_windows_dispatch(pid);
+        let main_window = match (window_id, pid) {
+            // A pid with no window has nothing to photograph. Name that outcome
+            // instead of reporting a capture failure, so a deliberate no-window
+            // turn is told apart from a broken capture path.
+            (None, Some(_)) => Some(windows().first().ok_or(TARGET_UNAVAILABLE)?.xid),
+            _ => None,
+        };
+        let image = match window_id.or(main_window) {
+            // Wayland surface ids are connection-scoped, so a later recording hook
+            // cannot safely re-attest the action call's per-window crop. Preserve
+            // ownership by recording the compositor's complete rendered output.
+            Some(xid) if !crate::wayland::is_wayland() => window(xid).or_else(|| {
+                // An action can dismiss the dialog it targeted; when that window is
+                // gone or unmapped, capture the surviving window owned by the same pid.
+                pid?;
+                window(fallback_window_if_closed(&windows(), window_id?)?)
+            }),
+            _ => desktop.capture_display().ok().map(|(image, _)| image),
+        };
+        image.ok_or(CAPTURE_FAILED)
     }
-    app_state_json_for_blocking(window_id, pid, budget)
-}
 
-#[cfg(target_os = "linux")]
-fn app_state_json_for_blocking(
-    window_id: Option<u64>,
-    pid: Option<i64>,
-    budget: cua_driver_core::recording::StateCaptureBudget,
-) -> Option<Vec<u8>> {
-    let pid = u32::try_from(pid?).ok()?;
-    let window_id = if crate::wayland::is_inject_mode() {
-        // Most injected actions already carry the protocol-verified window id.
-        // Process-scoped setup calls such as browser_prepare do not, so resolve
-        // their single target here instead of classifying required AX evidence
-        // as a capture failure.
-        match window_id {
-            Some(window_id) => window_id,
-            None => resolve_window_for_recording(pid, None)?.xid,
-        }
-    } else {
-        let resolved = resolve_window_for_recording(pid, window_id);
-        match (resolved, window_id) {
-            (Some(window), _) if window.is_on_screen || crate::wayland::is_wayland() => window.xid,
-            (resolved, Some(requested)) if !crate::wayland::is_wayland() => {
-                // An action can dismiss the dialog it targeted; when that window
-                // is gone or unmapped, capture the surviving window of the pid.
-                let windows = crate::wayland::list_windows_dispatch(Some(pid));
-                fallback_window_if_closed(&windows, requested)
-                    .or_else(|| resolved.map(|window| window.xid))?
+    /// The walk runs under the shared `get_window_state` budget and reports
+    /// the shared walk fields, so the turn evidence says when the tree is
+    /// partial.
+    fn app_state(
+        &self,
+        window_id: Option<u64>,
+        pid: Option<i64>,
+        budget: StateCaptureBudget,
+    ) -> Option<Vec<u8>> {
+        let pid = u32::try_from(pid?).ok()?;
+        let window_id = if crate::wayland::is_inject_mode() {
+            // Most injected actions already carry the protocol-verified window id.
+            // Process-scoped setup calls such as browser_prepare do not, so resolve
+            // their single target here instead of classifying required AX evidence
+            // as a capture failure.
+            match window_id {
+                Some(window_id) => window_id,
+                None => resolve_window_for_recording(pid, None)?.xid,
             }
-            (Some(window), _) => window.xid,
-            (None, _) => return None,
-        }
-    };
-    let timeout = std::time::Duration::from_millis(budget.timeout_ms);
-    let result = if crate::wayland::is_inject_mode() {
-        // One attempt per call: the shared recorder retries an empty walk with
-        // bounded backoff and a longer budget (see `capture_state_with_retry`).
-        crate::atspi::walk_tree_for_recording(pid, window_id, timeout)
-    } else {
-        crate::atspi::walk_tree_bounded_within(pid, window_id, None, None, None, timeout)
-    };
-    if result.nodes.is_empty() || result.tree_markdown.trim().is_empty() {
-        return None;
-    }
-    let element_count = result
-        .nodes
-        .iter()
-        .filter(|node| node.element_index.is_some())
-        .count();
-    let mut payload = serde_json::json!({
-        "pid": pid,
-        "window_id": window_id,
-        "element_count": element_count,
-        "tree_markdown": result.tree_markdown,
-        // The shared walk fields (see cua_driver_core::walk_budget).
-        "truncated": result.truncated,
-        "nodes_visited": result.nodes_visited,
-        "nodes_pending": result.nodes_pending,
-        "walk_elapsed_ms": result.elapsed_ms as u64,
-        "timeout_ms": budget.timeout_ms,
-    });
-    if let Some(reason) = result.truncation_reason {
-        payload["truncation_reason"] = serde_json::json!(reason);
-    }
-    serde_json::to_vec_pretty(&payload).ok()
-}
-
-#[cfg(target_os = "linux")]
-pub fn screenshot_for_recording(
-    window_id: Option<u64>,
-    pid: Option<i64>,
-) -> cua_driver_core::recording::ScreenshotCapture {
-    use cua_driver_core::recording::ScreenshotCapture;
-    let capture = |png: Option<Vec<u8>>| match png {
-        Some(png) => ScreenshotCapture::captured(png),
-        None => ScreenshotCapture::unavailable("capture_failed"),
-    };
-    let target_pid = pid.and_then(|pid| u32::try_from(pid).ok());
-    if let (None, Some(pid)) = (window_id, target_pid) {
-        // A pid with no window has nothing to photograph. Name that outcome
-        // instead of reporting a capture failure, so a deliberate no-window
-        // turn is told apart from a broken capture path.
-        if crate::wayland::list_windows_dispatch(Some(pid)).is_empty() {
-            return ScreenshotCapture::unavailable(cua_driver_core::recording::TARGET_UNAVAILABLE);
-        }
-    }
-    if crate::wayland::is_wayland() {
-        // Wayland surface ids are connection-scoped, so a later recording hook
-        // cannot safely re-attest the action call's per-window crop. Preserve
-        // ownership by recording the compositor's complete rendered output.
-        return capture(crate::capture::screenshot_display_bytes().ok());
-    }
-    if let Some(window_id) = window_id {
-        // An action can dismiss the dialog it targeted; when that window is
-        // gone or unmapped, capture the surviving window owned by the same pid.
-        let png = crate::desktop::desktop()
-            .capture_window(window_id, None)
-            .ok()
-            .or_else(|| {
-                let pid = target_pid?;
-                let windows = crate::wayland::list_windows_dispatch(Some(pid));
-                let fallback = fallback_window_if_closed(&windows, window_id)?;
-                crate::desktop::desktop()
-                    .capture_window(fallback, None)
-                    .ok()
-            });
-        capture(png)
-    } else if target_pid.is_some() {
-        let windows = crate::wayland::list_windows_dispatch(target_pid);
-        capture(windows.first().and_then(|window| {
-            crate::desktop::desktop()
-                .capture_window(window.xid, None)
-                .ok()
-        }))
-    } else {
-        capture(crate::capture::screenshot_display_bytes().ok())
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub fn element_window_local_xy(
-    pid: i64,
-    args: &serde_json::Value,
-    capture_point: bool,
-) -> Option<(u64, Option<(f64, f64)>)> {
-    cua_driver_core::recording::recorded_element::<crate::atspi::snapshot::AtspiSnapshot>(
-        i32::try_from(pid).ok()?,
-        args,
-        capture_point,
-        |window_id, _, element| {
-            let point = move || element_window_local_xy_blocking(window_id, pid, element);
-            if tokio::runtime::Handle::try_current().is_ok() {
-                std::thread::spawn(point).join().ok().flatten()
-            } else {
-                point()
+        } else {
+            let resolved = resolve_window_for_recording(pid, window_id);
+            match (resolved, window_id) {
+                (Some(window), _) if window.is_on_screen || crate::wayland::is_wayland() => {
+                    window.xid
+                }
+                (resolved, Some(requested)) if !crate::wayland::is_wayland() => {
+                    // An action can dismiss the dialog it targeted; when that window
+                    // is gone or unmapped, capture the surviving window of the pid.
+                    let windows = crate::wayland::list_windows_dispatch(Some(pid));
+                    fallback_window_if_closed(&windows, requested)
+                        .or_else(|| resolved.map(|window| window.xid))?
+                }
+                (Some(window), _) => window.xid,
+                (None, _) => return None,
             }
-        },
-    )
+        };
+        let timeout = std::time::Duration::from_millis(budget.timeout_ms);
+        let result = if crate::wayland::is_inject_mode() {
+            // One attempt per call: the shared recorder retries an empty walk with
+            // bounded backoff and a longer budget (see `capture_state_with_retry`).
+            crate::atspi::walk_tree_for_recording(pid, window_id, timeout)
+        } else {
+            crate::atspi::walk_tree_bounded_within(pid, window_id, None, None, None, timeout)
+        };
+        if result.nodes.is_empty() || result.tree_markdown.trim().is_empty() {
+            return None;
+        }
+        let element_count = result
+            .nodes
+            .iter()
+            .filter(|node| node.element_index.is_some())
+            .count();
+        let mut payload = serde_json::json!({
+            "pid": pid,
+            "window_id": window_id,
+            "element_count": element_count,
+            "tree_markdown": result.tree_markdown,
+            // The shared walk fields (see cua_driver_core::walk_budget).
+            "truncated": result.truncated,
+            "nodes_visited": result.nodes_visited,
+            "nodes_pending": result.nodes_pending,
+            "walk_elapsed_ms": result.elapsed_ms as u64,
+            "timeout_ms": budget.timeout_ms,
+        });
+        if let Some(reason) = result.truncation_reason {
+            payload["truncation_reason"] = serde_json::json!(reason);
+        }
+        serde_json::to_vec_pretty(&payload).ok()
+    }
+
+    fn element(
+        &self,
+        pid: i64,
+        args: &Value,
+        capture_point: bool,
+    ) -> Option<(u64, Option<(f64, f64)>)> {
+        recorded_element(
+            &self.state.snapshots,
+            i32::try_from(pid).ok()?,
+            args,
+            capture_point,
+            |window_id, _, element| {
+                let point = move || element_window_local_xy(window_id, pid, element);
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    std::thread::spawn(point).join().ok().flatten()
+                } else {
+                    point()
+                }
+            },
+        )
+    }
+
+    fn pixel_point(
+        &self,
+        args: &Value,
+        window_id: Option<u64>,
+        pid: Option<i64>,
+        mut x: f64,
+        mut y: f64,
+    ) -> Option<(f64, f64)> {
+        if !crate::wayland::compositor::records_desktop() {
+            return Some((x, y));
+        }
+        if let Some(pid) = pid {
+            // Match the action's screenshot scale before mapping into the recording.
+            if let Ok(ratio) = self.state.snapshots.screenshot_scale(
+                u32::try_from(pid).ok()? as i32,
+                args["window_id"].as_u64(),
+                &cua_driver_core::call::Call::parse(args),
+            ) {
+                x *= ratio;
+                y *= ratio;
+            }
+        }
+        desktop_pixel_recording_point(window_id, pid, x, y)
+    }
 }
 
-#[cfg(target_os = "linux")]
-fn element_window_local_xy_blocking(
+fn element_window_local_xy(
     window_id: u64,
     pid: i64,
     element: crate::atspi::snapshot::CachedElement,
@@ -219,7 +207,6 @@ fn element_window_local_xy_blocking(
     ))
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn desktop_element_point(
     element: (i32, i32, u32, u32),
     window: (i32, i32, u32, u32),
@@ -234,7 +221,6 @@ fn desktop_element_point(
     desktop_point((cx, cy), window, display)
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn desktop_point(
     (cx, cy): (f64, f64),
     window: (i32, i32, u32, u32),
@@ -249,8 +235,7 @@ fn desktop_point(
     (in_window && in_display).then_some((cx, cy))
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn desktop_pixel_recording_point(
+fn desktop_pixel_recording_point(
     window_id: Option<u64>,
     pid: Option<i64>,
     x: f64,
@@ -279,13 +264,11 @@ pub(crate) fn desktop_pixel_recording_point(
     }
 }
 
-#[cfg(target_os = "linux")]
 fn fallback_window_if_closed(windows: &[crate::x11::WindowInfo], requested: u64) -> Option<u64> {
     let entries: Vec<(u64, bool)> = windows.iter().map(|w| (w.xid, w.is_on_screen)).collect();
     fallback_xid_if_closed(&entries, requested)
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn fallback_xid_if_closed(windows: &[(u64, bool)], requested: u64) -> Option<u64> {
     if windows
         .iter()
@@ -300,7 +283,6 @@ fn fallback_xid_if_closed(windows: &[(u64, bool)], requested: u64) -> Option<u64
         .map(|&(xid, _)| xid)
 }
 
-#[cfg(target_os = "linux")]
 fn resolve_window_for_recording(
     pid: u32,
     window_id: Option<u64>,
@@ -313,32 +295,6 @@ fn resolve_window_for_recording(
         Some(id) => windows.into_iter().find(|window| window.xid == id),
         None => windows.into_iter().next(),
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn app_state_json_for(
-    _window_id: Option<u64>,
-    _pid: Option<i64>,
-    _budget: cua_driver_core::recording::StateCaptureBudget,
-) -> Option<Vec<u8>> {
-    None
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn screenshot_for_recording(
-    _window_id: Option<u64>,
-    _pid: Option<i64>,
-) -> cua_driver_core::recording::ScreenshotCapture {
-    cua_driver_core::recording::ScreenshotCapture::unavailable("capture_failed")
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn element_window_local_xy(
-    _pid: i64,
-    _args: &serde_json::Value,
-    _capture_point: bool,
-) -> Option<(u64, Option<(f64, f64)>)> {
-    None
 }
 
 #[cfg(test)]

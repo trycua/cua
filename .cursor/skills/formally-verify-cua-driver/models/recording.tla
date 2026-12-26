@@ -2,7 +2,7 @@
 \* Copyright (c) 2026 Cua AI, Inc.
 ---- MODULE recording ----
 \* The runtime's trajectory recorder: RecordingSession and enum Recorder in
-\* cua-driver-core/src/recording.rs (:634), and the idle-TTL stop in
+\* cua-driver-core/src/recording/mod.rs, and the idle-TTL stop in
 \* cua-driver-core/src/driver_surface.rs. Two sessions A and B share one recorder.
 \* Directories are numbered by start. The cursor sampler (and video, when it
 \* started) is the recording's media.
@@ -32,9 +32,11 @@ Init == /\ enabled = FALSE /\ owner = "none" /\ gen = 0 /\ media = "none"
         /\ turn = [g |-> 0, into |-> 0, phase |-> "none"]
         /\ idle = [phase |-> "none", read |-> 0, hit |-> 0]
 
-\* start_with_redactions (:802-860) under the recorder mutex: refuse an ended
-\* owner, create the new directory (:830), finalize the live recording, then
-\* publish the new generation.
+\* RecordingInner::start under the recorder mutex: refuse an ended owner, create
+\* the new directory, finalize the live recording, then publish the new
+\* generation. RecordingSession::is_armed, which lets dispatch skip an idle
+\* recorder without the mutex, is not modelled: it is set before this step and
+\* cleared after Stop, both under the mutex, so it is never FALSE while enabled.
 Start(s) ==
   /\ gen < MaxStarts /\ ~ended[s]
   /\ gen' = gen + 1
@@ -43,14 +45,14 @@ Start(s) ==
                ELSE IF g = gen /\ enabled /\ FinalizeOnRestart THEN "final" ELSE dirs[g]]
   /\ enabled' = TRUE /\ owner' = s /\ media' = "running"
   /\ UNCHANGED <<ended, hooked, turn, idle>>
-\* create_dir_all fails (:830). The old code had already stopped the live media.
+\* create_dir_all fails. The old code had already stopped the live media.
 DirFail(s) ==
   /\ ~ended[s]
   /\ media' = IF enabled /\ ~DirFirst THEN "stopped" ELSE media
   /\ UNCHANGED <<enabled, owner, gen, ended, hooked, dirs, turn, idle>>
 Stop == /\ enabled' = FALSE /\ owner' = "none" /\ media' = "none"
         /\ dirs' = [dirs EXCEPT ![gen] = "final"]
-\* stop(StopBy::Anyone) (:900): manual stop and runtime shutdown; Stop is finalize (:665)
+\* stop(StopBy::Anyone): manual stop and runtime shutdown; Stop is RecordingInner::finalize
 StopAnyone == enabled /\ Stop /\ UNCHANGED <<gen, ended, hooked, turn, idle>>
 \* session end: tombstone first, then the "recording" hook runs stop(StopBy::Owner(s))
 \* (DriverSurface::open in cua-driver-core/src/driver_surface.rs)
@@ -72,8 +74,8 @@ IdleStop(readGen) ==
   /\ UNCHANGED <<gen, ended, hooked, turn>>
 IdleReset == /\ idle.phase = "done" /\ idle' = [phase |-> "none", read |-> 0, hit |-> 0]
              /\ UNCHANGED <<enabled, owner, gen, media, ended, hooked, dirs, turn>>
-\* begin_turn (:943) reserves under the live generation; finish_turn (:1100) drops it
-\* if the generation moved (Recorder::is_live, :659)
+\* begin_turn reserves under the live generation; finish_turn drops it if the
+\* generation moved (RecordingInner::is_live)
 BeginTurn == /\ enabled /\ turn.phase = "none"
              /\ turn' = [g |-> gen, into |-> 0, phase |-> "pending"]
              /\ UNCHANGED <<enabled, owner, gen, media, ended, hooked, dirs, idle>>

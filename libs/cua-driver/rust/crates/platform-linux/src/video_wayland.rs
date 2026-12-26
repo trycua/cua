@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use crate::routes::{first_route, Backend, Outcome};
 use cua_driver_core::process::ManagedChild;
+use cua_driver_core::video::ffmpeg::find_ffmpeg;
 use cua_driver_core::video::{VideoBackend, VideoBackendFactory, VideoMetadata};
-use cua_driver_core::video_ffmpeg::find_ffmpeg;
 
 pub struct WaylandVideoBackendFactory;
 

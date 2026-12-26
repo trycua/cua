@@ -1680,7 +1680,7 @@ fn validate_one_turn(
     }
     if action
         .as_ref()
-        .is_some_and(cua_driver_core::recording_loader::is_recorded_click)
+        .is_some_and(cua_driver_core::recording::loader::is_recorded_click)
     {
         let refused_before_target_resolution = action.as_ref().is_some_and(|value| {
             value["result_error"].as_bool() == Some(true)

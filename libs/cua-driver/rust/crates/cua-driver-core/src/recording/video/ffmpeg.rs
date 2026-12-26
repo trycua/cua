@@ -25,8 +25,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use super::{VideoBackend, VideoBackendFactory, VideoMetadata};
 use crate::process::ManagedChild;
-use crate::video::{VideoBackend, VideoBackendFactory, VideoMetadata};
 
 pub struct FfmpegVideoBackendFactory;
 
@@ -286,7 +286,7 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
 
     #[cfg(target_os = "macos")]
     {
-        // ffmpeg backend isn't wired on macOS, but recording_render still
+        // ffmpeg backend isn't wired on macOS, but `recording::render` still
         // calls find_ffprobe to inspect existing mp4s. Keep the macOS
         // probe so that path keeps working when ffmpeg is installed.
         for p in &[

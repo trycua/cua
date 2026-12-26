@@ -599,6 +599,14 @@ impl Tool for ExactPidWindowTargetGuard {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        self.invoke_recorded(args, None).await
+    }
+
+    async fn invoke_recorded(
+        &self,
+        args: Value,
+        click: Option<Arc<cua_driver_core::recording::DispatchClick>>,
+    ) -> ToolResult {
         if args.get("scope").and_then(Value::as_str) != Some("desktop") {
             if let (Some(pid), Some(window_id)) = (
                 args.get("pid").and_then(Value::as_u64),
@@ -623,7 +631,7 @@ impl Tool for ExactPidWindowTargetGuard {
                 }
             }
         }
-        self.inner.invoke(args).await
+        self.inner.invoke_recorded(args, click).await
     }
 }
 
@@ -945,7 +953,7 @@ where
 // The standalone screenshot tools were removed in PR #1692.
 // `get_window_state` is the canonical window-capture path and
 // `get_desktop_state` handles full-display capture. The underlying functions
-// (`crate::capture::screenshot_window_bytes_with_occlusion`,
+// (`crate::capture::screenshot_window_image_with_occlusion`,
 // `screenshot_display_bytes`, etc.) and the WGC backend
 // (`crate::wgc::screenshot_window_via_wgc`) are still in use by
 // `GetWindowStateTool` — that's where the actual screenshot machinery
@@ -1118,10 +1126,10 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         crate::overlay::remove_cursor,
         crate::overlay::revive_cursor,
     );
-    // Share the element cache with the recording-hook layer so it can
-    // resolve element_index → window-local screenshot coords for click.png.
     cua_driver_core::observations::register_runtime_store(&state.snapshots);
-    crate::recording_hooks::install();
+    cua_driver_core::video::set_video_backend_factory(Box::new(
+        cua_driver_core::video::ffmpeg::FfmpegVideoBackendFactory,
+    ));
 
     let pid_window_candidates: PidWindowGuardParts = (
         Arc::new(pid_window_target_candidates),

@@ -14,10 +14,12 @@
 //! this guard.
 
 use std::future::Future;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use cua_driver_core::{
     protocol::ToolResult,
+    recording::DispatchClick,
     security_prompt::{self, LinuxProcessIdentity, PromptInput},
     tool::{ProtectedResourceOwnership, ProtectedResourceScopeError, Tool, ToolDef},
 };
@@ -178,12 +180,13 @@ pub(crate) trait PromptTarget: Tool {
         &self,
         args: Value,
         check: impl Future<Output = Option<ToolResult>> + Send,
+        click: Option<Arc<DispatchClick>>,
     ) -> impl Future<Output = ToolResult> + Send {
         async move {
             if let Some(refusal) = check.await {
                 return refusal;
             }
-            self.invoke(args).await
+            self.invoke_recorded(args, click).await
         }
     }
 }
@@ -195,8 +198,9 @@ impl<B: cua_driver_core::os_backend::OsBackend> PromptTarget
         &self,
         args: Value,
         check: impl Future<Output = Option<ToolResult>> + Send,
+        click: Option<Arc<DispatchClick>>,
     ) -> ToolResult {
-        self.invoke_checked(args, check).await
+        self.invoke_checked(args, check, click).await
     }
 }
 
@@ -212,6 +216,7 @@ impl<T: PromptTarget> SecurityPromptGuardTool<T> {
         args: Value,
         prompt_owner_for_pid: FPid,
         check_windows: FWin,
+        click: Option<Arc<DispatchClick>>,
     ) -> ToolResult
     where
         FPid: FnOnce(u32) -> Option<String> + Send,
@@ -219,14 +224,14 @@ impl<T: PromptTarget> SecurityPromptGuardTool<T> {
         Fut: std::future::Future<Output = Option<ToolResult>> + Send,
     {
         if PromptInput::from_args(&args) == PromptInput::Allow {
-            return self.0.invoke(args).await;
+            return self.0.invoke_recorded(args, click).await;
         }
         if let Some(owner) = targeted_pid(&args).and_then(prompt_owner_for_pid) {
             return security_prompt::refusal(&owner);
         }
         let check_args = args.clone();
         self.0
-            .invoke_protected(args, async move { check_windows(check_args).await })
+            .invoke_protected(args, async move { check_windows(check_args).await }, click)
             .await
     }
 }
@@ -269,6 +274,10 @@ impl<T: PromptTarget> Tool for SecurityPromptGuardTool<T> {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        self.invoke_recorded(args, None).await
+    }
+
+    async fn invoke_recorded(&self, args: Value, click: Option<Arc<DispatchClick>>) -> ToolResult {
         self.invoke_with_checks(
             args,
             |pid| prompt_owner_for(Some(pid), None),
@@ -287,6 +296,7 @@ impl<T: PromptTarget> Tool for SecurityPromptGuardTool<T> {
                     }
                 }
             },
+            click,
         )
         .await
     }
@@ -604,6 +614,7 @@ mod tests {
                 &self,
                 args: Value,
                 check: impl Future<Output = Option<ToolResult>> + Send,
+                _click: Option<Arc<DispatchClick>>,
             ) -> ToolResult {
                 if let Err(err) = require_token(&args) {
                     return err;
@@ -659,6 +670,7 @@ mod tests {
                         check_windows_result(&args, Err(anyhow::anyhow!("no display configured")))
                     }
                 },
+                None,
             )
             .await;
         assert_eq!(invalid.is_error, Some(true));
@@ -679,6 +691,7 @@ mod tests {
                     checks.fetch_add(1, Ordering::SeqCst);
                     async move { check_windows_result(&args, Ok(Vec::new())) }
                 },
+                None,
             )
             .await;
         assert_refused_with_owner(Some(prompt_pid), "polkit-gnome-authentication-agent-1");
@@ -697,6 +710,7 @@ mod tests {
                         check_windows_result(&args, Err(anyhow::anyhow!("no display configured")))
                     }
                 },
+                None,
             )
             .await;
         assert_refused_with_owner(Some(enum_err), ENUMERATION_UNAVAILABLE_OWNER);
@@ -718,6 +732,7 @@ mod tests {
                         )
                     }
                 },
+                None,
             )
             .await;
         assert_refused_with_owner(Some(prompt_win), "gcr-prompter");
@@ -736,6 +751,7 @@ mod tests {
                         check_windows_result(&args, Ok(vec![sample_window(1, "kitty", 0, 0, true)]))
                     }
                 },
+                None,
             )
             .await;
         assert_ne!(ok.is_error, Some(true));

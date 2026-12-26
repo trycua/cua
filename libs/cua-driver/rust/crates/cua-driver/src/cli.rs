@@ -3650,7 +3650,7 @@ fn run_recording_render(args: &[String]) {
         }
     };
 
-    let opts = cua_driver_core::recording_render::RenderOptions {
+    let opts = cua_driver_core::recording::render::RenderOptions {
         no_zoom,
         default_scale: scale,
         fast_forward,
@@ -3662,7 +3662,7 @@ fn run_recording_render(args: &[String]) {
         if no_zoom { " (no-zoom baseline)" } else { "" },
         if fast_forward { " (fast-forward)" } else { "" }
     );
-    match cua_driver_core::recording_render::render(&input_dir, &output_path, &opts) {
+    match cua_driver_core::recording::render::render(&input_dir, &output_path, &opts) {
         Ok(res) => {
             println!("✅ Wrote {}", res.output_path.display());
             println!("   input_duration_ms: {:.0}", res.input_duration_ms);

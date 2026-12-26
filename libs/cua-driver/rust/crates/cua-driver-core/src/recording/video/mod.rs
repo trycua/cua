@@ -10,7 +10,7 @@
 //! - **macOS:** native ScreenCaptureKit via `platform_macos::video_sckit`
 //!   (no extra TCC grant — inherits cua-driver's own Screen Recording
 //!   permission, no subprocess).
-//! - **Windows + Linux X11:** ffmpeg subprocess via `video_ffmpeg`
+//! - **Windows + Linux X11:** ffmpeg subprocess via [`ffmpeg`]
 //!   (`gdigrab` / `x11grab` input + libx264 encode).
 //! - **Linux Wayland:** compositor-routed capture via
 //!   `platform_linux::video_wayland` (GNOME Shell helper frames, wlroots
@@ -18,11 +18,14 @@
 //!   selected when capture starts.
 //!
 //! The factory is registered with `set_video_backend_factory` during platform
-//! tool registration, alongside the recording callbacks in `recording.rs`.
+//! tool registration. It is process-wide because a host can also record the
+//! desktop without a tool registry, through [`start_video`].
 //!
 //! `VideoMetadata` is the shape `RecordingSession` stamps into
 //! `session.json` after `stop()` — kept identical to the prior concrete
 //! `VideoRecorder::stop` return so the on-disk schema is unchanged.
+
+pub mod ffmpeg;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -54,7 +57,7 @@ pub trait VideoBackendFactory: Send + Sync {
 static VIDEO_BACKEND_FACTORY: OnceLock<Box<dyn VideoBackendFactory>> = OnceLock::new();
 
 /// Register the platform's video backend. Idempotent — subsequent calls
-/// are silently ignored, matching the other recording-callback setters.
+/// are silently ignored.
 pub fn set_video_backend_factory(factory: Box<dyn VideoBackendFactory>) {
     let _ = VIDEO_BACKEND_FACTORY.set(factory);
 }

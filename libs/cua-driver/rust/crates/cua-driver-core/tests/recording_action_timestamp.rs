@@ -1,28 +1,26 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::recording::{
-    now_ms, set_ax_snapshot_fn, set_element_bounds_fn, set_screenshot_fn, RecordingCaller,
-    RecordingSession, StopBy,
-};
+mod support;
+
+use cua_driver_core::recording::{now_ms, RecordingCaller, RecordingSession, StopBy};
 use serde_json::{json, Value};
 use std::time::Duration;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-fn install_capture_fixtures() {
-    let png = cua_driver_core::image_utils::encode_rgba_to_png(&[255; 16], 2, 2).unwrap();
-
-    set_screenshot_fn(move |_, _| Some(png.clone()));
-    set_ax_snapshot_fn(|_, _| Some(br#"{"fixture":"action-timestamp"}"#.to_vec()));
-    set_element_bounds_fn(|_, _, _| None);
+fn recording_session() -> RecordingSession {
+    let recording = RecordingSession::new();
+    support::observe_white_window(&recording, Duration::ZERO, |_, _, _| {
+        Some(br#"{"fixture":"action-timestamp"}"#.to_vec())
+    });
+    recording
 }
 
 #[test]
 fn action_json_timestamp_is_the_documented_iso_8601_wall_clock_time() {
-    install_capture_fixtures();
     let directory = tempfile::tempdir().unwrap();
-    let recording = RecordingSession::new();
+    let recording = recording_session();
 
     // The recorder keeps milliseconds, so compare against a millisecond floor.
     let earliest = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
@@ -122,14 +120,24 @@ mod video_start {
 
     #[test]
     fn turn_times_count_from_before_the_video_backend_starts() {
-        install_capture_fixtures();
         set_video_backend_factory(Box::new(SlowStartFactory));
         let directory = tempfile::tempdir().unwrap();
-        let recording = RecordingSession::new();
+        let recording = recording_session();
 
-        recording
-            .start(directory.path().to_str().unwrap(), true, None)
-            .unwrap();
+        std::thread::scope(|scope| {
+            // A call that arrives while the start is still in progress must
+            // wait for it in `begin_turn`, not skip the recorder.
+            let armed_during_start = scope.spawn(|| {
+                while FACTORY_ENTERED_MS.load(Ordering::SeqCst) == 0 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                recording.is_armed()
+            });
+            recording
+                .start(directory.path().to_str().unwrap(), true, None)
+                .unwrap();
+            assert!(armed_during_start.join().unwrap());
+        });
 
         let pending = recording
             .begin_turn(

@@ -656,6 +656,7 @@ mod set_value_tests {
                     checks.fetch_add(1, Ordering::SeqCst);
                     async move { check_windows_result(&args, Err(anyhow::anyhow!("no display"))) }
                 },
+                None,
             )
             .await;
         assert_eq!(missing_token.is_error, Some(true));
@@ -675,6 +676,7 @@ mod set_value_tests {
                     checks.fetch_add(1, Ordering::SeqCst);
                     async move { check_windows_result(&args, Err(anyhow::anyhow!("no display"))) }
                 },
+                None,
             )
             .await;
         assert_eq!(bad_value.is_error, Some(true));
@@ -729,6 +731,7 @@ mod set_value_tests {
                     checks.fetch_add(1, Ordering::SeqCst);
                     async move { check_windows_result(&args, Err(anyhow::anyhow!("no display"))) }
                 },
+                None,
             )
             .await;
         assert_eq!(refused.is_error, Some(true));

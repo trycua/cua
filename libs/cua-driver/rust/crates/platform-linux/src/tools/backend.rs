@@ -15,8 +15,8 @@ use cua_driver_core::{
 use std::sync::Arc;
 
 #[derive(Clone)]
-pub(super) struct Native {
-    pub(super) state: Arc<ToolState>,
+pub(crate) struct Native {
+    pub(crate) state: Arc<ToolState>,
 }
 
 #[cfg(test)]

@@ -28,6 +28,7 @@ use crate::{
     delivery::DeliveryMode,
     expectation::{ToolObservationProvider, VerifyStateTool},
     protocol::ToolResult,
+    recording::{DispatchClick, EvidenceSource},
     security_prompt::PromptInput,
     tool::{ProtectedResourceScopeError, Tool, ToolDef, ToolRegistry},
     tool_args::parse_typed_input,
@@ -62,9 +63,10 @@ pub enum Operation {
 }
 
 /// A clone shares the native session, snapshot store and capture service.
-/// No native handles cross the platform boundary.
+/// No native handles cross the platform boundary. As an [`EvidenceSource`] it
+/// also shows the registry's recorder what each action did.
 #[async_trait]
-pub trait OsBackend: Clone + Send + Sync + 'static {
+pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
     const PLATFORM: Platform;
     type Snapshot: crate::observations::SnapshotPayload<Element: Send + Sync>;
     fn snapshots(&self) -> &crate::observations::Observations<Self::Snapshot>;
@@ -137,8 +139,9 @@ impl<B: OsBackend> DesktopTool<B> {
         &self,
         args: Value,
         check: impl Future<Output = Option<ToolResult>>,
+        recorded: Option<Arc<DispatchClick>>,
     ) -> ToolResult {
-        self.dispatch(args, check)
+        self.dispatch(args, check, recorded)
             .await
             .unwrap_or_else(|response| response)
     }
@@ -147,6 +150,7 @@ impl<B: OsBackend> DesktopTool<B> {
         &self,
         args: Value,
         check: impl Future<Output = Option<ToolResult>>,
+        recorded: Option<Arc<DispatchClick>>,
     ) -> Result<ToolResult, ToolResult> {
         use Operation::*;
         let os = &self.backend;
@@ -154,7 +158,7 @@ impl<B: OsBackend> DesktopTool<B> {
             Click => {
                 admit(input::Pointer::parse(os, &args)?, check)
                     .await?
-                    .deliver(os)
+                    .deliver(os, recorded)
                     .await
             }
             Drag => {
@@ -239,7 +243,12 @@ impl<B: OsBackend> Tool for DesktopTool<B> {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
-        self.invoke_checked(args, std::future::ready(None)).await
+        self.invoke_recorded(args, None).await
+    }
+
+    async fn invoke_recorded(&self, args: Value, click: Option<Arc<DispatchClick>>) -> ToolResult {
+        self.invoke_checked(args, std::future::ready(None), click)
+            .await
     }
 }
 
@@ -251,6 +260,7 @@ pub fn register<B: OsBackend>(
     guard: impl Fn(DesktopTool<B>) -> Box<dyn Tool>,
 ) {
     use Operation::*;
+    registry.recording.observe_with(Arc::new(backend.clone()));
     let os = backend.clone();
     registry.retain_hook(crate::session::register_scoped_session_end_hook(
         move |id| {

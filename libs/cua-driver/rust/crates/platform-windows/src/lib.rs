@@ -37,6 +37,7 @@ mod events;
 mod focus;
 pub mod health_report;
 pub mod overlay;
+#[cfg(target_os = "windows")]
 pub mod recording_hooks;
 pub mod terminal;
 pub mod tools;

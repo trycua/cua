@@ -3,7 +3,7 @@
 
 //! Zoom-on-click renderer. Reads a recording directory produced by
 //! `start_recording`, builds an ffmpeg filter graph that applies the
-//! zoom curve from `recording_zoom`, and writes a new MP4.
+//! zoom curve from `zoom`, and writes a new MP4.
 //!
 //! Cross-platform by construction: the only OS dep is the ffmpeg
 //! subprocess, which is already cross-platform.
@@ -31,7 +31,7 @@
 //! ## Fast-forward
 //!
 //! With `fast_forward`, the zoomed stream is cut into the segments that
-//! [`crate::recording_fast_forward::plan`] returns: each recorded turn and
+//! [`super::fast_forward::plan`] returns: each recorded turn and
 //! its settle window play at real speed, and each idle stretch is retimed to
 //! a fixed short length with a `+N s` label giving its real duration. The
 //! cut happens after zoompan, so zoom timing still reads source time.
@@ -45,10 +45,10 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::recording_fast_forward::{self, Segment, SegmentKind};
-use crate::recording_loader::{load, LoadError};
-use crate::recording_zoom::{generate_zoom_regions, ZoomRegion};
-use crate::video_ffmpeg::{find_ffmpeg, find_ffprobe};
+use super::fast_forward::{self, Segment, SegmentKind};
+use super::loader::{load, LoadError};
+use super::video::ffmpeg::{find_ffmpeg, find_ffprobe};
+use super::zoom::{generate_zoom_regions, ZoomRegion};
 
 /// Default zoom magnification.
 const DEFAULT_ZOOM_SCALE: f64 = 2.0;
@@ -166,7 +166,7 @@ pub fn render(
     };
 
     let segments = if opts.fast_forward {
-        recording_fast_forward::plan(&traj.turn_spans, (in_dur > 0.0).then_some(in_dur))
+        fast_forward::plan(&traj.turn_spans, (in_dur > 0.0).then_some(in_dur))
     } else {
         Vec::new()
     };
@@ -288,7 +288,7 @@ fn build_fast_forward_graph(
         };
         let retime = match (seg.kind, seg.skipped_ms()) {
             (SegmentKind::Skip, Some(len)) if len > 0.0 => {
-                let factor = recording_fast_forward::SKIP_OUTPUT_MS / len;
+                let factor = fast_forward::SKIP_OUTPUT_MS / len;
                 let mut f = format!("setpts=(PTS-STARTPTS)*{factor}");
                 if let Some(h) = label_height {
                     let size = if h > 0 { (h / 14).max(16) } else { 32 };
@@ -296,7 +296,7 @@ fn build_fast_forward_graph(
                         ",drawtext=text='{label}':fontsize={size}:fontcolor=white:\
                          box=1:boxcolor=black@0.6:boxborderw={pad}:\
                          x=(w-tw)/2:y=h-th-{margin}",
-                        label = recording_fast_forward::skip_label(len),
+                        label = fast_forward::skip_label(len),
                         pad = size / 3,
                         margin = size * 2,
                     ));
@@ -461,8 +461,8 @@ fn probe_duration_ms(video_path: &Path) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    use super::fast_forward::{plan, TurnSpan};
     use super::*;
-    use crate::recording_fast_forward::{plan, TurnSpan};
 
     #[test]
     fn fast_forward_graph_retimes_and_labels_each_skip() {

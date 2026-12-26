@@ -7,7 +7,9 @@
 //! test binary and its tests take turns.
 
 use cua_driver_core::authorization::PermissionMode;
-use cua_driver_core::desktop_state::{desktop, Dispatch, Event, Window};
+use cua_driver_core::desktop_state::{
+    self, check_abort, desktop, outside_stop, Dispatch, Event, Window,
+};
 use cua_driver_core::preemption::{
     self, monotonic_now_ms, PhysicalEventKind, PhysicalInputEvent, PreemptionConfig,
     PreemptionController, AGENT_EVENT_SOURCE_USER_DATA, MACOS_KEYCODE_ESCAPE,
@@ -650,5 +652,64 @@ async fn reading_only_desktop_metadata_is_not_seeing_the_window_again() {
     assert_ne!(read.is_error, Some(true), "{read:?}");
     let sent = call(&h, "click", pixel("metadata")).await;
     assert_ne!(sent.is_error, Some(true), "{sent:?}");
+    preemption::disarm();
+}
+
+#[tokio::test]
+async fn a_blocked_worker_of_a_stopped_request_stays_stopped() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+    let (person, other) = (controller.clone(), h.clone());
+    let checks = Arc::new(Mutex::new(Vec::new()));
+    let seen = checks.clone();
+    set(&h.during_click, async move {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (ready, started) = tokio::sync::oneshot::channel();
+        // A worker stuck in a native call when the person presses Escape.
+        let worker = desktop_state::spawn_blocking(move || {
+            let before = check_abort().is_ok();
+            ready.send(()).unwrap();
+            wait.recv().unwrap();
+            // What the request opened is still closed, on any thread.
+            let cleanup = outside_stop(|| {
+                let context = Dispatch::current();
+                let hop = std::thread::spawn(move || context.run(|| check_abort().is_ok()));
+                check_abort().is_ok() && hop.join().unwrap()
+            });
+            [
+                before,
+                check_abort().is_ok(),
+                cleanup,
+                check_abort().is_ok(),
+            ]
+        });
+        started.await.unwrap();
+        double_escape(&person);
+        quiet().await;
+        tokio::spawn(async move { told_then_read(&other, window("other")).await })
+            .await
+            .unwrap();
+        assert!(!person.kill_switch_engaged());
+        go.send(()).unwrap();
+        let results = worker.await.unwrap();
+        seen.lock().unwrap().extend(results);
+    });
+    call(&h, "click", window("blocked")).await;
+    assert_eq!(*checks.lock().unwrap(), [true, false, true, false]);
+    preemption::disarm();
+}
+
+#[tokio::test]
+async fn work_with_no_request_is_held_back_only_while_the_stop_lasts() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+    double_escape(&controller);
+    assert!(check_abort().is_err());
+    assert!(outside_stop(check_abort).is_ok());
+    quiet().await;
+    told_then_read(&h, window("reader")).await;
+    assert!(check_abort().is_ok());
     preemption::disarm();
 }

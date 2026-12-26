@@ -50,6 +50,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
+use cua_driver_core::desktop_state::check_abort;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration,
@@ -155,6 +156,15 @@ pub enum LaunchError {
     BadUrl(String),
     #[error("launch helper failed: {0}")]
     Helper(String),
+    /// The person stopped the agent before the app was asked for.
+    #[error("{0}")]
+    Stopped(String),
+}
+
+impl LaunchError {
+    pub(super) fn stopped(error: anyhow::Error) -> Self {
+        Self::Stopped(error.to_string())
+    }
 }
 
 impl LaunchRequest {
@@ -269,6 +279,7 @@ fn dispatch_open_application(
     reconciliation: Reconciliation,
     timeout: Duration,
 ) -> Result<Retained<NSRunningApplication>, LaunchError> {
+    check_abort().map_err(LaunchError::stopped)?;
     let (tx, rx) = std::sync::mpsc::sync_channel::<CompletionResult>(1);
     // NSWorkspace may invoke its completion on another thread; retain atomic
     // callback ownership even though objc2 does not mark the retained app Send.
@@ -491,7 +502,7 @@ fn reopen_windowless_cold_launch(
 /// which keeps the previous frontmost app on top.
 fn unhide_without_activating(running: &NSRunningApplication) {
     unsafe {
-        if running.isHidden() && !running.unhide() {
+        if running.isHidden() && check_abort().is_ok() && !running.unhide() {
             tracing::debug!(target: "platform_macos::apps::nsworkspace",
                 "NSRunningApplication.unhide was refused for a reopened app");
         }

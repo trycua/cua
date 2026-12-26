@@ -840,7 +840,7 @@ pub(crate) async fn acquire_key_scope_with_focused(
     let Some(wid) = window_id.filter(|_| !foreground) else {
         return Ok(None);
     };
-    match tokio::task::spawn_blocking(move || {
+    match cua_driver_core::desktop_state::spawn_blocking(move || {
         key_scope_or_refusal_with_focused(pid, wid, known_focused)
     })
     .await

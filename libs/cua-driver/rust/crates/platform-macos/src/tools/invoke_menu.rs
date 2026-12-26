@@ -9,7 +9,7 @@ use cua_driver_core::{
     action_record::ActualDelivery,
     action_record::EvidenceKind,
     action_record::RequestedDelivery,
-    desktop_state::{spawn_blocking, DesktopMode},
+    desktop_state::{check_abort, outside_stop, spawn_blocking, DesktopMode},
     os_backend::menu_refusal as refusal,
     protocol::{Content, ToolResult},
 };
@@ -220,7 +220,7 @@ unsafe fn close_opened_menu(app: &Ax, pid: i32, top: &str, menus_before: &[u32])
     };
     for child in copy_children(*item).into_iter().map(bounded) {
         if copy_string_attr(*child, "AXRole").as_deref() == Some("AXMenu") {
-            let _ = perform_action(*child, "AXCancel");
+            let _ = outside_stop(|| perform_action(*child, "AXCancel"));
         }
     }
     crate::windows::wait_for_new_menus_closed(pid, menus_before)
@@ -263,6 +263,7 @@ unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
                 .ok_or_else(|| {
                     format!("invoke_menu: path segment {depth} has no usable native menu action")
                 })?;
+            check_abort().map_err(|stopped| format!("invoke_menu: {stopped}"))?;
             pressed = true;
             let error = perform_action(*target, action);
             if error != kAXErrorSuccess {
@@ -539,13 +540,14 @@ impl PressAdmission {
         self.0.load(Ordering::Acquire)
     }
 
-    /// Run `press` unless the call was cancelled.
+    /// Run `press` unless the call was cancelled or the person stopped it.
     fn admit<T>(&self, press: impl FnOnce() -> T) -> Result<T, BackgroundPressError> {
         if self.is_cancelled() {
             return Err(BackgroundPressError::Other(
                 "invoke_menu: the call was cancelled, so the menu item was not pressed".into(),
             ));
         }
+        check_abort().map_err(|stopped| format!("invoke_menu: {stopped}"))?;
         Ok(press())
     }
 }
@@ -1389,11 +1391,13 @@ fn invoke_in_foreground(pid: i32, window_id: u32, path: &[String]) -> Result<(),
     if let Some(prior_pid) = prior_pid
         .filter(|prior| restores_prior_window(*prior, prior_window, pid, window_id, result.is_ok()))
     {
-        let restored =
-            prior_window.is_some_and(|prior| focus_exact_window(prior_pid, prior).is_ok());
-        if prior_pid != pid && !restored {
-            let _ = crate::apps::activate_pid(prior_pid);
-        }
+        outside_stop(|| {
+            let restored =
+                prior_window.is_some_and(|prior| focus_exact_window(prior_pid, prior).is_ok());
+            if prior_pid != pid && !restored {
+                let _ = crate::apps::activate_pid(prior_pid);
+            }
+        });
     }
     result
 }

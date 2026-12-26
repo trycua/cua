@@ -80,6 +80,8 @@ pub struct Dispatch {
     pub(crate) previous_open: Option<Window>,
     pub(crate) report_end: Option<Arc<crate::window_observation::ReportEnd>>,
     pub(crate) wait: crate::post_action_wait::PostActionWait,
+    /// See [`outside_stop`].
+    outside_stop: bool,
 }
 
 impl Dispatch {
@@ -174,4 +176,29 @@ pub fn spawn_blocking<T: Send + 'static>(
 ) -> tokio::task::JoinHandle<T> {
     let context = Dispatch::current();
     tokio::task::spawn_blocking(move || context.run(work))
+}
+
+/// [`Dispatch::check_abort`] for this thread's request, immediately before
+/// something is sent that needs no focus loan: an accessibility write, a menu
+/// action, an activation, a script or an app launch.
+pub fn check_abort() -> anyhow::Result<()> {
+    CURRENT
+        .try_with(Dispatch::check_abort)
+        .unwrap_or_else(|_| crate::preemption::admit_send_since(None))
+}
+
+/// Run `work` although the person stopped the agent: closing what the driver
+/// opened, giving focus back, or passing on input a person sends. Keep it
+/// around that alone. The checks on the request's focus loan still apply.
+pub fn outside_stop<T>(work: impl FnOnce() -> T) -> T {
+    if crate::preemption::armed().is_none() {
+        return work();
+    }
+    let mut context = Dispatch::current();
+    context.outside_stop = true;
+    context.run(work)
+}
+
+pub(crate) fn is_outside_stop() -> bool {
+    CURRENT.try_with(|d| d.outside_stop).unwrap_or(false)
 }

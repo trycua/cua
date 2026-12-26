@@ -10,7 +10,7 @@
 //! menu item through accessibility instead, or refuse when macOS keeps the item
 //! disabled in the background.
 
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::{desktop_state::spawn_blocking, protocol::ToolResult};
 
 use crate::apps;
 use crate::ax::bindings::{
@@ -346,7 +346,7 @@ pub(super) async fn web_ax_focus_point(
     element: Option<crate::ax::snapshot::RetainedElement>,
 ) -> Option<(f64, f64)> {
     let element = element?;
-    tokio::task::spawn_blocking(move || unsafe {
+    spawn_blocking(move || unsafe {
         let target = Some(element.as_ptr());
         if !super::type_text::target_in_web_area(pid, target, Some(window_id)) {
             return None;
@@ -404,7 +404,7 @@ where
     };
     let pid = target.pid;
     let wid = target.window_id;
-    let menu_item = tokio::task::spawn_blocking(move || {
+    let menu_item = spawn_blocking(move || {
         let native = !super::type_text::is_browser_pid(pid) && !crate::browser::is_electron(pid);
         let in_front = apps::frontmost_pid() == Some(pid);
         if !native || in_front {
@@ -486,7 +486,7 @@ where
             Err(error) => return BackgroundMenuDispatch::Handled(error),
         }
     } else if let Some(ptr) = element_ptr {
-        match tokio::task::spawn_blocking(move || focus_ax(ptr)).await {
+        match spawn_blocking(move || focus_ax(ptr)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return BackgroundMenuDispatch::Handled(error),
             Err(error) => {
@@ -510,7 +510,7 @@ where
     // re-read live status so a sheet that closed during menu inspection fails
     // closed. Target-safety refusals survive unchanged.
     let fallback_to_keys = menu_allows_key_fallback(&menu_result)
-        && tokio::task::spawn_blocking(move || {
+        && spawn_blocking(move || {
             let vcl = crate::input::pointer_toolkit::detect(pid)
                 == Some(crate::input::pointer_toolkit::PointerReadingToolkit::Vcl);
             let status = if vcl {

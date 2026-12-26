@@ -20,6 +20,8 @@
 
 use std::time::Duration;
 
+use cua_driver_core::desktop_state::outside_stop;
+
 use crate::ax::bindings::{copy_element_attr, copy_string_attr, set_range_attr, AXUIElementRef};
 
 /// What the document's edited mark showed after an AX text write.
@@ -132,7 +134,7 @@ pub unsafe fn ensure_marked_after_ax_write(
     std::thread::sleep(Duration::from_millis(120));
     let sent = send_net_zero_edit(pid, element, caret_to_end);
     if let Some(previous) = previous {
-        crate::input::skylight::activate_without_raise(pid, previous);
+        outside_stop(|| crate::input::skylight::activate_without_raise(pid, previous));
     }
     if sent == DocumentEdited::Marked
         && crate::apple_events::document_modified(&bundle_id, &path) == Some(true)
@@ -164,8 +166,9 @@ unsafe fn send_net_zero_edit(
     }
     let _ = crate::input::ax_actions::focus_element(element as usize);
     let before = copy_string_attr(element, "AXValue");
+    // A space that went out is taken back even if the person stops the agent.
     if crate::input::keyboard::press_key(pid, "space", &[]).is_err()
-        || crate::input::keyboard::press_key(pid, "delete", &[]).is_err()
+        || outside_stop(|| crate::input::keyboard::press_key(pid, "delete", &[])).is_err()
     {
         return DocumentEdited::NotMarked;
     }

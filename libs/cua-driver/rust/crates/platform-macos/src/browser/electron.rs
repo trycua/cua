@@ -5,6 +5,7 @@
 
 use super::MacOsBrowserPlatform;
 use cua_driver_core::browser::{node_inspector_ws_url, BrowserPlatform, CdpConnection};
+use cua_driver_core::desktop_state::check_abort;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -96,6 +97,7 @@ fn request_inspector(pid: i32) -> anyhow::Result<()> {
     if !catches_signal(pid, libc::SIGUSR1) {
         anyhow::bail!("Electron pid {pid} does not open a Node inspector (the app may disable it)");
     }
+    check_abort()?;
     // SAFETY: kill takes no pointers.
     unsafe {
         libc::kill(pid, libc::SIGUSR1);

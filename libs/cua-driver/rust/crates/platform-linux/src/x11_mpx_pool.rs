@@ -199,7 +199,7 @@ pub(crate) fn unsafe_hotplug_refusal(
     unsafe_hotplug_session: bool,
     recovery: &str,
 ) -> Option<String> {
-    unsafe_hotplug_session.then(|| format!("disabled on KDE Plasma X11; {recovery}"))
+    unsafe_hotplug_session.then(|| format!("disabled on KDE Plasma or Cinnamon X11; {recovery}"))
 }
 
 #[cfg(test)]
@@ -432,11 +432,11 @@ mod tests {
         assert_eq!(unsafe_hotplug_refusal(false, "retry"), None);
         assert_eq!(
             unsafe_hotplug_refusal(true, "retry with delivery_mode='foreground'").as_deref(),
-            Some("disabled on KDE Plasma X11; retry with delivery_mode='foreground'")
+            Some("disabled on KDE Plasma or Cinnamon X11; retry with delivery_mode='foreground'")
         );
         assert_eq!(
             unsafe_hotplug_refusal(true, "use scope='desktop' with dwell_ms").as_deref(),
-            Some("disabled on KDE Plasma X11; use scope='desktop' with dwell_ms")
+            Some("disabled on KDE Plasma or Cinnamon X11; use scope='desktop' with dwell_ms")
         );
     }
 }

@@ -9,6 +9,9 @@
 use cua_driver_contract::WindowKind;
 use cua_driver_core::desktop_state::Window;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowBounds {
@@ -85,6 +88,342 @@ const kCGWindowListOptionOnScreenOnly: u32 = 1;
 #[allow(non_upper_case_globals)]
 const kCGNullWindowID: u32 = 0;
 
+/// Safety TTL for the short-lived process-local `WindowDescription` cache used
+/// by `preflight_window_owner` and `events::watch` seeding. Entries are also
+/// invalidated immediately on display reconfiguration, Space changes, mutating
+/// tool actions, AX lifecycle/geometry events, and any owner/bounds mismatch.
+pub(crate) const WINDOW_DESCRIPTION_CACHE_TTL: Duration = Duration::from_secs(2);
+/// Maximum number of cached `WindowDescription` entries retained (LRU eviction).
+pub(crate) const WINDOW_DESCRIPTION_CACHE_CAPACITY: usize = 64;
+
+#[cfg(test)]
+pub(crate) static WINDOW_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    static THREAD_FULL_WINDOW_LIST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static THREAD_DESCRIBE_WINDOW_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_thread_ipc_counters_for_test() {
+    THREAD_FULL_WINDOW_LIST_CALLS.with(|c| c.set(0));
+    THREAD_DESCRIBE_WINDOW_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn thread_ipc_counters_for_test() -> (usize, usize) {
+    (
+        THREAD_FULL_WINDOW_LIST_CALLS.with(|c| c.get()),
+        THREAD_DESCRIBE_WINDOW_CALLS.with(|c| c.get()),
+    )
+}
+
+#[derive(Clone)]
+struct CachedWindowDescription {
+    description: WindowDescription,
+    inserted_at: Instant,
+    seq: u64,
+}
+
+struct WindowDescriptionCache {
+    ttl: Duration,
+    capacity: usize,
+    generation: u64,
+    next_seq: u64,
+    entries: HashMap<u32, CachedWindowDescription>,
+}
+
+impl WindowDescriptionCache {
+    fn new(ttl: Duration, capacity: usize) -> Self {
+        Self {
+            ttl,
+            capacity,
+            generation: 0,
+            next_seq: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        seq
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn invalidate_all(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.clear();
+    }
+
+    fn invalidate_window(&mut self, window_id: u32) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.remove(&window_id);
+    }
+
+    fn is_fresh(&self, inserted_at: Instant, now: Instant) -> bool {
+        now.checked_duration_since(inserted_at)
+            .unwrap_or(Duration::ZERO)
+            < self.ttl
+    }
+
+    fn purge_expired(&mut self, now: Instant) {
+        let ttl = self.ttl;
+        self.entries.retain(|_, entry| {
+            now.checked_duration_since(entry.inserted_at)
+                .unwrap_or(Duration::ZERO)
+                < ttl
+        });
+    }
+
+    fn insert_at(
+        &mut self,
+        description: WindowDescription,
+        expected_generation: u64,
+        now: Instant,
+    ) {
+        if self.generation != expected_generation || self.capacity == 0 {
+            return;
+        }
+        if !is_cacheable_description(&description) {
+            self.entries.remove(&description.window_id);
+            return;
+        }
+        self.purge_expired(now);
+        self.insert_unchecked(description, now);
+    }
+
+    fn insert_batch_at(
+        &mut self,
+        descriptions: Vec<WindowDescription>,
+        expected_generation: u64,
+        now: Instant,
+        full_snapshot_ids: Option<&std::collections::HashSet<u32>>,
+    ) {
+        if self.generation != expected_generation || self.capacity == 0 {
+            return;
+        }
+        self.purge_expired(now);
+        if let Some(seen) = full_snapshot_ids {
+            self.entries.retain(|id, _| seen.contains(id));
+        }
+        // Prioritize front-to-back on-screen windows, then fill remaining slots
+        // with off-screen windows. Insert in reverse so the frontmost entries
+        // receive the highest LRU sequence numbers.
+        let mut selected = Vec::with_capacity(self.capacity.min(descriptions.len()));
+        let mut off_screen = Vec::new();
+        for desc in descriptions {
+            if !is_cacheable_description(&desc) {
+                continue;
+            }
+            if desc.is_on_screen {
+                if selected.len() < self.capacity {
+                    selected.push(desc);
+                }
+            } else if selected.len() + off_screen.len() < self.capacity {
+                off_screen.push(desc);
+            }
+            if selected.len() == self.capacity {
+                break;
+            }
+        }
+        for desc in off_screen {
+            if selected.len() == self.capacity {
+                break;
+            }
+            selected.push(desc);
+        }
+        for desc in selected.into_iter().rev() {
+            self.insert_unchecked(desc, now);
+        }
+    }
+
+    fn insert_unchecked(&mut self, description: WindowDescription, now: Instant) {
+        let key = description.window_id;
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.description = description;
+            existing.inserted_at = now;
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            existing.seq = seq;
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.seq)
+                .map(|(&id, _)| id)
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        let seq = self.alloc_seq();
+        self.entries.insert(
+            key,
+            CachedWindowDescription {
+                description,
+                inserted_at: now,
+                seq,
+            },
+        );
+    }
+
+    fn get_at(&mut self, window_id: u32, now: Instant) -> Option<WindowDescription> {
+        if window_id == kCGNullWindowID {
+            return None;
+        }
+        let fresh = self
+            .entries
+            .get(&window_id)
+            .is_some_and(|entry| self.is_fresh(entry.inserted_at, now));
+        if !fresh {
+            self.entries.remove(&window_id);
+            return None;
+        }
+        let seq = self.alloc_seq();
+        let entry = self.entries.get_mut(&window_id)?;
+        entry.seq = seq;
+        Some(entry.description.clone())
+    }
+
+    fn descriptions_for_pid_at(&mut self, pid: i32, now: Instant) -> Vec<WindowDescription> {
+        self.purge_expired(now);
+        self.entries
+            .values()
+            .filter(|entry| entry.description.pid == pid)
+            .map(|entry| entry.description.clone())
+            .collect()
+    }
+
+    fn len_raw(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn has_valid_bounds(description: &WindowDescription) -> bool {
+    description.bounds.x.is_finite()
+        && description.bounds.y.is_finite()
+        && description.bounds.width.is_finite()
+        && description.bounds.height.is_finite()
+        && description.bounds.width > 0.0
+        && description.bounds.height > 0.0
+}
+
+fn is_cacheable_description(description: &WindowDescription) -> bool {
+    description.window_id != kCGNullWindowID
+        && description.layer >= 0
+        && has_valid_bounds(description)
+}
+
+fn window_description_cache() -> &'static Mutex<WindowDescriptionCache> {
+    static CACHE: OnceLock<Mutex<WindowDescriptionCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(WindowDescriptionCache::new(
+            WINDOW_DESCRIPTION_CACHE_TTL,
+            WINDOW_DESCRIPTION_CACHE_CAPACITY,
+        ))
+    })
+}
+
+fn lock_window_description_cache() -> std::sync::MutexGuard<'static, WindowDescriptionCache> {
+    window_description_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn window_description_cache_generation() -> u64 {
+    lock_window_description_cache().generation()
+}
+
+fn record_window_description(description: &WindowDescription, expected_generation: u64) {
+    crate::capture::ensure_display_reconfiguration_callback();
+    crate::apps::ensure_frontmost_pid_observer();
+    let now = Instant::now();
+    lock_window_description_cache().insert_at(description.clone(), expected_generation, now);
+}
+
+fn record_window_descriptions(
+    descriptions: Vec<WindowDescription>,
+    expected_generation: u64,
+    full_snapshot_ids: Option<&std::collections::HashSet<u32>>,
+) {
+    if descriptions.is_empty() && full_snapshot_ids.is_none() {
+        return;
+    }
+    crate::capture::ensure_display_reconfiguration_callback();
+    crate::apps::ensure_frontmost_pid_observer();
+    let now = Instant::now();
+    lock_window_description_cache().insert_batch_at(
+        descriptions,
+        expected_generation,
+        now,
+        full_snapshot_ids,
+    );
+}
+
+/// Immediately discard all cached `WindowDescription` entries and advance the
+/// cache generation so in-flight WindowServer lookups cannot write back stale
+/// descriptions.
+pub(crate) fn invalidate_window_description_cache() {
+    lock_window_description_cache().invalidate_all();
+}
+
+/// Immediately evict `window_id` from the `WindowDescription` cache and advance
+/// the cache generation.
+pub(crate) fn invalidate_window_description(window_id: u32) {
+    if window_id != kCGNullWindowID {
+        lock_window_description_cache().invalidate_window(window_id);
+    }
+}
+
+/// Scope guard that invalidates the `WindowDescription` cache both on entry
+/// and on drop (including early return, cancellation, or unwind) around
+/// mutating tool entrypoints.
+pub(crate) struct InvalidateWindowCacheGuard;
+
+impl InvalidateWindowCacheGuard {
+    pub(crate) fn new() -> Self {
+        invalidate_window_description_cache();
+        Self
+    }
+}
+
+impl Drop for InvalidateWindowCacheGuard {
+    fn drop(&mut self) {
+        invalidate_window_description_cache();
+    }
+}
+
+/// Return a fresh cached `WindowDescription` for `window_id` without issuing
+/// any WindowServer IPC.
+pub(crate) fn cached_window_description(window_id: u32) -> Option<WindowDescription> {
+    lock_window_description_cache().get_at(window_id, Instant::now())
+}
+
+/// Return all fresh cached `WindowDescription` entries owned by `pid` without
+/// issuing any WindowServer IPC.
+pub(crate) fn cached_descriptions_for_pid(pid: i32) -> Vec<WindowDescription> {
+    lock_window_description_cache().descriptions_for_pid_at(pid, Instant::now())
+}
+
+#[cfg(test)]
+pub(crate) fn record_window_description_for_test(description: WindowDescription) {
+    let mut cache = lock_window_description_cache();
+    let generation = cache.generation();
+    cache.insert_at(description, generation, Instant::now());
+}
+
 // ── Internal CGWindowInfo parsing ─────────────────────────────────────────────
 //
 // We use `system_profiler` workaround via `CGWindowListCopyWindowInfo` which
@@ -123,26 +462,41 @@ pub(crate) fn describe_window(window_id: u32) -> Option<WindowDescription> {
     if window_id == kCGNullWindowID {
         return None;
     }
+    let cache_generation = window_description_cache_generation();
     // A CGWindowID array holds the ids themselves, not CFNumbers.
     let mut ids = [window_id as usize as *const c_void];
     let request =
         unsafe { CFArrayCreate(kCFAllocatorDefault, ids.as_mut_ptr(), 1, std::ptr::null()) };
     if request.is_null() {
+        invalidate_window_description(window_id);
         return None;
     }
     let request: CFArray<*const c_void> = unsafe { CFArray::wrap_under_create_rule(request) };
+    #[cfg(test)]
+    THREAD_DESCRIBE_WINDOW_CALLS.with(|c| c.set(c.get() + 1));
     let raw_ref = unsafe { CGWindowListCreateDescriptionFromArray(request.as_concrete_TypeRef()) };
     if raw_ref.is_null() {
+        invalidate_window_description(window_id);
         return None;
     }
     let raw: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(raw_ref as _) };
-    let window = raw
+    let Some(window) = raw
         .iter()
         .filter_map(|item| parse_description(*item))
-        .find(|window| window.window_id == window_id)?;
+        .find(|window| window.window_id == window_id)
+    else {
+        invalidate_window_description(window_id);
+        return None;
+    };
     if window.layer >= 0 {
+        if has_valid_bounds(&window) {
+            record_window_description(&window, cache_generation);
+        } else {
+            invalidate_window_description(window_id);
+        }
         return Some(window);
     }
+    invalidate_window_description(window_id);
     descriptions(kCGWindowListExcludeDesktopElements)
         .iter()
         .any(|listed| listed.window_id == window_id)
@@ -679,6 +1033,8 @@ fn descriptions(options: u32) -> Vec<WindowDescription> {
         array::CFArray,
         base::{CFTypeRef, TCFType},
     };
+    #[cfg(test)]
+    THREAD_FULL_WINDOW_LIST_CALLS.with(|c| c.set(c.get() + 1));
     let raw_ref = unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) };
     if raw_ref.is_null() {
         return Vec::new();
@@ -1181,6 +1537,32 @@ fn should_retain_all_descriptions(options: u32, retain_all_descriptions: bool) -
     retain_all_descriptions && options == kCGWindowListExcludeDesktopElements
 }
 
+fn accumulate_cache_candidate(
+    description: &WindowDescription,
+    admitted: bool,
+    full_snapshot_ids: Option<&mut std::collections::HashSet<u32>>,
+    cache_on_screen: &mut Vec<WindowDescription>,
+    cache_off_screen: &mut Vec<WindowDescription>,
+    capacity: usize,
+) {
+    if !is_cacheable_description(description) {
+        return;
+    }
+    if let Some(seen) = full_snapshot_ids {
+        seen.insert(description.window_id);
+    }
+    if !admitted {
+        return;
+    }
+    if description.is_on_screen {
+        if cache_on_screen.len() < capacity {
+            cache_on_screen.push(description.clone());
+        }
+    } else if cache_on_screen.len() + cache_off_screen.len() < capacity {
+        cache_off_screen.push(description.clone());
+    }
+}
+
 fn enumerate_windows_inner(
     options: u32,
     layers: LayerFilter,
@@ -1201,6 +1583,9 @@ fn enumerate_windows_inner(
         .as_ref()
         .and_then(|query| query.current_space_id());
 
+    let cache_generation = window_description_cache_generation();
+    #[cfg(test)]
+    THREAD_FULL_WINDOW_LIST_CALLS.with(|c| c.set(c.get() + 1));
     let raw_ref = unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) };
     if raw_ref.is_null() {
         return WindowEnumeration {
@@ -1212,6 +1597,14 @@ fn enumerate_windows_inner(
 
     let raw: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(raw_ref as _) };
     let mut results = Vec::new();
+    let mut cache_on_screen = Vec::new();
+    let mut cache_off_screen = Vec::new();
+    let track_full_snapshot = pid_filter.is_none()
+        && options & kCGWindowListOptionOnScreenOnly == 0
+        && options & kCGWindowListExcludeDesktopElements != 0
+        && lock_window_description_cache().len_raw() > 0;
+    let mut full_snapshot_ids =
+        track_full_snapshot.then(|| std::collections::HashSet::with_capacity(raw.len() as usize));
     let mut all_descriptions = should_retain_all_descriptions(options, retain_all_descriptions)
         .then(|| Vec::with_capacity(raw.len() as usize));
 
@@ -1221,6 +1614,14 @@ fn enumerate_windows_inner(
         };
         let admitted = layers.admits(&description)
             && pid_filter.is_none_or(|wanted| wanted == description.pid);
+        accumulate_cache_candidate(
+            &description,
+            admitted,
+            full_snapshot_ids.as_mut(),
+            &mut cache_on_screen,
+            &mut cache_off_screen,
+            WINDOW_DESCRIPTION_CACHE_CAPACITY,
+        );
         if let Some(all) = &mut all_descriptions {
             if admitted {
                 all.push(description.clone());
@@ -1256,6 +1657,15 @@ fn enumerate_windows_inner(
             space_ids: None,
             kind: WindowKind::Normal,
         });
+    }
+
+    if !cache_on_screen.is_empty() || !cache_off_screen.is_empty() || full_snapshot_ids.is_some() {
+        cache_on_screen.extend(cache_off_screen);
+        record_window_descriptions(
+            cache_on_screen,
+            cache_generation,
+            full_snapshot_ids.as_ref(),
+        );
     }
 
     if live_z_order {
@@ -1544,7 +1954,53 @@ pub fn resolve_window_owner(pid: i32, window_id: u32) -> WindowOwner {
 /// sits on the active Space of its display. Shares a single `describe_window`
 /// lookup so callers can pass Space routing into capture without repeating
 /// WindowServer IPC inside the capture deadline.
-pub(crate) fn preflight_window_owner(
+/// Return a zero-IPC preflight hit when `window_id` is fresh in the
+/// `WindowDescription` cache, belongs to `pid`, has `layer >= 0` and valid
+/// non-zero bounds, and (for layer-0 windows) is on screen while the cached
+/// `SpaceQuery` confirms every managed display has a single Space.
+///
+/// Any owner/layer/bounds mismatch invalidates the cached entry immediately so
+/// callers fail closed to a live lookup.
+pub(crate) fn try_cached_preflight_window_owner(
+    pid: i32,
+    window_id: u32,
+) -> Option<(WindowOwner, Option<bool>, Option<WindowDescription>)> {
+    let mut cache = lock_window_description_cache();
+    try_cached_preflight_window_owner_with(
+        &mut cache,
+        Instant::now(),
+        pid,
+        window_id,
+        crate::input::skylight::SpaceQuery::cached_all_displays_single_space,
+    )
+}
+
+fn try_cached_preflight_window_owner_with(
+    cache: &mut WindowDescriptionCache,
+    now: Instant,
+    pid: i32,
+    window_id: u32,
+    cached_single_space: impl FnOnce() -> bool,
+) -> Option<(WindowOwner, Option<bool>, Option<WindowDescription>)> {
+    let desc = cache.get_at(window_id, now)?;
+    if desc.pid != pid || desc.layer < 0 || !has_valid_bounds(&desc) {
+        cache.invalidate_window(window_id);
+        return None;
+    }
+    let on_current_space = if desc.layer == 0 {
+        if desc.is_on_screen && cached_single_space() {
+            Some(true)
+        } else {
+            return None;
+        }
+    } else {
+        None
+    };
+    Some((WindowOwner::SamePid, on_current_space, Some(desc)))
+}
+
+/// Live (uncached) ownership and active-Space lookup for `preflight_window_owner`.
+pub(crate) fn preflight_window_owner_live(
     pid: i32,
     window_id: u32,
 ) -> (WindowOwner, Option<bool>, Option<WindowDescription>) {
@@ -1553,6 +2009,17 @@ pub(crate) fn preflight_window_owner(
         pid,
         on_current_space_for_description,
     )
+}
+
+#[cfg(test)]
+pub(crate) fn preflight_window_owner(
+    pid: i32,
+    window_id: u32,
+) -> (WindowOwner, Option<bool>, Option<WindowDescription>) {
+    if let Some(cached) = try_cached_preflight_window_owner(pid, window_id) {
+        return cached;
+    }
+    preflight_window_owner_live(pid, window_id)
 }
 
 fn preflight_window_owner_with(
@@ -3281,5 +3748,311 @@ mod tests {
             true
         ));
         assert!(!should_retain_all_descriptions(0, true));
+    }
+
+    fn sample_cached_desc(
+        window_id: u32,
+        pid: i32,
+        layer: i32,
+        is_on_screen: bool,
+    ) -> WindowDescription {
+        WindowDescription {
+            window_id,
+            pid,
+            app_name: "Demo".into(),
+            title: "Main".into(),
+            bounds: WindowBounds {
+                x: 10.0,
+                y: 20.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer,
+            is_on_screen,
+            alpha: 1.0,
+        }
+    }
+
+    #[test]
+    fn window_description_cache_ttl_capacity_lru_and_generation_fencing() {
+        let t0 = Instant::now();
+        let mut cache = WindowDescriptionCache::new(
+            WINDOW_DESCRIPTION_CACHE_TTL,
+            WINDOW_DESCRIPTION_CACHE_CAPACITY,
+        );
+        let gen0 = cache.generation();
+        for id in 1..=(WINDOW_DESCRIPTION_CACHE_CAPACITY as u32) {
+            cache.insert_at(sample_cached_desc(id, 42, 0, true), gen0, t0);
+        }
+        assert_eq!(cache.len(), WINDOW_DESCRIPTION_CACHE_CAPACITY);
+
+        // Touch id=1 so id=2 becomes the least recently used entry.
+        assert!(cache.get_at(1, t0 + Duration::from_millis(500)).is_some());
+        cache.insert_at(
+            sample_cached_desc(999, 42, 0, true),
+            gen0,
+            t0 + Duration::from_millis(500),
+        );
+        assert_eq!(cache.len(), WINDOW_DESCRIPTION_CACHE_CAPACITY);
+        assert!(cache.get_at(1, t0 + Duration::from_millis(600)).is_some());
+        assert!(cache.get_at(2, t0 + Duration::from_millis(600)).is_none());
+        assert!(cache.get_at(999, t0 + Duration::from_millis(600)).is_some());
+
+        // Entries expire strictly at TTL (2 s).
+        assert!(cache
+            .get_at(
+                1,
+                t0 + WINDOW_DESCRIPTION_CACHE_TTL - Duration::from_millis(1)
+            )
+            .is_some());
+        assert!(cache.get_at(1, t0 + WINDOW_DESCRIPTION_CACHE_TTL).is_none());
+
+        // Invalidation advances generation and blocks stale in-flight writes.
+        let gen_before = cache.generation();
+        cache.invalidate_all();
+        assert_ne!(cache.generation(), gen_before);
+        assert_eq!(cache.len(), 0);
+        cache.insert_at(sample_cached_desc(5, 42, 0, true), gen_before, t0);
+        assert_eq!(cache.len(), 0);
+
+        // Non-cacheable entries (zero bounds, layer < 0, null id) are rejected.
+        let gen1 = cache.generation();
+        let mut zero_bounds = sample_cached_desc(6, 42, 0, true);
+        zero_bounds.bounds.width = 0.0;
+        cache.insert_at(zero_bounds, gen1, t0);
+        cache.insert_at(sample_cached_desc(7, 42, -1, true), gen1, t0);
+        cache.insert_at(sample_cached_desc(0, 42, 0, true), gen1, t0);
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn cached_preflight_hits_with_zero_ipc_and_misses_or_invalidates_on_mismatch() {
+        let t0 = Instant::now();
+        let mut cache = WindowDescriptionCache::new(
+            WINDOW_DESCRIPTION_CACHE_TTL,
+            WINDOW_DESCRIPTION_CACHE_CAPACITY,
+        );
+        let gen0 = cache.generation();
+        let on_screen = sample_cached_desc(100, 42, 0, true);
+        let off_screen = sample_cached_desc(101, 42, 0, false);
+        let modal = sample_cached_desc(102, 42, 8, true);
+        cache.insert_batch_at(
+            vec![on_screen.clone(), off_screen.clone(), modal.clone()],
+            gen0,
+            t0,
+            None,
+        );
+
+        // Fresh layer-0 on-screen hit + warm single-Space -> Some((SamePid, Some(true), Some(desc))).
+        assert_eq!(
+            try_cached_preflight_window_owner_with(
+                &mut cache,
+                t0 + Duration::from_secs(1),
+                42,
+                100,
+                || true
+            ),
+            Some((WindowOwner::SamePid, Some(true), Some(on_screen.clone())))
+        );
+
+        // Cold/multi-Space misses so caller falls through to bounded live preflight.
+        assert_eq!(
+            try_cached_preflight_window_owner_with(
+                &mut cache,
+                t0 + Duration::from_secs(1),
+                42,
+                100,
+                || false
+            ),
+            None
+        );
+
+        // Off-screen layer-0 misses (Space membership must be checked live).
+        assert_eq!(
+            try_cached_preflight_window_owner_with(
+                &mut cache,
+                t0 + Duration::from_secs(1),
+                42,
+                101,
+                || panic!("off-screen must not assume single-Space hit")
+            ),
+            None
+        );
+
+        // Layer > 0 modal panel hits without querying Space (matches on_current_space_for_description).
+        assert_eq!(
+            try_cached_preflight_window_owner_with(
+                &mut cache,
+                t0 + Duration::from_secs(1),
+                42,
+                102,
+                || panic!("non-layer-0 does not query Space")
+            ),
+            Some((WindowOwner::SamePid, None, Some(modal)))
+        );
+
+        // PID mismatch invalidates the cached entry immediately and misses.
+        assert_eq!(
+            try_cached_preflight_window_owner_with(
+                &mut cache,
+                t0 + Duration::from_secs(1),
+                99,
+                100,
+                || true
+            ),
+            None
+        );
+        assert!(cache.get_at(100, t0 + Duration::from_secs(1)).is_none());
+
+        // Expiry past 2 s misses.
+        assert_eq!(
+            try_cached_preflight_window_owner_with(
+                &mut cache,
+                t0 + WINDOW_DESCRIPTION_CACHE_TTL,
+                42,
+                102,
+                || true
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn batch_insert_prioritizes_frontmost_on_screen_windows() {
+        let t0 = Instant::now();
+        let mut cache = WindowDescriptionCache::new(WINDOW_DESCRIPTION_CACHE_TTL, 3);
+        let gen0 = cache.generation();
+        cache.insert_batch_at(
+            vec![
+                sample_cached_desc(1, 10, 0, false),
+                sample_cached_desc(2, 10, 0, true),
+                sample_cached_desc(3, 10, 0, false),
+                sample_cached_desc(4, 10, 0, true),
+                sample_cached_desc(5, 10, 0, true),
+                sample_cached_desc(6, 10, 0, true),
+            ],
+            gen0,
+            t0,
+            None,
+        );
+        assert_eq!(cache.len(), 3);
+        assert!(cache.get_at(2, t0).is_some());
+        assert!(cache.get_at(4, t0).is_some());
+        assert!(cache.get_at(5, t0).is_some());
+        assert!(cache.get_at(1, t0).is_none());
+        assert!(cache.get_at(6, t0).is_none());
+
+        // A full unfiltered snapshot prunes cached entries no longer listed.
+        let seen: std::collections::HashSet<u32> = [2, 5].into_iter().collect();
+        let gen1 = cache.generation();
+        cache.insert_batch_at(vec![], gen1, t0, Some(&seen));
+        assert!(cache.get_at(2, t0).is_some());
+        assert!(cache.get_at(4, t0).is_none());
+        assert!(cache.get_at(5, t0).is_some());
+    }
+
+    #[test]
+    fn full_snapshot_prunes_collapsed_and_negative_layer_cached_windows() {
+        let t0 = Instant::now();
+        let mut cache = WindowDescriptionCache::new(WINDOW_DESCRIPTION_CACHE_TTL, 16);
+        let gen0 = cache.generation();
+        cache.insert_batch_at(
+            vec![
+                sample_cached_desc(10, 42, 0, true),
+                sample_cached_desc(11, 42, 0, true),
+                sample_cached_desc(12, 42, 0, true),
+                sample_cached_desc(13, 42, 8, true),
+                sample_cached_desc(14, 42, 0, true),
+            ],
+            gen0,
+            t0,
+            None,
+        );
+
+        let mut collapsed_zero = sample_cached_desc(10, 42, 0, true);
+        collapsed_zero.bounds.width = 0.0;
+        collapsed_zero.bounds.height = 0.0;
+        let negative_layer = sample_cached_desc(11, 42, -1, true);
+        let still_valid = sample_cached_desc(12, 42, 0, true);
+        let unadmitted_cacheable = sample_cached_desc(13, 42, 8, true);
+
+        let mut seen = std::collections::HashSet::new();
+        let mut on_screen = Vec::new();
+        let mut off_screen = Vec::new();
+        for (desc, admitted) in [
+            (&collapsed_zero, true),
+            (&negative_layer, true),
+            (&still_valid, true),
+            (&unadmitted_cacheable, false),
+        ] {
+            accumulate_cache_candidate(
+                desc,
+                admitted,
+                Some(&mut seen),
+                &mut on_screen,
+                &mut off_screen,
+                16,
+            );
+        }
+        assert!(!seen.contains(&10));
+        assert!(!seen.contains(&11));
+        assert!(seen.contains(&12));
+        assert!(seen.contains(&13));
+
+        on_screen.extend(off_screen);
+        let gen1 = cache.generation();
+        cache.insert_batch_at(on_screen, gen1, t0 + Duration::from_millis(10), Some(&seen));
+
+        assert!(cache.get_at(10, t0 + Duration::from_millis(20)).is_none());
+        assert!(cache.get_at(11, t0 + Duration::from_millis(20)).is_none());
+        assert!(cache.get_at(12, t0 + Duration::from_millis(20)).is_some());
+        assert!(cache.get_at(13, t0 + Duration::from_millis(20)).is_some());
+        assert!(cache.get_at(14, t0 + Duration::from_millis(20)).is_none());
+    }
+
+    #[test]
+    fn global_preflight_cache_hits_zero_ipc_and_invalidates_on_events() {
+        let _serial = WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        invalidate_window_description_cache();
+        crate::input::skylight::SpaceQuery::seed_single_space_cache_for_test(true);
+
+        let synthetic = sample_cached_desc(0x7FFF_0101, 4242, 0, true);
+        record_window_description_for_test(synthetic.clone());
+        reset_thread_ipc_counters_for_test();
+        let hit = preflight_window_owner(4242, synthetic.window_id);
+        assert_eq!(
+            hit,
+            (WindowOwner::SamePid, Some(true), Some(synthetic.clone()))
+        );
+        assert_eq!(
+            thread_ipc_counters_for_test(),
+            (0, 0),
+            "warm preflight_window_owner must perform zero WindowServer IPCs"
+        );
+
+        // Display reconfiguration invalidates immediately.
+        crate::capture::trigger_display_reconfiguration_for_test();
+        assert!(cached_window_description(synthetic.window_id).is_none());
+
+        // Space change invalidates immediately.
+        record_window_description_for_test(synthetic.clone());
+        crate::input::skylight::invalidate_space_cache();
+        assert!(cached_window_description(synthetic.window_id).is_none());
+
+        // Frontmost-pid / activation / input invalidation clears immediately.
+        record_window_description_for_test(synthetic.clone());
+        crate::apps::invalidate_frontmost_pid_cache();
+        assert!(cached_window_description(synthetic.window_id).is_none());
+
+        // Mutation scope guard invalidates on entry and drop (including mid-scope writes).
+        record_window_description_for_test(synthetic.clone());
+        {
+            let _guard = InvalidateWindowCacheGuard::new();
+            assert!(cached_window_description(synthetic.window_id).is_none());
+            record_window_description_for_test(synthetic.clone());
+        }
+        assert!(cached_window_description(synthetic.window_id).is_none());
     }
 }

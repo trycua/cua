@@ -1112,9 +1112,6 @@ pub fn compile_mode(
     for n in nets(&METADATA) {
         r.push(Rule::net(n, false, Reason::PlatformMetadata));
     }
-    for n in &ctx.other_trees {
-        r.push(Rule::net(*n, false, Reason::PlatformOtherTree));
-    }
     let host: Vec<IpAddr> = dedup(ctx.host_aliases.iter().chain(&ctx.host_addrs).copied());
     if !ctx.daemon_ports.is_empty() {
         for ip in &host {
@@ -1163,6 +1160,14 @@ pub fn compile_mode(
         }
         // Every address of the enforcing host, whatever it is.
         r.push(Rule::host_local(false, Reason::DefaultHost));
+    }
+    // 3b. Other trees' Spaces. After the host: an engine's default bridge is
+    //     a tree's subnet whose gateway is the host's own alias (the managed
+    //     Windows runtime's 10.230.0.1), so the host's rules above decide
+    //     that address, and everything else in the subnet is blocked here,
+    //     still ahead of the user's lists.
+    for n in &ctx.other_trees {
+        r.push(Rule::net(*n, false, Reason::PlatformOtherTree));
     }
     // 4. The user's lists: an explicit deny beats the tree's own allow.
     r.extend(user.rules);

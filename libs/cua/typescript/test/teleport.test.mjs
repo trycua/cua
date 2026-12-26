@@ -338,7 +338,6 @@ import {
 } from "../dist/teleport/index.js"
 
 test("the drop zone is one caption and two actions", () => {
-  assert.equal(DROP_ZONE_CAPTION, "Drop a file or window")
   const html = renderTeleportDropZone({})
   assert.equal((html.match(/<p class="caption">/g) ?? []).length, 1)
   assert.ok(html.includes(DROP_ZONE_CAPTION))

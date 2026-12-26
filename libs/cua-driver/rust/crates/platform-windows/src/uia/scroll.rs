@@ -40,14 +40,12 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use windows::core::Interface;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationScrollItemPattern,
-    IUIAutomationScrollPattern, ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement,
-    ScrollAmount_NoAmount, ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement,
-    UIA_ScrollItemPatternId, UIA_ScrollPatternId,
+    IUIAutomationElement, IUIAutomationScrollItemPattern, IUIAutomationScrollPattern,
+    ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
+    ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, UIA_ScrollItemPatternId,
+    UIA_ScrollPatternId,
 };
 
 /// Return UIA's live IsOffscreen state for a retained element pointer.
@@ -139,10 +137,19 @@ pub unsafe fn scroll_into_view_and_recenter(
 ///
 /// `element_ptr` must be a live `IUIAutomationElement` pointer that the caller
 /// retains for the duration of the call.
+///
+/// `shield_hwnd` is the host top level to run the `Scroll` calls under the
+/// foreground-steal shield (`fg_bypass::run_with_uwp_bypass`), or `0` for none.
+/// A Chromium/Electron `ScrollPattern.Scroll` reaches the browser's focus path
+/// and self-activates the host exactly like `InvokePattern.Invoke`; the shield
+/// is what keeps that from moving the user's foreground window. The shield also
+/// covers `settle`, because the renderer handles the scroll on a later turn.
 pub unsafe fn scroll_element(
     element_ptr: usize,
     direction: &str,
     amount: u32,
+    shield_hwnd: isize,
+    settle: Duration,
 ) -> anyhow::Result<()> {
     if element_ptr == 0 {
         anyhow::bail!("cached UIA scroll element is null");
@@ -163,16 +170,21 @@ pub unsafe fn scroll_element(
         other => anyhow::bail!("unknown scroll direction {other:?}"),
     };
     let horizontal = matches!(direction, "left" | "right");
-    for _ in 0..amount.max(1) {
-        let result = if horizontal {
-            scroll.Scroll(vertical, ScrollAmount_NoAmount)
-        } else {
-            scroll.Scroll(ScrollAmount_NoAmount, vertical)
-        };
-        result.map_err(|e| anyhow::anyhow!("UIA scroll failed: {e}"))?;
-    }
+    let outcome = crate::uia::fg_bypass::run_with_uwp_bypass(shield_hwnd, || {
+        for _ in 0..amount.max(1) {
+            let result = if horizontal {
+                scroll.Scroll(vertical, ScrollAmount_NoAmount)
+            } else {
+                scroll.Scroll(ScrollAmount_NoAmount, vertical)
+            };
+            result.map_err(|e| anyhow::anyhow!("UIA scroll failed: {e}"))?;
+        }
+        // Keep the shield up while the host handles the queued scroll.
+        sleep(settle);
+        Ok(())
+    });
     std::mem::forget(elem);
-    Ok(())
+    outcome
 }
 
 /// Strategy 1: `ScrollItemPattern::ScrollIntoView` on the element itself.
@@ -194,11 +206,7 @@ unsafe fn scroll_ancestors_into_view(
     host_hwnd: u64,
     elem: &IUIAutomationElement,
 ) -> Option<(i32, i32)> {
-    // COM is already initialized by `scroll_into_view_and_recenter` (this fn's
-    // only caller), so no redundant `CoInitializeEx` here.
-    let automation: IUIAutomation =
-        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-    let walker = automation.ControlViewWalker().ok()?;
+    let walker = super::nav::with_client(|client| client.walker.clone()).ok()?;
 
     // Collect every vertically-scrollable ancestor. Nested controls are common:
     // a ListItem may already be visible inside its ListBox while that entire

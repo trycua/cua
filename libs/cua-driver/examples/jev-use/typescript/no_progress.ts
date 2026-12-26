@@ -16,7 +16,9 @@ export function observedProgressScore(
 ): number | undefined {
   if (taskId.endsWith('-counter')) {
     const counter = state.counter;
-    return typeof counter === 'number' && Number.isInteger(counter) && counter >= 0 ? counter : undefined;
+    return typeof counter === 'number' && Number.isInteger(counter) && counter >= 0
+      ? counter
+      : undefined;
   }
   if (taskId.endsWith('-choose-size')) {
     return Number(state.size === 'large') + Number(state.agreed === true);
@@ -38,7 +40,8 @@ export class NoProgressGuard {
     readonly taskId: string,
     readonly limit: number = NO_PROGRESS_LIMIT
   ) {
-    if (!Number.isInteger(limit) || limit < 1) throw new Error('no-progress limit must be positive');
+    if (!Number.isInteger(limit) || limit < 1)
+      throw new Error('no-progress limit must be positive');
   }
 
   note(kind: StepKind, candidateId: string): void {
@@ -58,8 +61,7 @@ export class NoProgressGuard {
     }
 
     if (!pending) return undefined;
-    const token =
-      pending.kind === 'performed' ? `performed:${pending.candidateId}` : pending.kind;
+    const token = pending.kind === 'performed' ? `performed:${pending.candidateId}` : pending.kind;
 
     if (pending.kind !== 'reobserve' && score === undefined) {
       // Only the first attempt at a candidate not tried since the last observed

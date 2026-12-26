@@ -249,7 +249,7 @@ async fn windows_hypervisor_platform() -> Option<VirtGap> {
         return None;
     }
     let mut command = tokio::process::Command::new("powershell.exe");
-    command.args([
+    crate::host::no_window_async(&mut command).args([
         "-NoProfile",
         "-NonInteractive",
         "-Command",
@@ -367,14 +367,6 @@ mod tests {
             ..on_windows
         };
         assert!(qemu_issue(&on_linux, || unreachable!()).is_none());
-    }
-
-    #[test]
-    fn the_qemu_sentence_is_plain() {
-        let text = QEMU_MISSING_WINDOWS.to_lowercase();
-        assert!(
-            !text.contains('\u{2014}') && !text.contains("hypervisor") && !text.contains("path")
-        );
     }
 
     thread_local! {

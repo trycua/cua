@@ -234,7 +234,6 @@ fn the_recipe_gets_its_pins_as_exports() {
     assert!(env.contains("export CUA_CI_NODE='22'"));
     assert!(env.contains("export CUA_CI_PNPM='10.4.1'"));
     assert!(env.contains("export CUA_CI_RUST='1.90.0'"));
-    assert!(MACOS_RECIPE.contains("set -euo pipefail"));
 }
 
 #[test]

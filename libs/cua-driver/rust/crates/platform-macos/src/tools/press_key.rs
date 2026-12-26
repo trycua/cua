@@ -1,43 +1,21 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use core_foundation::base::CFRelease;
-use cua_driver_contract::PressKeyInput;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
-    action_record::{
-        ActionEffect, ActionEscalation, ActionEvidence, ActionExecutionRecord, ActionTransport,
-        ActualDelivery, EscalationKind, EvidenceKind, RequestedDelivery,
-    },
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-    tool_args::parse_typed_projection,
+    action_record::ActionEffect, action_record::ActionEscalation, action_record::ActionEvidence,
+    action_record::ActionExecutionRecord, action_record::ActionTransport,
+    action_record::ActualDelivery, action_record::EscalationKind, action_record::EvidenceKind,
+    action_record::RequestedDelivery, protocol::ToolResult,
 };
 use libc;
 use serde_json::Value;
-use std::sync::Arc;
 
-use crate::apps;
-use crate::ax::bindings::{
-    copy_bool_attr, copy_string_attr, focused_element_of_pid, AXUIElementRef,
-};
-use crate::focus_guard;
+use crate::ax::bindings::{copy_bool_attr, copy_string_attr, AXUIElementRef};
+use crate::ax::exact_target::addressed_or_focused;
+use crate::key_focus_guard::{menu_would_raise, stacked, KEY_FOCUS};
 use crate::window_change_detector::WindowChangeDetector;
-use cua_driver_core::security_prompt::PromptInput;
-
-use super::ToolState;
-
-pub struct PressKeyTool {
-    state: Arc<ToolState>,
-}
-
-impl PressKeyTool {
-    pub fn new(state: Arc<ToolState>) -> Self {
-        Self { state }
-    }
-}
-
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+use cua_driver_core::pacing::poll_until;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct AxKeyState {
@@ -61,23 +39,13 @@ fn map_delivery_outcome(result: anyhow::Result<bool>) -> PressKeyDeliveryOutcome
 }
 
 fn validate_post_target(pid: i32) -> anyhow::Result<()> {
-    if pid <= 0 {
-        anyhow::bail!("target pid {pid} is invalid");
-    }
     // Both SLEventPostToPid and CGEventPostToPid are void APIs. A successful
     // call proves only that the request was accepted for posting, not that the
     // target consumed it. Reject the one positive pre-post failure oracle macOS
-    // exposes: a process that no longer exists. EPERM still proves liveness.
-    let status = unsafe { libc::kill(pid, 0) };
-    if status == 0 {
-        return Ok(());
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::EPERM) {
-        Ok(())
-    } else {
-        anyhow::bail!("target pid {pid} is not available for event posting: {error}")
-    }
+    // exposes: a process that no longer exists.
+    crate::apps::process_exists(pid).map_err(|error| {
+        anyhow::anyhow!("target pid {pid} is not available for event posting: {error}")
+    })
 }
 
 fn read_ax_key_state(pid: i32, window_id: Option<u32>, element_ptr: usize) -> Option<AxKeyState> {
@@ -98,17 +66,8 @@ fn dispatch_with_ax_oracle(
     explicit_element_ptr: Option<usize>,
     dispatch: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
-    let (element_ptr, owns_element) = match explicit_element_ptr {
-        Some(ptr) => (Some(ptr), false),
-        None => unsafe {
-            match window_id {
-                Some(wid) => crate::ax::exact_target::focused_element_in_window(pid, wid),
-                None => focused_element_of_pid(pid),
-            }
-        }
-        .map(|element| (Some(element as usize), true))
-        .unwrap_or((None, false)),
-    };
+    let element = addressed_or_focused(pid, window_id, explicit_element_ptr);
+    let element_ptr = element.as_ref().map(|element| **element as usize);
     let before = element_ptr.and_then(|ptr| read_ax_key_state(pid, window_id, ptr));
     let result = dispatch();
     // Native controls normally publish their new value/selection on the next
@@ -117,16 +76,11 @@ fn dispatch_with_ax_oracle(
     // and give up after the bound.
     let changed = match (&before, element_ptr) {
         (Some(before), Some(ptr)) => poll_until(AX_ORACLE_WAIT, AX_ORACLE_POLL, || {
-            read_ax_key_state(pid, window_id, ptr)
-                .is_some_and(|after| ax_state_changed(before, &after))
-        }),
+            read_ax_key_state(pid, window_id, ptr).filter(|after| ax_state_changed(before, after))
+        })
+        .is_some(),
         _ => false,
     };
-    if owns_element {
-        if let Some(ptr) = element_ptr {
-            unsafe { CFRelease(ptr as _) };
-        }
-    }
     result?;
     Ok(changed)
 }
@@ -135,24 +89,6 @@ fn dispatch_with_ax_oracle(
 const AX_ORACLE_WAIT: std::time::Duration = std::time::Duration::from_millis(60);
 /// Interval between the oracle's reads of the element.
 const AX_ORACLE_POLL: std::time::Duration = std::time::Duration::from_millis(5);
-
-/// Read `done` every `poll` until it holds or `wait` passes; whether it held.
-fn poll_until(
-    wait: std::time::Duration,
-    poll: std::time::Duration,
-    mut done: impl FnMut() -> bool,
-) -> bool {
-    let deadline = std::time::Instant::now() + wait;
-    loop {
-        std::thread::sleep(poll.min(deadline.saturating_duration_since(std::time::Instant::now())));
-        if done() {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-    }
-}
 
 fn ax_state_changed(before: &AxKeyState, after: &AxKeyState) -> bool {
     matches!((&before.value, &after.value), (Some(before), Some(after)) if before != after)
@@ -229,8 +165,96 @@ fn action_record(
     record.build().expect("press_key record is valid")
 }
 
+/// Whether a key press must first be checked against a covered popup: a
+/// background press, addressed by element or to the window's focus (not the
+/// pixel form, whose click is gated on its own), of a key that opens a popup
+/// menu. Foreground presses are the caller's explicit choice and go through.
+fn key_may_open_background_popup(
+    foreground: bool,
+    pixel_form: bool,
+    key: &str,
+    modifiers: &[&str],
+) -> bool {
+    !foreground && !pixel_form && crate::input::keyboard::opens_popup_menu(key, modifiers)
+}
+
+/// Refusal for a key that would open the menu of a closed popup button in a
+/// window another app covers. The popup is the addressed element, or without
+/// an `element_token` the window's focused element. A web menu button draws its
+/// menu in the page, which raises nothing, so its keys are sent.
+fn popup_key_refusal(
+    pid: i32,
+    window_id: u32,
+    element_index: Option<usize>,
+    element_ptr: Option<usize>,
+    doing: &str,
+    windows: Option<&mut crate::windows::OnScreenWindows>,
+) -> Option<ToolResult> {
+    let owned = addressed_or_focused(pid, Some(window_id), element_ptr)?;
+    let element = *owned;
+    (unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXPopUpButton")
+        && !super::set_value::popup_menu_is_open(element)
+        && menu_would_raise(pid, window_id, windows)
+        && !super::set_value::is_page_drawn_dropdown(pid, window_id, element))
+    .then(|| {
+        let current = unsafe { copy_string_attr(element, "AXValue") }.unwrap_or_default();
+        let label = super::menu_raise::label(element);
+        let target = match element_index {
+            Some(_) => super::menu_raise::describe(element_index, "AXPopUpButton", &label),
+            None => format!("the focused AXPopUpButton \"{label}\""),
+        };
+        super::menu_raise::refusal(
+            pid,
+            window_id,
+            &target,
+            super::menu_raise::Menu::PopupOpen,
+            doing,
+            Some(&current),
+        )
+    })
+}
+
+#[cfg(test)]
+fn should_clear_after_gate(
+    has_snapshot: bool,
+    elapsed: std::time::Duration,
+    policy: cua_driver_core::background_retry::RetryPolicy,
+) -> bool {
+    has_snapshot && elapsed >= policy.unproven_pause.min(policy.unresponsive_pause)
+}
+
+fn should_route_background_menu_equivalent(
+    foreground: bool,
+    locked_input: bool,
+    window_id: Option<u32>,
+) -> bool {
+    !foreground && !locked_input && window_id.is_some()
+}
+
+/// A background key for a sheet the Open and Save Panel Service draws goes to
+/// that service, as on the foreground path; any other window takes it itself.
+pub(super) fn press_background_key(
+    pid: i32,
+    wid: u32,
+    key: &str,
+    modifiers: &[&str],
+) -> anyhow::Result<()> {
+    let Some(route) = crate::windows::PanelRoute::find(pid, Some(wid), true) else {
+        return crate::input::keyboard::press_key_direct(pid, key, modifiers);
+    };
+    if !crate::input::keyboard::press_key_while(route.recipient, key, modifiers, || {
+        route.holds(pid, Some(wid))
+    })? {
+        anyhow::bail!("the panel closed before the key was sent, so nothing was sent");
+    }
+    Ok(())
+}
+
 fn delivery_failed(error: anyhow::Error) -> ToolResult {
     if let Some(refusal) = crate::security_prompt::tool_result(&error) {
+        return refusal;
+    }
+    if let Some(refusal) = crate::input::skylight::foreground_target_tool_result(&error) {
         return refusal;
     }
     if let Some(refusal) = super::key_focus_unconfirmed_error(&error) {
@@ -243,77 +267,77 @@ fn delivery_failed(error: anyhow::Error) -> ToolResult {
     }))
 }
 
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
-        name: "press_key".into(),
-        description: "Press and release one key. `delivery_mode` as in click/type_text.\n\
-            - `background` (default): posts to the pid without raising the window; with `element_token` it focuses that element first.\n\
-            - `foreground`: fronts the exact window (needs `window_id`), sends a real HID key transition (Chromium content, inline editors, menu equivalents), then restores the prior app.\n\
-            \n\
-            An element target whose focus cannot be confirmed is refused with `target_focus_unconfirmed`, effect \"refused\", and no key dispatched.\n\
-            Confirmed only when a native AX value/selection read-back changes; otherwise `effect:\"unverifiable\"` (not a delivery failure). Keys: return, tab, escape, up/down/left/right, space, delete, home, end, pageup, pagedown, f1-f12, any letter or digit.".into(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "required": ["key"],
-            "properties": {
-                "session": cua_driver_core::tool_schema::session_schema(),
-                "pid": { "type": "integer", "description": "Target process ID." },
-                "key": { "type": "string", "description": "Key name." },
-                "modifiers": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "cmd, shift, option/alt, ctrl, fn."
-                },
-                "window_id": { "type": "integer", "description": "Target window; required for foreground. Does not raise by itself." },
-                "element_token": cua_driver_core::tool_schema::element_token_schema(),
-                "x": { "type": "number", "description": "Screenshot-pixel X: pixel-click to focus, then send the key. With y, no element_token." },
-                "y": { "type": "number", "description": "Screenshot-pixel Y (see x)." },
-                "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window", "description": "\"desktop\" with no pid/window_id sends to the frontmost app." },
-                "delivery_mode": cua_driver_core::tool_schema::delivery_mode_schema_with("Default \"background\": no fronting or focus steal. \"foreground\": briefly front the window, act, restore the prior app; last resort when background did not land."),
-                "locked_input": super::locked_input_schema()
-            },
-            "additionalProperties": false
-        }),
-        read_only: false,
-        destructive: true,
-        idempotent: false,
-        open_world: true,
-    })
+fn is_paste_combo(modifiers: &[String], key: &str) -> bool {
+    key.eq_ignore_ascii_case("v")
+        && modifiers.iter().any(|m| {
+            matches!(
+                m.to_ascii_lowercase().as_str(),
+                "cmd" | "command" | "meta" | "super"
+            )
+        })
 }
 
-#[async_trait]
-impl Tool for PressKeyTool {
-    fn def(&self) -> &ToolDef {
-        def()
+fn screen_sharing_modifier_delivery_error(
+    is_screen_sharing: bool,
+    has_modifiers: bool,
+    foreground: bool,
+    window_id: Option<u32>,
+) -> Option<ToolResult> {
+    if !is_screen_sharing || !has_modifiers || (foreground && window_id.is_some()) {
+        return None;
     }
+    Some(
+        ToolResult::error(
+            "Screen Sharing modifier hotkeys require delivery_mode:\"foreground\" and window_id \
+             so Cua Driver can deliver physical modifier transitions safely.",
+        )
+        .with_structured(serde_json::json!({
+            "code": "SCREEN_SHARING_REQUIRES_FOREGROUND_HID",
+            "effect": "refused",
+            "escalation": {
+                "recommended": "foreground",
+                "reason": "Screen Sharing does not forward modifier state from background \
+                           PID-routed base-key events.",
+                "requires": ["window_id"]
+            }
+        })),
+    )
+}
 
-    async fn invoke(&self, args: Value) -> ToolResult {
-        use cua_driver_core::tool_args::ArgsExt;
-        if args.opt_str("scope").as_deref() == Some("desktop")
-            && args.get("pid").is_none()
-            && args.get("window_id").is_none()
-        {
-            let input = match parse_typed_projection::<PressKeyInput>("press_key", &args) {
-                Ok(input) => input,
-                Err(result) => return result,
-            };
-            let key = input.key;
-            let modifiers = input.modifiers.unwrap_or_default();
+impl super::backend::Native {
+    pub(super) async fn deliver_press_key(
+        &self,
+        input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Key>,
+    ) -> ToolResult {
+        let cua_driver_core::os_backend::Input {
+            call,
+            action,
+            desktop,
+            pid,
+            window_id,
+            element: resolved,
+            point,
+        } = input;
+        let cua_driver_core::os_backend::Key {
+            key,
+            modifiers,
+            locked: locked_input,
+        } = action;
+        if desktop {
             let key_for_input = key.clone();
-            super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &args).await;
-            let prompt = PromptInput::from_args(&args);
-            let result = tokio::task::spawn_blocking(move || {
+            super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &call).await;
+            let prompt = call.prompt;
+            let result = spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::keyboard::press_key_global(prompt, &key_for_input, &modifier_refs)
             })
             .await;
+            crate::apps::invalidate_frontmost_pid_cache();
             return match result {
-                Ok(Ok(())) => ToolResult::text(format!("Pressed '{key}' on the desktop."))
-                    .with_structured(serde_json::json!({
-                        "scope": "desktop",
-                        "path": "hid",
-                        "effect": "unverifiable"
-                    })),
+                Ok(Ok(())) => cua_driver_core::os_backend::desktop_input_result(
+                    format!("Pressed '{key}' on the desktop."),
+                    "hid",
+                ),
                 Ok(Err(error)) => {
                     crate::security_prompt::tool_result(&error).unwrap_or_else(|| {
                         ToolResult::error(format!("desktop press_key failed: {error}"))
@@ -322,21 +346,11 @@ impl Tool for PressKeyTool {
                 Err(error) => ToolResult::error(format!("desktop press_key task failed: {error}")),
             };
         }
-        let pid = match super::target_pid(&self.state, &args) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let key_raw = match args.require_str("key") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let mut modifiers: Vec<String> = args.str_array("modifiers");
-        let window_id_arg = args.opt_u64("window_id");
-        let resolved = match self.state.snapshots.resolve(pid, &args) {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
-        let (element_index, window_id, pre_focus_guard) = resolved.into_parts(window_id_arg);
+        let pid = pid as i32;
+        let delivery_mode = call.delivery;
+        let mut modifiers = modifiers;
+        let key_raw = key;
+        let (element_index, window_id, pre_focus_guard) = resolved.into_parts(window_id);
         let window_id = match super::native_window_id(window_id) {
             Ok(window_id) => window_id,
             Err(error) => return error,
@@ -358,22 +372,115 @@ impl Tool for PressKeyTool {
         let display_key = key_raw.clone();
         // delivery_mode gates the raise: background (default) never fronts the
         // window (auth-envelope post, even with window_id); foreground is the
-        // explicit NSMenu-activation rung. Matches click/type_text/hotkey.
-        let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
+        // explicit NSMenu-activation rung. Matches click/type_text.
+
         let fg = delivery_mode.is_foreground();
 
         // Argument-shape errors are reported before any gating or retained
         // lookups: a malformed call must fail the same way regardless of
         // background-target state.
-        let px = args.get("x").and_then(|v| v.as_f64());
-        let py = args.get("y").and_then(|v| v.as_f64());
-        if px.is_some() && py.is_some() && element_index.is_some() {
-            return ToolResult::error(
-                "Pass either element_token (ax) or x,y (px) to press_key, not both.",
-            );
+        if !modifiers.is_empty() && !(fg && window_id.is_some()) {
+            if let Some(error) = screen_sharing_modifier_delivery_error(
+                crate::input::keyboard::is_screen_sharing_pid(pid),
+                true,
+                fg,
+                window_id,
+            ) {
+                return error;
+            }
+        }
+        let pre_focus_ptr: Option<usize> = pre_focus_guard.as_ref().map(|g| g.as_ptr());
+        let mut action_snapshot = crate::windows::ActionWindowSnapshot::default();
+
+        // An arrow, Space or Return on a closed popup button opens its menu,
+        // and in a window another app covers that raises the window above the
+        // user's. Refuse before anything is sent; set_value chooses the item
+        // by typing instead.
+        if let Some(wid) = window_id {
+            let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+            if key_may_open_background_popup(fg, point.is_some(), &key, &modifier_refs) {
+                let target = pre_focus_guard.clone();
+                let doing = format!("pressing \"{display_key}\"");
+                let mut windows = std::mem::take(action_snapshot.on_screen_mut());
+                let outcome = spawn_blocking(move || {
+                    let refusal = popup_key_refusal(
+                        pid,
+                        wid,
+                        element_index,
+                        target.as_ref().map(|guard| guard.as_ptr()),
+                        &doing,
+                        Some(&mut windows),
+                    );
+                    (refusal, windows)
+                })
+                .await
+                .ok();
+                if let Some((refusal, windows)) = outcome {
+                    if let Some(refusal) = refusal {
+                        return refusal;
+                    }
+                    *action_snapshot.on_screen_mut() = windows;
+                }
+            }
         }
 
-        let pre_focus_ptr: Option<usize> = pre_focus_guard.as_ref().map(|g| g.as_ptr());
+        // ── Menu key equivalents in a background app (#7892) ──
+        // Background key events never reach a native app's menu key
+        // equivalents (cmd+a Select All in TextEdit). Such a
+        // combo runs its menu item through accessibility, or is refused when
+        // macOS keeps the item disabled. The route takes its own lease, so it
+        // runs before the gate below.
+        let mut key_scope: Option<crate::input::skylight::WindowKeyScope> = None;
+        if should_route_background_menu_equivalent(fg, locked_input, window_id) {
+            if let Some(wid) = window_id {
+                if super::menu_equivalent::Combo::parse(&modifiers, &key).is_some() {
+                    // Menu-equivalent lookup walks AX menus and may acquire a
+                    // key scope or run focus_by_pixel; discard any earlier
+                    // snapshot before entering it.
+                    action_snapshot.invalidate_after_mutation();
+                }
+                let chord_display = super::menu_equivalent::format_chord_display(&modifiers, &key);
+                match super::menu_equivalent::try_run_background_menu_equivalent(
+                    super::menu_equivalent::BackgroundMenuTarget {
+                        state: &self.state,
+                        call: &call,
+                        pid,
+                        window_id: wid,
+                        modifiers: &modifiers,
+                        key: &key,
+                        key_display: chord_display,
+                        point,
+                        element_guard: pre_focus_guard.clone(),
+                        element_index,
+                    },
+                    move |ptr| {
+                        crate::input::ax_actions::with_confirmed_key_focus(
+                            Some(ptr),
+                            crate::input::ax_actions::focus_element,
+                            |target| {
+                                crate::input::ax_actions::element_has_keyboard_focus(pid, target)
+                            },
+                            || Ok(()),
+                        )
+                        .map_err(delivery_failed)
+                    },
+                )
+                .await
+                {
+                    super::menu_equivalent::BackgroundMenuDispatch::Handled(result) => {
+                        crate::apps::invalidate_frontmost_pid_cache();
+                        return result;
+                    }
+                    super::menu_equivalent::BackgroundMenuDispatch::FallThrough(scope) => {
+                        if scope.is_some() {
+                            action_snapshot.invalidate_after_mutation();
+                            crate::apps::invalidate_frontmost_pid_cache();
+                        }
+                        key_scope = scope;
+                    }
+                }
+            }
+        }
 
         // ── Exact-target background gate (macOS background input v1) ──
         // A window-addressed background key is process-scoped transport: it
@@ -382,93 +489,154 @@ impl Tool for PressKeyTool {
         // destination, proven element ancestry) BEFORE anything is sent —
         // including the px focus click. delivery_mode:"foreground" stays the
         // caller's explicit last resort and is not gated here.
-        let locked_input = args.get("locked_input").and_then(Value::as_bool) == Some(true);
-        let (_mutation_lease, under_lock) = if !fg {
+        if !fg && point.is_none() && element_index.is_none() && is_paste_combo(&modifiers, &key) {
+            action_snapshot.on_screen_mut().clear();
             if let Some(wid) = window_id {
-                match super::gate_background_keys(
+                let chrome = spawn_blocking(move || {
+                    super::type_text::is_browser_pid(pid)
+                        && super::type_text::window_focus_is_browser_chrome_field(pid, wid)
+                })
+                .await
+                .unwrap_or(false);
+                if chrome {
+                    return ToolResult::error(
+                        "press_key: the browser's focused field is its own address/search bar, \
+                         not a page field, so the paste was not sent. Focus the page field \
+                         first (type_text with x,y, or a snapshot element_token), or use \
+                         browser_cdp with Input.insertText for page text.",
+                    )
+                    .with_structured(serde_json::json!({
+                        "code": "paste_target_is_browser_chrome",
+                        "delivered": false
+                    }));
+                }
+            }
+        }
+
+        let under_lock = match window_id.filter(|_| !fg) {
+            Some(wid) => {
+                let action = super::window_keyboard_action(
+                    cua_driver_core::background_input::BackgroundAction::GenericKey,
+                );
+                let initial_window = action_snapshot.cached_window_description(wid).cloned();
+                let outcome = match super::gate_background_keys_with_window(
                     pid,
                     wid,
                     pre_focus_ptr,
-                    super::window_keyboard_action(
-                        cua_driver_core::background_input::BackgroundAction::GenericKey,
-                    ),
+                    action,
                     locked_input,
+                    initial_window,
                 )
                 .await
                 {
-                    Ok((lease, under_lock)) => (Some(lease), under_lock),
-                    Err(refusal_result) => return refusal_result,
+                    Ok(outcome) => outcome,
+                    Err(refusal) => return refusal,
+                };
+                if outcome.retried {
+                    action_snapshot.invalidate_after_mutation();
                 }
-            } else {
-                (None, false)
+                if let Some(window) = outcome.window {
+                    action_snapshot.seed_window_description(window);
+                }
+                action_snapshot.seed_focused_window(outcome.focused_window, outcome.gate_epoch);
+                outcome.under_lock
             }
-        } else {
-            (None, false)
+            None => false,
         };
 
         // The addressed window must be the app's confirmed key window before
         // any key (or focus click) goes out; otherwise refuse (window_not_key).
         // Under a lock it cannot be confirmed, and the caller accepted that.
-        let _key_scope = match super::acquire_key_scope(pid, window_id, fg || under_lock).await {
-            Ok(scope) => scope,
-            Err(refusal) => return refusal,
+        let _key_scope = match key_scope {
+            Some(scope) => Some(scope),
+            None => {
+                let known_focused = action_snapshot.cached_focused_window();
+                match super::acquire_key_scope_with_focused(
+                    pid,
+                    window_id,
+                    fg || under_lock,
+                    known_focused,
+                )
+                .await
+                {
+                    Ok(scope) => scope,
+                    Err(refusal) => return refusal,
+                }
+            }
         };
+        if action_snapshot.on_screen().as_deref().is_some()
+            && _key_scope.as_ref().is_some_and(|scope| {
+                scope.posted_records()
+                    || crate::input::pointer_toolkit::detect(pid)
+                        == Some(crate::input::pointer_toolkit::PointerReadingToolkit::GdkQuartz)
+            })
+        {
+            action_snapshot.on_screen_mut().clear();
+        }
 
-        if let (true, Some(wid), Some(_), Some(_)) = (under_lock, window_id, px, py) {
+        if let (true, Some(wid), Some(_)) = (under_lock, window_id, point) {
             return super::locked_pixel_refusal(pid, wid);
         }
 
         // px form: pixel-click to focus, then the key goes to the focused element.
         // Reuses click's translation + delivery_mode; after it, deliver via the
         // plain background path (the focus-click already handled fronting if fg).
-        let px_focus = {
-            if let (Some(cx), Some(cy)) = (px, py) {
-                let from_zoom = args
-                    .get("from_zoom")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if let Err(e) = super::focus_by_pixel(
-                    &self.state,
-                    pid,
-                    window_id,
-                    cx,
-                    cy,
-                    fg,
-                    args.opt_str("session"),
-                    args.opt_str("_session_id"),
-                    from_zoom,
-                    _mutation_lease.as_ref(),
-                )
+        let px_focus = point.is_some();
+        if let Some(point) = point {
+            action_snapshot.invalidate_after_mutation();
+            if let Err(e) = super::focus_by_pixel(
+                &self.state,
+                cua_driver_core::os_backend::FocusClick {
+                    pid: pid as u32,
+                    window_id: window_id.map(u64::from),
+                    point,
+                    parent: &call,
+                    native: false,
+                },
+                fg,
+                None,
+            )
+            .await
+            {
+                return e;
+            }
+        }
+
+        // Validate window existence and ownership before moving the cursor,
+        // snapshotting windows, or entering foreground HID activation so a
+        // closed window fails fast instead of waiting on focus settle.
+        if fg && !px_focus {
+            action_snapshot.on_screen_mut().clear();
+            if let Some(wid) = window_id {
+                match spawn_blocking(move || {
+                    crate::input::skylight::check_window_owner(pid as libc::pid_t, wid)
+                })
                 .await
                 {
-                    return e;
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => return error.to_tool_result(),
+                    Err(error) => {
+                        return delivery_failed(anyhow::anyhow!(
+                            "window ownership check task failed: {error}"
+                        ));
+                    }
                 }
-                true
-            } else {
-                false
             }
-        };
+        }
 
         // The px form's focus click already moved the cursor. Otherwise place
         // a named session's cursor on the element, or its remembered position,
         // or the window centre, so a keyboard-first session stays visible.
         if !px_focus {
-            let element_center = match pre_focus_guard.clone() {
-                Some(guard) => tokio::task::spawn_blocking(move || unsafe {
-                    crate::ax::bindings::element_screen_center(
-                        guard.as_ptr() as crate::ax::bindings::AXUIElementRef
-                    )
-                })
-                .await
-                .ok()
-                .flatten(),
-                None => None,
-            };
-            super::cursor_tools::position_keyboard_cursor(
+            let known_bounds = window_id
+                .and_then(|wid| action_snapshot.cached_window_description(wid))
+                .map(|w| w.bounds.clone());
+            super::cursor_tools::position_keyboard_cursor_with_bounds(
                 &self.state,
-                &args,
+                &call,
                 window_id,
-                element_center,
+                pre_focus_guard.as_ref(),
+                known_bounds,
             )
             .await;
         }
@@ -476,21 +644,25 @@ impl Tool for PressKeyTool {
         // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
         // Single-key presses can fire autocomplete (Return on a search
         // box opens a results popover) or trigger menu shortcuts that
-        // open windows. Wrapping mirrors the hotkey path.
+        // open windows.
         //
         // The AX focus_element() pre-write also runs inside the closure
         // so any reflex activations it triggers are caught by both the
         // wildcard snapshot suppressor and the targeted FocusGuard lease.
-        let prior_front = apps::frontmost_pid();
-        let snapshot = WindowChangeDetector::snapshot(prior_front);
-        let prompt = PromptInput::from_args(&args);
+        let prior_front = action_snapshot.prior_front();
+        let snapshot = WindowChangeDetector::snapshot_with_windows(
+            prior_front,
+            action_snapshot.on_screen_mut(),
+        );
+        let prompt = call.prompt;
 
-        let result = focus_guard::with_focus_suppressed(
-            Some(pid),
+        let result = KEY_FOCUS.suppressed(
+            (!fg).then_some(pid),
             prior_front,
             "press_key.CGEvent",
+            action_snapshot.on_screen().as_deref().map(stacked),
             || async move {
-                tokio::task::spawn_blocking(move || {
+                spawn_blocking(move || {
                     let pre_focus_ptr = pre_focus_guard.as_ref().map(|guard| guard.as_ptr());
                     let m: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                     // Foreground rung: keep the exact target frontmost through a genuine
@@ -500,13 +672,35 @@ impl Tool for PressKeyTool {
                     // is accepted by both. Skipped when px-focus already handled the
                     // target-specific foreground transition.
                     if fg && !px_focus {
+                        cua_driver_core::desktop_state::desktop().note_activation();
                         let wid = window_id.ok_or_else(|| {
                             anyhow::anyhow!(
                                 "delivery_mode=foreground requires window_id for press_key"
                             )
                         })?;
+                        // A sheet the Open and Save Panel Service draws takes its
+                        // keys in that process; the HID queue only reaches the
+                        // app that owns the frame.
+                        if let Some(route) =
+                            crate::windows::PanelRoute::find(pid, Some(wid), true)
+                        {
+                            return dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
+                                if crate::input::keyboard::press_key_while(
+                                    route.recipient,
+                                    &key,
+                                    &m,
+                                    || route.holds(pid, Some(wid)),
+                                )? {
+                                    Ok(())
+                                } else {
+                                    anyhow::bail!(
+                                        "the panel closed before the key was sent, so nothing was sent"
+                                    )
+                                }
+                            });
+                        }
                         return dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
-                            crate::input::skylight::with_foreground_hid_activation(
+                            crate::input::skylight::with_foreground_hid_activation_verified_owner(
                                 pid as libc::pid_t,
                                 wid,
                                 || {
@@ -547,7 +741,12 @@ impl Tool for PressKeyTool {
                             |target| {
                                 crate::input::ax_actions::element_has_keyboard_focus(pid, target)
                             },
-                            || crate::input::keyboard::press_key(pid, &key, &m),
+                            || match window_id {
+                                Some(wid) if !fg && !locked_input => {
+                                    press_background_key(pid, wid, &key, &m)
+                                }
+                                _ => crate::input::keyboard::press_key(pid, &key, &m),
+                            },
                         )
                     })
                 })
@@ -556,7 +755,9 @@ impl Tool for PressKeyTool {
         )
         .await;
 
-        let changes = super::finish_window_observation(snapshot).await;
+        crate::apps::invalidate_frontmost_pid_cache();
+        let changes = snapshot.detect_async().await;
+        crate::apps::invalidate_frontmost_pid_cache();
 
         let delivery_outcome = match result {
             Ok(result) => map_delivery_outcome(result),
@@ -577,13 +778,10 @@ impl Tool for PressKeyTool {
                 let chromium_embedder = !fg
                     && !confirmed
                     && !under_lock
-                    && tokio::task::spawn_blocking(move || {
-                        super::type_text::is_chromium_embedder(pid)
-                    })
-                    .await
-                    .unwrap_or(false);
+                    && spawn_blocking(move || super::type_text::is_chromium_embedder(pid))
+                        .await
+                        .unwrap_or(false);
                 let mut structured = delivered_structured(confirmed, fg, chromium_embedder);
-                changes.add_window_identity(&mut structured);
                 let note = if under_lock {
                     structured["locked_input"] = true.into();
                     super::UNDER_LOCK_NOTE.to_owned()
@@ -592,16 +790,12 @@ impl Tool for PressKeyTool {
                 } else {
                     String::new()
                 };
-                ToolResult::text(format!(
-                    "✅ Pressed {display_key} on pid {pid}{label}.{note}{}",
-                    changes.result_suffix()
-                ))
-                .with_structured(structured)
-                .with_action_record(action_record(
-                    confirmed,
-                    fg,
-                    chromium_embedder,
-                ))
+                changes
+                    .result(
+                        format!("✅ Pressed {display_key} on pid {pid}{label}.{note}"),
+                        structured,
+                    )
+                    .with_action_record(action_record(confirmed, fg, chromium_embedder))
             }
             PressKeyDeliveryOutcome::Failed(error) => delivery_failed(error),
         }
@@ -613,32 +807,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_oracle_returns_on_the_first_changed_read() {
-        let mut reads = 0;
-        assert!(poll_until(
-            std::time::Duration::from_secs(5),
-            AX_ORACLE_POLL,
-            || {
-                reads += 1;
-                reads == 2
-            }
-        ));
-        assert_eq!(reads, 2, "no read after the change");
+    fn paste_combo_detection() {
+        let m = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(is_paste_combo(&m(&["cmd"]), "v"));
+        assert!(is_paste_combo(&m(&["Command", "shift"]), "V"));
+        assert!(!is_paste_combo(&m(&["ctrl"]), "v"));
+        assert!(!is_paste_combo(&m(&["cmd"]), "c"));
     }
 
     #[test]
-    fn the_oracle_gives_up_at_its_bound() {
-        let started = std::time::Instant::now();
-        assert!(!poll_until(AX_ORACLE_WAIT, AX_ORACLE_POLL, || false));
-        assert!(started.elapsed() >= AX_ORACLE_WAIT);
-    }
-
-    #[test]
-    fn locked_input_is_an_advertised_boolean() {
-        assert_eq!(
-            def().input_schema["properties"]["locked_input"]["type"],
-            "boolean"
-        );
+    fn screen_sharing_modifier_hotkeys_fail_closed_without_foreground_window() {
+        for (foreground, window_id) in [(false, None), (false, Some(7)), (true, None)] {
+            let result = screen_sharing_modifier_delivery_error(true, true, foreground, window_id)
+                .expect("unsafe Screen Sharing modifier route must be refused");
+            assert_eq!(result.is_error, Some(true));
+            let structured = result.structured_content.unwrap();
+            assert_eq!(structured["code"], "SCREEN_SHARING_REQUIRES_FOREGROUND_HID");
+            assert_eq!(structured["effect"], "refused");
+            assert_eq!(structured["escalation"]["recommended"], "foreground");
+            assert_eq!(structured["escalation"]["requires"][0], "window_id");
+        }
+        assert!(screen_sharing_modifier_delivery_error(true, true, true, Some(7)).is_none());
+        assert!(screen_sharing_modifier_delivery_error(true, false, false, None).is_none());
+        assert!(screen_sharing_modifier_delivery_error(false, true, false, None).is_none());
     }
 
     #[test]
@@ -852,5 +1043,170 @@ mod tests {
             failure.structured_content.unwrap()["code"],
             "delivery_failed"
         );
+    }
+
+    #[test]
+    fn keys_that_open_a_popup_menu_are_checked_only_in_the_background() {
+        for key in ["down", "up", "space", " ", "return", "enter", "ArrowDown"] {
+            assert!(
+                super::key_may_open_background_popup(false, false, key, &[]),
+                "{key}"
+            );
+            // Foreground stays the caller's explicit choice.
+            assert!(
+                !super::key_may_open_background_popup(true, false, key, &[]),
+                "{key}"
+            );
+            // The pixel form's focus click is gated on its own.
+            assert!(
+                !super::key_may_open_background_popup(false, true, key, &[]),
+                "{key}"
+            );
+        }
+        // Letters type-select an item without opening the menu.
+        for key in ["o", "f", "1", "tab", "escape", "left"] {
+            assert!(
+                !super::key_may_open_background_popup(false, false, key, &[]),
+                "{key}"
+            );
+        }
+        assert!(!super::key_may_open_background_popup(
+            false,
+            false,
+            "down",
+            &["cmd"]
+        ));
+    }
+
+    #[test]
+    fn background_menu_equivalent_gate_requires_background_unlocked_window_target() {
+        assert!(should_route_background_menu_equivalent(
+            false,
+            false,
+            Some(42)
+        ));
+        assert!(!should_route_background_menu_equivalent(
+            true,
+            false,
+            Some(42)
+        ));
+        assert!(!should_route_background_menu_equivalent(
+            false,
+            true,
+            Some(42)
+        ));
+        assert!(!should_route_background_menu_equivalent(false, false, None));
+    }
+
+    #[test]
+    fn foreground_hid_press_key_fails_fast_with_window_not_found_on_dead_window() {
+        let start = std::time::Instant::now();
+        let err = crate::input::skylight::with_foreground_hid_activation(
+            std::process::id() as libc::pid_t,
+            0,
+            || panic!("must not dispatch a key to a closed window"),
+        )
+        .unwrap_err();
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "dead window must fail fast without waiting for focus settle"
+        );
+        let failure = delivery_failed(err);
+        assert_eq!(failure.is_error, Some(true));
+        let structured = failure.structured_content.unwrap();
+        assert_eq!(structured["code"], "window_not_found");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["dispatched"], false);
+        assert_eq!(structured["window_id"], 0);
+        assert_eq!(
+            structured["message"],
+            "window_id 0 is closed, stale, or unknown"
+        );
+
+        let mismatch = delivery_failed(
+            crate::input::skylight::check_window_owner_from(
+                42,
+                122,
+                crate::windows::WindowOwner::ForeignPid {
+                    owner_pid: 99,
+                    owner_app_name: "Browser".into(),
+                },
+            )
+            .unwrap_err()
+            .into(),
+        );
+        let mismatch_structured = mismatch.structured_content.unwrap();
+        assert_eq!(mismatch_structured["code"], "window_pid_mismatch");
+        assert_eq!(mismatch_structured["owner_pid"], 99);
+        assert_eq!(mismatch_structured["window_id"], 122);
+    }
+
+    #[test]
+    fn pre_key_snapshot_gate_clear_and_popup_reuse() {
+        use cua_driver_core::background_retry::RetryPolicy;
+        use std::time::Duration;
+
+        let policy = RetryPolicy {
+            unproven_regathers: 3,
+            unproven_pause: Duration::from_millis(100),
+            unresponsive_budget: Duration::from_millis(5_000),
+            unresponsive_pause: Duration::from_millis(250),
+        };
+        assert!(!should_clear_after_gate(
+            false,
+            Duration::from_millis(500),
+            policy
+        ));
+        assert!(!should_clear_after_gate(
+            true,
+            Duration::from_millis(99),
+            policy
+        ));
+        assert!(should_clear_after_gate(
+            true,
+            Duration::from_millis(100),
+            policy
+        ));
+        assert!(should_clear_after_gate(
+            true,
+            Duration::from_millis(250),
+            policy
+        ));
+
+        let make_desc = |window_id, pid| crate::windows::WindowDescription {
+            window_id,
+            pid,
+            app_name: "App".into(),
+            title: "Win".into(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        let mut cache = crate::windows::OnScreenWindows::default();
+        let mut captures = 0usize;
+        let first = cache.get_or_capture_with(|| {
+            captures += 1;
+            vec![make_desc(1, 10), make_desc(2, 42)]
+        });
+        assert!(stacked(first).covered(42, 2));
+        let reused = cache.as_deref().expect("cached");
+        assert!(!stacked(reused).raised(42, 10));
+        assert_eq!(captures, 1);
+
+        // Clearing across a mutating boundary or gate retry forces a fresh read.
+        cache.clear();
+        assert!(cache.as_deref().is_none());
+        let refreshed = cache.get_or_capture_with(|| {
+            captures += 1;
+            vec![make_desc(2, 42), make_desc(1, 10)]
+        });
+        assert!(stacked(refreshed).raised(42, 10));
+        assert_eq!(captures, 2);
     }
 }

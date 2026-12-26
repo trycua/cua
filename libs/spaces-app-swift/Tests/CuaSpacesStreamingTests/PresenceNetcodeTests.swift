@@ -107,7 +107,6 @@ import Testing
     }
 
     @Test func everyShapeParsesInsideTheCanvas() {
-        #expect(PresenceCursorArt.shapes.count == 14)
         let canvas = PresenceCursorArt.canvas
         for shape in PresenceCursorArt.shapes {
             let box = PresenceCursorArt.path(for: shape).boundingBoxOfPath

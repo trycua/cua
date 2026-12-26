@@ -43,12 +43,6 @@ struct SettingsCommandTests {
         #expect(calls == [.settings])
     }
 
-    /// The page's Settings routes: `/settings` is Account, then one per tab.
-    @Test func theSettingsRoutes() {
-        #expect(MainUIRoute.settings.webPath == "/settings")
-        #expect(MainUIRouter.route(forNav: "nav.settings") == .settings)
-    }
-
     func bridge() -> (WebUIWindowController, WebUIBridge) {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cua-webui-\(UUID().uuidString)")
         let model = AppModel(backend: FixtureSpacesBackend(), keyvault: KeyvaultModel(client: nil),

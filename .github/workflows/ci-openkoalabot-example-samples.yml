@@ -98,6 +98,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
+      - uses: ./.github/actions/wasm-bindgen
       - name: Build the cua SDK (native and wasm) and @trycua/cua
         run: |
           (cd libs/cua && cargo build --locked --release -p cua-sdk-native)
@@ -106,7 +107,6 @@ jobs:
           node ../scripts/stage-uniffi-library.mjs --only=node
           npm run build
           command -v wasm-pack >/dev/null || curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 20 https://rustwasm.github.io/wasm-pack/installer/init.sh | sh -s -- -f
-          command -v wasm-bindgen >/dev/null || cargo install --locked wasm-bindgen-cli --version 0.2.126
           npm run build:browser
       - name: Test the sample
         working-directory: examples/openkoalabot-example-ts
@@ -141,6 +141,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BEFORE: ${{ github.event.before }}
           SHA: ${{ github.sha }}
+          FORCED: ${{ github.event.forced }}
         run: |
           set -euo pipefail
           # Fails when the dependency map no longer matches the Swift manifests.
@@ -150,10 +151,11 @@ jobs:
             # Both names of a renamed file: moving a dependency out of a mapped
             # directory is still a change to the dependency.
             files=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')
-          elif [[ "$EVENT" == push && "$BEFORE" =~ [1-9a-f] ]]; then
-            # Same for the commits a push to main brought in. A new branch (all-zero
-            # BEFORE) or a failed listing leaves `files` empty, which runs the full build.
-            files=$(gh api --paginate "repos/$REPO/compare/$BEFORE...$SHA?per_page=100" --jq '.files[] | .filename, (.previous_filename // empty)' || true)
+          elif [[ "$EVENT" == push && "$FORCED" == false && "$BEFORE" =~ [1-9a-f] ]]; then
+            # The compare API lists up to 300 files on the first page only.
+            # An uncertain range or failed request leaves the list empty for a full build.
+            files=$(gh api "repos/$REPO/compare/$BEFORE...$SHA?per_page=1" \
+              --jq 'select(.status == "ahead" and (.files | length) < 300) | .files[] | .filename, (.previous_filename // empty)') || files=""
           fi
           python3 .github/scripts/ci_swift_samples_scope.py scope openkoalabot <<< "$files" | tee -a "$GITHUB_STEP_SUMMARY"
 

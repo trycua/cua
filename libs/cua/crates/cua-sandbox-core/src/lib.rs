@@ -20,6 +20,8 @@ pub mod external;
 pub mod http;
 pub mod mcp;
 pub mod placement;
+/// Outcome of deleting a local instance only when a create attempt owns it.
+pub use cua_vmm::DeleteOwned;
 /// A new shape for a sandbox ([`Sandboxes::resize`]).
 pub use cua_vmm::Resize;
 /// Clean-up a dropped (cancelled) create hands off ([`cleanup::settle`]).
@@ -72,7 +74,7 @@ pub use refs::{Location, SandboxRef};
 pub use runtime::{
     GuestDisplay, GuestOutput, GuestScreenshot, ImageInfo, InstanceStatus, LocalEndpoints,
     LocalInstance, LocalProbe, LocalRuntime, LocalStartSpec, LocalSummary, Reclaimed, RuntimeError,
-    RuntimeResult, Shortfall, WarmHeld,
+    RuntimeResult, Shortfall, WarmHeld, files_word, parse_files,
 };
 pub use sandbox::{
     BuildFile, BuildSpec, CHECKPOINT_DIR, CheckpointRecord, ConnectOptionsOverride, CreateOptions,

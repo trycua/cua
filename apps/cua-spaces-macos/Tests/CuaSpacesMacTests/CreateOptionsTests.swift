@@ -4,6 +4,7 @@
 @testable import CuaSpacesMacKit
 import CuaSDK
 import CuaSpacesFFI
+import CuaSpacesStreaming
 import Foundation
 import Testing
 
@@ -209,5 +210,202 @@ struct CreateOptionsTests {
         """
         #expect(LiveSpacesBackend.runningMacosVms(lumeVms: Data(vms.utf8)) == 2)
         #expect(LiveSpacesBackend.runningMacosVms(lumeVms: Data("nope".utf8)) == nil)
+    }
+
+    @Test func newSpaceEnvIncludesDirectHostsAndSurfacesLookupFailures() async throws {
+        let backend = liveMac()
+        let directHost = AppSpaceHost(id: "example-linux-host", name: "example-linux-host", via: "direct",
+                                      online: true, os: "linux", limits: [], load: nil)
+        backend.fixtureHosts = [directHost]
+        let (bridge, model) = bridge(backend)
+
+        // Direct host is returned in newSpaceEnv and createOptions without any Cua sign-in.
+        #expect(model.identity == nil)
+        let okOptions = try json(try await bridge.handle("spaces.createOptions", [:]))
+        #expect(okOptions["hostsError"] == nil)
+        #expect(model.hostsError == nil)
+        let okEnv = try decodedEnv(okOptions)
+        #expect(okEnv.hosts == [directHost])
+
+        // A host lookup error is surfaced on both AppModel and createOptions instead of returning [] silently.
+        backend.fixtureHostsError = FixtureError(message: "direct-host registry unreadable")
+        let errOptions = try json(try await bridge.handle("spaces.createOptions", [:]))
+        let errText = try #require(errOptions["hostsError"] as? String)
+        #expect(errText.contains("direct-host registry unreadable"))
+        #expect(model.hostsError == errText)
+        // Previously loaded hosts are kept on transient failure instead of silently vanishing.
+        #expect(try decodedEnv(errOptions).hosts == [directHost])
+
+        // A timeout is also surfaced with a clear message.
+        backend.fixtureHostsError = TimeoutError.timedOut
+        _ = await model.newSpaceEnv()
+        #expect(model.hostsError?.contains("\(Int(LiveSpacesBackend.probeSeconds)) s") == true)
+
+        // A subsequent successful read clears hostsError.
+        backend.fixtureHostsError = nil
+        let recovered = try json(try await bridge.handle("spaces.createOptions", [:]))
+        #expect(recovered["hostsError"] == nil)
+        #expect(model.hostsError == nil)
+    }
+
+    @Test(.timeLimit(.minutes(2))) func boundedHostsPropagatesTimeoutAndErrors() async throws {
+        let deadline = ManualDeadline()
+        let stuck = StuckCall()
+        let timed = Task {
+            try await LiveSpacesBackend.boundedHosts(seconds: 0.5, deadline: deadline.schedule) {
+                _ = await stuck.run()
+                return []
+            }
+        }
+        #expect(await eventually { deadline.count == 1 && stuck.isStarted })
+        deadline.fire()
+        await #expect(throws: TimeoutError.self) {
+            _ = try await timed.value
+        }
+        stuck.release()
+        #expect(await eventually { stuck.isFinished })
+
+        await #expect(throws: FixtureError.self) {
+            _ = try await LiveSpacesBackend.boundedHosts(seconds: 5) {
+                throw FixtureError(message: "daemon unreachable")
+            }
+        }
+    }
+
+    @Test func directHostSpaceRowAppearsAsComputerAndNotOrdinarySpace() async throws {
+        let hostRow = AppSpaceRow(
+            id: "direct:10.0.0.10:3211", name: "example-linux-host", displayName: nil, provider: "direct",
+            spacesdVersion: "0.17.2", features: ["host_spaces"], addedAt: nil,
+            os: .linux, osName: "Ubuntu", osPrettyName: "Ubuntu 24.04 LTS",
+            image: nil, imageDigest: nil, kind: nil, arch: "amd64",
+            hidden: false, reachable: true, error: nil, host: nil, hostName: nil,
+            power: nil, powerState: nil, cloud: nil, cloudPlace: nil, cloudDelete: nil,
+            stopReason: nil, sharing: nil, parent: nil)
+        let plainDesktopRow = FixtureSpacesBackend.sample[1]
+        let plainEmptyRow = FixtureSpacesBackend.sample[2]
+        let backend = FixtureSpacesBackend(rows: [hostRow, plainDesktopRow, plainEmptyRow])
+        let (_, model) = bridge(backend)
+        await model.refresh()
+
+        let machine = try #require(model.machinePageRows.first { $0.id == "example-linux-host" })
+        #expect(machine.via == "direct")
+        #expect(machine.online)
+        #expect(machine.spaceId == "direct:10.0.0.10:3211")
+        #expect(model.machinePageRows.contains { $0.spaceId == plainDesktopRow.id } == false)
+        #expect(model.machinePageRows.contains { $0.spaceId == plainEmptyRow.id } == false)
+        #expect(Set(model.realSpaces.map(\.id)) == [plainDesktopRow.id, plainEmptyRow.id])
+
+        // Pending direct-host create falls back to `spaces` (`isDirectHost`) when `hosts` is empty.
+        #expect(model.hosts.isEmpty)
+        backend.holdCreates = true
+        let args = AppCreateSpaceArgs(image: "ghcr.io/trycua/linux:24.04", on: "host:example-linux-host", kind: .container,
+                                      runtime: .auto, name: "dev-on-direct", cpus: nil, memoryMb: nil, diskGb: nil,
+                                      spacesd: true, gpu: nil)
+        let create = Task { try await model.runCreate(args, os: .linux, pendingId: "pending:direct-1") }
+        #expect(await eventually { !model.creates.pending.isEmpty })
+        let pending = try #require(model.creates.pending.first)
+        #expect(pending.provider == .direct)
+        #expect(pending.host == "example-linux-host")
+        #expect(pending.hostName == "example-linux-host")
+        backend.createError = "stop"
+        backend.releaseCreate()
+        _ = try? await create.value
+
+        // hostLoadLine filters `via == "relay"` on the relay branch so a colliding direct host never leaks load.
+        let load = AppHostLoad(millicpusTotal: 4000, millicpusFree: 2000, memoryTotalMb: 8192, memoryFreeMb: 4096,
+                               spaces: 2, problem: "", kinds: ["container"])
+        model.hosts = [
+            AppSpaceHost(id: "example-linux-host", name: "example-linux-host", via: "direct", online: true,
+                         os: "linux", limits: [], load: load),
+        ]
+        #expect(model.hostLoadLine("relay:example-linux-host") == nil)
+        #expect(model.hostLoadLine("direct:10.0.0.10:3211") != nil)
+    }
+
+    @Test(.timeLimit(.minutes(2))) func staleRefreshHostsDoesNotOverwriteNewerNewSpaceEnv() async throws {
+        final class GatedHostsBackend: SpacesBackend, @unchecked Sendable {
+            private let lock = NSLock()
+            private var callCount = 0
+            private var firstStarted = false
+            private var firstContinuation: CheckedContinuation<Result<[AppSpaceHost], Error>, Never>?
+            private var firstPending: Result<[AppSpaceHost], Error>?
+            var immediate: Result<[AppSpaceHost], Error> = .success([])
+
+            var hasFirstStarted: Bool { lock.withLock { firstStarted } }
+
+            func finishFirst(_ result: Result<[AppSpaceHost], Error>) {
+                let c: CheckedContinuation<Result<[AppSpaceHost], Error>, Never>? = lock.withLock {
+                    if let cont = firstContinuation {
+                        firstContinuation = nil
+                        return cont
+                    }
+                    firstPending = result
+                    return nil
+                }
+                c?.resume(returning: result)
+            }
+
+            func hosts() async throws -> [AppSpaceHost] {
+                let index = lock.withLock { () -> Int in
+                    callCount += 1
+                    return callCount
+                }
+                if index == 1 {
+                    let result = await withCheckedContinuation { (c: CheckedContinuation<Result<[AppSpaceHost], Error>, Never>) in
+                        let ready: Result<[AppSpaceHost], Error>? = lock.withLock {
+                            firstStarted = true
+                            if let pending = firstPending {
+                                firstPending = nil
+                                return pending
+                            }
+                            firstContinuation = c
+                            return nil
+                        }
+                        if let ready { c.resume(returning: ready) }
+                    }
+                    return try result.get()
+                }
+                return try lock.withLock { immediate }.get()
+            }
+
+            func rows() async throws -> [AppSpaceRow] { [] }
+            func create(_ args: AppCreateSpaceArgs, createId: String,
+                        progress: @escaping @Sendable (SpaceCreateProgress) -> Void) async throws -> String { "" }
+            func cancelCreate(createId: String) async throws {}
+            func add(url: String, token: String?, name: String?) async throws {}
+            func remove(id: String, removeOnly: Bool) async throws {}
+            func setPower(id: String, on: Bool) async throws {}
+            func streamProvider(id: String) async throws -> SpaceStreamSourceProviding {
+                try await FixtureSpacesBackend().streamProvider(id: id)
+            }
+            func localBackends() async -> [String]? { ["docker"] }
+            func localStorage() async -> LocalStorage? { nil }
+            func teleportContext(id: String) async throws -> (CuaSpacesFFI.Teleport, CuaSDK.Space)? { nil }
+            func teleportHandle() -> CuaSpacesFFI.Teleport? { nil }
+            func sendFiles(id: String, paths: [String]) async throws -> [AppSentFileInfo] { [] }
+            func agentRuns(id: String) async throws -> [AppSpaceAgentRun] { [] }
+        }
+
+        let backend = GatedHostsBackend()
+        let freshHost = AppSpaceHost(id: "fresh-host", name: "fresh-host", via: "direct",
+                                     online: true, os: "linux", limits: [], load: nil)
+        backend.immediate = .success([freshHost])
+        let (_, model) = bridge(backend)
+
+        // Start a slow background refresh (generation 1).
+        let staleRefresh = Task { await model.refreshHosts() }
+        #expect(await eventually { backend.hasFirstStarted })
+
+        // While it is in flight, run a newer foreground newSpaceEnv() (generation 2).
+        let env = await model.newSpaceEnv()
+        #expect(env.hosts == [freshHost])
+        #expect(model.hosts == [freshHost])
+        #expect(model.hostsError == nil)
+
+        // Now let the stale refresh fail with a timeout: it must not overwrite the newer result.
+        backend.finishFirst(.failure(TimeoutError.timedOut))
+        await staleRefresh.value
+        #expect(model.hosts == [freshHost])
+        #expect(model.hostsError == nil)
     }
 }

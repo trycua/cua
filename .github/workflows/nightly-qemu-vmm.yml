@@ -63,7 +63,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
-          shared-key: libs-cua-vmm
+          shared-key: libs-cua-qemu-tests
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
         with:
           go-version: "1.24"
@@ -75,8 +75,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-utils qemu-system-x86 ovmf genisoimage ipxe-qemu
           "$GITHUB_WORKSPACE/scripts/images/enable-kvm.sh" --require
-          go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
-          echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
+          scripts/images/install-crane.sh
       - name: Fetch the Linux disk
         if: matrix.disk == 'published'
         run: |

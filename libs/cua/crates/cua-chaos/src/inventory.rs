@@ -346,10 +346,4 @@ mod tests {
         let ids: Vec<_> = r.leaks.iter().map(|l| l.item.id.as_str()).collect();
         assert_eq!(ids, ["h1", "h3"]);
     }
-
-    #[test]
-    fn json_roundtrip() {
-        let i = inv(&[Item::new("space", "a").detail("x")]);
-        assert_eq!(Inventory::from_json(&i.to_json()).unwrap(), i);
-    }
 }

@@ -19,8 +19,10 @@
 # slim: Ubuntu 24.04 + XFCE on Xvfb (:1) + session D-Bus + AT-SPI + headless
 # PipeWire (null sink cua_desktop, virtual source cua_mic)
 # + Chromium (the browser cua-driver's browser tools drive over CDP)
-# + cua-spacesd (3211: gRPC, media, and the HTML5 viewer at /viewer)
+# + cua-spacesd (3211: gRPC, media, and the HTML5 viewer at /viewer; links
+#   cua-driver-core in-process for /mcp and the Driver service)
 # + the `cua` CLI (child Spaces from inside a Space)
+# + standalone `cua-driver` (/usr/local/bin/cua-driver, not auto-started)
 # + conformance fixtures under
 # /opt/cua/fixtures. This file builds the container rootfs (docker / gVisor,
 # supervisord as PID 1). The KubeVirt containerDisk is derived from THIS image
@@ -51,6 +53,17 @@
 #            release; CUA_CLI_VERSION, when given, must be pinned (never `latest`) and the archive is
 #            checked against CUA_CLI_SHA256 or the release's checksums.txt.
 #   none     no CLI.
+#
+# CUA_DRIVER_SOURCE (the standalone `cua-driver` binary at /usr/local/bin/cua-driver)
+#   local    copy linux/dist/<TARGETARCH>/cua-driver (linux/build-cua-driver-linux.sh
+#            builds it; CI hands over the binary built from the same commit). Missing =
+#            build error. What the publish workflow says (release.json driver_source=local).
+#   release  the default, at CUA_DRIVER_DEFAULT_VERSION (0.84.1, sha256 pinned here):
+#            download cua-driver-rs-<version>-linux-<x86_64|arm64>-cli.tar.gz of the
+#            cua-driver-rs-v<version> release; CUA_DRIVER_VERSION, when given, must be
+#            pinned (never `latest`) and the archive is checked against CUA_DRIVER_SHA256
+#            or the release's SHA256SUMS.
+#   none     no standalone `cua-driver` binary (cua-spacesd still links its registry).
 #
 # Compat for one release, for both older names (cua-env-driver, cua-guestd):
 # /usr/local/bin/<old> links to cua-spacesd, <old>.service is an alias of
@@ -83,6 +96,17 @@ ARG CUA_CLI_SHA256=
 ARG CUA_CLI_DEFAULT_VERSION=0.10.1
 ARG CUA_CLI_DEFAULT_SHA256_AMD64=ea420b0ac21c524b09507c576cf9c55a2177ce3c84169dcb5e2d1792f18c2929
 ARG CUA_CLI_DEFAULT_SHA256_ARM64=fd6e24accb572350a433935a67e1b5a21302786ef8bf1cb3b5237d611822c0ac
+# Standalone cua-driver (see its RUN below): release (default, pinned) | local (linux/dist/<arch>/cua-driver) | none.
+ARG CUA_DRIVER_SOURCE=
+ARG CUA_DRIVER_VERSION=
+ARG CUA_DRIVER_RELEASE_URL=
+ARG CUA_DRIVER_SHA256=
+# The release a build without a cua-driver of its own takes (ad-hoc builds, e2e and nightly jobs),
+# pinned with the sha256 of its slim CLI archives (SHA256SUMS of cua-driver-rs-v0.84.1). The image
+# publish workflow says CUA_DRIVER_SOURCE=local instead (the binary built from the same commit).
+ARG CUA_DRIVER_DEFAULT_VERSION=0.84.1
+ARG CUA_DRIVER_DEFAULT_SHA256_AMD64=bbf2727b15ca95eb37f37786846131b0d09938eb154af7414913735228f8c3da
+ARG CUA_DRIVER_DEFAULT_SHA256_ARM64=b7ced7288514e351677306f69f4d261762056e3980b40a90fc1e1d716a8b184d
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8 TZ=Etc/UTC
 
 # Desktop, display, a11y and test tooling. No snaps anywhere (the full tier's
@@ -298,6 +322,60 @@ RUN --mount=type=bind,source=linux/dist,target=/dist \
     mkdir -p /etc/cua-image; \
     echo "$CUA_CLI_SOURCE" >/etc/cua-image/cua-cli-source; \
     if [ -f /tmp/cua-cli-version ]; then mv /tmp/cua-cli-version /etc/cua-image/cua-cli-release; fi
+
+# Standalone `cua-driver` (/usr/local/bin/cua-driver), so callers and agents inside
+# a Space can run `cua-driver` directly (and `cua sb create --overlay cua-driver=PATH`
+# replaces it atomically). `cua-spacesd` still links the driver registry in-process
+# for `/mcp` and `Driver` gRPC on :3211, so no second `cua-driver serve` daemon is
+# auto-started under supervisord or systemd. Runtime shared libraries (libxkbcommon,
+# libX11, libXi) are already installed in the desktop apt step above.
+RUN --mount=type=bind,source=linux/dist,target=/dist \
+    set -eu; \
+    bin=/usr/local/bin/cua-driver; \
+    CUA_DRIVER_SOURCE="${CUA_DRIVER_SOURCE:-release}"; \
+    default_url='https://github.com/trycua/cua/releases/download/cua-driver-rs-v{version}/cua-driver-rs-{version}-linux-{arch}-cli.tar.gz'; \
+    CUA_DRIVER_RELEASE_URL="${CUA_DRIVER_RELEASE_URL:-$default_url}"; \
+    case "$CUA_DRIVER_SOURCE" in \
+      local) \
+        src="/dist/$TARGETARCH/cua-driver"; \
+        [ -f "$src" ] || { echo "CUA_DRIVER_SOURCE=local but $src is missing; run linux/build-cua-driver-linux.sh or pass CUA_DRIVER_SOURCE=release|none" >&2; exit 1; }; \
+        install -o root -g root -m 0755 "$src" "$bin" ;; \
+      release) \
+        case "$TARGETARCH" in amd64) arch=x86_64 ;; arm64) arch=arm64 ;; *) echo "no cua-driver release for $TARGETARCH" >&2; exit 1 ;; esac; \
+        CUA_DRIVER_VERSION="${CUA_DRIVER_VERSION:-$CUA_DRIVER_DEFAULT_VERSION}"; \
+        CUA_DRIVER_VERSION="${CUA_DRIVER_VERSION#cua-driver-rs-v}"; CUA_DRIVER_VERSION="${CUA_DRIVER_VERSION#v}"; \
+        case "$CUA_DRIVER_VERSION" in ""|latest|.*|-*|*[!A-Za-z0-9.+-]*) echo "CUA_DRIVER_SOURCE=release needs a pinned CUA_DRIVER_VERSION (not latest)" >&2; exit 1 ;; esac; \
+        url="$(printf '%s' "$CUA_DRIVER_RELEASE_URL" | sed "s/{version}/$CUA_DRIVER_VERSION/g; s/{arch}/$arch/g")"; \
+        asset="$(basename "$url")"; \
+        echo "fetching $url"; \
+        curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o /tmp/cua-driver.tar.gz "$url"; \
+        if [ -z "$CUA_DRIVER_SHA256" ] && [ "$CUA_DRIVER_VERSION" = "$CUA_DRIVER_DEFAULT_VERSION" ] && [ "$asset" = "cua-driver-rs-${CUA_DRIVER_DEFAULT_VERSION}-linux-${arch}-cli.tar.gz" ]; then \
+          case "$TARGETARCH" in amd64) CUA_DRIVER_SHA256="$CUA_DRIVER_DEFAULT_SHA256_AMD64" ;; arm64) CUA_DRIVER_SHA256="$CUA_DRIVER_DEFAULT_SHA256_ARM64" ;; esac; \
+        fi; \
+        if [ -z "$CUA_DRIVER_SHA256" ]; then \
+          sums="https://github.com/trycua/cua/releases/download/cua-driver-rs-v$CUA_DRIVER_VERSION/SHA256SUMS"; \
+          CUA_DRIVER_SHA256="$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "$sums" | awk -v f="$asset" '$2 == f || $2 == "*" f { print $1; count++ } END { if (count != 1) exit 1 }')" \
+            || { echo "no unique sha256 for $asset in $sums" >&2; exit 1; }; \
+        fi; \
+        printf '%s' "$CUA_DRIVER_SHA256" | grep -Eq '^[0-9a-fA-F]{64}$' || { echo "invalid CUA_DRIVER_SHA256: $CUA_DRIVER_SHA256" >&2; exit 1; }; \
+        printf '%s  /tmp/cua-driver.tar.gz\n' "$CUA_DRIVER_SHA256" | sha256sum -c -; \
+        rm -rf /tmp/cua-driver-extract && mkdir -p /tmp/cua-driver-extract; \
+        tar -xzf /tmp/cua-driver.tar.gz --no-same-owner --no-same-permissions -C /tmp/cua-driver-extract cua-driver; \
+        [ -f /tmp/cua-driver-extract/cua-driver ] && [ ! -L /tmp/cua-driver-extract/cua-driver ] || { echo "archive member cua-driver is not a regular file" >&2; exit 1; }; \
+        install -o root -g root -m 0755 /tmp/cua-driver-extract/cua-driver "$bin"; \
+        rm -rf /tmp/cua-driver.tar.gz /tmp/cua-driver-extract; \
+        printf '%s\n' "$CUA_DRIVER_VERSION" >/tmp/cua-driver-version ;; \
+      none) echo "building without standalone cua-driver" ;; \
+      *) echo "unknown CUA_DRIVER_SOURCE=$CUA_DRIVER_SOURCE" >&2; exit 1 ;; \
+    esac; \
+    if [ -x "$bin" ]; then \
+      ldd_out="$(ldd "$bin" 2>&1 || true)"; \
+      if printf '%s\n' "$ldd_out" | grep -q 'not found'; then printf '%s\n' "$ldd_out" >&2; exit 1; fi; \
+      DO_NOT_TRACK=1 CUA_TELEMETRY=0 "$bin" --version; \
+    fi; \
+    mkdir -p /etc/cua-image; \
+    printf '%s\n' "$CUA_DRIVER_SOURCE" >/etc/cua-image/cua-driver-source; \
+    if [ -f /tmp/cua-driver-version ]; then mv /tmp/cua-driver-version /etc/cua-image/cua-driver-release; fi
 
 COPY linux/files/supervisor/supervisord.conf /etc/supervisor/supervisord.conf
 COPY linux/files/start-spacesd.sh linux/files/ensure-env-token.sh \

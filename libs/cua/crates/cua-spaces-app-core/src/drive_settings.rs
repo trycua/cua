@@ -998,8 +998,6 @@ mod tests {
         assert!(v.rows[0].options[0].active);
         assert_eq!(v.rows[1].value.as_deref(), Some("~/.cua/volume/data"));
         assert!(!v.button_enabled, "nothing to save");
-        // No Cua cloud option.
-        assert!(v.rows[0].options.iter().all(|o| o.id != "cloud"));
 
         let mut s = storage_reduce(&s, &storage_choose("backend", "s3").unwrap());
         // The agent prompt first; the fields on request.

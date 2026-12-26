@@ -1,309 +1,148 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Keep the user's key window while a background target opens a menu.
+//! WindowServer and AppKit under the key-focus guard
+//! ([`crate::focus::key_focus::KeyFocus`]), which decides what a theft, a raise
+//! or an activation means and what to do about it.
 //!
 //! When an app that is not active opens a menu (a popup button, a `<select>`,
 //! a context menu), AppKit's menu tracking calls
 //! `SLPSStealKeyFocusReturningID`. WindowServer then tells the app that holds
-//! key focus, normally the user's frontmost app, that it lost key focus, and
-//! routes the keyboard to the menu until it closes. The user's window resigns
-//! key and their typing stops landing in it, even though no app was activated
-//! and no window was raised.
-//!
-//! While the driver acts on a background target, this module holds a
-//! per-process event tap on the user's frontmost app. When that app is told it
-//! lost key focus to a guarded target (a type-21 event, subtype `0x4000`, whose
-//! field 73 is the thief's pid), the tap releases the theft by id with
-//! `SLPSReleaseKeyFocusWithID` and drops the event. The user's app never sees
-//! the loss; the menu stays open and is still operable through accessibility.
-//!
-//! Opening a menu also makes WindowServer order the menu's window group to the
-//! front, which lifts the target's parent window above the user's window. No
-//! client can stop that ordering or reorder another app's windows, so the
-//! guard restores the order right after: once the menu window is on screen
-//! (and again when the action ends), if a target window sits above the user's
-//! front window, the already-active front app is re-activated with all its
-//! windows. Key status does not move and the menu stays open; the raise is
-//! visible for at most a frame or two.
-//!
-//! Theft ids come from one session-wide counter that only the thief learns.
-//! The guard learns the target's id only after the tap has seen the theft:
-//! it steals and releases key focus on the driver's own connection, which
-//! takes the next id, and then releases the newest live theft below it. By
-//! then the target's menu already holds the keyboard, so the round trip costs
-//! the user nothing. Arming the guard never moves key focus: a steal on every
-//! action used to route a user keystroke that arrived in that instant to the
-//! driver, which dropped it.
-//!
-//! The driver's steal tells the current key-focus holder, the target whose
-//! menu is open, that it lost key focus, and AppKit ends menu tracking on that
-//! notice. So the guard also taps each guarded target and drops the notices
-//! whose thief is the driver itself; the menu stays open through the lookup.
+//! key focus that it lost it, with a type-21 event of subtype `0x4000` whose
+//! field 73 is the thief's pid, and routes the keyboard to the menu until it
+//! closes. A per-process event tap sees that event before the app does and
+//! drops it when the guard says so; `SLPSReleaseKeyFocusWithID` releases the
+//! theft. AppKit also orders the menu's window group to the front, which
+//! lifts the parent window, and no client can reorder another app's windows:
+//! only that app's own `AXRaise`, or its activation, does.
 
+use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::focus_arbiter::{Decision, Epoch, UndoWatch};
+use crate::focus::key_focus::{KeyFocus, KeyFocusNative, StackedWindow, WindowStack};
 use crate::input::skylight;
+use crate::windows::{OnScreenWindows, WindowDescription};
 
-/// How long a guarded target's tap hides the driver's own theft after an id
-/// lookup starts. Outside that window the notice passes: the target may be the
-/// frontmost app by then, and dropping a key-focus change there leaves AppKit
-/// with a stale key window.
-const LOOKUP_WINDOW: Duration = Duration::from_millis(500);
-/// How long a target stays guarded after the action that armed it ends.
-/// AppKit opens a pressed popup's menu from a delayed perform that runs just
-/// after the accessibility call returns.
-const TAIL: Duration = Duration::from_secs(3);
-/// Older ids tried after the newest one when another app stole in between.
-const ID_SLACK: i32 = 3;
-/// Longest wait for the thief's menu window before releasing the theft.
-const MENU_WAIT: Duration = Duration::from_millis(150);
-/// CGWindowLevel of popup menus (`kCGPopUpMenuWindowLevel`).
-const POPUP_MENU_LAYER: i32 = 101;
+pub const KEY_FOCUS: KeyFocus = KeyFocus::new(&WindowServer);
 
-/// Whether a normal-level window of `target` sits above the frontmost
-/// normal-level window of `front` in the on-screen order.
-fn target_above_front(target: i32, front: i32) -> bool {
-    // Every layer, without the Space queries of `visible_windows`: this runs
-    // while the raise is on screen, so it has to be quick. On-screen windows
-    // only: the all-windows list did not show a Chromium raise.
-    let windows = crate::windows::on_screen_windows_any_layer();
-    target_above_front_in(&windows, target, front)
+/// A front-to-back window list as the guard reads it.
+pub(crate) fn stacked(windows: &[WindowDescription]) -> WindowStack {
+    let shown = windows.iter().filter(|w| w.is_on_screen);
+    let stacked = shown.map(|w| StackedWindow {
+        pid: w.pid,
+        id: w.window_id,
+        ordinary: w.layer == 0 && w.bounds.width > 1.0 && w.bounds.height > 1.0,
+    });
+    WindowStack(stacked.collect())
 }
 
-fn target_above_front_in(windows: &[crate::windows::WindowInfo], target: i32, front: i32) -> bool {
-    let top = |pid: i32| {
-        windows
-            .iter()
-            .filter(|w| w.pid == pid && w.layer == 0 && w.is_on_screen)
-            .filter(|w| w.bounds.width > 1.0 && w.bounds.height > 1.0)
-            .map(|w| w.z_index)
-            .max()
-    };
-    match (top(target), top(front)) {
-        (Some(t), Some(f)) => t > f,
-        _ => false,
+/// [`KeyFocus::menu_would_raise`] over the windows this action has read, or
+/// reads now and keeps for its next check.
+pub(crate) fn menu_would_raise(
+    pid: i32,
+    window_id: u32,
+    windows: Option<&mut OnScreenWindows>,
+) -> bool {
+    KEY_FOCUS.menu_would_raise(pid, window_id, || match windows {
+        Some(windows) => stacked(windows.get_or_capture()),
+        None => WindowServer.stack(),
+    })
+}
+
+struct WindowServer;
+
+impl KeyFocusNative for WindowServer {
+    fn available(&self) -> bool {
+        std::env::var_os("CUA_DRIVER_DISABLE_KEY_FOCUS_GUARD").is_none()
+            && skylight::key_focus_theft_available()
     }
-}
 
-/// Put the user's window back above a background target that raised its
-/// window (AppKit orders a popup menu's window group to the front, which
-/// lifts its parent window). The user's app raises its own focused window,
-/// which restores the order without an activation or a key change; the
-/// target's menu stays open. See [`put_front_window_back`].
-pub fn restore_order_now(target: i32, front: i32, watch: &UndoWatch) -> bool {
-    // NSWorkspace's frontmost reading can lag inside the daemon; the caller
-    // has already checked WindowServer's front process. Each step rechecks
-    // `watch`, so a driver activation meanwhile is not undone.
-    if !target_above_front(target, front) || !watch.is_armed() {
-        return false;
+    fn observe(&self) {
+        crate::focus_steal::observe();
     }
-    let raise_watch = watch.clone();
-    crate::ax::bindings::raise_focused_window_of_pid_if(front, move || raise_watch.is_armed())
-        || (watch.is_armed() && activate_with_all_windows(front))
-}
 
-/// Order the user's window back above a raised target without activating
-/// anything: the user's app raises its own focused window (`AXRaise`). Only
-/// if that fails, re-activate the user's app with all its windows, which is a
-/// request the system may ignore and, when honoured, re-activates the app.
-fn put_front_window_back(front: i32) -> bool {
-    crate::ax::bindings::raise_focused_window_of_pid(front) || activate_with_all_windows(front)
-}
-
-fn activate_with_all_windows(front: i32) -> bool {
-    use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
-    unsafe {
-        NSRunningApplication::runningApplicationWithProcessIdentifier(front).is_some_and(|app| {
-            app.activateWithOptions(NSApplicationActivationOptions::NSApplicationActivateAllWindows)
-        })
+    fn listen(&self, pid: i32) -> bool {
+        tap(pid)
     }
-}
 
-/// Whether a normal-level window of `target` sits above `front`'s frontmost
-/// normal-level window.
-pub fn target_window_above_front(target: i32, front: i32) -> bool {
-    target_above_front(target, front)
-}
-
-fn restore_front_if_raised(target: i32, front: i32) -> bool {
-    if crate::apps::frontmost_pid() != Some(front) || !target_above_front(target, front) {
-        return false;
+    /// `NSWorkspace` learns of an activation once the process's run loop
+    /// handled the notice, which can take about a second in the daemon.
+    fn frontmost(&self) -> Option<i32> {
+        crate::apps::frontmost_pid_fresh()
     }
-    let restored = put_front_window_back(front);
-    RESTORED.fetch_add(1, Ordering::Relaxed);
-    tracing::debug!(
-        target,
-        front,
-        restored,
-        "restored the user's window above a background target"
-    );
-    true
-}
 
-/// Whether WindowServer's front process is the background target: it
-/// activated itself (`activateIgnoringOtherApps:`) in answer to the action,
-/// such as Chrome focusing its omnibox on cmd+L or GnuCash opening a register
-/// on a double-click. No client can stop an app from activating itself.
-fn target_self_activated(front_process: Option<i32>, target: i32, front: i32) -> bool {
-    target != front && front_process == Some(target)
-}
-
-/// Undo a background target's self-activation: re-activate the user's app
-/// and hand key focus back to its window. Reads WindowServer's front process
-/// directly; `NSWorkspace` only learns of the activation once the daemon's run
-/// loop processes the notice, which took about a second in Bench v2 CDB-G04.
-/// Revert `target`'s self-activation right now, giving `front` its key
-/// window back, if `watch` allows it (see [`revert_self_activation`]).
-pub fn revert_now(target: i32, front: i32, watch: &UndoWatch) -> bool {
-    revert_self_activation(target, front, watch)
-}
-
-fn revert_self_activation(target: i32, front: i32, watch: &UndoWatch) -> bool {
-    if !target_self_activated(skylight::front_process_pid(), target, front) {
-        return false;
+    fn front_process(&self) -> Option<i32> {
+        skylight::front_process_pid()
     }
-    // The driver activated an app since `watch` was armed, or the user may
-    // have switched to the target themselves (a click on its window, or
-    // Cmd-Tab).
-    if watch.decide() == Decision::Leave {
-        return false;
-    }
-    let started = Instant::now();
-    // Make the user's key window frontmost and key again, the way the
-    // foreground tools front an exact window (a user-generated front request
-    // plus the make-key records). `NSRunningApplication.activate` from the
-    // daemon is only a request under cooperative activation and can be
-    // ignored, so it is the fallback.
-    let restored = skylight::key_window_of_pid(front)
-        .is_some_and(|wid| skylight::return_key_to(front, wid))
-        && skylight::front_process_pid() == Some(front);
-    if !restored {
-        use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
-        unsafe {
-            if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(front)
-            {
-                app.activateWithOptions(NSApplicationActivationOptions(0));
-            }
-        }
-    }
-    REVERTED.fetch_add(1, Ordering::Relaxed);
-    tracing::debug!(
-        target,
-        front,
-        restored,
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "reverted a background target's self-activation"
-    );
-    true
-}
 
-/// How long the order stays watched after a guarded action ends. A target
-/// can raise a window a moment after the call that caused it returns (a
-/// banner, a sheet, or a menu that a renderer process opens later).
-const ORDER_WATCH: Duration = Duration::from_millis(2500);
-const ORDER_POLL: Duration = Duration::from_millis(20);
-const MAX_RESTORES_PER_WATCH: u32 = 3;
-
-/// One target's watch after a guarded action.
-#[derive(Clone)]
-struct Watch {
-    until: Instant,
-    front: i32,
-    /// Also restore the window order (off when the user had put the target
-    /// above their window before the action).
-    order: bool,
-    /// The action's right to undo the target's changes.
-    undo: UndoWatch,
-}
-
-/// Keep restoring the user's window above `target`, and undoing the target's
-/// self-activation, for a short while after the action. One watcher per
-/// target; a later action extends it.
-fn watch_order_after_action(target: i32, front: i32, order: bool, undo: UndoWatch) {
-    static WATCHING: OnceLock<Mutex<HashMap<i32, Watch>>> = OnceLock::new();
-    let watching = WATCHING.get_or_init(|| Mutex::new(HashMap::new()));
-    let watch = Watch {
-        until: Instant::now() + ORDER_WATCH,
-        front,
-        order,
-        undo,
-    };
-    {
-        let mut map = watching
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let running = map.contains_key(&target);
-        map.insert(target, watch);
-        if running {
-            return;
-        }
+    fn key_holder(&self) -> Option<i32> {
+        skylight::key_focus_pid()
     }
-    let spawned = std::thread::Builder::new()
-        .name("cua-order-watch".into())
-        .spawn(move || {
-            // Some apps re-raise right after each restore (a Chromium popup
-            // that stays open); cap the restores so the user's app is not
-            // re-activated in a loop.
-            let mut restores = 0;
-            let mut reverts = 0;
-            loop {
-                std::thread::sleep(ORDER_POLL);
-                let current = watching
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(&target)
-                    .cloned();
-                let Some(current) = current else { return };
-                if reverts < MAX_RESTORES_PER_WATCH
-                    && revert_self_activation(target, current.front, &current.undo)
-                {
-                    reverts += 1;
-                }
-                if current.order
-                    && restores < MAX_RESTORES_PER_WATCH
-                    && current.undo.epoch().is_current()
-                    && restore_front_if_raised(target, current.front)
-                {
-                    restores += 1;
-                }
-                let mut map = watching
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if map
-                    .get(&target)
-                    .is_none_or(|watch| Instant::now() >= watch.until)
-                {
-                    map.remove(&target);
-                    return;
-                }
-            }
-        });
-    if spawned.is_err() {
-        watching
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&target);
-    }
-}
 
-/// Wait until `pid` shows a menu-level window, or `budget` runs out.
-fn wait_for_menu_window(pid: i32, budget: Duration) {
-    let deadline = Instant::now() + budget;
-    while Instant::now() < deadline {
-        // `visible_windows` lists layer 0 only; a menu is at layer 101.
-        if crate::windows::all_windows_any_layer()
+    fn key_window(&self, pid: i32) -> Option<u32> {
+        skylight::key_window_of_pid(pid)
+    }
+
+    /// Without the Space queries of `visible_windows`: this runs while a raise
+    /// is on screen, so it has to be quick. On-screen windows only: the
+    /// all-windows list did not show a Chromium raise.
+    fn stack(&self) -> WindowStack {
+        stacked(&crate::windows::on_screen_descriptions())
+    }
+
+    fn menu_shown(&self, pid: i32) -> bool {
+        /// CGWindowLevel of popup menus (`kCGPopUpMenuWindowLevel`).
+        const POPUP_MENU_LAYER: i32 = 101;
+        // A menu is above the layer-zero windows in the regular list.
+        crate::windows::all_windows_any_layer()
             .iter()
             .any(|w| w.pid == pid && w.layer >= POPUP_MENU_LAYER && w.is_on_screen)
-        {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    fn user_switched(&self) -> bool {
+        crate::hid_activity::user_switched_recently()
+    }
+
+    /// The way the foreground tools front an exact window: a user-generated
+    /// front request plus the make-key records.
+    fn return_key(&self, pid: i32, window: u32) -> bool {
+        skylight::return_key_to(pid, window)
+    }
+
+    /// Under cooperative activation the system may ignore the daemon's
+    /// request.
+    fn activate(&self, pid: i32, all_windows: bool) -> bool {
+        let options = if all_windows {
+            NSApplicationActivationOptions::NSApplicationActivateAllWindows
+        } else {
+            NSApplicationActivationOptions(0)
+        };
+        let activated =
+            unsafe { NSRunningApplication::runningApplicationWithProcessIdentifier(pid) }
+                .is_some_and(|app| unsafe { app.activateWithOptions(options) });
+        crate::apps::invalidate_frontmost_pid_cache();
+        activated
+    }
+
+    fn raise(&self, pid: i32) -> bool {
+        crate::ax::bindings::raise_focused_window_of_pid(pid)
+    }
+
+    fn reordered(&self) {
+        crate::cursor::overlay::request_repin();
+    }
+
+    fn steal(&self) -> Option<i32> {
+        skylight::steal_key_focus()
+    }
+
+    fn release(&self, theft: i32) -> bool {
+        skylight::release_key_focus(theft) == 0
     }
 }
 
@@ -343,626 +182,1128 @@ extern "C" {
     fn CFMachPortInvalidate(port: *mut c_void);
     fn CFRunLoopGetCurrent() -> *mut c_void;
     fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
-    fn CFRunLoopRun();
-    fn CFRunLoopStop(rl: *mut c_void);
+    fn CFRunLoopRemoveSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+    fn CFRunLoopSourceInvalidate(source: *mut c_void);
+    fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, return_after_source: u8) -> i32;
+    fn CFRetain(cf: *const c_void) -> *const c_void;
     fn CFRelease(cf: *const c_void);
-    static kCFRunLoopCommonModes: *const c_void;
+    static kCFRunLoopDefaultMode: *const c_void;
 }
 
-/// What the guard did, for tool results and tests.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Stats {
-    /// Thefts by a guarded target that were released.
-    pub released: u64,
-    /// Thefts by a guarded target that could not be released.
-    pub missed: u64,
+/// Whether the event tells an app that it lost key focus.
+fn is_key_focus_loss(event_type: u32, subtype: impl FnOnce() -> i64) -> bool {
+    event_type == FOCUS_NOTICE_TYPE && subtype() == SUBTYPE_LOST_KEY_FOCUS
 }
 
-struct Tap {
-    /// The process the tap sits on.
-    pid: i32,
-    port: usize,
-    run_loop: usize,
-}
+/// Maximum number of persistent per-PID event taps kept warm simultaneously.
+const MAX_CACHED_TAPS: usize = 8;
+/// Keep an idle tap parked (with `active = false`) this long after its last
+/// guarded action so consecutive background actions reuse it without repeating
+/// `CGEventTapCreateForPid`, while still releasing taps between tasks.
+const TAP_IDLE_TTL: Duration = Duration::from_secs(120);
+/// Bounded synchronous wait for a freshly spawned `CGEventTapCreateForPid`.
+/// On an uncongested WindowServer creation finishes in a few milliseconds;
+/// under contention the action proceeds without stalling for 2 s while the
+/// background thread finishes registering the tap for subsequent actions.
+const TAP_READY_WAIT: Duration = Duration::from_millis(50);
+/// Cooldown before retrying `CGEventTapCreateForPid` after it returns null.
+const TAP_RETRY_COOLDOWN: Duration = Duration::from_secs(10);
 
-#[derive(Default)]
-struct State {
-    tap: Option<Tap>,
-    /// Taps on guarded targets that hide the driver's own id lookup from
-    /// them (see [`target_tap_callback`]).
-    target_taps: HashMap<i32, Tap>,
-    /// Guarded pid -> (live leases, end of the tail after the last lease,
-    /// epoch when last armed).
-    guarded: HashMap<i32, (usize, Instant, Epoch)>,
-    /// End of the window in which target taps drop the driver's own theft
-    /// notice (see [`release_target_theft`]).
-    lookup_until: Option<Instant>,
-}
+type ProcessStamp = (u64, u64);
 
-fn state() -> &'static Mutex<State> {
-    static STATE: OnceLock<Mutex<State>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(State::default()))
-}
+/// Owned, retained `CFMachPortRef` (`CFRetain` on clone, `CFRelease` on drop).
+///
+/// The owning run-loop thread calls [`Self::invalidate`] before exiting; any
+/// concurrent caller holding a clone keeps the underlying `CFMachPort` object
+/// alive across `CGEventTapEnable` so it can never dereference a freed port.
+#[derive(Debug)]
+struct RetainedMachPort(NonNull<c_void>);
 
-fn lock() -> std::sync::MutexGuard<'static, State> {
-    state()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+// SAFETY: CoreFoundation reference-counts `CFMachPort` objects atomically, and
+// `CGEventTapEnable` / `CFMachPortInvalidate` are thread-safe on a retained
+// port reference.
+unsafe impl Send for RetainedMachPort {}
+unsafe impl Sync for RetainedMachPort {}
 
-static RELEASED: AtomicU64 = AtomicU64::new(0);
-static MISSED: AtomicU64 = AtomicU64::new(0);
-static RESTORED: AtomicU64 = AtomicU64::new(0);
-static REVERTED: AtomicU64 = AtomicU64::new(0);
+impl RetainedMachPort {
+    /// Take ownership of a newly created (`+1`) `CFMachPortRef`.
+    ///
+    /// # Safety
+    /// When non-null, `raw` must be a valid owned `CFMachPortRef` (`+1`).
+    unsafe fn from_owned(raw: *mut c_void) -> Option<Self> {
+        NonNull::new(raw).map(Self)
+    }
 
-/// Counters since the daemon started.
-pub fn stats() -> Stats {
-    Stats {
-        released: RELEASED.load(Ordering::Relaxed),
-        missed: MISSED.load(Ordering::Relaxed),
+    fn as_ptr(&self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+
+    fn invalidate(&self) {
+        // SAFETY: `self.0` is a live retained `CFMachPortRef`.
+        unsafe { CFMachPortInvalidate(self.0.as_ptr()) };
     }
 }
 
-/// While alive, key-focus thefts by the guarded pid are handed back to the
-/// user's frontmost app. Dropping it starts a short tail (see [`TAIL`]).
-pub struct Lease {
-    pid: i32,
-    front: i32,
-    /// A target window already sat above the user's window when the action
-    /// started (the user arranged it so); then nothing is restored.
-    above_before: bool,
-    /// The action's right to undo. If the driver activated an app itself
-    /// since, or the user switched, the target's activation is not reverted.
-    undo: UndoWatch,
+impl Clone for RetainedMachPort {
+    fn clone(&self) -> Self {
+        // SAFETY: `self.0` is a live retained `CFMachPortRef`.
+        unsafe { CFRetain(self.0.as_ptr().cast()) };
+        Self(self.0)
+    }
 }
 
-impl Drop for Lease {
+impl Drop for RetainedMachPort {
     fn drop(&mut self) {
-        revert_self_activation(self.pid, self.front, &self.undo);
-        if !self.above_before && self.undo.epoch().is_current() {
-            restore_front_if_raised(self.pid, self.front);
+        // SAFETY: Balances the `+1` from `from_owned` or `Clone::clone`.
+        unsafe { CFRelease(self.0.as_ptr().cast()) };
+    }
+}
+
+trait TapPort: Clone {
+    fn id(&self) -> usize;
+}
+
+impl TapPort for RetainedMachPort {
+    fn id(&self) -> usize {
+        self.0.as_ptr() as usize
+    }
+}
+
+#[derive(Debug)]
+struct TapFlags {
+    /// True while a background action (or its tail) actively guards this PID.
+    active: AtomicBool,
+    /// True if WindowServer disabled the tap while it was parked idle.
+    needs_reenable: AtomicBool,
+    /// True once evicted, expired, or replaced by a newer process incarnation.
+    retired: AtomicBool,
+}
+
+impl TapFlags {
+    fn new() -> Self {
+        Self {
+            active: AtomicBool::new(true),
+            needs_reenable: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         }
-        watch_order_after_action(self.pid, self.front, !self.above_before, self.undo.clone());
-        let mut st = lock();
-        if let Some((leases, until, _)) = st.guarded.get_mut(&self.pid) {
-            *leases = leases.saturating_sub(1);
-            *until = Instant::now() + TAIL;
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire) && !self.retired.load(Ordering::Acquire)
+    }
+
+    fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+        self.active.store(false, Ordering::SeqCst);
+    }
+
+    /// Mark the tap active and return whether a prior disable notification
+    /// arrived while parked idle. Uses `SeqCst` ordering paired with
+    /// [`Self::handle_disabled`] (Dekker protocol) so a concurrent disable
+    /// cannot be missed between parking and reactivation.
+    fn activate_and_take_reenable(&self) -> bool {
+        self.active.store(true, Ordering::SeqCst);
+        self.needs_reenable.swap(false, Ordering::SeqCst)
+    }
+
+    /// Record a `TAP_DISABLED_*` callback for this tap and return `true` if
+    /// the callback should re-enable its own port immediately.
+    fn handle_disabled(&self) -> bool {
+        if self.retired.load(Ordering::SeqCst) {
+            return false;
         }
-        drop(st);
-        schedule_idle_teardown();
-    }
-}
-
-/// Guard the user's key focus while the driver acts on `target_pid` in the
-/// background. Returns `None` (no guard) when the target is the frontmost app,
-/// when there is no other frontmost app, or when the SPIs or the event tap are
-/// unavailable; the action then runs exactly as before.
-pub fn protect(target_pid: i32) -> Option<Lease> {
-    if std::env::var_os("CUA_DRIVER_DISABLE_KEY_FOCUS_GUARD").is_some() {
-        return None;
-    }
-    let own = std::process::id() as i32;
-    if !skylight::key_focus_theft_available() {
-        return None;
-    }
-    // Tap the process that holds key focus now. That is the one WindowServer
-    // tells when a menu steals it, and it may be a non-activating panel
-    // rather than the frontmost app. Only guard when it is the frontmost app:
-    // otherwise a launcher-style panel would see the calibration theft.
-    let front = crate::apps::frontmost_pid()?;
-    let holder = skylight::key_focus_pid().unwrap_or(front);
-    if holder != front || front == target_pid || front == own {
-        return None;
-    }
-    // Register first, so an idle teardown cannot remove the tap right after
-    // ensure_tap.
-    let undo = UndoWatch::arm();
-    {
-        let mut st = lock();
-        let epoch = undo.epoch();
-        let entry = st
-            .guarded
-            .entry(target_pid)
-            .or_insert((0, Instant::now(), epoch));
-        entry.0 += 1;
-        entry.1 = Instant::now() + TAIL;
-        entry.2 = epoch;
-    }
-    let lease = Lease {
-        pid: target_pid,
-        front,
-        above_before: target_above_front(target_pid, front),
-        undo,
-    };
-    // Do not touch key focus here. This runs before every background action
-    // while the user may be typing, and any key event that reaches
-    // WindowServer while focus is away from their app is lost.
-    if !ensure_tap(front) {
-        return None;
-    }
-    // Arming this tap does not move key focus either. Without it, the
-    // driver's id lookup would close the target's menu.
-    if !ensure_target_tap(target_pid) {
-        tracing::warn!(target_pid, "key-focus guard: target event tap unavailable");
-    }
-    Some(lease)
-}
-
-/// Whether key-focus thefts by `pid` are background menu thefts to release.
-/// Not once the driver itself has activated an app since the guard was armed
-/// (bring_to_front, launch_app, foreground delivery): the target taking key
-/// focus then is that activation, and releasing it would leave the target
-/// active without a key window (0.35.4 gate: bring_to_front within the tail
-/// of a refused background invoke_menu, then the foreground invoke_menu found
-/// its key-window-gated item disabled).
-fn is_guarded(pid: i32) -> bool {
-    let epoch = Epoch::now();
-    let st = lock();
-    st.guarded.get(&pid).is_some_and(|&(leases, until, armed)| {
-        guard_applies(leases, until, armed, Instant::now(), epoch)
-    })
-}
-
-/// Pure part of [`is_guarded`], for tests.
-fn guard_applies(leases: usize, until: Instant, armed: Epoch, now: Instant, epoch: Epoch) -> bool {
-    armed == epoch && (leases > 0 || now < until)
-}
-
-/// Release the theft a guarded target just made. Only called once the tap
-/// has seen that theft, so the target's menu holds the keyboard already: a
-/// steal on the driver's own connection takes the next id, and the target's
-/// theft is the newest live one below it.
-fn release_target_theft() -> bool {
-    lock().lookup_until = Some(Instant::now() + LOOKUP_WINDOW);
-    let Some(own) = skylight::steal_key_focus() else {
-        return false;
-    };
-    skylight::release_key_focus(own);
-    release_newest_theft_below(own, skylight::release_key_focus).is_some()
-}
-
-/// Release the newest live theft older than `own`, trying [`ID_SLACK`] older
-/// ids too in case another app stole in between. `release` returns 0 when the
-/// id was live. Pure apart from `release`, for tests.
-fn release_newest_theft_below(own: i32, mut release: impl FnMut(i32) -> i32) -> Option<i32> {
-    (1..=ID_SLACK + 1)
-        .map(|back| own.wrapping_sub(back))
-        .find(|&id| id != 0 && release(id) == 0)
-}
-
-/// What the tap does with one focus notice. Pure, for tests.
-#[derive(Debug, PartialEq, Eq)]
-enum NoticeAction {
-    Pass,
-    /// The driver's own theft while it looks up a target's id: swallow it.
-    DropOwn,
-    /// A guarded target stole key focus: release it, then swallow the notice.
-    ReleaseAndDrop,
-}
-
-fn classify_notice(
-    event_type: u32,
-    subtype: i64,
-    thief_pid: i64,
-    own_pid: i32,
-    guarded: impl Fn(i32) -> bool,
-) -> NoticeAction {
-    if event_type != FOCUS_NOTICE_TYPE || subtype != SUBTYPE_LOST_KEY_FOCUS {
-        return NoticeAction::Pass;
-    }
-    let Ok(thief) = i32::try_from(thief_pid) else {
-        return NoticeAction::Pass;
-    };
-    if thief == own_pid {
-        NoticeAction::DropOwn
-    } else if guarded(thief) {
-        NoticeAction::ReleaseAndDrop
-    } else {
-        NoticeAction::Pass
-    }
-}
-
-extern "C" fn tap_callback(
-    _proxy: *mut c_void,
-    event_type: u32,
-    event: *mut c_void,
-    _user_info: *mut c_void,
-) -> *mut c_void {
-    if event_type == TAP_DISABLED_BY_TIMEOUT || event_type == TAP_DISABLED_BY_USER_INPUT {
-        if let Some(port) = lock().tap.as_ref().map(|tap| tap.port) {
-            unsafe { CGEventTapEnable(port as *mut c_void, true) };
+        self.needs_reenable.store(true, Ordering::SeqCst);
+        if self.active.load(Ordering::SeqCst) && !self.retired.load(Ordering::SeqCst) {
+            return self.needs_reenable.swap(false, Ordering::SeqCst);
         }
-        return event;
+        false
     }
-    if event.is_null() {
-        return event;
+}
+
+/// Per-tap callback context passed as `user_info` to `CGEventTapCreateForPid`
+/// so `on_notice` never looks up another generation's port by `pid`.
+///
+/// Freed on the owning run-loop thread strictly after `CFRunLoopRunInMode`
+/// returns, the source is removed and invalidated, and `CFMachPortInvalidate`
+/// has completed.
+struct TapContext {
+    pid: i32,
+    flags: Arc<TapFlags>,
+    /// Populated on the run-loop thread immediately after
+    /// `CGEventTapCreateForPid` succeeds and before attaching the source.
+    port: OnceLock<RetainedMachPort>,
+}
+
+enum TapState<P> {
+    Starting {
+        generation: u64,
+        stamp: Option<ProcessStamp>,
+    },
+    Ready {
+        generation: u64,
+        reuse_seq: u64,
+        stamp: Option<ProcessStamp>,
+        port: P,
+        last_used: Instant,
+        flags: Arc<TapFlags>,
+    },
+    Failed {
+        stamp: Option<ProcessStamp>,
+        failed_at: Instant,
+    },
+}
+
+impl<P> TapState<P> {
+    fn last_activity(&self, now: Instant) -> Instant {
+        match self {
+            Self::Ready { last_used, .. } => *last_used,
+            Self::Failed { failed_at, .. } => *failed_at,
+            Self::Starting { .. } => now,
+        }
     }
-    let (subtype, thief) = unsafe {
-        (
-            CGEventGetIntegerValueField(event, FIELD_SUBTYPE),
-            CGEventGetIntegerValueField(event, FIELD_THIEF_PID),
-        )
-    };
-    match classify_notice(
-        event_type,
-        subtype,
-        thief,
-        std::process::id() as i32,
-        is_guarded,
-    ) {
-        NoticeAction::Pass => event,
-        NoticeAction::DropOwn => std::ptr::null_mut(),
-        NoticeAction::ReleaseAndDrop => {
-            // Swallow the notice now, so the user's window never resigns key,
-            // but release the theft only once the menu window is on screen.
-            // Released earlier, AppKit orders the menu's window group to the
-            // front, which raises the target's window over the user's.
-            let thief_pid = thief as i32;
-            let spawned = std::thread::Builder::new()
-                .name("cua-key-focus-release".into())
-                .spawn(move || {
-                    wait_for_menu_window(thief_pid, MENU_WAIT);
-                    let front = lock().tap.as_ref().map(|tap| tap.pid);
-                    if let Some(front) = front {
-                        restore_front_if_raised(thief_pid, front);
-                    }
-                    if release_target_theft() {
-                        RELEASED.fetch_add(1, Ordering::Relaxed);
-                        tracing::debug!(thief_pid, "released a background key-focus theft");
-                    } else {
-                        MISSED.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(thief_pid, "could not release a background key-focus theft");
-                    }
-                });
-            if spawned.is_ok() {
-                std::ptr::null_mut()
-            } else {
-                event
+}
+
+#[derive(Debug)]
+enum AcquireTap<P> {
+    /// Warm tap is ready for reuse (no `CGEventTapCreateForPid` needed).
+    Reuse {
+        port: P,
+        flags: Arc<TapFlags>,
+        reenable: bool,
+    },
+    /// Caller should spawn a single run-loop thread for `(pid, generation)`.
+    Spawn { generation: u64 },
+    /// A creation attempt is already in flight (single-flight).
+    InFlight,
+    /// Recent creation failure is still inside [`TAP_RETRY_COOLDOWN`].
+    Cooldown,
+}
+
+#[derive(Clone, Copy)]
+struct TapKey {
+    pid: i32,
+    generation: u64,
+}
+
+struct TapPool<P = RetainedMachPort> {
+    next_generation: u64,
+    entries: HashMap<i32, TapState<P>>,
+}
+
+impl<P: TapPort> TapPool<P> {
+    fn new() -> Self {
+        Self {
+            next_generation: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn alloc_generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        self.next_generation
+    }
+
+    fn acquire(
+        &mut self,
+        pid: i32,
+        stamp: Option<ProcessStamp>,
+        now: Instant,
+    ) -> (AcquireTap<P>, Option<P>) {
+        let mut retired = None;
+        if let Some(entry) = self.entries.get_mut(&pid) {
+            match entry {
+                TapState::Ready {
+                    reuse_seq,
+                    stamp: entry_stamp,
+                    port,
+                    last_used,
+                    flags,
+                    ..
+                } if *entry_stamp == stamp && stamp.is_some() && !flags.is_retired() => {
+                    *last_used = now;
+                    *reuse_seq = reuse_seq.wrapping_add(1);
+                    let reenable = flags.activate_and_take_reenable();
+                    return (
+                        AcquireTap::Reuse {
+                            port: port.clone(),
+                            flags: Arc::clone(flags),
+                            reenable,
+                        },
+                        None,
+                    );
+                }
+                TapState::Starting {
+                    stamp: entry_stamp, ..
+                } if *entry_stamp == stamp && stamp.is_some() => {
+                    return (AcquireTap::InFlight, None);
+                }
+                TapState::Failed {
+                    stamp: entry_stamp,
+                    failed_at,
+                } if *entry_stamp == stamp
+                    && now
+                        .checked_duration_since(*failed_at)
+                        .unwrap_or(Duration::ZERO)
+                        < TAP_RETRY_COOLDOWN =>
+                {
+                    return (AcquireTap::Cooldown, None);
+                }
+                TapState::Ready { .. } | TapState::Starting { .. } | TapState::Failed { .. } => {}
+            }
+            if let Some(TapState::Ready { flags, port, .. }) = self.entries.remove(&pid) {
+                // Process was replaced (or stamp unreadable); retire old tap.
+                flags.retire();
+                retired = Some(port);
             }
         }
-    }
-}
 
-/// Make sure the tap sits on `front_pid`, the app that holds key focus.
-fn ensure_tap(front_pid: i32) -> bool {
-    {
-        let mut st = lock();
-        if st.tap.as_ref().is_some_and(|tap| tap.pid == front_pid) {
-            return true;
+        if self.entries.len() >= MAX_CACHED_TAPS {
+            if let Some((&evict_pid, _)) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, state)| state.last_activity(now))
+            {
+                if let Some(TapState::Ready { flags, port, .. }) = self.entries.remove(&evict_pid) {
+                    flags.retire();
+                    retired = Some(port);
+                }
+            }
         }
-        if let Some(old) = st.tap.take() {
-            stop_tap(old);
+
+        let generation = self.alloc_generation();
+        self.entries
+            .insert(pid, TapState::Starting { generation, stamp });
+        (AcquireTap::Spawn { generation }, retired)
+    }
+
+    /// Transition `Starting` -> `Ready` if `key.generation` is still current.
+    /// Returns `false` if the slot was already superseded or evicted.
+    fn mark_ready(
+        &mut self,
+        key: TapKey,
+        stamp: Option<ProcessStamp>,
+        port: P,
+        flags: Arc<TapFlags>,
+        now: Instant,
+    ) -> bool {
+        let matches = matches!(
+            self.entries.get(&key.pid),
+            Some(TapState::Starting { generation: g, .. }) if *g == key.generation
+        );
+        if !matches {
+            return false;
+        }
+        self.entries.insert(
+            key.pid,
+            TapState::Ready {
+                generation: key.generation,
+                reuse_seq: 0,
+                stamp,
+                port,
+                last_used: now,
+                flags,
+            },
+        );
+        true
+    }
+
+    fn reuse_seq(&self, key: TapKey) -> Option<u64> {
+        match self.entries.get(&key.pid) {
+            Some(TapState::Ready {
+                generation: g,
+                reuse_seq,
+                flags,
+                ..
+            }) if *g == key.generation && !flags.is_retired() => Some(*reuse_seq),
+            _ => None,
         }
     }
-    let Some(tap) = spawn_tap(front_pid, tap_callback) else {
-        tracing::warn!(front_pid, "key-focus guard: event tap unavailable");
-        return false;
-    };
-    if let Some(old) = lock().tap.replace(tap) {
-        stop_tap(old);
+
+    fn mark_failed(&mut self, key: TapKey, stamp: Option<ProcessStamp>, now: Instant) {
+        let matches = matches!(
+            self.entries.get(&key.pid),
+            Some(TapState::Starting { generation: g, .. }) if *g == key.generation
+        );
+        if matches {
+            self.entries.insert(
+                key.pid,
+                TapState::Failed {
+                    stamp,
+                    failed_at: now,
+                },
+            );
+        }
     }
-    true
+
+    /// Decide on the run-loop tick whether the tap stays alive (`true`) or
+    /// should be torn down (`false`, returning any removed retained port so the
+    /// caller can drop it outside the mutex).
+    fn keep_alive(
+        &mut self,
+        key: TapKey,
+        observed_seq: u64,
+        wanted: bool,
+        current_stamp: Option<ProcessStamp>,
+        now: Instant,
+    ) -> (bool, Option<P>) {
+        let Some(TapState::Ready {
+            generation: g,
+            reuse_seq,
+            stamp,
+            last_used,
+            flags,
+            ..
+        }) = self.entries.get_mut(&key.pid)
+        else {
+            return (false, None);
+        };
+        if *g != key.generation || flags.is_retired() {
+            return (false, None);
+        }
+        if stamp.is_some() && current_stamp != *stamp {
+            flags.retire();
+            let removed = match self.entries.remove(&key.pid) {
+                Some(TapState::Ready { port, .. }) => Some(port),
+                _ => None,
+            };
+            return (false, removed);
+        }
+        if wanted || *reuse_seq != observed_seq {
+            *last_used = now;
+            flags.active.store(true, Ordering::SeqCst);
+            return (true, None);
+        }
+        flags.active.store(false, Ordering::SeqCst);
+        let idle = now
+            .checked_duration_since(*last_used)
+            .unwrap_or(Duration::ZERO);
+        if stamp.is_some() && idle < TAP_IDLE_TTL {
+            return (true, None);
+        }
+        flags.retire();
+        let removed = match self.entries.remove(&key.pid) {
+            Some(TapState::Ready { port, .. }) => Some(port),
+            _ => None,
+        };
+        (false, removed)
+    }
+
+    fn remove_if_generation(&mut self, key: TapKey) -> Option<P> {
+        let matches = match self.entries.get(&key.pid) {
+            Some(TapState::Ready { generation: g, .. }) => *g == key.generation,
+            Some(TapState::Starting { generation: g, .. }) => *g == key.generation,
+            _ => false,
+        };
+        if !matches {
+            return None;
+        }
+        match self.entries.remove(&key.pid) {
+            Some(TapState::Ready { flags, port, .. }) => {
+                flags.retire();
+                Some(port)
+            }
+            _ => None,
+        }
+    }
 }
 
-/// Make sure a guarded target has a tap that hides the driver's own theft.
-fn ensure_target_tap(target_pid: i32) -> bool {
-    if lock().target_taps.contains_key(&target_pid) {
-        return true;
-    }
-    let Some(tap) = spawn_tap(target_pid, target_tap_callback) else {
-        return false;
-    };
-    if let Some(old) = lock().target_taps.insert(target_pid, tap) {
-        stop_tap(old);
-    }
-    true
+fn tap_pool() -> &'static Mutex<TapPool> {
+    static POOL: OnceLock<Mutex<TapPool>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(TapPool::new()))
 }
 
-/// Tap on a guarded target: drop the "lost key focus" notice the driver's id
-/// lookup sends it while its menu holds the keyboard. AppKit ends menu
-/// tracking on that notice, which closed popups and context menus the action
-/// had just opened. Every other event passes, including the driver's own
-/// key-focus changes outside a lookup: the tap outlives the action by the
-/// tail, and a foreground action that follows (bring_to_front, then
-/// invoke_menu) needs AppKit to see them, or its menu items validate against
-/// a stale key window (0.35.4 gate, harness_appkit_invoke_menu_live_path).
-extern "C" fn target_tap_callback(
+fn lock_pool<P>(pool: &Mutex<TapPool<P>>) -> std::sync::MutexGuard<'_, TapPool<P>> {
+    pool.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_tap_pool() -> std::sync::MutexGuard<'static, TapPool> {
+    lock_pool(tap_pool())
+}
+
+/// Acquire a pooled tap and synchronize `KEY_FOCUS` listener registration while
+/// still holding `TapPool` (strictly acyclic lock order `TapPool -> FocusState`,
+/// since `FocusState` never locks `TapPool`). Any evicted or replaced retained
+/// port is dropped after releasing `TapPool`.
+fn acquire_with_listener<P: TapPort>(
+    pool: &Mutex<TapPool<P>>,
+    pid: i32,
+    stamp: Option<ProcessStamp>,
+    now: Instant,
+    add_listener: impl FnOnce(i32, usize),
+    remove_listener: impl FnOnce(usize),
+) -> AcquireTap<P> {
+    let (action, retired) = {
+        let mut guard = lock_pool(pool);
+        let (action, retired) = guard.acquire(pid, stamp, now);
+        if let Some(ref old_port) = retired {
+            remove_listener(old_port.id());
+        }
+        if let AcquireTap::Reuse { ref port, .. } = action {
+            add_listener(pid, port.id());
+        }
+        (action, retired)
+    };
+    drop(retired);
+    action
+}
+
+fn retire_with_listener<P: TapPort>(
+    pool: &Mutex<TapPool<P>>,
+    key: TapKey,
+    port_id: usize,
+    flags: &TapFlags,
+    remove_listener: impl FnOnce(usize),
+) {
+    flags.retire();
+    let removed = {
+        let mut guard = lock_pool(pool);
+        let removed = guard.remove_if_generation(key);
+        remove_listener(port_id);
+        removed
+    };
+    drop(removed);
+}
+
+/// The tap callback whose `user_info` points to its own [`TapContext`].
+extern "C" fn on_notice(
     _proxy: *mut c_void,
     event_type: u32,
     event: *mut c_void,
-    _user_info: *mut c_void,
+    user_info: *mut c_void,
 ) -> *mut c_void {
+    if user_info.is_null() {
+        return event;
+    }
+    // SAFETY: `user_info` is the heap-allocated `TapContext` created for this
+    // tap and kept alive until after its run loop exits, its source is removed
+    // and invalidated, and `CFMachPortInvalidate` finishes.
+    let ctx = unsafe { &*(user_info as *const TapContext) };
     if event_type == TAP_DISABLED_BY_TIMEOUT || event_type == TAP_DISABLED_BY_USER_INPUT {
-        let st = lock();
-        for tap in st.target_taps.values() {
-            unsafe { CGEventTapEnable(tap.port as *mut c_void, true) };
+        if ctx.flags.handle_disabled() {
+            if let Some(port) = ctx.port.get() {
+                unsafe { CGEventTapEnable(port.as_ptr(), true) };
+            }
         }
         return event;
     }
-    if event.is_null() {
+    if event.is_null() || event_type != FOCUS_NOTICE_TYPE || !ctx.flags.is_active() {
         return event;
     }
-    let (subtype, thief) = unsafe {
-        (
-            CGEventGetIntegerValueField(event, FIELD_SUBTYPE),
-            CGEventGetIntegerValueField(event, FIELD_THIEF_PID),
-        )
-    };
-    let in_lookup = lock()
-        .lookup_until
-        .is_some_and(|until| Instant::now() < until);
-    if in_lookup && is_own_theft_notice(event_type, subtype, thief, std::process::id() as i32) {
+    let field = |field| unsafe { CGEventGetIntegerValueField(event, field) };
+    if is_key_focus_loss(event_type, || field(FIELD_SUBTYPE))
+        && KEY_FOCUS.lost(ctx.pid, field(FIELD_THIEF_PID))
+    {
         std::ptr::null_mut()
     } else {
         event
     }
 }
 
-/// Whether a notice tells its receiver that the driver itself took key focus.
-fn is_own_theft_notice(event_type: u32, subtype: i64, thief_pid: i64, own_pid: i32) -> bool {
-    classify_notice(event_type, subtype, thief_pid, own_pid, |_| false) == NoticeAction::DropOwn
-}
+/// Reuse a warm persistent event tap for `pid` when available, or start one
+/// single-flight on a run-loop thread with a short bounded wait so WindowServer
+/// contention never stalls an action for multiple seconds.
+fn tap(pid: i32) -> bool {
+    /// `kCFRunLoopRunFinished`: the tap's port died, with its process.
+    const FINISHED: i32 = 1;
+    let stamp = crate::ax::enablement::process_start_stamp(pid);
+    let now = Instant::now();
+    let generation = match acquire_with_listener(
+        tap_pool(),
+        pid,
+        stamp,
+        now,
+        |p, id| KEY_FOCUS.add_listener(p, id),
+        |id| KEY_FOCUS.remove_listener(id),
+    ) {
+        AcquireTap::Reuse {
+            port,
+            flags,
+            reenable,
+        } => {
+            if reenable && !flags.is_retired() {
+                // `port` is a retained clone, so even concurrent invalidation
+                // and pool eviction cannot free the `CFMachPort` during this call.
+                unsafe { CGEventTapEnable(port.as_ptr(), true) };
+            }
+            return true;
+        }
+        AcquireTap::InFlight | AcquireTap::Cooldown => return false,
+        AcquireTap::Spawn { generation } => generation,
+    };
+    let key = TapKey { pid, generation };
 
-/// Install a focus-notice tap on `pid` on its own run-loop thread.
-fn spawn_tap(
-    pid: i32,
-    callback: extern "C" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> *mut c_void,
-) -> Option<Tap> {
-    let (tx, rx) = std::sync::mpsc::channel::<Option<(usize, usize)>>();
+    let (ready, tapped) = std::sync::mpsc::sync_channel::<bool>(1);
     let spawned = std::thread::Builder::new()
         .name("cua-key-focus-guard".into())
         .spawn(move || unsafe {
+            let flags = Arc::new(TapFlags::new());
+            let ctx = Box::into_raw(Box::new(TapContext {
+                pid,
+                flags: Arc::clone(&flags),
+                port: OnceLock::new(),
+            }));
             let mask = 1u64 << FOCUS_NOTICE_TYPE;
             // kCGHeadInsertEventTap = 0, kCGEventTapOptionDefault = 0.
-            let port = CGEventTapCreateForPid(pid, 0, 0, mask, callback, std::ptr::null_mut());
-            if port.is_null() {
-                let _ = tx.send(None);
+            let raw_port = CGEventTapCreateForPid(pid, 0, 0, mask, on_notice, ctx.cast());
+            let Some(port) = RetainedMachPort::from_owned(raw_port) else {
+                flags.retire();
+                lock_tap_pool().mark_failed(key, stamp, Instant::now());
+                let _ = ready.send(false);
+                drop(Box::from_raw(ctx));
                 return;
-            }
-            let source = CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0);
+            };
+            let _ = (&*ctx).port.set(port.clone());
+            let source = CFMachPortCreateRunLoopSource(std::ptr::null(), port.as_ptr(), 0);
             if source.is_null() {
-                CFMachPortInvalidate(port);
-                CFRelease(port);
-                let _ = tx.send(None);
+                flags.retire();
+                lock_tap_pool().mark_failed(key, stamp, Instant::now());
+                let _ = ready.send(false);
+                port.invalidate();
+                drop(Box::from_raw(ctx));
                 return;
             }
             let run_loop = CFRunLoopGetCurrent();
-            CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
-            CGEventTapEnable(port, true);
-            let _ = tx.send(Some((port as usize, run_loop as usize)));
-            CFRunLoopRun();
-            CFMachPortInvalidate(port);
+            CFRunLoopAddSource(run_loop, source, kCFRunLoopDefaultMode);
+            CGEventTapEnable(port.as_ptr(), true);
+            let registered = {
+                let mut pool = lock_tap_pool();
+                if pool.mark_ready(key, stamp, port.clone(), Arc::clone(&flags), Instant::now()) {
+                    KEY_FOCUS.add_listener(pid, port.id());
+                    true
+                } else {
+                    false
+                }
+            };
+            if !registered {
+                // Superseded or evicted while `CGEventTapCreateForPid` was running.
+                flags.retire();
+                let _ = ready.send(false);
+                CFRunLoopRemoveSource(run_loop, source, kCFRunLoopDefaultMode);
+                CFRunLoopSourceInvalidate(source);
+                port.invalidate();
+                CFRelease(source);
+                drop(Box::from_raw(ctx));
+                return;
+            }
+            let _ = ready.send(true);
+            while CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, 0) != FINISHED {
+                let Some(observed_seq) = lock_tap_pool().reuse_seq(key) else {
+                    break;
+                };
+                let wanted = KEY_FOCUS.keep_listener(pid, port.id());
+                let stamp_for_check = if wanted {
+                    stamp
+                } else {
+                    crate::ax::enablement::process_start_stamp(pid)
+                };
+                let (stay, removed) = {
+                    let mut pool = lock_tap_pool();
+                    let (keep, removed) =
+                        pool.keep_alive(key, observed_seq, wanted, stamp_for_check, Instant::now());
+                    if !keep {
+                        KEY_FOCUS.remove_listener(port.id());
+                    }
+                    (keep, removed)
+                };
+                drop(removed);
+                if !stay {
+                    break;
+                }
+            }
+            retire_with_listener(tap_pool(), key, port.id(), &flags, |id| {
+                KEY_FOCUS.remove_listener(id);
+            });
+            CFRunLoopRemoveSource(run_loop, source, kCFRunLoopDefaultMode);
+            CFRunLoopSourceInvalidate(source);
+            port.invalidate();
             CFRelease(source);
-            CFRelease(port);
+            drop(Box::from_raw(ctx));
         });
     if spawned.is_err() {
-        return None;
+        lock_tap_pool().mark_failed(key, stamp, Instant::now());
+        tracing::warn!(pid, "key-focus guard: failed to spawn event tap thread");
+        return false;
     }
-    match rx.recv_timeout(Duration::from_secs(2)) {
-        Ok(Some((port, run_loop))) => Some(Tap {
-            pid,
-            port,
-            run_loop,
-        }),
-        _ => None,
+    match tapped.recv_timeout(TAP_READY_WAIT) {
+        Ok(true) => true,
+        Ok(false) => {
+            tracing::warn!(pid, "key-focus guard: event tap unavailable");
+            false
+        }
+        Err(_) => {
+            tracing::debug!(
+                pid,
+                wait_ms = TAP_READY_WAIT.as_millis() as u64,
+                "key-focus guard: event tap still initializing in background"
+            );
+            false
+        }
     }
-}
-
-fn stop_tap(tap: Tap) {
-    unsafe {
-        CGEventTapEnable(tap.port as *mut c_void, false);
-        CFRunLoopStop(tap.run_loop as *mut c_void);
-    }
-}
-
-/// Remove the tap once nothing has been guarded for a while, so the driver
-/// does not keep a tap on the user's app between tasks.
-fn schedule_idle_teardown() {
-    let _ = std::thread::Builder::new()
-        .name("cua-key-focus-guard-idle".into())
-        .spawn(|| {
-            std::thread::sleep(TAIL + Duration::from_secs(1));
-            let mut st = lock();
-            let now = Instant::now();
-            st.guarded
-                .retain(|_, (leases, until, _)| *leases > 0 || now < *until);
-            let idle: Vec<i32> = st
-                .target_taps
-                .keys()
-                .filter(|pid| !st.guarded.contains_key(pid))
-                .copied()
-                .collect();
-            for pid in idle {
-                if let Some(tap) = st.target_taps.remove(&pid) {
-                    stop_tap(tap);
-                }
-            }
-            if st.guarded.is_empty() {
-                if let Some(tap) = st.tap.take() {
-                    stop_tap(tap);
-                }
-            }
-        });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const OWN: i32 = 100;
-
     #[test]
-    fn a_guarded_target_theft_is_released_and_swallowed() {
-        let action = classify_notice(21, 0x4000, 42, OWN, |pid| pid == 42);
-        assert_eq!(action, NoticeAction::ReleaseAndDrop);
+    fn only_a_key_focus_loss_reaches_the_guard() {
+        assert!(is_key_focus_loss(21, || 0x4000));
+        // "Key focus returned" and other subtypes are never touched.
+        for subtype in [0x8000, 0x2000] {
+            assert!(!is_key_focus_loss(21, || subtype));
+        }
+        // Other event types are never touched.
+        for kind in [10, 13] {
+            assert!(!is_key_focus_loss(kind, || 0x4000));
+        }
     }
 
-    fn win(pid: i32, layer: i32, z_index: usize) -> crate::windows::WindowInfo {
-        crate::windows::WindowInfo {
-            window_id: z_index as u32,
+    fn desc(
+        window_id: u32,
+        pid: i32,
+        layer: i32,
+        size: f64,
+        is_on_screen: bool,
+    ) -> crate::windows::WindowDescription {
+        crate::windows::WindowDescription {
+            window_id,
             pid,
             app_name: String::new(),
             title: String::new(),
             bounds: crate::windows::WindowBounds {
                 x: 0.0,
                 y: 0.0,
-                width: 400.0,
-                height: 300.0,
+                width: size,
+                height: size,
             },
             layer,
-            z_index: Some(z_index),
-            is_on_screen: true,
-            current_space_id: None,
-            on_current_space: None,
-            space_ids: None,
+            is_on_screen,
+            alpha: 1.0,
         }
     }
 
     #[test]
-    fn only_the_targets_own_activation_is_reverted() {
-        // The target is WindowServer's front process: it activated itself.
-        assert!(super::target_self_activated(Some(7), 7, OWN));
-        // The user's app is still in front, or a third app took it (not ours
-        // to undo), or nothing is known.
-        assert!(!super::target_self_activated(Some(OWN), 7, OWN));
-        assert!(!super::target_self_activated(Some(9), 7, OWN));
-        assert!(!super::target_self_activated(None, 7, OWN));
-        // A target that is the user's app is never reverted.
-        assert!(!super::target_self_activated(Some(7), 7, 7));
+    fn description_ordering_matches_front_to_back_stacking() {
+        // Front-to-back order (index 0 is frontmost).
+        let raised = stacked(&[
+            desc(1, 42, 0, 400.0, true),
+            desc(2, 7, 0, 400.0, true),
+            desc(3, 7, 0, 400.0, true),
+        ]);
+        assert!(raised.raised(42, 7));
+        assert!(!raised.covered(42, 1));
+
+        let below = stacked(&[desc(2, 7, 0, 400.0, true), desc(1, 42, 0, 400.0, true)]);
+        assert!(!below.raised(42, 7));
+        assert!(below.covered(42, 1));
+
+        // Menus, 1x1 helpers, and off-screen windows do not count.
+        let ignored = stacked(&[
+            desc(9, 42, 101, 200.0, true),
+            desc(8, 42, 0, 1.0, true),
+            desc(7, 42, 0, 400.0, false),
+            desc(4, 7, 25, 400.0, true),
+            desc(5, 7, 0, 400.0, true),
+            desc(6, 42, 0, 400.0, true),
+        ]);
+        assert!(!ignored.raised(42, 7));
+        assert!(ignored.covered(42, 6));
+        assert!(!ignored.covered(42, 99));
+        assert!(!ignored.covered(42, 7), "off screen");
     }
 
-    #[test]
-    fn a_target_window_above_the_users_window_is_detected() {
-        // z_index: higher is closer to the front.
-        let raised = [win(7, 0, 3), win(42, 0, 5), win(7, 0, 4)];
-        assert!(target_above_front_in(&raised, 42, 7));
-        let below = [win(7, 0, 5), win(42, 0, 3)];
-        assert!(!target_above_front_in(&below, 42, 7));
-        // A menu-level window does not count; only normal windows are raised.
-        let menu_only = [win(7, 0, 4), win(42, 101, 9), win(42, 0, 2)];
-        assert!(!target_above_front_in(&menu_only, 42, 7));
-        // Without a window of either app there is nothing to restore.
-        assert!(!target_above_front_in(&[win(42, 0, 9)], 42, 7));
+    #[derive(Debug)]
+    struct FakePort {
+        id: usize,
+        refs: Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    /// The target's tap hides only the driver's own id lookup: AppKit closes
-    /// an open menu when its app is told it lost key focus (0.35.3 release
-    /// gate: popup click, popup set_value and context menu all closed).
-    #[test]
-    fn the_target_tap_drops_only_the_drivers_own_theft_notice() {
-        assert!(is_own_theft_notice(21, 0x4000, OWN as i64, OWN));
-        // Another app taking key focus still closes the menu, as it should.
-        assert!(!is_own_theft_notice(21, 0x4000, 42, OWN));
-        // Other notices and event types pass.
-        assert!(!is_own_theft_notice(21, 0x2000, OWN as i64, OWN));
-        assert!(!is_own_theft_notice(10, 0x4000, OWN as i64, OWN));
-    }
-
-    #[test]
-    fn an_intentional_activation_ends_the_guard() {
-        let now = Instant::now();
-        let later = now + Duration::from_secs(3);
-        let (e, next) = (Epoch::now(), Epoch::now().next());
-        // Live lease or tail, same epoch: guarded.
-        assert!(guard_applies(1, now, e, now, e));
-        assert!(guard_applies(0, later, e, now, e));
-        // The driver activated an app since (bring_to_front in the tail):
-        // the target's key-focus change is that activation, not a menu.
-        assert!(!guard_applies(0, later, e, now, next));
-        assert!(!guard_applies(1, later, e, now, next));
-        // Tail over.
-        assert!(!guard_applies(0, now, e, later, e));
-    }
-
-    #[test]
-    fn the_drivers_own_theft_is_swallowed() {
-        assert_eq!(
-            classify_notice(21, 0x4000, OWN as i64, OWN, |_| false),
-            NoticeAction::DropOwn
-        );
-    }
-
-    #[test]
-    fn other_apps_and_other_notices_pass_through() {
-        // An app the driver is not acting on keeps normal macOS behaviour.
-        assert_eq!(
-            classify_notice(21, 0x4000, 7, OWN, |pid| pid == 42),
-            NoticeAction::Pass
-        );
-        // "Key focus returned" and other subtypes are never touched.
-        assert_eq!(
-            classify_notice(21, 0x8000, 42, OWN, |_| true),
-            NoticeAction::Pass
-        );
-        // Other event types are never touched.
-        assert_eq!(
-            classify_notice(13, 0x4000, 42, OWN, |_| true),
-            NoticeAction::Pass
-        );
-        // A malformed pid passes.
-        assert_eq!(
-            classify_notice(21, 0x4000, i64::MAX, OWN, |_| true),
-            NoticeAction::Pass
-        );
-    }
-
-    #[test]
-    fn the_targets_theft_is_the_newest_live_one_below_the_drivers() {
-        // The target stole id 41 and the driver's lookup took 42.
-        let mut tried = Vec::new();
-        let released = release_newest_theft_below(42, |id| {
-            tried.push(id);
-            if id == 41 {
-                0
-            } else {
-                1010
+    impl FakePort {
+        fn new(id: usize) -> Self {
+            Self {
+                id,
+                refs: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
             }
-        });
-        assert_eq!(released, Some(41));
-        assert_eq!(tried, vec![41]);
+        }
 
-        // Another app stole in between and already let go: skip its id.
-        assert_eq!(
-            release_newest_theft_below(42, |id| if id == 40 { 0 } else { 1010 }),
-            Some(40)
-        );
-
-        // Nothing live within reach: nothing is released, and the search
-        // never goes further back than the slack allows.
-        let mut tried = Vec::new();
-        let released = release_newest_theft_below(42, |id| {
-            tried.push(id);
-            1010
-        });
-        assert_eq!(released, None);
-        assert_eq!(tried, vec![41, 40, 39, 38]);
-
-        // Id 0 means "no theft" and is never released.
-        let mut tried = Vec::new();
-        release_newest_theft_below(2, |id| {
-            tried.push(id);
-            1010
-        });
-        assert!(!tried.contains(&0));
+        fn ref_count(&self) -> usize {
+            self.refs.load(Ordering::Acquire)
+        }
     }
 
-    /// Arming the guard runs before every background action, while the user
-    /// may be typing. It must not steal key focus: a key event that reached
-    /// WindowServer in that instant went to the driver and was lost (0.35.2,
-    /// one keystroke in about 600 to 2500 during an agent run).
+    impl Clone for FakePort {
+        fn clone(&self) -> Self {
+            let prev = self.refs.fetch_add(1, Ordering::AcqRel);
+            assert!(prev > 0, "cloned a freed port {}", self.id);
+            Self {
+                id: self.id,
+                refs: Arc::clone(&self.refs),
+            }
+        }
+    }
+
+    impl Drop for FakePort {
+        fn drop(&mut self) {
+            let prev = self.refs.fetch_sub(1, Ordering::AcqRel);
+            assert!(prev > 0, "double-freed port {}", self.id);
+        }
+    }
+
+    impl TapPort for FakePort {
+        fn id(&self) -> usize {
+            assert!(self.ref_count() > 0, "used a freed port {}", self.id);
+            self.id
+        }
+    }
+
     #[test]
-    fn arming_the_guard_never_steals_key_focus() {
-        let source = include_str!("key_focus_guard.rs");
-        let body = |name: &str| {
-            let start = source
-                .find(&format!("pub fn {name}("))
-                .unwrap_or_else(|| panic!("{name} not found"));
-            let end = source[start..].find("\n}\n").expect("end of fn") + start;
-            &source[start..end]
+    fn tap_pool_reuses_single_flights_evicts_and_invalidates_on_pid_reuse() {
+        let mut pool: TapPool<FakePort> = TapPool::new();
+        let t0 = Instant::now();
+        let stamp_a = Some((1000, 1));
+        let stamp_b = Some((2000, 2));
+
+        // First acquire spawns; concurrent acquire for same (pid, stamp) is InFlight.
+        let (action, retired) = pool.acquire(10, stamp_a, t0);
+        assert!(retired.is_none());
+        let gen1 = match action {
+            AcquireTap::Spawn { generation } => generation,
+            other => panic!("expected Spawn, got {other:?}"),
         };
-        let protect = body("protect");
-        for call in ["steal_key_focus", "calibrate", "release_target_theft"] {
-            assert!(!protect.contains(call), "protect() must not call {call}");
+        let key1 = TapKey {
+            pid: 10,
+            generation: gen1,
+        };
+        assert!(matches!(
+            pool.acquire(10, stamp_a, t0).0,
+            AcquireTap::InFlight
+        ));
+
+        // Stale generation cannot mark ready; current generation transitions to Ready.
+        let stale_flags = Arc::new(TapFlags::new());
+        assert!(!pool.mark_ready(
+            TapKey {
+                pid: 10,
+                generation: gen1 + 99,
+            },
+            stamp_a,
+            FakePort::new(0x1),
+            stale_flags,
+            t0,
+        ));
+        let flags1 = Arc::new(TapFlags::new());
+        let port1 = FakePort::new(0x1111);
+        assert!(pool.mark_ready(key1, stamp_a, port1.clone(), Arc::clone(&flags1), t0));
+        assert!(flags1.is_active());
+        assert_eq!(port1.ref_count(), 2);
+
+        // Subsequent acquire returns a retained clone without spawning.
+        match pool.acquire(10, stamp_a, t0 + Duration::from_secs(5)).0 {
+            AcquireTap::Reuse {
+                port,
+                flags,
+                reenable,
+            } => {
+                assert_eq!(port.id(), 0x1111);
+                assert!(Arc::ptr_eq(&flags, &flags1));
+                assert!(!reenable);
+                assert_eq!(port1.ref_count(), 3);
+            }
+            other => panic!("expected Reuse, got {other:?}"),
+        }
+        assert_eq!(port1.ref_count(), 2);
+
+        // When no longer wanted, tap stays parked (active = false) inside TAP_IDLE_TTL.
+        let seq = pool.reuse_seq(key1).unwrap();
+        let (keep, removed) =
+            pool.keep_alive(key1, seq, false, stamp_a, t0 + Duration::from_secs(60));
+        assert!(keep);
+        assert!(removed.is_none());
+        assert!(!flags1.is_active());
+
+        // Disable notification while parked marks needs_reenable and does not
+        // re-enable immediately; next acquire returns reenable = true.
+        assert!(!flags1.handle_disabled());
+        match pool.acquire(10, stamp_a, t0 + Duration::from_secs(61)).0 {
+            AcquireTap::Reuse { port, reenable, .. } => {
+                assert_eq!(port.id(), 0x1111);
+                assert!(reenable);
+            }
+            other => panic!("expected Reuse with reenable, got {other:?}"),
+        }
+        // While active, handle_disabled returns true immediately once.
+        assert!(flags1.handle_disabled());
+        // Concurrent reuse (sequence mismatch) prevents keep_alive from clearing active.
+        assert!(
+            pool.keep_alive(key1, seq, false, stamp_a, t0 + Duration::from_secs(61))
+                .0
+        );
+        assert!(flags1.is_active());
+
+        // PID reuse (different start stamp) retires and returns the old retained port.
+        let (action2, retired1) = pool.acquire(10, stamp_b, t0 + Duration::from_secs(62));
+        let gen2 = match action2 {
+            AcquireTap::Spawn { generation } => generation,
+            other => panic!("expected Spawn on PID reuse, got {other:?}"),
+        };
+        assert_eq!(retired1.as_ref().map(TapPort::id), Some(0x1111));
+        assert_ne!(gen2, gen1);
+        assert!(flags1.is_retired());
+        // Retired tap's handle_disabled never triggers re-enable.
+        assert!(!flags1.handle_disabled());
+        drop(retired1);
+        assert_eq!(port1.ref_count(), 1);
+
+        let key2 = TapKey {
+            pid: 10,
+            generation: gen2,
+        };
+        let flags2 = Arc::new(TapFlags::new());
+        let port2 = FakePort::new(0x2222);
+        assert!(pool.mark_ready(
+            key2,
+            stamp_b,
+            port2.clone(),
+            Arc::clone(&flags2),
+            t0 + Duration::from_secs(62),
+        ));
+
+        // Idle past TAP_IDLE_TTL evicts and retires the tap.
+        let seq2 = pool.reuse_seq(key2).unwrap();
+        let (keep2, removed2) = pool.keep_alive(
+            key2,
+            seq2,
+            false,
+            stamp_b,
+            t0 + Duration::from_secs(62) + TAP_IDLE_TTL,
+        );
+        assert!(!keep2);
+        assert_eq!(removed2.as_ref().map(TapPort::id), Some(0x2222));
+        assert!(flags2.is_retired());
+        assert!(!flags2.is_active());
+
+        // Failed creation enters cooldown for TAP_RETRY_COOLDOWN, then retries.
+        let gen_fail = match pool.acquire(20, stamp_a, t0).0 {
+            AcquireTap::Spawn { generation } => generation,
+            other => panic!("expected Spawn, got {other:?}"),
+        };
+        pool.mark_failed(
+            TapKey {
+                pid: 20,
+                generation: gen_fail,
+            },
+            stamp_a,
+            t0,
+        );
+        assert!(matches!(
+            pool.acquire(20, stamp_a, t0 + Duration::from_secs(1)).0,
+            AcquireTap::Cooldown
+        ));
+        assert!(matches!(
+            pool.acquire(20, stamp_a, t0 + TAP_RETRY_COOLDOWN).0,
+            AcquireTap::Spawn { .. }
+        ));
+
+        // Bounded eviction at MAX_CACHED_TAPS retires and returns the oldest entry.
+        let mut bounded: TapPool<FakePort> = TapPool::new();
+        let mut oldest_flags = None;
+        for i in 0..MAX_CACHED_TAPS {
+            let pid = 100 + i as i32;
+            let ts = t0 + Duration::from_secs(i as u64);
+            let g = match bounded.acquire(pid, Some((1, i as u64)), ts).0 {
+                AcquireTap::Spawn { generation } => generation,
+                other => panic!("expected Spawn, got {other:?}"),
+            };
+            let f = Arc::new(TapFlags::new());
+            assert!(bounded.mark_ready(
+                TapKey { pid, generation: g },
+                Some((1, i as u64)),
+                FakePort::new(i + 1),
+                Arc::clone(&f),
+                ts,
+            ));
+            if i == 0 {
+                oldest_flags = Some(f);
+            }
+        }
+        let (evict_action, evicted_port) =
+            bounded.acquire(999, Some((1, 999)), t0 + Duration::from_secs(100));
+        assert!(matches!(evict_action, AcquireTap::Spawn { .. }));
+        assert_eq!(evicted_port.as_ref().map(TapPort::id), Some(1));
+        assert_eq!(bounded.entries.len(), MAX_CACHED_TAPS);
+        assert!(!bounded.entries.contains_key(&100));
+        assert!(oldest_flags.unwrap().is_retired());
+    }
+
+    #[test]
+    fn tap_pool_concurrent_reuse_vs_eviction_and_teardown_never_frees_early_or_leaks_listener() {
+        let pool: Arc<Mutex<TapPool<FakePort>>> = Arc::new(Mutex::new(TapPool::new()));
+        let listeners: Arc<Mutex<HashMap<i32, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let add = |listeners: &Mutex<HashMap<i32, usize>>, pid: i32, id: usize| {
+            listeners.lock().unwrap().insert(pid, id);
+        };
+        let remove = |listeners: &Mutex<HashMap<i32, usize>>, id: usize| {
+            listeners.lock().unwrap().retain(|_, live| *live != id);
+        };
+
+        let t0 = Instant::now();
+        let stamp_a = Some((500, 1));
+        let stamp_b = Some((600, 2));
+
+        // 1. Retained clone from Reuse survives concurrent teardown & pool drop.
+        let gen1 = match acquire_with_listener(
+            &pool,
+            42,
+            stamp_a,
+            t0,
+            |p, id| add(&listeners, p, id),
+            |id| remove(&listeners, id),
+        ) {
+            AcquireTap::Spawn { generation } => generation,
+            other => panic!("expected Spawn, got {other:?}"),
+        };
+        let key1 = TapKey {
+            pid: 42,
+            generation: gen1,
+        };
+        let owner_port = FakePort::new(0xA001);
+        let refs_handle = Arc::clone(&owner_port.refs);
+        let flags1 = Arc::new(TapFlags::new());
+        {
+            let mut guard = lock_pool(&pool);
+            assert!(guard.mark_ready(key1, stamp_a, owner_port.clone(), Arc::clone(&flags1), t0));
+            add(&listeners, 42, owner_port.id());
+        }
+        flags1.active.store(false, Ordering::SeqCst);
+        assert!(!flags1.handle_disabled());
+
+        let (reused_port, reused_flags, reenable) = match acquire_with_listener(
+            &pool,
+            42,
+            stamp_a,
+            t0 + Duration::from_secs(1),
+            |p, id| add(&listeners, p, id),
+            |id| remove(&listeners, id),
+        ) {
+            AcquireTap::Reuse {
+                port,
+                flags,
+                reenable,
+            } => (port, flags, reenable),
+            other => panic!("expected Reuse, got {other:?}"),
+        };
+        assert!(reenable);
+        assert_eq!(refs_handle.load(Ordering::Acquire), 3);
+
+        // Concurrent eviction + owner teardown run while caller still holds `reused_port`.
+        let gen2 = match acquire_with_listener(
+            &pool,
+            42,
+            stamp_b,
+            t0 + Duration::from_secs(2),
+            |p, id| add(&listeners, p, id),
+            |id| remove(&listeners, id),
+        ) {
+            AcquireTap::Spawn { generation } => generation,
+            other => panic!("expected Spawn on replacement, got {other:?}"),
+        };
+        assert!(listeners.lock().unwrap().is_empty());
+        retire_with_listener(&pool, key1, owner_port.id(), &flags1, |id| {
+            remove(&listeners, id);
+        });
+        drop(owner_port);
+        // Caller's clone is still valid (refcount == 1) and sees retired == true.
+        assert_eq!(refs_handle.load(Ordering::Acquire), 1);
+        assert_eq!(reused_port.id(), 0xA001);
+        assert!(reused_flags.is_retired());
+        drop(reused_port);
+        assert_eq!(refs_handle.load(Ordering::Acquire), 0);
+
+        // Clean up gen2 slot.
+        let key2 = TapKey {
+            pid: 42,
+            generation: gen2,
+        };
+        lock_pool(&pool).remove_if_generation(key2);
+
+        // 2. Multi-threaded barrier race: acquire vs teardown over many rounds.
+        for round in 0..200usize {
+            let pid = 77;
+            let stamp = Some((900, round as u64));
+            let now = t0 + Duration::from_secs(round as u64);
+            let gen = match acquire_with_listener(
+                &pool,
+                pid,
+                stamp,
+                now,
+                |p, id| add(&listeners, p, id),
+                |id| remove(&listeners, id),
+            ) {
+                AcquireTap::Spawn { generation } => generation,
+                other => panic!("expected Spawn in round {round}, got {other:?}"),
+            };
+            let key = TapKey {
+                pid,
+                generation: gen,
+            };
+            let port_id = 0xB000 + round;
+            let port = FakePort::new(port_id);
+            let flags = Arc::new(TapFlags::new());
+            {
+                let mut guard = lock_pool(&pool);
+                assert!(guard.mark_ready(key, stamp, port.clone(), Arc::clone(&flags), now));
+                add(&listeners, pid, port_id);
+            }
+
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let p_reuse = Arc::clone(&pool);
+            let l_reuse = Arc::clone(&listeners);
+            let b_reuse = Arc::clone(&barrier);
+            let reuser = std::thread::spawn(move || {
+                b_reuse.wait();
+                let res = acquire_with_listener(
+                    &p_reuse,
+                    pid,
+                    stamp,
+                    now + Duration::from_millis(1),
+                    |p, id| {
+                        l_reuse.lock().unwrap().insert(p, id);
+                    },
+                    |id| l_reuse.lock().unwrap().retain(|_, live| *live != id),
+                );
+                if let AcquireTap::Reuse {
+                    port,
+                    flags,
+                    reenable,
+                } = res
+                {
+                    if reenable && !flags.is_retired() {
+                        assert_eq!(port.id(), port_id);
+                    }
+                    // Simulate calling CGEventTapEnable after releasing TapPool.
+                    assert_eq!(port.id(), port_id);
+                }
+            });
+
+            barrier.wait();
+            retire_with_listener(&pool, key, port_id, &flags, |id| remove(&listeners, id));
+            drop(port);
+            reuser.join().unwrap();
+
+            // After teardown completes, the dead port must NEVER remain registered.
+            assert!(
+                listeners.lock().unwrap().get(&pid) != Some(&port_id),
+                "round {round}: stale dead listener {port_id:#x} leaked after teardown"
+            );
+            // Clean up any replacement Starting slot spawned if reuser arrived after teardown.
+            let mut guard = lock_pool(&pool);
+            if matches!(guard.entries.get(&pid), Some(TapState::Starting { .. })) {
+                guard.entries.remove(&pid);
+            }
         }
     }
 }

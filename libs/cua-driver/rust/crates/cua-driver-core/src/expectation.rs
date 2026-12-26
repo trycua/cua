@@ -27,7 +27,8 @@ const DEFAULT_STABLE_SAMPLES: u64 = 2;
 const MAX_STABLE_SAMPLES: u64 = 5;
 const MAX_PREDICATES: usize = 8;
 /// Interval between reads while a check waits for an element or a state:
-/// `expect` here, and `find`, `wait_for` and `expect` in batches.
+/// `expect` here, and `find`, `wait_for` and `expect` in batches, which
+/// retry a few times sooner before settling on it.
 pub(crate) const STATE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Default)]
@@ -231,37 +232,37 @@ fn tool_error_text(result: &ToolResult, fallback: &str) -> String {
 }
 
 pub struct VerifyStateTool {
+    def: ToolDef,
     provider: Arc<dyn ObservationProvider>,
 }
 
 impl VerifyStateTool {
     pub fn new(provider: Arc<dyn ObservationProvider>) -> Self {
-        Self { provider }
+        Self {
+            def: def(),
+            provider,
+        }
     }
 }
 
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| {
-        let contract = cua_driver_contract::tool_contract(VerifyStateInput::TOOL_NAME)
-            .expect("verify_state contract must be published");
-        ToolDef {
-            name: contract.name,
-            description: contract.description,
-            input_schema: contract.input_schema,
-            read_only: contract.annotations.read_only,
-            destructive: contract.annotations.destructive,
-            idempotent: contract.annotations.idempotent,
-            open_world: contract.annotations.open_world,
-        }
-    })
+fn def() -> ToolDef {
+    let contract = cua_driver_contract::tool_contract(VerifyStateInput::TOOL_NAME)
+        .expect("verify_state contract must be published");
+    ToolDef {
+        name: contract.name,
+        description: contract.description,
+        input_schema: contract.input_schema,
+        read_only: contract.annotations.read_only,
+        destructive: contract.annotations.destructive,
+        idempotent: contract.annotations.idempotent,
+        open_world: contract.annotations.open_world,
+    }
 }
 
 #[async_trait]
 impl Tool for VerifyStateTool {
     fn def(&self) -> &ToolDef {
-        def()
+        &self.def
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
@@ -783,6 +784,8 @@ fn project_element(element: &Value) -> Value {
         "value",
         "enabled",
         "selected",
+        "checked",
+        "expanded",
         "display_only",
         "frame",
     ] {

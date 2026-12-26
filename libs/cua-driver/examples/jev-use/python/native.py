@@ -68,7 +68,14 @@ RISK_CATEGORIES: tuple[RiskCategory, ...] = ("destructive", "send", "purchase", 
 # state, because Driver does not expose that state; it is the safe default.
 RISK_PHRASES: Mapping[RiskCategory, tuple[str, ...]] = {
     "destructive": (
-        "delete", "remove", "erase", "trash", "discard", "clear all", "format", "reset",
+        "delete",
+        "remove",
+        "erase",
+        "trash",
+        "discard",
+        "clear all",
+        "format",
+        "reset",
     ),
     "send": ("send", "submit", "post", "publish", "share", "reply"),
     "purchase": ("buy", "purchase", "pay", "checkout", "order", "subscribe"),
@@ -101,9 +108,7 @@ def slug(label: str) -> str:
 
     A label without ASCII alphanumerics becomes ``hex8(sha256(label))``.
     """
-    lowered = "".join(
-        char.lower() if char.isascii() and char.isalnum() else "-" for char in label
-    )
+    lowered = "".join(char.lower() if char.isascii() and char.isalnum() else "-" for char in label)
     value = re.sub(r"-+", "-", lowered).strip("-")[:SLUG_CHARS].strip("-")
     return value or hashlib.sha256(label.encode("utf-8")).hexdigest()[:8]
 
@@ -195,9 +200,9 @@ class NativeObservation:
         elements = tuple(
             sorted(
                 raw_elements,
-                key=lambda item: item.get("element_index")
-                if isinstance(item.get("element_index"), int)
-                else -1,
+                key=lambda item: (
+                    item.get("element_index") if isinstance(item.get("element_index"), int) else -1
+                ),
             )
         )
         degraded = _string(payload.get("degraded_reason")) if payload.get("degraded") else None
@@ -246,7 +251,9 @@ def _normalized(element: Mapping[str, Any]) -> str:
     return normalized_role(role) if isinstance(role, str) else ""
 
 
-def _in_macos_menu_bar(element: Mapping[str, Any], by_index: Mapping[int, Mapping[str, Any]]) -> bool:
+def _in_macos_menu_bar(
+    element: Mapping[str, Any], by_index: Mapping[int, Mapping[str, Any]]
+) -> bool:
     seen: set[int] = set()
     current: Mapping[str, Any] | None = element
     while current is not None:
@@ -260,9 +267,15 @@ def _in_macos_menu_bar(element: Mapping[str, Any], by_index: Mapping[int, Mappin
     return False
 
 
-def _is_macos_window_button(element: Mapping[str, Any], by_index: Mapping[int, Mapping[str, Any]]) -> bool:
+def _is_macos_window_button(
+    element: Mapping[str, Any], by_index: Mapping[int, Mapping[str, Any]]
+) -> bool:
     """An unlabeled, valueless button directly under the window root (close, minimize, zoom)."""
-    parent = by_index.get(element.get("parent_index")) if isinstance(element.get("parent_index"), int) else None
+    parent = (
+        by_index.get(element.get("parent_index"))
+        if isinstance(element.get("parent_index"), int)
+        else None
+    )
     return (
         _normalized(element) == "button"
         and parent is not None
@@ -278,7 +291,9 @@ def has_application_elements(observation: NativeObservation, platform: Platform)
     for element in observation.elements:
         if _normalized(element) in WINDOW_ROOT_ROLES:
             continue
-        if is_window_chrome(element.get("role"), platform) or _in_window_chrome(element, by_index, platform):
+        if is_window_chrome(element.get("role"), platform) or _in_window_chrome(
+            element, by_index, platform
+        ):
             continue
         if platform == "macos" and (
             _in_macos_menu_bar(element, by_index) or _is_macos_window_button(element, by_index)
@@ -308,7 +323,13 @@ class NativeControl:
 
 
 ExclusionReason = Literal[
-    "unknown_role", "window_chrome", "disabled", "off_screen", "unlabeled", "web_content", "no_token"
+    "unknown_role",
+    "window_chrome",
+    "disabled",
+    "off_screen",
+    "unlabeled",
+    "web_content",
+    "no_token",
 ]
 
 
@@ -396,7 +417,9 @@ def eligible_controls(
         key = (klass, label, path)
         ordinal = ordinals.get(key, 0)
         ordinals[key] = ordinal + 1
-        candidate_id = base if counts[base] == 1 else f"{base}:{_hex4([list(map(list, path)), ordinal])}"
+        candidate_id = (
+            base if counts[base] == 1 else f"{base}:{_hex4([list(map(list, path)), ordinal])}"
+        )
         if not ID_PATTERN.fullmatch(candidate_id):  # pragma: no cover - slug bounds this
             raise NativeObservationError("derived candidate ID is invalid")
         selected = element.get("selected")

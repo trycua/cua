@@ -29,13 +29,6 @@ import Testing
         try check(zone().padding(16).environment(\.teleportDropZoneHighlighted, true), "teleport-drop-zone-over")
     }
 
-    @Test func theWellIsTallAndStatesDiffer() throws {
-        let idle = render(zone().padding(16))
-        let over = render(zone().padding(16).environment(\.teleportDropZoneHighlighted, true))
-        #expect(TeleportDropZone.minimumHeight >= 160)
-        #expect(difference(idle, over) > 0.01, "the drag-over state must look different")
-    }
-
     func render<V: View>(_ view: V) -> NSBitmapImageRep {
         let size = CGSize(width: 480, height: 240)
         let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height)

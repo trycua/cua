@@ -21,8 +21,8 @@ use cua_driver_testkit::{ax, harness_app, spawn_in_job, Driver, McpDriver};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GWL_EXSTYLE, GW_HWNDPREV, WS_EX_TOPMOST,
+    FindWindowW, GetCursorPos, GetForegroundWindow, GetPropW, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GWL_EXSTYLE, GW_HWNDPREV, WS_EX_TOPMOST,
 };
 
 #[test]
@@ -66,19 +66,12 @@ fn agent_cursor_overlay_obeys_untargeted_and_targeted_z_order() {
 
         for (tool, arguments) in [
             (
-                "set_agent_cursor_enabled",
-                serde_json::json!({"enabled": true}),
+                "set_agent_cursor",
+                serde_json::json!({"enabled": true, "motion": {"glide_duration_ms": 100, "idle_hide_ms": 0}}),
             ),
             (
-                "set_agent_cursor_motion",
-                serde_json::json!({
-                    "glide_duration_ms": 100,
-                    "idle_hide_ms": 0
-                }),
-            ),
-            (
-                "move_cursor",
-                serde_json::json!({
+                "click",
+                serde_json::json!({"button":"none",
                     "x": x,
                     "y": y
                 }),
@@ -90,6 +83,11 @@ fn agent_cursor_overlay_obeys_untargeted_and_targeted_z_order() {
         std::thread::sleep(Duration::from_millis(350));
 
         let overlay = wait_for_overlay();
+        assert_eq!(
+            unsafe { GetPropW(overlay, windows::core::w!("NonRudeHWND")) }.0 as usize,
+            1,
+            "cursor overlay must opt out of Explorer full-screen detection"
+        );
         assert_eq!(
             unsafe { GetForegroundWindow() },
             foreground_before,
@@ -146,7 +144,7 @@ fn agent_cursor_overlay_obeys_untargeted_and_targeted_z_order() {
         let capture_session = "windows-agent-cursor-desktop-capture";
         let started = driver.call(
             "start_session",
-            serde_json::json!({"session": capture_session, "capture_scope": "desktop"}),
+            serde_json::json!({"session": capture_session}),
         );
         assert!(
             !started.is_error(),
@@ -259,10 +257,7 @@ fn agent_cursor_overlay_obeys_untargeted_and_targeted_z_order() {
         );
         assert_not_topmost(overlay);
 
-        let disabled = driver.call(
-            "set_agent_cursor_enabled",
-            serde_json::json!({"enabled": false}),
-        );
+        let disabled = driver.call("set_agent_cursor", serde_json::json!({"enabled": false}));
         assert!(
             !disabled.is_error(),
             "failed to disable agent cursor: {}",
@@ -304,10 +299,13 @@ fn agent_cursor_move_does_not_leak_input() {
         *evidence = recording_evidence(driver.recording_dir());
         let sentinel = ForegroundSentinel::launch(&mut driver);
         driver.start_behavior_recording();
-        let screen = driver.call("get_screen_size", serde_json::json!({}));
+        let screen = driver.call(
+            "get_desktop_state",
+            serde_json::json!({"metadata_only":"display"}),
+        );
         assert!(
             !screen.is_error(),
-            "get_screen_size failed: {}",
+            "display metadata failed: {}",
             screen.text()
         );
         let x = screen.structured()["width"].as_f64().unwrap_or(0.0) / 2.0;
@@ -316,19 +314,11 @@ fn agent_cursor_move_does_not_leak_input() {
             .observe_desktop(|| {
                 for (tool, arguments) in [
                     (
-                        "set_agent_cursor_enabled",
-                        serde_json::json!({"enabled": true}),
+                        "set_agent_cursor", serde_json::json!({"enabled": true, "motion": {"glide_duration_ms": 100, "idle_hide_ms": 0}}),
                     ),
                     (
-                        "set_agent_cursor_motion",
-                        serde_json::json!({
-                            "glide_duration_ms": 100,
-                            "idle_hide_ms": 0
-                        }),
-                    ),
-                    (
-                        "move_cursor",
-                        serde_json::json!({
+                        "click",
+                        serde_json::json!({"button":"none",
                             "x": x,
                             "y": y
                         }),
@@ -351,7 +341,7 @@ fn window_state(driver: &mut McpDriver, target: TargetWindow) -> cua_driver_test
         serde_json::json!({
             "pid": target.pid,
             "window_id": target.native_id,
-            "capture_mode": "ax"
+
         }),
     );
     assert!(

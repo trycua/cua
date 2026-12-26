@@ -31,11 +31,13 @@
 //! dedicated runtime; preview frames do not spawn subprocesses or poll for exit.
 
 use std::os::unix::fs::MetadataExt;
+mod adapter;
 mod transport;
+pub(super) use adapter::Adapter;
 use std::time::{Duration, Instant};
 
-use crate::interaction::operation_deadline;
 use crate::x11::WindowInfo;
+use cua_driver_core::desktop_state::foreground::operation_deadline;
 
 const FOCUS_CONFIRM: Duration = Duration::from_millis(500);
 const CALL_CAP: Duration = Duration::from_millis(800);
@@ -528,7 +530,7 @@ fn decode_capture(raw: &str) -> Option<Vec<u8>> {
 /// A zero `window_id` is a PID-only query and needs the PID to own exactly
 /// one window: another window's origin would place every element wrongly.
 ///
-/// `WindowRoute::OutputCrop` crops the Shell stage to this same frame
+/// `Backend::Wlr` crops the Shell stage to this same frame
 /// rectangle, and GTK's AT-SPI `CoordType::Window` coordinates are relative to
 /// that frame. Using Mutter's larger surface-buffer rectangle here shifts
 /// elements up and left by the client-side shadow extents whenever the window
@@ -557,6 +559,29 @@ fn select_window(windows: Vec<WindowInfo>, window_id: Option<u64>) -> Option<Win
     matches.next().is_none().then_some(window)
 }
 
+/// Fallible GNOME Shell window enumeration via the verified WinRects helper.
+///
+/// Returns `Ok(None)` when the helper has not been observed on this session
+/// (for example, on non-GNOME compositors or GNOME without the extension
+/// installed). Returns `Err` when a verified helper is owned and `GetRects`
+/// fails or returns malformed data, or when a previously verified helper
+/// becomes unreachable.
+pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Option<Vec<WindowInfo>>> {
+    let deadline = operation_deadline(CALL_CAP);
+    let Some(owner) = shell_owner(false, deadline) else {
+        if super::compositor_peer::session().shell {
+            anyhow::bail!("GNOME Shell helper became unavailable");
+        }
+        return Ok(None);
+    };
+    super::compositor_peer::session().shell = true;
+    let raw = transport::call(&owner, PATH, &format!("{IFACE}.GetRects"), &[], deadline)
+        .ok_or_else(|| anyhow::anyhow!("GNOME Shell helper GetRects call failed"))?;
+    let windows = parse_windows(&raw, filter_pid)
+        .ok_or_else(|| anyhow::anyhow!("GNOME Shell helper GetRects returned invalid data"))?;
+    Ok(Some(windows))
+}
+
 /// Enumerate GNOME Shell toplevels when the compositor helper is available.
 ///
 /// AT-SPI remains the source of accessibility elements, but it is a poor
@@ -565,30 +590,7 @@ fn select_window(windows: Vec<WindowInfo>, window_id: Option<u64>) -> Option<Win
 /// shell already owns the authoritative stacking list, geometry, visibility,
 /// title, and PID, so use that metadata directly for `list_windows`.
 pub fn list_windows(filter_pid: Option<u32>) -> Option<Vec<WindowInfo>> {
-    let raw = gdbus_call("GetRects", &[], operation_deadline(CALL_CAP))?;
-    parse_windows(&raw, filter_pid)
-}
-
-/// Return one compositor-attested GNOME window only when the current helper
-/// API is hosted by the verified Shell owner.
-pub fn trusted_window_for_id(pid: u32, window_id: u64) -> Option<WindowInfo> {
-    shell_sequence_id(window_id)?;
-    exact_shell_window(
-        &trusted_shell_windows(Some(pid), operation_deadline(CALL_CAP))?,
-        pid,
-        window_id,
-    )
-    .map(|window| window.info.clone())
-}
-
-/// The one Shell window with this PID and stable sequence ID. A same-PID
-/// sibling never substitutes, and a duplicated ID is not authoritative.
-fn exact_shell_window(windows: &[ShellWindow], pid: u32, window_id: u64) -> Option<&ShellWindow> {
-    let mut matches = windows
-        .iter()
-        .filter(|window| window.info.pid == Some(pid) && window.info.xid == window_id);
-    let window = matches.next()?;
-    matches.next().is_none().then_some(window)
+    list_windows_checked(filter_pid).ok().flatten()
 }
 
 /// Shell stable sequences are u32. Wider values, such as the AT-SPI fallback
@@ -664,8 +666,10 @@ pub fn activate_window(window_id: u64) -> bool {
 }
 
 fn focus_confirmed(deadline: Instant, mut focused: impl FnMut(Instant) -> bool) -> bool {
-    crate::interaction::confirm(deadline, |deadline| Ok::<_, ()>(focused(deadline)))
-        .unwrap_or(false)
+    cua_driver_core::desktop_state::foreground::confirm(deadline, |deadline| {
+        Ok::<_, ()>(focused(deadline))
+    })
+    .unwrap_or(false)
 }
 
 /// Activate exact window `window_id` of `pid` through the verified Shell
@@ -676,13 +680,11 @@ pub fn trusted_focus_window(pid: u32, window_id: u64, deadline: Instant) -> anyh
             .is_some_and(|output| output.trim_start().starts_with("(true,"))
     });
     let confirmed = accepted
-        && focus_confirmed(deadline, |deadline| {
-            let observed = match trusted_focus(deadline) {
-                Ok(focused) => crate::interaction::facts::Fact::Known(focused),
-                Err(error) => crate::interaction::facts::Fact::Unknown(error.to_string()),
-            };
-            crate::interaction::policy::focused(&(Some(pid), window_id), &observed)
-        });
+        && cua_driver_core::desktop_state::foreground::confirm_focus(
+            deadline,
+            (Some(pid), window_id),
+            trusted_focus,
+        );
     if !confirmed {
         anyhow::bail!("GNOME Shell did not confirm activation of exact window {window_id}");
     }
@@ -835,9 +837,9 @@ pub fn set_session_label(label: &str) {
     );
 }
 
-/// Hide the agent cursor.
-pub fn hide_cursor() {
-    let _ = gdbus_call("HideCursor", &[], operation_deadline(CALL_CAP));
+/// Hide the agent cursor. Returns whether the verified helper accepted the call.
+pub fn hide_cursor() -> bool {
+    gdbus_call("HideCursor", &[], operation_deadline(CALL_CAP)).is_some()
 }
 
 #[cfg(test)]
@@ -1224,8 +1226,6 @@ mod tests {
     fn duplicate_window_identity_is_not_authoritative() {
         let raw = r#"[{"id":438,"pid":6079,"x":0,"y":0,"w":10,"h":10},{"id":438,"pid":6079,"x":600,"y":0,"w":10,"h":10}]"#;
         assert_eq!(parse_window_origin(raw, 6079, 438), None);
-        let windows = parse_shell_windows(raw, None).unwrap();
-        assert!(exact_shell_window(&windows, 6079, 438).is_none());
     }
 
     fn shell_window(id: u64, pid: u32, x: i32, focused: bool) -> ShellWindow {
@@ -1256,19 +1256,8 @@ mod tests {
         let mut reversed = siblings.clone();
         reversed.reverse();
         for windows in [&siblings[..], &reversed[..]] {
-            assert_eq!(exact_shell_window(windows, 6079, 438).unwrap().info.x, 600);
-            assert_eq!(exact_shell_window(windows, 6079, 363).unwrap().info.x, 0);
             assert_eq!(focused_window(windows).unwrap(), Some((Some(6080), 47)));
-            for (pid, id) in [(6079, 999), (6080, 438), (6079, 6079 << 16), (6079, 0)] {
-                assert!(exact_shell_window(windows, pid, id).is_none());
-            }
         }
-        let duplicate = [
-            shell_window(438, 6079, 0, false),
-            shell_window(438, 6079, 600, false),
-            shell_window(47, 6080, 1200, true),
-        ];
-        assert!(exact_shell_window(&duplicate, 6079, 438).is_none());
         let nothing_focused = [shell_window(438, 6079, 600, false)];
         assert_eq!(focused_window(&nothing_focused).unwrap(), None);
         // A focused ID listed twice cannot name the prior focus to restore.

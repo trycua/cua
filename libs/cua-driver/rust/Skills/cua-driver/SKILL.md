@@ -2,7 +2,7 @@
 name: cua-driver
 description: Drive a native GUI app (macOS, Windows, Linux) via the cua-driver CLI (default) or MCP server; snapshot its accessibility tree, act through snapshot-bound element tokens, native menu paths, exact window geometry, or pixel coordinates, and verify from fresh state. Use when the user asks you to operate, drive, automate, or perform a GUI task in a real application on the host.
 metadata:
-  version: 0.71.1 # x-release-please-version
+  version: 0.86.0 # x-release-please-version
   openclaw:
     requires:
       bins:
@@ -33,6 +33,18 @@ metadata:
 
 Operate one exact target, observe it narrowly, act by element, and verify the user's postcondition at checkpoints.
 
+## Packed MCP tools
+
+Default MCP exposes `apps`, `computer` and, when allowed, `browser`.
+
+| Tool | Use |
+| --- | --- |
+| `apps` | `{}` lists visible apps and window IDs. Choose with `{"select":PID}` or launch with `{"launch":"Name"}`. Add `"focus":true` when activation is needed and the host allows it. Selection ends the current view. |
+| `computer` | `{}` returns a screenshot, numbered controls and a single-use `view`. Batch up to 12 actions with `{"view":N,"actions":[...]}`. Use `{"format":"jpeg","quality":80,"max_width":800}` for a smaller image. `{"stop":true}` clears the selection and browser attachment. |
+| `browser` | Check `browser.cdp` in `apps` first. For `grant_required` or `unavailable`, use `computer`. For `endpoint_required`, only the user can turn on remote debugging if it is off. With access, `{}` shows tabs and page changes. Pass `pid` or the exact `app` name to select and act in one call. Use `query` for full-page search, `image` for a screenshot, or `steps` for page `eval`, `cdp` and `tab`. See [Browser](BROWSER.md). |
+
+`cua-driver mcp --pid PID` serves only `computer`, locked by the host to that process. `--legacy-mcp`, `--socket`, `--text-only`, and embedded hosts serve the full tool list that the rest of this file uses. For [recording](RECORDING.md), use `cua-driver recording` or the individual tools on one full-registry connection.
+
 ## Efficient loop
 
 The MCP server instructions carry the same rules, so they apply even when this file is not opened.
@@ -41,7 +53,7 @@ The MCP server instructions carry the same rules, so they apply even when this f
 2. Act by `element_token`: row `[N]` of a read is `<snapshot_id>:N` (for example `"s0000002a:11"`, not `"11"`). Use pixels only for surfaces missing from the tree.
 3. Act through `run_steps` with `observe:{}`, even for a single step, and put every action you already know in the same call (fill three fields, click, see the result: one call, not five). It stops at the first failure and returns only what changed since your last read, so never follow it with a separate read; see [Workflow](WORKFLOW.md#batch-known-actions). When the flow needs logic between actions (a loop, a branch on what the app shows, a retry), write it as one `run_script` instead; see [Workflow](WORKFLOW.md#script-a-flow).
 4. To re-read a window, pass `since:"latest"`: you get the changed rows, not the whole tree. To just look, use `include_accessibility_tree:false` where advertised (it keeps the current tokens valid). Do not use `max_elements:1` or a junk `query` to get a picture.
-5. Verify at checkpoints (after a meaningful state change, before finishing), not after every action. One `verify_state` or one targeted `get_window_state` is usually enough.
+5. Verify at checkpoints (after a meaningful state change, before finishing), not after every action. One `verify_state` or one targeted `get_window_state` is usually enough. When a dialog, sheet or overlay interrupts an action (a consent banner that blocks a submit), the action may not have happened: after handling the dialog, check whether it took effect and redo it if not, before reporting done.
 
 ## Act
 
@@ -58,7 +70,7 @@ The MCP server instructions carry the same rules, so they apply even when this f
 | Use pixels when semantics cannot reach it | Fresh target screenshot, then `x,y` on the same target                                                | [Workflow](WORKFLOW.md)                               |
 | Verify the outcome                        | `verify_state({pid, window_id, expect})` or a fresh snapshot read by the agent                        | [Workflow](WORKFLOW.md)                               |
 | Operate the authorized desktop            | `get_desktop_state` → input with `target:{kind:"desktop",display_id:"primary"}` → `get_desktop_state` | [Workflow](WORKFLOW.md), [Linux](LINUX.md) on Wayland |
-| Drive supported browser page content      | `get_browser_state` → `browser_prepare` from `detail.next_call` if refused → typed browser action      | [Browser](BROWSER.md)                                 |
+| Drive supported browser page content      | Use the [page workflow](BROWSER.md) for your transport      | [Browser](BROWSER.md)                                 |
 | Browser tools refuse in the background   | Not blocked: fill the page through `get_window_state` + `set_value`/click; if the first read shows only browser chrome, read again. BLOCKED only after that fails | [Browser](BROWSER.md) |
 | Record an explicitly requested run        | `start_recording` → actions → `stop_recording`; verify artifacts                                      | [Recording](RECORDING.md)                             |
 | Finish                                    | Stop after proof; `end_session` for this run, not `cua-driver stop` on a shared service               | [Runtime](RUNTIME.md)                                 |
@@ -71,7 +83,7 @@ Check the installed version and advertised schema before using unfamiliar parame
 
 ## Rules
 
-1. Select the exact target on each action. A session is lifecycle metadata, not capture scope or permission authority.
+1. Select the exact target on each action. A session grants no permission and does not select a target, but it does scope state: captures, screenshot frames and element tokens resolve only in the session that read them. Over the CLI, an unnamed call's session ends with that call, so pass one explicit `session` label on every call of a multi-call run ([Runtime](RUNTIME.md#session-lifecycle)).
 2. Observe before input and verify the outcome at checkpoints, not after every action. `effect:"unverifiable"` and a successful exit are not task success; never replay a partial, canceled, or unknown action blindly.
 3. Use returned tokens, never invented indices. A fresh snapshot replaces your session's prior element handles for that window and lists them in `invalidated_snapshot_ids`; another session's read leaves them valid; act with `element_token`. Reads are bounded and return one tree form by default; follow up with `since:"latest"` instead of re-reading a large window.
 4. Keep background window actions non-interfering. Foreground delivery and desktop input require authorization for visible control; an unavailable route is not permission to escalate.
@@ -89,10 +101,10 @@ Check the installed version and advertised schema before using unfamiliar parame
 | `surface_identity_unproven` or screenshot permission wait | [Wayland capture recovery](LINUX.md#capture-recovery)                                                                                                               |
 | `background_unavailable`                                  | Not a stop: that input route is closed, the task is not. Read `get_window_state` and act by element (`element_token`, `invoke_menu`); foreground only if authorized |
 | `window_scope_unproven`                                   | The driver could not prove the element belongs to that window, and sent nothing. Read that exact window again; on GNOME, see [GNOME notes](LINUX.md#gnomemutter)    |
-| Web page in a browser                                     | Refs from `get_browser_state` with `browser_click` / `browser_type`; pixel clicks only when no ref exists                                                           |
+| Web page in a browser                                     | Use the [browser guide](BROWSER.md) for page content and native tools for browser chrome                                                           |
 | LibreOffice, Preview and other macOS editors              | [macOS recipes](MACOS.md#libreoffice-numbers-and-other-editors-in-the-background)                                                                                   |
 | Text did not visibly change                               | Reobserve before retrying; [text and value semantics](WORKFLOW.md#act-once)                                                                                         |
-| Browser setup, binding, or ref refused                    | [Browser recovery](BROWSER.md#recovery-rules)                                                                                                                       |
+| Browser setup, binding or tab refused                    | [Browser recovery](BROWSER.md)                                                                                                                       |
 | Any refusal, `unverifiable` or `suspected_noop`           | Read `hint` and make `next_call`; [Refusals and hints](WORKFLOW.md#refusals-and-hints)                                                                              |
 
 ## References
@@ -102,7 +114,7 @@ Load on demand; do not reabsorb these into this file:
 - [WORKFLOW.md](WORKFLOW.md): route selection, exact targets, observation, coordinates, verification, filesystem and clipboard proof.
 - [RUNTIME.md](RUNTIME.md): installation checks, CLI/MCP ownership, sessions, authorization, cursor controls, cleanup.
 - Current host only: [MACOS.md](MACOS.md), [WINDOWS.md](WINDOWS.md), or [LINUX.md](LINUX.md). Other platform files may be absent from a host-filtered installation.
-- [BROWSER.md](BROWSER.md): exact page binding and typed browser actions; only when the requested method permits them.
-- [RECORDING.md](RECORDING.md): capture lifecycle, artifact checks, replay limits.
+- [BROWSER.md](BROWSER.md): bind a browser window and act on a tab when the task permits page automation.
+- [RECORDING.md](RECORDING.md): capture lifecycle, artifact checks, repeating a sequence.
 - [EMBEDDING.md](EMBEDDING.md): trusted application-host integration, not routine GUI operation.
 - `get_guide({topic})`: an MCP tool that returns the drag, browser, permissions, batching and menus sections of these files on demand, with no skill install or resource read. `overview` returns this file.

@@ -113,6 +113,54 @@ async fn a_cancel_before_delivery_fences_the_attempt() {
     assert_eq!(c.error, "owner");
 }
 
+/// A peer can fail while this host is still recording its acceptance.
+#[tokio::test]
+async fn a_cancel_during_acceptance_stops_the_member_before_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = FakeExec::new();
+    let jobs = NodeJobs::open(config(dir.path(), 1), Arc::new(exec.clone())).unwrap();
+    let mut batch = std::pin::pin!(jobs.run_batch(vec![spec("peer", 1, &["hang"])], "s"));
+    // Poll up to the ledger write, then deliver the cancel before letting
+    // the batch resume (or its spawned task run if the write already won).
+    let first = futures_util::poll!(batch.as_mut());
+    assert_eq!(jobs.status().jobs_running, 1);
+    jobs.cancel("peer", 1, "stopped with its gang").await;
+    let acks = match first {
+        std::task::Poll::Ready(acks) => acks,
+        std::task::Poll::Pending => batch.await,
+    };
+    assert_eq!(acks[0].outcome, "accepted");
+    let end = wait_state(&jobs, "peer", "canceled").await;
+    assert_eq!(end.error, "stopped with its gang");
+    assert_eq!(exec.starts("peer"), 0);
+    assert_eq!(jobs.status().jobs_running, 0);
+}
+
+/// Both attempts are accepted before the batch's single ledger write.
+#[tokio::test]
+async fn a_newer_attempt_fences_an_earlier_one_in_the_same_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = FakeExec::new();
+    let jobs = NodeJobs::open(config(dir.path(), 2), Arc::new(exec.clone())).unwrap();
+    let acks = jobs
+        .run_batch(
+            vec![spec("j", 1, &["hang"]), spec("j", 2, &["echo", "ok"])],
+            "s",
+        )
+        .await;
+    assert_eq!(acks.len(), 2);
+    for ack in &acks {
+        assert_eq!(ack.outcome, "accepted");
+        let record = ack.job.as_ref().unwrap();
+        assert_eq!(record.attempt, ack.attempt);
+        assert!(record.seq > 0);
+    }
+    let end = wait_state(&jobs, "j", "succeeded").await;
+    assert_eq!(end.attempt, 2);
+    assert_eq!(exec.starts("j"), 1);
+    assert_eq!(jobs.status().jobs_running, 0);
+}
+
 /// A job that does not fit what is free is rejected, not queued.
 #[tokio::test]
 async fn jobs_beyond_capacity_are_rejected() {

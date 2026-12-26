@@ -1165,6 +1165,14 @@ pub struct SpaceCreateOptions {
     /// one.
     #[uniffi(default = None)]
     pub forkable: Option<bool>,
+    /// Whether a local container Space keeps its files when it stops: `keep`
+    /// (the default; they are there after `start`, except `/tmp`, which gVisor
+    /// keeps in memory) or `discard` (it starts warm and can take memory
+    /// checkpoints, and its root filesystem is gone after a stop). Other kinds
+    /// keep their disk, and a Space on a cloud or another computer ignores it.
+    /// Anything else is an `InvalidArgument`.
+    #[uniffi(default = None)]
+    pub files: Option<String>,
     /// Build an image first (cached when unchanged), then fork the result.
     /// `image` must be unset.
     #[uniffi(default = None)]
@@ -3684,9 +3692,16 @@ impl Host {
                 if !r.bulk.is_empty() {
                     env.attach_bulk(&r.bulk).await;
                 }
+                let on_daemon_machine = runs_on_daemon_machine(&id);
                 let mut handle =
                     cua_spaces::Space::attach(id, record.name.clone(), env, caps, bearer)
                         .with_services(services);
+                if !on_daemon_machine {
+                    // Presence would dial the QUIC datagram channel at the
+                    // passthrough's host with the Space's own UDP port,
+                    // which never answers: cursors stay on the stream.
+                    handle = handle.without_presence_datagrams();
+                }
                 if !r.route.is_empty() {
                     // The daemon's connection fell back to the relay's
                     // HTTPS path: say so here too, where a person sees it
@@ -3707,6 +3722,28 @@ impl Host {
                 Ok((record.into(), with_config(handle)))
             }
         }
+    }
+}
+
+/// Whether the Space a daemon passthrough reaches runs on the daemon's own
+/// machine (a local Space, or a direct one at a loopback address), so the
+/// passthrough's host is also the Space's and its advertised UDP port
+/// answers there. Any other Space is somewhere else: its presence datagram
+/// channel cannot be reached at the passthrough's host.
+fn runs_on_daemon_machine(id: &cua_spaces::SpaceId) -> bool {
+    match id {
+        cua_spaces::SpaceId::Local { .. } => true,
+        cua_spaces::SpaceId::Direct { authority } => {
+            let host = authority
+                .rsplit_once(':')
+                .map_or(authority.as_str(), |(h, _)| h)
+                .trim_matches(['[', ']']);
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }
+        cua_spaces::SpaceId::Cloud { .. } | cua_spaces::SpaceId::Relay { .. } => false,
     }
 }
 
@@ -4416,6 +4453,8 @@ impl Spaces {
                     .into(),
             ));
         }
+        let keep_files = cua_sandbox_core::parse_files(options.files.as_deref().unwrap_or(""))
+            .map_err(CuaError::InvalidArgument)?;
         let host = self.host.clone();
         run(async move {
             match &host {
@@ -4447,6 +4486,7 @@ impl Spaces {
                             mounts: Vec::new(),
                             headless: options.headless.unwrap_or(false),
                             forkable: options.forkable.unwrap_or(false),
+                            keep_files,
                             volumes: options.volumes.into_iter().map(Into::into).collect(),
                             network,
                             labels: options.labels.into_iter().collect(),
@@ -4507,6 +4547,7 @@ impl Spaces {
                         durable: options.durable,
                         headless: options.headless.unwrap_or(false),
                         forkable: options.forkable.unwrap_or(false),
+                        files: cua_sandbox_core::files_word(keep_files).to_string(),
                         volumes: options.volumes.into_iter().map(Into::into).collect(),
                         network: options.network.clone().unwrap_or_default(),
                         labels: options.labels,
@@ -7313,6 +7354,20 @@ fn parse_conflict(conflict: Option<&str>) -> Result<cua_spaces::files::Conflict>
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn a_daemon_passthrough_keeps_presence_datagrams_only_for_spaces_on_its_machine() {
+        let on = |id: &str| runs_on_daemon_machine(&cua_spaces::SpaceId::parse(id).unwrap());
+        assert!(on("local:web"));
+        assert!(on("direct:127.0.0.1:8080"));
+        assert!(on("direct:localhost:8080"));
+        assert!(on("direct:[::1]:8080"));
+        // A remote direct Space (#5672): its UDP port is not on loopback.
+        assert!(!on("direct:100.64.0.7:8080"));
+        assert!(!on("direct:mac.tailnet.ts.net:8080"));
+        assert!(!on("direct:[fd7a:115c::7]:8080"));
+        assert!(!on("relay:machine-0123"));
+    }
 
     #[test]
     fn where_an_egress_policy_is_enforced_comes_from_the_wire_and_the_core() {

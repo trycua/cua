@@ -41,7 +41,10 @@ function sources(task: NativeTask, name = 'initial', foreground: string[] = []):
 test('shared ID, slug, and risk fixture matches Python', () => {
   const shared = fixture('native-candidate-ids-v1.json');
   for (const item of shared.cases) {
-    const ids = eligibleControls(observe(item.window_state), item.platform as Platform).controls.map((c) => c.id);
+    const ids = eligibleControls(
+      observe(item.window_state),
+      item.platform as Platform
+    ).controls.map((c) => c.id);
     assert.deepEqual(ids, item.expected_ids, item.name);
   }
   for (const [label, expected] of Object.entries(shared.slugs)) assert.equal(slug(label), expected);
@@ -66,9 +69,16 @@ test('AppKit fixture controls, exclusions, and ID stability', () => {
     'ax:radio:medium',
     'ax:radio:large',
   ]);
-  assert.ok(initial.excluded.off_screen > 0 && initial.excluded.unlabeled > 0 && initial.excluded.unknown_role > 0);
+  assert.ok(
+    initial.excluded.off_screen > 0 &&
+      initial.excluded.unlabeled > 0 &&
+      initial.excluded.unknown_role > 0
+  );
   const after = eligibleControls(observe(windowState('after-actions')), 'macos');
-  assert.deepEqual(after.controls.map((control) => control.id), ids);
+  assert.deepEqual(
+    after.controls.map((control) => control.id),
+    ids
+  );
   assert.throws(() => parseWindowState(windowState(), 1, 2));
 });
 
@@ -77,8 +87,15 @@ test('each element rule excludes', () => {
   const window = base.elements[0];
   const make = (extra: Record<string, unknown>, drop?: string) => {
     const item: Record<string, unknown> = {
-      element_index: 1, role: 'AXButton', depth: 1, parent_index: window.element_index, enabled: true,
-      element_token: 's1:1', label: 'Go', frame: { x: window.frame.x + 5, y: window.frame.y + 5, w: 30, h: 20 }, ...extra,
+      element_index: 1,
+      role: 'AXButton',
+      depth: 1,
+      parent_index: window.element_index,
+      enabled: true,
+      element_token: 's1:1',
+      label: 'Go',
+      frame: { x: window.frame.x + 5, y: window.frame.y + 5, w: 30, h: 20 },
+      ...extra,
     };
     if (drop) delete item[drop];
     return { ...base, elements: [window, item] };
@@ -103,7 +120,14 @@ test('each element rule excludes', () => {
 
 test('compose orders by source, dedups, filters risk, and caps', () => {
   const cand = (id: string, source: 'page' | 'ax' | 'visual', risk: string[] = []): Candidate =>
-    immutableCandidate({ id, description: 'd', tool: 'click', arguments: {}, source, risk: new Set(risk) });
+    immutableCandidate({
+      id,
+      description: 'd',
+      tool: 'click',
+      arguments: {},
+      source,
+      risk: new Set(risk),
+    });
   const ax = Array.from({ length: 30 }, (_, n) => cand(`ax:button:b${n}`, 'ax'));
   const { candidates, stats } = compose(
     {
@@ -133,9 +157,15 @@ test('save-note task candidates, arguments, and redacted v2 request', () => {
   assert.equal(setter.tool, 'set_value');
   assert.equal(setter.arguments.value, 'secret note');
   assert.equal(setter.arguments.element_token, 's00000086:21');
-  assert.deepEqual({ ...byId.get('ax:button:save-note')!.arguments }, {
-    pid: 20535, window_id: 71364, element_token: 's00000086:22', delivery_mode: 'background',
-  });
+  assert.deepEqual(
+    { ...byId.get('ax:button:save-note')!.arguments },
+    {
+      pid: 20535,
+      window_id: 71364,
+      element_token: 's00000086:22',
+      delivery_mode: 'background',
+    }
+  );
   const request = nativeChoiceRequest(task, sources(task), step, []);
   validateRequest(request);
   const wire = JSON.stringify(request);
@@ -146,13 +176,23 @@ test('save-note task candidates, arguments, and redacted v2 request', () => {
 
 test('satisfied controls leave the set and foreground needs permission', () => {
   const note = appkitTask('appkit-save-note', '/tmp/none.json', { noteText: 'hello jev' });
-  assert.equal(note.candidates(sources(note, 'after-actions')).some((c) => c.id === 'ax:text_input:note:set:note'), false);
+  assert.equal(
+    note
+      .candidates(sources(note, 'after-actions'))
+      .some((c) => c.id === 'ax:text_input:note:set:note'),
+    false
+  );
   const size = appkitTask('appkit-choose-size', '/tmp/none.json');
   const sizeIds = size.candidates(sources(size, 'after-actions')).map((c) => c.id);
   assert.equal(sizeIds.includes('ax:radio:large'), false);
   const denied = appkitTask('appkit-counter', '/tmp/none.json');
-  const deniedIds = denied.candidates(sources(denied, 'initial', ['ax:button:increment'])).map((c) => c.id);
-  assert.equal(deniedIds.some((id) => id.startsWith('ax:button:increment')), false);
+  const deniedIds = denied
+    .candidates(sources(denied, 'initial', ['ax:button:increment']))
+    .map((c) => c.id);
+  assert.equal(
+    deniedIds.some((id) => id.startsWith('ax:button:increment')),
+    false
+  );
   const allowed = appkitTask('appkit-counter', '/tmp/none.json', { allowForeground: true });
   const fg = allowed
     .candidates(sources(allowed, 'initial', ['ax:button:increment']))
@@ -168,24 +208,42 @@ test('mock provider follows task preferences', () => {
   ]) {
     const task = appkitTask(id, '/tmp/none.json');
     const taskSources = sources(task);
-    assert.equal(chooseMockForTask(task, taskSources, task.candidates(taskSources), []).choice, expected);
+    assert.equal(
+      chooseMockForTask(task, taskSources, task.candidates(taskSources), []).choice,
+      expected
+    );
   }
 });
 
 test('app-state oracle and classification', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'jev-native-'));
   const path = join(directory, 'state.json');
-  const state = { schema: 'cua.appkit_task_state_v1', pid: 42, counter: 3, agreed: true, size: 'large', note_saved: 'n' };
+  const state = {
+    schema: 'cua.appkit_task_state_v1',
+    pid: 42,
+    counter: 3,
+    agreed: true,
+    size: 'large',
+    note_saved: 'n',
+  };
   writeFileSync(path, JSON.stringify(state));
   const counter = appkitTask('appkit-counter', path, { pid: 42 });
   assert.equal(counter.classify(await counter.readOracle(), 3), 'verified');
   assert.equal(counter.classify({ ...state, counter: 4 }, 4), 'refuted');
   assert.equal(counter.classify({ ...state, counter: 1 }, 6), 'budget_exhausted');
-  assert.equal(appkitTask('appkit-save-note', path, { noteText: 'm' }).classify(state, 2), 'refuted');
+  assert.equal(
+    appkitTask('appkit-save-note', path, { noteText: 'm' }).classify(state, 2),
+    'refuted'
+  );
   assert.equal(appkitTask('appkit-choose-size', path).classify(state, 2), 'verified');
   await assert.rejects(appkitTask('appkit-counter', path, { pid: 43 }).readOracle(), OracleError);
-  const entry = appkitTask('appkit-save-note', path, { noteText: 'topsecret' }).historyEntry(1, 'x', undefined, {
-    outcome: 'typed topsecret',
-  });
+  const entry = appkitTask('appkit-save-note', path, { noteText: 'topsecret' }).historyEntry(
+    1,
+    'x',
+    undefined,
+    {
+      outcome: 'typed topsecret',
+    }
+  );
   assert.equal(entry.outcome, 'typed [note text]');
 });

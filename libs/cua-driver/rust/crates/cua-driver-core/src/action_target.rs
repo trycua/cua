@@ -6,15 +6,7 @@
 use crate::protocol::ToolResult;
 use serde_json::{json, Value};
 
-const TARGETED_TOOLS: &[&str] = &[
-    "move_cursor",
-    "click",
-    "drag",
-    "scroll",
-    "type_text",
-    "press_key",
-    "hotkey",
-];
+const TARGETED_TOOLS: &[&str] = &["click", "drag", "scroll", "type_text", "press_key"];
 
 pub fn supports_typed_target(tool_name: &str) -> bool {
     TARGETED_TOOLS.contains(&tool_name)
@@ -223,23 +215,6 @@ mod tests {
             normalize_action_target("click", &mut args).is_ok(),
             desktop_frame_for_window_supported()
         );
-    }
-
-    #[test]
-    fn desktop_scope_with_pid_is_platform_gated() {
-        let mut args = json!({"scope": "desktop", "pid": 7, "x": 1, "y": 2});
-        let result = normalize_action_target("click", &mut args);
-        if cfg!(target_os = "linux") {
-            assert!(
-                result.is_ok(),
-                "Linux maps desktop-frame points into the window"
-            );
-            assert!(args.get("scope").is_none());
-            assert_eq!(args["coordinate_frame"], "desktop");
-            assert_eq!(args["pid"], 7);
-        } else {
-            assert!(result.is_err());
-        }
     }
 
     /// The refusal itself is owned by the registry test

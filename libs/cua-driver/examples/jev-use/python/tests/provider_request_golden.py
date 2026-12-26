@@ -97,7 +97,7 @@ def wire_candidates(candidates: list) -> list[dict[str, Any]]:
             "id": candidate.id,
             "description": candidate.description,
             "tool": candidate.tool,
-            "arguments": json.loads(json.dumps(dict(candidate.arguments))),
+            "arguments": candidate.wire_arguments(),
             "capture_id": candidate.capture_id,
             "screenshot_reference": candidate.screenshot_reference,
         }
@@ -162,7 +162,7 @@ def replay(
 
 def with_field_value(snapshot: dict[str, Any], value: str | None) -> dict[str, Any]:
     changed = copy.deepcopy(snapshot)
-    for ref in changed["refs"]:
+    for ref in changed["controls"]:
         if ref.get("role") == "textbox" and ref.get("name") == "verification value":
             ref["value"] = value
     return changed
@@ -170,7 +170,7 @@ def with_field_value(snapshot: dict[str, Any], value: str | None) -> dict[str, A
 
 def without_button(snapshot: dict[str, Any]) -> dict[str, Any]:
     changed = copy.deepcopy(snapshot)
-    changed["refs"] = [ref for ref in changed["refs"] if ref.get("role") != "button"]
+    changed["controls"] = [ref for ref in changed["controls"] if ref.get("role") != "button"]
     return changed
 
 
@@ -185,18 +185,67 @@ def single_requests(build: Build, choose: Choose) -> dict[str, Any]:
     no_submit = replace(visual, regions=tuple(r for r in visual.regions if r.text != "Submit"))
     submit = next(r for r in visual.regions if r.text == "Submit")
     duplicated = replace(visual, regions=visual.regions + (replace(submit, id="dup"),))
-    empty = {"target_id": "target", "tab_id": "tab", "refs": []}
+    empty = {"target_id": "target", "tab_id": "tab", "controls": []}
     cases = {
-        "page_other_value": (with_field_value(page_before, "other"), page_token, None, False, False, "background"),
+        "page_other_value": (
+            with_field_value(page_before, "other"),
+            page_token,
+            None,
+            False,
+            False,
+            "background",
+        ),
         "page_after_with_visual": (page_after, page_token, visual, True, True, "background"),
-        "page_after_no_button": (without_button(page_after), page_token, None, False, False, "background"),
-        "page_after_no_button_visual_path": (without_button(page_after), page_token, None, True, True, "background"),
+        "page_after_no_button": (
+            without_button(page_after),
+            page_token,
+            None,
+            False,
+            False,
+            "background",
+        ),
+        "page_after_no_button_visual_path": (
+            without_button(page_after),
+            page_token,
+            None,
+            True,
+            True,
+            "background",
+        ),
         "no_form_refs": (empty, page_token, None, False, False, "background"),
-        "visual_after_no_capture_bound_click": (visual_after, visual_token, visual, False, True, "background"),
-        "visual_after_without_submit_region": (visual_after, visual_token, no_submit, True, True, "background"),
-        "visual_after_duplicate_submit_region": (visual_after, visual_token, duplicated, True, True, "background"),
+        "visual_after_no_capture_bound_click": (
+            visual_after,
+            visual_token,
+            visual,
+            False,
+            True,
+            "background",
+        ),
+        "visual_after_without_submit_region": (
+            visual_after,
+            visual_token,
+            no_submit,
+            True,
+            True,
+            "background",
+        ),
+        "visual_after_duplicate_submit_region": (
+            visual_after,
+            visual_token,
+            duplicated,
+            True,
+            True,
+            "background",
+        ),
         "visual_after_foreground": (visual_after, visual_token, visual, True, True, "foreground"),
-        "visual_after_other_value": (with_field_value(visual_after, "other"), visual_token, visual, True, True, "background"),
+        "visual_after_other_value": (
+            with_field_value(visual_after, "other"),
+            visual_token,
+            visual,
+            True,
+            True,
+            "background",
+        ),
     }
     result: dict[str, Any] = {}
     for name, (snapshot, token, current, cbc, visual_path, delivery) in cases.items():
@@ -259,8 +308,7 @@ def deduplicate(result: dict[str, Any]) -> dict[str, Any]:
         return {"step": record["step"], **refs} if "step" in record else refs
 
     runs = {
-        name: [reference(record) for record in records]
-        for name, records in result["runs"].items()
+        name: [reference(record) for record in records] for name, records in result["runs"].items()
     }
     singles = {name: reference(record) for name, record in result["single_requests"].items()}
     return {

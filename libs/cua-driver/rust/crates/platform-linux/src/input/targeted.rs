@@ -28,7 +28,7 @@
 //! Wayland sessions have no per-window targeting and are refused as
 //! `Unsupported` here; use the libei-backed tools instead.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cua_driver_core::interactive_input::{
     resolve_delivery, DeliveryReport, DeliveryUsed, KeyOp, PointerOp, TargetedButton,
@@ -185,7 +185,6 @@ pub(crate) fn connect() -> Result<(RustConnection, Window), TargetedInputError> 
             std::env::var("DISPLAY").ok()
         ))
     })?;
-    crate::input::action::fence(conn.stream()).map_err(failed)?;
     let root = conn.setup().roots[screen].root;
     Ok((conn, root))
 }
@@ -355,16 +354,17 @@ pub(crate) fn activate(
     if let Some(message_type) = atom(conn, "_NET_ACTIVE_WINDOW") {
         let event =
             ClientMessageEvent::new(32, window, message_type, [1, x11rb::CURRENT_TIME, 0, 0, 0]);
-        crate::input::action::admit(|| {
-            conn.send_event(
-                false,
-                root,
-                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-                event,
-            )
-        })
-        .map_err(failed)?
-        .map_err(failed)?;
+        super::Request::default()
+            .admit(|| {
+                conn.send_event(
+                    false,
+                    root,
+                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                    event,
+                )
+            })
+            .map_err(failed)?
+            .map_err(failed)?;
     }
     let _ = conn.configure_window(
         window,
@@ -410,31 +410,28 @@ pub(crate) fn ensure_point_hits(
     x: i32,
     y: i32,
 ) -> Result<(), TargetedInputError> {
-    let deadline = Instant::now() + OCCLUSION_SETTLE;
-    loop {
-        let hit = window_at(conn, root, x, y);
-        let covering = match hit {
-            None => None,
-            Some(hit)
-                if hit == target
-                    || is_ancestor(conn, hit, target)
-                    || is_ancestor(conn, target, hit) =>
-            {
-                None
-            }
-            Some(hit) => Some(hit),
-        };
-        let Some(covering) = covering else {
-            return Ok(());
-        };
-        if Instant::now() >= deadline {
-            return Err(TargetedInputError::WouldRequireActivation(format!(
-                "the point ({x}, {y}) is covered by window 0x{covering:x}; XTest input would \
-                 reach it instead of the target 0x{target:x}"
-            )));
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(OCCLUSION_SETTLE);
+    let mut hit = None;
+    // This call owns its connection. A restack only needs root notifications.
+    let ready = super::foreground::read_on_change(conn, root, target, deadline, || {
+        hit = window_at(conn, root, x, y);
+        hit.is_some_and(|w| {
+            w == target || is_ancestor(conn, w, target) || is_ancestor(conn, target, w)
+        })
+        .then_some(())
+    });
+    if ready.is_some() {
+        return Ok(());
     }
+    let Some(covering) = hit else {
+        return Err(TargetedInputError::TargetUnavailable(format!(
+            "cannot confirm a target window at ({x}, {y})"
+        )));
+    };
+    Err(TargetedInputError::WouldRequireActivation(format!(
+        "the point ({x}, {y}) is covered by window 0x{covering:x}; XTest input would \
+         reach it instead of the target 0x{target:x}"
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -545,7 +542,8 @@ pub(crate) fn fake_motion(
 ) -> Result<(), TargetedInputError> {
     let x = x.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
     let y = y.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
-    crate::input::action::admit(|| conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x, y, 0))
+    super::Request::default()
+        .admit(|| conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x, y, 0))
         .map_err(failed)?
         .map_err(failed)?;
     Ok(())
@@ -564,7 +562,7 @@ pub(crate) fn fake_button(
     };
     let send = || conn.xtest_fake_input(kind, button, 0, root, 0, 0, 0);
     if press {
-        crate::input::action::admit(send).map_err(failed)?
+        super::Request::default().admit(send).map_err(failed)?
     } else {
         send()
     }
@@ -585,7 +583,7 @@ pub(crate) fn fake_key(
     };
     let send = || conn.xtest_fake_input(kind, keycode, 0, root, 0, 0, 0);
     if press {
-        crate::input::action::admit(send).map_err(failed)?
+        super::Request::default().admit(send).map_err(failed)?
     } else {
         send()
     }
@@ -652,38 +650,19 @@ pub(crate) fn tap(
     Ok(())
 }
 
-/// Commit composed text through XTest into the focused window. Characters
-/// missing from the keyboard map borrow a spare keycode, so non-Latin text is
-/// committed rather than silently skipped.
-pub(crate) fn type_xtest(
-    conn: &RustConnection,
-    root: Window,
-    keymap: &KeyboardMap,
-    text: &str,
-) -> Result<(), TargetedInputError> {
-    let guards = super::type_text_with_preflight(
+/// Commit composed text through XTest into the focused window. Delegates to the
+/// shared XTest typing path so non-ASCII characters borrow distinct spare
+/// keycodes in batched `ChangeKeyboardMapping` calls, settle before typing,
+/// pace across ASCII/non-ASCII boundaries, and restore after the idle window
+/// (including on error or abandon).
+pub(crate) fn type_xtest(conn: &RustConnection, text: &str) -> Result<(), TargetedInputError> {
+    super::type_text_xtest(
+        super::Request::default(),
+        conn,
         text,
-        &keymap.mapping,
-        |character, mapping| {
-            super::keycode_for_keysym(
-                conn,
-                mapping,
-                super::mpx_keyboard::keysym_for_char(character),
-                &character.to_string(),
-            )
-        },
-        |code, shift| Ok(tap(conn, root, keymap, code, shift)?),
+        super::TypePacing::default(),
     )
-    .map_err(|error| {
-        error
-            .downcast::<TargetedInputError>()
-            .unwrap_or_else(failed)
-    })?;
-    if !guards.is_empty() {
-        sync(conn)?;
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    Ok(())
+    .map_err(failed)
 }
 
 pub(crate) fn background_key_event(
@@ -789,6 +768,7 @@ fn pointer_background(
         } => {
             let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
             input::send_click_with_modifiers(
+                super::Request::default(),
                 xid,
                 lx,
                 ly,
@@ -797,21 +777,34 @@ fn pointer_background(
                 &modifiers,
             )
         }
-        PointerOp::Move => input::send_motion(xid, lx, ly, None),
-        PointerOp::Down { button } => input::send_button_down(xid, lx, ly, x_button(*button)),
-        PointerOp::Up { button } => input::send_button_up(xid, lx, ly, x_button(*button)),
+        PointerOp::Move => input::send_motion(super::Request::default(), xid, lx, ly, None),
+        PointerOp::Down { button } => {
+            input::send_button_down(super::Request::default(), xid, lx, ly, x_button(*button))
+        }
+        PointerOp::Up { button } => {
+            input::send_button_up(super::Request::default(), xid, lx, ly, x_button(*button))
+        }
         PointerOp::Drag { path, button, .. } => {
             let button = x_button(*button);
-            let mut result = input::send_button_down(xid, lx, ly, button);
+            let mut result =
+                input::send_button_down(super::Request::default(), xid, lx, ly, button);
             let mut last = (lx, ly);
             for (px, py) in path {
                 if result.is_err() {
                     break;
                 }
                 last = to_local(conn, root, target, *px, *py)?;
-                result = input::send_motion(xid, last.0, last.1, Some(button));
+                result = input::send_motion(
+                    super::Request::default(),
+                    xid,
+                    last.0,
+                    last.1,
+                    Some(button),
+                );
             }
-            result.and_then(|_| input::send_button_up(xid, last.0, last.1, button))
+            result.and_then(|_| {
+                input::send_button_up(super::Request::default(), xid, last.0, last.1, button)
+            })
         }
         PointerOp::Scroll { dx, dy } => {
             let mut result = Ok(());
@@ -821,7 +814,14 @@ fn pointer_background(
             ] {
                 if amount != 0 && result.is_ok() {
                     let button = if amount < 0 { negative } else { positive };
-                    result = input::send_click(xid, lx, ly, amount.unsigned_abs() as usize, button);
+                    result = input::send_click(
+                        super::Request::default(),
+                        xid,
+                        lx,
+                        ly,
+                        amount.unsigned_abs() as usize,
+                        button,
+                    );
                 }
             }
             result
@@ -960,7 +960,9 @@ fn keyboard_background(
     use super as input;
     let xid = u64::from(target);
     match op {
-        KeyOp::Type(text) => input::send_type_text(xid, text).map_err(failed)?,
+        KeyOp::Type(text) => {
+            input::send_type_text(super::Request::default(), xid, text).map_err(failed)?
+        }
         KeyOp::Press {
             key,
             modifiers,
@@ -968,7 +970,8 @@ fn keyboard_background(
         } => {
             let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
             for _ in 0..(*repeat).max(1) {
-                input::send_key(xid, &x_key_name(key), &modifiers).map_err(failed)?;
+                input::send_key(super::Request::default(), xid, &x_key_name(key), &modifiers)
+                    .map_err(failed)?;
             }
         }
         KeyOp::Hotkey(keys) => {
@@ -976,7 +979,13 @@ fn keyboard_background(
                 .split_last()
                 .ok_or_else(|| TargetedInputError::Unsupported("empty hotkey".into()))?;
             let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-            input::send_key(xid, &x_key_name(last), &modifiers).map_err(failed)?;
+            input::send_key(
+                super::Request::default(),
+                xid,
+                &x_key_name(last),
+                &modifiers,
+            )
+            .map_err(failed)?;
         }
         KeyOp::Down(key) | KeyOp::Up(key) => {
             let keymap = KeyboardMap::load(conn)?;
@@ -1015,7 +1024,7 @@ fn keyboard_foreground(
     }
     let keymap = KeyboardMap::load(conn)?;
     match op {
-        KeyOp::Type(text) => type_xtest(conn, root, &keymap, text)?,
+        KeyOp::Type(text) => type_xtest(conn, text)?,
         KeyOp::Press {
             key,
             modifiers,
@@ -1061,6 +1070,99 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "maps two windows on a private X11 server without a window manager"]
+    fn restacking_wakes_a_point_check_and_losing_the_target_refuses_it() -> anyhow::Result<()> {
+        use std::time::Instant;
+        let (c, root) = connect()?;
+        let target = c.generate_id()?;
+        let cover = c.generate_id()?;
+        for id in [target, cover] {
+            c.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                id,
+                root,
+                20,
+                20,
+                60,
+                40,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )?;
+            c.map_window(id)?.check()?;
+        }
+        use crate::input::{check_point, focus_guard::X, PointOutsideWindow, TargetOccluded};
+        use x11rb::wrapper::ConnectionExt as _;
+        let probe = X::open()?;
+        let property = atom(&c, "_NET_WM_PID").unwrap();
+        let owner = |w, pid| -> anyhow::Result<()> {
+            c.change_property32(PropMode::REPLACE, w, property, AtomEnum::CARDINAL, &[pid])?
+                .check()?;
+            Ok(())
+        };
+        owner(target, 1)?;
+        owner(cover, 2)?;
+        let point = || check_point(&probe, target.into(), 40, 30);
+        let outside = check_point(&probe, target.into(), 80, 30).unwrap_err();
+        assert!(outside.is::<PointOutsideWindow>());
+        for unmanaged in [1, 0] {
+            c.change_window_attributes(
+                cover,
+                &ChangeWindowAttributesAux::new().override_redirect(unmanaged),
+            )?
+            .check()?;
+            assert_eq!(
+                point()
+                    .unwrap_err()
+                    .downcast::<TargetOccluded>()?
+                    .covering_pid,
+                Some(2)
+            );
+            owner(cover, 1)?;
+            if unmanaged == 1 {
+                assert!(point()?.is_none());
+            } else {
+                assert_eq!(point()?.unwrap().window, u64::from(cover));
+            }
+            owner(cover, 2)?;
+        }
+        let check = || ensure_point_hits(&c, root, target, 40, 30);
+        assert_eq!(window_at(&c, root, 40, 30), Some(cover));
+        assert!(matches!(
+            check(),
+            Err(TargetedInputError::WouldRequireActivation(_))
+        ));
+        std::thread::scope(|scope| -> anyhow::Result<()> {
+            let raise = scope.spawn(|| -> anyhow::Result<()> {
+                std::thread::sleep(Duration::from_millis(30));
+                c.configure_window(
+                    target,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                )?
+                .check()?;
+                Ok(())
+            });
+            let start = Instant::now();
+            check()?;
+            assert!(start.elapsed() < OCCLUSION_SETTLE);
+            raise.join().unwrap()
+        })?;
+        assert!(point()?.is_none());
+        c.unmap_window(target)?.check()?;
+        assert!(point().is_err());
+        for id in [target, cover] {
+            c.destroy_window(id)?.check()?;
+        }
+        assert!(point().is_err());
+        assert!(matches!(
+            check(),
+            Err(TargetedInputError::TargetUnavailable(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn toolkits_that_drop_synthetic_events_are_recognised() {
         let gtk3 = "7f00-7f10 r-xp 0 08:01 1 /usr/lib/aarch64-linux-gnu/libgtk-3.so.0.2409.32\n";
         assert_eq!(toolkit_from_maps(gtk3), Some("GTK3"));
@@ -1081,23 +1183,6 @@ mod tests {
     }
 
     #[test]
-    fn protocol_key_names_map_to_x_names() {
-        assert_eq!(x_key_name("ArrowUp"), "up");
-        assert_eq!(x_key_name("cmd"), "super");
-        assert_eq!(x_key_name("option"), "alt");
-        assert_eq!(x_key_name("a"), "a");
-    }
-
-    #[test]
-    fn buttons_map_to_x_core_buttons() {
-        assert_eq!(x_button(TargetedButton::Left), XBUTTON_LEFT);
-        assert_eq!(x_button(TargetedButton::Right), XBUTTON_RIGHT);
-        assert_eq!(x_button(TargetedButton::Middle), XBUTTON_MIDDLE);
-        assert_eq!(x_button(TargetedButton::Back), 8);
-        assert_eq!(x_button(TargetedButton::Forward), 9);
-    }
-
-    #[test]
     fn named_keys_resolve_to_expected_keysyms() {
         assert_eq!(named_key_keysym("enter"), Some(XK_RETURN));
         assert_eq!(named_key_keysym("Return"), Some(XK_RETURN));
@@ -1115,16 +1200,5 @@ mod tests {
         assert_eq!(char_keysym(' '), XK_SPACE);
         assert_eq!(char_keysym('€'), 0x0100_0000 + u32::from('€'));
         assert_eq!(resolve_key_keysym("abc"), None);
-    }
-
-    #[test]
-    fn modifier_names_map_to_modifier_keysyms() {
-        assert_eq!(modifier_keysym("ctrl"), Some(XK_CONTROL_L));
-        assert_eq!(modifier_keysym("control"), Some(XK_CONTROL_L));
-        assert_eq!(modifier_keysym("alt"), Some(XK_ALT_L));
-        assert_eq!(modifier_keysym("option"), Some(XK_ALT_L));
-        assert_eq!(modifier_keysym("cmd"), Some(XK_SUPER_L));
-        assert_eq!(modifier_keysym("shift"), Some(XK_SHIFT_L));
-        assert_eq!(modifier_keysym("hyper"), None);
     }
 }

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Cloud access without a stored key: OIDC federation through Cua's
-//! issuer (`cua-oidc`, `https://oidc.cua.ai`).
+//! Cloud access without a stored key: OIDC federation through an external
+//! OIDC issuer. Cua's hosted OIDC issuer has been retired, so no default
+//! issuer URL is configured and production clients connect with local CLI
+//! credentials or a local API token.
 //!
 //! The account links a cloud once: the customer's cloud trusts tokens Cua's
 //! issuer signs for this account (the CloudFormation stack in
@@ -31,33 +33,13 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
-/// The environment variable that points the client at another issuer (a
-/// self-hosted one, or a test's).
-pub const ISSUER_URL_VAR: &str = "CUA_OIDC_ISSUER_URL";
-
-/// The production issuer.
-pub const DEFAULT_ISSUER_URL: &str = "https://oidc.cua.ai";
-
-/// The staging issuer (`CUA_ENV=staging`).
-pub const STAGING_ISSUER_URL: &str = "https://oidc.staging.cua.ai";
+/// Shown when a caller requests OIDC federation or a synced sealed token with
+/// no injected issuer (Cua's hosted issuer has been retired).
+pub const RETIRED_MESSAGE: &str = "Cua's hosted OIDC issuer has been retired";
 
 pub use cua_sandbox_core::byoc::{
     AGENT_RUN_VAR, AGENT_VAR, CODING_AGENT_VARS, caller_agent, caller_agent_with,
 };
-
-/// The issuer's base URL: [`ISSUER_URL_VAR`], else the Cua environment's.
-pub fn issuer_url() -> String {
-    if let Ok(v) = std::env::var(ISSUER_URL_VAR)
-        && !v.trim().is_empty()
-    {
-        return v.trim().trim_end_matches('/').to_string();
-    }
-    if cua_home::env::CuaEnv::current().is_prod() {
-        DEFAULT_ISSUER_URL.into()
-    } else {
-        STAGING_ISSUER_URL.into()
-    }
-}
 
 /// The role the AWS trust stack creates, by account:
 /// `arn:aws:iam::<account>:role/cua-spaces`.
@@ -391,12 +373,26 @@ fn unsupported() -> IssuerError {
 pub struct IssuerAccount {
     /// The 12-character issuer account id (`acct`).
     pub account: String,
-    /// The account's issuer URL (`https://oidc.cua.ai/a/{acct}`).
+    /// The account's issuer URL (`https://oidc.example/a/{acct}`).
     #[serde(default)]
     pub issuer: String,
     /// The `sub` its tokens carry (`account:{acct}`).
     #[serde(default)]
     pub subject: String,
+}
+
+impl IssuerAccount {
+    /// The issuer's base URL (stripping `/a/{account}` when present).
+    pub fn base_url(&self) -> String {
+        let trimmed = self.issuer.trim().trim_end_matches('/');
+        if !self.account.is_empty() {
+            let suffix = format!("/a/{}", self.account);
+            if let Some(base) = trimmed.strip_suffix(&suffix) {
+                return base.to_string();
+            }
+        }
+        trimmed.to_string()
+    }
 }
 
 /// The largest machine, as the issuer records it.
@@ -671,16 +667,10 @@ impl HttpIssuer {
         }
     }
 
-    /// [`issuer_url`], the `cua auth login` session and this device's key
-    /// (as the relay knows it).
+    /// Always returns `None`: Cua's hosted OIDC issuer has been retired and no
+    /// default issuer URL is configured.
     pub fn from_env() -> Option<Self> {
-        let relay = crate::relay::RelayAccess::from_env();
-        let device = relay.device.clone()?;
-        Some(HttpIssuer::new(
-            issuer_url(),
-            relay.tokens.clone(),
-            Arc::new(DeviceAuthSigner(device)),
-        ))
+        None
     }
 
     /// The base URL.
@@ -1182,7 +1172,7 @@ pub mod aws {
     /// The stack's name in the quick-create link.
     pub const STACK_NAME: &str = "cua-spaces";
 
-    /// The issuer host of `issuer_url` (`oidc.cua.ai`), the template's
+    /// The issuer host of `issuer_url` (`oidc.example`), the template's
     /// `IssuerHost`.
     pub fn issuer_host(issuer_url: &str) -> String {
         let s = issuer_url
@@ -1352,7 +1342,7 @@ pub mod aws {
                     UNIX_EPOCH
                         + std::time::Duration::from_secs(exp.saturating_sub(REFRESH_MARGIN_SECS)),
                 ),
-                "cua-oidc",
+                "cua-federation",
             );
             *cache = Some((creds.clone(), exp));
             Ok(creds)
@@ -1541,15 +1531,15 @@ mod tests {
             "us-west-2",
             "https://bucket.s3.amazonaws.com/aws/cua-spaces.yaml",
             "a1b2c3d4e5f6",
-            "oidc.cua.ai",
+            "oidc.example",
         );
         assert_eq!(
             u,
             "https://console.aws.amazon.com/cloudformation/home?region=us-west-2#/stacks/quickcreate?\
              templateURL=https%3A%2F%2Fbucket.s3.amazonaws.com%2Faws%2Fcua-spaces.yaml\
-             &stackName=cua-spaces&param_CuaAccount=a1b2c3d4e5f6&param_IssuerHost=oidc.cua.ai"
+             &stackName=cua-spaces&param_CuaAccount=a1b2c3d4e5f6&param_IssuerHost=oidc.example"
         );
-        assert_eq!(aws::issuer_host("https://oidc.cua.ai/a/x"), "oidc.cua.ai");
+        assert_eq!(aws::issuer_host("https://oidc.example/a/x"), "oidc.example");
         assert_eq!(aws::issuer_host("http://127.0.0.1:8080"), "127.0.0.1:8080");
         assert_eq!(
             aws::role_arn("123456789012"),

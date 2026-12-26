@@ -106,7 +106,8 @@ with_restore() {
 PNPM_SHIM_DIR="$ROOT/scripts/ci/lib/pnpm"
 export PATH="$PNPM_SHIM_DIR:$PATH"
 
-pnpm_cmd() { echo pnpm; }
+# CUA_CHECK_LOCKFILES_PNPM and CUA_CHECK_LOCKFILES_RETRY_DELAY exist for scripts/ci/tests/test_check_lockfiles.py.
+pnpm_cmd() { echo "${CUA_CHECK_LOCKFILES_PNPM:-pnpm}"; }
 
 # The dependency graph of a package-lock.json, for a comparison that ignores
 # npm-version-specific metadata (root "repository", key order, ...).
@@ -153,9 +154,28 @@ check_one() {
       ;;
     pnpm)
       command -v node >/dev/null || { echo "node not found" >"$TMP/log"; return 3; }
-      # shellcheck disable=SC2046
-      with_restore "$lock" $(pnpm_cmd "$dir") install --frozen-lockfile --lockfile-only \
-        --ignore-scripts --config.confirmModulesPurge=false || return 1
+      # Drift is a verdict pnpm gives: ERR_PNPM_OUTDATED_LOCKFILE, or a rewritten lockfile. Any other
+      # non-zero exit (registry or corepack hiccup, a killed process) says nothing about the lockfile.
+      # Retry it, and if it persists report it as a tool failure, never as drift: a flaky run once
+      # blocked a release PR with "drifted" and an empty log although the lockfile was fine.
+      local attempt=1 prc
+      while :; do
+        # shellcheck disable=SC2046
+        with_restore "$lock" $(pnpm_cmd "$dir") install --frozen-lockfile --lockfile-only \
+          --ignore-scripts --config.confirmModulesPurge=false
+        prc=$?
+        [ $prc -eq 0 ] && break
+        if grep -q 'ERR_PNPM_OUTDATED_LOCKFILE' "$TMP/log" || ! cmp -s "$TMP/original" "$TMP/after"; then
+          echo "pnpm exited $prc" >>"$TMP/log"
+          return 1
+        fi
+        if [ $attempt -ge 3 ]; then
+          echo "pnpm exited $prc without a lockfile verdict after $attempt attempts: a tool or network failure, not drift; rerun the check" >>"$TMP/log"
+          return 3
+        fi
+        attempt=$((attempt + 1))
+        sleep "$(( ${CUA_CHECK_LOCKFILES_RETRY_DELAY:-5} * attempt ))"
+      done
       cmp -s "$TMP/original" "$TMP/after" || {
         echo "pnpm rewrote the lockfile (it is not in pnpm's canonical form)" >>"$TMP/log"
         return 1

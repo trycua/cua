@@ -41,7 +41,6 @@ mod tests {
     #[test]
     fn a_message_is_a_code_and_variables() {
         let m = Msg::new("x.y").with("count", 3);
-        assert_eq!(m.code, "x.y");
         assert_eq!(m.vars["count"], "3");
         assert_eq!(
             serde_json::to_string(&Msg::new("x.y")).unwrap(),

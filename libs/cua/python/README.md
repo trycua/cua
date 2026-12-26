@@ -56,8 +56,7 @@ resolve lazily from optional extras:
 
 ```bash
 pip install "cua[sandbox]"   # cua-sandbox: Sandbox, Image, QEMURuntime, ...
-pip install "cua[agent]"     # cua-agent: ComputerAgent, cua.callbacks, cua.tools
-pip install "cua[all]"       # both (the `cua` command is the Rust CLI in libs/cua)
+pip install "cua[all]"       # all optional extras (the `cua` command is the Rust CLI in libs/cua)
 pip install --no-deps cua    # the SDK alone, without the `cua` command (`cua-cli`)
 ```
 

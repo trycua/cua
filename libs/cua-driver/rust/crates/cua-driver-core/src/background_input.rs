@@ -12,8 +12,7 @@
 //! action.
 //!
 //! This module owns no platform objects and performs no I/O, so the complete
-//! state-policy matrix is testable in ordinary CI. See
-//! `docs/macos-background-input-v1-plan.md` for the design contract.
+//! state-policy matrix is testable in ordinary CI.
 
 use serde_json::{json, Value};
 
@@ -64,9 +63,11 @@ pub enum ElementAncestry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackgroundTargetFacts {
     pub window_server: WindowServerOwnership,
-    /// The requested CGWindowID is claimed by one of the application's fresh
-    /// `AXWindows` (mapped through `_AXUIElementGetWindow`). Absent means
-    /// off-Space or AX-unresolved: observation-only.
+    /// The requested CGWindowID is claimed, through `_AXUIElementGetWindow`, by
+    /// one of the application's fresh `AXWindows`, or by an `AXWindow` the app
+    /// exposes as `AXChildren`, `AXFocusedWindow` or `AXMainWindow` while
+    /// leaving it out of `AXWindows`. Only an exact id match counts. Absent
+    /// means off-Space or AX-unresolved: observation-only.
     pub ax_window_present: bool,
     /// `AXMinimized` on the exact target window. `None` means the attribute
     /// could not be read — an unproven fact, which fails closed for pointer
@@ -94,6 +95,12 @@ pub struct BackgroundTargetFacts {
     /// hold its keys; `None` when the target is not on screen (minimized, hidden,
     /// another Space) or nothing was gathered.
     pub locked_on_screen_siblings: Option<usize>,
+    /// The application did not answer an accessibility request within the
+    /// messaging timeout: its main thread is busy or blocked. Every AX fact
+    /// above then reads as missing, so without this the decision would blame
+    /// the window (off-Space) or the element (outside the target window).
+    /// `false` when the application answered or the platform cannot tell.
+    pub app_unresponsive: bool,
 }
 
 /// The background action classes v1 distinguishes. Route order and trust are
@@ -141,6 +148,7 @@ pub mod refusal_codes {
     pub const SAME_PID_KEYBOARD_AMBIGUITY: &str = "same_pid_keyboard_ambiguity";
     pub const ELEMENT_OUTSIDE_TARGET_WINDOW: &str = "element_outside_target_window";
     pub const SCREEN_LOCKED: &str = "screen_locked";
+    pub const APP_UNRESPONSIVE: &str = "app_unresponsive";
 }
 
 /// Shown with every `screen_locked` refusal: what happened and how to keep it
@@ -170,16 +178,6 @@ pub struct BackgroundRefusal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetBoundVerification {
     pub window_id: u32,
-}
-
-impl TargetBoundVerification {
-    /// Whether a readback observed on an element whose resolved window is
-    /// `evidence_window_id` may confirm the requested action. Unresolvable
-    /// evidence (`None`) is never accepted — it is unverifiable, not proof —
-    /// and a sibling window's state can never confirm the requested target.
-    pub fn accepts_evidence_from(&self, evidence_window_id: Option<u32>) -> bool {
-        evidence_window_id == Some(self.window_id)
-    }
 }
 
 /// One decision for one gathered-facts snapshot.
@@ -264,6 +262,23 @@ pub fn decide_background_input(
             format!(
                 "window {} cannot receive input: {SCREEN_LOCKED_HINT}",
                 target.window_id
+            ),
+            None,
+        );
+    }
+
+    // A blocked application answers no accessibility request, so the element
+    // and window checks below would fail on missing facts and point the
+    // caller at the wrong fix (re-snapshot, or go foreground). Foreground
+    // delivery cannot reach it either, so there is no route to advise.
+    if facts.app_unresponsive {
+        return refuse(
+            refusal_codes::APP_UNRESPONSIVE,
+            format!(
+                "pid {} is not answering accessibility requests: its main thread is busy \
+                 or blocked, so no input can reach window {} until it recovers. Wait and \
+                 retry; if it stays frozen, the app itself needs attention",
+                target.pid, target.window_id
             ),
             None,
         );
@@ -368,7 +383,7 @@ pub fn decide_background_input(
                     format!(
                         "pid {} owns {} other eligible top-level window(s); process-scoped \
                          key events cannot be proven to reach window {} and could mutate a \
-                         sibling window. Use an exact element action, the page tool for \
+                         sibling window. Use an exact element action, browser_cdp for \
                          browser content, or delivery_mode:\"foreground\"",
                         target.pid, facts.competing_keyboard_destinations, target.window_id
                     ),
@@ -451,6 +466,7 @@ fn exact_window_status(facts: &BackgroundTargetFacts) -> &'static str {
         WindowServerOwnership::NotFound => "not_found",
         WindowServerOwnership::ForeignPid { .. } => "owner_mismatch",
         WindowServerOwnership::SamePid if facts.screen_locked => "screen_locked",
+        WindowServerOwnership::SamePid if facts.app_unresponsive => "app_unresponsive",
         WindowServerOwnership::SamePid if facts.ax_window_present => "matched",
         WindowServerOwnership::SamePid => "ax_unresolved",
     }
@@ -526,6 +542,7 @@ mod tests {
             element: ElementAncestry::NotAddressed,
             screen_locked: false,
             locked_on_screen_siblings: None,
+            app_unresponsive: false,
         }
     }
 
@@ -571,16 +588,6 @@ mod tests {
                 "{action:?} is window-addressed and stays available"
             );
         }
-    }
-
-    /// A sibling window's state can never satisfy the requested target's
-    /// verification plan, and unresolvable evidence is not proof.
-    #[test]
-    fn sibling_readback_never_confirms_the_requested_window() {
-        let verification = TargetBoundVerification { window_id: 700 };
-        assert!(verification.accepts_evidence_from(Some(700)));
-        assert!(!verification.accepts_evidence_from(Some(701)), "sibling");
-        assert!(!verification.accepts_evidence_from(None), "unresolvable");
     }
 
     #[test]
@@ -829,6 +836,7 @@ mod tests {
             element: ElementAncestry::OutsideTargetWindow,
             screen_locked: false,
             locked_on_screen_siblings: None,
+            app_unresponsive: false,
         };
         assert_eq!(
             code_of(decide_background_input(
@@ -1034,6 +1042,87 @@ mod tests {
             )),
             refusal_codes::WINDOW_NOT_FOUND
         );
+    }
+
+    /// #9253: a frozen app made every AX fact read as missing, so a click by
+    /// element was refused as `element_outside_target_window` and a click by
+    /// pixel as `off_space_or_ax_unresolved` (advising foreground, which also
+    /// failed). The refusal now names the cause and advises no route.
+    #[test]
+    fn an_unresponsive_app_is_refused_as_unresponsive_before_element_or_scope() {
+        let frozen = BackgroundTargetFacts {
+            ax_window_present: false,
+            target_minimized: None,
+            app_hidden: None,
+            element: ElementAncestry::Unproven,
+            app_unresponsive: true,
+            ..matched_facts()
+        };
+        for action in [
+            BackgroundAction::AxSemantic,
+            BackgroundAction::WindowPointer,
+            BackgroundAction::InsertText,
+            BackgroundAction::GenericKey,
+            BackgroundAction::ExactWindowKeys,
+        ] {
+            let decision = decide_background_input(TARGET, &frozen, action);
+            let BackgroundInputDecision::Refuse(refusal) = decision else {
+                panic!("{action:?} must be refused, got {decision:?}");
+            };
+            assert_eq!(refusal.code, refusal_codes::APP_UNRESPONSIVE, "{action:?}");
+            assert_eq!(refusal.advice, None, "no route reaches a frozen app");
+            assert!(refusal
+                .reason
+                .contains("not answering accessibility requests"));
+        }
+        // With no element addressed it still outranks the off-Space refusal.
+        let unaddressed = BackgroundTargetFacts {
+            element: ElementAncestry::NotAddressed,
+            ..frozen.clone()
+        };
+        assert_eq!(
+            code_of(decide_background_input(
+                TARGET,
+                &unaddressed,
+                BackgroundAction::WindowPointer
+            )),
+            refusal_codes::APP_UNRESPONSIVE
+        );
+        // Stale/foreign windows and a locked screen are still named first.
+        let gone = BackgroundTargetFacts {
+            window_server: WindowServerOwnership::NotFound,
+            ..frozen.clone()
+        };
+        assert_eq!(
+            code_of(decide_background_input(
+                TARGET,
+                &gone,
+                BackgroundAction::AxSemantic
+            )),
+            refusal_codes::WINDOW_NOT_FOUND
+        );
+        let locked = BackgroundTargetFacts {
+            screen_locked: true,
+            ..frozen.clone()
+        };
+        assert_eq!(
+            code_of(decide_background_input(
+                TARGET,
+                &locked,
+                BackgroundAction::AxSemantic
+            )),
+            refusal_codes::SCREEN_LOCKED
+        );
+        let report = background_input_capability_report(
+            TARGET,
+            &frozen,
+            BackgroundAction::GenericKey,
+            Some(true),
+        );
+        assert_eq!(report["exact_window"]["status"], "app_unresponsive");
+        for route in report["routes"].as_array().unwrap() {
+            assert_eq!(route["reason"], "app_unresponsive", "{route}");
+        }
     }
 
     #[test]

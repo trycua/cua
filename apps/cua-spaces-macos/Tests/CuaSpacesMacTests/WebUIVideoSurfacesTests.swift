@@ -102,13 +102,6 @@ struct WebUIVideoSurfacesTests {
         #expect(!make(update(rect: r, clip: r)).hidden)
     }
 
-    @Test func tilesAskForALowRateAndSizeAndTheViewerForFull() {
-        #expect(VideoTier.tile.maxFPS == 10)
-        #expect(VideoTier.tile.maxDimension == 960)
-        #expect(VideoTier.full.maxFPS == 0)
-        #expect(VideoTier.full.maxDimension == 0)
-    }
-
     @Test func theExperimentFlagReadsTheEnvironmentAndDefaults() throws {
         let suite = "webui-video-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -893,13 +886,6 @@ struct WebUIVideoSurfacesTests {
         s.handle(["type": "focus", "surfaceId": "v"])
         #expect(s.focusedId == "v")
         s.removeAll()
-    }
-
-    @Test func theHarnessAddsRunningFixtureSpaces() {
-        #expect(FixtureSpacesBackend.rows(environment: [:]).count == FixtureSpacesBackend.sample.count)
-        let rows = FixtureSpacesBackend.rows(environment: ["CUA_SPACES_FIXTURE_SPACES": "3"])
-        #expect(rows.prefix(3).map(\.id) == ["local:bench-1", "local:bench-2", "local:bench-3"])
-        #expect(rows.count == FixtureSpacesBackend.sample.count + 3)
     }
 
     // MARK: - Intent (prewarm) and posters

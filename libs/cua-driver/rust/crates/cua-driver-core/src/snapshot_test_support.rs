@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use crate::snapshot_store::{register_runtime_store, SnapshotPayload, SnapshotStore};
+use crate::observations::{register_runtime_store, Observations, SnapshotPayload};
 use std::sync::Arc;
 
+#[derive(Default)]
 pub(crate) struct Payload(pub Vec<usize>);
 
 impl SnapshotPayload for Payload {
@@ -16,8 +17,8 @@ impl SnapshotPayload for Payload {
     }
 }
 
-pub(crate) fn cache() -> Arc<SnapshotStore<Payload>> {
-    let cache = Arc::new(SnapshotStore::new());
+pub(crate) fn cache() -> Arc<Observations<Payload>> {
+    let cache = Arc::new(Observations::new());
     register_runtime_store(&cache);
     cache
 }

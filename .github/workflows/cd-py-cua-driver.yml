@@ -140,9 +140,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-26
             platform: macos
-            arch: universal
+            arch: arm64
+          - os: macos-15-intel
+            platform: macos
+            arch: x86_64
           - os: ubuntu-latest
             platform: linux
             arch: x86_64
@@ -183,24 +186,41 @@ jobs:
           grep "^version = " pyproject.toml
           grep "^__version__ = " src/cua_driver/__init__.py
 
+      - name: Check whether this tag builds split macOS wheels
+        id: target_mode
+        shell: bash
+        run: |
+          SKIP="false"
+          if [ "${{ matrix.platform }}" = "macos" ] && [ "${{ matrix.arch }}" = "x86_64" ]; then
+            if ! grep -q "py3-none-macosx_13_0_x86_64" libs/cua-driver/python/build_wheel.py; then
+              echo "Historical tag predates split macOS wheels; arm64 leg builds the universal2 wheel."
+              SKIP="true"
+            fi
+          fi
+          echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
+
       - name: Build wheel with bundled binary
+        if: steps.target_mode.outputs.skip != 'true'
         shell: bash
         run: |
           cd libs/cua-driver/python
           python build_wheel.py --version "${{ needs.get-version.outputs.version }}" --arch "${{ matrix.arch }}"
 
       - name: Load generated UniFFI bindings from the built wheel
+        if: steps.target_mode.outputs.skip != 'true'
         shell: bash
         run: |
           python -m pip install --force-reinstall libs/cua-driver/python/dist/*.whl
           python -c "from cua_driver import CuaDriver; print(CuaDriver.connect(None).socket_path())"
 
       - name: List built artifacts
+        if: steps.target_mode.outputs.skip != 'true'
         shell: bash
         run: |
           ls -lh libs/cua-driver/python/dist/
 
       - uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b # v4.5.0
+        if: steps.target_mode.outputs.skip != 'true'
         with:
           name: wheel-${{ matrix.platform }}-${{ matrix.arch }}
           path: libs/cua-driver/python/dist/*.whl
@@ -268,7 +288,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cua-driver-assets" "$RUNNER_TEMP/cua-driver-native"
           . "$GITHUB_WORKSPACE/.github/scripts/retry.sh"
           retry gh release download "$TAG" --dir "$RUNNER_TEMP/cua-driver-assets" \
-            --pattern '*-darwin-universal-binary.tar.gz' \
+            --pattern '*-darwin-*-binary.tar.gz' \
             --pattern '*-linux-x86_64-binary.tar.gz' \
             --pattern '*-linux-arm64-binary.tar.gz' \
             --pattern '*-windows-x86_64-binary.zip' \
@@ -281,13 +301,27 @@ jobs:
             "$RUNNER_TEMP/cua-driver-native/win32-x64-msvc" \
             "$RUNNER_TEMP/cua-driver-native/win32-arm64-msvc"
 
-          tar -xzf "$RUNNER_TEMP"/cua-driver-assets/*-darwin-universal-binary.tar.gz \
-            -C "$RUNNER_TEMP/cua-driver-native/darwin-arm64" \
-            libcua_driver_sdk.dylib cua_driver_node_runtime.node
-          cp "$RUNNER_TEMP/cua-driver-native/darwin-arm64/libcua_driver_sdk.dylib" \
-            "$RUNNER_TEMP/cua-driver-native/darwin-x64/libcua_driver_sdk.dylib"
-          cp "$RUNNER_TEMP/cua-driver-native/darwin-arm64/cua_driver_node_runtime.node" \
-            "$RUNNER_TEMP/cua-driver-native/darwin-x64/cua_driver_node_runtime.node"
+          shopt -s nullglob
+          DARWIN_ARM64_BIN=("$RUNNER_TEMP"/cua-driver-assets/*-darwin-arm64-binary.tar.gz)
+          DARWIN_X64_BIN=("$RUNNER_TEMP"/cua-driver-assets/*-darwin-x86_64-binary.tar.gz)
+          if [ "${#DARWIN_ARM64_BIN[@]}" -eq 1 ] && [ "${#DARWIN_X64_BIN[@]}" -eq 1 ]; then
+            tar -xzf "${DARWIN_ARM64_BIN[0]}" \
+              -C "$RUNNER_TEMP/cua-driver-native/darwin-arm64" \
+              libcua_driver_sdk.dylib cua_driver_node_runtime.node
+            tar -xzf "${DARWIN_X64_BIN[0]}" \
+              -C "$RUNNER_TEMP/cua-driver-native/darwin-x64" \
+              libcua_driver_sdk.dylib cua_driver_node_runtime.node
+          else
+            # Fallback for historical releases published before single-arch
+            # darwin-*-binary.tar.gz archives existed.
+            tar -xzf "$RUNNER_TEMP"/cua-driver-assets/*-darwin-universal-binary.tar.gz \
+              -C "$RUNNER_TEMP/cua-driver-native/darwin-arm64" \
+              libcua_driver_sdk.dylib cua_driver_node_runtime.node
+            cp "$RUNNER_TEMP/cua-driver-native/darwin-arm64/libcua_driver_sdk.dylib" \
+              "$RUNNER_TEMP/cua-driver-native/darwin-x64/libcua_driver_sdk.dylib"
+            cp "$RUNNER_TEMP/cua-driver-native/darwin-arm64/cua_driver_node_runtime.node" \
+              "$RUNNER_TEMP/cua-driver-native/darwin-x64/cua_driver_node_runtime.node"
+          fi
           tar -xzf "$RUNNER_TEMP"/cua-driver-assets/*-linux-x86_64-binary.tar.gz \
             -C "$RUNNER_TEMP/cua-driver-native/linux-x64-gnu" \
             libcua_driver_sdk.so cua_driver_node_runtime.node

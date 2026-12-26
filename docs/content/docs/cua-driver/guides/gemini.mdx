@@ -1,17 +1,16 @@
 ---
 title: Computer use with Gemini
-description: Use Gemini 4 Argon with Cua Driver through Antigravity, or from your own agent loop on the Gemini API.
+description: Use Gemini with Cua Driver through Antigravity, or from your own agent loop on the Gemini API.
 ---
 
-Two ways to use Gemini 4 Argon (`gemini-4-argon`) with Cua Driver: add Cua Driver
-to Antigravity and write no code, or call the Gemini API from your own agent
-loop. Both need Cua Driver 0.35.2 or later on a Mac (check with
+You can add Cua Driver to Antigravity without writing code or call the Gemini
+API from your own agent loop. Both need Cua Driver 0.35.2 or later on a Mac (check with
 `cua-driver --version`) with the permissions from the
 [Quickstart](/cua-driver/quickstart) granted. Windows and Linux use the same MCP
 server and SDKs: change "macOS apps" in the system instruction below to your
 platform.
 
-In each recording, Gemini works in the Mac apps on the left while a person
+In each recording, Gemini 4 Argon works in the Mac apps on the left while a person
 types a long message into a chat app on the right with a real keyboard. The bar
 at the bottom counts the keystrokes the chat app received against the ones that
 were typed. The middle of each clip is sped up.
@@ -53,9 +52,8 @@ were typed. The middle of each clip is sped up.
 ## With Antigravity, no code
 
 [Antigravity](https://antigravity.google/docs/home) runs agents on Gemini and
-supports local MCP servers. Gemini 4 Argon in Antigravity is available to Google
-AI Ultra subscribers. These steps use the Antigravity CLI, `agy`; the desktop
-app and IDE read the same MCP configuration.
+supports local MCP servers. These steps use the Antigravity CLI, `agy`.
+The desktop app and IDE read the same MCP configuration.
 
 ```bash skip="host-install"
 curl -fsSL https://antigravity.google/cli/install.sh | bash
@@ -85,8 +83,8 @@ to `~/.gemini/antigravity-cli/settings.json`:
 }
 ```
 
-Start `agy`, choose Gemini 4 Argon, and give it a task. Name the tools you want
-and say that someone is using the computer:
+Start `agy` and choose a [model available on your Antigravity plan](https://antigravity.google/docs/models/).
+Give it a task, name the tools to use, and mention that you're using the computer.
 
 ```text output
 Use only the cua-driver tools. In Contacts, open Daniel Reyes and add this note
@@ -140,7 +138,7 @@ MODEL = os.environ.get("GEMINI_MODEL", "gemini-4-argon")
 
 # launch_app and invoke_menu are left out because both can bring an app to the front.
 TOOLS = {"list_apps", "list_windows", "get_window_state", "click", "type_text",
-         "set_value", "press_key", "hotkey", "scroll", "verify_state",
+         "set_value", "press_key", "scroll", "verify_state",
          "run_steps", "run_script"}
 
 SYSTEM_INSTRUCTION = """\
@@ -164,7 +162,7 @@ async def run(task: str, max_turns: int = 200) -> str:
 
     try:
         await call_tool("start_session", {"session": session})
-        await call_tool("set_agent_cursor_enabled", {"session": session, "enabled": True})
+        await call_tool("set_agent_cursor", {"session": session, "enabled": True})
 
         catalog = json.loads(await driver.list_tools_json())["tools"]
         tools = [

@@ -10,11 +10,11 @@
 //! an idle Mac (no one touching the keyboard or mouse) hits this as soon as
 //! the idle timer fires.
 //!
-//! Each tool call holds an IOKit `PreventUserIdleDisplaySleep` assertion (the
-//! one `caffeinate -d` and video players take) until no tool has run for the
-//! idle window. It only stops the *idle* timer: it never wakes a sleeping
-//! display, dismisses the screen saver, or gets past a lock or password, and
-//! the user can still sleep or lock the Mac by hand.
+//! Tool activity holds an IOKit `PreventUserIdleDisplaySleep` assertion (the
+//! one `caffeinate -d` and video players take) for the idle window. Passive
+//! permission checks do not renew it. It only stops the *idle* timer: it never
+//! wakes a sleeping display, dismisses the screen saver, or gets past a lock
+//! or password, and the user can still sleep or lock the Mac by hand.
 //!
 //! The idle display-sleep path dims the display first, and loginwindow can
 //! lock on that dim (`kLWLockFromDisplayDim`) without the screen saver ever
@@ -36,12 +36,13 @@
 //! shows the login shield first: on an unlocked Mac the capture waits for it to
 //! drop, on a locked one it captures the lock screen.
 
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use core_foundation::base::TCFType;
 use core_foundation::string::{CFString, CFStringRef};
 use core_graphics::display::CGDisplay;
+use cua_driver_core::pacing::poll_until;
+use cua_driver_core::tool_activity::IdleHold;
 
 /// Environment variable that tunes or disables the guard.
 pub const KEEP_DISPLAY_AWAKE_ENV: &str = "CUA_DRIVER_KEEP_DISPLAY_AWAKE";
@@ -108,24 +109,17 @@ pub fn wake_for_capture() -> Result<(), DisplayAsleep> {
         return Ok(());
     }
     declare_user_activity();
-    if !wait_until(|| !display_off(), WAKE_WAIT, WAKE_POLL) {
+    if poll_until(WAKE_WAIT, WAKE_POLL, || (!display_off()).then_some(())).is_none() {
         return Err(DisplayAsleep);
     }
-    if wait_until(|| !crate::session::screen_locked(), SHIELD_WAIT, WAKE_POLL) {
+    if poll_until(SHIELD_WAIT, WAKE_POLL, || {
+        (!crate::session::screen_locked_fresh()).then_some(())
+    })
+    .is_some()
+    {
         std::thread::sleep(SHIELD_FADE);
     }
     Ok(())
-}
-
-fn wait_until(done: impl Fn() -> bool, wait: Duration, poll: Duration) -> bool {
-    let deadline = Instant::now() + wait;
-    while !done() {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(poll);
-    }
-    true
 }
 
 fn display_off() -> bool {
@@ -171,12 +165,7 @@ pub fn idle_window_from_env(value: Option<&str>) -> Option<Duration> {
     }
 }
 
-struct Guard {
-    assertion: IOPMAssertionID,
-    last_activity: Instant,
-}
-
-static GUARD: Mutex<Option<Guard>> = Mutex::new(None);
+static ASSERTION: IdleHold<IOPMAssertionID> = IdleHold::new();
 
 /// Register the guard as the registry's tool-activity hook, unless the env
 /// turns it off. Safe to call more than once.
@@ -191,64 +180,17 @@ pub fn install() {
 
 /// Hold the assertion now and keep it until `idle` passes with no activity.
 pub fn note_activity(idle: Duration) {
-    let mut guard = GUARD
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(held) = guard.as_mut() {
-        held.last_activity = Instant::now();
-        return;
-    }
-    let Some(assertion) = create_assertion() else {
-        return;
-    };
-    *guard = Some(Guard {
-        assertion,
-        last_activity: Instant::now(),
-    });
-    drop(guard);
-    let spawned = std::thread::Builder::new()
-        .name("cua-display-awake".into())
-        .spawn(move || release_when_idle(idle));
-    if spawned.is_err() {
-        release_now();
-    }
+    ASSERTION.note(
+        idle,
+        "cua-display-awake",
+        create_assertion,
+        release_assertion,
+    );
 }
 
-fn release_when_idle(idle: Duration) {
-    loop {
-        let wait = {
-            let guard = GUARD
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(held) = guard.as_ref() else {
-                return;
-            };
-            remaining(held.last_activity.elapsed(), idle)
-        };
-        match wait {
-            Some(wait) => std::thread::sleep(wait),
-            None => {
-                release_now();
-                return;
-            }
-        }
-    }
-}
-
-/// Time left before release, or `None` once the idle window has passed.
-fn remaining(elapsed: Duration, idle: Duration) -> Option<Duration> {
-    idle.checked_sub(elapsed).filter(|left| !left.is_zero())
-}
-
-fn release_now() {
-    let held = GUARD
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take();
-    if let Some(held) = held {
-        unsafe { IOPMAssertionRelease(held.assertion) };
-        tracing::debug!("display-awake guard released");
-    }
+fn release_assertion(assertion: IOPMAssertionID) {
+    unsafe { IOPMAssertionRelease(assertion) };
+    tracing::debug!("display-awake guard released");
 }
 
 fn create_assertion() -> Option<IOPMAssertionID> {
@@ -296,45 +238,6 @@ mod tests {
             idle_window_from_env(Some("soon")),
             Some(DEFAULT_IDLE_WINDOW)
         );
-    }
-
-    #[test]
-    fn release_waits_for_the_full_idle_window() {
-        let idle = Duration::from_secs(600);
-        assert_eq!(
-            remaining(Duration::from_secs(100), idle),
-            Some(Duration::from_secs(500))
-        );
-        assert_eq!(remaining(idle, idle), None);
-        assert_eq!(remaining(Duration::from_secs(700), idle), None);
-    }
-
-    #[test]
-    fn a_wait_returns_as_soon_as_its_condition_holds() {
-        let polls = std::cell::Cell::new(0);
-        let held = wait_until(
-            || {
-                polls.set(polls.get() + 1);
-                polls.get() >= 4
-            },
-            Duration::from_secs(5),
-            Duration::from_millis(1),
-        );
-        assert!(held);
-        assert_eq!(polls.get(), 4);
-        assert!(wait_until(|| true, Duration::ZERO, Duration::from_secs(5)));
-    }
-
-    #[test]
-    fn a_wait_whose_condition_never_holds_gives_up_within_the_bound() {
-        let started = Instant::now();
-        let held = wait_until(
-            || false,
-            Duration::from_millis(30),
-            Duration::from_millis(5),
-        );
-        assert!(!held);
-        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     /// Holding and releasing the real assertion works and leaves nothing

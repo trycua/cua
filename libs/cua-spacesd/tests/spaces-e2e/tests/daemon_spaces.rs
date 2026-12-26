@@ -373,7 +373,7 @@ async fn mcp_over_streamable_http_decodes_through_the_typed_client() {
         let space = c.attach(&info.id, true).unwrap();
         let out = space.bash("echo over-http").unwrap();
         assert!(out.contains("over-http") && out.contains("[exit 0]"), "{out}");
-        let parts = space.call_service_tool("get_screen_size", None, "{}").unwrap();
+        let parts = space.call_service_tool("get_desktop_state", None, r#"{"metadata_only":"display"}"#).unwrap();
         assert!(format!("{parts:?}").contains("1280x800"));
         let e = space.stream_endpoint(true).unwrap_err();
         assert_eq!(e.tag(), "ToolFailed");

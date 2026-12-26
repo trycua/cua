@@ -20,6 +20,7 @@ guests, OSWorld images, ISO installs, QMP-only transports and custom
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json as _json
 import logging
 import platform as _plat
@@ -28,7 +29,7 @@ import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from cua_sandbox._paths import cua_home
 
@@ -1186,14 +1187,111 @@ class QEMUWSL2Runtime(Runtime):
         return True
 
 
+def _accepted_kwargs(target: Callable[..., Any]) -> Optional[frozenset[str]]:
+    """Return accepted keyword argument names for *target*, or None if it takes ``**kwargs``."""
+    params = inspect.signature(target).parameters.values()
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+        return None
+    return frozenset(
+        p.name
+        for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    )
+
+
+def _format_modes(names: list[str]) -> str:
+    if len(names) == 1:
+        return f"mode={names[0]!r}"
+    if len(names) == 2:
+        return f"mode={names[0]!r} or mode={names[1]!r}"
+    return ", ".join(f"mode={m!r}" for m in names[:-1]) + f", or mode={names[-1]!r}"
+
+
 def QEMURuntime(mode: str = "docker", **kwargs) -> Runtime:
     """Factory that returns the appropriate QEMU runtime.
 
     Args:
         mode: "docker" (default), "bare-metal", or "wsl2"
     """
-    if mode == "wsl2":
-        return QEMUWSL2Runtime(**kwargs)
-    if mode == "bare-metal":
-        return QEMUBaremetalRuntime(**kwargs)
-    return QEMUDockerRuntime(**kwargs)
+    # Validate mode and mode-specific kwargs at the factory boundary so callers
+    # never receive a raw TypeError naming an internal backend class (such as
+    # QEMUDockerRuntime when passing extra_args with the default mode).
+    # QEMUDockerRuntime boots through the native SDK (SandboxCreateOptions),
+    # which does not expose arbitrary QEMU flags; extra_args is only supported
+    # by the bare-metal and wsl2 legacy launchers.
+    modes: dict[str, type[Runtime]] = {
+        "docker": QEMUDockerRuntime,
+        "bare-metal": QEMUBaremetalRuntime,
+        "wsl2": QEMUWSL2Runtime,
+    }
+    cls = modes.get(mode) if isinstance(mode, str) else None
+    if cls is None:
+        valid = ", ".join(repr(m) for m in modes)
+        raise ValueError(f"QEMURuntime() mode must be one of {valid}, got {mode!r}")
+
+    accepted = _accepted_kwargs(cls)
+    if accepted is not None:
+        rejected = sorted(key for key in kwargs if key not in accepted)
+        if rejected:
+            other_params = {
+                m: p
+                for m, c in modes.items()
+                if m != mode and (p := _accepted_kwargs(c)) is not None
+            }
+            unknown: list[str] = []
+            mismatched: dict[str, list[str]] = {}
+            for key in rejected:
+                owners = [m for m, p in other_params.items() if key in p]
+                if owners:
+                    mismatched[key] = owners
+                else:
+                    unknown.append(key)
+
+            if unknown:
+                names = ", ".join(repr(k) for k in unknown)
+                noun = (
+                    "an unexpected keyword argument"
+                    if len(unknown) == 1
+                    else "unexpected keyword arguments"
+                )
+                allowed = ", ".join(sorted(accepted))
+                raise TypeError(
+                    f"QEMURuntime(mode={mode!r}) got {noun} {names}. "
+                    f"Accepted options for mode={mode!r}: {allowed}."
+                )
+
+            default_note = " (the default)" if mode == "docker" else ""
+            common_for_rejected = [
+                m for m in modes if m != mode and all(m in mismatched[k] for k in rejected)
+            ]
+            common = [m for m in common_for_rejected if all(k in other_params[m] for k in kwargs)]
+            if common:
+                names = ", ".join(repr(k) for k in rejected)
+                example_args = ", ".join(f"{k}=..." for k in rejected)
+                raise ValueError(
+                    f"QEMURuntime(mode={mode!r}){default_note} does not support {names}. "
+                    f"Use {_format_modes(common)}, for example "
+                    f"QEMURuntime(mode={common[0]!r}, {example_args})."
+                )
+
+            details = "; ".join(
+                f"{k!r} (supported by {_format_modes(mismatched[k])})" for k in rejected
+            )
+            if common_for_rejected:
+                conflicts = sorted(
+                    k
+                    for k in kwargs
+                    if k in accepted and not any(k in other_params[m] for m in common_for_rejected)
+                )
+                if conflicts:
+                    conflict_names = ", ".join(repr(k) for k in conflicts)
+                    raise ValueError(
+                        f"QEMURuntime(mode={mode!r}){default_note} does not support {details}. "
+                        f"No single mode accepts those together with {conflict_names}."
+                    )
+            raise ValueError(
+                f"QEMURuntime(mode={mode!r}){default_note} does not support {details}. "
+                "No single mode accepts all of those options together."
+            )
+
+    return cls(**kwargs)

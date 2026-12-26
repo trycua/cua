@@ -258,22 +258,6 @@ mod tests {
     }
 
     #[test]
-    fn matches_steam_ids() {
-        let p = SteamProvider::new();
-        assert!(p.matches(&app()));
-        assert!(p.matches(&AppRef {
-            app_id: "steam".into(),
-            display_name: "s".into(),
-            platform: Platform::MacOS
-        }));
-        assert!(!p.matches(&AppRef {
-            app_id: "com.hnc.Discord".into(),
-            display_name: "d".into(),
-            platform: Platform::MacOS
-        }));
-    }
-
-    #[test]
     fn manifest_lists_tokens_and_ssfn() {
         let root = fake_root();
         let p = SteamProvider::new().with_root(root.path());

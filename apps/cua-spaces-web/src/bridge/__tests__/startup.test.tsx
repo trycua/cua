@@ -11,7 +11,7 @@ import { DEMO_KEYCHAIN_WAIT_MS, demoStartup } from "../adapters/demo/startup";
 import { createTauriAdapter } from "../adapters/tauri";
 import { createWebkitAdapter } from "../adapters/webkit";
 import type { HostWindow } from "../detect";
-import { READY_STARTUP, startupFromHost, type StartupState } from "../ops/startup";
+import { READY_STARTUP, type StartupState } from "../ops/startup";
 import type { HostEvent } from "../protocol";
 import { WEBKIT_EVENT, type WebkitRequest } from "../webkit-protocol";
 
@@ -138,15 +138,6 @@ describe("startup: demo", () => {
     await vi.advanceTimersByTimeAsync(DEMO_KEYCHAIN_WAIT_MS);
     expect(events).toEqual([]);
     a.dispose?.();
-  });
-
-  it("uses the native words for every phase", () => {
-    expect(demoStartup("waitingForKeychain", true)).toMatchObject({ title: "Still waiting for Keychain access", actions: ["tryAgain", "signInAgain"] });
-    expect(demoStartup("keychainDenied")).toMatchObject({ title: "Keychain access was not allowed", actions: ["tryAgain", "signInAgain"] });
-    expect(demoStartup("startFailed")).toMatchObject({ phase: "startFailed", actions: ["tryAgain"] });
-    expect(startupFromHost(demoStartup("startFailed")).phase).toBe("startFailed");
-    expect(demoStartup("starting")).toEqual({ phase: "starting", slow: false, title: "Starting Cua…", body: "", actions: [] });
-    expect(demoStartup("starting", true)).toMatchObject({ title: "Still starting Cua…", body: "This can take a minute after an update." });
   });
 });
 

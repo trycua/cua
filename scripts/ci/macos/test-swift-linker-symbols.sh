@@ -8,7 +8,6 @@ fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 ARTIFACT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cua-swift-linker.XXXXXX")"
-export CARGO_TARGET_DIR="${ARTIFACT_DIR}/target"
 export CARGO_TERM_COLOR=never
 export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-W linker-messages"
 unset CARGO_ENCODED_RUSTFLAGS
@@ -23,7 +22,8 @@ printf 'Evidence: %s\n' "${ARTIFACT_DIR}"
 } > "${ARTIFACT_DIR}/environment.txt" 2>&1
 
 set +e
-cargo build --manifest-path "${REPO_ROOT}/libs/cua-driver/rust/Cargo.toml" \
+# Keep the unique output path out of sccache's CARGO_* environment.
+cargo build --target-dir "${ARTIFACT_DIR}/target" --manifest-path "${REPO_ROOT}/libs/cua-driver/rust/Cargo.toml" \
   --release --locked -p cua-driver 2>&1 | tee "${ARTIFACT_DIR}/build.log"
 BUILD_STATUSES=("${PIPESTATUS[@]}")
 set -e

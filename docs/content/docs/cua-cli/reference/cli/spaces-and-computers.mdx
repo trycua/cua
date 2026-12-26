@@ -142,6 +142,7 @@ cua spaces create [OPTIONS] [IMAGE]
 | <span id="cua-spaces-create--name"></span>`--name` | string |  | Name (with --count, `-2`, `-3`, ... are appended). |
 | <span id="cua-spaces-create--kind"></span>`--kind` | string |  | auto \| container \| vm \| microvm. |
 | <span id="cua-spaces-create--runtime"></span>`--runtime` | string |  | auto, or an engine the location offers (lume, runc, gvisor, qemu). |
+| <span id="cua-spaces-create--files"></span>`--files` | string |  | Whether a local container Space keeps its files when it stops: `keep` (default; `/tmp` is memory and starts empty) or `discard` (it starts warm and can take memory checkpoints, and its root filesystem is gone after a stop). Other kinds keep their disk. |
 | <span id="cua-spaces-create--cpus"></span>`--cpus` | integer |  | vCPUs. |
 | <span id="cua-spaces-create--memory-mb"></span>`--memory-mb` | integer |  | Memory in MiB. |
 | <span id="cua-spaces-create--disk-gb"></span>`--disk-gb` | integer |  | Grow a VM's disk to this many GiB. |

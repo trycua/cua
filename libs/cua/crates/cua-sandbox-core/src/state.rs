@@ -109,11 +109,27 @@ impl SandboxState {
             }
         }
     }
+
+    /// The create attempt id that created this sandbox, if recorded.
+    pub fn create_id(&self) -> Option<&str> {
+        match self {
+            SandboxState::Local(l) => l
+                .extra
+                .get(CREATE_ID_KEY)
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty()),
+        }
+    }
 }
 
 /// State-file key: why a local sandbox stopped without being asked to
 /// ([`crate::StopReason`]), until it is started again.
 pub const STOP_REASON: &str = "stop_reason";
+
+/// State-file key: the create attempt id ([`cua_vmm::LABEL_CREATE`]) that
+/// wrote this record, so a failed or cancelled concurrent create cannot delete
+/// another create's state file.
+pub const CREATE_ID_KEY: &str = "create_id";
 
 /// `datetime.now(timezone.utc).isoformat()`.
 pub fn python_utc_now() -> String {
@@ -136,14 +152,18 @@ pub fn registry_image_dict(reference: &str, os_type: &str, kind: Option<&str>) -
     })
 }
 
-/// Writes `data` to `path` through a temp file created `0600` (Unix), then
-/// renamed, so a token in it is never readable by others, even briefly.
-pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+/// Writes `data` to a uniquely named sibling temp file created `0600` (Unix),
+/// returning its path.
+fn write_private_tmp(path: &Path, data: &[u8]) -> Result<PathBuf> {
     use std::io::Write as _;
     // A test must never write the user's real sandbox state.
     cua_home::guard_write(path)?;
-    let tmp = path.with_extension("json.tmp");
-    let _ = std::fs::remove_file(&tmp);
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.tmp.{}.{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -152,9 +172,23 @@ pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
         opts.mode(0o600);
     }
     let mut f = opts.open(&tmp)?;
-    f.write_all(data)?;
+    if let Err(e) = f.write_all(data) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     drop(f);
-    std::fs::rename(tmp, path)?;
+    Ok(tmp)
+}
+
+/// Writes `data` to `path` through a temp file created `0600` (Unix), then
+/// renamed, so a token in it is never readable by others, even briefly.
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    let tmp = write_private_tmp(path, data)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -191,6 +225,9 @@ pub struct EphemeralLease {
     pub pid: u32,
     /// Unix seconds the lease was taken.
     pub created_at: u64,
+    /// Create attempt id that took this lease, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_id: Option<String>,
 }
 
 impl StateStore {
@@ -220,6 +257,30 @@ impl StateStore {
         std::fs::create_dir_all(&self.dir)?;
         let path = self.path(state.name())?;
         write_private(&path, serde_json::to_string_pretty(state)?.as_bytes())
+    }
+
+    /// Writes a state file only if no file exists for `state.name()` yet.
+    /// Returns `Ok(true)` if written, `Ok(false)` if a file already existed
+    /// (leaving the existing file untouched).
+    pub fn save_if_absent(&self, state: &SandboxState) -> Result<bool> {
+        cua_home::guard_write(&self.dir)?;
+        std::fs::create_dir_all(&self.dir)?;
+        let path = self.path(state.name())?;
+        let tmp = write_private_tmp(&path, serde_json::to_string_pretty(state)?.as_bytes())?;
+        let linked = match std::fs::hard_link(&tmp, &path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                if path.exists() {
+                    Ok(false)
+                } else {
+                    std::fs::rename(&tmp, &path).map(|()| true)
+                }
+            }
+            Err(e) => Err(e),
+        };
+        let _ = std::fs::remove_file(&tmp);
+        linked.map_err(Into::into)
     }
 
     /// Makes a state file readable by its owner only (it holds a token).
@@ -293,6 +354,32 @@ impl StateStore {
         }
     }
 
+    /// Removes a state file only when its recorded `create_id` matches
+    /// `create_id`. Returns `Ok(true)` if removed, `Ok(false)` if missing or
+    /// owned by another create (or unlabelled).
+    pub fn delete_if_create_id(&self, name: &str, create_id: &str) -> Result<bool> {
+        if create_id.is_empty() {
+            return Ok(false);
+        }
+        let path = self.path(name)?;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let Ok(state) = serde_json::from_str::<SandboxState>(&text) else {
+            return Ok(false);
+        };
+        if state.create_id() != Some(create_id) {
+            return Ok(false);
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     fn lease_path(&self, name: &str) -> Result<PathBuf> {
         let p = self.path(name)?;
         Ok(self.dir.join(LEASE_DIR).join(p.file_name().expect("named")))
@@ -300,6 +387,16 @@ impl StateStore {
 
     /// Records that process `pid` owns ephemeral instance `name`.
     pub fn write_lease(&self, name: &str, pid: u32) -> Result<()> {
+        self.write_lease_with_create(name, pid, None)
+    }
+
+    /// Records that process `pid` owns ephemeral instance `name` for `create_id`.
+    pub fn write_lease_with_create(
+        &self,
+        name: &str,
+        pid: u32,
+        create_id: Option<&str>,
+    ) -> Result<()> {
         let path = self.lease_path(name)?;
         cua_home::guard_write(&path)?;
         std::fs::create_dir_all(path.parent().expect("in the lease dir"))?;
@@ -310,8 +407,15 @@ impl StateStore {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
+            create_id: create_id.filter(|id| !id.is_empty()).map(str::to_string),
         };
         write_private(&path, serde_json::to_string_pretty(&lease)?.as_bytes())
+    }
+
+    /// Loads the lease of `name`, if readable.
+    pub fn load_lease(&self, name: &str) -> Option<EphemeralLease> {
+        let bytes = std::fs::read(self.lease_path(name).ok()?).ok()?;
+        serde_json::from_slice(&bytes).ok()
     }
 
     /// Drops the lease of `name` (missing is fine).
@@ -319,6 +423,30 @@ impl StateStore {
         match std::fs::remove_file(self.lease_path(name)?) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Drops the lease of `name` only when its recorded `create_id` matches.
+    pub fn remove_lease_if_create_id(&self, name: &str, create_id: &str) -> Result<bool> {
+        if create_id.is_empty() {
+            return Ok(false);
+        }
+        let path = self.lease_path(name)?;
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let Ok(lease) = serde_json::from_slice::<EphemeralLease>(&bytes) else {
+            return Ok(false);
+        };
+        if lease.create_id.as_deref() != Some(create_id) {
+            return Ok(false);
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.into()),
         }
     }

@@ -121,3 +121,50 @@ test('a collapsed scroller publishes the layout the renderer reports', () => {
     },
   });
 });
+
+test('only a new journal generation replaces the document and focus must match the cold app', async () => {
+  const html = readFileSync(join(__dirname, 'index.html'), 'utf8');
+  const source = html.match(/\(function startFixtureJournal\(\) \{[\s\S]*?\n  \}\)\(\);/);
+  let requested = 1;
+  const state = [];
+  const timers = {};
+  const navigations = [];
+  const autofocus = {};
+  const document = {
+    body: {}, activeElement: {}, hasFocus: () => true,
+    querySelector: selector => selector === '[autofocus]' ? autofocus : undefined,
+    querySelectorAll: () => [], addEventListener() {},
+  };
+  runInNewContext(source[0], {
+    document, URL,
+    window: {
+      location: { href: 'file:///fixture/index.html?cuaDocument=1', replace: url => navigations.push(url) },
+      getSelection: () => ({ isCollapsed: true }),
+      cuaE2E: {
+        journalUrl: 'http://127.0.0.1:9188/state?reuse',
+        publishFixtureState: row => state.push(row.__cua_document),
+      },
+      addEventListener(name, callback) { callback(); },
+    },
+    fetch: async url => {
+      assert.equal(url.href, 'http://127.0.0.1:9188/generation');
+      return { ok: true, text: async () => String(requested) };
+    },
+    MutationObserver: class { observe() {} },
+    setTimeout(callback) { callback(); },
+    setInterval(callback, delay) { timers[delay] = callback; },
+  });
+  assert.equal(state[0].focused, false);
+  document.activeElement = autofocus;
+  timers[250]();
+  assert.equal(state[1].focused, true);
+  assert.equal(state[1].generation, 1);
+  await timers[150]();
+  requested = 3;
+  await timers[150]();
+  assert.deepEqual(navigations, []);
+  requested = 2;
+  await timers[150]();
+  await timers[150]();
+  assert.deepEqual(navigations, ['file:///fixture/index.html?cuaDocument=2']);
+});

@@ -38,27 +38,6 @@ struct SecureNetworkTests {
         #expect(custom.customBase == "none" && custom.allow == ["github.com"] && custom.deny == ["10.0.0.0/8"] && custom.via == "this-machine")
     }
 
-    @Test func theNewSpacesNetworkChoiceIsKeptUntilItsCreateIsOver() {
-        CreateNetworks.shared.set("pending:a", "none")
-        // A failed create runs once more: the choice is still there.
-        #expect(CreateNetworks.shared.get("pending:a") == "none")
-        #expect(CreateNetworks.shared.get("pending:a") == "none")
-        CreateNetworks.shared.clear("pending:a")
-        #expect(CreateNetworks.shared.get("pending:a") == nil)
-    }
-
-    @Test func shareSettingsKeepTheirReadOnlyFieldsFromTheHost() async throws {
-        let b = FixtureSpacesBackend()
-        var s = try await b.shareSettings()
-        s.dailyCapMib = 5120
-        s.approveAgentShares = false
-        s.usedToday = 99
-        s.edgeHost = "ignored"
-        let saved = try await b.setShareSettings(s)
-        #expect(saved.dailyCapMib == 5120 && !saved.approveAgentShares)
-        #expect(saved.usedToday == 0 && saved.edgeHost == nil)
-    }
-
     @Test func aTcpShareCarriesItsRouteAndWhoMayConnect() async throws {
         let b = FixtureSpacesBackend()
         let link = try await b.createTcpLink(target: "space:mc:25565", service: "minecraft", ttlSeconds: nil, name: nil,

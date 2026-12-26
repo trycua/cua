@@ -27,6 +27,15 @@ fn insert_length(toolkit: Option<&str>, text: &str) -> usize {
     }
 }
 
+/// Width of `text` in the unit the toolkit counts offsets in: Qt's bridge uses
+/// QString indices (UTF-16 units), the others characters.
+fn offset_width(toolkit: Option<&str>, text: &str) -> usize {
+    match toolkit {
+        Some("Qt") => text.encode_utf16().count(),
+        _ => text.chars().count(),
+    }
+}
+
 struct Fixture {
     child: Child,
     input: ChildStdin,
@@ -98,23 +107,36 @@ fn no_value_route() -> String {
     )
 }
 
-/// (text before, caret in characters, value written, text after)
-const WRITES: [(&str, usize, &str, &str); 7] = [
-    ("", 0, SENTENCE, SENTENCE),
-    ("", 0, "ASCII unchanged", "ASCII unchanged"),
-    ("", 0, "🦀🙂", "🦀🙂"),
-    ("", 0, "e\u{301}", "e\u{301}"),
-    ("café!", 4, "", "café!"),
-    ("é🦀Z", 2, "— café", "é🦀— caféZ"),
-    ("é🦀Z", 1, "X", "éX🦀Z"),
+/// (text before, caret in characters, caret in Qt's UTF-16 units, value
+/// written, text after). The two carets name the same position, so a driver
+/// that converted Qt's caret to characters, or the reverse, would land the
+/// insert one place off for each supplementary character before it.
+const WRITES: [(&str, usize, usize, &str, &str); 8] = [
+    ("", 0, 0, SENTENCE, SENTENCE),
+    ("", 0, 0, "ASCII unchanged", "ASCII unchanged"),
+    ("", 0, 0, "🦀🙂", "🦀🙂"),
+    ("", 0, 0, "e\u{301}", "e\u{301}"),
+    ("café!", 4, 4, "", "café!"),
+    ("é🦀Z", 2, 3, "— café", "é🦀— caféZ"),
+    ("é🦀Z", 1, 1, "X", "éX🦀Z"),
+    ("🦀🙂Z", 2, 4, "X", "🦀🙂XZ"),
 ];
+
+/// The caret a toolkit reports for a row's position.
+fn caret_for(toolkit: Option<&str>, characters: usize, utf16: usize) -> usize {
+    match toolkit {
+        Some("Qt") => utf16,
+        _ => characters,
+    }
+}
 
 #[test]
 #[ignore = "needs a private dbus-run-session with at-spi2-core and Python dbus/GI"]
 fn set_value_falls_back_to_insert_text_in_the_toolkit_unit() {
     let mut f = Fixture::new();
     for toolkit in TOOLKITS {
-        for (initial, caret, value, expected) in WRITES {
+        for (initial, characters, utf16, value, expected) in WRITES {
+            let caret = caret_for(toolkit, characters, utf16);
             f.reset(toolkit, initial, caret, "reject");
             let result = f.set(value);
             let actual = f.state();
@@ -129,7 +151,7 @@ fn set_value_falls_back_to_insert_text_in_the_toolkit_unit() {
             }
             result.unwrap_or_else(|e| panic!("{toolkit:?} {value:?}: {e:#}"));
             assert_eq!(actual["text"], expected, "{toolkit:?}");
-            assert_eq!(actual["caret"], caret + value.chars().count());
+            assert_eq!(actual["caret"], caret + offset_width(toolkit, value));
             assert_eq!(
                 actual["inserts"],
                 json!([[caret, value, insert_length(toolkit, value)]])
@@ -193,7 +215,8 @@ fn set_value_fallback_reports_each_editable_answer() {
 fn insert_text_writes_in_the_toolkit_unit() {
     let mut f = Fixture::new();
     for toolkit in TOOLKITS {
-        for (initial, caret, text, expected) in WRITES {
+        for (initial, characters, utf16, text, expected) in WRITES {
+            let caret = caret_for(toolkit, characters, utf16);
             f.reset(toolkit, initial, caret, "reject");
             let written = native::insert_text(f.child.id(), text).unwrap();
             let actual = f.state();
@@ -207,7 +230,7 @@ fn insert_text_writes_in_the_toolkit_unit() {
             }
             assert!(written, "{toolkit:?} {text:?}");
             assert_eq!(actual["text"], expected, "{toolkit:?}");
-            assert_eq!(actual["caret"], caret + text.chars().count());
+            assert_eq!(actual["caret"], caret + offset_width(toolkit, text));
             assert_eq!(
                 actual["inserts"],
                 json!([[caret, text, insert_length(toolkit, text)]])

@@ -55,10 +55,7 @@ env:
   CARGO_NET_RETRY: "10"
   CARGO_HTTP_TIMEOUT: "120"
   CARGO_HTTP_MULTIPLEXING: "false"
-  CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  CARGO_BUILD_JOBS: "4"
-  CARGO_PROFILE_RELEASE_DEBUG: "0"
   STAGE: ${{ inputs.stage || 'probe' }}
   BASE: ${{ inputs.base || 'ghcr.io/trycua/windows@sha256:a2966dac6c68a60f67addcc2c23db40ca1048a37616b1d6d39abc25dab9ce1f4' }}
   MEM: ${{ inputs.mem || '4G' }}
@@ -70,6 +67,9 @@ jobs:
     timeout-minutes: 90
     env:
       TARGET: x86_64-pc-windows-msvc
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: "4"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
       # The runner's CMake 4 refuses audiopus_sys's bundled Opus
       # (cmake_minimum_required < 3.5) without this.
@@ -147,9 +147,12 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
+          # The Linux and Omarchy image jobs build this same Linux CLI.
+          shared-key: libs-cua-image-cli
+          save-if: "false"
       - name: Build the cua CLI
         working-directory: libs/cua
-        run: cargo build --release --locked -p cua-cli --features byoc
+        run: cargo build --release --locked -p cua-cli --features byoc --jobs 4 --color always --config profile.release.debug=0
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cua-cli-linux-amd64
@@ -179,7 +182,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-utils qemu-system-x86 ovmf
           "$GITHUB_WORKSPACE/scripts/images/enable-kvm.sh" --require
-          go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+          scripts/images/install-crane.sh "$(go env GOPATH)/bin"
           go install github.com/fullstorydev/grpcurl/cmd/grpcurl@v1.9.3
           go install oras.land/oras/cmd/oras@v1.3.0
           echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
@@ -266,7 +269,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-utils qemu-system-x86 ovmf
           "$GITHUB_WORKSPACE/scripts/images/enable-kvm.sh" --require
-          go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+          scripts/images/install-crane.sh "$(go env GOPATH)/bin"
           go install github.com/fullstorydev/grpcurl/cmd/grpcurl@v1.9.3
           echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -309,7 +312,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Install crane and oras
         run: |
-          go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+          scripts/images/install-crane.sh "$(go env GOPATH)/bin"
           go install oras.land/oras/cmd/oras@v1.3.0
           echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4

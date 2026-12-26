@@ -52,7 +52,14 @@ sys.path.insert(0, str(BASE / "python"))
 
 from choose_action import validate_request  # noqa: E402
 from native import NativeObservation  # noqa: E402
-from native_tasks import HARNESSES, TASK_KINDS, NativeStep, NativeTask, native_choice_request, native_task  # noqa: E402
+from native_tasks import (  # noqa: E402
+    HARNESSES,
+    TASK_KINDS,
+    NativeStep,
+    NativeTask,
+    native_choice_request,
+    native_task,
+)
 from sources import NativeAccessibilitySource  # noqa: E402
 from tasks import TaskSources  # noqa: E402
 
@@ -101,13 +108,19 @@ def live_provider(request, task, sources, plan, history):
     from typesafe_sdk import TypeSafeClient
 
     with TypeSafeClient() as client:
-        result = choose(TypeSafeDecisionModel(client), DecisionRequest.from_validated(validate_request(request)))
+        result = choose(
+            TypeSafeDecisionModel(client), DecisionRequest.from_validated(validate_request(request))
+        )
     if result.kind == "error":
         raise RuntimeError(f"provider decision failed: {result.reason}")
     return result.selected_id, result.confidence, dict(result.probabilities)
 
 
-PROVIDERS: Mapping[str, Provider] = {"mock": mock_provider, "s1": s1_provider, "live": live_provider}
+PROVIDERS: Mapping[str, Provider] = {
+    "mock": mock_provider,
+    "s1": s1_provider,
+    "live": live_provider,
+}
 
 
 # -- replay ------------------------------------------------------------------
@@ -118,7 +131,9 @@ def _capture_id(*parts: Any) -> str:
     return f"capture_replay_{digest[:32]}"
 
 
-def apply_effect(elements: list[dict[str, Any]], sources: TaskSources, candidate_id: str, task: NativeTask) -> None:
+def apply_effect(
+    elements: list[dict[str, Any]], sources: TaskSources, candidate_id: str, task: NativeTask
+) -> None:
     """Apply one correct action's effect to the fixture's elements in place."""
     assert sources.ax is not None
     base = candidate_id.removesuffix(":foreground")
@@ -167,7 +182,10 @@ def replay_task(
             window_state, expected_pid=payload["pid"], expected_window_id=payload["window_id"]
         )
         ax = NativeAccessibilitySource.from_observation(
-            observation, platform, redact=task.redact_text, text_method=task.text_method  # type: ignore[arg-type]
+            observation,
+            platform,
+            redact=task.redact_text,
+            text_method=task.text_method,  # type: ignore[arg-type]
         )
         sources = TaskSources(ax=ax)
         plan = task.plan(sources)
@@ -186,33 +204,37 @@ def replay_task(
             error = f"{type(exc).__name__}: {str(exc)[:120]}"
         decide_ms = round((time.perf_counter() - started) * 1000, 2)
         executable = sum(1 for candidate in plan.candidates if candidate.tool is not None)
-        records.append({
-            **context,
-            "mode": "replay",
-            "task": task.id,
-            "cap_order": task.cap_order,
-            "order": order,
-            "rep": rep,
-            "step": step,
-            "candidate_count": len(plan.candidates),
-            "executable_count": executable,
-            "dropped": plan.stats.dropped,
-            "bucket": bucket(len(plan.candidates)),
-            "expected_ids": expected,
-            "expected_offered": bool(set(expected) & offered),
-            "selected": selected,
-            "result": classify(selected, expected, error is not None),
-            "confidence": confidence,
-            "decide_ms": decide_ms,
-            "request_sha256": hashlib.sha256(
-                json.dumps({**request, "capture_id": ""}, sort_keys=True).encode()
-            ).hexdigest()[:16],
-            **({"error": error} if error else {}),
-        })
+        records.append(
+            {
+                **context,
+                "mode": "replay",
+                "task": task.id,
+                "cap_order": task.cap_order,
+                "order": order,
+                "rep": rep,
+                "step": step,
+                "candidate_count": len(plan.candidates),
+                "executable_count": executable,
+                "dropped": plan.stats.dropped,
+                "bucket": bucket(len(plan.candidates)),
+                "expected_ids": expected,
+                "expected_offered": bool(set(expected) & offered),
+                "selected": selected,
+                "result": classify(selected, expected, error is not None),
+                "confidence": confidence,
+                "decide_ms": decide_ms,
+                "request_sha256": hashlib.sha256(
+                    json.dumps({**request, "capture_id": ""}, sort_keys=True).encode()
+                ).hexdigest()[:16],
+                **({"error": error} if error else {}),
+            }
+        )
         # Teacher forcing: continue from the correct action, offered or not.
         correct = next((item for item in expected if item in offered), expected[0])
         apply_effect(elements, sources, correct, task)
-        history.append(task.history_entry(step, correct, outcome=plan.outcomes.get(correct, "completed")))
+        history.append(
+            task.history_entry(step, correct, outcome=plan.outcomes.get(correct, "completed"))
+        )
     return records
 
 
@@ -235,16 +257,46 @@ def run_replay(args: argparse.Namespace) -> list[dict[str, Any]]:
                 for order in args.order or ["element"]:
                     for rep in range(1, args.reps + 1):
                         task = replace(
-                            native_task(f"{harness}-{kind}", Path("/nonexistent"), note_text=NOTE_TEXT),
+                            native_task(
+                                f"{harness}-{kind}", Path("/nonexistent"), note_text=NOTE_TEXT
+                            ),
                             cap_order=cap_order,
                         )
-                        context = {"platform": platform, "harness": harness, "density": density,
-                                   "provider": args.provider, "language": "python", "fixture": path.name}
+                        context = {
+                            "platform": platform,
+                            "harness": harness,
+                            "density": density,
+                            "provider": args.provider,
+                            "language": "python",
+                            "fixture": path.name,
+                        }
                         records.extend(
-                            replay_task(task, payload, platform, provider, rep=rep, order=order, context=context)
+                            replay_task(
+                                task,
+                                payload,
+                                platform,
+                                provider,
+                                rep=rep,
+                                order=order,
+                                context=context,
+                            )
                         )
-                        print(json.dumps({k: records[-1][k] for k in ("harness", "density", "task", "cap_order",
-                                                                         "order", "rep")}), flush=True)
+                        print(
+                            json.dumps(
+                                {
+                                    k: records[-1][k]
+                                    for k in (
+                                        "harness",
+                                        "density",
+                                        "task",
+                                        "cap_order",
+                                        "order",
+                                        "rep",
+                                    )
+                                }
+                            ),
+                            flush=True,
+                        )
     return records
 
 
@@ -291,19 +343,21 @@ def decisions_from_log(path: Path, platform: str | None = None) -> list[dict[str
             continue
         error = kind == "outcome" and event.get("phase") == "decide"
         expected = event["expected_ids"]
-        records.append({
-            **context,
-            "step": event.get("step"),
-            "candidate_count": event["candidate_count"],
-            "dropped": (event.get("compose") or {}).get("dropped"),
-            "bucket": bucket(event["candidate_count"]),
-            "expected_ids": expected,
-            "expected_offered": event.get("expected_offered"),
-            "selected": selected,
-            "result": classify(selected, expected, error),
-            "confidence": event.get("confidence"),
-            "decide_ms": event.get("decide_ms"),
-        })
+        records.append(
+            {
+                **context,
+                "step": event.get("step"),
+                "candidate_count": event["candidate_count"],
+                "dropped": (event.get("compose") or {}).get("dropped"),
+                "bucket": bucket(event["candidate_count"]),
+                "expected_ids": expected,
+                "expected_offered": event.get("expected_offered"),
+                "selected": selected,
+                "result": classify(selected, expected, error),
+                "confidence": event.get("confidence"),
+                "decide_ms": event.get("decide_ms"),
+            }
+        )
     return records
 
 
@@ -339,47 +393,89 @@ def aggregate(records: list[dict[str, Any]], keys: tuple[str, ...]) -> list[dict
 
     def sort_key(item: tuple) -> tuple:
         return tuple(
-            BUCKETS.index(value) if key == "bucket" and value in BUCKETS else (str(value) if value is not None else "")
+            (
+                BUCKETS.index(value)
+                if key == "bucket" and value in BUCKETS
+                else (str(value) if value is not None else "")
+            )
             for key, value in zip(keys, item)
         )
 
     rows = []
     for group in sorted(groups, key=sort_key):
         items = groups[group]
-        counts = {result: sum(1 for item in items if item["result"] == result) for result in RESULTS}
-        confidences = [item["confidence"] for item in items if isinstance(item.get("confidence"), (int, float))]
-        latencies = [item["decide_ms"] for item in items if isinstance(item.get("decide_ms"), (int, float))]
+        counts = {
+            result: sum(1 for item in items if item["result"] == result) for result in RESULTS
+        }
+        confidences = [
+            item["confidence"] for item in items if isinstance(item.get("confidence"), (int, float))
+        ]
+        latencies = [
+            item["decide_ms"] for item in items if isinstance(item.get("decide_ms"), (int, float))
+        ]
         sizes = [item["candidate_count"] for item in items]
-        rows.append({
-            **dict(zip(keys, group)),
-            "decisions": len(items),
-            **counts,
-            "accuracy": round(counts["correct"] / len(items), 4) if items else None,
-            "target_missing": sum(1 for item in items if item.get("expected_offered") is False),
-            "size_min": min(sizes),
-            "size_max": max(sizes),
-            "confidence_median": _median(confidences),
-            "confidence_min": round(min(confidences), 2) if confidences else None,
-            "decide_ms_median": _median(latencies),
-            "decide_ms_p95": _p95(latencies),
-        })
+        rows.append(
+            {
+                **dict(zip(keys, group)),
+                "decisions": len(items),
+                **counts,
+                "accuracy": round(counts["correct"] / len(items), 4) if items else None,
+                "target_missing": sum(1 for item in items if item.get("expected_offered") is False),
+                "size_min": min(sizes),
+                "size_max": max(sizes),
+                "confidence_median": _median(confidences),
+                "confidence_min": round(min(confidences), 2) if confidences else None,
+                "decide_ms_median": _median(latencies),
+                "decide_ms_p95": _p95(latencies),
+            }
+        )
     return rows
 
 
 def markdown(rows: list[dict[str, Any]], keys: tuple[str, ...]) -> str:
-    header = [*keys, "size", "decisions", "correct", "accuracy", "wrong", "reobserve", "abstain", "error",
-              "target missing", "conf. median", "conf. min", "decide ms median", "decide ms p95"]
+    header = [
+        *keys,
+        "size",
+        "decisions",
+        "correct",
+        "accuracy",
+        "wrong",
+        "reobserve",
+        "abstain",
+        "error",
+        "target missing",
+        "conf. median",
+        "conf. min",
+        "decide ms median",
+        "decide ms p95",
+    ]
     lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
     for row in rows:
-        size = f"{row['size_min']}" if row["size_min"] == row["size_max"] else f"{row['size_min']}–{row['size_max']}"
+        size = (
+            f"{row['size_min']}"
+            if row["size_min"] == row["size_max"]
+            else f"{row['size_min']}–{row['size_max']}"
+        )
         accuracy = f"{row['accuracy'] * 100:.1f}%" if row["accuracy"] is not None else ""
-        cells = [*(str(row[key]) if row[key] is not None else "base" if key == "density" else "" for key in keys),
-                 size, str(row["decisions"]), str(row["correct"]), accuracy, str(row["wrong_action"]),
-                 str(row["reobserve"]), str(row["abstain"]), str(row["error"]), str(row["target_missing"]),
-                 str(row["confidence_median"] if row["confidence_median"] is not None else ""),
-                 str(row["confidence_min"] if row["confidence_min"] is not None else ""),
-                 str(row["decide_ms_median"] if row["decide_ms_median"] is not None else ""),
-                 str(row["decide_ms_p95"] if row["decide_ms_p95"] is not None else "")]
+        cells = [
+            *(
+                str(row[key]) if row[key] is not None else "base" if key == "density" else ""
+                for key in keys
+            ),
+            size,
+            str(row["decisions"]),
+            str(row["correct"]),
+            accuracy,
+            str(row["wrong_action"]),
+            str(row["reobserve"]),
+            str(row["abstain"]),
+            str(row["error"]),
+            str(row["target_missing"]),
+            str(row["confidence_median"] if row["confidence_median"] is not None else ""),
+            str(row["confidence_min"] if row["confidence_min"] is not None else ""),
+            str(row["decide_ms_median"] if row["decide_ms_median"] is not None else ""),
+            str(row["decide_ms_p95"] if row["decide_ms_p95"] is not None else ""),
+        ]
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
 
@@ -397,11 +493,19 @@ def write_outputs(records: list[dict[str, Any]], out: Path, keys: tuple[str, ...
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     sub = parser.add_subparsers(dest="command", required=True)
-    replay_parser = sub.add_parser("replay", help="replay captured fixtures offline through a provider")
-    replay_parser.add_argument("--fixture", action="append", required=True,
-                               help="HARNESS:DENSITY:PATH (DENSITY 0 or base for the ordinary task mode)")
+    replay_parser = sub.add_parser(
+        "replay", help="replay captured fixtures offline through a provider"
+    )
+    replay_parser.add_argument(
+        "--fixture",
+        action="append",
+        required=True,
+        help="HARNESS:DENSITY:PATH (DENSITY 0 or base for the ordinary task mode)",
+    )
     replay_parser.add_argument("--provider", choices=sorted(PROVIDERS), default="mock")
     replay_parser.add_argument("--task", action="append", choices=TASK_KINDS)
     replay_parser.add_argument("--cap-order", action="append", choices=("depth_first", "relevance"))
@@ -413,8 +517,11 @@ def main(argv: list[str] | None = None) -> None:
     logs_parser.add_argument("--platform", choices=("macos", "windows", "linux"))
     logs_parser.add_argument("--out", type=Path, required=True)
     for each in (replay_parser, logs_parser):
-        each.add_argument("--group-by", default="platform,provider,bucket",
-                          help="comma-separated record keys for the table rows")
+        each.add_argument(
+            "--group-by",
+            default="platform,provider,bucket",
+            help="comma-separated record keys for the table rows",
+        )
     args = parser.parse_args(argv)
     if args.command == "replay" and args.provider == "s1":
         from s1_service import s1_service_url

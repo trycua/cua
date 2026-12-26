@@ -109,6 +109,9 @@ async fn checkpoint_fork_and_warm_start_give_every_clone_its_own_identity() {
         .unwrap_or_else(|_| "ghcr.io/trycua/linux:24.04-slim".into());
     let rt = ContainerRuntime::connect(ContainerConfig {
         endpoint: Some(engine),
+        // Memory checkpoints, forks and warm starts run under the wrapper,
+        // which a Space that keeps its files does not (the default).
+        keep_files: false,
         ..Default::default()
     })
     .await

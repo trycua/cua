@@ -32,7 +32,6 @@ fn worker_options(state: &IsolatedStateRoot) -> PrivateWorkerOptions {
         startup_timeout_ms: Some(10_000),
         shutdown_timeout_ms: Some(2_000),
         configured_driver: ConfiguredDriverOptions {
-            claude_code_compatibility: false,
             authorization: RuntimeAuthorizationOptions {
                 allowed_modes: vec![
                     SessionPermissionMode::Standard,
@@ -40,7 +39,6 @@ fn worker_options(state: &IsolatedStateRoot) -> PrivateWorkerOptions {
                 ],
                 compatibility_mode: SessionPermissionMode::Standard,
                 compatibility_capability_manifest_path: None,
-                compatibility_bounded_manifest_path: None,
                 unrestricted_acknowledged: true,
                 max_session_ttl_seconds: 60,
                 max_idle_ttl_seconds: 30,
@@ -78,7 +76,6 @@ async fn private_worker_owns_one_runtime_without_a_reconnect_endpoint() {
             ttl_seconds: 60,
             idle_ttl_seconds: 30,
             capability_manifest_path: None,
-            bounded_manifest_path: None,
         })
         .unwrap();
     let healthy = session
@@ -159,7 +156,6 @@ async fn private_worker_inherits_the_interactive_linux_display_scope() {
             ttl_seconds: 60,
             idle_ttl_seconds: 30,
             capability_manifest_path: None,
-            bounded_manifest_path: None,
         })
         .unwrap();
     let observed = standard
@@ -180,7 +176,6 @@ async fn private_worker_inherits_the_interactive_linux_display_scope() {
             ttl_seconds: 60,
             idle_ttl_seconds: 30,
             capability_manifest_path: None,
-            bounded_manifest_path: None,
         })
         .unwrap();
     let started = session
@@ -188,7 +183,6 @@ async fn private_worker_inherits_the_interactive_linux_display_scope() {
             "start_session".into(),
             serde_json::json!({
                 "session": "worker-display-scope",
-                "capture_scope": "desktop"
             })
             .to_string(),
         )
@@ -196,7 +190,7 @@ async fn private_worker_inherits_the_interactive_linux_display_scope() {
         .unwrap();
     assert!(
         !started.is_error,
-        "worker could not declare the trusted desktop capture scope: {}",
+        "worker could not start the session: {}",
         started.text
     );
     let started_structured: serde_json::Value = serde_json::from_str(
@@ -206,8 +200,7 @@ async fn private_worker_inherits_the_interactive_linux_display_scope() {
             .expect("start_session omitted structuredContent"),
     )
     .unwrap();
-    assert_eq!(started_structured["capture_scope"], "desktop");
-    assert_eq!(started_structured["effective_scope"], "desktop");
+    assert_eq!(started_structured["active"], true);
     if has_x11 {
         let desktop = session
             .call_tool("get_desktop_state".into(), "{}".into())
@@ -284,8 +277,6 @@ async fn embedded_service_binds_authority_to_the_original_host_connection() {
         permission_mode: Some(EmbeddedPermissionMode::Standard),
         capability_manifest_path: None,
         approve_capability_manifest: false,
-        session_policy_path: None,
-        approve_session_policy: false,
         dangerously_bypass_approvals: false,
         environment: isolated_environment(&state),
         inherit_stderr: true,
@@ -304,7 +295,6 @@ async fn embedded_service_binds_authority_to_the_original_host_connection() {
             ttl_seconds: 60,
             idle_ttl_seconds: 30,
             capability_manifest_path: None,
-            bounded_manifest_path: None,
         })
         .unwrap();
     let result = session
@@ -346,7 +336,6 @@ fn service_untrusted_child_probe() {
         ttl_seconds: 60,
         idle_ttl_seconds: 30,
         capability_manifest_path: None,
-        bounded_manifest_path: None,
     });
     assert!(
         result.is_err(),

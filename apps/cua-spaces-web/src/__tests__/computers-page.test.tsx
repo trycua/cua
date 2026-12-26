@@ -454,9 +454,9 @@ describe.skipIf(!wasmBuilt)("your computers and each one's page (real routes, wa
       "Modal",
     ]);
     expect([...sheet.querySelectorAll("[data-cloud-row-auth]")].map((r) => r.textContent)).toEqual([
-      "OIDC",
+      "CLI",
       "Coming soon",
-      "Coming soon",
+      "Unavailable",
       "API token",
       "API token",
     ]);

@@ -439,7 +439,7 @@ fn kill_own_server(pid: u32) -> bool {
     }
     #[cfg(not(unix))]
     {
-        std::process::Command::new("taskkill")
+        cua_vmm::host::no_window(&mut std::process::Command::new("taskkill"))
             .args(["/PID", &pid.to_string(), "/F"])
             .status()
             .map(|s| s.success())

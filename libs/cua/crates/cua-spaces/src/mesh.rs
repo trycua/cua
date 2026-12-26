@@ -98,17 +98,20 @@ use crate::relay::account_changed;
 
 const RECHECK: Duration = Duration::from_secs(600);
 
-/// A node the relay refused (not enrolled yet, a key it did not take) is
-/// tried again soon: the cause is often a sign-in whose device enrollment
-/// has not finished, not a relay without a mesh.
-const RECHECK_REFUSED: Duration = Duration::from_secs(5);
+/// A transient failure or refusal (not enrolled yet, a key it did not take, or
+/// a coordinator timeout) is tried again soon instead of waiting the full
+/// unsupported-relay interval.
+const RECHECK_RETRY: Duration = Duration::from_secs(5);
 
 /// When to try a node that could not start again.
 fn recheck_after(why: &str) -> Duration {
-    if why.contains("mesh refused") {
-        RECHECK_REFUSED
-    } else {
+    if why.contains("no mesh coordinator")
+        || why.contains("speaks mesh v")
+        || why.starts_with("mesh unsupported:")
+    {
         RECHECK
+    } else {
+        RECHECK_RETRY
     }
 }
 
@@ -821,7 +824,8 @@ mod tests {
 
         let (n, spaces) = clients.shed_forwards().await;
         assert_eq!((n, spaces), (1, vec!["relay:m1".to_owned()]));
-        // The forward's port is closed; the Space is no longer routed.
+        // The forward's port is closed by the time shedding returns (not a
+        // moment later); the Space is no longer routed.
         assert!(tokio::net::TcpStream::connect(route.local).await.is_err());
         assert!(clients.routed.lock().unwrap().is_empty());
         // The next route opens a fresh forward.
@@ -1138,7 +1142,22 @@ mod tests {
     #[test]
     fn a_refused_node_is_tried_again_sooner_than_a_relay_without_a_mesh() {
         assert!(recheck_after("mesh refused: HTTP 403: not enrolled") < RECHECK);
+        assert!(recheck_after("mesh unreachable: the mesh coordinator did not answer") < RECHECK);
+        assert!(
+            recheck_after(
+                "mesh unreachable: the mesh coordinator did not answer (connected, waiting for the initial network map)"
+            ) < RECHECK
+        );
+        assert!(recheck_after("HTTP 503: service unavailable") < RECHECK);
         assert_eq!(recheck_after("the relay has no mesh coordinator"), RECHECK);
+        assert_eq!(
+            recheck_after("the relay speaks mesh v2, this cua v1"),
+            RECHECK
+        );
+        assert_eq!(
+            recheck_after("mesh unsupported: the relay has no mesh coordinator"),
+            RECHECK
+        );
     }
 
     #[test]

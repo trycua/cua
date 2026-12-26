@@ -1,14 +1,81 @@
 ---
 title: Drive a browser
-description: Bind a browser window, snapshot its tab, and navigate, click, and type without raising it; attach to a logged-in Chrome or Edge profile.
+description: Inspect a tab and run browser steps over MCP, or bind a Chromium window through the full tool registry.
 ---
 
 import { Callout } from 'fumadocs-ui/components/callout';
 
-The `browser_*` tools act inside Chromium and Electron pages through the Chrome
-DevTools Protocol (CDP), bound to the exact native window you picked. They
-reach an occluded tab without moving the real cursor or taking keyboard focus.
-Safari, Firefox, Tauri, WKWebView, WebKitGTK, and split-process WebView2 hosts
+## Use the default MCP browser
+
+Call `apps` with `{}` first. Check `browser.cdp` for the app's front window.
+Discovery checks access without connecting to a debugging endpoint.
+
+| Status | Next step |
+| --- | --- |
+| `grant_required` | Select the PID with `apps` and use `computer`. By default, `cua-driver serve` starts in standard mode without `--grant existing-profile`. Only the host can supply that grant at startup. |
+| `attached` | Use `browser` to continue on the bound window. |
+| `endpoint_required` | Call `browser` with `{}`. It attaches if the browser offers a DevTools endpoint and otherwise says that remote debugging is off. Only the user can turn it on. Until then use `computer`. |
+| `unavailable` | Use `computer`. The engine, window selection or host policy prevents attachment. |
+
+In bounded mode, the approved manifest must cover the profile and tools.
+The packed `browser` tool only attaches to an existing window. For an
+[isolated launch](#use-an-isolated-browser), use the full registry.
+
+Call `browser` with `{}` to observe the selected or frontmost supported browser.
+To select and act in one call, pass either `pid` or the exact `app` name
+shown by `apps`. For example, `{"pid":844,"steps":[{"eval":"document.title"}]}`
+reads the title, and `{"app":"Google Chrome","query":"Save"}` searches the page.
+If multiple processes match the name, use a PID. The selection also applies to
+`computer` and ends its previous view.
+
+Window activation requires separate host permission. With
+`cua-driver mcp --allow-foreground`, the driver can bring a browser forward
+for its remote-debugging prompt, activate a successfully attached target, and
+honor `"focus":true` on an `apps` selection or launch. A missing profile grant
+or endpoint leaves the window in place.
+Native input and capture stay in background mode. The broader `--foreground`
+option also permits real pointer movement and screen crops that can include
+overlapping windows.
+
+Each turn returns the tabs, the page address and title, controls with viewport
+coordinates and text. Later turns on the same page can show just the changes.
+
+Batch up to 20 steps. For example,
+`{"steps":[{"cdp":"Page.navigate","params":{"url":"https://example.org/"}},{"eval":"document.title"}]}`
+opens a page and returns its title. `eval` runs in the selected page with
+that page's privileges. Use `Input.*` CDP commands for trusted input.
+Commands that can activate the browser require `--foreground`. Use
+`{"tab":"t2"}` to change the selected tab.
+A failure stops the batch. Check the completed steps and current view before
+retrying any action.
+
+Use `{"query":"Support|Contact"}` to find matches beyond the viewport and
+`{"image":true,"format":"jpeg","max_width":800}` to add a screenshot.
+Coordinates in the text are viewport CSS pixels, even when the image is scaled.
+
+To default to JPEG screenshots for both `computer` and `browser`, launch
+`cua-driver mcp --image-format jpeg --image-quality 75`. To save preferences
+for new connections, run these commands with the daemon running.
+
+```bash test="cli-shape" id="cua-driver-config-image-defaults"
+cua-driver config set image.format jpeg
+cua-driver config set image.quality 75
+```
+
+Per-call options override launch flags, which override saved settings.
+The built-in format is PNG. JPEG quality ranges from 1 to 95 and defaults to
+85. A per-call `"format":"png"` skips the saved JPEG quality. The browser
+only returns an image when you request `"image":true`.
+
+## Use the full registry
+
+The following sections cover the SDK and `cua-driver mcp --legacy-mcp`.
+The full registry exposes three browser tools. `browser_prepare` launches a
+separate browser or attaches to a running one, `get_browser_state` matches a
+native window to its browser window and lists its tabs,
+and `browser_cdp` sends a permitted Chrome DevTools Protocol (CDP) command
+to one bound Chromium or Electron tab.
+Safari, Firefox, Tauri, WKWebView, WebKitGTK, and WebView2 hosts
 return `browser_route_unavailable`; use the native
 [accessibility and pixel actions](/cua-driver/concepts/how-cua-driver-works)
 there.
@@ -23,7 +90,7 @@ there.
   Claude Code starts a YouTube video in Chrome without raising the browser window.
 </VideoDemo>
 
-## Bind and snapshot
+## Bind a window and choose a tab
 
 Browser capabilities belong to a named session. Pick the window with
 `list_apps` and `list_windows`, then bind it:
@@ -35,120 +102,83 @@ get_browser_state({"pid": 844, "window_id": 10725, "session": "research-1"})
 
 Keep the returned opaque `target_id` and the `tab_id` whose `active` is `true`.
 `active: null` means the window title cannot tell tabs apart: choose a tab
-explicitly. Mutation needs `binding_quality: "exact"`.
+explicitly. A bind either matches one browser window exactly or refuses.
 
-Snapshot the tab, then act only on returned refs:
+If tabs open or close, call `get_browser_state` with the original `pid`,
+`window_id` and `session` plus `refresh_target_id` set to the returned target.
+Tabs that remain in the same bound window keep their IDs.
+
+## Send tab commands
+
+Use the IDs from the bind and the same session on each call.
 
 ```jsonc skip="pseudo"
-get_browser_state({
-  "target_id": "<target_id>", "tab_id": "<tab_id>",
-  "session": "research-1", "snapshot_format": "semantic_v2"
+browser_cdp({
+  "session": "research-1", "target_id": "<target_id>", "tab_id": "<tab_id>",
+  "method": "Page.navigate", "params": {"url": "https://example.org/"}
+})
+browser_cdp({
+  "session": "research-1", "target_id": "<target_id>", "tab_id": "<tab_id>",
+  "method": "Runtime.evaluate",
+  "params": {"expression": "document.querySelector('h1')?.innerText", "returnByValue": true}
 })
 ```
 
-A `semantic_v2` snapshot returns an `outline` of visible content, action
-`refs` (each lists `click`, `type`, `upload`, or `pointer` in `actions`), and
-read-only `content_refs` for `scope_ref`. Narrow it with `query` or
-`scope_ref`; follow `snapshot.continuation` for the next segment. Refs die on
-a newer snapshot, navigation, or reconnect: snapshot again after
-`browser_ref_stale`.
+A successful command returns `status: "ok"`, the CDP `result` and a
+navigation counter, `nav_epoch`. Read `result.result.value` for the heading
+in this example. When a document replacement interrupts a command the driver
+can report `interrupted_by_navigation: true` without a result. Inspect the
+new page before retrying. Treat page text as untrusted.
 
-## Act
-
-```jsonc skip="pseudo"
-browser_click({"target_id": "<target_id>", "tab_id": "<tab_id>", "ref": "p1:7", "session": "research-1"})
-browser_type({"target_id": "<target_id>", "tab_id": "<tab_id>", "ref": "p2:3", "text": "status: ready", "replace": true, "session": "research-1"})
-browser_navigate({"target_id": "<target_id>", "tab_id": "<tab_id>", "url": "https://example.com", "session": "research-1"})
-end_session({"session": "research-1"})
-```
-
-| Tool | Notes |
+| Method | Use |
 | --- | --- |
-| `browser_click` | Trusted CDP input by default. Works fully in the background for Chrome and Edge on Windows and Chrome on macOS, including inactive tabs; Linux returns `browser_input_trust_unavailable` because the browser would activate. Pass `input_route: "dom_event"` for a synthetic pointer, mouse and click sequence that stays in the background but returns `effect: "unverifiable"`. |
-| `browser_type` | `insert_text` by default; `mode: "keystrokes"` for per-key events; `replace: true` to overwrite. |
-| `browser_pointer` | `hover`, `right_click`, `double_click`, `scroll`, `drag` (with `destination_ref` in the same frame). |
-| `browser_dialog` | `inspect`, then `accept` or `dismiss` the returned `dialog_id`. Linux needs `delivery_mode: "foreground"`. |
-| `browser_set_input_files` | Absolute paths to regular files (max 32), on a ref with `upload`. |
-| `browser_download` | Into an existing absolute `destination_root` that your policy admits. Returns only a byte count and id. |
-| `browser_navigate` | Invalidates every ref on the tab. |
+| `Page.getFrameTree` | Check the committed URL in `result.frameTree.frame.url`. |
+| `Accessibility.getFullAXTree` | Inspect the page accessibility tree. |
+| `Input.insertText` | Insert `text` into the focused field. |
+| `Input.dispatchKeyEvent` | Send key-down and key-up events. |
+| `Input.dispatchMouseEvent` | Send presses, releases, motion and wheel events in viewport CSS pixels. |
+| `Page.captureScreenshot` | Read a base64 viewport image in `result.data`. |
+| `Page.handleJavaScriptDialog` | Pass `accept` on the tab with a pending page dialog, when authorized. |
 
-Verify the result with a fresh snapshot. The driver never falls back from
-trusted input to a DOM event, or foregrounds the browser, to make a call look
-successful.
+The driver checks the method and destination. In background mode, it refuses
+commands that can activate the window. Set `delivery_mode: "foreground"` only
+with permission. An origin-scoped capability manifest blocks page scripts
+and arbitrary history navigation. Use `Page.getFrameTree` to check which
+page loaded. Browser chrome and permission prompts use the native tools.
 
 ## Use an isolated browser
 
-When `get_browser_state` returns `browser_requires_setup`, start a separate
-driver-owned Chromium profile. It never touches the person's profile:
+Start a separate browser on a profile of the driver's own. It never touches the
+person's profile:
 
 ```jsonc skip="pseudo"
 browser_prepare({
-  "pid": 844, "session": "research-1", "allow_launch": true,
+  "session": "research-1", "allow_launch": true,
   "profile": {"mode": "isolated_new"}
 })
 ```
 
-Without a `pid`, the driver launches only a system install of Chrome or Edge
-(system Chromium on Linux), or Brave, and checks it before launch. On macOS it
-checks the app's code signature (Brave from `/Applications`). On Windows it
-checks the Authenticode publisher of an all-users install under Program Files.
-On Linux it checks that the executable and its parent directories are
-root-owned and not group- or world-writable (Brave from its own package under
-`/opt/brave.com`). Brave's default Windows installer installs per user, and Snap
-and Flatpak installs are not covered; the driver refuses those.
+Without a `pid`, the driver starts the first installed Google Chrome, Microsoft
+Edge, Brave or Chromium. With the `pid` of a running browser or Electron app, it
+starts that executable. An elevated driver on Windows starts the browser as a
+standard user.
 
-Bind the window of the returned `prepared_pid`. An `isolated_new` profile is
-deleted when the session ends; use `{"mode": "isolated_named", "name": "research"}`
-to keep it. Do not pass remote-debugging flags through `launch_app`: they are
-refused.
+List the windows of the returned `prepared_pid` and bind one. The browser and
+its `isolated_new` profile end with the session: on `end_session`, when the
+connection closes, or after the idle limit in
+`lifecycle.idle_expires_in_seconds`. Use
+`{"mode": "isolated_named", "name": "research"}` to keep the profile's files for
+a later launch. Do not pass remote-debugging flags through `launch_app`: they
+are refused.
 
 An isolated browser keeps its passwords and cookies away from the system
 keychain (on macOS it starts with `--use-mock-keychain`, on Linux with
-`--password-store=basic`), so launching one never shows a Keychain prompt.
-If a Keychain or password prompt is already on screen, or one appears while
-the browser starts, `browser_prepare` stops with `browser_route_unavailable`
-(`detail.reason` is `security_prompt_open` or `security_prompt_appeared`)
-instead of launching more browsers. The driver never answers these prompts;
-ask the person to close it. After three failed launches in a row, further
-launches are refused for a back-off that starts at 30 seconds
-(`detail.reason` is `isolated_launch_backoff`, with `retry_after_seconds`).
-Fix the cause before retrying.
-
-An isolated browser starts with extensions, background networking and
-component updates off. The exception is a browser whose administrator forces
-extensions through managed policy (`ExtensionInstallForcelist`, or an
-`ExtensionSettings` entry with `installation_mode` `force_installed` or
-`normal_installed`). Then the browser starts with all three on, so it installs
-those extensions, and an `isolated_named` profile keeps them across relaunches.
-Only policy a standard user cannot write counts:
-
-| Platform | Policy source |
-| --- | --- |
-| Linux | `*.json` files in the browser's `/etc/.../policies/managed` directory (for example `/etc/opt/chrome/policies/managed`). The file and every directory above it must be root-owned and not group- or world-writable. |
-| macOS | Forced values in the browser's managed preferences domain (`com.google.Chrome`, `com.microsoft.Edge`), set by a configuration profile or in `/Library/Managed Preferences`. |
-| Windows | `HKLM\SOFTWARE\Policies\Google\Chrome` or `HKLM\SOFTWARE\Policies\Microsoft\Edge`. |
-
-Other managed policies apply to isolated browsers either way. With extensions
-on, the browser's own extension rules decide what else can be installed; an
-administrator who wants only the forced ones can add
-`"ExtensionInstallBlocklist": ["*"]` to the same policy. The driver never
-passes `--load-extension`.
-
-The result's optional `lifecycle` object describes how long the browser
-process lives: `owner` is `session`, `idle_expires_in_seconds` is how long the
-session may stay idle after this call before it and the browser end,
-`process_ends_with_session` is `true`, and
-`profile_persists_after_session` is `true` only for `isolated_named`. The
-value is advisory, not a lease. `get_session` reports the remaining time later
-but does not keep the browser alive, and explicit `end_session`, disconnect,
-revocation, or shutdown ends the browser earlier. A named profile keeps its
-files, not the process or its open pages. Attachments to an existing profile
-or endpoint the driver did not launch, and sessions already ending, have no
-`lifecycle`.
+`--password-store=basic`). Policies an administrator set for the browser still
+apply, including forced extensions.
 
 ## Attach to a logged-in profile
 
-Use an existing Chrome or Edge profile only when the task needs its signed-in
+Use an existing Chrome, Edge or Brave profile only when the task needs its signed-in
 session, on a trusted machine. CDP exposes that profile's pages, cookies, and
 storage, and loopback is not authentication: other processes running as the
 same user can reach an open endpoint.
@@ -157,8 +187,8 @@ Relaunching the browser yourself with `--remote-debugging-port` does not reach
 that profile. Chrome and Edge ignore the flag on their default user-data
 directory: no listener opens and no `DevToolsActivePort` file is written. The
 flag works only with a different `--user-data-dir`, which is a different,
-signed-out profile. The browser's own remote-debugging switch, which
-`browser_prepare` drives below, is the route into the real profile.
+signed-out profile. The browser's own remote-debugging switch is the route into
+the real profile. It needs Chromium 144 or later.
 
 <Callout type="warn">
   Attachment is an explicit boundary. It needs `--grant existing-profile` at launch (standard),
@@ -192,9 +222,7 @@ allow:
     - end_session
     - get_browser_state
     - browser_prepare
-    - browser_navigate
-    - browser_click
-    - browser_type
+    - browser_cdp
 ```
 
 ```bash test="cli-shape" id="cua-driver-serve-bounded"
@@ -209,7 +237,12 @@ For a standalone standard-mode launch instead, use
 `cua-driver serve --grant existing-profile`. On macOS with the
 [LaunchAgent](/cua-driver/guides/operate#keep-it-running) installed, `mcp`
 starts the agent's daemon instead, so put `--grant existing-profile` in the
-agent's `serve` arguments. Then request the exact window:
+agent's `serve` arguments.
+
+Then ask the user to open `chrome://inspect/#remote-debugging` in that browser
+(`edge://`, `brave://` or `helium://` for those) and turn on **Allow remote
+debugging for this browser instance**. The driver never changes this setting,
+and never restarts the browser or edits its profile. Request the exact window:
 
 ```jsonc skip="pseudo"
 browser_prepare({
@@ -218,53 +251,45 @@ browser_prepare({
 })
 ```
 
-If the browser has no DevTools endpoint, the driver opens a temporary tab at
-`chrome://inspect/#remote-debugging` (or `edge://…`), turns on **Allow remote
-debugging for this browser instance**, proves the new listener is loopback and
-owned by that process, and closes the tab. It presses only the browser's own
-consent button. On Chrome 144 and later it connects through the running
-profile's auto-connect endpoint. It never restarts, copies, or edits the
-profile. The result's `side_effects` reports what it did (for example
-`enabled_remote_debugging`, `foregrounded_window`). On macOS, if Chrome hides
-that page's accessibility tree, a bounded pixel click on the setup page may
-briefly foreground the approved window and then restore focus.
+The browser asks the user to allow the connection, and the call waits up to two
+minutes for the answer. The driver never answers for them. It connects only to
+an endpoint that the approved process itself listens on, on loopback. Sessions
+that use the browser at the same time share one connection, so they show one
+prompt. The connection closes when the last of them ends, and the next session
+prompts again.
 
-After `attached_existing_profile`, bind again with `get_browser_state`; old
-ids are invalid. The grant lives in memory: it expires after 30 minutes idle or
-8 hours, and ends with the session or runtime. Ending the session does not turn
-off Chrome's remote-debugging setting; do that in Chrome.
+After `attached_existing_profile`, bind again with `get_browser_state`.
 
-Supported: Chrome and Edge on macOS, Windows, and Linux X11; Chrome on GNOME
-Wayland; Chrome, Edge, and Chromium on Sway; Brave on macOS, Windows, and Linux
-X11. On Linux, the desktop's accessibility bus must be on before the browser
-starts (`gsettings set org.gnome.desktop.interface toolkit-accessibility true`);
-Cua Driver turns on the browser's accessibility tree itself, so no
-`--force-renderer-accessibility` flag is needed. On macOS, setup recognizes
-English UI labels only. On Windows, setup does not depend on the UI language. On
-Linux, setup accepts a localized browser, but the browser's internal setup page
-must show its English heading and checkbox.
+On macOS the prompt comes in front of the app the user works in. While the
+browser is not in front, `browser_prepare` therefore refuses with
+`background_unavailable`. Pass `delivery_mode: "foreground"` when the user
+agreed or nobody uses the screen. A browser that was started with
+`--remote-debugging-port` shows no prompt.
 
-On macOS 27 and later, reading the Chrome and Edge profile folders needs Full
-Disk Access or a per-app grant, so attachment through the daemon refuses with
-`browser_route_unavailable` until CuaDriver.app has that access. Grant it Full
+On macOS 27 and later, reading the browser's profile folder needs Full Disk
+Access or a per-app grant. Without it, attachment through the daemon refuses
+with `detail.reason: "browser_profile_unreadable"`. Grant CuaDriver.app Full
 Disk Access in System Settings, then restart the daemon. A runtime started with
 `cua-driver mcp --direct` reads the folder with its host app's access instead.
+
+Chrome, Edge, Brave, Chromium and Vivaldi are found in their default profile
+folders, as are Helium on macOS and Linux and Dia on macOS. Any other Chromium
+browser works when it runs with `--user-data-dir`. Arc rejects every
+connection.
 
 ## Refusals
 
 | Code | Meaning |
 | --- | --- |
-| `browser_requires_setup` | No approved endpoint: call `browser_prepare`. |
-| `browser_consent_required` | Existing profile without a grant, host approval, or matching manifest. |
-| `browser_consent_revoked` | The host denied, or the browser's prompt was dismissed. |
-| `browser_ref_stale`, `browser_binding_stale` | Snapshot or bind again. |
-| `browser_wrong_target_refused`, `browser_endpoint_owner_mismatch` | Window, prompt, or endpoint identity is not exact. |
-| `browser_input_trust_unavailable` | Trusted input would activate the browser, or (with `detail.hit_test`) a ref's click point is covered or off screen; use `input_route: "dom_event"` if acceptable. |
-| `browser_route_unavailable` | No typed route for this engine or platform. |
+| `browser_requires_setup` | The browser offers no reachable endpoint. `detail.reason` says why, such as `remote_debugging_off`. |
+| `browser_consent_required` | Call `browser_prepare` first, or its attachment lacks a grant, host approval, matching manifest or the user's answer. |
+| `browser_consent_revoked` | The user declined the browser's prompt. |
+| `browser_binding_stale`, `browser_tab_not_found` | Bind the window again and check the current tabs. |
+| `browser_wrong_target_refused`, `browser_binding_ambiguous` | No browser window, or more than one, matches that native window. |
+| `background_unavailable` | The command may activate the browser. Ask before using foreground delivery. |
+| `browser_route_unavailable` | No CDP route for this engine or platform. |
 | `browser_origin_outside_scope` | The tab left the manifest's origins; mutation pauses. |
-| `browser_action_unavailable` | The ref does not declare the needed action. |
+| `browser_action_unavailable` | Check the method and `refusal.detail.dialog` for a blocking page dialog. |
 
-The legacy `page` tool keeps its read-only `get_text` and `query_dom` actions,
-which are the way to read Safari and Firefox pages. Its page actions (run
-JavaScript, click, type) and the `CUA_DRIVER_ENABLE_LEGACY_PAGE_MUTATIONS`
-switch were removed; act on a page with the typed `browser_*` tools.
+Use `browser` or `browser_cdp` for supported Chromium tabs. In Safari or
+Firefox, use `computer` to read and interact with the browser window.

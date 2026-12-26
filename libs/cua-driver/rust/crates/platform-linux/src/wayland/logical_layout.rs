@@ -19,7 +19,8 @@ use wayland_protocols::xdg::xdg_output::zv1::client::{
     zxdg_output_v1::{self, ZxdgOutputV1},
 };
 
-use super::hyprland::{bounding_box, DesktopFrame, FrameOutput};
+use super::frame::{DesktopFrame, FrameOutput};
+use crate::routes::Backend;
 
 /// One output's logical rectangle plus its current mode, as announced.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -43,6 +44,13 @@ pub(crate) enum Compositor {
 }
 
 impl Compositor {
+    fn backend(self) -> Backend {
+        match self {
+            Self::KWin => Backend::KWin,
+            Self::Mutter => Backend::Gnome,
+        }
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Compositor::KWin => "KWin",
@@ -140,11 +148,7 @@ impl Dispatch<wl_output::WlOutput, usize> for Report {
                 height,
                 ..
             } => {
-                let current = matches!(
-                    flags,
-                    wayland_client::WEnum::Value(f) if f.contains(wl_output::Mode::Current)
-                );
-                if current {
+                if super::connection::is_current_output_mode(flags) {
                     rect.mode_width = width;
                     rect.mode_height = height;
                 }
@@ -163,17 +167,7 @@ impl Dispatch<wl_output::WlOutput, usize> for Report {
     }
 }
 
-impl Dispatch<ZxdgOutputManagerV1, ()> for Report {
-    fn event(
-        _: &mut Self,
-        _: &ZxdgOutputManagerV1,
-        _: <ZxdgOutputManagerV1 as wayland_client::Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
+wayland_client::delegate_noop!(Report: ignore ZxdgOutputManagerV1);
 
 impl Dispatch<ZxdgOutputV1, usize> for Report {
     fn event(
@@ -226,6 +220,7 @@ fn frame_of(compositor: Compositor, outputs: &[OutputRect]) -> anyhow::Result<De
             match (width, height) {
                 (Ok(width), Ok(height)) if width > 0 && height > 0 => Ok(FrameOutput {
                     name: output.name.clone(),
+                    scale: output_scale(output),
                     x: output.x,
                     y: output.y,
                     width,
@@ -241,16 +236,7 @@ fn frame_of(compositor: Compositor, outputs: &[OutputRect]) -> anyhow::Result<De
             }
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let (x, y, width, height) = bounding_box(&frame_outputs)?;
-    let scale = outputs.iter().map(output_scale).fold(f64::MIN, f64::max);
-    Ok(DesktopFrame {
-        x,
-        y,
-        width,
-        height,
-        scale,
-        outputs: frame_outputs,
-    })
+    compositor.backend().desktop_frame(frame_outputs)
 }
 
 /// Physical pixels per logical pixel. Compared by area, so a rotated output
@@ -274,10 +260,20 @@ const FIRST_UNDISTORTED_RELEASE: (u32, u32) = (6, 6);
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DistortedCapture {
     pub outputs: Vec<String>,
-    pub kwin_version: String,
+    kwin_version: String,
 }
 
 impl DistortedCapture {
+    /// What a reply that shows this capture adds to its text.
+    pub(crate) fn note(&self) -> String {
+        format!(
+            "; KWin {} captures rotated output {} distorted: this screenshot does \
+             not match the screen there, and desktop input there is refused",
+            self.kwin_version,
+            self.outputs.join(", ")
+        )
+    }
+
     /// Refuse a layout point on one of these outputs: a pixel read off the
     /// screenshot there is not that point on the screen.
     pub(crate) fn admit(
@@ -319,13 +315,14 @@ impl DistortedCapture {
 /// The desktop frame and what its capture gets wrong (KWin only).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DesktopLayout {
-    pub compositor: Compositor,
+    pub backend: Backend,
+    pub composite: bool,
     pub frame: DesktopFrame,
     pub distorted: Option<DistortedCapture>,
 }
 
 /// `major.minor` and the full version from KWin's support report.
-fn reported_version(support: &str) -> Option<((u32, u32), String)> {
+pub(crate) fn reported_version(support: &str) -> Option<((u32, u32), String)> {
     let (_, rest) = support.split_once("KWin version: ")?;
     let end = rest
         .find(|c: char| !c.is_ascii_digit() && c != '.')
@@ -375,35 +372,29 @@ pub(crate) fn desktop_layout() -> anyhow::Result<Option<DesktopLayout>> {
         Compositor::Mutter => None,
     };
     Ok(Some(DesktopLayout {
-        compositor,
+        backend: compositor.backend(),
+        composite: false,
         frame: frame_of(compositor, &outputs)?,
         distorted,
     }))
 }
 
-/// The frame plus the monitor list `get_screen_size` reports, both from one
+/// The largest output scale of a KWin or Mutter desktop, which KWin also runs
+/// XWayland at.
+pub(crate) fn largest_scale() -> anyhow::Result<Option<f64>> {
+    let Some((compositor, outputs)) = query()? else {
+        return Ok(None);
+    };
+    Ok(Some(frame_of(compositor, &outputs)?.scale))
+}
+
+/// The frame plus the monitor list `get_desktop_state` reports, both from one
 /// read of the layout, in the shape the Hyprland and niri adapters publish.
 pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, serde_json::Value)>> {
     let Some((compositor, outputs)) = query()? else {
         return Ok(None);
     };
-    let frame = frame_of(compositor, &outputs)?;
-    let monitors = outputs
-        .iter()
-        .map(|output| {
-            let (frame_x, frame_y) = frame.from_layout(output.x, output.y);
-            serde_json::json!({
-                "name": output.name,
-                "width": output.width,
-                "height": output.height,
-                "scale": output_scale(output),
-                "powered": true,
-                "frame_x": frame_x,
-                "frame_y": frame_y,
-            })
-        })
-        .collect();
-    Ok(Some((frame, serde_json::Value::Array(monitors))))
+    Ok(Some(frame_of(compositor, &outputs)?.screen_report()))
 }
 
 const UNASKED: &str =

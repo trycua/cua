@@ -43,6 +43,10 @@ fn main() {
                     std::fs::write(&output, b"finalized").unwrap();
                     std::process::exit(0);
                 }
+                "success" => {
+                    std::fs::write(&output, b"fixture video").unwrap();
+                    std::process::exit(0);
+                }
                 _ => {}
             }
             std::process::exit(23);

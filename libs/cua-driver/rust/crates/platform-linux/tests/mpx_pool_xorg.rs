@@ -119,9 +119,32 @@ fn ending_sessions_frees_and_reuses_master_pairs_without_removing_any() {
     let before = master_pointers(&conn);
 
     let mut pairs = Vec::new();
-    for session in ["mpx-pool-a", "mpx-pool-b", "mpx-pool-a"] {
-        send_virtual_keyboard_text_paced(session, u64::from(window), "a", TypePacing::default())
-            .unwrap();
+    for (index, session) in ["mpx-pool-a", "mpx-pool-b", "mpx-pool-a"]
+        .into_iter()
+        .enumerate()
+    {
+        send_virtual_keyboard_text_paced(
+            Default::default(),
+            session,
+            u64::from(window),
+            "a",
+            TypePacing::default(),
+        )
+        .unwrap();
+        if index == 0 {
+            // The first session may add the initial master pair and uinput
+            // slaves, but must never remove a master. Drain its events so the
+            // release and later sessions prove zero extra hierarchy churn.
+            conn.get_input_focus().unwrap().reply().unwrap();
+            while let Some(event) = conn.poll_for_event().unwrap() {
+                if let Event::XinputHierarchy(event) = event {
+                    assert!(
+                        !event.flags.contains(HierarchyMask::MASTER_REMOVED),
+                        "a master device was removed during setup: {event:?}"
+                    );
+                }
+            }
+        }
         let during = master_pointers(&conn);
         let added: Vec<_> = during
             .iter()
@@ -152,11 +175,19 @@ fn ending_sessions_frees_and_reuses_master_pairs_without_removing_any() {
     }
 
     conn.get_input_focus().unwrap().reply().unwrap();
+    let forbidden = [
+        HierarchyMask::MASTER_ADDED,
+        HierarchyMask::MASTER_REMOVED,
+        HierarchyMask::SLAVE_ADDED,
+        HierarchyMask::SLAVE_REMOVED,
+        HierarchyMask::SLAVE_ATTACHED,
+        HierarchyMask::SLAVE_DETACHED,
+    ];
     while let Some(event) = conn.poll_for_event().unwrap() {
         if let Event::XinputHierarchy(event) = event {
             assert!(
-                !event.flags.contains(HierarchyMask::MASTER_REMOVED),
-                "a master device was removed: {event:?}"
+                !forbidden.iter().any(|&flag| event.flags.contains(flag)),
+                "reusing pooled MPX devices churned the hierarchy: {event:?}"
             );
         }
     }

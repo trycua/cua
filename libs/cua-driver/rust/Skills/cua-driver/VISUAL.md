@@ -3,7 +3,7 @@
 > **Frozen: no new work.** This capability is in maintenance only. It is not part of the default agent workflow; use it only when the user explicitly asks for visual-region parsing or `jev-use`.
 
 Use `parse_visual_regions` when a current Cua Driver screenshot contains useful
-text or icons that accessibility and typed browser state do not expose. The
+text or icons that accessibility and the browser view do not expose. The
 tool returns model-neutral observations. It does not decide that a region is
 interactive, choose an action, or grant permission to act.
 
@@ -53,9 +53,10 @@ forward Jev or any other decision-provider credential.
 ## Capture, parse, act once, and reobserve
 
 Use one persistent MCP connection or one typed SDK runtime for the stateful
-loop. A one-shot CLI tool call owns a disposable runtime, so a later process
-cannot resolve its `capture_id`. Keep the four stages separate within the same
-runtime:
+loop. Over the CLI, pass the same explicit `session` label on the capture, the
+parse, and the action: an unnamed one-shot CLI call's session ends with that
+call, so a later call cannot resolve its `capture_id`. Keep the four stages
+separate within the same session:
 
 1. Capture the exact native window with `get_window_state`, or an explicitly
    authorized desktop with `get_desktop_state`. Use a
@@ -63,7 +64,7 @@ runtime:
    returned `capture_id`, target, dimensions, and action-coordinate mapping.
 2. Call `parse_visual_regions` with that `capture_id` and bounded options. For
    example, request only `text`, set `min_confidence`, and cap `max_regions`.
-3. Prefer accessibility or typed browser evidence when it identifies the same
+3. Prefer accessibility or page structure when it identifies the same
    control. If a pixel action is necessary, construct one complete action
    locally from one region, validate that its bounds and target still match the
    source capture, then dispatch one `click` containing `x`, `y`, the exact
@@ -97,8 +98,13 @@ move, scroll, navigation, display-layout change, or target-identity change.
 - `not_installed`: the optional `cua-perception` extension is absent. Continue with
   accessibility, browser, or caller-owned visual reasoning unless the user has
   chosen to inspect and install the extension.
-- `capture_not_found`, `capture_expired`, `capture_stale`, or
-  `capture_generation_mismatch`: take a fresh capture and parse that new ID.
+- `capture_not_found` or `capture_generation_mismatch`: first check that the
+  capture and this call passed the same explicit `session` label. Without one,
+  every CLI call gets its own short-lived session, so a fresh capture fails the
+  same way. With matching labels, take a fresh capture in that session and
+  parse that new ID.
+- `capture_expired` or `capture_stale`: take a fresh capture and parse that
+  new ID.
 - `unsupported_target` or `unsupported_platform`: use another observation
   route and preserve the reported limitation.
 - `incompatible_protocol` or `artifact_invalid`: stop using the extension;

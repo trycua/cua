@@ -28,11 +28,9 @@
 use arbitrary::Unstructured;
 use cua_driver_contract::{
     ClickInput, ClipboardReadInput, ClipboardWriteInput, DragInput, EndSessionInput,
-    GetAgentCursorStateInput, GetCursorPositionInput, GetDesktopStateInput, GetScreenSizeInput,
-    GetSessionInput, HotkeyInput, InvokeMenuInput, ListSessionsInput, MoveCursorInput,
-    PressKeyInput, ScrollInput, SetAgentCursorEnabledInput, SetAgentCursorMotionInput,
-    SetAgentCursorThemeInput, SetWindowFrameInput, StartSessionInput, ToolInput, TypeTextInput,
-    VerifyStateInput,
+    GetAgentCursorStateInput, GetDesktopStateInput, GetSessionInput, InvokeMenuInput,
+    ListSessionsInput, PressKeyInput, ScrollInput, SetAgentCursorInput, SetWindowFrameInput,
+    StartSessionInput, ToolInput, TypeTextInput, VerifyStateInput,
 };
 use cua_driver_core::authorization::PermissionMode;
 use cua_driver_core::protocol::{Request, Response, ToolResult};
@@ -61,11 +59,7 @@ pub const TARGETS: &[Target] = &[
 /// Reserved arguments the MCP ingress itself is allowed to stamp onto a call.
 /// Anything else with a leading underscore reaching a provider was forged by
 /// the caller and survived sanitisation.
-const TRANSPORT_STAMPED_RESERVED: &[&str] = &[
-    "_session_id",
-    "_transport_session_id",
-    cua_driver_core::browser::download::MCP_HOST_DOWNLOAD_APPROVAL_ARG,
-];
+const TRANSPORT_STAMPED_RESERVED: &[&str] = &["_session_id", "_transport_session_id"];
 
 const TRANSPORT_SESSION: &str = "fuzz-transport";
 
@@ -102,7 +96,6 @@ const INTERESTING_KEYS: &[&str] = &[
     "_transport_session_id",
     "_observation_only",
     "_protected_process_fingerprint",
-    "_cua_browser_download_mcp_host_approved",
 ];
 
 const INTERESTING_STRINGS: &[&str] = &[
@@ -126,17 +119,14 @@ const INTERESTING_STRINGS: &[&str] = &[
 ];
 
 /// Runtime-only tool names that never appear in the published contract but do
-/// hit dedicated boundary branches (aliases, host-approval stamping, replay).
+/// hit dedicated boundary branches (aliases, session stamping, replay).
 const RUNTIME_ONLY_TOOLS: &[&str] = &[
-    "type_text_chars",
-    "browser_download",
+    "browser_cdp",
     "browser_prepare",
-    "replay_trajectory",
     "get_window_state",
     "list_windows",
     "kill_app",
     "set_value",
-    "page",
     "start_recording",
     "revoke_all",
 ];
@@ -271,8 +261,12 @@ struct RecordingProvider {
 
 #[async_trait::async_trait]
 impl ToolProvider for RecordingProvider {
-    fn tools_list(&self) -> Value {
-        serde_json::json!({"tools": []})
+    async fn tools_list(&self) -> Value {
+        self.admission_inventory().into_owned()
+    }
+
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, Value> {
+        std::borrow::Cow::Owned(serde_json::json!({"tools": []}))
     }
 
     async fn invoke_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
@@ -478,17 +472,12 @@ typed_inputs!(
     StartSessionInput,
     GetSessionInput,
     ListSessionsInput,
-    SetAgentCursorEnabledInput,
-    SetAgentCursorMotionInput,
-    SetAgentCursorThemeInput,
+    SetAgentCursorInput,
     GetAgentCursorStateInput,
     EndSessionInput,
     GetDesktopStateInput,
-    GetScreenSizeInput,
-    GetCursorPositionInput,
     SetWindowFrameInput,
     InvokeMenuInput,
-    MoveCursorInput,
     ClickInput,
     DragInput,
     ScrollInput,
@@ -496,7 +485,6 @@ typed_inputs!(
     ClipboardReadInput,
     ClipboardWriteInput,
     PressKeyInput,
-    HotkeyInput,
     VerifyStateInput,
 );
 
@@ -601,9 +589,7 @@ pub fn registry_invoke(data: &[u8]) {
     let tool = arbitrary_tool_name(&mut u);
     let args = arbitrary_arguments(&mut u);
     let registry = stub_registry();
-    let known = registry.get_def(&tool).is_some()
-        || tool == "type_text_chars"
-        || cua_driver_core::tool::renamed_tool(&tool).is_some();
+    let known = registry.get_def(&tool).is_some();
 
     let result =
         runtime().block_on(registry.invoke_with_context(&tool, args, unrestricted_context()));

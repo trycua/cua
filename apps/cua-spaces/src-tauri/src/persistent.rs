@@ -297,24 +297,6 @@ mod tests {
     }
 
     #[test]
-    fn the_drive_tools_are_available_to_the_pages() {
-        for tool in [
-            "volume_storage",
-            "volume_storage_set",
-            "volume_mount_status",
-            "volume_mount",
-            "volume_unmount",
-            "volume_sync_status",
-            "volume_sync_resolve",
-            "volume_cache_stats",
-            "volume_cache_set",
-            "volume_cache_clear",
-        ] {
-            assert!(TOOLS.contains(&tool), "{tool}");
-        }
-    }
-
-    #[test]
     fn results_and_errors_are_unwrapped() {
         let ok = r#"[{"type":"text","text":"{\n  \"agents\": []\n}"}]"#;
         assert_eq!(

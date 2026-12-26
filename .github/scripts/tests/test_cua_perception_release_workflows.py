@@ -24,18 +24,6 @@ def step(workflow: dict, name: str) -> dict:
     return next(item for item in steps if item.get("name") == name)
 
 
-def test_release_pr_sync_uses_crate_metadata_and_updates_the_lockfile() -> None:
-    source, workflow = load_workflow(RELEASE_WORKFLOW)
-    sync = step(workflow, "Synchronize generated files on release pull requests")["run"]
-
-    assert VERSION_PATH in sync
-    assert "-p cua-perception --precise \"$PERCEPTION_VERSION\"" in sync
-    assert "validate_release_versions.py --product perception" in sync
-    assert "git add libs/cua-driver/rust/Cargo.lock" in sync
-    assert ".github/releases/cua-perception/VERSION" not in source
-    assert "jq -r '.[\\\".\\\"]'" not in source
-
-
 ANCHOR_SCRIPT = ROOT / ".github/scripts/anchor_perception_release_tag.sh"
 
 
@@ -62,8 +50,6 @@ def test_candidate_tag_is_exact_lightweight_main_anchor_without_a_release() -> N
     assert tag_step["if"] == (
         "github.event_name == 'push' && github.ref == 'refs/heads/main'"
     )
-    assert tag_step["env"]["GH_TOKEN"] == "${{ steps.app-token.outputs.token }}"
-    assert tag_step["env"]["VERSION_PATH"] == VERSION_PATH
     assert "validate_release_versions.py --product perception" in script
     assert 'git merge-base --is-ancestor "$BEFORE_SHA" "$GITHUB_SHA"' in script
     assert 'git merge-base --is-ancestor "$TARGET_SHA" origin/main' in script

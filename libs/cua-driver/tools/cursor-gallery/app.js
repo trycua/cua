@@ -9,7 +9,7 @@ const actions = [
   ['navigate', 'Navigate', 'Moving, navigating, or changing tabs'],
   ['app', 'App', 'Managing an application or window'],
   ['transfer', 'Transfer', 'Uploading, downloading, copying, or moving files'],
-  ['record', 'Record', 'Recording or replaying a trajectory'],
+  ['record', 'Record', 'Recording a trajectory'],
   ['system', 'System', 'Managing sessions, permissions, or configuration'],
 ];
 

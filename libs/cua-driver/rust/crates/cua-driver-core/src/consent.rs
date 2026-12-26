@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -21,9 +21,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::authorization::{ModeBehavior, PermissionMode, RiskClass, ENFORCEMENT_ADAPTERS};
+use crate::authorization::{enforcement_adapter, ModeBehavior, PermissionMode, RiskClass};
 use crate::dispatch_identity::DispatchIdentity;
 use crate::session::{EpisodeId, EpisodeStatus};
+use crate::session_manifest::now_unix_ms;
 
 const DEFAULT_REQUEST_TTL: Duration = Duration::from_secs(2 * 60);
 
@@ -403,14 +404,11 @@ impl ProtectedResourceGrants {
         idle_ttl: Duration,
         absolute_ttl: Duration,
     ) -> Result<Option<ResourceGrant>, ConsentError> {
-        let descriptor = ENFORCEMENT_ADAPTERS
-            .iter()
-            .find(|descriptor| descriptor.id == adapter_id)
-            .ok_or_else(|| {
-                ConsentError::Provider(format!(
-                    "protected resource adapter '{adapter_id}' is not registered"
-                ))
-            })?;
+        let descriptor = enforcement_adapter(adapter_id).ok_or_else(|| {
+            ConsentError::Provider(format!(
+                "protected resource adapter '{adapter_id}' is not registered"
+            ))
+        })?;
         if let Some(manifest) = context.capability_manifest() {
             manifest
                 .authorize_protected_resource(adapter_id, &resource)
@@ -649,13 +647,6 @@ fn digest_resource(adapter_id: &str, resource: &Value) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn now_unix_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-}
-
 fn remaining(request: &ConsentRequest) -> Result<Duration, ConsentError> {
     let remaining_ms = request
         .expires_unix_ms
@@ -771,7 +762,7 @@ mod tests {
         transport: Option<&str>,
     ) -> DispatchIdentity {
         DispatchIdentity::resolve(
-            crate::dispatch_identity::RuntimeScope::new(context.runtime_scope_key()),
+            context.runtime_scope().clone(),
             None,
             transport,
             &serde_json::json!({ "session": label }),
@@ -995,7 +986,7 @@ mod tests {
         (provider, grants)
     }
 
-    fn ask_history(
+    fn ask_profile_access(
         grants: &Arc<ProtectedResourceGrants>,
         context: &Arc<crate::session_authorization::EffectiveAuthorizationContext>,
         caller: &DispatchIdentity,
@@ -1007,11 +998,11 @@ mod tests {
             grants
                 .authorize(
                     &context,
-                    "computer_history",
+                    "browser_prepare.existing_profile",
                     RiskClass::R2,
                     &caller,
-                    serde_json::json!({"kind": "history"}),
-                    "Read history",
+                    serde_json::json!({"kind": "existing_profile", "browser_product": "chrome"}),
+                    "Use browser profile",
                     Duration::from_secs(60),
                     Duration::from_secs(120),
                 )
@@ -1021,15 +1012,12 @@ mod tests {
 
     /// Start (or revive) `session`'s lifecycle episode, owned by itself.
     fn start_episode(session: &str) -> bool {
-        crate::session::activate_or_revive_session_for_owner(
+        crate::session::start_session(&crate::session::SessionClaim::new(
             session,
             Some("label"),
             session,
-            false,
-            crate::session::SessionTransport::McpStdio,
-            crate::session::SessionClientKind::Mcp,
             None,
-        )
+        ))
         .unwrap()
     }
 
@@ -1041,7 +1029,7 @@ mod tests {
         let session = caller.lifecycle().unwrap().to_owned();
         assert!(!start_episode(&session));
 
-        let pending = tokio::spawn(ask_history(&grants, &context, &caller));
+        let pending = tokio::spawn(ask_profile_access(&grants, &context, &caller));
         while provider.requests.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
@@ -1053,7 +1041,7 @@ mod tests {
         // The label's next episode is asked again instead of reusing it.
         assert!(start_episode(&session));
         provider.gate.add_permits(1);
-        let next = ask_history(&grants, &context, &caller)
+        let next = ask_profile_access(&grants, &context, &caller)
             .await
             .unwrap()
             .expect("a fresh approval");
@@ -1075,11 +1063,11 @@ mod tests {
         assert!(!start_episode(&session));
 
         // Another session's prompt holds admission; this call waits behind it.
-        let first = tokio::spawn(ask_history(&grants, &context, &other_caller));
+        let first = tokio::spawn(ask_profile_access(&grants, &context, &other_caller));
         while provider.requests.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
-        let queued = tokio::spawn(ask_history(&grants, &context, &caller));
+        let queued = tokio::spawn(ask_profile_access(&grants, &context, &caller));
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
@@ -1093,7 +1081,7 @@ mod tests {
         // Its next episode is asked again.
         assert!(start_episode(&session));
         provider.gate.add_permits(1);
-        assert!(ask_history(&grants, &context, &caller)
+        assert!(ask_profile_access(&grants, &context, &caller)
             .await
             .unwrap()
             .is_some());
@@ -1118,11 +1106,11 @@ mod tests {
             assert!(grants
                 .authorize(
                     &context,
-                    "computer_history",
+                    "browser_prepare.existing_profile",
                     RiskClass::R2,
                     &caller,
-                    serde_json::json!({"kind": "history"}),
-                    "Read history",
+                    serde_json::json!({"kind": "existing_profile", "browser_product": "chrome"}),
+                    "Use browser profile",
                     Duration::from_secs(60),
                     Duration::from_secs(120),
                 )
@@ -1145,11 +1133,11 @@ mod tests {
         let ask = || {
             grants.authorize(
                 &context,
-                "computer_history",
+                "browser_prepare.existing_profile",
                 RiskClass::R2,
                 &caller,
-                serde_json::json!({"kind": "history"}),
-                "Read history",
+                serde_json::json!({"kind": "existing_profile", "browser_product": "chrome"}),
+                "Use browser profile",
                 Duration::from_secs(60),
                 Duration::from_secs(120),
             )
@@ -1182,17 +1170,17 @@ mod tests {
                 grants
                     .authorize(
                         &context,
-                        "computer_history",
+                        "browser_prepare.existing_profile",
                         RiskClass::R2,
                         &identity,
-                        serde_json::json!({"scope": "history"}),
-                        "Read Computer History",
+                        serde_json::json!({"kind": "existing_profile", "browser_product": "chrome"}),
+                        "Use browser profile",
                         Duration::from_secs(30),
                         Duration::from_secs(60),
                     )
                     .await
                     .unwrap()
-                    .expect("standard history access needs a grant")
+                    .expect("using an existing browser profile needs a grant")
             }
         };
         let a_over_one = identity_over(&context, "a", Some("transport-1"));
@@ -1232,11 +1220,11 @@ mod tests {
         grants
             .authorize(
                 &context,
-                "computer_history",
+                "browser_prepare.existing_profile",
                 RiskClass::R2,
                 &victim,
-                serde_json::json!({"scope": "history"}),
-                "Read Computer History",
+                serde_json::json!({"kind": "existing_profile", "browser_product": "chrome"}),
+                "Use browser profile",
                 Duration::from_secs(30),
                 Duration::from_secs(60),
             )
@@ -1245,7 +1233,7 @@ mod tests {
         // A caller that names the victim's private ids in reserved keys still
         // resolves to its own identity, which holds no grant.
         let forged = DispatchIdentity::resolve(
-            crate::dispatch_identity::RuntimeScope::new(context.runtime_scope_key()),
+            context.runtime_scope().clone(),
             None,
             None,
             &serde_json::json!({
@@ -1260,11 +1248,11 @@ mod tests {
         grants
             .authorize(
                 &context,
-                "computer_history",
+                "browser_prepare.existing_profile",
                 RiskClass::R2,
                 &forged,
-                serde_json::json!({"scope": "history"}),
-                "Read Computer History",
+                serde_json::json!({"kind": "existing_profile", "browser_product": "chrome"}),
+                "Use browser profile",
                 Duration::from_secs(30),
                 Duration::from_secs(60),
             )

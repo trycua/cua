@@ -105,10 +105,7 @@ fn launch(label: &str) -> Option<TkFixture> {
         .find_window(pid, &title)
         .expect("find the exact Tk fixture window");
     let session = format!("{label}-session");
-    let started = driver.call(
-        "start_session",
-        json!({"session": session, "capture_scope": "window"}),
-    );
+    let started = driver.call("start_session", json!({"session": session}));
     assert!(!started.is_error(), "start_session: {}", started.text());
     Some(TkFixture {
         driver,
@@ -170,10 +167,12 @@ fn window_bounds(fixture: &mut TkFixture) -> Value {
 }
 
 fn pointer(fixture: &mut TkFixture) -> (f64, f64) {
-    let position = fixture.driver.call("get_cursor_position", json!({}));
+    let position = fixture
+        .driver
+        .call("get_desktop_state", json!({"metadata_only":"pointer"}));
     assert!(
         !position.is_error(),
-        "get_cursor_position: {}",
+        "pointer metadata: {}",
         position.text()
     );
     (

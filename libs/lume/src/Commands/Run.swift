@@ -112,9 +112,15 @@ struct Run: AsyncParsableCommand {
     )
     var clipboard: Bool = false
 
+    @Option(
+        name: .customLong("audio-device"),
+        help: "Sound device for the guest: 'host' (default; host audio input and output), 'null-output' (an output-only device that discards the sound: guest apps can play audio, nothing reaches the host speakers, and there is no microphone), or 'none' (no sound device)."
+    )
+    var audioDevice: AudioDevice?
+
     @Flag(
         name: .customLong("no-audio-device"),
-        help: "Leave the virtio sound device (host audio input and output) out of the VM, so the guest has no audio device."
+        help: "Alias for '--audio-device none': leave the virtio sound device out of the VM, so the guest has no audio device. Cannot be combined with --audio-device."
     )
     var noAudioDevice: Bool = false
 
@@ -125,7 +131,11 @@ struct Run: AsyncParsableCommand {
     var noClipboardDevice: Bool = false
 
     var hostDevices: HostDeviceOptions {
-        HostDeviceOptions(audio: !noAudioDevice, clipboard: !noClipboardDevice)
+        get throws {
+            HostDeviceOptions(
+                audio: try AudioDevice.resolve(audioDevice: audioDevice, noAudioDevice: noAudioDevice),
+                clipboard: !noClipboardDevice)
+        }
     }
 
     @Option(
@@ -134,6 +144,25 @@ struct Run: AsyncParsableCommand {
             "Serve the host's UTC time to the guest on this vsock port (adds a virtio socket device). Each guest connection to the host (CID 2) on the port receives one line, 'time-v1 <seconds> <nanoseconds>', for guests that have no clock to read at boot. Off by default."
     )
     var timeVsock: UInt32?
+
+    @Option(
+        name: .customLong("vsock-unix"),
+        help:
+            "Carry guest vsock connections on PORT to the host Unix stream socket at PATH, as PORT=PATH (adds a virtio socket device). Repeatable. The guest connects to the host (CID 2) on PORT; each connection opens a new connection to PATH, so a host service that restarts is reached without restarting the VM. PATH must be an absolute path to a socket (symbolic links are refused). At most 8 connections per port at a time."
+    )
+    var vsockUnix: [String] = []
+
+    var parsedVsockUnixForwards: [VsockUnixForward] {
+        get throws {
+            try vsockUnix.map { argument in
+                do {
+                    return try VsockUnixForward(argument: argument)
+                } catch let error as VsockUnixForwardError {
+                    throw ValidationError(error.description)
+                }
+            }
+        }
+    }
 
     private var parsedNetworkMode: NetworkMode? {
         get throws {
@@ -202,9 +231,17 @@ struct Run: AsyncParsableCommand {
         if clipboard && noClipboardDevice {
             throw ValidationError("'--clipboard' cannot be combined with '--no-clipboard-device'.")
         }
+        if noAudioDevice && audioDevice != nil {
+            throw ValidationError("'--no-audio-device' cannot be combined with '--audio-device'.")
+        }
         if let timeVsock, !GuestTimeService.isValidPort(timeVsock) {
             throw ValidationError(
                 "Invalid --time-vsock port \(timeVsock). Expected 1 to \(GuestTimeService.validPorts.upperBound).")
+        }
+        do {
+            try VsockUnixForward.validate(parsedVsockUnixForwards, guestTimePort: timeVsock)
+        } catch let error as VsockUnixForwardError {
+            throw ValidationError(error.description)
         }
         if let option = VNCPolicy.conflictingOption(
             policy: vnc,
@@ -257,7 +294,8 @@ struct Run: AsyncParsableCommand {
             clipboard: clipboard,
             vncPolicy: vnc,
             hostDevices: hostDevices,
-            guestTimePort: timeVsock
+            guestTimePort: timeVsock,
+            vsockUnixForwards: parsedVsockUnixForwards
         )
     }
 }

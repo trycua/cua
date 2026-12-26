@@ -17,8 +17,8 @@
 \*               returns, as bring_to_front's worker does (#6980)
 \*               (main today: FALSE)
 \*
-\* Check with TLC (tla2tools.jar):
-\*   java -cp tla2tools.jar tlc2.TLC -config invoke_menu_cancel.cfg invoke_menu_cancel.tla
+\* Check with EveryState:
+\*   everystate -config invoke_menu_cancel.cfg invoke_menu_cancel.tla
 \*     main today: MC2 fails, the next action runs while the cancelled worker still presses
 \*   ... -config invoke_menu_cancel_fixed.cfg     every invariant holds
 \*   ... -config invoke_menu_cancel_pre6953.cfg   MC1 fails, a cancelled call presses

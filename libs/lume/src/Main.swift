@@ -19,7 +19,7 @@ struct Lume: AsyncParsableCommand {
 // MARK: - Version Management
 extension Lume {
     enum Version {
-        static let current: String = "0.9.0" // x-release-please-version
+        static let current: String = "0.11.6" // x-release-please-version
     }
 }
 
@@ -131,9 +131,16 @@ extension Lume {
         return (vmName, usesNativeDisplay)
     }
 
-    private static func isTelemetryManagementInvocation() -> Bool {
-        let args = Array(CommandLine.arguments.dropFirst())
-        return args.count >= 2 && args[0] == "config" && args[1] == "telemetry"
+    private static func isTelemetryManagementInvocation(
+        arguments: [String] = Array(CommandLine.arguments.dropFirst())
+    ) -> Bool {
+        return arguments.count >= 2 && arguments[0] == "config" && arguments[1] == "telemetry"
+    }
+
+    static func shouldRecordCommandCompletion(arguments: [String]) -> Bool {
+        guard !isTelemetryManagementInvocation(arguments: arguments) else { return false }
+        let operation = TelemetryClient.commandOperation(arguments: arguments)
+        return !TelemetryClient.isReadOnlyOperation(operation)
     }
 
     private static func writeTelemetryNoticeToStandardError() {
@@ -150,7 +157,7 @@ extension Lume {
 
     private static func executeCommand() async throws {
         let arguments = Array(CommandLine.arguments.dropFirst())
-        let shouldRecordCompletion = !isTelemetryManagementInvocation()
+        let shouldRecordCompletion = shouldRecordCommandCompletion(arguments: arguments)
         let operation = TelemetryClient.commandOperation(arguments: arguments)
         let startedAt = Date()
 

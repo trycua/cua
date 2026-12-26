@@ -2,6 +2,13 @@
 
 All notable changes to Cua Perception releases are documented here.
 
+## [0.2.3](https://github.com/trycua/cua/compare/cua-perception-v0.2.2...cua-perception-v0.2.3) (2026-12-19)
+
+
+### Bug Fixes
+
+* **cua-perception:** retry wide text lines that lose characters ([#9660](https://github.com/trycua/cua/issues/9660)) ([ffa67f0](https://github.com/trycua/cua/commit/ffa67f06b4d21582349d0b37552a6a5c9aacfc66))
+
 ## [0.2.2](https://github.com/trycua/cua/compare/cua-perception-v0.2.1...cua-perception-v0.2.2) (2026-11-06)
 
 

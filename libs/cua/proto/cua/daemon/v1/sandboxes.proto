@@ -368,6 +368,12 @@ message CreateSandboxRequest {
   // A local pool (`PoolService`): the sandbox takes its image and shape.
   // (4, the Cua Cloud pool, is reserved.)
   string local_pool = 42;
+  // Whether a local gVisor container keeps its files across a stop and a
+  // start: "keep" (the default when empty) or "discard" (it starts warm and
+  // can take memory checkpoints, and its root filesystem is gone after a
+  // stop). Other kinds keep their disk and ignore it. Anything else is
+  // rejected.
+  string files = 43;
   // Removed with Cua Cloud (Fleets), which ended on 18 Oct 2026: the cloud
   // runtime, the pool replicas, claim TTL, warm and size options, and
   // apply. Their numbers and names are never reused.

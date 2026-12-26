@@ -314,13 +314,35 @@ pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
         };
         let written = f.write_all(data).and_then(|()| f.sync_all());
         drop(f);
-        if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
+        if let Err(e) = written.and_then(|()| rename_replacing(&tmp, path)) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
         return Ok(());
     }
     Err(last.unwrap_or_else(|| io::Error::other("no free temp name")))
+}
+
+/// Renames `from` over `to`, briefly retrying transient Windows sharing /
+/// access violations (e.g., an antivirus scan or concurrent reader).
+fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..5u64 {
+            match std::fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e) if attempt < 4 && matches!(e.raw_os_error(), Some(5 | 32)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)
+    }
 }
 
 #[cfg(test)]

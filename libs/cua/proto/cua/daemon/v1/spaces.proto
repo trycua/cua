@@ -1008,6 +1008,12 @@ message CreateSpaceRequest {
   // Let the Space make child Spaces of its own (`SetSpaceChildren`).
   // Unset: off.
   optional bool children = 33;
+  // Whether a local gVisor container Space keeps its files across a stop and
+  // a start: "keep" (the default when empty) or "discard" (it starts warm and
+  // can take memory checkpoints, and its root filesystem is gone after a
+  // stop). Other kinds keep their disk and ignore it. Anything else is
+  // rejected.
+  string files = 34;
 }
 
 // Request for `SpaceService.SetSpaceChildren`.

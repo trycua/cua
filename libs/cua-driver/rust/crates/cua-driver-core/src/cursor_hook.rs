@@ -11,7 +11,6 @@
 //! window/target space it needs. No-op until an embedder registers a hook, so
 //! there is zero cost in the common (daemon / CLI) case.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 /// One cursor update: the cursor identified by `cursor_id` is at screen point
@@ -51,37 +50,8 @@ pub fn set_cursor_hook_fn(f: impl Fn(CursorHookEvent) + Send + Sync + 'static) -
 }
 
 /// True when an observer is registered (lets hot paths skip building an event).
-///
-/// This answers "does anybody want these events", **not** "will any arrive".
-/// See [`cursor_hook_supported`] for the latter.
 pub fn cursor_hook_enabled() -> bool {
     CURSOR_HOOK_FN.get().is_some()
-}
-
-static EMITTER_DECLARED: AtomicBool = AtomicBool::new(false);
-
-/// Declare that this platform adapter emits cursor events. Called once by an
-/// adapter that actually drives [`push_cursor_event`] from its cursor write
-/// path, during tool registration.
-pub fn declare_cursor_hook_emitter() {
-    EMITTER_DECLARED.store(true, Ordering::Release);
-}
-
-/// Whether this build emits cursor events at all.
-///
-/// Registering a hook always succeeds, so `cursor_hook_enabled()` cannot tell
-/// an embedder whether events will ever arrive. The macOS and Linux (X11 and
-/// Wayland) adapters emit from input paths. Windows emits applied positions
-/// and press transitions after its process-wide overlay window initializes.
-/// Windows overlay startup is asynchronous; support remains false until ready.
-///
-/// Per the cross-platform contract, a host must publish that limitation
-/// explicitly — "cursor tracking unavailable on this platform" — rather than
-/// showing a viewer a pointer that never moves and letting it look like a
-/// hung stream. Check this after platform initialization, rather than waiting
-/// for a first event.
-pub fn cursor_hook_supported() -> bool {
-    EMITTER_DECLARED.load(Ordering::Acquire)
 }
 
 /// Fire a cursor update. No-op when nothing is registered.

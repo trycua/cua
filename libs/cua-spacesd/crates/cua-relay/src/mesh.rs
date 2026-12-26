@@ -66,7 +66,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Notify};
 
-use crate::devices::{AuditEvent, DeviceState};
+use crate::devices::AuditEvent;
 use crate::directory::MACHINE_TOKEN_PREFIX;
 use crate::meter::MeterStream;
 use crate::oidc::Identity;
@@ -131,6 +131,8 @@ const MESH_READ_BUFFER: usize = 16 * 1024;
 
 /// Least time between two network map recomputations.
 const RECOMPUTE_GAP: Duration = Duration::from_millis(250);
+/// A recomputation pass slower than this is logged at warn level.
+const SLOW_RECOMPUTE: Duration = Duration::from_secs(1);
 
 const ATTRIBUTE_EVERY: Duration = Duration::from_secs(5);
 /// Relayed packets of a pair are noted at most this often.
@@ -181,6 +183,12 @@ struct Node {
     last_seen: u64,
     #[serde(default)]
     ephemeral: bool,
+    /// Monotonic session generation that last registered this node in memory
+    /// (`0` for entries loaded from disk). Guards disconnect cleanup so an
+    /// exiting session cannot remove a newer session's node before or after it
+    /// enters `conns`.
+    #[serde(skip)]
+    generation: u64,
 }
 
 impl Node {
@@ -229,6 +237,11 @@ impl Node {
     }
 }
 
+/// Whether `MeshState::encode` persists a node with these attributes.
+fn is_stored(ephemeral: bool, owner: &Owner, paired: bool) -> bool {
+    !ephemeral && (*owner != Owner::Static || paired)
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Persisted {
     nodes: Vec<Node>,
@@ -242,7 +255,15 @@ struct Conn {
     since: Instant,
     /// Peer keys this node may send relayed packets to.
     allowed: Arc<RwLock<HashSet<PublicKey>>>,
-    netmap_hash: u64,
+    /// Hash of the last network map successfully queued to `tx` (`None` until
+    /// the initial map has been queued, so a `0` hash or a transiently full
+    /// queue never suppresses delivery).
+    netmap_hash: Option<u64>,
+    /// Whether the most recent delivery attempt deferred because `tx` was full.
+    /// Only the `false -> true` transition kicks an immediate recompute so a
+    /// persistently stalled client falls back to the 2 s periodic tick instead
+    /// of pinning the relay in a ~4 Hz full-fleet recompute loop.
+    netmap_deferred: bool,
 }
 
 struct PendingPair {
@@ -307,6 +328,10 @@ pub struct MeshState {
     connects: Mutex<HashMap<PublicKey, VecDeque<Instant>>>,
     /// Connects turned away for coming too often since start.
     reconnects_limited: AtomicU64,
+    /// Duration of the most recent network map recomputation in microseconds.
+    recompute_last_us: AtomicU64,
+    /// Network maps deferred for retry because the connection's queue was full.
+    netmap_deferred: AtomicU64,
     /// Per node: when its refusals were last logged, and how many came since.
     limited_logs: Mutex<HashMap<PublicKey, (Instant, u64)>>,
     /// Where write failures are counted and reported.
@@ -382,6 +407,8 @@ impl MeshState {
             sessions_refused: AtomicU64::new(0),
             connects: Mutex::default(),
             reconnects_limited: AtomicU64::new(0),
+            recompute_last_us: AtomicU64::new(0),
+            netmap_deferred: AtomicU64::new(0),
             limited_logs: Mutex::default(),
             storage,
             save_asked: AtomicU64::new(0),
@@ -535,8 +562,7 @@ impl MeshState {
         serde_json::to_vec(&Out {
             nodes: nodes
                 .values()
-                .filter(|n| !n.ephemeral)
-                .filter(|n| n.owner != Owner::Static || paired.contains(&n.node_key))
+                .filter(|n| is_stored(n.ephemeral, &n.owner, paired.contains(&n.node_key)))
                 .collect(),
             pairs: &pairs,
         })
@@ -630,15 +656,66 @@ impl MeshState {
         }
     }
 
-    /// `cua_relay_reconnect_rejected_total` in Prometheus text format (no
-    /// per-node labels).
+    /// Mesh coordinator metrics in Prometheus text format (no per-node labels).
     pub(crate) fn metrics(&self) -> String {
+        let recompute_secs = self.recompute_last_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
         format!(
             "# HELP cua_relay_reconnect_rejected_total Mesh connects refused because the node connected too often.\n\
              # TYPE cua_relay_reconnect_rejected_total counter\n\
-             cua_relay_reconnect_rejected_total {}\n",
-            self.reconnects_limited.load(Ordering::Relaxed)
+             cua_relay_reconnect_rejected_total {}\n\
+             # HELP cua_relay_mesh_recompute_duration_seconds Duration of the last mesh network map recomputation.\n\
+             # TYPE cua_relay_mesh_recompute_duration_seconds gauge\n\
+             cua_relay_mesh_recompute_duration_seconds {recompute_secs:.6}\n\
+             # HELP cua_relay_mesh_netmap_deferred_total Mesh network maps deferred for retry because the outbound queue was full.\n\
+             # TYPE cua_relay_mesh_netmap_deferred_total counter\n\
+             cua_relay_mesh_netmap_deferred_total {}\n",
+            self.reconnects_limited.load(Ordering::Relaxed),
+            self.netmap_deferred.load(Ordering::Relaxed),
         )
+    }
+
+    /// Removes `generation` from `conns` (if still current) and either hands
+    /// `node.generation` back to a surviving live connection (when a newer
+    /// session aborted before `conns.insert`), drops a non-persisted node, or
+    /// refreshes `last_seen`. Holds `nodes` -> `pairs` -> `conns` in canonical
+    /// order so a concurrent reconnect cannot have its `Node` removed out from
+    /// under it. Returns whether a persisted node's `last_seen` was updated.
+    fn release_node(
+        &self,
+        node_key: &PublicKey,
+        owner: &Owner,
+        ephemeral: bool,
+        generation: u64,
+    ) -> bool {
+        let mut nodes = self.nodes.lock().expect("nodes");
+        let pairs = self.pairs.lock().expect("pairs");
+        let mut conns = self.conns.lock().expect("conns");
+        if conns
+            .get(node_key)
+            .is_some_and(|c| c.generation == generation)
+        {
+            conns.remove(node_key);
+        }
+        let Some(node) = nodes.get_mut(node_key) else {
+            return false;
+        };
+        if node.generation != generation {
+            return false;
+        }
+        if let Some(live) = conns.get(node_key) {
+            node.generation = live.generation;
+            return false;
+        }
+        let paired = *owner == Owner::Static && pairs.iter().any(|(_, c)| c == node_key);
+        let stored = is_stored(node.ephemeral, &node.owner, paired);
+        let forget = !is_stored(ephemeral, owner, paired);
+        if forget {
+            nodes.remove(node_key);
+            false
+        } else {
+            node.last_seen = crate::assertion::now_secs();
+            stored
+        }
     }
 
     /// Notes a connect by `node` at `now`, or says how many seconds it must
@@ -742,51 +819,260 @@ pub fn spawn(relay: &Relay) {
     });
 }
 
-/// What one recomputation reads of the rest of the relay, looked up once
-/// per node or machine rather than once per (connection, peer) pair: with
-/// hundreds of connections and thousands of known nodes the per-pair
-/// lookups (each a lock and a clone) made one recomputation take seconds
-/// (CUA-2323).
-struct MapInputs {
-    /// Per account client node: whether its device is still good.
-    device_ok: HashMap<PublicKey, bool>,
-    /// Per account machine id: its directory record, if any.
-    records: HashMap<String, Option<crate::directory::MachineRecord>>,
+/// Indexed snapshot of everything one recomputation pass reads from the rest of
+/// the relay, taken once per store (one lock per table) instead of once per
+/// `(connection, peer)` pair: with thousands of connections, tens of thousands
+/// of known nodes and cached organization/team entries, scanning every node per
+/// connection and locking stores per pair made a single pass take tens of
+/// seconds (CUA-2323, #6041).
+struct MapInputs<'a> {
+    /// When device enrollment is active: `(enrolled_device_ids, in_grace)`.
+    /// `None` when enrollment is off (every account client device is ok).
+    enrollment: Option<(HashSet<String>, bool)>,
+    /// Per account machine id: its directory record (present records only).
+    records: HashMap<String, crate::directory::MachineRecord>,
+    use_org: bool,
+    team_only_sharing: bool,
+    org: crate::org_access::OrgSnapshot,
+    teams: crate::teams::TeamsSnapshot,
+    clients_by_account: HashMap<&'a str, Vec<PublicKey>>,
+    clients_by_user: HashMap<&'a str, Vec<PublicKey>>,
+    clients_by_email_lower: HashMap<String, Vec<PublicKey>>,
+    machines_by_id: HashMap<&'a str, Vec<PublicKey>>,
+    machines_by_owner: HashMap<&'a str, Vec<PublicKey>>,
+    /// Lowercased `allow` and `viewers` entries of sharing account machines.
+    machines_by_share_key: HashMap<String, Vec<PublicKey>>,
+    /// Account host machines (`host.is_none()`), keyed by `registrant`.
+    gang_machines_by_registrant: HashMap<&'a str, Vec<PublicKey>>,
+    pairs_by_machine: HashMap<&'a str, Vec<PublicKey>>,
+    pairs_by_client: HashMap<PublicKey, Vec<&'a str>>,
 }
 
-impl MapInputs {
-    fn gather(relay: &Relay, nodes: &HashMap<PublicKey, Node>) -> Self {
-        let mut device_ok = HashMap::new();
-        let mut records = HashMap::new();
+impl<'a> MapInputs<'a> {
+    fn gather(
+        relay: &Relay,
+        nodes: &'a HashMap<PublicKey, Node>,
+        pairs: &'a BTreeSet<(String, PublicKey)>,
+    ) -> Self {
+        let now = crate::assertion::now_secs();
+        let enrollment = (relay.config.device_enrollment && relay.config.oidc.is_some())
+            .then(|| relay.devices.enrolled_snapshot(now));
+
+        let mut machine_ids = Vec::new();
+        let mut clients_by_account: HashMap<&'a str, Vec<PublicKey>> = HashMap::new();
+        let mut clients_by_user: HashMap<&'a str, Vec<PublicKey>> = HashMap::new();
+        let mut clients_by_email_lower: HashMap<String, Vec<PublicKey>> = HashMap::new();
+        let mut machines_by_id: HashMap<&'a str, Vec<PublicKey>> = HashMap::new();
+
         for n in nodes.values() {
-            match &n.owner {
-                Owner::Account { .. } => {
-                    device_ok.insert(n.node_key, client_device_ok(relay, n));
+            match (&n.owner, n.kind) {
+                (Owner::Machine { id, registrant }, NodeKind::Machine) => {
+                    machines_by_id
+                        .entry(id.as_str())
+                        .or_default()
+                        .push(n.node_key);
+                    if registrant.starts_with("account:") {
+                        machine_ids.push(id.as_str());
+                    }
                 }
-                Owner::Machine { id, registrant } if registrant.starts_with("account:") => {
-                    records
-                        .entry(id.clone())
-                        .or_insert_with(|| relay.directory.get(id));
+                (
+                    Owner::Account {
+                        user,
+                        account,
+                        email,
+                        ..
+                    },
+                    NodeKind::Client,
+                ) => {
+                    clients_by_account
+                        .entry(account.as_str())
+                        .or_default()
+                        .push(n.node_key);
+                    clients_by_user
+                        .entry(user.as_str())
+                        .or_default()
+                        .push(n.node_key);
+                    if let Some(e) = email.as_deref().filter(|e| !e.is_empty()) {
+                        clients_by_email_lower
+                            .entry(e.to_ascii_lowercase())
+                            .or_default()
+                            .push(n.node_key);
+                    }
                 }
                 _ => {}
             }
         }
-        Self { device_ok, records }
+
+        let records = if machine_ids.is_empty() {
+            HashMap::new()
+        } else {
+            relay.directory.get_many(machine_ids)
+        };
+
+        let mut machines_by_owner: HashMap<&'a str, Vec<PublicKey>> = HashMap::new();
+        let mut machines_by_share_key: HashMap<String, Vec<PublicKey>> = HashMap::new();
+        let mut gang_machines_by_registrant: HashMap<&'a str, Vec<PublicKey>> = HashMap::new();
+        for n in nodes.values() {
+            let (Owner::Machine { id, registrant }, NodeKind::Machine) = (&n.owner, n.kind) else {
+                continue;
+            };
+            if !registrant.starts_with("account:") {
+                continue;
+            }
+            let Some(r) = records.get(id.as_str()) else {
+                continue;
+            };
+            if r.host.is_none() {
+                gang_machines_by_registrant
+                    .entry(registrant.as_str())
+                    .or_default()
+                    .push(n.node_key);
+            }
+            if r.sharing {
+                if let Some(owner) = registrant.strip_prefix("account:") {
+                    if owner == r.owner.id {
+                        machines_by_owner.entry(owner).or_default().push(n.node_key);
+                    } else {
+                        machines_by_share_key
+                            .entry(r.owner.id.to_ascii_lowercase())
+                            .or_default()
+                            .push(n.node_key);
+                    }
+                }
+                for entry in r.allow.iter().chain(&r.viewers) {
+                    machines_by_share_key
+                        .entry(entry.to_ascii_lowercase())
+                        .or_default()
+                        .push(n.node_key);
+                }
+            }
+        }
+
+        let mut pairs_by_machine: HashMap<&'a str, Vec<PublicKey>> = HashMap::new();
+        let mut pairs_by_client: HashMap<PublicKey, Vec<&'a str>> = HashMap::new();
+        for (machine_id, client_key) in pairs {
+            pairs_by_machine
+                .entry(machine_id.as_str())
+                .or_default()
+                .push(*client_key);
+            pairs_by_client
+                .entry(*client_key)
+                .or_default()
+                .push(machine_id.as_str());
+        }
+
+        let use_org = relay.org.source() == crate::org_access::TeamsSource::Org;
+        let team_only_sharing = relay.org.team_only_sharing();
+        let org = if use_org || team_only_sharing {
+            relay.org.mesh_snapshot(
+                use_org,
+                team_only_sharing,
+                |machine| records.contains_key(machine),
+                |user| clients_by_user.contains_key(user),
+            )
+        } else {
+            crate::org_access::OrgSnapshot::default()
+        };
+        let teams = if use_org {
+            crate::teams::TeamsSnapshot::default()
+        } else {
+            relay.teams.mesh_snapshot()
+        };
+
+        Self {
+            enrollment,
+            records,
+            use_org,
+            team_only_sharing,
+            org,
+            teams,
+            clients_by_account,
+            clients_by_user,
+            clients_by_email_lower,
+            machines_by_id,
+            machines_by_owner,
+            machines_by_share_key,
+            gang_machines_by_registrant,
+            pairs_by_machine,
+            pairs_by_client,
+        }
     }
 
     fn device_ok(&self, node: &Node) -> bool {
-        self.device_ok.get(&node.node_key).copied().unwrap_or(true)
+        let Owner::Account { device, .. } = &node.owner else {
+            return true;
+        };
+        let Some((enrolled, in_grace)) = &self.enrollment else {
+            return true;
+        };
+        match device {
+            Some(d) => enrolled.contains(d),
+            None => *in_grace,
+        }
     }
 
     fn record(&self, id: &str) -> Option<&crate::directory::MachineRecord> {
-        self.records.get(id).and_then(Option::as_ref)
+        self.records.get(id)
+    }
+
+    /// `who`'s role on `record` for the mesh, matching
+    /// [`Relay::machine_role`] and team/org device approval rules using only
+    /// the snapshotted tables (no locks).
+    fn mesh_role(
+        &self,
+        record: &crate::directory::MachineRecord,
+        who: &Identity,
+        device: Option<&str>,
+    ) -> Option<crate::directory::Role> {
+        if let Some(role) = record.role_of(who) {
+            let outside = role != crate::directory::Role::Owner
+                && self.team_only_sharing
+                && self
+                    .org
+                    .share_allowed(&record.owner.id, &crate::team_sharing::who_keys(who))
+                    == Some(false);
+            if !outside {
+                return Some(role);
+            }
+        }
+        if self.use_org {
+            let orgs = self.org.org_roles(&who.user, &record.owner.id, &record.id);
+            if orgs.is_empty() {
+                return None;
+            }
+            let role = if orgs.iter().all(|(_, viewer)| *viewer) {
+                crate::directory::Role::Viewer
+            } else {
+                crate::directory::Role::Shared
+            };
+            if self.enrollment.is_none()
+                || device.is_some_and(|d| self.org.device_approved(&who.user, &orgs, d))
+            {
+                Some(role)
+            } else {
+                None
+            }
+        } else {
+            let teams = self
+                .teams
+                .teams_for(&record.id, &record.owner.id, &who.account);
+            if teams.is_empty() {
+                return None;
+            }
+            if self.enrollment.is_none()
+                || device.is_some_and(|d| self.teams.device_approved_any(&teams, &who.account, d))
+            {
+                Some(crate::directory::Role::Shared)
+            } else {
+                None
+            }
+        }
     }
 }
 
 /// The peers `node` may talk to.
 fn peers_for(
-    relay: &Relay,
-    inputs: &MapInputs,
+    inputs: &MapInputs<'_>,
     node: &Node,
     nodes: &HashMap<PublicKey, Node>,
     online: &HashSet<PublicKey>,
@@ -799,68 +1085,121 @@ fn peers_for(
                 .starts_with("account:")
                 .then(|| inputs.record(id))
                 .flatten();
-            for c in nodes.values().filter(|c| c.kind == NodeKind::Client) {
-                let device = match &c.owner {
-                    Owner::Account { device, .. } => device.as_deref(),
-                    _ => None,
-                };
-                // Only a shared machine grants anything: the identity is
-                // built only then (this loop runs for every known client).
-                let grant = match record
-                    .filter(|r| r.sharing && inputs.device_ok(c))
-                    .zip(c.identity())
-                {
-                    Some((r, who)) => mesh_role(relay, r, &who, device).map(|role| Grant {
-                        user: who.user.clone(),
-                        account: who.account.clone(),
-                        email: who.email.clone(),
-                        name: who.name.clone(),
-                        role: role.as_str().to_owned(),
-                        device: device.map(str::to_owned),
-                    }),
-                    None => None,
-                };
-                if grant.is_some() {
-                    out.push(c.info(online.contains(&c.node_key), grant));
-                } else if record.is_none() && pairs.contains(&(id.clone(), c.node_key)) {
-                    out.push(c.info(online.contains(&c.node_key), None));
+            let mut candidates: Vec<PublicKey> = Vec::new();
+            if let Some(r) = record {
+                if r.sharing {
+                    if let Some(keys) = inputs.clients_by_account.get(r.owner.id.as_str()) {
+                        candidates.extend_from_slice(keys);
+                    }
+                    for entry in r.allow.iter().chain(&r.viewers) {
+                        if let Some(keys) = inputs.clients_by_account.get(entry.as_str()) {
+                            candidates.extend_from_slice(keys);
+                        }
+                        if let Some(keys) = inputs.clients_by_user.get(entry.as_str()) {
+                            candidates.extend_from_slice(keys);
+                        }
+                        if !entry.is_empty() {
+                            if let Some(keys) = inputs
+                                .clients_by_email_lower
+                                .get(&entry.to_ascii_lowercase())
+                            {
+                                candidates.extend_from_slice(keys);
+                            }
+                        }
+                    }
+                    if inputs.use_org {
+                        for sub in inputs.org.subs_for_machine(&r.id) {
+                            if let Some(keys) = inputs.clients_by_user.get(sub) {
+                                candidates.extend_from_slice(keys);
+                            }
+                        }
+                    } else {
+                        for account in inputs.teams.accounts_for_machine(&r.id, &r.owner.id) {
+                            if let Some(keys) = inputs.clients_by_account.get(account) {
+                                candidates.extend_from_slice(keys);
+                            }
+                        }
+                    }
+                    candidates.sort_unstable();
+                    candidates.dedup();
+                    for key in candidates {
+                        let Some(c) = nodes.get(&key) else {
+                            continue;
+                        };
+                        if c.kind != NodeKind::Client || !inputs.device_ok(c) {
+                            continue;
+                        }
+                        let Some(who) = c.identity() else {
+                            continue;
+                        };
+                        let device = match &c.owner {
+                            Owner::Account { device, .. } => device.as_deref(),
+                            _ => None,
+                        };
+                        if let Some(role) = inputs.mesh_role(r, &who, device) {
+                            out.push(c.info(
+                                online.contains(&c.node_key),
+                                Some(Grant {
+                                    user: who.user,
+                                    account: who.account,
+                                    email: who.email,
+                                    name: who.name,
+                                    role: role.as_str().to_owned(),
+                                    device: device.map(str::to_owned),
+                                }),
+                            ));
+                        }
+                    }
+                }
+            } else if let Some(keys) = inputs.pairs_by_machine.get(id.as_str()) {
+                for key in keys {
+                    if let Some(c) = nodes.get(key) {
+                        if c.kind == NodeKind::Client {
+                            out.push(c.info(online.contains(&c.node_key), None));
+                        }
+                    }
                 }
             }
             // The account's other machines (CUA-1783): its own hosts reach
             // each other (a gang's rank traffic), never another account's,
             // never a static machine, and never a Space a host provides.
             if let Some(r) = record.filter(|r| r.host.is_none()) {
-                for m in nodes
-                    .values()
-                    .filter(|m| m.kind == NodeKind::Machine && m.node_key != node.node_key)
-                {
-                    let Owner::Machine {
-                        id: other,
-                        registrant: theirs,
-                    } = &m.owner
-                    else {
-                        continue;
-                    };
-                    if theirs != registrant || other == id {
-                        continue;
+                if let Some(peers) = inputs.gang_machines_by_registrant.get(registrant.as_str()) {
+                    for key in peers {
+                        if *key == node.node_key {
+                            continue;
+                        }
+                        let Some(m) = nodes.get(key) else {
+                            continue;
+                        };
+                        let Owner::Machine {
+                            id: other,
+                            registrant: theirs,
+                        } = &m.owner
+                        else {
+                            continue;
+                        };
+                        if theirs != registrant || other == id {
+                            continue;
+                        }
+                        let Some(o) = inputs.record(other) else {
+                            continue;
+                        };
+                        if o.owner.id != r.owner.id || o.host.is_some() {
+                            continue;
+                        }
+                        out.push(m.info(
+                            online.contains(&m.node_key),
+                            Some(Grant {
+                                user: r.owner.id.clone(),
+                                account: r.owner.id.clone(),
+                                email: r.owner.email.clone(),
+                                name: Some(o.name.clone()),
+                                role: proto::ROLE_MACHINE.to_owned(),
+                                device: None,
+                            }),
+                        ));
                     }
-                    let Some(o) = inputs.record(other) else {
-                        continue;
-                    };
-                    if o.owner.id != r.owner.id || o.host.is_some() {
-                        continue;
-                    }
-                    out.push(m.info(
-                        online.contains(&m.node_key),
-                        Some(Grant {
-                            user: r.owner.id.clone(),
-                            account: r.owner.id.clone(),
-                            email: r.owner.email.clone(),
-                            name: Some(o.name.clone()),
-                            role: proto::ROLE_MACHINE.to_owned(),
-                            device: None,
-                        }),
-                    ));
                 }
             }
         }
@@ -871,7 +1210,65 @@ fn peers_for(
                 Owner::Account { device, .. } => device.as_deref(),
                 _ => None,
             };
-            for m in nodes.values().filter(|m| m.kind == NodeKind::Machine) {
+            let mut candidates: Vec<PublicKey> = Vec::new();
+            if let Some(machine_ids) = inputs.pairs_by_client.get(&node.node_key) {
+                for machine_id in machine_ids {
+                    if let Some(keys) = inputs.machines_by_id.get(*machine_id) {
+                        candidates.extend_from_slice(keys);
+                    }
+                }
+            }
+            if device_ok {
+                if let Some(who) = &who {
+                    if let Some(keys) = inputs.machines_by_owner.get(who.account.as_str()) {
+                        candidates.extend_from_slice(keys);
+                    }
+                    if let Some(keys) = inputs
+                        .machines_by_share_key
+                        .get(&who.account.to_ascii_lowercase())
+                    {
+                        candidates.extend_from_slice(keys);
+                    }
+                    if who.user != who.account {
+                        if let Some(keys) = inputs
+                            .machines_by_share_key
+                            .get(&who.user.to_ascii_lowercase())
+                        {
+                            candidates.extend_from_slice(keys);
+                        }
+                    }
+                    if let Some(email) = who.email.as_deref().filter(|e| !e.is_empty()) {
+                        if let Some(keys) = inputs
+                            .machines_by_share_key
+                            .get(&email.to_ascii_lowercase())
+                        {
+                            candidates.extend_from_slice(keys);
+                        }
+                    }
+                    if inputs.use_org {
+                        for mid in inputs.org.machines_for_sub(&who.user) {
+                            if let Some(keys) = inputs.machines_by_id.get(mid) {
+                                candidates.extend_from_slice(keys);
+                            }
+                        }
+                    } else {
+                        for mid in inputs.teams.machines_for_account(&who.account) {
+                            if let Some(keys) = inputs.machines_by_id.get(mid) {
+                                candidates.extend_from_slice(keys);
+                            }
+                        }
+                    }
+                }
+            }
+            candidates.sort_unstable();
+            candidates.dedup();
+            for key in candidates {
+                let Some(m) = nodes.get(&key) else {
+                    continue;
+                };
+                if m.kind != NodeKind::Machine {
+                    continue;
+                }
                 let Owner::Machine { id, registrant } = &m.owner else {
                     continue;
                 };
@@ -879,7 +1276,7 @@ fn peers_for(
                     device_ok
                         && who.as_ref().is_some_and(|who| {
                             inputs.record(id).is_some_and(|r| {
-                                r.sharing && mesh_role(relay, r, who, device).is_some()
+                                r.sharing && inputs.mesh_role(r, who, device).is_some()
                             })
                         })
                 } else {
@@ -896,49 +1293,6 @@ fn peers_for(
     out
 }
 
-/// `who`'s role on `record` for the mesh, by the HTTPS path's rules: its
-/// own role (owner, share lists) or, through a team the machine is shared
-/// with, only from a device a team admin approved (when devices are
-/// enrolled at all).
-fn mesh_role(
-    relay: &Relay,
-    record: &crate::directory::MachineRecord,
-    who: &Identity,
-    device: Option<&str>,
-) -> Option<crate::directory::Role> {
-    let (role, teams) = relay.machine_role(record, who)?;
-    if teams.is_empty() || !relay.config.device_enrollment || relay.config.oidc.is_none() {
-        return Some(role);
-    }
-    device
-        .is_some_and(|d| {
-            if relay.org.source() == crate::org_access::TeamsSource::Org {
-                relay.org.cached_device_approved(&who.user, &teams, d)
-            } else {
-                relay.teams.device_approved_any(&teams, &who.account, d)
-            }
-        })
-        .then_some(role)
-}
-
-/// An account client's device is still good (enrolled, not revoked, or
-/// enrollment is off / in grace).
-fn client_device_ok(relay: &Relay, node: &Node) -> bool {
-    let Owner::Account { device, .. } = &node.owner else {
-        return true;
-    };
-    if !relay.config.device_enrollment || relay.config.oidc.is_none() {
-        return true;
-    }
-    match device {
-        Some(d) => relay
-            .devices
-            .get(d)
-            .is_some_and(|r| r.state(crate::assertion::now_secs()) == DeviceState::Enrolled),
-        None => relay.devices.in_grace(crate::assertion::now_secs()),
-    }
-}
-
 /// One connection's new network map, computed off the locks.
 struct MapUpdate {
     key: PublicKey,
@@ -947,18 +1301,49 @@ struct MapUpdate {
     outcome: Result<(String, u64), (u16, &'static str)>,
 }
 
+/// Queues `json` on `conn` when `hash` differs from the last queued map,
+/// updating `netmap_hash` only if `try_send` accepted it and tracking
+/// `conn.netmap_deferred`. Returns `true` when the map was deferred because
+/// `conn.tx` was full.
+fn deliver_netmap(conn: &mut Conn, json: String, hash: u64) -> bool {
+    if conn.netmap_hash == Some(hash) {
+        conn.netmap_deferred = false;
+        return false;
+    }
+    match conn.tx.try_send(Message::Text(json.into())) {
+        Ok(()) => {
+            conn.netmap_hash = Some(hash);
+            conn.netmap_deferred = false;
+            false
+        }
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            conn.netmap_deferred = true;
+            true
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            conn.netmap_deferred = false;
+            false
+        }
+    }
+}
+
 /// Recomputes every connection's network map and sends the ones that
 /// changed.
 ///
-/// Blocking: it reads the device and directory stores (which may wait on a
-/// write to disk) and costs O(connections x nodes), so the coordinator runs
-/// it on the blocking pool. The connection table is locked only to take a
+/// Blocking: it snapshots the relay's stores and runs indexed peer resolution
+/// on the blocking pool. The connection table is locked only to take a
 /// snapshot and to apply the result, never while maps are computed: every
 /// relayed packet looks its destination up in that table (CUA-2323).
 fn recompute(relay: &Relay) {
+    recompute_at(relay, Instant::now());
+}
+
+fn recompute_at(relay: &Relay, session_now: Instant) {
+    let started = Instant::now();
     let mesh = &relay.mesh;
-    let nodes = mesh.nodes.lock().expect("nodes").clone();
-    let pairs = mesh.pairs.lock().expect("pairs").clone();
+    // Snapshot `conns` before `nodes`: `session` always inserts into `nodes`
+    // before `conns`, so any connection seen here already has its node entry
+    // in the `nodes` snapshot, and an empty table skips cloning everything.
     let (online, conns): (HashSet<PublicKey>, Vec<_>) = {
         let conns = mesh.conns.lock().expect("conns");
         (
@@ -969,78 +1354,98 @@ fn recompute(relay: &Relay) {
                 .collect(),
         )
     };
-    let denied = {
-        let mut d = mesh.denied.lock().expect("denied");
-        let now = Instant::now();
-        d.retain(|_, until| *until > now);
-        d.clone()
-    };
-    let inputs = MapInputs::gather(relay, &nodes);
-    let mut updates = Vec::with_capacity(conns.len());
-    for (key, generation, since, allowed) in conns {
-        let Some(node) = nodes.get(&key) else {
-            continue;
+    let conn_count = conns.len();
+    let mut node_count = 0usize;
+    if !conns.is_empty() {
+        let nodes = mesh.nodes.lock().expect("nodes").clone();
+        node_count = nodes.len();
+        let pairs = mesh.pairs.lock().expect("pairs").clone();
+        let denied = {
+            let mut d = mesh.denied.lock().expect("denied");
+            let now = Instant::now();
+            d.retain(|_, until| *until > now);
+            d.clone()
         };
-        let mut update = |outcome| {
-            updates.push(MapUpdate {
-                key,
-                generation,
-                outcome,
-            })
-        };
-        if matches!(node.owner, Owner::Account { .. }) {
-            if !inputs.device_ok(node) {
-                update(Err((
-                    proto::CLOSE_DEVICE,
-                    "the device is no longer enrolled or was revoked",
-                )));
-                continue;
-            }
-            if since.elapsed() > MAX_ACCOUNT_SESSION {
-                update(Err((
-                    proto::CLOSE_SESSION_MAX,
-                    "the session reached its maximum age: reconnect with a fresh token",
-                )));
-                continue;
-            }
-        }
-        let mut peers = peers_for(relay, &inputs, node, &nodes, &online, &pairs);
-        // A peer whose new session an enforced plan refused is left out of
-        // the machine's map for a while: the machine drops it (no WireGuard
-        // session, no relayed packets) and the peer is told the plan's
-        // limit nowhere else, so the same rule holds for a modified client.
-        peers.retain(|p| !denied.contains_key(&(key, p.node_key)));
-        *allowed.write().expect("allowed") = peers.iter().map(|p| p.node_key).collect();
-        let json = serde_json::to_string(&ServerMsg::Netmap { peers }).expect("netmap json");
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        json.hash(&mut h);
-        let hash = h.finish();
-        update(Ok((json, hash)));
-    }
-    {
-        let mut conns = mesh.conns.lock().expect("conns");
-        for u in updates {
-            // A connection that was replaced meanwhile gets its own map on
-            // the next pass.
-            let Some(conn) = conns
-                .get_mut(&u.key)
-                .filter(|c| c.generation == u.generation)
-            else {
+        let inputs = MapInputs::gather(relay, &nodes, &pairs);
+        let mut updates = Vec::with_capacity(conn_count);
+        for (key, generation, since, allowed) in conns {
+            let Some(node) = nodes.get(&key) else {
                 continue;
             };
-            match u.outcome {
-                Ok((json, hash)) => {
-                    if hash != conn.netmap_hash {
-                        conn.netmap_hash = hash;
-                        let _ = conn.tx.try_send(Message::Text(json.into()));
-                    }
+            let mut update = |outcome| {
+                updates.push(MapUpdate {
+                    key,
+                    generation,
+                    outcome,
+                })
+            };
+            if matches!(node.owner, Owner::Account { .. }) {
+                if !inputs.device_ok(node) {
+                    allowed.write().expect("allowed").clear();
+                    update(Err((
+                        proto::CLOSE_DEVICE,
+                        "the device is no longer enrolled or was revoked",
+                    )));
+                    continue;
                 }
-                Err((code, reason)) => {
-                    if let Some(conn) = conns.remove(&u.key) {
-                        let _ = conn.tx.try_send(close(code, reason));
+                if session_now.saturating_duration_since(since) > MAX_ACCOUNT_SESSION {
+                    allowed.write().expect("allowed").clear();
+                    update(Err((
+                        proto::CLOSE_SESSION_MAX,
+                        "the session reached its maximum age: reconnect with a fresh token",
+                    )));
+                    continue;
+                }
+            }
+            let mut peers = peers_for(&inputs, node, &nodes, &online, &pairs);
+            // A peer whose new session an enforced plan refused is left out of
+            // the machine's map for a while: the machine drops it (no WireGuard
+            // session, no relayed packets) and the peer is told the plan's
+            // limit nowhere else, so the same rule holds for a modified client.
+            peers.retain(|p| !denied.contains_key(&(key, p.node_key)));
+            *allowed.write().expect("allowed") = peers.iter().map(|p| p.node_key).collect();
+            let json = serde_json::to_string(&ServerMsg::Netmap { peers }).expect("netmap json");
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            json.hash(&mut h);
+            let hash = h.finish();
+            update(Ok((json, hash)));
+        }
+        let mut deferred = 0u64;
+        let mut newly_deferred = false;
+        {
+            let mut conns = mesh.conns.lock().expect("conns");
+            for u in updates {
+                // A connection that was replaced meanwhile gets its own map on
+                // the next pass.
+                let Some(conn) = conns
+                    .get_mut(&u.key)
+                    .filter(|c| c.generation == u.generation)
+                else {
+                    continue;
+                };
+                match u.outcome {
+                    Ok((json, hash)) => {
+                        let was_deferred = conn.netmap_deferred;
+                        if deliver_netmap(conn, json, hash) {
+                            deferred += 1;
+                            if !was_deferred {
+                                newly_deferred = true;
+                            }
+                        }
+                    }
+                    Err((code, reason)) => {
+                        if let Some(conn) = conns.remove(&u.key) {
+                            let _ = conn.tx.try_send(close(code, reason));
+                        }
                     }
                 }
             }
+        }
+        if deferred > 0 {
+            mesh.netmap_deferred.fetch_add(deferred, Ordering::Relaxed);
+        }
+        if newly_deferred {
+            mesh.changed();
         }
     }
     let now = Instant::now();
@@ -1052,6 +1457,19 @@ fn recompute(relay: &Relay) {
         .lock()
         .expect("pair seen")
         .retain(|_, t| now.saturating_duration_since(*t) < PAIR_FORGET);
+    let elapsed = started.elapsed();
+    mesh.recompute_last_us.store(
+        elapsed.as_micros().min(u64::MAX as u128) as u64,
+        Ordering::Relaxed,
+    );
+    if elapsed >= SLOW_RECOMPUTE {
+        tracing::warn!(
+            elapsed_ms = elapsed.as_millis() as u64,
+            conns = conn_count,
+            nodes = node_count,
+            "mesh map recomputation slow"
+        );
+    }
 }
 
 fn pair(a: PublicKey, b: PublicKey) -> (PublicKey, PublicKey) {
@@ -1414,7 +1832,8 @@ async fn session(relay: Relay, owner: Owner, agent: String, socket: WebSocket) {
             .await;
         return;
     }
-    let (conflict, fresh) = {
+    let trimmed_name: String = name.chars().take(64).collect();
+    let (conflict, fresh, now_stored, generation) = {
         let mut nodes = mesh.nodes.lock().expect("nodes");
         // A key belongs to one owner (a device or a machine) for life.
         let conflict =
@@ -1428,24 +1847,44 @@ async fn session(relay: Relay, owner: Owner, agent: String, socket: WebSocket) {
                     (Owner::Static, Owner::Static) => true,
                     _ => false,
                 });
-        // Whether what the registry keeps of this node changes (not only
-        // when it was last seen or where it is).
-        let mut fresh = nodes.get(&node_key).is_none_or(|old| {
-            old.disco_key != disco_key
-                || old.quic_pin != quic_pin
-                || old.kind != kind
-                || old.owner != owner
-                || old.name != name.chars().take(64).collect::<String>()
-                || old.version != version
-                || old.ephemeral != ephemeral
-        });
+        let old = nodes.get(&node_key);
+        let check_paired = owner == Owner::Static || old.is_some_and(|o| o.owner == Owner::Static);
+        let is_paired = check_paired
+            && mesh
+                .pairs
+                .lock()
+                .expect("pairs")
+                .iter()
+                .any(|(_, c)| *c == node_key);
+        let was_stored = old.is_some_and(|o| is_stored(o.ephemeral, &o.owner, is_paired));
+        let now_stored = is_stored(ephemeral, &owner, is_paired);
+        // Only rewrite the registry when `encode()`'s output actually changes:
+        // ephemeral clients and unpaired static clients are never written.
+        let mut fresh = was_stored != now_stored
+            || (now_stored
+                && old.is_some_and(|o| {
+                    o.disco_key != disco_key
+                        || o.quic_pin != quic_pin
+                        || o.kind != kind
+                        || o.owner != owner
+                        || o.name != trimmed_name
+                        || o.version != version
+                }));
+        let mut generation = 0u64;
         if !conflict {
             if let Owner::Machine { id, .. } = &owner {
                 // One node per machine: a new key replaces the old one.
-                let before = nodes.len();
-                nodes.retain(|k, n| *k == node_key || n.machine_id() != Some(id.as_str()));
-                fresh |= nodes.len() != before;
+                let mut evicted_stored = false;
+                nodes.retain(|k, n| {
+                    let keep = *k == node_key || n.machine_id() != Some(id.as_str());
+                    if !keep && !n.ephemeral {
+                        evicted_stored = true;
+                    }
+                    keep
+                });
+                fresh |= evicted_stored;
             }
+            generation = mesh.generation.fetch_add(1, Ordering::SeqCst) + 1;
             nodes.insert(
                 node_key,
                 Node {
@@ -1454,15 +1893,16 @@ async fn session(relay: Relay, owner: Owner, agent: String, socket: WebSocket) {
                     quic_pin,
                     kind,
                     owner: owner.clone(),
-                    name: name.chars().take(64).collect(),
+                    name: trimmed_name,
                     endpoints: endpoints.into_iter().take(32).collect(),
                     version,
                     last_seen: crate::assertion::now_secs(),
                     ephemeral,
+                    generation,
                 },
             );
         }
-        (conflict, fresh)
+        (conflict, fresh, now_stored, generation)
     };
     if conflict {
         let _ = sink
@@ -1478,7 +1918,7 @@ async fn session(relay: Relay, owner: Owner, agent: String, socket: WebSocket) {
         if !mesh.persist().await {
             tracing::warn!(node = %node_key, "mesh node welcomed before it could be saved");
         }
-    } else {
+    } else if now_stored {
         mesh.touched();
     }
     let mode = match &owner {
@@ -1505,6 +1945,9 @@ async fn session(relay: Relay, owner: Owner, agent: String, socket: WebSocket) {
         .await
         .is_err()
     {
+        if mesh.release_node(&node_key, &owner, ephemeral, generation) {
+            mesh.touched();
+        }
         return;
     }
     if let Owner::Account {
@@ -1528,20 +1971,41 @@ async fn session(relay: Relay, owner: Owner, agent: String, socket: WebSocket) {
                 "the relay is restarting: reconnect",
             ))
             .await;
+        if mesh.release_node(&node_key, &owner, ephemeral, generation) {
+            mesh.touched();
+        }
         return;
     }
-    let generation = mesh.generation.fetch_add(1, Ordering::SeqCst);
     let allowed: Arc<RwLock<HashSet<PublicKey>>> = Arc::default();
-    if let Some(old) = mesh.conns.lock().expect("conns").insert(
-        node_key,
-        Conn {
-            tx: tx.clone(),
-            generation,
-            since: Instant::now(),
-            allowed: allowed.clone(),
-            netmap_hash: 0,
-        },
-    ) {
+    let inserted = {
+        let nodes = mesh.nodes.lock().expect("nodes");
+        match nodes.get(&node_key) {
+            Some(n) if n.generation == generation => Ok(mesh.conns.lock().expect("conns").insert(
+                node_key,
+                Conn {
+                    tx: tx.clone(),
+                    generation,
+                    since: Instant::now(),
+                    allowed: allowed.clone(),
+                    netmap_hash: None,
+                    netmap_deferred: false,
+                },
+            )),
+            Some(_) => Err((
+                proto::CLOSE_REPLACED,
+                "replaced: another connection with the same node key took over",
+            )),
+            None => Err((proto::CLOSE_ERASED, "the account was erased")),
+        }
+    };
+    let old = match inserted {
+        Ok(old) => old,
+        Err((code, reason)) => {
+            let _ = sink.send(close(code, reason)).await;
+            return;
+        }
+    };
+    if let Some(old) = old {
         // The same node reconnected: the newer connection wins. A live old
         // connection means a second process holds this node key; it is told
         // so, and a node that keeps hearing it stops reconnecting.
@@ -1621,37 +2085,11 @@ async fn session(relay: Relay, owner: Owner, agent: String, socket: WebSocket) {
     }
     drop(usage);
     writer.abort();
-    {
-        let mut conns = mesh.conns.lock().expect("conns");
-        if conns
-            .get(&node_key)
-            .is_some_and(|c| c.generation == generation)
-        {
-            conns.remove(&node_key);
-        }
-    }
-    {
-        // The same key may have reconnected meanwhile: then keep it.
-        let live = mesh.conns.lock().expect("conns").contains_key(&node_key);
-        let paired = mesh
-            .pairs
-            .lock()
-            .expect("pairs")
-            .iter()
-            .any(|(_, c)| *c == node_key);
-        let mut nodes = mesh.nodes.lock().expect("nodes");
-        // A short-lived node, and an anonymous static-relay client no
-        // machine accepted, are forgotten when they leave.
-        let forget = ephemeral || (owner == Owner::Static && !paired);
-        if forget && !live {
-            nodes.remove(&node_key);
-        } else if let Some(n) = nodes.get_mut(&node_key) {
-            n.last_seen = crate::assertion::now_secs();
-        }
-    }
     // What a departure changes on disk is `last_seen` at most: forgotten
     // nodes (ephemeral, unpaired static) are never written.
-    mesh.touched();
+    if mesh.release_node(&node_key, &owner, ephemeral, generation) {
+        mesh.touched();
+    }
     mesh.changed();
     tracing::info!(node = %node_key.short(), "mesh node disconnected");
 }
@@ -1726,12 +2164,29 @@ fn control(
     match msg {
         ClientMsg::Ping => send(tx, &ServerMsg::Pong),
         ClientMsg::Endpoints { endpoints } => {
-            if let Some(n) = mesh.nodes.lock().expect("nodes").get_mut(me) {
-                n.endpoints = endpoints.into_iter().take(32).collect();
-                n.last_seen = crate::assertion::now_secs();
+            let stored = {
+                let mut nodes = mesh.nodes.lock().expect("nodes");
+                if let Some(n) = nodes.get_mut(me) {
+                    n.endpoints = endpoints.into_iter().take(32).collect();
+                    n.last_seen = crate::assertion::now_secs();
+                    let paired = !n.ephemeral
+                        && n.owner == Owner::Static
+                        && mesh
+                            .pairs
+                            .lock()
+                            .expect("pairs")
+                            .iter()
+                            .any(|(_, c)| c == me);
+                    is_stored(n.ephemeral, &n.owner, paired)
+                } else {
+                    false
+                }
+            };
+            // Endpoints are never written: only `last_seen` changes on disk,
+            // and only for nodes `encode()` persists.
+            if stored {
+                mesh.touched();
             }
-            // Endpoints are never written: only `last_seen` changed on disk.
-            mesh.touched();
             mesh.changed();
         }
         ClientMsg::Pair {
@@ -2064,6 +2519,7 @@ mod tests {
                 version: 1,
                 last_seen: crate::assertion::now_secs(),
                 ephemeral: false,
+                generation: 0,
             },
         );
         mesh.save_now().unwrap();
@@ -2101,6 +2557,7 @@ mod tests {
                     version: 1,
                     last_seen: now - age_days * day,
                     ephemeral: false,
+                    generation: 0,
                 },
             );
         }
@@ -2113,7 +2570,8 @@ mod tests {
                 generation: 1,
                 since: Instant::now(),
                 allowed: Arc::default(),
-                netmap_hash: 0,
+                netmap_hash: None,
+                netmap_deferred: false,
             },
         );
         assert_eq!(mesh.forget_stale_endpoints(0), 0);
@@ -2175,6 +2633,7 @@ mod tests {
                 version: 1,
                 last_seen: crate::assertion::now_secs(),
                 ephemeral: false,
+                generation: 0,
             },
         );
         let (tx, mut rx) = mpsc::channel(8);
@@ -2185,7 +2644,8 @@ mod tests {
                 generation: 1,
                 since: Instant::now(),
                 allowed: Arc::default(),
-                netmap_hash: 0,
+                netmap_hash: None,
+                netmap_deferred: false,
             },
         );
         let held = relay.directory.hold_lock();
@@ -2204,10 +2664,9 @@ mod tests {
         worker.join().unwrap();
         // And the map still goes out once the store answers.
         assert!(matches!(rx.try_recv(), Ok(Message::Text(_))));
-        assert_ne!(mesh.conns.lock().unwrap()[&key].netmap_hash, 0);
+        assert!(mesh.conns.lock().unwrap()[&key].netmap_hash.is_some());
     }
 
-    #[cfg(feature = "hosted")]
     fn node(kind: NodeKind, owner: Owner) -> Node {
         Node {
             node_key: SecretKey::generate().public(),
@@ -2220,6 +2679,7 @@ mod tests {
             version: 1,
             last_seen: crate::assertion::now_secs(),
             ephemeral: false,
+            generation: 0,
         }
     }
 
@@ -2269,7 +2729,8 @@ mod tests {
                     generation: 1,
                     since: Instant::now(),
                     allowed: allowed.clone(),
-                    netmap_hash: 0,
+                    netmap_hash: None,
+                    netmap_deferred: false,
                 },
             );
             mesh.nodes.lock().unwrap().insert(m.node_key, m.clone());
@@ -2316,5 +2777,1287 @@ mod tests {
         }
         recompute(&relay);
         assert!(machines[1].1.read().unwrap().contains(&ada.node_key));
+    }
+
+    fn machine_record(
+        id: &str,
+        owner: &str,
+        sharing: bool,
+        host: Option<&str>,
+        allow: &[&str],
+        viewers: &[&str],
+    ) -> crate::directory::MachineRecord {
+        crate::directory::MachineRecord {
+            id: id.into(),
+            name: format!("{id} name"),
+            owner: crate::directory::Owner {
+                id: owner.into(),
+                email: Some(format!("{owner}@example.test")),
+                name: None,
+            },
+            allow: allow.iter().map(|s| (*s).to_owned()).collect(),
+            viewers: viewers.iter().map(|s| (*s).to_owned()).collect(),
+            sharing,
+            stopped_by: None,
+            token_sha256: "tok".into(),
+            created_at: 1,
+            host: host.map(str::to_owned),
+            confirmed: true,
+            meta: std::collections::BTreeMap::new(),
+            hidden_for: Vec::new(),
+        }
+    }
+
+    fn device_record(
+        id: &str,
+        account: &str,
+        enrolled_until: Option<u64>,
+        revoked_at: Option<u64>,
+    ) -> crate::devices::DeviceRecord {
+        crate::devices::DeviceRecord {
+            id: id.into(),
+            account: account.into(),
+            user: account.into(),
+            name: id.into(),
+            public_key: "pk".into(),
+            created_at: 1,
+            enrolled_at: enrolled_until.map(|_| 1),
+            enrolled_until,
+            enrolled_by: None,
+            revoked_at,
+            superseded_by: None,
+            machine: None,
+            strong: true,
+            last_seen: None,
+            platform: "linux".into(),
+            phone: false,
+            capabilities: None,
+            code_sha256: None,
+            code_expires: None,
+        }
+    }
+
+    /// Reference implementation of peer resolution that walks every node and
+    /// queries `relay.machine_role` directly, matching the pre-index logic.
+    fn brute_force_peers(
+        relay: &Relay,
+        target: &Node,
+        nodes: &HashMap<PublicKey, Node>,
+        online: &HashSet<PublicKey>,
+        pairs: &BTreeSet<(String, PublicKey)>,
+    ) -> Vec<PeerInfo> {
+        let now = crate::assertion::now_secs();
+        let dev_ok = |n: &Node| -> bool {
+            let Owner::Account { device, .. } = &n.owner else {
+                return true;
+            };
+            if !relay.config.device_enrollment || relay.config.oidc.is_none() {
+                return true;
+            }
+            match device {
+                Some(d) => relay
+                    .devices
+                    .get(d)
+                    .is_some_and(|r| r.state(now) == crate::devices::DeviceState::Enrolled),
+                None => relay.devices.in_grace(now),
+            }
+        };
+        let role_of = |r: &crate::directory::MachineRecord,
+                       who: &Identity,
+                       device: Option<&str>| {
+            let (role, teams) = relay.machine_role(r, who)?;
+            if teams.is_empty() || !relay.config.device_enrollment || relay.config.oidc.is_none() {
+                return Some(role);
+            }
+            device
+                .is_some_and(|d| {
+                    if relay.org.source() == crate::org_access::TeamsSource::Org {
+                        relay.org.cached_device_approved(&who.user, &teams, d)
+                    } else {
+                        relay.teams.device_approved_any(&teams, &who.account, d)
+                    }
+                })
+                .then_some(role)
+        };
+        let mut out = Vec::new();
+        match (&target.owner, target.kind) {
+            (Owner::Machine { id, registrant }, NodeKind::Machine) => {
+                let record = registrant
+                    .starts_with("account:")
+                    .then(|| relay.directory.get(id))
+                    .flatten();
+                for c in nodes.values().filter(|c| c.kind == NodeKind::Client) {
+                    let device = match &c.owner {
+                        Owner::Account { device, .. } => device.as_deref(),
+                        _ => None,
+                    };
+                    let grant = match record
+                        .as_ref()
+                        .filter(|r| r.sharing && dev_ok(c))
+                        .zip(c.identity())
+                    {
+                        Some((r, who)) => role_of(r, &who, device).map(|role| Grant {
+                            user: who.user,
+                            account: who.account,
+                            email: who.email,
+                            name: who.name,
+                            role: role.as_str().to_owned(),
+                            device: device.map(str::to_owned),
+                        }),
+                        None => None,
+                    };
+                    if grant.is_some() {
+                        out.push(c.info(online.contains(&c.node_key), grant));
+                    } else if record.is_none() && pairs.contains(&(id.clone(), c.node_key)) {
+                        out.push(c.info(online.contains(&c.node_key), None));
+                    }
+                }
+                if let Some(r) = record.as_ref().filter(|r| r.host.is_none()) {
+                    for m in nodes
+                        .values()
+                        .filter(|m| m.kind == NodeKind::Machine && m.node_key != target.node_key)
+                    {
+                        let Owner::Machine {
+                            id: other,
+                            registrant: theirs,
+                        } = &m.owner
+                        else {
+                            continue;
+                        };
+                        if theirs != registrant || other == id {
+                            continue;
+                        }
+                        let Some(o) = relay.directory.get(other) else {
+                            continue;
+                        };
+                        if o.owner.id != r.owner.id || o.host.is_some() {
+                            continue;
+                        }
+                        out.push(m.info(
+                            online.contains(&m.node_key),
+                            Some(Grant {
+                                user: r.owner.id.clone(),
+                                account: r.owner.id.clone(),
+                                email: r.owner.email.clone(),
+                                name: Some(o.name.clone()),
+                                role: proto::ROLE_MACHINE.to_owned(),
+                                device: None,
+                            }),
+                        ));
+                    }
+                }
+            }
+            (_, NodeKind::Client) => {
+                let who = target.identity();
+                let ok = who.is_none() || dev_ok(target);
+                let device = match &target.owner {
+                    Owner::Account { device, .. } => device.as_deref(),
+                    _ => None,
+                };
+                for m in nodes.values().filter(|m| m.kind == NodeKind::Machine) {
+                    let Owner::Machine { id, registrant } = &m.owner else {
+                        continue;
+                    };
+                    let allowed = if registrant.starts_with("account:") {
+                        ok && who.as_ref().is_some_and(|who| {
+                            relay
+                                .directory
+                                .get(id)
+                                .is_some_and(|r| r.sharing && role_of(&r, who, device).is_some())
+                        })
+                    } else {
+                        pairs.contains(&(id.clone(), target.node_key))
+                    };
+                    if allowed {
+                        out.push(m.info(online.contains(&m.node_key), None));
+                    }
+                }
+            }
+            _ => {}
+        }
+        out.sort_by_key(|p| p.node_key);
+        out
+    }
+
+    fn populate_base_nodes(relay: &Relay) -> HashSet<PublicKey> {
+        let now = crate::assertion::now_secs();
+        let future = now + 3600;
+        relay
+            .devices
+            .insert_for_test(device_record("dev-ada", "ada", Some(future), None));
+        relay
+            .devices
+            .insert_for_test(device_record("dev-bob", "bob", Some(future), None));
+        relay
+            .devices
+            .insert_for_test(device_record("dev-carol", "carol", Some(future), None));
+        relay.devices.insert_for_test(device_record(
+            "dev-revoked",
+            "ada",
+            Some(future),
+            Some(now.saturating_sub(10)),
+        ));
+        relay.devices.insert_for_test(device_record(
+            "dev-expired",
+            "ada",
+            Some(now.saturating_sub(10)),
+            None,
+        ));
+
+        relay.directory.insert_for_test(machine_record(
+            "m-ada-host1",
+            "ada",
+            true,
+            None,
+            &["BobUser", "CAROL@EXAMPLE.TEST"],
+            &["carol-acct"],
+        ));
+        relay.directory.insert_for_test(machine_record(
+            "m-ada-host2",
+            "ada",
+            false,
+            None,
+            &["bob"],
+            &[],
+        ));
+        relay.directory.insert_for_test(machine_record(
+            "m-ada-space",
+            "ada",
+            true,
+            Some("m-ada-host1"),
+            &["bob@example.test"],
+            &[],
+        ));
+        relay
+            .directory
+            .insert_for_test(machine_record("m-moved", "ada", true, None, &[], &[]));
+        relay
+            .directory
+            .insert_for_test(machine_record("m-dave", "dave", true, None, &[], &[]));
+
+        let all = vec![
+            node(
+                NodeKind::Machine,
+                Owner::Machine {
+                    id: "m-ada-host1".into(),
+                    registrant: "account:ada".into(),
+                },
+            ),
+            node(
+                NodeKind::Machine,
+                Owner::Machine {
+                    id: "m-ada-host2".into(),
+                    registrant: "account:ada".into(),
+                },
+            ),
+            node(
+                NodeKind::Machine,
+                Owner::Machine {
+                    id: "m-ada-space".into(),
+                    registrant: "account:ada".into(),
+                },
+            ),
+            // Registrant differs from directory owner (owner transfer edge case).
+            node(
+                NodeKind::Machine,
+                Owner::Machine {
+                    id: "m-moved".into(),
+                    registrant: "account:prior".into(),
+                },
+            ),
+            node(
+                NodeKind::Machine,
+                Owner::Machine {
+                    id: "m-dave".into(),
+                    registrant: "account:dave".into(),
+                },
+            ),
+            node(
+                NodeKind::Machine,
+                Owner::Machine {
+                    id: "m-static".into(),
+                    registrant: "static:0".into(),
+                },
+            ),
+            node(
+                NodeKind::Client,
+                Owner::Account {
+                    user: "ada".into(),
+                    account: "ada".into(),
+                    email: Some("ada@example.test".into()),
+                    name: Some("Ada".into()),
+                    device: Some("dev-ada".into()),
+                },
+            ),
+            node(
+                NodeKind::Client,
+                Owner::Account {
+                    user: "BobUser".into(),
+                    account: "bob".into(),
+                    email: Some("BOB@example.test".into()),
+                    name: None,
+                    device: Some("dev-bob".into()),
+                },
+            ),
+            // Same lowercase user id but different case (must NOT match case-sensitive allow).
+            node(
+                NodeKind::Client,
+                Owner::Account {
+                    user: "bobuser".into(),
+                    account: "bob2".into(),
+                    email: Some(String::new()),
+                    name: None,
+                    device: Some("dev-bob".into()),
+                },
+            ),
+            // Overlap between `allow` (email) and `viewers` (account): viewers wins.
+            node(
+                NodeKind::Client,
+                Owner::Account {
+                    user: "carol".into(),
+                    account: "carol-acct".into(),
+                    email: Some("carol@example.test".into()),
+                    name: None,
+                    device: Some("dev-carol".into()),
+                },
+            ),
+            node(
+                NodeKind::Client,
+                Owner::Account {
+                    user: "ada".into(),
+                    account: "ada".into(),
+                    email: None,
+                    name: None,
+                    device: Some("dev-revoked".into()),
+                },
+            ),
+            node(
+                NodeKind::Client,
+                Owner::Account {
+                    user: "ada".into(),
+                    account: "ada".into(),
+                    email: None,
+                    name: None,
+                    device: Some("dev-expired".into()),
+                },
+            ),
+            node(
+                NodeKind::Client,
+                Owner::Account {
+                    user: "ada".into(),
+                    account: "ada".into(),
+                    email: None,
+                    name: None,
+                    device: None,
+                },
+            ),
+            node(NodeKind::Client, Owner::Static),
+            node(NodeKind::Client, Owner::Static),
+        ];
+
+        let static_paired = all[all.len() - 2].node_key;
+        relay
+            .mesh
+            .pairs
+            .lock()
+            .unwrap()
+            .insert(("m-static".into(), static_paired));
+        let mut online = HashSet::new();
+        let mut nodes = relay.mesh.nodes.lock().unwrap();
+        for (i, n) in all.into_iter().enumerate() {
+            if i % 2 == 0 {
+                online.insert(n.node_key);
+            }
+            nodes.insert(n.node_key, n);
+        }
+        online
+    }
+
+    fn assert_indexed_matches_brute_force(relay: &Relay, online: &HashSet<PublicKey>) {
+        let nodes = relay.mesh.nodes.lock().unwrap().clone();
+        let pairs = relay.mesh.pairs.lock().unwrap().clone();
+        let inputs = MapInputs::gather(relay, &nodes, &pairs);
+        for n in nodes.values() {
+            let got = peers_for(&inputs, n, &nodes, online, &pairs);
+            let want = brute_force_peers(relay, n, &nodes, online, &pairs);
+            assert_eq!(got, want, "mismatch for node {:?} {:?}", n.kind, n.owner);
+        }
+    }
+
+    #[test]
+    fn empty_initial_netmap_and_zero_hash_sentinel_are_delivered() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let mesh = relay.mesh.clone();
+        let client = node(
+            NodeKind::Client,
+            Owner::Account {
+                user: "solo".into(),
+                account: "solo".into(),
+                email: None,
+                name: None,
+                device: None,
+            },
+        );
+        let key = client.node_key;
+        mesh.nodes.lock().unwrap().insert(key, client);
+        let (tx, mut rx) = mpsc::channel(4);
+        mesh.conns.lock().unwrap().insert(
+            key,
+            Conn {
+                tx,
+                generation: 1,
+                since: Instant::now(),
+                allowed: Arc::default(),
+                netmap_hash: None,
+                netmap_deferred: false,
+            },
+        );
+
+        recompute(&relay);
+        let Message::Text(raw) = rx.try_recv().expect("initial empty netmap") else {
+            panic!("expected text frame");
+        };
+        let msg: ServerMsg = serde_json::from_str(&raw).unwrap();
+        assert_eq!(msg, ServerMsg::Netmap { peers: Vec::new() });
+        assert!(mesh.conns.lock().unwrap()[&key].netmap_hash.is_some());
+        assert!(rx.try_recv().is_err(), "no duplicate map when unchanged");
+
+        // A netmap whose hash collides with 0 is still delivered once.
+        let (tx0, mut rx0) = mpsc::channel(2);
+        let mut conn0 = Conn {
+            tx: tx0,
+            generation: 1,
+            since: Instant::now(),
+            allowed: Arc::default(),
+            netmap_hash: None,
+            netmap_deferred: false,
+        };
+        assert!(!deliver_netmap(&mut conn0, raw.to_string(), 0));
+        assert_eq!(conn0.netmap_hash, Some(0));
+        assert!(matches!(rx0.try_recv(), Ok(Message::Text(_))));
+        assert!(!deliver_netmap(&mut conn0, raw.to_string(), 0));
+        assert!(rx0.try_recv().is_err());
+    }
+
+    #[test]
+    fn full_queue_defers_netmap_and_retries_without_dropping_it() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let mesh = relay.mesh.clone();
+        let client = node(
+            NodeKind::Client,
+            Owner::Account {
+                user: "ada".into(),
+                account: "ada".into(),
+                email: None,
+                name: None,
+                device: None,
+            },
+        );
+        let key = client.node_key;
+        mesh.nodes.lock().unwrap().insert(key, client);
+        let (tx, mut rx) = mpsc::channel(1);
+        // Saturate the outbound queue with a relayed packet.
+        tx.try_send(Message::Binary(vec![1, 2, 3].into())).unwrap();
+        mesh.conns.lock().unwrap().insert(
+            key,
+            Conn {
+                tx,
+                generation: 1,
+                since: Instant::now(),
+                allowed: Arc::default(),
+                netmap_hash: None,
+                netmap_deferred: false,
+            },
+        );
+
+        recompute(&relay);
+        assert_eq!(
+            mesh.conns.lock().unwrap()[&key].netmap_hash,
+            None,
+            "deferred map must not be marked delivered"
+        );
+        let metrics = mesh.metrics();
+        assert!(metrics.contains("\ncua_relay_mesh_netmap_deferred_total 1\n"));
+        assert!(!metrics.contains('{'));
+
+        // Drain the queued packet; the next pass delivers the initial netmap.
+        assert!(matches!(rx.try_recv(), Ok(Message::Binary(_))));
+        recompute(&relay);
+        let Message::Text(raw) = rx.try_recv().expect("retried netmap") else {
+            panic!("expected text frame");
+        };
+        assert_eq!(
+            serde_json::from_str::<ServerMsg>(&raw).unwrap(),
+            ServerMsg::Netmap { peers: Vec::new() }
+        );
+        assert!(mesh.conns.lock().unwrap()[&key].netmap_hash.is_some());
+    }
+
+    #[test]
+    fn disconnect_release_preserves_a_newer_generation_node() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let mesh = relay.mesh.clone();
+        let owner = Owner::Account {
+            user: "ada".into(),
+            account: "ada".into(),
+            email: None,
+            name: None,
+            device: None,
+        };
+        let mut first = node(NodeKind::Client, owner.clone());
+        first.ephemeral = true;
+        first.generation = 1;
+        let key = first.node_key;
+        mesh.nodes.lock().unwrap().insert(key, first.clone());
+
+        // Session 2 registers the same key in `nodes` before inserting into `conns`.
+        let mut second = first;
+        second.generation = 2;
+        mesh.nodes.lock().unwrap().insert(key, second);
+
+        // Session 1 exits while Session 2 is still awaiting persist/welcome.
+        assert!(!mesh.release_node(&key, &owner, true, 1));
+        assert_eq!(
+            mesh.nodes.lock().unwrap().get(&key).map(|n| n.generation),
+            Some(2),
+            "newer generation node stays in registry"
+        );
+
+        // Session 2 enters `conns` and receives its initial netmap.
+        let (tx, mut rx) = mpsc::channel(4);
+        mesh.conns.lock().unwrap().insert(
+            key,
+            Conn {
+                tx,
+                generation: 2,
+                since: Instant::now(),
+                allowed: Arc::default(),
+                netmap_hash: None,
+                netmap_deferred: false,
+            },
+        );
+        recompute(&relay);
+        assert!(matches!(rx.try_recv(), Ok(Message::Text(_))));
+
+        // When Session 2 itself disconnects with no successor, it is forgotten
+        // without marking the persisted registry dirty.
+        assert!(!mesh.release_node(&key, &owner, true, 2));
+        assert!(!mesh.nodes.lock().unwrap().contains_key(&key));
+        assert!(!mesh.conns.lock().unwrap().contains_key(&key));
+    }
+
+    #[tokio::test]
+    async fn stalled_client_kicks_recompute_only_on_first_deferral_and_resets_after_delivery() {
+        async fn take_kick(mesh: &MeshState) -> bool {
+            tokio::select! {
+                biased;
+                () = mesh.kick.notified() => true,
+                () = std::future::ready(()) => false,
+            }
+        }
+
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let mesh = relay.mesh.clone();
+        let client = node(
+            NodeKind::Client,
+            Owner::Account {
+                user: "ada".into(),
+                account: "ada".into(),
+                email: None,
+                name: None,
+                device: None,
+            },
+        );
+        let key = client.node_key;
+        mesh.nodes.lock().unwrap().insert(key, client);
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(Message::Binary(vec![1].into())).unwrap();
+        mesh.conns.lock().unwrap().insert(
+            key,
+            Conn {
+                tx: tx.clone(),
+                generation: 1,
+                since: Instant::now(),
+                allowed: Arc::default(),
+                netmap_hash: None,
+                netmap_deferred: false,
+            },
+        );
+        assert!(!take_kick(&mesh).await);
+
+        // First deferral transitions `false -> true` and schedules one retry.
+        recompute(&relay);
+        assert!(take_kick(&mesh).await, "first deferral kicks recompute");
+        assert!(mesh.conns.lock().unwrap()[&key].netmap_deferred);
+        assert_eq!(mesh.conns.lock().unwrap()[&key].netmap_hash, None);
+
+        // Subsequent deferral while still full must not re-kick `changed()`.
+        recompute(&relay);
+        assert!(
+            !take_kick(&mesh).await,
+            "persistently full queue must not re-kick recompute"
+        );
+        assert!(mesh.conns.lock().unwrap()[&key].netmap_deferred);
+
+        // Once the queue drains and delivery succeeds, `netmap_deferred` resets.
+        assert!(matches!(rx.try_recv(), Ok(Message::Binary(_))));
+        recompute(&relay);
+        assert!(!take_kick(&mesh).await);
+        assert!(matches!(rx.try_recv(), Ok(Message::Text(_))));
+        assert!(!mesh.conns.lock().unwrap()[&key].netmap_deferred);
+        assert!(mesh.conns.lock().unwrap()[&key].netmap_hash.is_some());
+
+        // A later netmap change hitting a full queue triggers one retry again.
+        let machine = node(
+            NodeKind::Machine,
+            Owner::Machine {
+                id: "m-ada".into(),
+                registrant: "account:ada".into(),
+            },
+        );
+        relay
+            .directory
+            .insert_for_test(machine_record("m-ada", "ada", true, None, &[], &[]));
+        mesh.nodes.lock().unwrap().insert(machine.node_key, machine);
+        tx.try_send(Message::Binary(vec![2].into())).unwrap();
+
+        recompute(&relay);
+        assert!(
+            take_kick(&mesh).await,
+            "deferral after successful delivery kicks recompute once"
+        );
+        recompute(&relay);
+        assert!(!take_kick(&mesh).await);
+    }
+
+    #[test]
+    fn release_node_hands_generation_back_to_surviving_live_connection() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let mesh = relay.mesh.clone();
+
+        // 1. Ephemeral account client: Session 2 aborts before `conns.insert`,
+        // then Session 1 disconnects and cleanly removes the node.
+        let account_owner = Owner::Account {
+            user: "ada".into(),
+            account: "ada".into(),
+            email: None,
+            name: None,
+            device: None,
+        };
+        for (owner, ephemeral) in [(account_owner.clone(), true), (Owner::Static, false)] {
+            let mut s1 = node(NodeKind::Client, owner.clone());
+            s1.ephemeral = ephemeral;
+            s1.generation = 1;
+            let key = s1.node_key;
+            mesh.nodes.lock().unwrap().insert(key, s1.clone());
+            let (tx, _rx) = mpsc::channel(2);
+            mesh.conns.lock().unwrap().insert(
+                key,
+                Conn {
+                    tx,
+                    generation: 1,
+                    since: Instant::now(),
+                    allowed: Arc::default(),
+                    netmap_hash: None,
+                    netmap_deferred: false,
+                },
+            );
+            let mut s2 = s1;
+            s2.generation = 2;
+            mesh.nodes.lock().unwrap().insert(key, s2);
+
+            assert!(!mesh.release_node(&key, &owner, ephemeral, 2));
+            assert_eq!(
+                mesh.nodes.lock().unwrap().get(&key).map(|n| n.generation),
+                Some(1),
+                "ownership returns to surviving connection"
+            );
+            assert!(!mesh.release_node(&key, &owner, ephemeral, 1));
+            assert!(
+                !mesh.nodes.lock().unwrap().contains_key(&key),
+                "non-persisted node removed once surviving session exits"
+            );
+            assert!(!mesh.conns.lock().unwrap().contains_key(&key));
+        }
+
+        // 2. Persistent account client: Session 1 updates `last_seen` on exit.
+        let mut p1 = node(NodeKind::Client, account_owner.clone());
+        p1.ephemeral = false;
+        p1.generation = 1;
+        p1.last_seen = 1;
+        let pkey = p1.node_key;
+        mesh.nodes.lock().unwrap().insert(pkey, p1.clone());
+        let (tx, _rx) = mpsc::channel(2);
+        mesh.conns.lock().unwrap().insert(
+            pkey,
+            Conn {
+                tx,
+                generation: 1,
+                since: Instant::now(),
+                allowed: Arc::default(),
+                netmap_hash: None,
+                netmap_deferred: false,
+            },
+        );
+        let mut p2 = p1;
+        p2.generation = 2;
+        p2.last_seen = 1;
+        mesh.nodes.lock().unwrap().insert(pkey, p2);
+
+        assert!(!mesh.release_node(&pkey, &account_owner, false, 2));
+        assert_eq!(
+            mesh.nodes.lock().unwrap().get(&pkey).map(|n| n.generation),
+            Some(1)
+        );
+        assert!(
+            mesh.release_node(&pkey, &account_owner, false, 1),
+            "persisted node reports last_seen update"
+        );
+        assert!(mesh.nodes.lock().unwrap()[&pkey].last_seen > 1);
+    }
+
+    #[test]
+    fn eviction_clears_allowed_set_immediately() {
+        let issuer = crate::oidc::testing::FakeIssuer::new("https://auth.test/realms/cua");
+        let mut cfg = crate::server::RelayConfig {
+            oidc: Some(Arc::new(crate::oidc::OidcValidator::with_jwks(
+                crate::oidc::OidcConfig::new("https://auth.test/realms/cua"),
+                issuer.jwks(),
+            ))),
+            device_enrollment: true,
+            ..crate::server::RelayConfig::default()
+        };
+        cfg.device_policy.grace_secs = 0;
+        let relay = Relay::new(cfg);
+        let mesh = relay.mesh.clone();
+        let now = crate::assertion::now_secs();
+        let future = now + 3600;
+        relay
+            .devices
+            .insert_for_test(device_record("dev-ada", "ada", Some(future), None));
+        relay
+            .directory
+            .insert_for_test(machine_record("m-ada", "ada", true, None, &[], &[]));
+
+        let machine = node(
+            NodeKind::Machine,
+            Owner::Machine {
+                id: "m-ada".into(),
+                registrant: "account:ada".into(),
+            },
+        );
+        let mkey = machine.node_key;
+        mesh.nodes.lock().unwrap().insert(mkey, machine);
+
+        // 1. Device revocation clears `allowed` even when `conn.tx` is full.
+        let owner = Owner::Account {
+            user: "ada".into(),
+            account: "ada".into(),
+            email: None,
+            name: None,
+            device: Some("dev-ada".into()),
+        };
+        let c1 = node(NodeKind::Client, owner.clone());
+        let k1 = c1.node_key;
+        mesh.nodes.lock().unwrap().insert(k1, c1);
+        let (tx1, mut rx1) = mpsc::channel(1);
+        let allowed1: Arc<RwLock<HashSet<PublicKey>>> = Arc::default();
+        mesh.conns.lock().unwrap().insert(
+            k1,
+            Conn {
+                tx: tx1.clone(),
+                generation: 1,
+                since: Instant::now(),
+                allowed: allowed1.clone(),
+                netmap_hash: None,
+                netmap_deferred: false,
+            },
+        );
+        recompute(&relay);
+        assert!(allowed1.read().unwrap().contains(&mkey));
+        assert!(matches!(rx1.try_recv(), Ok(Message::Text(_))));
+        tx1.try_send(Message::Binary(vec![9].into())).unwrap();
+
+        relay.devices.insert_for_test(device_record(
+            "dev-ada",
+            "ada",
+            Some(future),
+            Some(now.saturating_sub(1)),
+        ));
+        recompute(&relay);
+        assert!(allowed1.read().unwrap().is_empty());
+        assert!(!mesh.conns.lock().unwrap().contains_key(&k1));
+        assert!(matches!(rx1.try_recv(), Ok(Message::Binary(_))));
+        assert!(rx1.try_recv().is_err(), "close frame could not enqueue");
+
+        // 2. Session expiry clears `allowed` even when `conn.tx` is full.
+        relay
+            .devices
+            .insert_for_test(device_record("dev-ada", "ada", Some(future), None));
+        let c2 = node(NodeKind::Client, owner);
+        let k2 = c2.node_key;
+        mesh.nodes.lock().unwrap().insert(k2, c2);
+        let (tx2, mut rx2) = mpsc::channel(1);
+        let allowed2: Arc<RwLock<HashSet<PublicKey>>> = Arc::default();
+        let connected_at = Instant::now();
+        mesh.conns.lock().unwrap().insert(
+            k2,
+            Conn {
+                tx: tx2.clone(),
+                generation: 1,
+                since: connected_at,
+                allowed: allowed2.clone(),
+                netmap_hash: None,
+                netmap_deferred: false,
+            },
+        );
+        recompute(&relay);
+        assert!(allowed2.read().unwrap().contains(&mkey));
+        assert!(matches!(rx2.try_recv(), Ok(Message::Text(_))));
+        tx2.try_send(Message::Binary(vec![9].into())).unwrap();
+
+        recompute_at(
+            &relay,
+            connected_at + MAX_ACCOUNT_SESSION + Duration::from_secs(1),
+        );
+        assert!(allowed2.read().unwrap().is_empty());
+        assert!(!mesh.conns.lock().unwrap().contains_key(&k2));
+        assert!(matches!(rx2.try_recv(), Ok(Message::Binary(_))));
+        assert!(rx2.try_recv().is_err(), "close frame could not enqueue");
+    }
+
+    #[test]
+    fn endpoints_only_mark_stale_for_persisted_nodes() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let mesh = relay.mesh.clone();
+        let (tx, _rx) = mpsc::channel(4);
+        let ep: SocketAddr = "203.0.113.10:41641".parse().unwrap();
+        let acct = Owner::Account {
+            user: "ada".into(),
+            account: "ada".into(),
+            email: None,
+            name: None,
+            device: None,
+        };
+        let mach = Owner::Machine {
+            id: "m-1".into(),
+            registrant: "static:0".into(),
+        };
+
+        let cases = [
+            (NodeKind::Client, acct.clone(), true, false, false),
+            (NodeKind::Machine, mach.clone(), true, false, false),
+            (NodeKind::Client, Owner::Static, false, false, false),
+            (NodeKind::Client, Owner::Static, true, true, false),
+            (NodeKind::Client, Owner::Static, false, true, true),
+            (NodeKind::Client, acct, false, false, true),
+            (NodeKind::Machine, mach, false, false, true),
+        ];
+        for (kind, owner, ephemeral, paired, expect_stale) in cases {
+            let mut n = node(kind, owner.clone());
+            n.ephemeral = ephemeral;
+            let key = n.node_key;
+            mesh.nodes.lock().unwrap().insert(key, n);
+            if paired {
+                mesh.pairs.lock().unwrap().insert(("m-1".into(), key));
+            }
+            mesh.stale.store(false, Ordering::Relaxed);
+            control(
+                &relay,
+                &key,
+                &owner,
+                &tx,
+                ClientMsg::Endpoints {
+                    endpoints: vec![ep],
+                },
+            );
+            assert_eq!(mesh.nodes.lock().unwrap()[&key].endpoints, vec![ep]);
+            assert_eq!(
+                mesh.stale.load(Ordering::Relaxed),
+                expect_stale,
+                "kind={kind:?} ephemeral={ephemeral} paired={paired}"
+            );
+        }
+
+        // Missing node does not mark stale either.
+        let ghost = SecretKey::generate().public();
+        mesh.stale.store(false, Ordering::Relaxed);
+        control(
+            &relay,
+            &ghost,
+            &Owner::Static,
+            &tx,
+            ClientMsg::Endpoints {
+                endpoints: vec![ep],
+            },
+        );
+        assert!(!mesh.stale.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn indexed_peers_match_brute_force_with_enrollment_and_grace() {
+        let issuer = crate::oidc::testing::FakeIssuer::new("https://auth.test/realms/cua");
+        for grace_secs in [0u64, 3600] {
+            let mut cfg = crate::server::RelayConfig {
+                oidc: Some(Arc::new(crate::oidc::OidcValidator::with_jwks(
+                    crate::oidc::OidcConfig::new("https://auth.test/realms/cua"),
+                    issuer.jwks(),
+                ))),
+                device_enrollment: true,
+                ..crate::server::RelayConfig::default()
+            };
+            cfg.device_policy.grace_secs = grace_secs;
+            let relay = Relay::new(cfg);
+            let online = populate_base_nodes(&relay);
+            assert_indexed_matches_brute_force(&relay, &online);
+        }
+    }
+
+    #[cfg(feature = "hosted")]
+    #[test]
+    fn indexed_peers_match_brute_force_for_orgs_and_teams() {
+        use crate::org_access::{AccessAnswer, OrgAccessConfig, TeamsSource};
+        use crate::teams::{
+            DeviceApproval, Grant as TeamGrant, Member, Team, TeamDevice, TeamRole,
+        };
+
+        let issuer = crate::oidc::testing::FakeIssuer::new("https://auth.test/realms/cua");
+        let oidc = Arc::new(crate::oidc::OidcValidator::with_jwks(
+            crate::oidc::OidcConfig::new("https://auth.test/realms/cua"),
+            issuer.jwks(),
+        ));
+
+        // 1. TeamsSource::Org + team_only_sharing.
+        let relay = Relay::new(crate::server::RelayConfig {
+            oidc: Some(oidc.clone()),
+            device_enrollment: true,
+            org_access: OrgAccessConfig {
+                source: TeamsSource::Org,
+                team_only_sharing: true,
+                ..OrgAccessConfig::default()
+            },
+            ..crate::server::RelayConfig::default()
+        });
+        let online = populate_base_nodes(&relay);
+        // Hide bob's direct share on ada's space; carol stays allowed via org-view.
+        relay.org.insert_share_for_test("ada", "bob", false);
+        relay.org.insert_share_for_test("ada", "BobUser", false);
+        relay
+            .org
+            .insert_share_for_test("ada", "bob@example.test", false);
+        relay.org.insert_share_for_test("ada", "carol-acct", false);
+        relay.org.insert_share_for_test("ada", "carol", false);
+        relay
+            .org
+            .insert_share_for_test("ada", "carol@example.test", false);
+        // Owner membership for ada on m-ada-space in org-view and org-edit,
+        // and for dave on m-dave in org-view (missing owner in org-orphan).
+        let member = AccessAnswer {
+            member: true,
+            ..AccessAnswer::default()
+        };
+        relay
+            .org
+            .insert_cached_for_test("ada", "org-view", "m-ada-space", "", member.clone());
+        relay
+            .org
+            .insert_cached_for_test("ada", "org-edit", "m-ada-space", "", member.clone());
+        relay
+            .org
+            .insert_cached_for_test("dave", "org-view", "m-dave", "", member);
+        // carol has viewer-only on m-ada-space, with approved device.
+        relay.org.insert_cached_for_test(
+            "carol",
+            "org-view",
+            "m-ada-space",
+            "dev-carol",
+            AccessAnswer {
+                member: true,
+                machine_in_org: true,
+                machine_role: Some("viewer".into()),
+                device_approved: true,
+                ..AccessAnswer::default()
+            },
+        );
+        // BobUser has viewer + editor on m-ada-space (editor wins), approved on org-edit.
+        relay.org.insert_cached_for_test(
+            "BobUser",
+            "org-view",
+            "m-ada-space",
+            "dev-bob",
+            AccessAnswer {
+                member: true,
+                machine_in_org: true,
+                machine_role: Some("viewer".into()),
+                device_approved: false,
+                ..AccessAnswer::default()
+            },
+        );
+        relay.org.insert_cached_for_test(
+            "BobUser",
+            "org-edit",
+            "m-ada-space",
+            "dev-bob",
+            AccessAnswer {
+                member: true,
+                machine_in_org: true,
+                machine_role: Some("editor".into()),
+                device_approved: true,
+                ..AccessAnswer::default()
+            },
+        );
+        // BobUser has org-orphan on m-dave without owner membership (must be denied).
+        relay.org.insert_cached_for_test(
+            "BobUser",
+            "org-orphan",
+            "m-dave",
+            "dev-bob",
+            AccessAnswer {
+                member: true,
+                machine_in_org: true,
+                device_approved: true,
+                ..AccessAnswer::default()
+            },
+        );
+        // ada has m-dave via org-view, but device not approved (must be denied).
+        relay.org.insert_cached_for_test(
+            "ada",
+            "org-view",
+            "m-dave",
+            "dev-ada",
+            AccessAnswer {
+                member: true,
+                machine_in_org: true,
+                device_approved: false,
+                ..AccessAnswer::default()
+            },
+        );
+        assert_indexed_matches_brute_force(&relay, &online);
+
+        // 2. TeamsSource::File with grants, wrong owner and first-match device approval.
+        let relay = Relay::new(crate::server::RelayConfig {
+            oidc: Some(oidc),
+            device_enrollment: true,
+            org_access: OrgAccessConfig {
+                source: TeamsSource::File,
+                ..OrgAccessConfig::default()
+            },
+            ..crate::server::RelayConfig::default()
+        });
+        let online = populate_base_nodes(&relay);
+        let mut grants = std::collections::BTreeMap::new();
+        grants.insert(
+            "m-dave".into(),
+            TeamGrant {
+                owner: "dave".into(),
+                os: None,
+                added_at: 1,
+            },
+        );
+        // Stale grant with wrong owner must be ignored.
+        grants.insert(
+            "m-ada-space".into(),
+            TeamGrant {
+                owner: "someone-else".into(),
+                os: None,
+                added_at: 1,
+            },
+        );
+        relay.teams.insert_team_for_test(Team {
+            id: "team-1".into(),
+            name: "t1".into(),
+            created_at: 1,
+            members: vec![
+                Member {
+                    account: "bob".into(),
+                    email: None,
+                    name: None,
+                    role: TeamRole::Member,
+                    joined_at: 1,
+                },
+                Member {
+                    account: "carol-acct".into(),
+                    email: None,
+                    name: None,
+                    role: TeamRole::Member,
+                    joined_at: 1,
+                },
+            ],
+            invites: Vec::new(),
+            machines: vec!["m-dave".into(), "m-ada-space".into()],
+            grants,
+            devices: vec![
+                // bob approved
+                TeamDevice {
+                    account: "bob".into(),
+                    email: None,
+                    device: "dev-bob".into(),
+                    name: "b".into(),
+                    state: DeviceApproval::Approved,
+                    requested_at: 1,
+                    decided_by: None,
+                    decided_at: None,
+                },
+                // carol pending first, approved second -> first-match semantics keeps Pending
+                TeamDevice {
+                    account: "carol-acct".into(),
+                    email: None,
+                    device: "dev-carol".into(),
+                    name: "c".into(),
+                    state: DeviceApproval::Pending,
+                    requested_at: 1,
+                    decided_by: None,
+                    decided_at: None,
+                },
+                TeamDevice {
+                    account: "carol-acct".into(),
+                    email: None,
+                    device: "dev-carol".into(),
+                    name: "c".into(),
+                    state: DeviceApproval::Approved,
+                    requested_at: 2,
+                    decided_by: None,
+                    decided_at: None,
+                },
+            ],
+            audit: Vec::new(),
+        });
+        assert_indexed_matches_brute_force(&relay, &online);
+    }
+
+    #[cfg(feature = "hosted")]
+    #[test]
+    fn recompute_scales_under_many_nodes_and_cached_org_entries() {
+        use crate::org_access::{AccessAnswer, OrgAccessConfig, TeamsSource};
+
+        let issuer = crate::oidc::testing::FakeIssuer::new("https://auth.test/realms/cua");
+        let relay = Relay::new(crate::server::RelayConfig {
+            oidc: Some(Arc::new(crate::oidc::OidcValidator::with_jwks(
+                crate::oidc::OidcConfig::new("https://auth.test/realms/cua"),
+                issuer.jwks(),
+            ))),
+            device_enrollment: true,
+            org_access: OrgAccessConfig {
+                source: TeamsSource::Org,
+                team_only_sharing: true,
+                ..OrgAccessConfig::default()
+            },
+            ..crate::server::RelayConfig::default()
+        });
+        let future = crate::assertion::now_secs() + 3600;
+        let mut nodes = relay.mesh.nodes.lock().unwrap();
+        for i in 0..1_000usize {
+            let acct = format!("acct-{i}");
+            let mid = format!("machine-{i:04}");
+            let dev = format!("dev-{i:04}");
+            relay
+                .devices
+                .insert_for_test(device_record(&dev, &acct, Some(future), None));
+            relay.directory.insert_for_test(machine_record(
+                &mid,
+                &acct,
+                true,
+                Some("host-root"),
+                &[],
+                &[],
+            ));
+            let m = node(
+                NodeKind::Machine,
+                Owner::Machine {
+                    id: mid,
+                    registrant: format!("account:{acct}"),
+                },
+            );
+            let c = node(
+                NodeKind::Client,
+                Owner::Account {
+                    user: acct.clone(),
+                    account: acct,
+                    email: None,
+                    name: None,
+                    device: Some(dev),
+                },
+            );
+            nodes.insert(m.node_key, m);
+            nodes.insert(c.node_key, c);
+        }
+        // Fresh client with 0 peers.
+        relay
+            .devices
+            .insert_for_test(device_record("dev-solo", "solo", Some(future), None));
+        let solo = node(
+            NodeKind::Client,
+            Owner::Account {
+                user: "solo".into(),
+                account: "solo".into(),
+                email: None,
+                name: None,
+                device: Some("dev-solo".into()),
+            },
+        );
+        let solo_key = solo.node_key;
+        nodes.insert(solo_key, solo);
+        let sample_keys: Vec<PublicKey> = nodes.keys().take(200).copied().collect();
+        drop(nodes);
+
+        for i in 0..2_000usize {
+            relay.org.insert_cached_for_test(
+                &format!("acct-{}", i % 1_000),
+                &format!("org-{}", i % 50),
+                &format!("machine-{:04}", (i + 7) % 1_000),
+                "",
+                AccessAnswer {
+                    member: false,
+                    machine_in_org: false,
+                    ..AccessAnswer::default()
+                },
+            );
+        }
+
+        let mut receivers = Vec::new();
+        {
+            let mut conns = relay.mesh.conns.lock().unwrap();
+            for key in sample_keys.into_iter().chain(std::iter::once(solo_key)) {
+                if conns.contains_key(&key) {
+                    continue;
+                }
+                let (tx, rx) = mpsc::channel(4);
+                conns.insert(
+                    key,
+                    Conn {
+                        tx,
+                        generation: 1,
+                        since: Instant::now(),
+                        allowed: Arc::default(),
+                        netmap_hash: None,
+                        netmap_deferred: false,
+                    },
+                );
+                receivers.push((key, rx));
+            }
+        }
+
+        let started = Instant::now();
+        recompute(&relay);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "indexed recompute took {elapsed:?}"
+        );
+        let (_, solo_rx) = receivers
+            .iter_mut()
+            .find(|(k, _)| *k == solo_key)
+            .expect("solo receiver");
+        let Message::Text(raw) = solo_rx.try_recv().expect("solo initial netmap") else {
+            panic!("expected text frame");
+        };
+        assert_eq!(
+            serde_json::from_str::<ServerMsg>(&raw).unwrap(),
+            ServerMsg::Netmap { peers: Vec::new() }
+        );
+        assert!(relay
+            .mesh
+            .metrics()
+            .contains("\n# TYPE cua_relay_mesh_recompute_duration_seconds gauge\n"));
     }
 }

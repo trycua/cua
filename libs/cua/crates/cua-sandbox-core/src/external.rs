@@ -313,6 +313,9 @@ struct Cache {
     /// The fingerprint the last scan saw: each directory's and each
     /// executable's modification time.
     fingerprint: Vec<(PathBuf, Option<SystemTime>, u64)>,
+    /// A fingerprinted time was too close to the scan to prove nothing
+    /// changed after it (see [`RACY_WINDOW`]), so the next call scans again.
+    racy: bool,
     discovery: Arc<Discovery>,
     /// `info` answers by executable and modification time, so an
     /// unchanged executable is not asked again.
@@ -410,9 +413,10 @@ impl Registry {
         {
             fingerprint.push(file_stamp(&p));
         }
-        if cache.scanned && cache.fingerprint == fingerprint {
+        if cache.scanned && !cache.racy && cache.fingerprint == fingerprint {
             return cache.discovery.clone();
         }
+        let scanned_at = SystemTime::now();
         let discovery = Arc::new(scan(&dirs, &mut cache.manifests));
         // Fingerprint again over what this scan found.
         let mut fp: Vec<_> = fingerprint.into_iter().take(dirs.len()).collect();
@@ -424,12 +428,25 @@ impl Registry {
         {
             fp.push(file_stamp(&p));
         }
+        cache.racy = fp.iter().any(|(_, t, _)| {
+            t.is_some_and(
+                |t| !matches!(scanned_at.duration_since(t), Ok(age) if age >= RACY_WINDOW),
+            )
+        });
         cache.fingerprint = fp;
         cache.discovery = discovery.clone();
         cache.scanned = true;
         discovery
     }
 }
+
+/// How close to a scan a modification time must be for the cache not to
+/// trust it. File systems stamp times from a coarse clock (Linux updates it
+/// every few milliseconds; FAT keeps two-second times), so a provider
+/// installed just after a scan can leave its directory's time unchanged.
+/// Like Git's racy-index check, a scan that saw a time this recent is
+/// repeated on the next call instead of reused.
+const RACY_WINDOW: Duration = Duration::from_secs(2);
 
 fn file_stamp(p: &Path) -> (PathBuf, Option<SystemTime>, u64) {
     let m = std::fs::metadata(p).ok();
@@ -1671,6 +1688,26 @@ impl LocalRuntime for WithExternal {
         }
     }
 
+    async fn delete_if_owned(
+        &self,
+        name: &str,
+        create_id: &str,
+    ) -> RuntimeResult<crate::DeleteOwned> {
+        match self.owner(name).await {
+            Some(rt) => {
+                let r = rt.delete_if_owned(name, create_id).await;
+                if matches!(
+                    r,
+                    Ok(crate::DeleteOwned::Deleted | crate::DeleteOwned::NotFound)
+                ) {
+                    self.forget(name);
+                }
+                r
+            }
+            None => self.inner.delete_if_owned(name, create_id).await,
+        }
+    }
+
     async fn endpoints(&self, name: &str) -> RuntimeResult<LocalEndpoints> {
         match self.owner(name).await {
             Some(rt) => rt.endpoints(name).await,
@@ -1857,6 +1894,8 @@ mod tests {
             warm: None,
             mounts: vec![],
             forkable: false,
+            keep_files: None,
+            create_id: None,
         };
         let v = start_request(&spec).unwrap();
         assert!(v.get("registry_credentials").is_none());

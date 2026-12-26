@@ -64,15 +64,22 @@ class FakeDriver:
 
     def tools(self) -> list[dict]:
         def tool(name: str, **properties: dict) -> dict:
-            return {"name": name, "description": name,
-                    "inputSchema": {"type": "object", "properties": properties}}
+            return {
+                "name": name,
+                "description": name,
+                "inputSchema": {"type": "object", "properties": properties},
+            }
 
         return [
             tool("list_windows", pid={"type": "integer"}),
             tool("get_window_state", pid={"type": "integer"}, window_id={"type": "integer"}),
             tool("parse_visual_regions", capture_id={"type": "string"}),
-            tool("click", pid={"type": "integer"}, capture_id={"type": "string"},
-                 element_token={"type": "string"}),
+            tool(
+                "click",
+                pid={"type": "integer"},
+                capture_id={"type": "string"},
+                element_token={"type": "string"},
+            ),
         ]
 
     def call(self, name: str, arguments: dict) -> dict:
@@ -81,8 +88,16 @@ class FakeDriver:
             with open(calls_file, "a", encoding="utf-8") as stream:
                 stream.write(name + "\n")
         if name == "list_windows":
-            return {"windows": [{"window_id": self.window_state["window_id"], "pid": self.pid,
-                                 "title": self.scenario["title"], "is_on_screen": True}]}
+            return {
+                "windows": [
+                    {
+                        "window_id": self.window_state["window_id"],
+                        "pid": self.pid,
+                        "title": self.scenario["title"],
+                        "is_on_screen": True,
+                    }
+                ]
+            }
         if name == "get_window_state":
             self.sleep("observe")
             payload = copy.deepcopy(self.window_state)
@@ -91,16 +106,30 @@ class FakeDriver:
         if name == "parse_visual_regions":
             self.sleep("parse")
             capture = self.window_state
-            template = json.loads((ROOT / "fixtures" / "parse-visual-regions-submit-v1.json").read_text(encoding="utf-8"))
+            template = json.loads(
+                (ROOT / "fixtures" / "parse-visual-regions-submit-v1.json").read_text(
+                    encoding="utf-8"
+                )
+            )
             template["capture"]["capture_id"] = arguments["capture_id"]
-            template["capture"]["source"] = {"kind": "window", "pid": self.pid,
-                                             "window_id": capture["window_id"]}
+            template["capture"]["source"] = {
+                "kind": "window",
+                "pid": self.pid,
+                "window_id": capture["window_id"],
+            }
             template["capture"]["screenshot"]["width"] = capture["screenshot_width"]
             template["capture"]["screenshot"]["height"] = capture["screenshot_height"]
-            template["regions"] = [{"id": "cancel-text", "kind": "text",
-                                    "bounds": {"x": 300, "y": 240, "width": 100, "height": 40},
-                                    "text": "Cancel", "confidence": 0.96,
-                                    "interactive": True, "reading_order": 1}]
+            template["regions"] = [
+                {
+                    "id": "cancel-text",
+                    "kind": "text",
+                    "bounds": {"x": 300, "y": 240, "width": 100, "height": 40},
+                    "text": "Cancel",
+                    "confidence": 0.96,
+                    "interactive": True,
+                    "reading_order": 1,
+                }
+            ]
             return template
         if name == "click":
             self.sleep("act")
@@ -115,9 +144,13 @@ class FakeDriver:
 
 def main() -> None:
     driver = FakeDriver()
-    driver.write_state(**({"selected": None, "action_count": 0}
-                          if driver.scenario["schema"] == "cua.visual_canvas_task_state_v1"
-                          else {"counter": 0}))
+    driver.write_state(
+        **(
+            {"selected": None, "action_count": 0}
+            if driver.scenario["schema"] == "cua.visual_canvas_task_state_v1"
+            else {"counter": 0}
+        )
+    )
     for line in sys.stdin:
         if not line.strip():
             continue
@@ -126,16 +159,21 @@ def main() -> None:
         if request_id is None:
             continue  # notifications need no reply
         if method == "initialize":
-            result = {"protocolVersion": message["params"]["protocolVersion"],
-                      "capabilities": {"tools": {}},
-                      "serverInfo": {"name": "fake-native-driver", "version": "0"}}
+            result = {
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fake-native-driver", "version": "0"},
+            }
         elif method == "tools/list":
             result = {"tools": driver.tools()}
         elif method == "tools/call":
             params = message["params"]
             structured = driver.call(params["name"], params.get("arguments", {}))
-            result = {"content": [{"type": "text", "text": "ok"}],
-                      "structuredContent": structured, "isError": False}
+            result = {
+                "content": [{"type": "text", "text": "ok"}],
+                "structuredContent": structured,
+                "isError": False,
+            }
         else:
             result = {}
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result}) + "\n")

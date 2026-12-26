@@ -1,123 +1,50 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use cua_driver_contract::TypeTextInput;
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-    tool_args::parse_typed_projection,
-};
-use serde_json::{json, Value};
-use std::sync::Arc;
+use crate::foreground_error::foreground_input_error;
+use cua_driver_core::desktop_state::spawn_blocking;
+use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::typed_text::{retype_dropped_tail, typed_text_observed};
+use serde_json::json;
 
 use super::impl_::{
-    element_target_rect, focus_by_pixel, focus_cached_element_for_foreground,
-    overlay_glide_to_target, pin_overlay_above, position_keyboard_cursor, resolve_cursor_key,
-    resolve_onscreen_point_with_scroll, ToolState,
+    element_target_rect, focus_cached_element_for_foreground, overlay_glide_to, pin_overlay_above,
+    position_keyboard_cursor, resolve_cursor_key, resolve_onscreen_point_with_scroll,
 };
 
-// ── type_text ─────────────────────────────────────────────────────────────────
-
-pub struct TypeTextTool {
-    pub(crate) state: Arc<ToolState>,
-}
-
-static TYPE_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-#[async_trait]
-impl Tool for TypeTextTool {
-    fn def(&self) -> &ToolDef {
-        TYPE_DEF.get_or_init(|| ToolDef {
-            name: "type_text".into(),
-            // Description ported from Swift `TypeTextTool.swift` with the
-            // Windows transport note.  Swift tries AXSetAttribute(kAXSelectedText)
-            // first, falls back to character-by-character CGEvent synthesis.
-            // Windows uses character-by-character PostMessage(WM_CHAR) to the
-            // window's focused child — there's no UIA equivalent of
-            // AXSelectedText wired up yet, so it's always the synthesis path.
-            description: "Insert text into the target pid via character-by-character \
-                PostMessage(WM_CHAR) to the focused window. No focus steal.\n\n\
-                Special keys (Return, Escape, arrows, Tab) go through `press_key` / \
-                `hotkey` — they are not text.\n\n\
-                **Routing on Windows.** `element_token` selects a specific UIA element \
-                and writes its ValuePattern value. For no-element foreground typing, a \
-                separate capability-gated path can use the exact focused UIA Document \
-                only when it is writable and empty. \
-                Eligibility depends on control capabilities and live focus, not app names. \
-                Chromium/Electron windows keep their existing boundary because a UIA \
-                value echo does not prove that the renderer accepted the text. The \
-                path reads the value and caret back; after SetValue starts, an \
-                unverifiable result requires a fresh observation before any retry and \
-                is never replayed through native input. This replaces the full \
-                ValuePattern value, so rich-text formatting and native undo behavior \
-                are not guaranteed; single-line Edit controls \
-                keep the existing input route. For other XAML / WinUI3 / UWP cases, \
-                use `element_token` from `get_window_state`; background WM_CHAR does \
-                not reach their CoreInput dispatcher. Native ConsoleHost on Windows ARM64 is \
-                hard-refused because it can \
-                accept synthesized Unicode events without delivering them; use a process \
-                or PTY setup channel instead. Legacy Win32 apps still use the PostMessage \
-                path, preserving the no-focus-steal property.\n\n\
-                `delay_ms` (0–200, default 0) sets the pace on the PostMessage and \
-                SendInput paths. 0 sends text in batches of up to 16 UTF-16 units; Return \
-                and Tab stay real key presses. A positive value sends one key per \
-                character with that pause, for debounced search boxes and \
-                autocomplete. If a target takes only part of a batch, the rest is \
-                retyped one paced key at a time. Ignored on the UIA path (SetValue is \
-                atomic).".into(),
-            input_schema: json!({
-                "type":"object","required":["text"],"properties":{
-                    "session": cua_driver_core::tool_schema::session_schema(),
-                    "scope":{"type":"string","enum":["window","desktop"],"description":"Use desktop with no pid/window_id to type into the current foreground application."},
-                    "pid":{"type":"integer","description":"Target process ID."},
-                    "text":{"type":"string","description":"Text to insert at the focused element's cursor."},
-                    "window_id":{"type":"integer","description":"HWND of the target window. Omit when element_token is supplied (the token carries it)."},
-                    "element_token":{"type":"string","pattern":"^s[0-9a-f]{8}:[0-9]+$","description":"Opaque element handle from get_window_state. When supplied, type_text writes through UIA ValuePattern and reads that exact element back by handle. The shared ActionResult is confirmed only when the complete expected value is synchronously visible. If SetValue succeeds but read-back is stale or unavailable, the result is unverifiable with no escalation; take a fresh snapshot before retrying because deferred providers may publish only after this call returns."},
-                    "x":{"type":"number","description":"Window-local screenshot-pixel X of the field to type into — the element px action form. Pass x,y (no element_token) and the tool pixel-clicks there to establish real renderer focus, then types. Use for Chromium/Electron inputs the UIA/WM_CHAR path can't reach. Read straight off the get_window_state PNG, same convention as click."},
-                    "y":{"type":"number","description":"Window-local screenshot-pixel Y of the field (see x)."},
-                    "delay_ms":{"type":"integer","minimum":0,"maximum":200,"description":"Milliseconds between characters. Default 0 sends batched key events; a positive value sends one key per character with this pause."},
-                    "delivery_mode": crate::input::delivery::delivery_mode_schema()
-                },"additionalProperties":false
-            }),
-            read_only: false, destructive: true, idempotent: false, open_world: true,
-        })
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        use crate::input::delivery::{DeliveryMode, EventKind};
-        use cua_driver_core::tool_args::ArgsExt;
-        let cursor_key = resolve_cursor_key(&args);
-        if args.get("scope").and_then(Value::as_str) == Some("desktop")
-            && args.get("pid").is_none()
-            && args.get("window_id").is_none()
-        {
-            let input = match parse_typed_projection::<TypeTextInput>("type_text", &args) {
-                Ok(input) => input,
-                Err(result) => return result,
-            };
-            let text =
-                cua_driver_core::text_sanitize::strip_trailing_agent_protocol_tags(&input.text)
-                    .into_owned();
+impl super::backend::Native {
+    pub(super) async fn deliver_type_text(
+        &self,
+        input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Text>,
+    ) -> ToolResult {
+        let cua_driver_core::os_backend::Input {
+            call,
+            action,
+            desktop,
+            pid,
+            window_id,
+            element: resolved,
+            point,
+        } = input;
+        let delivery = call.delivery;
+        let cua_driver_core::os_backend::Text { text, delay_ms, .. } = action;
+        use crate::input::delivery::EventKind;
+        let cursor_key = resolve_cursor_key(&call);
+        if desktop {
             let hwnd = match crate::input::mouse::foreground_window() {
                 Ok(hwnd) => hwnd,
                 Err(error) => return ToolResult::error(error.to_string()),
             };
-            position_keyboard_cursor(&self.state, &args, hwnd, None).await;
+            position_keyboard_cursor(&self.state, &call, hwnd, None).await;
             let text_len = text.chars().count();
-            if args.get("element_token").is_none()
-                && args.get("x").is_none()
-                && args.get("y").is_none()
-            {
+            if point.is_none() {
                 if let Some(result) = try_focused_document_route(hwnd, None, &text, text_len).await
                 {
                     return result;
                 }
             }
-            return match tokio::task::spawn_blocking(move || {
-                crate::input::send_text_synthesized(hwnd, &text)
-            })
-            .await
+            return match spawn_blocking(move || crate::input::send_text_synthesized(hwnd, &text))
+                .await
             {
                 Ok(Ok(())) => ToolResult::text(format!(
                     "Typed {text_len} character(s) into the foreground application (scope:desktop)."
@@ -126,129 +53,67 @@ impl Tool for TypeTextTool {
                     "scope": "desktop", "path": "SendInput", "characters": text_len,
                     "effect": "unverifiable"
                 })),
-                Ok(Err(error)) => crate::typing_turn::foreground_input_error(error),
+                Ok(Err(error)) => foreground_input_error(error, hwnd),
                 Err(error) => ToolResult::error(format!("desktop type task failed: {error}")),
             };
         }
-        let text_raw = match args.require_str("text") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        // Strip trailing agent-protocol closing tags before delivery —
-        // catches the case where an LLM hallucinated its own tool-
-        // invocation tags into the text param (see text_sanitize docs).
-        // Returns Cow::Borrowed on the no-match fast path so the common
-        // case is allocation-free.
-        let text = cua_driver_core::text_sanitize::strip_trailing_agent_protocol_tags(&text_raw)
-            .into_owned();
-        let raw_pid = match args.require_i64("pid") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let pid = raw_pid as u32;
-        let resolved = match self.state.snapshots.resolve(pid as i32, &args) {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
-        let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(args.opt_u64("window_id"));
+        use crate::input::delivery::DeliveryMode;
+        let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(window_id);
         if let Some(refusal) = super::impl_::refuse_if_disabled(pid, &admitted, "type_text").await {
             return refusal;
         }
-        let delivery = DeliveryMode::from_args(&args);
 
-        // ── px form: focus by pixel-click, then type into the focused element ──
-        // Pass x,y (no element_token) for an *element px action*: pixel-click the
-        // field to give the Chromium/Electron renderer the real keyboard focus the
-        // UIA/WM_CHAR path can't establish on its own, then fall through to the
-        // focused-window WM_CHAR path below (which lands once focused). Reuses
-        // ClickTool's exact coordinate translation + delivery_mode. Mirrors macOS.
+        let delay_ms = cua_driver_core::pacing::delay(delay_ms);
+        let px_focus = point.is_some();
+        let hwnd = match super::impl_::keyboard_target(
+            self,
+            pid,
+            hwnd_opt,
+            point,
+            &call,
+            delivery.is_foreground(),
+        )
+        .await
         {
-            let px = args.get("x").and_then(|v| v.as_f64());
-            let py = args.get("y").and_then(|v| v.as_f64());
-            if let (Some(cx), Some(cy)) = (px, py) {
-                if elem_idx.is_some() {
-                    return ToolResult::error(
-                        "Pass either element_token (ax) or x,y (px) to type_text, not both.",
-                    );
-                }
-                let from_zoom = args
-                    .get("from_zoom")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if let Err(e) = focus_by_pixel(
-                    &self.state,
-                    pid,
-                    hwnd_opt,
-                    cx,
-                    cy,
-                    delivery.is_foreground(),
-                    args.opt_str("session"),
-                    args.opt_str("_session_id"),
-                    from_zoom,
-                    false,
-                )
-                .await
-                {
-                    return e;
-                }
-                // elem_idx stays None → the type path below writes to the now-
-                // focused element via the WM_CHAR (key_events) rung.
+            Ok(hwnd) => hwnd,
+            Err(error) => return error,
+        };
+        if elem_idx.is_none() && delivery.is_background() && !px_focus {
+            if let Some(refusal) =
+                super::impl_::refuse_if_window_unanswered(hwnd, "type_text").await
+            {
+                return refusal;
             }
         }
-
-        // Same no-raise guard as click: a XAML/WPF ValuePattern.SetValue handler
-        // calls UIElement.Focus()→SetForegroundWindow; WS_EX_NOACTIVATE on the
-        // target makes that a no-op while the value still gets set. Safe because
-        // type_text never uses the SendInput foreground-swap path. No-op for
-        // delivery_mode:"foreground" and when no window_id was given.
-        let _noact = match (delivery != DeliveryMode::Foreground, hwnd_opt) {
-            (true, Some(h)) => Some(crate::input::NoActivateGuard::arm(
-                windows::Win32::Foundation::HWND(h as *mut _),
-            )),
-            _ => None,
-        };
-        let _delay_ms = cua_driver_core::type_pacing::delay_from_args(&args);
-        let hwnd = match hwnd_opt {
-            Some(h) => h,
-            None => {
-                let windows = tokio::task::spawn_blocking({
-                    let admitted = admitted.clone();
-                    move || {
-                        let _admission = &admitted;
-                        crate::win32::list_windows(Some(pid))
-                    }
-                })
+        // SetWindowLongPtr can block on a hung app. Probe before arming this guard.
+        let _noact =
+            match super::impl_::background_guard(hwnd_opt, delivery != DeliveryMode::Foreground)
                 .await
-                .unwrap_or_default();
-                match windows.first() {
-                    Some(w) => w.hwnd,
-                    None => {
-                        return ToolResult::error(format!(
-                            "No windows found for pid {pid}. Provide window_id."
-                        ))
-                    }
-                }
-            }
-        };
+            {
+                Ok(guard) => guard,
+                Err(refusal) => return refusal,
+            };
         if let Some(element) = admitted.as_ref() {
             let (cx, cy) = element.center;
             pin_overlay_above(&cursor_key, hwnd);
-            overlay_glide_to_target(
+            overlay_glide_to(
                 &cursor_key,
                 cx as f64,
                 cy as f64,
                 element_target_rect(Some(element), (0, 0)),
-            )
-            .await;
+            );
+            if let Some(refusal) =
+                super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "type_text")
+            {
+                return refusal;
+            }
             self.state
                 .cursor_registry
-                .update_position(&cursor_key, cx as f64, cy as f64);
-        } else if args.get("x").and_then(Value::as_f64).is_none()
-            || args.get("y").and_then(Value::as_f64).is_none()
-        {
+                .remember_position(&cursor_key, cx as f64, cy as f64);
+        } else if point.is_none() {
             // Untargeted text still gives a named session visible feedback:
             // its remembered position, or the window centre on the first action.
-            position_keyboard_cursor(&self.state, &args, hwnd, None).await;
+            position_keyboard_cursor(&self.state, &call, hwnd, None).await;
         }
         let text_len = text.chars().count();
 
@@ -269,11 +134,19 @@ impl Tool for TypeTextTool {
             crate::terminal::TypeTextPolicy::Supported => {}
         }
 
+        // A renderer ValuePattern write changes the value without supplying the
+        // InputEvent payload that event-driven editors consume. Refuse before
+        // SetValue; explicit set_value and foreground input remain separate.
+        //
         // Refuse known background drops before the final WM_CHAR path. WPF is
         // conditional: indexed text still has a working UIA ValuePattern route,
         // while unindexed text would be posted to the top-level and disappear.
         if delivery.is_background()
-            && (crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::TextInput)
+            && ((admitted
+                .as_ref()
+                .is_some_and(|element| element.in_web_content)
+                && crate::input::has_chromium_descendant(hwnd))
+                || crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::TextInput)
                 || (elem_idx.is_none() && crate::input::delivery::is_wpf_target_window(hwnd)))
         {
             return crate::input::delivery::background_unavailable_error(
@@ -289,11 +162,7 @@ impl Tool for TypeTextTool {
         // rejected (daemon not at UIAccess integrity), it returns an error
         // rather than a false success.
         if delivery == DeliveryMode::Foreground {
-            if elem_idx.is_none()
-                && args.get("element_token").is_none()
-                && args.get("x").is_none()
-                && args.get("y").is_none()
-            {
+            if elem_idx.is_none() && point.is_none() {
                 if let Some(result) =
                     try_focused_document_route(hwnd, Some(pid), &text, text_len).await
                 {
@@ -328,15 +197,14 @@ impl Tool for TypeTextTool {
                 None
             };
             let text_fg = text.clone();
-            let fg_delay_ms = _delay_ms;
-            let r = tokio::task::spawn_blocking({
+            let r = spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
                     crate::input::send_text_synthesized_paced_after_focus(
                         hwnd,
                         &text_fg,
-                        fg_delay_ms,
+                        delay_ms,
                         || {
                             if let Some((idx, point)) = focus_target {
                                 focus_cached_element_for_foreground(
@@ -354,7 +222,7 @@ impl Tool for TypeTextTool {
             .await;
             return match r {
                 Ok(Ok(())) => ToolResult::text(format!(
-                    "✅ Typed {text_len} char(s) on pid {raw_pid} via SendInput (delivery_mode:foreground)."
+                    "✅ Typed {text_len} char(s) on pid {pid} via SendInput (delivery_mode:foreground)."
                 ))
                 .with_structured(serde_json::json!({
                     "path": "key_events",
@@ -364,7 +232,7 @@ impl Tool for TypeTextTool {
                     // foreground IS the escalated rung (mirrors macOS PATH_KEY_EVENTS_FG).
                     "effect": "unverifiable",
                 })),
-                Ok(Err(e)) => crate::typing_turn::foreground_input_error(e),
+                Ok(Err(e)) => foreground_input_error(e, hwnd),
                 Err(e)     => ToolResult::error(format!("Task error: {e}")),
             };
         }
@@ -374,19 +242,15 @@ impl Tool for TypeTextTool {
         // duration of the keystrokes (both XAML/UIA and PostMessage paths).
         pin_overlay_above(&cursor_key, hwnd);
 
-        // Glide the agent cursor onto the field being typed into, so the viewer
-        // can see *where* the agent is typing — same visual feedback as a click.
-        // Only when an element_index is supplied (we have its cached center);
-        // the focused-element path has no resolvable position to point at.
+        // The shared cursor-positioning block above already glided onto the
+        // target element; emit the click pulse here for visual feedback.
         if let Some(element) = admitted.as_ref() {
             let (cx, cy) = element.center;
-            overlay_glide_to_target(
-                &cursor_key,
-                cx as f64,
-                cy as f64,
-                element_target_rect(Some(element), (0, 0)),
-            )
-            .await;
+            if let Some(refusal) =
+                super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "type_text")
+            {
+                return refusal;
+            }
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse {
@@ -408,11 +272,11 @@ impl Tool for TypeTextTool {
         //    for WPF / WinForms / UWP / XAML and many web inputs, sets the value
         //    through the accessibility channel (no keystrokes), and the `_noact`
         //    guard blocks any self-foreground — so it never raises. Auto-falls-
-        //    back to the WM_CHAR path below if the element has no ValuePattern
+        //    back to the WM_CHAR path below if the element has no writable ValuePattern
         //    (most legacy Win32 EDITs consume WM_CHAR fine without focus steal).
         if let Some(idx) = elem_idx {
             let text_for_uia = text.clone();
-            let set_result = tokio::task::spawn_blocking({
+            let set_result = spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
@@ -428,9 +292,15 @@ impl Tool for TypeTextTool {
                     };
                     let elem: IUIAutomationElement =
                         unsafe { IUIAutomationElement::from_raw(ptr as *mut _) };
-                    let result = (|| -> anyhow::Result<(String, String)> {
-                        let pattern = unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) }?;
-                        let vp: IUIAutomationValuePattern = pattern.cast()?;
+                    let pattern = unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) }
+                        .and_then(|pattern| pattern.cast::<IUIAutomationValuePattern>())
+                        .ok()
+                        // Read-only controls can still handle WM_CHAR. Skip SetValue
+                        // before dispatch only when the provider confirms read-only.
+                        .filter(|vp| {
+                            !unsafe { vp.CurrentIsReadOnly() }.is_ok_and(|flag| flag.as_bool())
+                        });
+                    let result = attempt_value_write(pattern, |vp| {
                         // Shield the SetValue against host self-foreground. A
                         // Chromium/Electron (or XAML) ValuePattern.SetValue handler
                         // calls SetForegroundWindow(self), which WS_EX_NOACTIVATE
@@ -438,37 +308,67 @@ impl Tool for TypeTextTool {
                         // top-level can't be foregrounded) while the a11y-channel
                         // SetValue still lands. Same fix as the UIA Invoke path.
                         crate::uia::fg_bypass::run_with_uwp_bypass(hwnd as isize, || unsafe {
-                            // ValuePattern has no caret/selection insertion API. Preserve
-                            // the current document and append as the deterministic
-                            // background fallback; replacing the whole value violates
-                            // type_text's insertion contract for editors.
-                            let current = vp
-                                .CurrentValue()
-                                .map(|value| value.to_string())
-                                .unwrap_or_default();
-                            let inserted = format!("{current}{text_for_uia}");
-                            vp.SetValue(&BSTR::from(inserted.as_str()))?;
-                            Ok((current, inserted))
+                            // ValuePattern has no caret/selection insertion API. Read
+                            // the caret or selection from TextPattern and splice the
+                            // text in there, replacing a selection the way a keystroke
+                            // would (a Save dialog preselects the file name). When the
+                            // selection is unreadable, append, and say so in the result.
+                            // A value that cannot be read is never written: the write
+                            // would replace the whole document.
+                            let current = vp.CurrentValue().ok()?.to_string();
+                            let split = read_text_selection_split(&elem);
+                            let insertion = plan_value_insertion(
+                                &current,
+                                split
+                                    .as_ref()
+                                    .map(|(p, sel, sfx)| (p.as_str(), sel.as_str(), sfx.as_str())),
+                                &text_for_uia,
+                            );
+                            let status = vp.SetValue(&BSTR::from(insertion.value.as_str()));
+                            Some((current, insertion, status))
                         })
-                    })()
-                    .ok();
+                    });
                     std::mem::forget(elem);
                     result
                 }
             })
-            .await
-            .unwrap_or(None);
-            if let Some((before, expected)) = set_result {
+            .await;
+            let Ok(set_result) = set_result else {
+                return ToolResult::error(
+                    "UIA write task failed. The text may have been applied. Take a fresh snapshot before retrying.",
+                );
+            };
+            if let Some(attempt) = set_result {
+                let ValueAttempt::Written(ValueWrite {
+                    before,
+                    insertion,
+                    provider_failed,
+                }) = attempt
+                else {
+                    return crate::input::delivery::background_unavailable_error(
+                        hwnd,
+                        EventKind::TextInput,
+                    );
+                };
+                let ValueInsertion {
+                    value: expected,
+                    insertion_known,
+                } = insertion;
                 // Read the value back by element handle — focus-independent
                 // (works regardless of which window is foreground), proving the
                 // a11y write actually took rather than trusting SetValue's
                 // return alone.
-                let verify = tokio::task::spawn_blocking({
+                let verify = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
                         let value = read_cached_element_value(&admitted);
-                        classify_value_write_readback(value.as_deref(), &before, &expected)
+                        classify_value_write_readback(
+                            value.as_deref(),
+                            &before,
+                            &expected,
+                            insertion_known,
+                        )
                     }
                 })
                 .await
@@ -490,6 +390,12 @@ impl Tool for TypeTextTool {
                 let verified = verify == "confirmed" && !ax_echo_surface;
                 let (mark, note) = if verified {
                     ("✅ Wrote", String::new())
+                } else if provider_failed {
+                    (
+                        "📨 Attempted (unverified)",
+                        " — SetValue returned an error and may have applied the text. Take a fresh snapshot before retrying."
+                            .to_string(),
+                    )
                 } else if ax_echo_surface {
                     (
                         "📨 Sent (unverified)",
@@ -500,6 +406,15 @@ impl Tool for TypeTextTool {
                       field)."
                             .to_string(),
                     )
+                } else if verify == "insertion_point_unknown" {
+                    (
+                        "📨 Appended (insertion point unknown)",
+                        " — the field already held text and its caret or selection \
+                         could not be read, so the text was added at the end. If a \
+                         fresh snapshot shows the wrong value, use set_value to \
+                         replace it."
+                            .to_string(),
+                    )
                 } else {
                     (
                         "📨 Accepted (verification pending)",
@@ -508,7 +423,7 @@ impl Tool for TypeTextTool {
                     )
                 };
                 return ToolResult::text(format!(
-                    "{mark} {text_len} char(s) on pid {raw_pid} via UIA ValuePattern \
+                    "{mark} {text_len} char(s) on pid {pid} via UIA ValuePattern \
                      (element_index=[{idx}]; verify: {verify}).{note}"
                 ))
                 .with_structured({
@@ -517,7 +432,7 @@ impl Tool for TypeTextTool {
                     // that we refuse to trust is "unverifiable". Only the echo
                     // recommends pixel escalation.
                     let mut s = value_write_structured_result(text_len, verify, verified);
-                    if ax_echo_surface {
+                    if ax_echo_surface && !provider_failed {
                         // Electron UIA echo → the element px action is the next rung,
                         // not foreground (it's a renderer-focus problem, not an
                         // activation one).
@@ -533,7 +448,7 @@ impl Tool for TypeTextTool {
                     s
                 });
             }
-            // ValuePattern unavailable → fall through to the WM_CHAR path.
+            // ValuePattern unavailable or read-only → fall through to the WM_CHAR path.
         }
 
         // 2. No element_index on a WPF target: WM_CHAR is dropped and there's no
@@ -562,62 +477,120 @@ impl Tool for TypeTextTool {
         let text_for_post = text.clone();
         let verify_pid = pid;
         let verify_idx = elem_idx;
-        let delay_ms = _delay_ms;
-        let result = tokio::task::spawn_blocking({
+        let targeted = elem_idx.is_some() || admitted.is_some() || px_focus;
+        enum BackgroundTextOutcome {
+            Refused(
+                cua_driver_core::unfocused_text::UntargetedTextRefusal,
+                String,
+            ),
+            Posted {
+                post_res: anyhow::Result<()>,
+                before: Option<String>,
+                after: Option<String>,
+                observed: bool,
+            },
+        }
+        let result = spawn_blocking({
             let admitted = admitted.clone();
             move || {
                 let _admission = &admitted;
+                // Resolved once, before the first post: the text itself can
+                // move focus or change which controls are usable.
+                let route = cua_driver_core::unfocused_text::decide_untargeted_background_text_route(
+                    targeted,
+                    hwnd,
+                    || {
+                        crate::input::is_chromium_target_window(hwnd)
+                            || crate::input::has_chromium_descendant(hwnd)
+                    },
+                    || crate::input::keyboard::probe_unfocused_text_target(hwnd, pid),
+                );
+                let inferred = match route {
+                    cua_driver_core::unfocused_text::UntargetedTextRoute::Refuse(refusal) => {
+                        return BackgroundTextOutcome::Refused(
+                            refusal,
+                            crate::input::delivery::read_class_name(hwnd),
+                        );
+                    }
+                    cua_driver_core::unfocused_text::UntargetedTextRoute::DirectUnfocusedControl(target) => {
+                        Some(target)
+                    }
+                    cua_driver_core::unfocused_text::UntargetedTextRoute::UseFrame => None,
+                };
                 // Prefer a focus-independent read of the *specific* cached element
                 // when we have its index; only fall back to the (flaky, focus-
                 // dependent) system focused element when typing into "whatever is
-                // focused" with no element_token.
+                // focused" with no element_token. An inferred control does not
+                // have focus, and the focused element is scoped only by pid, so
+                // it may describe another window: leave that text unverified.
                 let read = |idx: Option<usize>| match idx {
                     Some(_) => read_cached_element_value(&admitted),
+                    None if inferred.is_some() => None,
                     None => read_focused_value_uia(verify_pid),
                 };
-                let before = read(verify_idx);
-                let mut post_res =
-                    crate::input::post_type_text_with_delay(hwnd, &text_for_post, delay_ms);
-                std::thread::sleep(std::time::Duration::from_millis(40));
-                let mut after = read(verify_idx);
-                // Read the field back, wait for it to settle, and retype only
-                // the tail the target dropped. Bounded; never retypes unless a
-                // non-empty strict prefix of the text is proven to be there.
-                for _ in 0..MAX_TAIL_RETRIES {
-                    if post_res.is_err() {
-                        break;
-                    }
-                    let settled = settle_value(|| read(verify_idx), after.clone());
-                    after = settled;
-                    let (Some(b), Some(a)) = (before.as_deref(), after.as_deref()) else {
-                        break;
-                    };
-                    match plan_tail_retry(b, a, &text_for_post) {
-                        TailPlan::Retype(tail) => {
-                            // A target that took only part of the batch gets
-                            // the rest one paced key at a time.
-                            post_res = crate::input::post_type_text_with_delay(
+                // An element with its own child HWND gets the text directly:
+                // with no active window in the session the frame has no
+                // focused descendant, and text posted to it is dropped (#6104).
+                let exact = verify_idx.and_then(|_| {
+                    let element = admitted.as_ref()?;
+                    exact_background_text_target(
+                        element.native_window_handle(),
+                        hwnd,
+                        |native| {
+                            super::press_key::element_in_embedded_webview(
+                                Some(native),
                                 hwnd,
-                                &tail,
-                                delay_ms.max(cua_driver_core::type_pacing::TAIL_DELAY_MS),
-                            );
-                            std::thread::sleep(std::time::Duration::from_millis(40));
-                            after = read(verify_idx);
-                        }
-                        TailPlan::Done => break,
-                    }
-                }
-                let observed = post_message_readback_observed(
+                                crate::input::is_chromium_target_window,
+                                super::press_key::native_parent,
+                            )
+                        },
+                        |native| super::press_key::native_target_in_window(native, hwnd, pid),
+                    )
+                });
+                let post = |text: &str, delay: u64| match exact.or(inferred) {
+                    Some(target) => crate::input::keyboard::post_type_text_to_hwnd_with_delay(
+                        target, text, delay,
+                    ),
+                    None => crate::input::post_type_text_with_delay(hwnd, text, delay),
+                };
+                let before = read(verify_idx);
+                // A target that took only part of the batch gets the rest one
+                // paced key at a time.
+                let (post_res, after) = retype_dropped_tail(
+                    before.as_deref(),
+                    &text_for_post,
+                    post(&text_for_post, delay_ms),
+                    || read(verify_idx),
+                    |tail| post(tail, delay_ms.max(cua_driver_core::pacing::TAIL_DELAY_MS)),
+                );
+                let observed = typed_text_observed(
                     before.as_deref(),
                     after.as_deref(),
                     &text_for_post,
                 );
-                (post_res, before, after, observed)
+                BackgroundTextOutcome::Posted {
+                    post_res,
+                    before,
+                    after,
+                    observed,
+                }
             }
         })
         .await;
         match result {
-            Ok((Ok(()), before, after, observed)) => {
+            Ok(BackgroundTextOutcome::Refused(refusal, target_class)) => {
+                cua_driver_core::unfocused_text::unfocused_text_refusal_result(
+                    hwnd,
+                    &target_class,
+                    refusal,
+                )
+            }
+            Ok(BackgroundTextOutcome::Posted {
+                post_res: Ok(()),
+                before,
+                after,
+                observed,
+            }) => {
                 // Three-way verdict. Crucially, "couldn't read the field" is NOT
                 // the same as "the text didn't land": on Windows, UIA's
                 // GetFocusedElement is system-wide (unlike macOS's per-app
@@ -631,14 +604,21 @@ impl Tool for TypeTextTool {
                 // prove final state from a fresh snapshot before any retry.
                 match (&before, &after) {
                     (Some(_), Some(_)) if observed => ToolResult::text(format!(
-                        "📨 Sent {text_len} char(s) to pid {raw_pid} via PostMessage \
-                         ({_delay_ms}ms delay; the field changed and now contains the \
+                        "📨 Sent {text_len} char(s) to pid {pid} via PostMessage \
+                         ({delay_ms}ms delay; the field now contains the \
                          requested text, but the insertion point is not known). Take a \
                          fresh snapshot to verify the intended final value before retrying."
                     ))
                     .with_structured(changed_contains_post_message_result(text_len)),
+                    (Some(b), Some(a)) if b == a => ToolResult::text(format!(
+                        "📨 Sent {text_len} char(s) to pid {pid} via PostMessage, but \
+                         the focused field's value is unchanged: the text was dropped, or it \
+                         replaced an identical selection. Take a fresh snapshot before \
+                         retrying; if it did not land, retry with delivery_mode:\"foreground\"."
+                    ))
+                    .with_structured(unchanged_post_message_result(text_len)),
                     (Some(_), Some(_)) => ToolResult::text(format!(
-                        "📨 Sent {text_len} char(s) to pid {raw_pid} via PostMessage, but \
+                        "📨 Sent {text_len} char(s) to pid {pid} via PostMessage, but \
                          the focused field's value did not contain the requested text \
                          after dispatch — delivery was incomplete or dropped (e.g. a \
                          VCL/LibreOffice grid not in cell-edit mode). \
@@ -646,7 +626,7 @@ impl Tool for TypeTextTool {
                     ))
                     .with_structured(serde_json::json!({
                         "path": "key_events", "characters": text_len,
-                        "verified": false, "verify": "unchanged",
+                        "verified": false, "verify": "missing",
                         "effect": "unverifiable",
                         "escalation": {
                             "recommended": "foreground",
@@ -656,8 +636,8 @@ impl Tool for TypeTextTool {
                         },
                     })),
                     _ => ToolResult::text(format!(
-                        "📨 Sent {text_len} char(s) to pid {raw_pid} via PostMessage \
-                         ({_delay_ms}ms delay; not verified — could not read \
+                        "📨 Sent {text_len} char(s) to pid {pid} via PostMessage \
+                         ({delay_ms}ms delay; not verified — could not read \
                          the focused field back, e.g. the target isn't foreground or \
                          exposes no ValuePattern). If it didn't land, retry with \
                          delivery_mode:\"foreground\"."
@@ -675,9 +655,65 @@ impl Tool for TypeTextTool {
                     })),
                 }
             }
-            Ok((Err(e), _, _, _)) => ToolResult::error(e.to_string()),
+            Ok(BackgroundTextOutcome::Posted {
+                post_res: Err(e), ..
+            }) => ToolResult::error(e.to_string()),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
+    }
+}
+
+/// The HWND that element-addressed background text is posted to, when the
+/// element is a native child control of the admitted window `owner`. `None`
+/// keeps the frame route: windowless elements, the frame itself, embedded
+/// WebView content (which needs its renderer's focused child), and handles
+/// outside the admitted window.
+fn exact_background_text_target(
+    native: Option<u64>,
+    owner: u64,
+    in_webview: impl Fn(u64) -> bool,
+    in_window: impl Fn(u64) -> bool,
+) -> Option<u64> {
+    native.filter(|&target| target != owner && !in_webview(target) && in_window(target))
+}
+
+#[cfg(test)]
+mod exact_text_target_tests {
+    use super::exact_background_text_target;
+
+    const OWNER: u64 = 0x100;
+    const EDIT: u64 = 0x200;
+
+    #[test]
+    fn native_child_control_receives_its_own_text() {
+        assert_eq!(
+            exact_background_text_target(Some(EDIT), OWNER, |_| false, |h| h == EDIT),
+            Some(EDIT)
+        );
+    }
+
+    #[test]
+    fn other_elements_keep_the_frame_route() {
+        // Windowless element.
+        assert_eq!(
+            exact_background_text_target(None, OWNER, |_| false, |_| true),
+            None
+        );
+        // The element is the frame itself.
+        assert_eq!(
+            exact_background_text_target(Some(OWNER), OWNER, |_| false, |_| true),
+            None
+        );
+        // Embedded WebView content.
+        assert_eq!(
+            exact_background_text_target(Some(EDIT), OWNER, |_| true, |_| true),
+            None
+        );
+        // A handle outside the admitted window.
+        assert_eq!(
+            exact_background_text_target(Some(EDIT), OWNER, |_| false, |_| false),
+            None
+        );
     }
 }
 
@@ -691,7 +727,7 @@ async fn try_focused_document_route(
         return None;
     }
     let text = text.to_owned();
-    let outcome = tokio::task::spawn_blocking(move || {
+    let outcome = spawn_blocking(move || {
         crate::uia::focused_document::try_type_focused_document_append(hwnd, expected_pid, &text)
     })
     .await
@@ -711,6 +747,9 @@ fn focused_document_tool_result(
 
     match outcome {
         FocusedDocumentTypeOutcome::NotApplicable => None,
+        FocusedDocumentTypeOutcome::Unanswered => Some(ToolResult::error(
+            "The target did not answer UI Automation in time; nothing was written and no keys were sent. Retry when the app responds.",
+        )),
         FocusedDocumentTypeOutcome::Confirmed => Some(
             ToolResult::text(format!(
                 "Wrote and verified {text_len} character(s) in the focused Document; caret is at the document end."
@@ -772,6 +811,10 @@ mod focused_document_result_tests {
         assert_eq!(confirmed.route, ActionRoute::Accessibility);
         assert_eq!(confirmed.effect, ActionEffect::Confirmed);
 
+        let unanswered = focused_document_tool_result(FocusedDocumentTypeOutcome::Unanswered, 12)
+            .expect("unanswered focused-document output");
+        assert_eq!(unanswered.is_error, Some(true));
+
         let unknown = focused_document_tool_result(
             FocusedDocumentTypeOutcome::Unknown("value read-back failed"),
             12,
@@ -785,107 +828,6 @@ mod focused_document_result_tests {
         assert_eq!(unknown.route, ActionRoute::Accessibility);
         assert_eq!(unknown.effect, ActionEffect::Unverifiable);
     }
-}
-
-const MAX_TAIL_RETRIES: usize = 2;
-
-#[derive(Debug, PartialEq, Eq)]
-enum TailPlan {
-    /// Nothing provable to repair (complete, nothing landed, or garbled).
-    Done,
-    /// The target dropped the end of the text; type exactly this tail.
-    Retype(String),
-}
-
-fn normalize_newlines(s: &str) -> String {
-    s.chars().filter(|c| *c != '\r').collect()
-}
-
-/// The text `after` has that `before` did not: strip the common prefix and
-/// suffix of the two values. Newlines are normalized (Edit controls store
-/// Enter as CRLF).
-fn inserted_segment(before: &str, after: &str) -> String {
-    let b: Vec<char> = normalize_newlines(before).chars().collect();
-    let a: Vec<char> = normalize_newlines(after).chars().collect();
-    let p = b.iter().zip(a.iter()).take_while(|(x, y)| x == y).count();
-    let s = b[p..]
-        .iter()
-        .rev()
-        .zip(a[p..].iter().rev())
-        .take_while(|(x, y)| x == y)
-        .count();
-    a[p..a.len() - s].iter().collect()
-}
-
-/// Decide whether a typing diff can be repaired by retyping a tail. Only a
-/// non-empty strict prefix of the requested text counts: an empty insert means
-/// the target ignores WM_CHAR (retrying cannot help), and a non-prefix insert
-/// is reordered or garbled (retyping would make it worse).
-fn plan_tail_retry(before: &str, after: &str, requested: &str) -> TailPlan {
-    let want = normalize_newlines(requested);
-    let got = inserted_segment(before, after);
-    if got.is_empty() || got.len() >= want.len() || !want.starts_with(&got) {
-        return TailPlan::Done;
-    }
-    TailPlan::Retype(want[got.len()..].to_string())
-}
-
-/// Poll `read` until two consecutive reads agree (or ~600 ms pass), so the
-/// diff is taken after the target has drained its queue.
-fn settle_value(read: impl Fn() -> Option<String>, mut last: Option<String>) -> Option<String> {
-    for _ in 0..20 {
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        let now = read();
-        if now == last {
-            return now;
-        }
-        last = now;
-    }
-    last
-}
-
-#[cfg(test)]
-mod tail_retry_tests {
-    use super::*;
-
-    #[test]
-    fn complete_insert_needs_no_retry() {
-        assert_eq!(plan_tail_retry("ab", "abXY\r\nZ", "XY\nZ"), TailPlan::Done);
-    }
-
-    #[test]
-    fn dropped_tail_is_retyped() {
-        assert_eq!(
-            plan_tail_retry("", "hello wo", "hello world!"),
-            TailPlan::Retype("rld!".into())
-        );
-    }
-
-    #[test]
-    fn insert_in_the_middle_is_diffed() {
-        assert_eq!(
-            plan_tail_retry("ad", "abcd", "bcXY"),
-            TailPlan::Retype("XY".into())
-        );
-    }
-
-    #[test]
-    fn nothing_landed_or_garbled_is_not_retyped() {
-        assert_eq!(plan_tail_retry("x", "x", "abc"), TailPlan::Done);
-        assert_eq!(plan_tail_retry("", "acb", "abc"), TailPlan::Done);
-    }
-}
-
-fn post_message_readback_observed(
-    before: Option<&str>,
-    after: Option<&str>,
-    requested_text: &str,
-) -> bool {
-    matches!(
-        (before, after),
-        (Some(before), Some(after))
-            if before != after && after.contains(requested_text)
-    )
 }
 
 fn value_write_structured_result(
@@ -902,6 +844,21 @@ fn value_write_structured_result(
     })
 }
 
+fn unchanged_post_message_result(text_len: usize) -> serde_json::Value {
+    serde_json::json!({
+        "path": "key_events",
+        "characters": text_len,
+        "verified": false,
+        "verify": "unchanged",
+        "effect": "unverifiable",
+        "escalation": {
+            "recommended": "foreground",
+            "reason": "the field kept its value: re-call with delivery_mode:\"foreground\" if a \
+                       fresh snapshot shows the text did not land."
+        },
+    })
+}
+
 fn changed_contains_post_message_result(text_len: usize) -> serde_json::Value {
     serde_json::json!({
         "path": "key_events",
@@ -914,31 +871,13 @@ fn changed_contains_post_message_result(text_len: usize) -> serde_json::Value {
 
 #[cfg(test)]
 mod post_message_readback_tests {
-    use super::{changed_contains_post_message_result, post_message_readback_observed};
+    use super::{changed_contains_post_message_result, unchanged_post_message_result};
 
     #[test]
-    fn observes_only_a_changed_value_containing_the_requested_text() {
-        assert!(post_message_readback_observed(
-            Some("prefix"),
-            Some("prefixhello"),
-            "hello"
-        ));
-        assert!(!post_message_readback_observed(None, None, "hello"));
-        assert!(!post_message_readback_observed(
-            Some("hello"),
-            Some("hello"),
-            "hello"
-        ));
-        assert!(!post_message_readback_observed(
-            Some(""),
-            Some("h"),
-            "hello"
-        ));
-        assert!(!post_message_readback_observed(
-            Some("before"),
-            Some("different"),
-            "hello"
-        ));
+    fn an_unchanged_value_is_unverifiable() {
+        let unchanged = unchanged_post_message_result(2);
+        assert_eq!(unchanged["verify"], "unchanged");
+        assert_eq!(unchanged["effect"], "unverifiable");
     }
 
     #[test]
@@ -963,14 +902,132 @@ mod post_message_readback_tests {
     }
 }
 
+struct ValueWrite {
+    before: String,
+    insertion: ValueInsertion,
+    provider_failed: bool,
+}
+
+enum ValueAttempt {
+    Written(ValueWrite),
+    /// The field's current value could not be read, so nothing was written.
+    Unreadable,
+}
+
+// Only the absence of a writable pattern permits WM_CHAR fallback. A provider
+// can apply the write and then return a COM error, so every attempt needs a
+// fresh read-back. A dispatch that returns None wrote nothing: its field's value
+// was unreadable.
+fn attempt_value_write<P, E>(
+    pattern: Option<P>,
+    dispatch: impl FnOnce(P) -> Option<(String, ValueInsertion, Result<(), E>)>,
+) -> Option<ValueAttempt> {
+    Some(match dispatch(pattern?) {
+        Some((before, insertion, status)) => ValueAttempt::Written(ValueWrite {
+            before,
+            insertion,
+            provider_failed: status.is_err(),
+        }),
+        None => ValueAttempt::Unreadable,
+    })
+}
+
+/// The value a ValuePattern write sets so that `text` lands where typing
+/// would put it.
+#[derive(Debug, PartialEq, Eq)]
+struct ValueInsertion {
+    value: String,
+    /// Whether the caret or selection was read. False when the field held text
+    /// and the write had to assume the caret sat at the end.
+    insertion_known: bool,
+}
+
+/// Plan a ValuePattern write from the field's `current` value and its
+/// TextPattern selection split as `(before, selected, after)`. The text
+/// replaces the selection (or goes in at a collapsed caret). A split that does
+/// not add up to `current` is stale and ignored; without one, the text is
+/// appended, which is only certain when the field is empty.
+fn plan_value_insertion(
+    current: &str,
+    selection: Option<(&str, &str, &str)>,
+    text: &str,
+) -> ValueInsertion {
+    match selection {
+        Some((before, selected, after)) if format!("{before}{selected}{after}") == current => {
+            ValueInsertion {
+                value: format!("{before}{text}{after}"),
+                insertion_known: true,
+            }
+        }
+        _ => ValueInsertion {
+            value: format!("{current}{text}"),
+            insertion_known: current.is_empty(),
+        },
+    }
+}
+
+/// Split a UIA element's text at its single selection (or caret) into
+/// `(before, selected, after)` through TextPattern. `None` when the element has
+/// no TextPattern or does not report exactly one selection range.
+fn read_text_selection_split(
+    elem: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> Option<(String, String, String)> {
+    use windows::core::Interface;
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationTextPattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
+        UIA_TextPatternId,
+    };
+    unsafe {
+        let pattern: IUIAutomationTextPattern = elem
+            .GetCurrentPattern(UIA_TextPatternId)
+            .ok()?
+            .cast()
+            .ok()?;
+        let document = pattern.DocumentRange().ok()?;
+        let selections = pattern.GetSelection().ok()?;
+        if selections.Length().ok()? != 1 {
+            return None;
+        }
+        let selection = selections.GetElement(0).ok()?;
+        let before = document.Clone().ok()?;
+        before
+            .MoveEndpointByRange(
+                TextPatternRangeEndpoint_End,
+                &selection,
+                TextPatternRangeEndpoint_Start,
+            )
+            .ok()?;
+        let after = document.Clone().ok()?;
+        after
+            .MoveEndpointByRange(
+                TextPatternRangeEndpoint_Start,
+                &selection,
+                TextPatternRangeEndpoint_End,
+            )
+            .ok()?;
+        Some((
+            before.GetText(-1).ok()?.to_string(),
+            selection.GetText(-1).ok()?.to_string(),
+            after.GetText(-1).ok()?.to_string(),
+        ))
+    }
+}
+
 fn classify_value_write_readback(
     value: Option<&str>,
     before: &str,
     expected: &str,
+    insertion_known: bool,
 ) -> &'static str {
     match value {
+        // The field holds what the driver wrote, but the driver guessed where
+        // the caret was. Reading the planned value back proves nothing about
+        // whether it is the value typing would have produced.
+        Some(value) if value == expected && value != before && !insertion_known => {
+            "insertion_point_unknown"
+        }
         Some(value) if value == expected && value != before => "confirmed",
-        // SetValue returned success. Some providers publish their new Value only
+        // Even after a COM error, a provider may publish its new value only
         // after this tool call unwinds, so an old or unreadable synchronous value
         // is pending verification, not evidence that the write failed.
         _ => "pending",
@@ -978,13 +1035,14 @@ fn classify_value_write_readback(
 }
 
 /// Read a **specific cached element's** text value by its `element_index`,
-/// for type_text read-back verification. Tries `ValuePattern.CurrentValue`
-/// then falls back to `TextPattern` document text. Unlike
+/// for type_text read-back verification. Tries `ValuePattern.CurrentValue`,
+/// then `TextPattern` document text, then `WM_GETTEXT` for non-password native
+/// Win32 `Edit` controls. Unlike
 /// [`read_focused_value_uia`] this is **focus-independent**: it reads the exact
 /// element the caller typed into (by handle, from the per-(pid,window) cache),
 /// so it works whether or not the target is the foreground window. Returns
-/// `None` if the index isn't cached or the element exposes no readable text
-/// pattern. Mirrors the cache-retain + `mem::forget` discipline of the
+/// `None` if the index isn't cached or no text source is available. Mirrors the
+/// cache-retain + `mem::forget` discipline of the
 /// ValuePattern.SetValue path so the cached COM ref isn't released.
 fn read_cached_element_value(
     admitted: &Option<crate::uia::snapshot::RetainedElement>,
@@ -1011,6 +1069,17 @@ fn read_cached_element_value(
                     .and_then(|r| r.GetText(-1).ok())
                     .map(|b| b.to_string())
             })
+            .or_else(|| {
+                if elem.CurrentIsPassword().is_ok_and(|flag| flag.as_bool()) {
+                    return None;
+                }
+                let native = elem
+                    .CurrentNativeWindowHandle()
+                    .ok()
+                    .map(|h| h.0 as isize)
+                    .filter(|&h| h != 0)?;
+                crate::uia::read_win32_edit_text(native)
+            })
     };
     // The cache guard owns the ref; don't let `elem`'s Drop release it.
     std::mem::forget(elem);
@@ -1019,54 +1088,162 @@ fn read_cached_element_value(
 
 /// Read the currently-focused UIA element's `ValuePattern` value **iff it
 /// belongs to `expect_pid`**, for type_text read-back verification.
-/// Self-contained COM (STA) init/teardown so it can be called from a
-/// `spawn_blocking` worker. Returns `None` if UIA is unreachable, nothing is
+/// Returns `None` if UIA is unreachable, nothing is
 /// focused, the focused element is owned by a different process (e.g. the
 /// target is backgrounded and system focus is on the user's foreground app —
 /// we must NOT read that element's value), or the focused element exposes no
 /// `ValuePattern` (most rich-text/document surfaces). Callers treat `None` as
-/// "could not confirm" rather than failure. Mirrors the focused-element read in
-/// the `debug_window_info` tool.
+/// "could not confirm" rather than failure.
 fn read_focused_value_uia(expect_pid: u32) -> Option<String> {
     use windows::core::Interface;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED,
-    };
-    use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationValuePattern, UIA_ValuePatternId,
-    };
+    use windows::Win32::UI::Accessibility::{IUIAutomationValuePattern, UIA_ValuePatternId};
 
-    let coinit_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
-    let value = (|| -> Option<String> {
-        let uia: IUIAutomation =
-            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
-        let focused = unsafe { uia.GetFocusedElement() }.ok()?;
-        // Scope to the target: system focus may be on a different app when the
-        // target is backgrounded; reading that element would give a bogus verdict.
-        if unsafe { focused.CurrentProcessId() }.ok()? as u32 != expect_pid {
+    let read = crate::uia::nav::with_client(|client| unsafe {
+        let focused = client.automation.GetFocusedElement().ok()?;
+        if focused.CurrentProcessId().ok()? as u32 != expect_pid {
             return None;
         }
-        let pattern = unsafe { focused.GetCurrentPattern(UIA_ValuePatternId) }.ok()?;
-        let vp: IUIAutomationValuePattern = pattern.cast().ok()?;
-        Some(unsafe { vp.CurrentValue() }.ok()?.to_string())
-    })();
-    if coinit_ok {
-        unsafe {
-            CoUninitialize();
-        }
-    }
-    value
+        let pattern = focused.GetCurrentPattern(UIA_ValuePatternId).ok()?;
+        let pattern: IUIAutomationValuePattern = pattern.cast().ok()?;
+        Some(pattern.CurrentValue().ok()?.to_string())
+    });
+    read.ok().flatten()
 }
 
 #[cfg(test)]
 mod value_write_readback_tests {
-    use super::{classify_value_write_readback, value_write_structured_result};
+    use super::{
+        classify_value_write_readback, plan_value_insertion, value_write_structured_result,
+        ValueInsertion,
+    };
+
+    #[test]
+    fn set_value_error_after_applying_text_still_requires_readback() {
+        let mut field = String::from("100");
+        let write = super::attempt_value_write(Some(&mut field), |field| {
+            let before = field.clone();
+            let insertion = plan_value_insertion(&before, Some(("100", "", "")), "Q");
+            field.clone_from(&insertion.value);
+            Some((before, insertion, Err("E_FAIL")))
+        })
+        .expect("an attempted SetValue must not fall through to WM_CHAR");
+        let super::ValueAttempt::Written(write) = write else {
+            panic!("a readable value is written");
+        };
+        assert!(write.provider_failed);
+        assert_eq!(field, "100Q");
+        for (observed, expected) in [
+            (Some(field.as_str()), "confirmed"),
+            (Some("100"), "pending"),
+            (None, "pending"),
+        ] {
+            assert_eq!(
+                classify_value_write_readback(
+                    observed,
+                    &write.before,
+                    &write.insertion.value,
+                    write.insertion.insertion_known,
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_value_is_never_written() {
+        let attempt = super::attempt_value_write::<(), ()>(Some(()), |()| None)
+            .expect("a pattern that exists never falls through to WM_CHAR");
+        assert!(matches!(attempt, super::ValueAttempt::Unreadable));
+    }
+
+    #[test]
+    fn missing_value_pattern_allows_character_fallback() {
+        assert!(super::attempt_value_write::<(), ()>(None, |_| unreachable!()).is_none());
+    }
+
+    // #7695: a Save dialog opens with the file name selected. Typing replaces
+    // the selection; it must not be appended after the preselected name.
+    #[test]
+    fn typed_text_replaces_a_preselected_value() {
+        assert_eq!(
+            plan_value_insertion("report", Some(("", "report", "")), r"C:\out\repro.txt"),
+            ValueInsertion {
+                value: r"C:\out\repro.txt".into(),
+                insertion_known: true,
+            }
+        );
+        assert_eq!(
+            plan_value_insertion("report.txt", Some(("", "report", ".txt")), "notes"),
+            ValueInsertion {
+                value: "notes.txt".into(),
+                insertion_known: true,
+            }
+        );
+    }
+
+    #[test]
+    fn typed_text_goes_in_at_a_collapsed_caret() {
+        assert_eq!(
+            plan_value_insertion("hello world", Some(("hello", "", " world")), ","),
+            ValueInsertion {
+                value: "hello, world".into(),
+                insertion_known: true,
+            }
+        );
+        assert_eq!(
+            plan_value_insertion("abc", Some(("abc", "", "")), "d").value,
+            "abcd"
+        );
+    }
+
+    #[test]
+    fn unknown_or_stale_selection_appends_and_is_known_only_for_an_empty_field() {
+        assert_eq!(
+            plan_value_insertion("report", None, "x"),
+            ValueInsertion {
+                value: "reportx".into(),
+                insertion_known: false,
+            }
+        );
+        // A selection read that does not add up to the value is stale.
+        assert_eq!(
+            plan_value_insertion("report", Some(("", "old", "")), "x"),
+            ValueInsertion {
+                value: "reportx".into(),
+                insertion_known: false,
+            }
+        );
+        assert_eq!(
+            plan_value_insertion("", None, "x"),
+            ValueInsertion {
+                value: "x".into(),
+                insertion_known: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_guessed_insertion_point_is_never_confirmed() {
+        let verify = classify_value_write_readback(Some("reportx"), "report", "reportx", false);
+        assert_eq!(verify, "insertion_point_unknown");
+        let result = value_write_structured_result(1, verify, verify == "confirmed");
+        assert_eq!(result["effect"], "unverifiable");
+        let record = cua_driver_core::action_record::ActionExecutionRecord::from_legacy(
+            "type_text",
+            &serde_json::json!({"delivery_mode": "background"}),
+            &result,
+        )
+        .expect("guessed-insertion ValuePattern result should normalize");
+        let public = serde_json::to_value(record.public_result().expect("valid ActionResult"))
+            .expect("serialize ActionResult");
+        assert_eq!(public["effect"], "unverifiable");
+        assert!(public.get("escalation").is_none());
+    }
 
     #[test]
     fn confirms_when_the_expected_value_replaces_the_prior_value() {
         assert_eq!(
-            classify_value_write_readback(Some("beforeinserted"), "before", "beforeinserted"),
+            classify_value_write_readback(Some("beforeinserted"), "before", "beforeinserted", true),
             "confirmed"
         );
     }
@@ -1074,11 +1251,16 @@ mod value_write_readback_tests {
     #[test]
     fn treats_stale_or_unreadable_value_as_pending() {
         assert_eq!(
-            classify_value_write_readback(Some("old value"), "old value", "old valueinserted"),
+            classify_value_write_readback(
+                Some("old value"),
+                "old value",
+                "old valueinserted",
+                true
+            ),
             "pending"
         );
         assert_eq!(
-            classify_value_write_readback(None, "old value", "old valueinserted"),
+            classify_value_write_readback(None, "old value", "old valueinserted", true),
             "pending"
         );
     }
@@ -1107,7 +1289,7 @@ mod value_write_readback_tests {
     #[test]
     fn does_not_confirm_when_stale_value_contains_the_typed_text() {
         assert_eq!(
-            classify_value_write_readback(Some("10.00"), "10.00", "10.000"),
+            classify_value_write_readback(Some("10.00"), "10.00", "10.000", true),
             "pending"
         );
     }
@@ -1115,7 +1297,7 @@ mod value_write_readback_tests {
     #[test]
     fn does_not_confirm_an_empty_write() {
         assert_eq!(
-            classify_value_write_readback(Some("unchanged"), "unchanged", "unchanged"),
+            classify_value_write_readback(Some("unchanged"), "unchanged", "unchanged", true),
             "pending"
         );
     }

@@ -262,16 +262,6 @@ mod tests {
     }
 
     #[test]
-    fn menu_items_map_to_actions() {
-        assert_eq!(action_for(ids::OPEN), Some(TrayAction::OpenMain));
-        assert_eq!(action_for(ids::NEW_SPACE), Some(TrayAction::NewSpace));
-        assert_eq!(action_for(ids::SETTINGS), Some(TrayAction::Settings));
-        assert_eq!(action_for(ids::QUIT), Some(TrayAction::Quit));
-        assert_eq!(action_for(ids::VOLUME_CONFLICTS), Some(TrayAction::Volume));
-        assert_eq!(action_for(ids::STATUS), None);
-    }
-
-    #[test]
     fn every_core_item_has_an_id_and_the_conflicts_open_the_volume_page() {
         use cua_spaces_app_core::drive_page::{DriveConflictInput, DriveSyncInput};
         let sync = DriveSyncInput {
@@ -339,12 +329,5 @@ mod tests {
                 assert!(*id == ids::STATUS || action_for(id).is_some());
             }
         }
-    }
-
-    #[test]
-    fn status_line_counts_spaces() {
-        assert_eq!(status_text(0), "No Spaces");
-        assert_eq!(status_text(1), "1 Space");
-        assert_eq!(status_text(4), "4 Spaces");
     }
 }

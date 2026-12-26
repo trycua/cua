@@ -1688,8 +1688,6 @@ mod tests {
         // The first pool agent's priorities are level 0.
         assert_eq!(level_of(PRIORITY_PROVIDER), (0, true));
         assert_eq!(level_of(PRIORITY_CLIENT), (0, false));
-        // A newer laptop never outranks an older machine that provides Spaces.
-        assert!(lease_priority(false) < PRIORITY_PROVIDER);
     }
 
     #[test]

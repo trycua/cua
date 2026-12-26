@@ -3292,21 +3292,35 @@ impl Broker {
                 let grants = meta.grants.clone();
                 let live = move |g: &str| grants.iter().any(|x| x.id == g && x.is_live(now));
                 let mut grant = None;
+                // Record single-use nonces once every item in this batch passes,
+                // so a multi-item delivery acts as one use and a rejected item
+                // does not consume the token's nonce.
+                let mut batch_nonces = BTreeSet::new();
                 for i in &req.items {
-                    let nonces = &mut st.nonces;
-                    let mut consume = |n: &str| nonces.insert(n.to_string(), now).is_none();
-                    let mut ctx = VerifyContext {
-                        now: now / 1000,
-                        caller: &fp,
-                        action: Action::Teleport,
-                        item: i,
-                        target: Some(&req.target),
-                        target_id: Some(&target_id),
-                        epoch: meta.epoch,
-                        grant_is_live: &live,
-                        consume_nonce: &mut consume,
+                    let verified = {
+                        let existing = &st.nonces;
+                        let mut item_nonces = BTreeSet::new();
+                        let mut consume = |n: &str| {
+                            if existing.contains_key(n) || !item_nonces.insert(n.to_string()) {
+                                return false;
+                            }
+                            batch_nonces.insert(n.to_string());
+                            true
+                        };
+                        let mut ctx = VerifyContext {
+                            now: now / 1000,
+                            caller: &fp,
+                            action: Action::Teleport,
+                            item: i,
+                            target: Some(&req.target),
+                            target_id: Some(&target_id),
+                            epoch: meta.epoch,
+                            grant_is_live: &live,
+                            consume_nonce: &mut consume,
+                        };
+                        cap.verify(&self.root, &mut ctx)
                     };
-                    match cap.verify(&self.root, &mut ctx) {
+                    match verified {
                         Ok(g) => grant = Some(g),
                         Err(err) => {
                             let mut e = ev("teleport.deny", caller, "deny");
@@ -3317,6 +3331,9 @@ impl Broker {
                             return Err(err);
                         }
                     }
+                }
+                for n in batch_nonces {
+                    st.nonces.insert(n, now);
                 }
                 Authority::Grant(grant.expect("items is non-empty"))
             } else if let Some(rule_id) = req
@@ -3539,7 +3556,14 @@ impl Broker {
         let mut st = self.state.lock().await;
         let disabled_now = Self::settings(&st).map(|s| s.disabled).unwrap_or(true);
         let v = Self::vault_mut(&mut st)?;
-        v.update_meta(|m| {
+        let events = req.items.iter().map(|i| {
+            let mut e = ev("teleport.deliver", caller, "allow");
+            e.item = Some(i.clone());
+            e.target = Some(req.target.clone());
+            e.detail = authority.describe();
+            e
+        });
+        let recorded = v.record_delivery(events, |m| {
             for (provider, ids, o, superseded) in &delivered {
                 for d in &mut m.deliveries {
                     if superseded.iter().any(|s| s.import_id == d.import_id) {
@@ -3557,20 +3581,13 @@ impl Broker {
                     wiped: false,
                 });
             }
-            Ok(())
-        })?;
-        for i in &req.items {
-            let mut e = ev("teleport.deliver", caller, "allow");
-            e.item = Some(i.clone());
-            e.target = Some(req.target.clone());
-            e.detail = authority.describe();
-            Self::audit(&mut st, e);
-        }
+        });
         drop(st);
         if disabled_now {
             let _ = self.wipe_where(caller, |d| d.target == req.target).await;
             return Err(Error::Disabled);
         }
+        recorded?;
         Ok(outcome)
     }
 

@@ -31,7 +31,7 @@ jobs:
           REPO: ${{ github.repository }}
           WORKFLOWS: >-
             ci-rust-linux.yml ci-rust-windows.yml ci-rust-macos.yml
-            ci-cua-spaces.yml ci-cua-spacesd.yml ci-nix-linux.yml
+            ci-cua-spaces.yml ci-cua-spacesd.yml
             ci-cua-sdk.yml
         run: |
           set -eu

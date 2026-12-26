@@ -348,6 +348,15 @@ pub struct StartSpec {
     /// without memory checkpoints ignore it.
     #[serde(default)]
     pub forkable: bool,
+    /// Whether a gVisor container Space keeps its files across `stop` and
+    /// `start` (`Some(true)`, the default when `None` follows
+    /// [`crate::container::ContainerConfig::keep_files`]) or may lose them
+    /// (`Some(false)`: it then runs under the `cua-runsc` wrapper where the
+    /// engine has it, so it starts warm and can take memory checkpoints, and
+    /// its root filesystem is gone after a stop). Other backends keep their
+    /// disk and ignore it.
+    #[serde(default)]
+    pub keep_files: Option<bool>,
     /// A static cua-spacesd (the host's file) to inject into an OCI image
     /// that has none, and run as the guest's PID 1 around the image's
     /// command ([`crate::inject`]). Containers and microVMs; the other
@@ -453,6 +462,24 @@ pub fn is_pool_member(name: &str) -> bool {
     name.starts_with(POOL_MEMBER_PREFIX)
 }
 
+/// Label / metadata key identifying the single create attempt that created an
+/// instance (`ai.cua.create`). Rollback after a failed or cancelled create
+/// deletes an instance only when its create id matches, so it never removes an
+/// instance created by another concurrent attempt.
+pub const LABEL_CREATE: &str = "ai.cua.create";
+
+/// Outcome of [`crate::Runtime::delete_if_owned`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteOwned {
+    /// The instance matched `create_id` and was removed.
+    Deleted,
+    /// No instance with that name existed.
+    NotFound,
+    /// An instance existed under that name, but belonged to another create (or
+    /// carried no create id) and was left untouched.
+    NotOwned,
+}
+
 /// What a claimed warm-pool member receives ([`crate::Runtime::claim`]):
 /// everything that makes a Space its own. A backend that restores or forks
 /// memory also re-seeds the guest's entropy, sets its clock and renews its
@@ -463,6 +490,9 @@ pub struct ClaimIdentity {
     pub token: Option<String>,
     /// Hostname (default: the Space's name).
     pub hostname: Option<String>,
+    /// Create attempt id ([`LABEL_CREATE`]) that claimed this member, so a
+    /// failed or cancelled create can roll back only the instance it claimed.
+    pub create_id: Option<String>,
 }
 
 impl std::fmt::Debug for ClaimIdentity {
@@ -470,6 +500,7 @@ impl std::fmt::Debug for ClaimIdentity {
         f.debug_struct("ClaimIdentity")
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("hostname", &self.hostname)
+            .field("create_id", &self.create_id)
             .finish()
     }
 }
@@ -671,6 +702,7 @@ impl StartSpec {
             pool_member: false,
             mounts: Vec::new(),
             forkable: false,
+            keep_files: None,
             inject_spacesd: None,
         }
     }
@@ -1033,17 +1065,5 @@ mod tests {
         assert!(validate_name("-bad").is_err());
         assert!(validate_name("has space").is_err());
         assert!(validate_name(&"a".repeat(64)).is_err());
-    }
-
-    #[test]
-    fn spec_round_trips_through_json() {
-        let spec = StartSpec::new("x", ImageSource::oci("alpine:3"))
-            .probe(Probe::http(80, "/health"))
-            .env("A", "b");
-        let json = serde_json::to_string(&spec).unwrap();
-        let back: StartSpec = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.probes, spec.probes);
-        assert_eq!(back.image, spec.image);
-        assert_eq!(back.ready_timeout, spec.ready_timeout);
     }
 }

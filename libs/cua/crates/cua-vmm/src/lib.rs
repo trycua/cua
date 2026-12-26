@@ -55,6 +55,8 @@ pub mod managed;
 pub mod microvm;
 pub mod netgw;
 pub mod network;
+#[cfg(test)]
+mod no_window_guard;
 pub mod nsfwd;
 pub mod pasta;
 pub mod preflight;

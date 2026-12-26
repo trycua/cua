@@ -88,7 +88,7 @@ pub fn tailscale_ip() -> Option<IpAddr> {
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
     ];
     for bin in candidates {
-        let Ok(out) = std::process::Command::new(bin)
+        let Ok(out) = crate::service::no_window(&mut std::process::Command::new(bin))
             .args(["ip", "-4"])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -143,7 +143,7 @@ pub fn tailnet_login() -> Option<String> {
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
     ];
     for bin in candidates {
-        let Ok(out) = std::process::Command::new(bin)
+        let Ok(out) = crate::service::no_window(&mut std::process::Command::new(bin))
             .args(["status", "--json"])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

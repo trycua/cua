@@ -9,7 +9,7 @@
 //! it via its own `-auth <file>` argument, which an X11 client cannot guess —
 //! so every X11 connect fails with "Authorization required, but no
 //! authorization protocol specified" (empty `list_windows`, failing
-//! `get_screen_size` / `get_cursor_position`, overlay connect errors). See
+//! desktop metadata, overlay connect errors). See
 //! issue #1926.
 //!
 //! [`ensure_xauthority_discovered`] recovers the cookie by reading the running

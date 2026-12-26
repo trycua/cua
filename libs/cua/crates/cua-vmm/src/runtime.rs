@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use crate::error::{Result, VmmError};
 use crate::exec::GuestExec;
 use crate::types::{
-    Arch, BackendKind, CheckpointInfo, ClaimIdentity, Endpoints, ImageSource, Instance,
-    InstanceSummary, StartSpec, Status,
+    Arch, BackendKind, CheckpointInfo, ClaimIdentity, DeleteOwned, Endpoints, ImageSource,
+    Instance, InstanceSummary, StartSpec, Status,
 };
 
 /// A local sandbox backend (Lume, QEMU, OCI container, ...).
@@ -192,6 +192,20 @@ pub trait Runtime: Send + Sync {
 
     /// Stop (if running) and permanently remove an instance and its state.
     async fn delete(&self, name: &str) -> Result<()>;
+
+    /// Stop (if running) and permanently remove `name` only when it was created
+    /// or claimed by the attempt carrying `create_id` ([`crate::LABEL_CREATE`]).
+    ///
+    /// Returns [`DeleteOwned::NotOwned`] without modifying the instance when
+    /// `name` exists with a different or missing create id. Backends that do
+    /// not track per-create ownership return [`VmmError::Unsupported`].
+    async fn delete_if_owned(&self, name: &str, create_id: &str) -> Result<DeleteOwned> {
+        let _ = (name, create_id);
+        Err(VmmError::Unsupported {
+            backend: self.kind().as_str(),
+            op: "delete_if_owned",
+        })
+    }
 
     /// How to reach a running instance.
     async fn endpoints(&self, name: &str) -> Result<Endpoints>;

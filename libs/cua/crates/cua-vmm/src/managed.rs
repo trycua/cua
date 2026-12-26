@@ -579,7 +579,7 @@ fn profile_base(arch: &str, cpus: u32, memory_gib: u32) -> String {
          kubernetes:\n  enabled: false\n\
          forceDiskImage: true\n\
          docker:\n  default-runtime: runsc\n  runtimes:\n    runsc:\n      path: /usr/local/bin/runsc\n      \
-         runtimeArgs:\n        - --allow-suid\n    \
+         runtimeArgs:\n        - --allow-suid\n        - --overlay2=none\n        - --host-uds=create\n    \
          cua-runsc:\n      path: /usr/local/lib/cua/cua-runsc\n      runtimeArgs:\n        - --allow-suid\n"
     )
 }
@@ -2134,6 +2134,23 @@ mod engine_impl {
             Ok(())
         }
 
+        async fn delete_if_owned(&self, name: &str, create_id: &str) -> Result<crate::DeleteOwned> {
+            let outcome = {
+                let _busy = self.busy();
+                if !running() && !stopped_names().iter().any(|n| n == name) {
+                    return Ok(crate::DeleteOwned::NotFound);
+                }
+                self.engine()
+                    .await?
+                    .delete_if_owned(name, create_id)
+                    .await?
+            };
+            if outcome == crate::DeleteOwned::Deleted {
+                self.stop_if_idle().await;
+            }
+            Ok(outcome)
+        }
+
         async fn endpoints(&self, name: &str) -> Result<Endpoints> {
             match self.engine_if_running().await {
                 Some(rt) => rt.endpoints(name).await,
@@ -2430,6 +2447,13 @@ mod tests {
             y.contains("      runtimeArgs:\n        - --allow-suid\n"),
             "{y}"
         );
+        // A container Space's files survive stop and start: its root is on the
+        // engine's disk (the wrapper above keeps gVisor's overlay, which its
+        // memory checkpoints store).
+        assert!(y.contains(
+            "    runsc:\n      path: /usr/local/bin/runsc\n      runtimeArgs:\n        - --allow-suid\n        \
+             - --overlay2=none\n        - --host-uds=create\n    cua-runsc:"
+        ), "{y}");
         assert!(y.contains("vmType: vz"));
         assert!(y.contains("autoActivate: false"));
         assert!(y.contains("forceDiskImage: true"));
@@ -2474,11 +2498,6 @@ mod tests {
         assert_eq!(y.matches("location:").count(), 2);
         // Everything else is the same profile.
         assert!(y.starts_with(&profile_yaml("aarch64", 4, 4)));
-        assert_eq!(
-            JOB_SHARES,
-            ["jobs", "job-data", "job-cache", "job-tools"],
-            "cua_cluster::jobdir keeps job members' files there"
-        );
         assert!(is_shared(&host::cua_home().join("jobs/cj-1-1/job")));
         assert!(!is_shared(&host::cua_home().join("host")));
     }

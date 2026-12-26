@@ -9,6 +9,25 @@ date-based protocol revisions: `2026-07-28` is the modern revision implemented
 here. The JSON-RPC `2.0` envelope and MCP SDK 2.x package versions are separate
 version numbers, so “MCP 2.0” is not a precise protocol revision name.
 
+## Default tools
+
+Use `apps` and `computer` for desktop apps. The policy-filtered inventory can
+also offer `browser`. A host that starts `mcp --pid PID`
+exposes only `computer` for that process.
+
+The default `browser` accepts `{}` to observe the selected or front browser.
+Each call returns tabs and a condensed view or changes. Use `query` to
+search the whole rendered page, `tab` to choose a tab, and `image` to add
+a screenshot. Batch up to 20 `steps` using `eval` in Chrome's V8 renderer,
+`cdp` with optional `params`, or `tab`. Each step uses the live
+actor's permissions and journal. A failure stops the remaining steps and
+reports earlier effects. See [Browser](../rust/Skills/cua-driver/BROWSER.md)
+for examples.
+
+For the individual `get_browser_state`, `browser_prepare` and `browser_*`
+schemas, start `cua-driver mcp --legacy-mcp`. This also lists the individual
+recording tools. The CLI exposes them under `cua-driver recording`.
+
 ## Connect
 
 Keep the existing MCP server command:
@@ -39,8 +58,8 @@ require initialization:
 
 The response reports the supported modern version, tools, resources, and the
 `io.modelcontextprotocol/skills` extension. Every modern result includes
-`resultType: "complete"`. Discovery and list/read responses include conservative
-cache hints. Capabilities are per request; successful discovery does not excuse
+`resultType: "complete"`. Discovery, list, read, and `skills/get` responses
+include conservative cache hints: `ttlMs: 0` and `cacheScope: "private"`. Capabilities are per request; successful discovery does not excuse
 missing metadata on subsequent requests.
 
 Legacy clients negotiate `2025-06-18` through
@@ -78,9 +97,11 @@ Use `resources/read` to fetch a listed URI. For example, a modern request is:
 }
 ```
 
-The eight-file pack includes the main skill, README, platform guides, browser
-guide, recording guide, and embedding guide. It is embedded in the endpoint
-binary, so serving it needs no separate skill installation. Only those exact
+The bundled pack includes the main skill, platform guides, browser guide,
+recording guide and embedding guide. Packed MCP serves just the default MCP
+section of the browser guide and its introduction. The full registry also
+includes the CLI and legacy instructions. Each manifest describes the exact
+bytes served by its transport. Only those exact
 resource URIs are readable. Directory listing, archives, arbitrary local
 files, and script execution are not supported by this endpoint.
 
@@ -105,10 +126,13 @@ Both clients completed a background Calculator action while another app stayed
 active. Those runs verify client interoperability and resource access. They do
 not change the host-owned activation, consent, or action-approval boundaries.
 
-The Skills extension follows accepted SEP-2640 at
-`d6b31a03504c15677d49b922b6b6ace0ef65728d`; its upstream publication is still
-pending. In particular, cache metadata for `skills/get` is unresolved upstream,
-so Driver does not add cache hints to that method.
+Modern `skills/list` and `skills/get` results conform to `ListSkillsResult`
+and `GetSkillResult` in the
+[Skills extension schema](https://github.com/modelcontextprotocol/ext-skills/blob/c040fe23ec084fbb540390f994a50c8c75e72f7b/schema/beta/schema.json)
+at `c040fe23ec084fbb540390f994a50c8c75e72f7b`. Both require `resultType`,
+`ttlMs`, and `cacheScope`. Legacy `2025-06-18` results carry none of these
+fields, and the skill entry, manifest, and digests are identical in both
+protocols.
 
 ## HTTP limitation
 

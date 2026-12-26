@@ -34,9 +34,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Install crane
-        run: |
-          go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
-          echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
+        run: scripts/images/install-crane.sh
       # fetch-depth: 0 already fetched every branch. Fetching again needs
       # credentials on a private repository, which this checkout drops.
       - name: Fetch the ledger

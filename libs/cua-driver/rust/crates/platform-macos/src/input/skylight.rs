@@ -1,60 +1,120 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! SkyLight SPI bridge — Rust port of Swift's `SkyLightEventPost`.
+//! SkyLight SPI bridge.
 //!
-//! Two-layer story (matches Swift reference exactly):
+//! `SLEventPostToPid` goes through `SLEventPostToPSN` →
+//! `CGSTickleActivityMonitor` → `SLSUpdateSystemActivityWithLocation` →
+//! `IOHIDPostEvent`. The public `CGEventPostToPid` skips the activity-monitor
+//! tickle, so Chromium/Catalyst targets don't accept those events as live input.
 //!
-//! 1. **Post path** — `SLEventPostToPid` goes through `SLEventPostToPSN` →
-//!    `CGSTickleActivityMonitor` → `SLSUpdateSystemActivityWithLocation` →
-//!    `IOHIDPostEvent`. The public `CGEventPostToPid` skips the activity-monitor
-//!    tickle so Chromium/Catalyst targets don't accept those events as live input.
-//!
-//! 2. **Authentication** (keyboard only) — on macOS 14+, WindowServer gates
-//!    synthetic keyboard events on Chromium-like targets on an attached
-//!    `SLSEventAuthenticationMessage`. We build one via the ObjC factory and
-//!    attach it with `SLEventSetAuthenticationMessage` before posting.
-//!
-//! All symbols are resolved once at first use via `dlopen` + `dlsym`.
-//! If anything fails to resolve the functions return `false` and callers
-//! fall back to the public `CGEvent::post_to_pid`.
+//! Symbols are resolved at first use. When one is missing its function reports
+//! failure, and event posts fall back to the public `CGEvent::post_to_pid`.
 
+use crate::focus::front::Turn;
+use crate::focus::held_app::ActivationLease;
+use crate::key_focus_guard::KEY_FOCUS;
+use core_graphics::geometry::CGPoint;
+use cua_driver_core::desktop_state::{desktop, Dispatch, Mode, Window, Worker};
+use cua_driver_core::pacing::poll_until;
 use libc::pid_t;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{c_void, CStr};
-use std::os::raw::{c_char, c_int, c_uint};
-use std::sync::OnceLock;
+use std::os::raw::c_int;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::time::{Duration, Instant};
 
-// ── Function-pointer typedefs ──────────────────────────────────────────────
+type Psn = [u8; 8];
+/// Opaque ProcessSerialNumber returned by [`activate_without_raise_with_psn`]
+/// so the matching defocus record can skip re-querying WindowServer for the
+/// same window's owner and PSN.
+#[derive(Clone, Copy)]
+pub(crate) struct WindowPsn(Psn);
+/// A synthetic event record for a process's Carbon event queue.
+type Record = [u8; 0xF8];
 
-/// `void SLEventPostToPid(pid_t, CGEventRef)`
-pub(super) type PostToPidFn = unsafe extern "C" fn(pid_t, *mut c_void);
+/// Look up a symbol after loading SkyLight, so `RTLD_DEFAULT` finds it.
+fn find_sym(name: &CStr) -> Option<*mut c_void> {
+    let path = c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight";
+    unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_GLOBAL) };
+    let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+    (!symbol.is_null()).then_some(symbol)
+}
 
-/// `void SLEventSetAuthenticationMessage(CGEventRef, id)`
-type SetAuthMsgFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+/// Accessors for private symbols, resolved once: `fn name(C signature) = first
+/// name that exists`.
+macro_rules! symbols {
+    ($($(#[$doc:meta])* fn $name:ident($($arg:ty),*) $(-> $ret:ty)? = $($symbol:literal)|+;)*) => {$(
+        $(#[$doc])*
+        fn $name() -> Option<unsafe extern "C" fn($($arg),*) $(-> $ret)?> {
+            type Fn = unsafe extern "C" fn($($arg),*) $(-> $ret)?;
+            static SYMBOL: OnceLock<Option<Fn>> = OnceLock::new();
+            *SYMBOL.get_or_init(|| {
+                let found = [$($symbol),+].into_iter().find_map(find_sym)?;
+                // SAFETY: the signature is the one the symbol is exported with.
+                Some(unsafe { std::mem::transmute::<*mut c_void, Fn>(found) })
+            })
+        }
+    )*};
+}
 
-/// `void CGEventSetWindowLocation(CGEventRef, double x, double y)`
-///
-/// NOTE: CGPoint on 64-bit ARM/x86 is two f64 values packed consecutively.
-/// We pass them as two separate f64 arguments which has identical ABI.
-type SetWindowLocFn = unsafe extern "C" fn(*mut c_void, f64, f64);
-
-/// `void SLEventSetIntegerValueField(CGEventRef, uint32_t field, int64_t value)`
-type SetIntFieldFn = unsafe extern "C" fn(*mut c_void, u32, i64);
-
-/// `uint32_t CGSMainConnectionID(void)`
-type ConnectionIDFn = unsafe extern "C" fn() -> u32;
-
-/// `uint64_t CGSGetActiveSpace(uint32_t cid)`
-type GetActiveSpaceFn = unsafe extern "C" fn(u32) -> u64;
-
-/// `CFArrayRef SLSCopySpacesForWindows(uint32_t cid, int selector, CFArrayRef windowIDs)`
-type CopySpacesForWindowsFn = unsafe extern "C" fn(u32, i32, *const c_void) -> *mut c_void;
-
-/// `CFStringRef SLSCopyManagedDisplayForWindow(uint32_t cid, uint32_t wid)`
-type CopyManagedDisplayForWindowFn = unsafe extern "C" fn(u32, u32) -> *mut c_void;
-
-/// `uint64_t SLSManagedDisplayGetCurrentSpace(uint32_t cid, CFStringRef display)`
-type ManagedDisplayGetCurrentSpaceFn = unsafe extern "C" fn(u32, *const c_void) -> u64;
+symbols! {
+    fn post_to_pid_fn(pid_t, *mut c_void) = c"SLEventPostToPid";
+    fn set_window_loc_fn(*mut c_void, CGPoint) = c"CGEventSetWindowLocation";
+    fn set_int_field_fn(*mut c_void, u32, i64) = c"SLEventSetIntegerValueField";
+    fn connection_id_fn() -> u32 = c"CGSMainConnectionID";
+    fn active_space_fn(u32) -> u64 = c"SLSGetActiveSpace" | c"CGSGetActiveSpace";
+    /// `(cid, selector, window ids)`, a +1 array of Space ids.
+    fn copy_spaces_for_windows_fn(u32, i32, *const c_void) -> *mut c_void
+        = c"SLSCopySpacesForWindows" | c"CGSCopySpacesForWindows";
+    /// `(cid)`, a +1 `CFArray` of per-display `CFDictionary` records describing
+    /// each managed display's identifier, current Space, and Space list.
+    fn copy_managed_display_spaces_fn(u32) -> *mut c_void
+        = c"SLSCopyManagedDisplaySpaces" | c"CGSCopyManagedDisplaySpaces";
+    /// `(cid, window)`, a +1 display identifier string.
+    fn copy_managed_display_for_window_fn(u32, u32) -> *mut c_void
+        = c"SLSCopyManagedDisplayForWindow" | c"CGSCopyManagedDisplayForWindow";
+    fn managed_display_get_current_space_fn(u32, *const c_void) -> u64
+        = c"SLSManagedDisplayGetCurrentSpace" | c"CGSManagedDisplayGetCurrentSpace";
+    /// `(psn, window, options)`
+    fn set_front_process_fn(*const Psn, u32, u32) -> i32 = c"SLPSSetFrontProcessWithOptions";
+    fn window_owner_fn(u32, u32, *mut u32) -> i32 = c"SLSGetWindowOwner";
+    fn connection_psn_fn(u32, *mut Psn) -> i32 = c"SLSGetConnectionPSN";
+    /// WindowServer's mouse hit-test, behind
+    /// `+[NSWindow windowNumberAtPoint:belowWindowWithWindowNumber:]`: `(cid,
+    /// filter window, order op, 0, screen point, out window point, out window,
+    /// out owner)`. Works off the main thread without `NSApp` and takes
+    /// CoreGraphics global points.
+    fn find_window_and_owner_fn(
+        u32, u32, i32, u32, *const CGPoint, *mut CGPoint, *mut u32, *mut u32
+    ) -> i32 = c"SLSFindWindowAndOwner" | c"CGSFindWindowAndOwner";
+    /// Posts a [`Record`] into the target process's Carbon event queue.
+    fn post_event_record_fn(*const Psn, *const Record) -> i32 = c"SLPSPostEventRecordTo";
+    fn front_process_fn(*mut Psn) -> i32 = c"_SLPSGetFrontProcess";
+    /// Deprecated but still resolves.
+    fn process_for_pid_fn(pid_t, *mut Psn) -> i32 = c"GetProcessForPID";
+    fn process_pid_fn(*const Psn, *mut pid_t) -> i32 = c"GetProcessPID";
+    /// Both are out-parameters; the second receives a connection id.
+    fn key_focus_process_fn(*mut Psn, *mut [u64; 2]) -> i32 = c"SLPSGetKeyFocusProcess";
+    /// `(cid, options, out theft id)`
+    fn steal_key_focus_fn(u32, u32, *mut i32) -> i32 = c"SLPSStealKeyFocusReturningID";
+    fn release_key_focus_fn(i32) -> i32 = c"SLPSReleaseKeyFocusWithID";
+    /// `(cid, windows, count, options)`, a +1 array of `CGImageRef`, one per
+    /// captured window. Unlike ScreenCaptureKit and `screencapture -l`, it
+    /// returns the content of a window that sits on another Space (CUA-1351);
+    /// window switchers such as AltTab use it for the same reason. Read-only:
+    /// it does not switch Spaces, order windows, or activate anything.
+    fn hw_capture_window_list_fn(c_int, *mut u32, c_int, u32) -> *const c_void
+        = c"SLSHWCaptureWindowList" | c"CGSHWCaptureWindowList";
+    fn window_query_fn(u32, *const c_void, u32) -> *const c_void = c"SLSWindowQueryWindows";
+    fn query_result_windows_fn(*const c_void) -> *const c_void
+        = c"SLSWindowQueryResultCopyWindows";
+    fn iterator_advance_fn(*const c_void) -> bool = c"SLSWindowIteratorAdvance";
+    fn iterator_parent_id_fn(*const c_void) -> u32 = c"SLSWindowIteratorGetParentID";
+    fn iterator_window_id_fn(*const c_void) -> u32 = c"SLSWindowIteratorGetWindowID";
+}
 
 /// How the exact window became the app's key window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,12 +145,25 @@ impl KeyFocus {
         self.window.is_some_and(|window| window.is(target))
     }
 
-    /// `target` is key with nothing left to prime. A focused window without
-    /// any focused element is a LibreOffice that has never been active: it
-    /// drops every key until the window is primed (CUA-1767).
-    fn settled_on(self, target: u32) -> bool {
-        self.routes_to(target) && self.element_window.is_some()
+    /// `target` is key with nothing left to prime.
+    ///
+    /// When `require_element_window` is true (LibreOffice/VCL, CUA-1767), a
+    /// focused window without any focused element is a never-active VCL window
+    /// that drops every key until primed. Standard native and web-view apps
+    /// (such as Safari when no form control is focused) routinely report
+    /// `element_window == None` while the window itself is already key, so they
+    /// only require `routes_to(target)`.
+    pub(crate) fn settled_on_with(self, target: u32, require_element_window: bool) -> bool {
+        self.routes_to(target) && (!require_element_window || self.element_window.is_some())
     }
+}
+
+/// Whether `toolkit` requires a focused `AXFocusedUIElement` before treating an
+/// `AXFocusedWindow` match as already settled (LibreOffice/VCL, CUA-1767).
+pub(crate) fn toolkit_requires_focused_element(
+    toolkit: Option<crate::input::pointer_toolkit::PointerReadingToolkit>,
+) -> bool {
+    toolkit == Some(crate::input::pointer_toolkit::PointerReadingToolkit::Vcl)
 }
 
 /// Make `target` the app's key window and PROVE it before any key is posted.
@@ -103,11 +176,23 @@ impl KeyFocus {
 /// field, another document) is not.
 pub fn prime_exact_window_key(
     target: u32,
+    focus: impl FnMut() -> KeyFocus,
+    key_records: impl FnMut() -> bool,
+    ax_focus: impl FnMut() -> bool,
+) -> Result<KeyPrime, String> {
+    prime_exact_window_key_with(target, false, focus, key_records, ax_focus)
+}
+
+/// Like [`prime_exact_window_key`], allowing LibreOffice/VCL callers to require
+/// a non-`None` `element_window` before treating `target` as already settled.
+pub fn prime_exact_window_key_with(
+    target: u32,
+    require_element_window: bool,
     mut focus: impl FnMut() -> KeyFocus,
     mut key_records: impl FnMut() -> bool,
     mut ax_focus: impl FnMut() -> bool,
 ) -> Result<KeyPrime, String> {
-    if focus().settled_on(target) {
+    if focus().settled_on_with(target, require_element_window) {
         return Ok(KeyPrime::AlreadyKey);
     }
     // The records go out at most twice: WindowServer delivers them
@@ -143,12 +228,12 @@ pub struct WindowKeyScope {
     primed: KeyPrime,
     /// Held for apps that route keys only while AppKit-active (GTK 3); it
     /// drops after key is handed back.
-    activation: Option<crate::input::appkit_activation::ActivationLease>,
+    activation: Option<ActivationLease>,
 }
 
 impl WindowKeyScope {
     /// Keep `lease` for as long as this scope holds the window key.
-    pub fn hold_activation(&mut self, lease: crate::input::appkit_activation::ActivationLease) {
+    pub fn hold_activation(&mut self, lease: ActivationLease) {
         self.activation = Some(lease);
     }
 }
@@ -173,12 +258,15 @@ fn restore_target(
 
 /// `pid`'s on-screen layer-0 windows, front to back.
 fn app_window_order(pid: pid_t) -> Vec<u32> {
-    let mut windows: Vec<_> = crate::windows::visible_windows()
-        .into_iter()
+    app_window_order_in(&crate::windows::on_screen_descriptions(), pid)
+}
+
+fn app_window_order_in(windows: &[crate::windows::WindowDescription], pid: pid_t) -> Vec<u32> {
+    windows
+        .iter()
         .filter(|w| w.pid == pid && w.layer == 0 && w.is_on_screen)
-        .collect();
-    windows.sort_by_key(|w| std::cmp::Reverse(w.z_index));
-    windows.into_iter().map(|w| w.window_id).collect()
+        .map(|w| w.window_id)
+        .collect()
 }
 
 impl WindowKeyScope {
@@ -196,7 +284,9 @@ impl WindowKeyScope {
 
 impl Drop for WindowKeyScope {
     fn drop(&mut self) {
-        if self.primed == KeyPrime::AlreadyKey {
+        if self.primed == KeyPrime::AlreadyKey
+            || (self.previous.is_none() && self.order_before.is_empty())
+        {
             return;
         }
         let Some(previous) = restore_target(
@@ -220,48 +310,31 @@ impl Drop for WindowKeyScope {
 }
 
 fn set_app_focused_window(pid: pid_t, wid: u32) -> bool {
-    use crate::ax::bindings::{
-        ax_get_window_id, copy_ax_windows, AXUIElementCreateApplication,
-        AXUIElementSetAttributeValue,
-    };
-    use core_foundation::{
-        base::{CFRelease, TCFType},
-        string::CFString,
-    };
-    unsafe {
-        let app = AXUIElementCreateApplication(pid);
-        if app.is_null() {
-            return false;
-        }
-        let attr = CFString::new("AXFocusedWindow");
-        let mut ok = false;
-        for window in copy_ax_windows(app) {
-            if !ok && ax_get_window_id(window) == Some(wid) {
-                ok = AXUIElementSetAttributeValue(
-                    app,
-                    attr.as_concrete_TypeRef(),
-                    window as core_foundation::base::CFTypeRef,
-                ) == 0;
-            }
-            CFRelease(window as _);
-        }
-        CFRelease(app as _);
-        ok
-    }
+    use crate::ax::bindings::{listed_window, set_element_attr, Ax};
+    Ax::app(pid).is_some_and(|app| unsafe {
+        listed_window(*app, wid)
+            .is_some_and(|window| set_element_attr(*app, "AXFocusedWindow", &window) == 0)
+    })
 }
 
 /// The app's focus as Accessibility reports it.
 fn key_focus_of_pid(pid: pid_t) -> KeyFocus {
+    key_focus_of_pid_for(pid, true)
+}
+
+fn key_focus_of_pid_for(pid: pid_t, read_element_window: bool) -> KeyFocus {
     KeyFocus {
         window: crate::ax::bindings::focused_window_id_of_pid(pid),
-        element_window: crate::ax::bindings::focused_element_window_id_of_pid(pid),
+        element_window: read_element_window
+            .then(|| crate::ax::bindings::focused_element_window_id_of_pid(pid))
+            .flatten(),
     }
 }
 
 /// Settle time between the key-window records. Without it the app can drop
 /// the focus record while it is still handling the defocus (measured on
 /// LibreOffice 26.8: about half the switches failed without a pause).
-const KEY_RECORD_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
+const KEY_RECORD_SETTLE: Duration = Duration::from_millis(120);
 
 /// Move key status inside `pid` from `current` to `target` without activating
 /// the app, raising a window or touching the pointer. Every record goes to
@@ -277,32 +350,21 @@ const KEY_RECORD_SETTLE: std::time::Duration = std::time::Duration::from_millis(
 /// Returns `true` when every record was posted. Whether the app acted on them
 /// is for the caller to confirm.
 pub fn post_window_key_records(pid: pid_t, current: Option<u32>, target: u32) -> bool {
-    crate::focus_arbiter::end_detached();
-    let Some(post) = post_event_record_to_fn() else {
+    KEY_FOCUS.end_detached();
+    let Some(psn) = psn_of_window(target, pid) else {
+        crate::apps::invalidate_frontmost_pid_cache();
         return false;
-    };
-    let mut psn = [0u8; 8];
-    if !get_process_psn_for_window(target, pid, &mut psn) {
-        return false;
-    }
-    let send = |record: &[u8; 0xF8]| {
-        note_post_status(unsafe { post(psn.as_ptr() as *const c_void, record.as_ptr()) })
     };
     let mut ok = true;
     if let Some(current) = defocused(current, target) {
-        let mut defocus = focus_record(current);
-        defocus[0x8A] = 0x02;
-        ok &= send(&defocus);
+        ok &= post_records_to_psn(&psn, &[app_activation_record(current, false)]);
         std::thread::sleep(KEY_RECORD_SETTLE);
     }
-    let mut focus = focus_record(target);
-    focus[0x8A] = 0x01;
-    ok &= send(&focus);
+    ok &= post_records_to_psn(&psn, &[app_activation_record(target, true)]);
     std::thread::sleep(KEY_RECORD_SETTLE);
-    for event_kind in [0x01, 0x02] {
-        ok &= send(&make_key_window_record(target, event_kind));
-    }
-    ok
+    let primed = ok && post_records_to_psn(&psn, &make_key_window_records(target));
+    crate::apps::invalidate_frontmost_pid_cache();
+    primed
 }
 
 /// The window the key records defocus first: none when it is `target`, since a
@@ -315,12 +377,11 @@ fn defocused(current: Option<u32>, target: u32) -> Option<u32> {
 /// The make-key records are handled on the app's main thread, so the change
 /// trails the post; a never-active LibreOffice shows it last, when a focused
 /// element appears. The caller re-reads and decides.
-fn await_key_focus(pid: pid_t, target: u32, budget: std::time::Duration) {
-    std::thread::sleep(KEY_RECORD_SETTLE);
-    let deadline = std::time::Instant::now() + budget;
-    while !key_focus_of_pid(pid).settled_on(target) && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(40));
-    }
+fn await_key_focus(pid: pid_t, target: u32, require_element_window: bool, budget: Duration) {
+    desktop().confirm(Instant::now() + budget, || {
+        key_focus_of_pid_for(pid, require_element_window)
+            .settled_on_with(target, require_element_window)
+    });
 }
 
 /// Name the window that holds key focus in a refused-key message, so the next
@@ -343,42 +404,143 @@ fn with_blocker_hint(message: String, blocker: Option<(u32, &str)>) -> String {
     )
 }
 
+/// Whether `title` names a window an app opens by itself on first start and
+/// that nothing is waiting on: LibreOffice's Welcome wizard, GnuCash's Tip of
+/// the Day. Escape cancels it. Other dialogs stay for the caller to answer: a
+/// Delete Contents or Save prompt is a question about the caller's own work.
+fn is_first_run_window_title(title: &str) -> bool {
+    let title = title.trim().to_lowercase();
+    title.starts_with("welcome to ") || title.contains("tip of the day")
+}
+
+/// The app's key window when it is a first-run window (see
+/// [`is_first_run_window_title`]) other than `target_wid`, as `(window id)`.
+fn first_run_blocker(pid: pid_t, target_wid: u32) -> Option<u32> {
+    let own = key_focus_of_pid(pid).window?.own;
+    if own == target_wid {
+        return None;
+    }
+    let info = crate::windows::describe_window(own)?;
+    (info.pid == pid && info.is_on_screen && is_first_run_window_title(&info.title)).then_some(own)
+}
+
+/// Close a first-run window that holds the app's key, so a key for another
+/// window of the same app can be confirmed instead of refused. The window gets
+/// the Escape key it already has focus for: no activation, no raise, no
+/// pointer. Returns whether the window is gone.
+fn dismiss_first_run_blocker(pid: pid_t, blocker: u32) -> bool {
+    if crate::input::keyboard::press_key(pid, "escape", &[]).is_err() {
+        return false;
+    }
+    poll_until(
+        Duration::from_millis(1500),
+        Duration::from_millis(50),
+        || {
+            crate::windows::describe_window(blocker)
+                .is_none_or(|info| !info.is_on_screen)
+                .then_some(())
+        },
+    )
+    .is_some()
+}
+
 /// Make `target_wid` the app's key window (no activation, no raise, no
 /// pointer), confirmed by re-reading the app's focus, and return a guard that
 /// hands key back. `Err` when it cannot be confirmed.
+///
+/// A first-run window of the app (Welcome, Tip of the Day) that holds the key
+/// is closed first and the confirmation retried once, rather than refusing:
+/// the app has nothing waiting on it and every later key would be refused.
 pub fn enter_exact_window_key(pid: pid_t, target_wid: u32) -> Result<WindowKeyScope, String> {
-    let before = key_focus_of_pid(pid);
+    enter_exact_window_key_for_toolkit(pid, target_wid, crate::input::pointer_toolkit::detect(pid))
+}
+
+/// Like [`enter_exact_window_key`], reusing an already-detected toolkit so
+/// LibreOffice/VCL retains the focused-element priming requirement while other
+/// apps skip priming when `AXFocusedWindow` already matches `target_wid`.
+pub(crate) fn enter_exact_window_key_for_toolkit(
+    pid: pid_t,
+    target_wid: u32,
+    toolkit: Option<crate::input::pointer_toolkit::PointerReadingToolkit>,
+) -> Result<WindowKeyScope, String> {
+    enter_exact_window_key_for_toolkit_with_focused(pid, target_wid, toolkit, None)
+}
+
+/// Like [`enter_exact_window_key_for_toolkit`], reusing `known_focused` (when
+/// freshly captured in the same request under a connected observer with an
+/// unchanged `DesktopState::epoch`) for non-VCL apps when it already matches
+/// `target_wid`.
+pub(crate) fn enter_exact_window_key_for_toolkit_with_focused(
+    pid: pid_t,
+    target_wid: u32,
+    toolkit: Option<crate::input::pointer_toolkit::PointerReadingToolkit>,
+    known_focused: Option<crate::ax::exact_target::AxWindowId>,
+) -> Result<WindowKeyScope, String> {
+    let require_element_window = toolkit_requires_focused_element(toolkit);
+    if !require_element_window {
+        if let Some(focused) = known_focused.filter(|w| w.is(target_wid)) {
+            return Ok(WindowKeyScope {
+                pid,
+                target: target_wid,
+                previous: Some(focused.own),
+                order_before: Vec::new(),
+                primed: KeyPrime::AlreadyKey,
+                activation: None,
+            });
+        }
+    }
+    match enter_exact_window_key_once(pid, target_wid, require_element_window) {
+        Err(_)
+            if first_run_blocker(pid, target_wid)
+                .is_some_and(|b| dismiss_first_run_blocker(pid, b)) =>
+        {
+            enter_exact_window_key_once(pid, target_wid, require_element_window)
+        }
+        other => other,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enter_exact_window_key_with(
+    pid: pid_t,
+    target_wid: u32,
+    require_element_window: bool,
+    mut read_focus: impl FnMut() -> KeyFocus,
+    read_order: impl FnOnce() -> Vec<u32>,
+    mut post_records_for: impl FnMut(Option<u32>) -> bool,
+    ax_focus: impl FnMut() -> bool,
+    describe_blocker: impl FnOnce(u32) -> String,
+) -> Result<WindowKeyScope, String> {
+    let before = read_focus();
     let previous = before.window.map(|window| window.own);
-    let order_before = app_window_order(pid);
-    let primed = prime_exact_window_key(
+    // Check whether the target window is already settled BEFORE querying
+    // `app_window_order` (`CGWindowListCopyWindowInfo`), so already-key windows
+    // perform zero WindowServer IPCs on entry and drop.
+    if before.settled_on_with(target_wid, require_element_window) {
+        return Ok(WindowKeyScope {
+            pid,
+            target: target_wid,
+            previous,
+            order_before: Vec::new(),
+            primed: KeyPrime::AlreadyKey,
+            activation: None,
+        });
+    }
+    let order_before = read_order();
+    let mut initial = Some(before);
+    let primed = prime_exact_window_key_with(
         target_wid,
-        || key_focus_of_pid(pid),
-        || {
-            let ok = post_window_key_records(pid, previous, target_wid);
-            if ok {
-                await_key_focus(pid, target_wid, std::time::Duration::from_millis(400));
-            }
-            ok
-        },
-        || {
-            let ok = set_app_focused_window(pid, target_wid);
-            if ok {
-                await_key_focus(pid, target_wid, std::time::Duration::from_millis(200));
-            }
-            ok
-        },
+        require_element_window,
+        || initial.take().unwrap_or_else(&mut read_focus),
+        || post_records_for(previous),
+        ax_focus,
     )
     .map_err(|message| {
-        let blocker = key_focus_of_pid(pid)
+        let blocker = read_focus()
             .window
             .map(|window| window.own)
             .filter(|own| *own != target_wid)
-            .map(|own| {
-                let title = crate::windows::describe_window(own)
-                    .map(|info| info.title)
-                    .unwrap_or_default();
-                (own, title)
-            });
+            .map(|own| (own, describe_blocker(own)));
         with_blocker_hint(message, blocker.as_ref().map(|(id, t)| (*id, t.as_str())))
     })?;
     Ok(WindowKeyScope {
@@ -391,16 +553,48 @@ pub fn enter_exact_window_key(pid: pid_t, target_wid: u32) -> Result<WindowKeySc
     })
 }
 
-// ── NSMenu shortcut activation SPIs ──────────────────────────────────────────
-
-/// `OSStatus SLPSSetFrontProcessWithOptions(const void *psn, uint32_t windowID, uint32_t options)`
-type SetFrontProcessFn = unsafe extern "C" fn(*const c_void, u32, u32) -> i32;
-
-/// `OSStatus SLSGetWindowOwner(uint32_t cid, uint32_t wid, uint32_t *out_cid)`
-type GetWindowOwnerFn = unsafe extern "C" fn(u32, u32, *mut u32) -> i32;
-
-/// `OSStatus SLSGetConnectionPSN(uint32_t cid, void *psn)`
-type GetConnectionPSNFn = unsafe extern "C" fn(u32, *mut c_void) -> i32;
+fn enter_exact_window_key_once(
+    pid: pid_t,
+    target_wid: u32,
+    require_element_window: bool,
+) -> Result<WindowKeyScope, String> {
+    enter_exact_window_key_with(
+        pid,
+        target_wid,
+        require_element_window,
+        || key_focus_of_pid_for(pid, require_element_window),
+        || app_window_order(pid),
+        |previous| {
+            let ok = post_window_key_records(pid, previous, target_wid);
+            if ok {
+                await_key_focus(
+                    pid,
+                    target_wid,
+                    require_element_window,
+                    Duration::from_millis(400),
+                );
+            }
+            ok
+        },
+        || {
+            let ok = set_app_focused_window(pid, target_wid);
+            if ok {
+                await_key_focus(
+                    pid,
+                    target_wid,
+                    require_element_window,
+                    Duration::from_millis(200),
+                );
+            }
+            ok
+        },
+        |own| {
+            crate::windows::describe_window(own)
+                .map(|info| info.title)
+                .unwrap_or_default()
+        },
+    )
+}
 
 // ── WindowServer connection health (CUA-1777) ───────────────────────────────
 
@@ -411,186 +605,26 @@ type GetConnectionPSNFn = unsafe extern "C" fn(u32, *mut c_void) -> i32;
 /// record is dropped.
 pub const WINDOWSERVER_INVALID_CONNECTION: i32 = 1002;
 
-static WINDOWSERVER_CONNECTION_INVALID: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static WINDOWSERVER_CONNECTION_INVALID: AtomicBool = AtomicBool::new(false);
 
 /// Record the status of one `SLPSPostEventRecordTo` and report success. A
 /// 1002 is remembered for the life of the process so tools and `health_report`
 /// can fail loudly instead of continuing without the focus step.
 pub(crate) fn note_post_status(status: i32) -> bool {
     if status == WINDOWSERVER_INVALID_CONNECTION {
-        WINDOWSERVER_CONNECTION_INVALID.store(true, std::sync::atomic::Ordering::Relaxed);
+        WINDOWSERVER_CONNECTION_INVALID.store(true, Ordering::Relaxed);
     }
     status == 0
 }
 
 /// True once any focus-record post returned the invalid-connection status.
 pub fn windowserver_connection_invalid() -> bool {
-    WINDOWSERVER_CONNECTION_INVALID.load(std::sync::atomic::Ordering::Relaxed)
+    WINDOWSERVER_CONNECTION_INVALID.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
 pub(crate) fn reset_windowserver_connection_invalid_for_test() {
-    WINDOWSERVER_CONNECTION_INVALID.store(false, std::sync::atomic::Ordering::Relaxed);
-}
-
-// ── Focus-without-raise SPIs ──────────────────────────────────────────────────
-
-/// `OSStatus SLPSPostEventRecordTo(const void *psn, const uint8_t *bytes)`
-/// Posts a 248-byte synthetic event record into the target process's Carbon
-/// event queue. Build the buffer with bytes[0x04]=0xf8, bytes[0x08]=0x0d,
-/// target window id at bytes 0x3c–0x3f (little-endian), focus/defocus marker
-/// at bytes[0x8a] (0x01 = focus, 0x02 = defocus), all other bytes zero.
-type PostEventRecordToFn = unsafe extern "C" fn(*const c_void, *const u8) -> i32;
-
-/// `OSStatus _SLPSGetFrontProcess(void *psn)`
-/// Writes the current frontmost process's 8-byte PSN into `psn`.
-type GetFrontProcessFn = unsafe extern "C" fn(*mut c_void) -> i32;
-
-/// `OSStatus GetProcessForPID(pid_t, void *psn)`
-/// Deprecated but still resolves. Writes the target pid's 8-byte PSN.
-type GetProcessForPIDFn = unsafe extern "C" fn(pid_t, *mut c_void) -> i32;
-
-/// Factory: `+[SLSEventAuthenticationMessage messageWithEventRecord:pid:version:]`
-/// ObjC send: `(id self, SEL _cmd, void* record, int32 pid, uint32 version) -> id`
-type FactoryMsgSendFn = unsafe extern "C" fn(
-    *mut c_void, // Class (receiver)
-    *mut c_void, // SEL
-    *mut c_void, // SLSEventRecord*
-    c_int,       // pid
-    c_uint,      // version
-) -> *mut c_void;
-
-// ── Symbol resolution ──────────────────────────────────────────────────────
-
-/// Load SkyLight once so all dlsym lookups via RTLD_DEFAULT find it.
-fn ensure_skylight_loaded() {
-    static LOADED: OnceLock<()> = OnceLock::new();
-    LOADED.get_or_init(|| {
-        let path = b"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight\0";
-        unsafe {
-            libc::dlopen(
-                path.as_ptr() as *const c_char,
-                libc::RTLD_LAZY | libc::RTLD_GLOBAL,
-            );
-        }
-    });
-}
-
-/// Look up a symbol by name via RTLD_DEFAULT (after loading SkyLight).
-/// Returns `None` when the symbol doesn't resolve.
-fn find_sym(name: &[u8]) -> Option<*mut c_void> {
-    ensure_skylight_loaded();
-    let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr() as *const c_char) };
-    if ptr.is_null() {
-        None
-    } else {
-        Some(ptr)
-    }
-}
-
-/// Reinterpret a raw symbol pointer as a function pointer of type `T`.
-/// Safety: caller guarantees T matches the symbol's actual signature.
-unsafe fn as_fn<T: Copy>(ptr: *mut c_void) -> T {
-    std::mem::transmute_copy::<*mut c_void, T>(&ptr)
-}
-
-// ── Lazily-resolved handles ────────────────────────────────────────────────
-
-fn post_to_pid_fn() -> Option<PostToPidFn> {
-    static SYM: OnceLock<Option<PostToPidFn>> = OnceLock::new();
-    *SYM.get_or_init(|| find_sym(b"SLEventPostToPid\0").map(|p| unsafe { as_fn(p) }))
-}
-
-fn set_auth_msg_fn() -> Option<SetAuthMsgFn> {
-    static SYM: OnceLock<Option<SetAuthMsgFn>> = OnceLock::new();
-    *SYM.get_or_init(|| find_sym(b"SLEventSetAuthenticationMessage\0").map(|p| unsafe { as_fn(p) }))
-}
-
-fn set_window_loc_fn() -> Option<SetWindowLocFn> {
-    static SYM: OnceLock<Option<SetWindowLocFn>> = OnceLock::new();
-    *SYM.get_or_init(|| find_sym(b"CGEventSetWindowLocation\0").map(|p| unsafe { as_fn(p) }))
-}
-
-fn set_int_field_fn() -> Option<SetIntFieldFn> {
-    static SYM: OnceLock<Option<SetIntFieldFn>> = OnceLock::new();
-    *SYM.get_or_init(|| find_sym(b"SLEventSetIntegerValueField\0").map(|p| unsafe { as_fn(p) }))
-}
-
-fn connection_id_fn() -> Option<ConnectionIDFn> {
-    static SYM: OnceLock<Option<ConnectionIDFn>> = OnceLock::new();
-    *SYM.get_or_init(|| find_sym(b"CGSMainConnectionID\0").map(|p| unsafe { as_fn(p) }))
-}
-
-fn get_active_space_fn() -> Option<GetActiveSpaceFn> {
-    static SYM: OnceLock<Option<GetActiveSpaceFn>> = OnceLock::new();
-    *SYM.get_or_init(|| {
-        find_sym(b"SLSGetActiveSpace\0")
-            .or_else(|| find_sym(b"CGSGetActiveSpace\0"))
-            .map(|p| unsafe { as_fn(p) })
-    })
-}
-
-fn copy_spaces_for_windows_fn() -> Option<CopySpacesForWindowsFn> {
-    static SYM: OnceLock<Option<CopySpacesForWindowsFn>> = OnceLock::new();
-    *SYM.get_or_init(|| {
-        find_sym(b"SLSCopySpacesForWindows\0")
-            .or_else(|| find_sym(b"CGSCopySpacesForWindows\0"))
-            .map(|p| unsafe { as_fn(p) })
-    })
-}
-
-fn copy_managed_display_for_window_fn() -> Option<CopyManagedDisplayForWindowFn> {
-    static SYM: OnceLock<Option<CopyManagedDisplayForWindowFn>> = OnceLock::new();
-    *SYM.get_or_init(|| {
-        find_sym(b"SLSCopyManagedDisplayForWindow\0")
-            .or_else(|| find_sym(b"CGSCopyManagedDisplayForWindow\0"))
-            .map(|p| unsafe { as_fn(p) })
-    })
-}
-
-fn managed_display_get_current_space_fn() -> Option<ManagedDisplayGetCurrentSpaceFn> {
-    static SYM: OnceLock<Option<ManagedDisplayGetCurrentSpaceFn>> = OnceLock::new();
-    *SYM.get_or_init(|| {
-        find_sym(b"SLSManagedDisplayGetCurrentSpace\0")
-            .or_else(|| find_sym(b"CGSManagedDisplayGetCurrentSpace\0"))
-            .map(|p| unsafe { as_fn(p) })
-    })
-}
-
-fn factory_msg_send_fn() -> Option<FactoryMsgSendFn> {
-    static SYM: OnceLock<Option<FactoryMsgSendFn>> = OnceLock::new();
-    *SYM.get_or_init(|| find_sym(b"objc_msgSend\0").map(|p| unsafe { as_fn(p) }))
-}
-
-fn set_front_process_fn() -> Option<SetFrontProcessFn> {
-    static SYM: OnceLock<Option<SetFrontProcessFn>> = OnceLock::new();
-    *SYM.get_or_init(|| find_sym(b"SLPSSetFrontProcessWithOptions\0").map(|p| unsafe { as_fn(p) }))
-}
-
-fn get_window_owner_fn() -> Option<GetWindowOwnerFn> {
-    static SYM: OnceLock<Option<GetWindowOwnerFn>> = OnceLock::new();
-    *SYM.get_or_init(|| find_sym(b"SLSGetWindowOwner\0").map(|p| unsafe { as_fn(p) }))
-}
-
-fn get_connection_psn_fn() -> Option<GetConnectionPSNFn> {
-    static SYM: OnceLock<Option<GetConnectionPSNFn>> = OnceLock::new();
-    *SYM.get_or_init(|| find_sym(b"SLSGetConnectionPSN\0").map(|p| unsafe { as_fn(p) }))
-}
-
-fn post_event_record_to_fn() -> Option<PostEventRecordToFn> {
-    static SYM: OnceLock<Option<PostEventRecordToFn>> = OnceLock::new();
-    *SYM.get_or_init(|| find_sym(b"SLPSPostEventRecordTo\0").map(|p| unsafe { as_fn(p) }))
-}
-
-fn get_front_process_fn() -> Option<GetFrontProcessFn> {
-    static SYM: OnceLock<Option<GetFrontProcessFn>> = OnceLock::new();
-    *SYM.get_or_init(|| find_sym(b"_SLPSGetFrontProcess\0").map(|p| unsafe { as_fn(p) }))
-}
-
-fn get_process_for_pid_fn() -> Option<GetProcessForPIDFn> {
-    static SYM: OnceLock<Option<GetProcessForPIDFn>> = OnceLock::new();
-    *SYM.get_or_init(|| find_sym(b"GetProcessForPID\0").map(|p| unsafe { as_fn(p) }))
+    WINDOWSERVER_CONNECTION_INVALID.store(false, Ordering::Relaxed);
 }
 
 /// `true` when `SLEventPostToPid` resolved.
@@ -602,166 +636,85 @@ pub fn is_available() -> bool {
 /// modern window-owner PSN lookup or the deprecated pid fallback.
 pub fn is_focus_without_raise_available() -> bool {
     let has_psn_lookup = (connection_id_fn().is_some()
-        && get_window_owner_fn().is_some()
-        && get_connection_psn_fn().is_some())
-        || get_process_for_pid_fn().is_some();
-    get_front_process_fn().is_some() && has_psn_lookup && post_event_record_to_fn().is_some()
+        && window_owner_fn().is_some()
+        && connection_psn_fn().is_some())
+        || process_for_pid_fn().is_some();
+    front_process_fn().is_some() && has_psn_lookup && post_event_record_fn().is_some()
 }
 
-// ── ObjC runtime helpers ───────────────────────────────────────────────────
-
-/// Look up an ObjC class by C-string name via `objc_getClass`.
-fn objc_class(name: &CStr) -> *mut c_void {
-    type GetClassFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
-    static SYM: OnceLock<Option<GetClassFn>> = OnceLock::new();
-    let f = *SYM.get_or_init(|| find_sym(b"objc_getClass\0").map(|p| unsafe { as_fn(p) }));
-    match f {
-        Some(f) => unsafe { f(name.as_ptr()) },
-        None => std::ptr::null_mut(),
-    }
-}
-
-/// Register / look up an ObjC selector by C-string name via `sel_registerName`.
-fn sel_register(name: &CStr) -> *mut c_void {
-    type SelRegFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
-    static SYM: OnceLock<Option<SelRegFn>> = OnceLock::new();
-    let f = *SYM.get_or_init(|| find_sym(b"sel_registerName\0").map(|p| unsafe { as_fn(p) }));
-    match f {
-        Some(f) => unsafe { f(name.as_ptr()) },
-        None => std::ptr::null_mut(),
-    }
-}
-
-/// Whether `cls` actually implements `sel`, via `class_respondsToSelector`.
-///
-/// macOS 14 (Sonoma) compatibility guard: `SLSEventAuthenticationMessage`
-/// exists on macOS 14, but `messageWithEventRecord:pid:version:` was only
-/// added in macOS 15 (Sequoia). `sel_registerName` always succeeds (it just
-/// interns the string), so a `!sel.is_null()` check is not enough — we must
-/// confirm the class responds before calling `objc_msgSend`, or the runtime
-/// raises `NSInvalidArgumentException: unrecognized selector`. See #1503.
-fn class_responds_to_selector(cls: *mut c_void, sel: *mut c_void) -> bool {
-    if cls.is_null() || sel.is_null() {
-        return false;
-    }
-    type RespondsToFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool;
-    static SYM: OnceLock<Option<RespondsToFn>> = OnceLock::new();
-    let f =
-        *SYM.get_or_init(|| find_sym(b"class_respondsToSelector\0").map(|p| unsafe { as_fn(p) }));
-    match f {
-        Some(f) => unsafe { f(cls, sel) },
-        None => false,
-    }
-}
-
-// ── SLSEventRecord extraction ──────────────────────────────────────────────
-
-/// Extract the embedded `SLSEventRecord *` from a `CGEvent`.
-///
-/// Layout of `__CGEvent` (SkyLight ObjC type encodings):
-///   `{CFRuntimeBase, uint32_t, SLSEventRecord *}`
-/// On 64-bit: CFRuntimeBase=16, uint32=4, 4 bytes pad → record pointer at offset 24.
-/// We probe offsets 24, 32, 16 for resilience across OS versions (same as Swift).
-unsafe fn extract_event_record(event_ptr: *mut c_void) -> *mut c_void {
-    for &offset in &[24usize, 32, 16] {
-        let slot = (event_ptr as *const u8).add(offset).cast::<*mut c_void>();
-        let p = std::ptr::read_unaligned(slot);
-        if !p.is_null() {
-            return p;
-        }
-    }
-    std::ptr::null_mut()
-}
-
-// ── Public entry points ────────────────────────────────────────────────────
-
-/// Post `event_ptr` (raw `CGEventRef`) to `pid` via `SLEventPostToPid`.
-///
-/// `attach_auth_message`: pass `true` for keyboard events (Chromium path),
-/// `false` for mouse events (see Swift doc comment on `postToPid`).
-///
-/// Returns `true` when `SLEventPostToPid` resolved and the post was attempted.
-/// Returns `false` when the SPI is absent — caller falls back to `CGEvent::post_to_pid`.
-pub(super) fn post_to_pid(pid: pid_t, event_ptr: *mut c_void, attach_auth_message: bool) -> bool {
-    match prepare_post_to_pid(pid, event_ptr, attach_auth_message) {
-        Some(post_fn) => {
-            unsafe { post_fn(pid, event_ptr) };
-            true
-        }
-        None => false,
-    }
-}
-
-/// Everything [`post_to_pid`] does before it submits: resolves
-/// `SLEventPostToPid` and attaches the authentication message. Returns the
-/// function to submit `event_ptr` with, or `None` when the SPI is absent.
-pub(super) fn prepare_post_to_pid(
-    pid: pid_t,
-    event_ptr: *mut c_void,
-    attach_auth_message: bool,
-) -> Option<PostToPidFn> {
-    let post_fn = post_to_pid_fn()?;
-
-    if attach_auth_message {
-        // Build and attach SLSEventAuthenticationMessage.
-        //
-        // macOS 14 (Sonoma) compatibility: the class exists on macOS 14 but
-        // `messageWithEventRecord:pid:version:` was added in macOS 15. Guard
-        // with `class_respondsToSelector` (a `!sel.is_null()` check is not
-        // enough — `sel_registerName` interns any name); when the selector is
-        // absent we skip the auth envelope and fall through to the plain
-        // `SLEventPostToPid` below. Chromium-class targets may not receive the
-        // event on macOS 14, but the daemon no longer crashes. See #1503.
-        let cls = objc_class(c"SLSEventAuthenticationMessage");
-        let sel = sel_register(c"messageWithEventRecord:pid:version:");
-        let factory = factory_msg_send_fn();
-
-        if class_responds_to_selector(cls, sel) {
-            if let Some(factory_fn) = factory {
-                let record = unsafe { extract_event_record(event_ptr) };
-                if !record.is_null() {
-                    let msg = unsafe { factory_fn(cls, sel, record, pid as c_int, 0u32) };
-                    if !msg.is_null() {
-                        if let Some(set_auth) = set_auth_msg_fn() {
-                            unsafe { set_auth(event_ptr, msg) };
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Some(post_fn)
+/// Post `event` (a raw `CGEventRef`) to `pid` via `SLEventPostToPid`. `false`
+/// when the SPI is absent; the caller then uses `CGEvent::post_to_pid`.
+pub(super) fn post_to_pid(pid: pid_t, event: *mut c_void) -> bool {
+    post_to_pid_fn()
+        .map(|post| unsafe { post(pid, event) })
+        .is_some()
 }
 
 /// Stamp `(x, y)` as the event's window location via
 /// `CGEventSetWindowLocation`; a real click carries its window-local point
 /// there. Returns `true` when the SPI resolved.
-pub(super) fn set_window_location(event_ptr: *mut c_void, x: f64, y: f64) -> bool {
-    match set_window_loc_fn() {
-        Some(f) => {
-            unsafe { f(event_ptr, x, y) };
-            true
-        }
-        None => false,
-    }
+pub(super) fn set_window_location(event: *mut c_void, x: f64, y: f64) -> bool {
+    set_window_loc_fn()
+        .map(|set| unsafe { set(event, CGPoint::new(x, y)) })
+        .is_some()
 }
 
 /// Stamp `value` onto `event_ptr` at raw SkyLight field index `field` via
 /// `SLEventSetIntegerValueField`. Returns `false` when SPI absent.
-pub(super) fn set_integer_field(event_ptr: *mut c_void, field: u32, value: i64) -> bool {
-    match set_int_field_fn() {
-        Some(f) => {
-            unsafe { f(event_ptr, field, value) };
-            true
-        }
-        None => false,
-    }
+pub(super) fn set_integer_field(event: *mut c_void, field: u32, value: i64) -> bool {
+    set_int_field_fn()
+        .map(|set| unsafe { set(event, field, value) })
+        .is_some()
 }
 
 /// Return the Skylight main connection ID for the current process.
 pub fn main_connection_id() -> Option<u32> {
     connection_id_fn().map(|f| unsafe { f() })
+}
+
+fn find_window_order_op(below_window: u32) -> i32 {
+    // kCGSOrderBelow (-1) searches strictly below `below_window`;
+    // kCGSOrderAbove (1) with window 0 searches from the frontmost window.
+    if below_window == 0 {
+        1
+    } else {
+        -1
+    }
+}
+
+/// Frontmost mouse-receiving window at CoreGraphics global point `(x, y)`
+/// strictly below `below_window` (or from the front when `below_window == 0`),
+/// skipping click-through windows.
+///
+/// Used when AppKit's public `windowNumberAtPoint:belowWindowWithWindowNumber:`
+/// cannot run (for example `--no-overlay`, `mcp --live`, direct CLI/MCP, or SDK
+/// embedders without `NSApp` or a pumped main queue). Returns `None` on
+/// non-finite coordinates, missing SPI/connection, error status, or no hit.
+pub(crate) fn window_at_point_below(x: f64, y: f64, below_window: u32) -> Option<u32> {
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let cid = main_connection_id().filter(|&id| id != 0)?;
+    let find = find_window_and_owner_fn()?;
+    let screen_point = CGPoint::new(x, y);
+    let mut window_point = CGPoint::new(0.0, 0.0);
+    let mut out_window: u32 = 0;
+    let mut out_owner: u32 = 0;
+    // SAFETY: all pointers reference valid initialized stack locals matching
+    // SkyLight's `SLSFindWindowAndOwner` ABI.
+    let status = unsafe {
+        find(
+            cid,
+            below_window,
+            find_window_order_op(below_window),
+            0,
+            &screen_point,
+            &mut window_point,
+            &mut out_window,
+            &mut out_owner,
+        )
+    };
+    (status == 0 && out_window != 0).then_some(out_window)
 }
 
 /// WindowServer's parent window of `window_id`, when it has one.
@@ -770,21 +723,24 @@ pub fn main_connection_id() -> Option<u32> {
 /// in WindowServer. Finder's inline rename field is such a window: a separate
 /// small window whose AX element names only the application as its parent, so
 /// WindowServer is the only place that links it back to its Finder window.
-/// `None` means no parent (a top-level window) or the query is unavailable.
+/// `None` means no parent (a top-level window) or the query is unavailable;
+/// [`query_window_parent`] tells the two apart.
 pub fn window_parent_id(window_id: u32) -> Option<u32> {
-    type QueryWindows = unsafe extern "C" fn(u32, *const c_void, u32) -> *const c_void;
-    type CopyWindows = unsafe extern "C" fn(*const c_void) -> *const c_void;
-    type Advance = unsafe extern "C" fn(*const c_void) -> bool;
-    type GetU32 = unsafe extern "C" fn(*const c_void) -> u32;
+    query_window_parent(window_id).flatten()
+}
+
+/// [`window_parent_id`] for callers that must not read a failed query as "no
+/// parent": `Some(None)` is a window WindowServer reports without a parent,
+/// `None` means the query is unavailable or did not return the window.
+pub(crate) fn query_window_parent(window_id: u32) -> Option<Option<u32>> {
     use core_foundation::{array::CFArray, base::TCFType, number::CFNumber};
 
     let cid = main_connection_id()?;
-    let query_windows: QueryWindows = unsafe { as_fn(find_sym(b"SLSWindowQueryWindows\0")?) };
-    let copy_windows: CopyWindows =
-        unsafe { as_fn(find_sym(b"SLSWindowQueryResultCopyWindows\0")?) };
-    let advance: Advance = unsafe { as_fn(find_sym(b"SLSWindowIteratorAdvance\0")?) };
-    let parent_of: GetU32 = unsafe { as_fn(find_sym(b"SLSWindowIteratorGetParentID\0")?) };
-    let window_of: GetU32 = unsafe { as_fn(find_sym(b"SLSWindowIteratorGetWindowID\0")?) };
+    let query_windows = window_query_fn()?;
+    let copy_windows = query_result_windows_fn()?;
+    let advance = iterator_advance_fn()?;
+    let parent_of = iterator_parent_id_fn()?;
+    let window_of = iterator_window_id_fn()?;
 
     let ids = CFArray::from_CFTypes(&[CFNumber::from(window_id as i64)]);
     unsafe {
@@ -800,7 +756,7 @@ pub fn window_parent_id(window_id: u32) -> Option<u32> {
         let mut parent = None;
         while advance(iterator) {
             if window_of(iterator) == window_id {
-                parent = Some(parent_of(iterator)).filter(|id| *id != 0);
+                parent = Some(Some(parent_of(iterator)).filter(|id| *id != 0));
                 break;
             }
         }
@@ -813,34 +769,411 @@ fn nonzero_space_id(space_id: Option<u64>) -> Option<u64> {
     space_id.filter(|id| *id != 0)
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ManagedDisplaySpaces {
+    space_to_display_current_space: HashMap<u64, u64>,
+    display_current_space: HashMap<String, u64>,
+    /// True when at least one managed display was parsed and every display has
+    /// exactly one Space (matching its active Space).
+    all_displays_single_space: bool,
+}
+
+impl ManagedDisplaySpaces {
+    fn sole_space_id(&self) -> Option<u64> {
+        (self.all_displays_single_space && self.display_current_space.len() == 1)
+            .then(|| self.display_current_space.values().next().copied())
+            .flatten()
+    }
+}
+
+/// Safety TTL for cached managed-display Space metadata while workspace Space,
+/// session-activation, and display-reconfiguration observers are installed.
+const MANAGED_SPACE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone)]
+struct CachedManagedSpaces {
+    fetched_at: Instant,
+    current_space_id: Option<u64>,
+    managed: Arc<ManagedDisplaySpaces>,
+}
+
+struct ManagedSpaceCache {
+    generation: u64,
+    entry: Option<CachedManagedSpaces>,
+    observer_installed: bool,
+}
+
+impl ManagedSpaceCache {
+    const fn new() -> Self {
+        Self {
+            generation: 0,
+            entry: None,
+            observer_installed: false,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entry = None;
+    }
+
+    fn mark_observer_installed(&mut self) {
+        if !self.observer_installed {
+            self.observer_installed = true;
+            self.invalidate();
+        }
+    }
+}
+
+fn managed_space_cache() -> &'static Mutex<ManagedSpaceCache> {
+    static CACHE: Mutex<ManagedSpaceCache> = Mutex::new(ManagedSpaceCache::new());
+    &CACHE
+}
+
+fn lock_managed_space_cache(
+    cache: &Mutex<ManagedSpaceCache>,
+) -> std::sync::MutexGuard<'_, ManagedSpaceCache> {
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Invalidate the cached managed-display Space map immediately (called on
+/// `NSWorkspaceActiveSpaceDidChangeNotification`, display reconfiguration, and
+/// session activation).
+pub(crate) fn invalidate_space_cache() {
+    lock_managed_space_cache(managed_space_cache()).invalidate();
+}
+
+fn install_active_space_observers_with(
+    cache: &Mutex<ManagedSpaceCache>,
+    install_workspace_observers: impl FnOnce(),
+    register_display_callback: impl FnOnce() -> bool,
+) -> bool {
+    install_workspace_observers();
+    if register_display_callback() {
+        // Mark installed only after both workspace and display-reconfiguration
+        // observers are registered so no Space or display transition is missed
+        // between installation and the first cached read.
+        lock_managed_space_cache(cache).mark_observer_installed();
+        true
+    } else {
+        false
+    }
+}
+
+fn ensure_active_space_observer() {
+    if !crate::session::has_graphic_access() {
+        return;
+    }
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        use objc2_app_kit::{NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification};
+        use objc2_foundation::{NSNotification, NSOperationQueue, NSString};
+        use std::ptr::NonNull;
+
+        install_active_space_observers_with(
+            managed_space_cache(),
+            || {
+                let queue = unsafe { NSOperationQueue::new() };
+                unsafe { queue.setMaxConcurrentOperationCount(1) };
+                let workspace_center =
+                    unsafe { NSWorkspace::sharedWorkspace().notificationCenter() };
+                let active_space_block = block2::RcBlock::new(|_note: NonNull<NSNotification>| {
+                    invalidate_space_cache();
+                });
+                std::mem::forget(unsafe {
+                    workspace_center.addObserverForName_object_queue_usingBlock(
+                        Some(NSWorkspaceActiveSpaceDidChangeNotification),
+                        None,
+                        Some(&queue),
+                        &active_space_block,
+                    )
+                });
+                let session_active =
+                    NSString::from_str("NSWorkspaceSessionDidBecomeActiveNotification");
+                let session_active_block =
+                    block2::RcBlock::new(|_note: NonNull<NSNotification>| {
+                        invalidate_space_cache();
+                    });
+                std::mem::forget(unsafe {
+                    workspace_center.addObserverForName_object_queue_usingBlock(
+                        Some(&session_active),
+                        None,
+                        Some(&queue),
+                        &session_active_block,
+                    )
+                });
+            },
+            crate::capture::ensure_display_reconfiguration_callback,
+        );
+    });
+}
+
+fn managed_spaces_snapshot_with<N, F>(
+    cache: &Mutex<ManagedSpaceCache>,
+    ttl: Duration,
+    now: N,
+    fetch: F,
+) -> (Option<u64>, Arc<ManagedDisplaySpaces>)
+where
+    N: Fn() -> Instant,
+    F: FnOnce() -> (Option<u64>, ManagedDisplaySpaces),
+{
+    let (generation, should_store) = {
+        let guard = lock_managed_space_cache(cache);
+        if guard.observer_installed {
+            let current = now();
+            if let Some(entry) = guard.entry.as_ref() {
+                let age = current
+                    .checked_duration_since(entry.fetched_at)
+                    .unwrap_or(Duration::ZERO);
+                if age < ttl {
+                    return (entry.current_space_id, Arc::clone(&entry.managed));
+                }
+            }
+        }
+        (guard.generation, guard.observer_installed)
+    };
+    let (current_space_id, managed) = fetch();
+    let cacheable = should_store && !managed.display_current_space.is_empty();
+    let managed = Arc::new(managed);
+    if cacheable {
+        let fetched_at = now();
+        let mut guard = lock_managed_space_cache(cache);
+        if guard.generation == generation && guard.observer_installed {
+            guard.entry = Some(CachedManagedSpaces {
+                fetched_at,
+                current_space_id,
+                managed: Arc::clone(&managed),
+            });
+        }
+    }
+    (current_space_id, managed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpaceLookup {
+    SingleDisplay(u64),
+    MultiDisplay,
+    Unmapped,
+}
+
+fn parse_space_dict_id(
+    dict: &core_foundation::dictionary::CFDictionary<*const c_void, *const c_void>,
+    id64_key: *const c_void,
+    managed_space_id_key: *const c_void,
+    number_type: core_foundation::base::CFTypeID,
+) -> Option<u64> {
+    use core_foundation::{
+        base::{CFGetTypeID, TCFType},
+        number::CFNumber,
+    };
+
+    let value = dict
+        .find(id64_key)
+        .or_else(|| dict.find(managed_space_id_key))?;
+    let value = *value;
+    if value.is_null() || unsafe { CFGetTypeID(value) } != number_type {
+        return None;
+    }
+    let number = unsafe { CFNumber::wrap_under_get_rule(value as _) };
+    nonzero_space_id(u64::try_from(number.to_i64()?).ok())
+}
+
+/// Parse the `CFArray` returned by `SLSCopyManagedDisplaySpaces`.
+///
+/// Returns `None` if the value is null, not an array, or any display/Space
+/// entry is missing required fields, has an unexpected CoreFoundation type, or
+/// disagrees on a display's active Space. Callers then fail closed to per-window
+/// `SLSCopyManagedDisplayForWindow` + `SLSManagedDisplayGetCurrentSpace`.
+fn parse_managed_display_spaces(
+    raw: core_foundation::base::CFTypeRef,
+) -> Option<ManagedDisplaySpaces> {
+    use core_foundation::{
+        array::CFArray,
+        base::{CFGetTypeID, CFTypeRef, TCFType},
+        dictionary::CFDictionary,
+        number::CFNumber,
+        string::CFString,
+    };
+
+    let array_type = CFArray::<CFTypeRef>::type_id();
+    let dict_type = CFDictionary::<*const c_void, *const c_void>::type_id();
+    let string_type = CFString::type_id();
+    let number_type = CFNumber::type_id();
+
+    if raw.is_null() || unsafe { CFGetTypeID(raw) } != array_type {
+        return None;
+    }
+
+    let displays: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_get_rule(raw as _) };
+    let display_id_key = CFString::from_static_string("Display Identifier");
+    let current_space_key = CFString::from_static_string("Current Space");
+    let spaces_key = CFString::from_static_string("Spaces");
+    let id64_key = CFString::from_static_string("id64");
+    let managed_space_id_key = CFString::from_static_string("ManagedSpaceID");
+
+    let display_id_ref = display_id_key.as_concrete_TypeRef() as *const c_void;
+    let current_space_ref = current_space_key.as_concrete_TypeRef() as *const c_void;
+    let spaces_ref = spaces_key.as_concrete_TypeRef() as *const c_void;
+    let id64_ref = id64_key.as_concrete_TypeRef() as *const c_void;
+    let managed_space_id_ref = managed_space_id_key.as_concrete_TypeRef() as *const c_void;
+
+    let mut parsed = ManagedDisplaySpaces {
+        all_displays_single_space: true,
+        ..ManagedDisplaySpaces::default()
+    };
+    for entry in displays.iter() {
+        let entry = *entry;
+        if entry.is_null() || unsafe { CFGetTypeID(entry) } != dict_type {
+            return None;
+        }
+        let display_dict: CFDictionary<*const c_void, *const c_void> =
+            unsafe { CFDictionary::wrap_under_get_rule(entry as _) };
+
+        let id_ptr = *display_dict.find(display_id_ref)?;
+        if id_ptr.is_null() || unsafe { CFGetTypeID(id_ptr) } != string_type {
+            return None;
+        }
+        let display_id = unsafe { CFString::wrap_under_get_rule(id_ptr as _) }.to_string();
+        if display_id.is_empty() {
+            return None;
+        }
+
+        let current_ptr = *display_dict.find(current_space_ref)?;
+        if current_ptr.is_null() || unsafe { CFGetTypeID(current_ptr) } != dict_type {
+            return None;
+        }
+        let current_dict: CFDictionary<*const c_void, *const c_void> =
+            unsafe { CFDictionary::wrap_under_get_rule(current_ptr as _) };
+        let current_space =
+            parse_space_dict_id(&current_dict, id64_ref, managed_space_id_ref, number_type)?;
+
+        if parsed
+            .display_current_space
+            .insert(display_id, current_space)
+            .is_some_and(|prev| prev != current_space)
+        {
+            return None;
+        }
+
+        let spaces_ptr = *display_dict.find(spaces_ref)?;
+        if spaces_ptr.is_null() || unsafe { CFGetTypeID(spaces_ptr) } != array_type {
+            return None;
+        }
+        let spaces: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_get_rule(spaces_ptr as _) };
+        if spaces.len() != 1 {
+            parsed.all_displays_single_space = false;
+        }
+        for space_entry in spaces.iter() {
+            let space_entry = *space_entry;
+            if space_entry.is_null() || unsafe { CFGetTypeID(space_entry) } != dict_type {
+                return None;
+            }
+            let space_dict: CFDictionary<*const c_void, *const c_void> =
+                unsafe { CFDictionary::wrap_under_get_rule(space_entry as _) };
+            let space_id =
+                parse_space_dict_id(&space_dict, id64_ref, managed_space_id_ref, number_type)?;
+            if space_id != current_space {
+                parsed.all_displays_single_space = false;
+            }
+            if parsed
+                .space_to_display_current_space
+                .insert(space_id, current_space)
+                .is_some_and(|prev| prev != current_space)
+            {
+                return None;
+            }
+        }
+    }
+    if parsed.display_current_space.is_empty() {
+        parsed.all_displays_single_space = false;
+    }
+
+    Some(parsed)
+}
+
+fn load_managed_display_spaces(connection_id: u32) -> ManagedDisplaySpaces {
+    use core_foundation::base::{CFType, TCFType};
+
+    let Some(copy_display_spaces) = copy_managed_display_spaces_fn() else {
+        return ManagedDisplaySpaces::default();
+    };
+    let raw_ptr = unsafe { copy_display_spaces(connection_id) };
+    if raw_ptr.is_null() {
+        return ManagedDisplaySpaces::default();
+    }
+    let owned = unsafe { CFType::wrap_under_create_rule(raw_ptr as _) };
+    parse_managed_display_spaces(owned.as_CFTypeRef()).unwrap_or_default()
+}
+
 /// A consistent WindowServer connection and active-Space snapshot for one
-/// enumeration. Space membership must be queried one window at a time:
+/// enumeration, backed by an event-invalidated managed-display Space cache
+/// (cleared immediately on `NSWorkspaceActiveSpaceDidChangeNotification`,
+/// display reconfiguration, and session activation, with a short safety TTL).
+///
+/// Space membership is queried one window at a time because
 /// `SLSCopySpacesForWindows` returns the set union for its input window list,
-/// not a positionally aligned result.
+/// not a positionally aligned result. When every managed display has exactly
+/// one Space, on-screen windows are unambiguously on the active Space without
+/// calling `SLSCopySpacesForWindows`.
 pub(crate) struct SpaceQuery {
     connection_id: u32,
     current_space_id: Option<u64>,
-    copy_spaces_for_windows: Option<CopySpacesForWindowsFn>,
-    copy_managed_display_for_window: Option<CopyManagedDisplayForWindowFn>,
-    managed_display_get_current_space: Option<ManagedDisplayGetCurrentSpaceFn>,
+    managed: Arc<ManagedDisplaySpaces>,
+    /// Per-enumeration fallback cache for `SLSManagedDisplayGetCurrentSpace`,
+    /// keyed by display identifier.
+    live_display_current_space: RefCell<HashMap<String, Option<u64>>>,
 }
 
 impl SpaceQuery {
     pub(crate) fn new() -> Option<Self> {
         let connection_id = main_connection_id()?;
-        let current_space_id =
-            nonzero_space_id(get_active_space_fn().map(|f| unsafe { f(connection_id) }));
+        ensure_active_space_observer();
+        let (current_space_id, managed) = managed_spaces_snapshot_with(
+            managed_space_cache(),
+            MANAGED_SPACE_CACHE_TTL,
+            Instant::now,
+            || {
+                let managed = load_managed_display_spaces(connection_id);
+                let current_space_id =
+                    nonzero_space_id(active_space_fn().map(|f| unsafe { f(connection_id) }));
+                (current_space_id, managed)
+            },
+        );
         Some(Self {
             connection_id,
             current_space_id,
-            copy_spaces_for_windows: copy_spaces_for_windows_fn(),
-            copy_managed_display_for_window: copy_managed_display_for_window_fn(),
-            managed_display_get_current_space: managed_display_get_current_space_fn(),
+            managed,
+            live_display_current_space: RefCell::new(HashMap::new()),
         })
+    }
+
+    #[cfg(test)]
+    fn from_managed_for_test(managed: ManagedDisplaySpaces) -> Self {
+        Self {
+            connection_id: 0,
+            current_space_id: None,
+            managed: Arc::new(managed),
+            live_display_current_space: RefCell::new(HashMap::new()),
+        }
     }
 
     pub(crate) fn current_space_id(&self) -> Option<u64> {
         self.current_space_id
+    }
+
+    /// True when every managed display has exactly one Space and it matches
+    /// that display's active Space.
+    pub(crate) fn all_displays_single_space(&self) -> bool {
+        self.managed.all_displays_single_space
+    }
+
+    /// The unique Space identifier when there is exactly one managed display
+    /// with exactly one Space.
+    pub(crate) fn sole_space_id(&self) -> Option<u64> {
+        self.managed.sole_space_id()
     }
 
     /// Return every Space containing `window_id`.
@@ -851,7 +1184,7 @@ impl SpaceQuery {
             number::CFNumber,
         };
 
-        let copy_spaces = self.copy_spaces_for_windows?;
+        let copy_spaces = copy_spaces_for_windows_fn()?;
         let window_number = CFNumber::from(window_id as i64);
         let window_ref = window_number.as_concrete_TypeRef() as *const c_void;
         let windows = CFArray::<CFTypeRef>::from_copyable(&[window_ref]);
@@ -884,51 +1217,103 @@ impl SpaceQuery {
         (!space_ids.is_empty()).then_some(space_ids)
     }
 
+    fn resolve_space_ids(&self, space_ids: &[u64]) -> SpaceLookup {
+        let mut resolved: Option<u64> = None;
+        let mut multi_display = false;
+        for &space_id in space_ids {
+            let Some(&current_space) = self.managed.space_to_display_current_space.get(&space_id)
+            else {
+                return SpaceLookup::Unmapped;
+            };
+            match resolved {
+                None => resolved = Some(current_space),
+                Some(existing) if existing != current_space => multi_display = true,
+                Some(_) => {}
+            }
+        }
+        if multi_display {
+            SpaceLookup::MultiDisplay
+        } else {
+            resolved.map_or(SpaceLookup::Unmapped, SpaceLookup::SingleDisplay)
+        }
+    }
+
+    fn current_space_for_window_with<D>(
+        &self,
+        space_ids: &[u64],
+        display_for_window: impl FnOnce() -> Option<(String, D)>,
+        current_space_for_display: impl FnOnce(&D) -> Option<u64>,
+    ) -> Option<u64> {
+        let lookup = self.resolve_space_ids(space_ids);
+        if let SpaceLookup::SingleDisplay(current_space) = lookup {
+            return Some(current_space);
+        }
+        let (display_id, display_handle) = display_for_window()?;
+        if let Some(&cached) = self.live_display_current_space.borrow().get(&display_id) {
+            return cached;
+        }
+        if lookup == SpaceLookup::MultiDisplay {
+            if let Some(&snapshot_space) = self.managed.display_current_space.get(&display_id) {
+                return Some(snapshot_space);
+            }
+        }
+        let live_space = nonzero_space_id(current_space_for_display(&display_handle));
+        self.live_display_current_space
+            .borrow_mut()
+            .insert(display_id, live_space);
+        live_space
+    }
+
     /// Return the active Space on the display WindowServer associates with
     /// `window_id`. This avoids comparing every window against the main
     /// display's active Space when displays use independent Spaces.
-    pub(crate) fn current_space_for_window(&self, window_id: u32) -> Option<u64> {
-        use core_foundation::{base::TCFType, string::CFString};
+    ///
+    /// Resolves directly from the single-enumeration display-Space map when all
+    /// `space_ids` belong to the same display; otherwise fails closed to
+    /// `SLSCopyManagedDisplayForWindow` and `SLSManagedDisplayGetCurrentSpace`
+    /// (cached per display identifier for this enumeration).
+    pub(crate) fn current_space_for_window(
+        &self,
+        window_id: u32,
+        space_ids: &[u64],
+    ) -> Option<u64> {
+        use core_foundation::{
+            base::{CFGetTypeID, CFType, TCFType},
+            string::CFString,
+        };
 
-        let copy_display = self.copy_managed_display_for_window?;
-        let get_current_space = self.managed_display_get_current_space?;
-        let display_ptr = unsafe { copy_display(self.connection_id, window_id) };
-        if display_ptr.is_null() {
-            return None;
-        }
-        let display = unsafe { CFString::wrap_under_create_rule(display_ptr as _) };
-        nonzero_space_id(Some(unsafe {
-            get_current_space(
-                self.connection_id,
-                display.as_concrete_TypeRef() as *const c_void,
-            )
-        }))
+        self.current_space_for_window_with(
+            space_ids,
+            || {
+                let copy_display = copy_managed_display_for_window_fn()?;
+                let display_ptr = unsafe { copy_display(self.connection_id, window_id) };
+                if display_ptr.is_null() {
+                    return None;
+                }
+                let owned = unsafe { CFType::wrap_under_create_rule(display_ptr as _) };
+                if unsafe { CFGetTypeID(owned.as_CFTypeRef()) } != CFString::type_id() {
+                    return None;
+                }
+                let display_id =
+                    unsafe { CFString::wrap_under_get_rule(owned.as_CFTypeRef() as _) }.to_string();
+                Some((display_id, owned))
+            },
+            |display_handle| {
+                let get_current_space = managed_display_get_current_space_fn()?;
+                Some(unsafe {
+                    get_current_space(self.connection_id, display_handle.as_CFTypeRef())
+                })
+            },
+        )
     }
 }
 
 // ── Off-Space window capture ──────────────────────────────────────────────────
 
-/// `CFArrayRef SLSHWCaptureWindowList(CGSConnectionID cid, CGWindowID *windows,
-/// int count, uint32_t options)`. Returns a +1 array of `CGImageRef`, one per
-/// captured window. Unlike ScreenCaptureKit and `screencapture -l`, it returns
-/// the content of a window that sits on another Space (CUA-1351); window
-/// switchers such as AltTab use it for the same reason. Read-only: it does not
-/// switch Spaces, order windows, or activate anything.
-type HwCaptureWindowListFn = unsafe extern "C" fn(c_int, *mut u32, c_int, u32) -> *const c_void;
-
 /// Capture through the window's clip shape (rounded corners, Space clipping).
 const HW_CAPTURE_IGNORE_GLOBAL_CLIP_SHAPE: u32 = 1 << 11;
 /// Backing-store resolution (Retina pixels), matching the ScreenCaptureKit path.
 const HW_CAPTURE_BEST_RESOLUTION: u32 = 1 << 8;
-
-fn hw_capture_window_list_fn() -> Option<HwCaptureWindowListFn> {
-    static SYM: OnceLock<Option<HwCaptureWindowListFn>> = OnceLock::new();
-    *SYM.get_or_init(|| {
-        find_sym(b"SLSHWCaptureWindowList\0")
-            .or_else(|| find_sym(b"CGSHWCaptureWindowList\0"))
-            .map(|p| unsafe { as_fn(p) })
-    })
-}
 
 /// Capture one window's backing store with `SLSHWCaptureWindowList`.
 ///
@@ -972,62 +1357,19 @@ pub fn hw_capture_window(window_id: u32) -> Option<core_graphics::image::CGImage
 
 // ── Key-focus theft ───────────────────────────────────────────────────────────
 
-/// `CGError SLPSStealKeyFocusReturningID(uint32_t cid, uint32_t options, int32_t *theft_id)`
-type StealKeyFocusReturningIdFn = unsafe extern "C" fn(u32, u32, *mut i32) -> i32;
-
-/// `CGError SLPSReleaseKeyFocusWithID(int32_t theft_id)`
-type ReleaseKeyFocusWithIdFn = unsafe extern "C" fn(i32) -> i32;
-
-fn steal_key_focus_fn() -> Option<StealKeyFocusReturningIdFn> {
-    static SYM: OnceLock<Option<StealKeyFocusReturningIdFn>> = OnceLock::new();
-    *SYM.get_or_init(|| find_sym(b"SLPSStealKeyFocusReturningID\0").map(|p| unsafe { as_fn(p) }))
-}
-
-fn release_key_focus_fn() -> Option<ReleaseKeyFocusWithIdFn> {
-    static SYM: OnceLock<Option<ReleaseKeyFocusWithIdFn>> = OnceLock::new();
-    *SYM.get_or_init(|| find_sym(b"SLPSReleaseKeyFocusWithID\0").map(|p| unsafe { as_fn(p) }))
-}
-
-/// `OSStatus SLPSGetKeyFocusProcess(ProcessSerialNumber *psn, uint32_t *connection)`.
-/// Both are out-parameters; the second must be a valid pointer.
-type GetKeyFocusProcessFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
-
-/// `OSStatus GetProcessPID(const ProcessSerialNumber *psn, pid_t *pid)`
-type GetProcessPidFn = unsafe extern "C" fn(*const c_void, *mut pid_t) -> i32;
-
-fn get_key_focus_process_fn() -> Option<GetKeyFocusProcessFn> {
-    static SYM: OnceLock<Option<GetKeyFocusProcessFn>> = OnceLock::new();
-    *SYM.get_or_init(|| find_sym(b"SLPSGetKeyFocusProcess\0").map(|p| unsafe { as_fn(p) }))
-}
-
-fn get_process_pid_fn() -> Option<GetProcessPidFn> {
-    static SYM: OnceLock<Option<GetProcessPidFn>> = OnceLock::new();
-    *SYM.get_or_init(|| find_sym(b"GetProcessPID\0").map(|p| unsafe { as_fn(p) }))
+fn pid_of(psn: Psn) -> Option<pid_t> {
+    let mut pid: pid_t = 0;
+    let found = psn != Psn::default() && unsafe { process_pid_fn()?(&psn, &mut pid) } == 0;
+    (found && pid > 0).then_some(pid)
 }
 
 /// The pid of the process WindowServer gives key focus to: normally the
 /// frontmost app, or a non-activating panel (Spotlight-like launchers) or a
 /// menu that took it.
 pub fn key_focus_pid() -> Option<pid_t> {
-    let get = get_key_focus_process_fn()?;
-    let to_pid = get_process_pid_fn()?;
-    let mut psn = [0u8; 8];
-    // Room for whatever the second out-parameter holds (a connection id).
-    let mut second = [0u64; 2];
-    let err = unsafe {
-        get(
-            psn.as_mut_ptr() as *mut c_void,
-            second.as_mut_ptr() as *mut c_void,
-        )
-    };
-    if err != 0 || psn == [0u8; 8] {
-        return None;
-    }
-    let mut pid: pid_t = 0;
-    if unsafe { to_pid(psn.as_ptr() as *const c_void, &mut pid) } != 0 || pid <= 0 {
-        return None;
-    }
-    Some(pid)
+    let mut psn = Psn::default();
+    let status = unsafe { key_focus_process_fn()?(&mut psn, &mut [0; 2]) };
+    pid_of(psn).filter(|_| status == 0)
 }
 
 /// The pid of the process WindowServer has frontmost now. Unlike
@@ -1035,17 +1377,7 @@ pub fn key_focus_pid() -> Option<pid_t> {
 /// AppKit run loop to process an activation notice, so it sees a background
 /// app's self-activation at once.
 pub fn front_process_pid() -> Option<pid_t> {
-    let get_front = get_front_process_fn()?;
-    let to_pid = get_process_pid_fn()?;
-    let mut psn = [0u8; 8];
-    if unsafe { get_front(psn.as_mut_ptr() as *mut c_void) } != 0 || psn == [0u8; 8] {
-        return None;
-    }
-    let mut pid: pid_t = 0;
-    if unsafe { to_pid(psn.as_ptr() as *const c_void, &mut pid) } != 0 || pid <= 0 {
-        return None;
-    }
-    Some(pid)
+    pid_of(front_psn()?)
 }
 
 /// Whether the key-focus theft SPIs resolve on this system.
@@ -1079,216 +1411,254 @@ pub fn release_key_focus(theft_id: i32) -> i32 {
 
 // ── Focus-without-raise ───────────────────────────────────────────────────────
 
-/// Activate `target_pid`'s window `target_wid` without raising any windows
-/// or triggering Space-follow. Derived from yabai (MIT); see
+/// Tell `pid` that its window `wid` is active, without fronting the app,
+/// raising a window or following a Space. Derived from yabai (MIT); see
 /// THIRD_PARTY_NOTICES.md.
 ///
-/// Recipe:
-/// 1. `_SLPSGetFrontProcess` → capture current front PSN.
-/// 2. `SLSGetWindowOwner + SLSGetConnectionPSN` → target PSN, with
-///    `GetProcessForPID(target_pid)` as an older-system fallback.
-/// 3. Post 248-byte defocus record to front PSN (`bytes[0x8a] = 0x02`).
-/// 4. Post 248-byte focus record to target PSN (`bytes[0x8a] = 0x01`,
-///    `bytes[0x3c..0x3f]` = `target_wid` little-endian).
-///
-/// Deliberately skips `SLPSSetFrontProcessWithOptions` — see the Swift
-/// reference `FocusWithoutRaise.swift` for why omitting it keeps
-/// Chromium's user-activation gate open.
-///
-/// Returns `true` when all SPIs resolved and both posts succeeded.
-pub fn activate_without_raise(target_pid: pid_t, target_wid: u32) -> bool {
-    activate_without_raise_with(target_pid, target_wid, true)
+/// Deliberately skips `SLPSSetFrontProcessWithOptions`: omitting it keeps
+/// Chromium's user-activation gate open. The user's front app receives nothing.
+pub fn activate_without_raise(pid: pid_t, wid: u32) -> bool {
+    activate_without_raise_with_psn(pid, wid).is_some()
 }
 
-/// [`activate_without_raise`] with the defocus record to the current front
-/// process made optional (`defocus_front`).
-pub fn activate_without_raise_with(
-    target_pid: pid_t,
-    target_wid: u32,
-    defocus_front: bool,
-) -> bool {
-    crate::focus_arbiter::end_detached();
-    let post_fn = match post_event_record_to_fn() {
-        Some(f) => f,
-        None => return false,
-    };
-    let get_front = match get_front_process_fn() {
-        Some(f) => f,
-        None => return false,
-    };
-    // 8-byte PSN buffers (two UInt32s).
-    let mut prev_psn = [0u8; 8];
-    let mut target_psn = [0u8; 8];
-
-    let ok_prev = unsafe { get_front(prev_psn.as_mut_ptr() as *mut c_void) } == 0;
-    if !ok_prev {
-        return false;
-    }
-
-    if !get_process_psn_for_window(target_wid, target_pid, &mut target_psn) {
-        return false;
-    }
-
-    // Build the 248-byte event buffer.
-    let mut buf = [0u8; 0xF8];
-    buf[0x04] = 0xF8;
-    buf[0x08] = 0x0D;
-    // Stamp target window id in little-endian at bytes 0x3c–0x3f.
-    buf[0x3C] = (target_wid & 0xFF) as u8;
-    buf[0x3D] = ((target_wid >> 8) & 0xFF) as u8;
-    buf[0x3E] = ((target_wid >> 16) & 0xFF) as u8;
-    buf[0x3F] = ((target_wid >> 24) & 0xFF) as u8;
-
-    // Step 3: defocus previous front.
-    buf[0x8A] = 0x02;
-    let defocus_ok = !defocus_front
-        || note_post_status(unsafe { post_fn(prev_psn.as_ptr() as *const c_void, buf.as_ptr()) });
-
-    // Step 4: focus target.
-    buf[0x8A] = 0x01;
-    let focus_ok =
-        note_post_status(unsafe { post_fn(target_psn.as_ptr() as *const c_void, buf.as_ptr()) });
-
-    defocus_ok && focus_ok
+/// Like [`activate_without_raise`], returning the target window's resolved PSN
+/// on success so [`restore_focus_after_without_raise_with_psn`] can send the
+/// matching defocus record without repeating `SLSGetWindowOwner` and
+/// `SLSGetConnectionPSN`.
+pub(crate) fn activate_without_raise_with_psn(pid: pid_t, wid: u32) -> Option<WindowPsn> {
+    KEY_FOCUS.end_detached();
+    let psn = psn_of_window(wid, pid);
+    let ok = psn.is_some_and(|psn| post_records_to_psn(&psn, &[app_activation_record(wid, true)]));
+    crate::apps::invalidate_frontmost_pid_cache();
+    ok.then_some(psn).flatten().map(WindowPsn)
 }
 
 /// Undo [`post_window_key_records`] for an app that was never frontmost: post
 /// only the defocus record (0x0d, 0x8a=2) for `wid` to `pid`, so the app
 /// stops believing it is active. The user's front app receives nothing.
 pub fn post_app_defocus_record(pid: pid_t, wid: u32) -> bool {
-    let Some(post) = post_event_record_to_fn() else {
-        return false;
-    };
-    let mut psn = [0u8; 8];
-    if !get_process_psn_for_window(wid, pid, &mut psn) {
-        return false;
-    }
-    let mut record = focus_record(wid);
-    record[0x8A] = 0x02;
-    note_post_status(unsafe { post(psn.as_ptr() as *const c_void, record.as_ptr()) })
+    let ok = post_records(pid, wid, &[app_activation_record(wid, false)]);
+    crate::apps::invalidate_frontmost_pid_cache();
+    ok
 }
 
 /// Reverse [`activate_without_raise`] once a background click is delivered:
 /// defocus `target_wid` and hand key focus back to `previous_pid`'s key window.
 ///
-/// The no-raise recipe posts a defocus record to the user's front process.
-/// That process stays frontmost as far as NSWorkspace reports, but its key
-/// window stops receiving keyboard input until the user clicks it again, so
-/// the activation-based restore never fires. Returns `true` when both posts
-/// succeeded.
+/// Returns `true` when both posts succeeded.
 pub fn restore_focus_after_without_raise(
     previous_pid: pid_t,
     previous_key_wid: Option<u32>,
     target_pid: pid_t,
     target_wid: u32,
 ) -> bool {
-    let Some(post_fn) = post_event_record_to_fn() else {
-        return false;
-    };
+    restore_focus_after_without_raise_with_psn(
+        previous_pid,
+        previous_key_wid,
+        target_pid,
+        target_wid,
+        None,
+    )
+}
+
+/// Like [`restore_focus_after_without_raise`], reusing `target_psn` from
+/// [`activate_without_raise_with_psn`] when available so the defocus record
+/// skips repeating window-owner/PSN lookup and targets the exact process that
+/// was activated.
+pub(crate) fn restore_focus_after_without_raise_with_psn(
+    previous_pid: pid_t,
+    previous_key_wid: Option<u32>,
+    target_pid: pid_t,
+    target_wid: u32,
+    target_psn: Option<WindowPsn>,
+) -> bool {
+    crate::apps::invalidate_frontmost_pid_cache();
     let Some(previous_wid) = previous_key_wid.or_else(|| key_window_of_pid(previous_pid)) else {
         return false;
     };
-    let mut previous_psn = [0u8; 8];
-    let mut target_psn = [0u8; 8];
-    if !get_process_psn_for_window(previous_wid, previous_pid, &mut previous_psn)
-        || !get_process_psn_for_window(target_wid, target_pid, &mut target_psn)
-    {
-        return false;
-    }
-
-    let mut buf = focus_record(target_wid);
-    buf[0x8A] = 0x02;
-    let defocus_ok =
-        note_post_status(unsafe { post_fn(target_psn.as_ptr() as *const c_void, buf.as_ptr()) });
-
-    let mut buf = focus_record(previous_wid);
-    buf[0x8A] = 0x01;
-    let focus_ok =
-        note_post_status(unsafe { post_fn(previous_psn.as_ptr() as *const c_void, buf.as_ptr()) });
-
-    defocus_ok && focus_ok
+    let defocused = match target_psn {
+        Some(psn) => {
+            let ok = post_records_to_psn(&psn.0, &[app_activation_record(target_wid, false)]);
+            crate::apps::invalidate_frontmost_pid_cache();
+            ok
+        }
+        None => post_app_defocus_record(target_pid, target_wid),
+    };
+    let restored = post_records(
+        previous_pid,
+        previous_wid,
+        &[app_activation_record(previous_wid, true)],
+    ) && defocused;
+    crate::apps::invalidate_frontmost_pid_cache();
+    restored
 }
 
-/// The 248-byte focus/defocus event record with `wid` stamped little-endian at
-/// bytes 0x3c–0x3f. The caller sets the direction byte at 0x8a.
-fn focus_record(wid: u32) -> [u8; 0xF8] {
-    let mut buf = [0u8; 0xF8];
-    buf[0x04] = 0xF8;
-    buf[0x08] = 0x0D;
-    buf[0x3C..0x40].copy_from_slice(&wid.to_le_bytes());
-    buf
+/// Post `records` to an already-resolved `psn`, stopping at the first one
+/// WindowServer rejects.
+fn post_records_to_psn(psn: &Psn, records: &[Record]) -> bool {
+    let Some(post) = post_event_record_fn() else {
+        return false;
+    };
+    records
+        .iter()
+        .all(|record| note_post_status(unsafe { post(psn, record) }))
+}
+
+/// Post `records` to the process that owns `wid` (`pid`), stopping at the
+/// first one WindowServer rejects.
+fn post_records(pid: pid_t, wid: u32, records: &[Record]) -> bool {
+    let Some(psn) = psn_of_window(wid, pid) else {
+        return false;
+    };
+    post_records_to_psn(&psn, records)
+}
+
+/// The focus and defocus records are AppKit's own application events: type
+/// 0x0d is `NSEventTypeAppKitDefined` and byte 0x8a its subtype, 1
+/// `NSEventSubtypeApplicationActivated` and 2 `...ApplicationDeactivated`.
+/// Posted to one process only, they change what that app's AppKit believes
+/// (`NSApp.isActive`); WindowServer's front process stays as it is.
+const APPKIT_APPLICATION_ACTIVATED: u8 = 0x01;
+const APPKIT_APPLICATION_DEACTIVATED: u8 = 0x02;
+
+/// The application-activated (`activated`) or -deactivated record for `wid`.
+fn app_activation_record(wid: u32, activated: bool) -> Record {
+    let mut record = event_record(wid, 0x0D);
+    record[0x8A] = if activated {
+        APPKIT_APPLICATION_ACTIVATED
+    } else {
+        APPKIT_APPLICATION_DEACTIVATED
+    };
+    record
+}
+
+/// An event record of type `kind` with `wid` stamped little-endian.
+fn event_record(wid: u32, kind: u8) -> Record {
+    let mut record = [0; 0xF8];
+    record[0x04] = 0xF8;
+    record[0x08] = kind;
+    record[0x3C..0x40].copy_from_slice(&wid.to_le_bytes());
+    record
+}
+
+/// The press and release that make `wid` its app's key window.
+fn make_key_window_records(wid: u32) -> [Record; 2] {
+    [0x01, 0x02].map(|kind| {
+        let mut record = event_record(wid, kind);
+        record[0x3A] = 0x10;
+        record[0x20..0x30].fill(0xFF);
+        record
+    })
+}
+
+/// An app that counts itself active while it stays behind the user's app.
+///
+/// AppKit applies some keyboard behaviour only in an active app (a closed
+/// popup's type-select is one). [`InAppActivation::enter`] posts the
+/// application-activated record and the make-key records for `wid` to `pid`
+/// only: the app's AppKit then counts itself active with `wid` key, while
+/// WindowServer's front process, the window order and the user's key focus do
+/// not change. Dropping it posts the application-deactivated record to `pid`,
+/// so the app counts itself inactive again.
+pub struct InAppActivation {
+    pid: pid_t,
+    wid: u32,
+}
+
+impl InAppActivation {
+    /// Post the records; `None` when they could not be posted. Whether the
+    /// app now counts itself active is for the caller to read back.
+    pub fn enter(pid: pid_t, wid: u32) -> Option<Self> {
+        post_window_key_records(pid, None, wid).then_some(Self { pid, wid })
+    }
+}
+
+impl Drop for InAppActivation {
+    fn drop(&mut self) {
+        post_app_defocus_record(self.pid, self.wid);
+    }
 }
 
 /// The CGWindowID of `pid`'s key window: its `AXFocusedWindow`, else its
 /// frontmost on-screen layer-0 window.
 pub fn key_window_of_pid(pid: pid_t) -> Option<u32> {
-    use crate::ax::bindings::{ax_get_window_id, copy_element_attr, AXUIElementCreateApplication};
-    let focused = unsafe {
-        let app = AXUIElementCreateApplication(pid);
-        if app.is_null() {
-            None
-        } else {
-            let window = copy_element_attr(app, "AXFocusedWindow");
-            core_foundation::base::CFRelease(app as _);
-            window.and_then(|window| {
-                let wid = ax_get_window_id(window);
-                core_foundation::base::CFRelease(window as _);
-                wid
-            })
-        }
-    };
-    focused.or_else(|| {
-        crate::windows::visible_windows()
-            .into_iter()
-            .filter(|w| w.pid == pid && w.layer == 0 && w.is_on_screen)
-            .max_by_key(|w| w.z_index)
-            .map(|w| w.window_id)
+    key_window_of_pid_with_windows(pid, None)
+}
+
+/// Like [`key_window_of_pid`], reusing a front-to-back on-screen snapshot when
+/// `AXFocusedWindow` is absent.
+pub(crate) fn key_window_of_pid_with_windows(
+    pid: pid_t,
+    on_screen: Option<&[crate::windows::WindowDescription]>,
+) -> Option<u32> {
+    use crate::ax::bindings::{ax_get_window_id, copy_element_attr, Ax};
+    let focused = Ax::app(pid)
+        .and_then(|app| unsafe { copy_element_attr(*app, "AXFocusedWindow") })
+        .and_then(|window| unsafe { ax_get_window_id(*window) });
+    focused.or_else(|| match on_screen {
+        Some(windows) => crate::windows::frontmost_visible_layer0_window_id(windows, pid),
+        None => crate::windows::frontmost_visible_layer0_window_id(
+            &crate::windows::on_screen_descriptions(),
+            pid,
+        ),
     })
 }
 
-// ── NSMenu shortcut activation ────────────────────────────────────────────────
+/// Result of querying SkyLight for the process serial number owning a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowPsnLookup {
+    Found(Psn),
+    /// SkyLight is available and reported no owner for the window.
+    Missing,
+    /// SkyLight lookup symbols are absent on this system.
+    Unavailable,
+}
 
-/// Gets the PSN for the process that owns `window_id`.
-/// Uses `CGSMainConnectionID` + `SLSGetWindowOwner` + `SLSGetConnectionPSN`.
-/// Falls back to `GetProcessForPID(pid)` when the SkyLight path fails.
-pub fn get_process_psn_for_window(window_id: u32, pid: libc::pid_t, out_psn: &mut [u8; 8]) -> bool {
-    // Try modern path: CGSMainConnectionID → SLSGetWindowOwner → SLSGetConnectionPSN
-    if let (Some(get_owner), Some(get_psn), Some(conn_id_fn)) = (
-        get_window_owner_fn(),
-        get_connection_psn_fn(),
-        connection_id_fn(),
-    ) {
-        let main_cid = unsafe { conn_id_fn() };
-        let mut owner_cid: u32 = 0;
-        let ok = unsafe { get_owner(main_cid, window_id, &mut owner_cid) } == 0;
-        if ok && owner_cid != 0 {
-            let psn_ok = unsafe { get_psn(owner_cid, out_psn.as_mut_ptr() as *mut c_void) } == 0;
-            if psn_ok {
-                return true;
-            }
-        }
+fn lookup_window_psn(wid: u32) -> WindowPsnLookup {
+    let (Some(owner_of), Some(psn_of), Some(cid)) =
+        (window_owner_fn(), connection_psn_fn(), main_connection_id())
+    else {
+        return WindowPsnLookup::Unavailable;
+    };
+    let mut owner = 0;
+    let mut psn = Psn::default();
+    let found = unsafe { owner_of(cid, wid, &mut owner) == 0 && owner != 0 };
+    if found && unsafe { psn_of(owner, &mut psn) } == 0 {
+        WindowPsnLookup::Found(psn)
+    } else {
+        WindowPsnLookup::Missing
     }
-    // Fallback: GetProcessForPID
-    if let Some(get_pid_psn) = get_process_for_pid_fn() {
-        return unsafe { get_pid_psn(pid, out_psn.as_mut_ptr() as *mut c_void) } == 0;
+}
+
+fn process_psn_for_pid(pid: pid_t) -> Option<Psn> {
+    let mut psn = Psn::default();
+    (unsafe { process_for_pid_fn()?(pid, &mut psn) } == 0).then_some(psn)
+}
+
+fn resolve_psn_of_window(
+    lookup: WindowPsnLookup,
+    fallback_by_pid: impl FnOnce() -> Option<Psn>,
+) -> Option<Psn> {
+    match lookup {
+        WindowPsnLookup::Found(psn) => Some(psn),
+        WindowPsnLookup::Missing => None,
+        WindowPsnLookup::Unavailable => fallback_by_pid(),
     }
-    false
+}
+
+/// The PSN of the process that owns `wid`, from WindowServer, or of `pid` on
+/// systems without that lookup. When `SLSGetWindowOwner` is present and
+/// reports no owner for `wid`, return `None` instead of substituting `pid`'s
+/// PSN for a closed or unknown window.
+fn psn_of_window(wid: u32, pid: pid_t) -> Option<Psn> {
+    resolve_psn_of_window(lookup_window_psn(wid), || process_psn_for_pid(pid))
 }
 
 /// Return whether WindowServer currently considers the exact window's process
 /// frontmost. Unlike `NSWorkspace.frontmostApplication`, this query does not
 /// depend on the caller's AppKit run loop processing an activation update.
-pub fn front_process_matches(target_pid: libc::pid_t, target_wid: u32) -> Option<bool> {
-    let get_front = get_front_process_fn()?;
-    let mut front_psn = [0u8; 8];
-    if unsafe { get_front(front_psn.as_mut_ptr() as *mut c_void) } != 0 {
-        return None;
-    }
-    let mut target_psn = [0u8; 8];
-    if !get_process_psn_for_window(target_wid, target_pid, &mut target_psn) {
-        return None;
-    }
-    Some(front_psn == target_psn)
+pub fn front_process_matches(target_pid: pid_t, target_wid: u32) -> Option<bool> {
+    Some(front_psn()? == psn_of_window(target_wid, target_pid)?)
 }
 
 /// Make `target_pid` and `target_wid` WindowServer-frontmost and leave them
@@ -1299,29 +1669,19 @@ pub fn front_process_matches(target_pid: libc::pid_t, target_wid: u32) -> Option
 ///
 /// Returns `true` only when the target PSN resolved and WindowServer accepted
 /// `SLPSSetFrontProcessWithOptions`.
-pub fn set_front_process_persistently(target_pid: libc::pid_t, target_wid: u32) -> bool {
-    crate::focus_arbiter::note_intentional();
-    let Some(set_front) = set_front_process_fn() else {
+pub fn set_front_process_persistently(target_pid: pid_t, target_wid: u32) -> bool {
+    desktop().note_activation();
+    let (Some(set), Some(psn)) = (
+        set_front_process_fn(),
+        psn_of_window(target_wid, target_pid),
+    ) else {
         return false;
     };
-    let mut target_psn = [0u8; 8];
-    if !get_process_psn_for_window(target_wid, target_pid, &mut target_psn) {
-        return false;
-    }
-
     // kCPSNoWindows = 0x400. Supplying the exact target window still makes
     // that window's process frontmost while avoiding a broad all-window raise.
-    unsafe { set_front(target_psn.as_ptr() as *const c_void, target_wid, 0x400) == 0 }
-}
-
-fn make_key_window_record(window_id: u32, event_kind: u8) -> [u8; 0xF8] {
-    let mut record = [0u8; 0xF8];
-    record[0x04] = 0xF8;
-    record[0x08] = event_kind;
-    record[0x3A] = 0x10;
-    record[0x3C..0x40].copy_from_slice(&window_id.to_le_bytes());
-    record[0x20..0x30].fill(0xFF);
-    record
+    let ok = unsafe { set(&psn, target_wid, 0x400) == 0 };
+    crate::apps::invalidate_frontmost_pid_cache();
+    ok
 }
 
 /// Make one exact application window native-key and frontmost.
@@ -1333,212 +1693,86 @@ fn make_key_window_record(window_id: u32, event_kind: u8) -> [u8; 0xF8] {
 /// mark the front-process request as user generated, synthesize the paired
 /// make-key records for the requested WindowServer id, then let the caller
 /// raise the matching AX window. No other application window is addressed.
-pub fn make_exact_window_key(target_pid: libc::pid_t, target_wid: u32) -> bool {
-    crate::focus_arbiter::note_intentional();
-    exact_window_key(target_pid, target_wid)
+pub fn make_exact_window_key(target_pid: pid_t, target_wid: u32) -> bool {
+    desktop().note_activation();
+    return_key_to(target_pid, target_wid)
 }
 
 /// Give the user's window `wid` of `pid` key and front back after a target
 /// took it, by the same sequence as [`make_exact_window_key`]. Not a driver
 /// activation: the watcher that undoes the target's change keeps running.
-pub fn return_key_to(pid: libc::pid_t, wid: u32) -> bool {
-    exact_window_key(pid, wid)
-}
-
-fn exact_window_key(target_pid: libc::pid_t, target_wid: u32) -> bool {
-    let Some(set_front) = set_front_process_fn() else {
+pub fn return_key_to(pid: pid_t, wid: u32) -> bool {
+    let (Some(set), Some(psn)) = (set_front_process_fn(), psn_of_window(wid, pid)) else {
         return false;
     };
-    let Some(post) = post_event_record_to_fn() else {
-        return false;
-    };
-    let mut target_psn = [0u8; 8];
-    if !get_process_psn_for_window(target_wid, target_pid, &mut target_psn) {
-        return false;
-    }
-
     // kCPSUserGenerated = 0x200. Unlike kCPSNoWindows, this permits AppKit to
     // establish the requested native key window before it validates NSMenu.
-    if unsafe { set_front(target_psn.as_ptr() as *const c_void, target_wid, 0x200) } != 0 {
-        return false;
-    }
-    for event_kind in [0x01, 0x02] {
-        let record = make_key_window_record(target_wid, event_kind);
-        if !note_post_status(unsafe { post(target_psn.as_ptr() as *const c_void, record.as_ptr()) })
-        {
-            return false;
-        }
-    }
-    true
+    let fronted = unsafe { set(&psn, wid, 0x200) } == 0;
+    let ok = fronted && post_records_to_psn(&psn, &make_key_window_records(wid));
+    crate::apps::invalidate_frontmost_pid_cache();
+    ok
 }
 
-/// Serializes every foreground activation in the daemon.
-///
-/// Each helper below saves the front process, fronts its target, acts, and
-/// restores. Two of them interleaving (an agent issuing `click` and
-/// `type_text` in parallel) restore each other's "previous" front process
-/// mid-flight, so the second never sees its window focused and fails with
-/// "did not become focused" (bench CDB-S02, CDB-G03; CUA-1218). One holder at a
-/// time removes that race. Nested calls on the holding thread pass through.
-static FOREGROUND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-thread_local! {
-    static HOLDS_FOREGROUND_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-struct ForegroundTurn {
-    _guard: Option<std::sync::MutexGuard<'static, ()>>,
-}
-
-impl Drop for ForegroundTurn {
-    fn drop(&mut self) {
-        if self._guard.is_some() {
-            HOLDS_FOREGROUND_LOCK.with(|held| held.set(false));
-        }
-    }
-}
-
-/// Whether some thread holds a foreground turn right now (the driver is
-/// deliberately fronting a target).
-pub fn foreground_turn_active() -> bool {
-    FOREGROUND_LOCK.try_lock().is_err()
-}
-
-fn foreground_turn() -> ForegroundTurn {
-    // Watchers armed before this, including the previous action's detached
-    // window watch, no longer undo an activation.
-    crate::focus_arbiter::note_intentional();
-    if HOLDS_FOREGROUND_LOCK.with(std::cell::Cell::get) {
-        return ForegroundTurn { _guard: None };
-    }
-    let guard = FOREGROUND_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    HOLDS_FOREGROUND_LOCK.with(|held| held.set(true));
-    ForegroundTurn {
-        _guard: Some(guard),
-    }
-}
-
-/// Tool-agnostic foreground-assist: briefly front `window_id`, wait for the
-/// activation to actually land, run `body` (which posts the synthetic input),
-/// then restore the prior frontmost process.
-///
-/// This is the `delivery_mode:"foreground"` rung of the best-effort-background
-/// ladder, shared by `type_text` and `click`. Reached only when the agent has
-/// seen the background rungs fail (clicks) or the field is unverifiable +
-/// focus-sensitive (Catalyst typing).
-///
-/// ## Why the body waits for the activation
-///
-/// `set_front` is asynchronous, so running the body straight away means the
-/// body's `AXFocused` write races AppKit's own activation. AppKit wins: when
-/// activation completes it installs the window's remembered first responder
-/// and clobbers the write. The keystrokes then land wherever the app chose —
-/// for a Catalyst app such as WhatsApp, the message list rather than the
-/// composer, which silently scrolls the transcript instead of typing.
-///
-/// So this waits for the activation to be observable before running `body`, the
-/// same ordering [`with_foreground_hid_activation`] already relies on. The wait
-/// is a bounded poll rather than a fixed sleep: an app that activates in 10 ms
-/// pays 10 ms, and a slow Catalyst/RDP surface still gets its full budget.
-///
-/// Returns `Ok(true)` when the brief activation happened, `Ok(false)` when the
-/// fronting SPIs are unavailable (the body still ran, just without a front).
+/// Best-effort assistance for an already pid-addressed delivery. Without
+/// the private SPI it can still deliver to the specified process.
 pub fn with_foreground_assist(
-    target_pid: libc::pid_t,
+    target_pid: pid_t,
     target_wid: u32,
     body: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
-    let _turn = foreground_turn();
-    let set_front = match set_front_process_fn() {
-        Some(f) => f,
-        None => {
-            // SPIs unavailable — run body anyway without activation.
-            body()?;
-            return Ok(false);
-        }
-    };
-
-    let mut prev_psn = [0u8; 8];
-    let prev_ok = get_front_process_fn()
-        .map(|f| unsafe { f(prev_psn.as_mut_ptr() as *mut c_void) } == 0)
-        .unwrap_or(false);
-
-    let mut target_psn = [0u8; 8];
-    if !get_process_psn_for_window(target_wid, target_pid, &mut target_psn) {
-        body()?;
-        return Ok(false);
-    }
-
-    unsafe { set_front(target_psn.as_ptr() as *const c_void, target_wid, 0x400) };
-    // `set_front` moves WindowServer's front process but does not make the
-    // target's NSWindow key, and AppKit installs a first responder only for a
-    // key window. Without this the app is "frontmost" to WindowServer while
-    // remaining, from AppKit's point of view, unfocused — so the AXFocused
-    // write in the body has no responder chain to attach to.
-    make_exact_window_key(target_pid, target_wid);
-    await_window_focused(target_pid, target_wid);
-
-    let result = body();
-
-    if prev_ok {
-        unsafe { set_front(prev_psn.as_ptr() as *const c_void, 0, 0x400) };
-    }
-
-    result?;
-    Ok(true)
+    with_activation(target_pid, target_wid, false, || Ok(()), body)
 }
 
-/// Upper bound on how long [`with_foreground_assist`] waits for a requested
-/// activation to become observable. Chosen to cover a Catalyst app's activation
-/// plus key-window install; past this the caller proceeds anyway so a stubborn
-/// target degrades to the old behavior instead of hanging.
-const ACTIVATION_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+/// Like [`with_foreground_assist`], running post-activation preparation
+/// (enablement checks, element focus, settle waits) while the focus loan is
+/// still `Acquiring` (bounded by `MAX_BORROW_DURATION`; the idle gap runs
+/// only between workers), then re-validating target focus right before
+/// running `body`.
+pub fn with_foreground_assist_prepared(
+    target_pid: pid_t,
+    target_wid: u32,
+    prepare: impl FnOnce() -> anyhow::Result<()>,
+    body: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    with_activation(target_pid, target_wid, false, prepare, body)
+}
 
-/// Poll interval for [`await_window_focused`]. Short enough that a fast native
-/// app pays roughly one tick, long enough not to spin on the WindowServer.
-const ACTIVATION_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+/// SkyLight may change the front PSN without an NSWorkspace activation, and
+/// AXObserver may not yet be attached on the first action for an app. Read
+/// again on any desktop event and at a short fallback cadence until `ready`.
+fn settles(end: Instant, ready: impl Fn() -> bool) -> bool {
+    desktop()
+        .poll(end, Duration::from_millis(15), || ready().then_some(()))
+        .is_some()
+}
 
-/// Block until `target_wid` is the application's focused AX window, or the
-/// timeout expires. Returns whether that state was observed.
-///
-/// The predicate is deliberately `AXFocusedWindow` and not
-/// `NSWorkspace.frontmostApplication`. The latter does not observe a
-/// SkyLight-level front-process change at all: polling it every 15ms across a
-/// full foreground `type_text` against WhatsApp showed zero transitions while
-/// the target was demonstrably being fronted, so a frontmost-based wait always
-/// burns its whole timeout and never actually gates on anything. `AXFocusedWindow`
-/// is the same proof [`preserves_exact_existing_focus`] already trusts to decide
-/// whether a window is focused.
-///
-/// A `false` return is not fatal: the caller proceeds with delivery regardless,
-/// because a target that never reports focus is exactly the case the pre-existing
-/// best-effort contract already covered.
-fn await_window_focused(pid: libc::pid_t, window_id: u32) -> bool {
-    let deadline = std::time::Instant::now() + ACTIVATION_WAIT_TIMEOUT;
-    loop {
-        if crate::ax::bindings::focused_window_id_of_pid(pid).is_some_and(|w| w.is(window_id)) {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(ACTIVATION_POLL_INTERVAL);
-    }
+/// The end of one wait for an activation to show.
+fn activation_end() -> Instant {
+    Dispatch::current().limit(Instant::now() + Duration::from_millis(400))
+}
+
+fn window_focused(pid: pid_t, window_id: u32) -> bool {
+    crate::ax::bindings::focused_window_id_of_pid(pid).is_some_and(|w| w.is(window_id))
 }
 
 /// Why `target_wid` could not take focus, as a caller-actionable suffix for
-/// the refusal: another window of the app holds focus (an open modal dialog,
+/// the refusal: the target window no longer exists (closed before focus could
+/// be confirmed), another window of the app holds focus (an open modal dialog,
 /// e.g. LibreOffice "Delete Contents"), or the target is not a visible window
-/// (a closed Chrome omnibox popup) and can never be key. Empty when neither
-/// is proven.
-fn focus_failure_hint(pid: libc::pid_t, target_wid: u32) -> String {
+/// (a closed Chrome omnibox popup) and can never be key. Empty when none of
+/// those is proven.
+fn focus_failure_hint(pid: pid_t, target_wid: u32) -> String {
+    // A blocked app cannot take focus, and asking it for its focused window
+    // would only wait out the timeout again (#9253).
+    if crate::ax::responsiveness::pid_unresponsive(pid) {
+        return format!(": {}", crate::ax::responsiveness::unresponsive_reason(pid));
+    }
     let target = crate::windows::describe_window(target_wid);
     let focused = crate::ax::bindings::focused_window_id_of_pid(pid)
         .filter(|focused| !focused.is(target_wid))
         .map(|focused| focused.own);
     focus_failure_hint_from(
+        target_wid,
         target.as_ref().map(|window| {
             window.is_on_screen && window.bounds.width >= 2.0 && window.bounds.height >= 2.0
         }),
@@ -1552,10 +1786,19 @@ fn focus_failure_hint(pid: libc::pid_t, target_wid: u32) -> String {
 }
 
 fn focus_failure_hint_from(
+    target_wid: u32,
     target_visible: Option<bool>,
     focused_other: Option<(u32, String)>,
 ) -> String {
     match (target_visible, focused_other) {
+        (None, Some((window_id, title))) => format!(
+            ": window_id {target_wid} no longer exists (it closed before focus could be \
+             confirmed); the app's focused window is window_id {window_id} \"{title}\""
+        ),
+        (None, None) => format!(
+            ": window_id {target_wid} no longer exists (it closed before focus could be \
+             confirmed)"
+        ),
         (Some(false), Some((window_id, title))) => format!(
             ": the target is not a visible window and cannot take keyboard focus; the \
              app's focused window is window_id {window_id} \"{title}\", act on that instead"
@@ -1563,11 +1806,11 @@ fn focus_failure_hint_from(
         (Some(false), None) => {
             ": the target is not a visible window and cannot take keyboard focus".to_owned()
         }
-        (_, Some((window_id, title))) => format!(
+        (Some(true), Some((window_id, title))) => format!(
             ": window_id {window_id} \"{title}\" of the same app holds focus (an open \
              dialog or panel); act on that window_id, or close it first"
         ),
-        _ => String::new(),
+        (Some(true), None) => String::new(),
     }
 }
 
@@ -1575,7 +1818,7 @@ fn focus_failure_hint_from(
 /// AppKit hands pid-routed keys to its key window, so keys meant for
 /// `target_wid` would type into that sibling instead (#3574). An app that
 /// reports no focused window keeps best-effort delivery.
-pub fn sibling_window_focused(pid: libc::pid_t, target_wid: u32) -> bool {
+pub fn sibling_window_focused(pid: pid_t, target_wid: u32) -> bool {
     sibling_holds_focus(
         crate::ax::bindings::focused_window_id_of_pid(pid),
         target_wid,
@@ -1585,11 +1828,11 @@ pub fn sibling_window_focused(pid: libc::pid_t, target_wid: u32) -> bool {
 /// Take the focus from a sibling for `target_wid` by the exact-window
 /// sequence [`with_foreground_hid_activation`] uses: make it key, raise it,
 /// and ask once more for a slow app. Returns whether the focus was observed.
-pub fn focus_exact_window(pid: libc::pid_t, target_wid: u32) -> bool {
+pub fn focus_exact_window(pid: pid_t, target_wid: u32) -> bool {
     for _ in 0..2 {
         make_exact_window_key(pid, target_wid);
         crate::ax::bindings::raise_exact_window_of_pid(pid, target_wid);
-        if await_window_focused(pid, target_wid) {
+        if settles(activation_end(), || window_focused(pid, target_wid)) {
             return true;
         }
     }
@@ -1598,7 +1841,7 @@ pub fn focus_exact_window(pid: libc::pid_t, target_wid: u32) -> bool {
 
 /// The error for keys withheld because [`sibling_window_focused`]: before
 /// the first key, or once delivery had already `started`.
-pub fn sibling_focus_refusal(pid: libc::pid_t, target_wid: u32, started: bool) -> anyhow::Error {
+pub fn sibling_focus_refusal(pid: pid_t, target_wid: u32, started: bool) -> anyhow::Error {
     let outcome = if started {
         "the focus moved during foreground keyboard delivery, so typing stopped; check what \
          arrived before retrying"
@@ -1616,122 +1859,487 @@ fn sibling_holds_focus(
     focused.is_some_and(|window| !window.is(target_wid))
 }
 
-/// Deliver a HID event to a window that is already the focused front window,
-/// then re-order the agent cursor overlay above it.
-///
-/// No activation happens here, so no application-activation event follows. But
-/// a real HID click makes WindowServer raise the clicked window, over the
-/// normal-level overlay, and nothing else would put the overlay back: the agent
-/// cursor stays hidden until the next cursor command (hosted macOS E2E videos
-/// show it vanish at the click). The re-order is requested once the event has
-/// been processed, after the same settle the activation path waits.
-fn deliver_then_repin_overlay(action: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
-    let result = action();
-    std::thread::sleep(std::time::Duration::from_millis(40));
-    crate::cursor::overlay::request_repin();
-    result
-}
-
-/// Activate an exact target window for a global HID keyboard action.
-///
-/// This helper must not run `action` when the private foreground SPI is
-/// unavailable: a global HID event has no pid addressing and would otherwise
-/// land in whichever application is currently frontmost. The short settles
-/// keep the target frontmost until WindowServer has routed both sides of the
-/// key chord, then restore the prior process even when the action fails.
+/// A global HID event carries no pid. Require both the front process
+/// and its exact key window before handing over a single event.
 pub fn with_foreground_hid_activation(
-    target_pid: libc::pid_t,
+    target_pid: pid_t,
     target_wid: u32,
     action: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let _turn = foreground_turn();
-    let set_front = set_front_process_fn()
-        .ok_or_else(|| anyhow::anyhow!("foreground HID delivery is unavailable"))?;
+    with_activation(target_pid, target_wid, true, || Ok(()), action).map(|_| ())
+}
 
-    let mut prev_psn = [0u8; 8];
-    let prev_ok = get_front_process_fn()
-        .map(|f| unsafe { f(prev_psn.as_mut_ptr() as *mut c_void) } == 0)
-        .unwrap_or(false);
+/// Like [`with_foreground_hid_activation`], running post-activation
+/// preparation while the focus loan is still `Acquiring` before validating
+/// and sending HID input.
+pub fn with_foreground_hid_activation_prepared(
+    target_pid: pid_t,
+    target_wid: u32,
+    prepare: impl FnOnce() -> anyhow::Result<()>,
+    action: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    with_activation(target_pid, target_wid, true, prepare, action).map(|_| ())
+}
 
-    let mut target_psn = [0u8; 8];
-    if !get_process_psn_for_window(target_wid, target_pid, &mut target_psn) {
-        anyhow::bail!("could not resolve target window for foreground HID delivery");
-    }
+/// Like [`with_foreground_hid_activation`], for callers that already verified
+/// `target_wid` belongs to `target_pid` in the same request. Skips the
+/// duplicate leading `describe_window` IPC and still confirms live ownership
+/// against `lookup_window_psn(target_wid)` (falling back to `check_window_owner`
+/// on mismatch, missing window, or unavailable SPI for identical errors).
+pub(crate) fn with_foreground_hid_activation_verified_owner(
+    target_pid: pid_t,
+    target_wid: u32,
+    action: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    with_activation_using_owner(
+        target_pid,
+        target_wid,
+        true,
+        true,
+        || crate::windows::resolve_window_owner(target_pid, target_wid),
+        || Ok(()),
+        action,
+    )
+    .map(|_| ())
+}
 
-    // Finder reports no focused window while its inline rename field has the
-    // focus; a key sent then goes to that field, which is part of the target.
-    let focused_window_id =
-        crate::ax::bindings::focused_window_id_of_pid(target_pid).or_else(|| {
-            crate::ax::bindings::inline_editor_open(target_pid, target_wid)
-                .then(|| crate::ax::exact_target::AxWindowId::window(target_wid))
-        });
-    if preserves_exact_existing_focus(prev_ok, prev_psn, target_psn, focused_window_id, target_wid)
-    {
-        // Re-activating an already key exact window can clear Chromium's
-        // renderer focus even though WindowServer keeps the app frontmost.
-        // The AX window proof lets us deliver directly without weakening the
-        // exact-window guard or disturbing the current key target.
-        return deliver_then_repin_overlay(action);
-    }
+/// Like [`with_foreground_hid_activation_prepared`], skipping the duplicate
+/// leading `describe_window` IPC when the caller already verified ownership
+/// in the same request while still confirming live ownership via PSN lookup.
+pub(crate) fn with_foreground_hid_activation_prepared_verified_owner(
+    target_pid: pid_t,
+    target_wid: u32,
+    prepare: impl FnOnce() -> anyhow::Result<()>,
+    action: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    with_activation_using_owner(
+        target_pid,
+        target_wid,
+        true,
+        true,
+        || crate::windows::resolve_window_owner(target_pid, target_wid),
+        prepare,
+        action,
+    )
+    .map(|_| ())
+}
 
-    let activated = unsafe { set_front(target_psn.as_ptr() as *const c_void, target_wid, 0x400) };
-    if activated != 0 {
-        anyhow::bail!("WindowServer rejected foreground HID activation");
-    }
+fn front_psn() -> Option<Psn> {
+    let mut psn = Psn::default();
+    (unsafe { front_process_fn()?(&mut psn) } == 0 && psn != Psn::default()).then_some(psn)
+}
 
-    make_exact_window_key(target_pid, target_wid);
-    crate::ax::bindings::raise_exact_window_of_pid(target_pid, target_wid);
-    // A slow app (LibreOffice) can take longer than one wait to install its
-    // key window: ask once more before giving up.
-    if !await_window_focused(target_pid, target_wid) {
-        unsafe { set_front(target_psn.as_ptr() as *const c_void, target_wid, 0x400) };
-        make_exact_window_key(target_pid, target_wid);
-        crate::ax::bindings::raise_exact_window_of_pid(target_pid, target_wid);
-    }
-    if !await_window_focused(target_pid, target_wid) {
-        if prev_ok {
-            unsafe { set_front(prev_psn.as_ptr() as *const c_void, 0, 0x400) };
+/// Foreground HID activation refused because the addressed window no longer
+/// exists or belongs to another process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ForegroundTargetError {
+    WindowNotFound {
+        pid: pid_t,
+        window_id: u32,
+    },
+    WindowPidMismatch {
+        pid: pid_t,
+        window_id: u32,
+        owner_pid: i32,
+        owner_app_name: String,
+    },
+}
+
+impl std::fmt::Display for ForegroundTargetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WindowNotFound { window_id, .. } => {
+                write!(f, "window_id {window_id} is closed, stale, or unknown")
+            }
+            Self::WindowPidMismatch {
+                pid,
+                window_id,
+                owner_pid,
+                owner_app_name,
+            } if owner_app_name.is_empty() => {
+                write!(
+                    f,
+                    "window_id {window_id} is owned by pid {owner_pid}, not pid {pid}"
+                )
+            }
+            Self::WindowPidMismatch {
+                pid,
+                window_id,
+                owner_pid,
+                owner_app_name,
+            } => write!(
+                f,
+                "window_id {window_id} is owned by pid {owner_pid} ({owner_app_name}), not pid {pid}"
+            ),
         }
-        // The raise above may still have covered the agent cursor's overlay.
-        crate::cursor::overlay::request_repin();
-        anyhow::bail!(
-            "exact target window did not become focused for foreground HID delivery{}",
-            focus_failure_hint(target_pid, target_wid)
+    }
+}
+
+impl std::error::Error for ForegroundTargetError {}
+
+impl ForegroundTargetError {
+    pub(crate) fn to_tool_result(&self) -> cua_driver_core::protocol::ToolResult {
+        let message = self.to_string();
+        let structured = match self {
+            Self::WindowNotFound { pid, window_id } => serde_json::json!({
+                "code": "window_not_found",
+                "effect": "refused",
+                "dispatched": false,
+                "pid": pid,
+                "window_id": window_id,
+                "message": message,
+            }),
+            Self::WindowPidMismatch {
+                pid,
+                window_id,
+                owner_pid,
+                owner_app_name,
+            } => serde_json::json!({
+                "code": "window_pid_mismatch",
+                "effect": "refused",
+                "dispatched": false,
+                "pid": pid,
+                "window_id": window_id,
+                "owner_pid": owner_pid,
+                "owner_app_name": owner_app_name,
+                "message": message,
+            }),
+        };
+        cua_driver_core::protocol::ToolResult::error(&message).with_structured(structured)
+    }
+}
+
+/// Extract the structured refusal when `error` carries a
+/// [`ForegroundTargetError`].
+pub(crate) fn foreground_target_tool_result(
+    error: &anyhow::Error,
+) -> Option<cua_driver_core::protocol::ToolResult> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ForegroundTargetError>())
+        .map(ForegroundTargetError::to_tool_result)
+}
+
+pub(crate) fn check_window_owner_from(
+    pid: pid_t,
+    window_id: u32,
+    owner: crate::windows::WindowOwner,
+) -> Result<(), ForegroundTargetError> {
+    match owner {
+        crate::windows::WindowOwner::SamePid => Ok(()),
+        crate::windows::WindowOwner::Unknown => {
+            Err(ForegroundTargetError::WindowNotFound { pid, window_id })
+        }
+        crate::windows::WindowOwner::ForeignPid {
+            owner_pid,
+            owner_app_name,
+        } => Err(ForegroundTargetError::WindowPidMismatch {
+            pid,
+            window_id,
+            owner_pid,
+            owner_app_name,
+        }),
+    }
+}
+
+/// Verify that `window_id` still exists in WindowServer and is owned by `pid`.
+pub(crate) fn check_window_owner(pid: pid_t, window_id: u32) -> Result<(), ForegroundTargetError> {
+    check_window_owner_from(
+        pid,
+        window_id,
+        crate::windows::resolve_window_owner(pid, window_id),
+    )
+}
+
+fn with_activation(
+    pid: pid_t,
+    wid: u32,
+    hid: bool,
+    prepare: impl FnOnce() -> anyhow::Result<()>,
+    action: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    with_activation_using_owner(
+        pid,
+        wid,
+        hid,
+        false,
+        || crate::windows::resolve_window_owner(pid, wid),
+        prepare,
+        action,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_activation_psn_with(
+    pid: pid_t,
+    wid: u32,
+    hid: bool,
+    owner_preverified: bool,
+    lookup: WindowPsnLookup,
+    psn_pid: impl FnOnce(Psn) -> Option<pid_t>,
+    owner_of: impl FnOnce() -> crate::windows::WindowOwner,
+    fallback_by_pid: impl FnOnce() -> Option<Psn>,
+) -> Result<Option<Psn>, ForegroundTargetError> {
+    match lookup {
+        WindowPsnLookup::Found(psn) => {
+            if hid && owner_preverified && psn_pid(psn) != Some(pid) {
+                check_window_owner_from(pid, wid, owner_of())?;
+                return Err(ForegroundTargetError::WindowNotFound {
+                    pid,
+                    window_id: wid,
+                });
+            }
+            Ok(Some(psn))
+        }
+        WindowPsnLookup::Missing => {
+            if hid {
+                check_window_owner_from(pid, wid, owner_of())?;
+                return Err(ForegroundTargetError::WindowNotFound {
+                    pid,
+                    window_id: wid,
+                });
+            }
+            Ok(None)
+        }
+        WindowPsnLookup::Unavailable => {
+            if hid && owner_preverified {
+                check_window_owner_from(pid, wid, owner_of())?;
+            }
+            Ok(fallback_by_pid())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn with_activation_using_owner(
+    pid: pid_t,
+    wid: u32,
+    hid: bool,
+    owner_preverified: bool,
+    owner_of: impl Fn() -> crate::windows::WindowOwner,
+    prepare: impl FnOnce() -> anyhow::Result<()>,
+    action: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    use crate::ax::bindings::{focused_window_id_of_pid, inline_editor_open};
+    let context = Dispatch::current();
+    context.check()?;
+    if hid && !owner_preverified {
+        check_window_owner_from(pid, wid, owner_of())?;
+    }
+    let direct = cua_driver_core::desktop_state::DesktopMode::foreground();
+    let turn = (!direct).then(Turn::take);
+    let (Some(set), Some(previous)) = (set_front_process_fn(), front_psn()) else {
+        if hid && owner_preverified {
+            check_window_owner_from(pid, wid, owner_of())?;
+        }
+        anyhow::ensure!(!hid, "foreground HID delivery is unavailable");
+        prepare()?;
+        action()?;
+        return Ok(false);
+    };
+    let psn = resolve_activation_psn_with(
+        pid,
+        wid,
+        hid,
+        owner_preverified,
+        lookup_window_psn(wid),
+        pid_of,
+        &owner_of,
+        || process_psn_for_pid(pid),
+    )?;
+    let Some(psn) = psn else {
+        anyhow::ensure!(!hid, "foreground HID delivery is unavailable");
+        prepare()?;
+        action()?;
+        return Ok(false);
+    };
+    // Finder's inline rename editor belongs to this window even when the
+    // app omits AXFocusedWindow. Never front an already exact Chromium
+    // renderer again, as that discards its current text responder.
+    let focused = || {
+        focused_window_id_of_pid(pid).or_else(|| {
+            inline_editor_open(pid, wid).then(|| crate::ax::exact_target::AxWindowId::window(wid))
+        })
+    };
+    let current_key = focused();
+    let exact = keeps_exact_focus(previous, psn, current_key, wid);
+    if direct {
+        // No handback, process inventory, previous key-window query or
+        // polling. A global HID event still needs an exact destination.
+        if !exact {
+            let key = current_key.filter(|w| w.is(wid)).map_or(wid, |w| w.own);
+            anyhow::ensure!(
+                return_key_to(pid, key),
+                "WindowServer rejected foreground activation"
+            );
+        }
+        prepare()?;
+        context.admit()?;
+        if !exact && hid {
+            anyhow::ensure!(
+                front_psn() == Some(psn) && focused().is_some_and(|w| w.is(wid)),
+                "exact target window did not become focused for foreground delivery"
+            );
+        }
+        deliver_then_repin_overlay(action)?;
+        return Ok(true);
+    }
+    if turn.as_ref().is_some_and(|turn| turn.nested) {
+        anyhow::ensure!(exact, "nested foreground action changed window");
+        prepare()?;
+        context.admit()?;
+        action()?;
+        return Ok(true);
+    }
+    let previous_pid =
+        pid_of(previous).ok_or_else(|| anyhow::anyhow!("unknown prior front process"))?;
+    let previous_key = if previous_pid == pid {
+        current_key
+    } else {
+        focused_window_id_of_pid(previous_pid)
+    };
+    let prior = Window {
+        pid: previous_pid as u32,
+        id: previous_key.map_or(0, |w| w.own.into()),
+    };
+    let target = Window {
+        pid: pid as u32,
+        id: wid.into(),
+    };
+    let worker = Worker::begin(
+        target,
+        prior,
+        if exact { Mode::Active } else { Mode::Borrowed },
+        move |_| {
+            if exact || front_psn() != Some(psn) {
+                return Ok(());
+            }
+            // A menu can be posted on the following run-loop turn. Returning
+            // focus would dismiss it. The final check shares both loan limits.
+            let menu = || crate::windows::menu_window_ids(pid).is_some_and(|ids| !ids.is_empty());
+            if desktop().confirm(desktop().guard_until(Duration::from_millis(75)), menu)
+                || front_psn() != Some(psn)
+            {
+                return Ok(());
+            }
+            let status = unsafe { set(&previous, prior.id as u32, 0x400) };
+            crate::apps::invalidate_frontmost_pid_cache();
+            // `_SLPSSetFrontProcessWithOptions` moves the front process, not
+            // AppKit's key window; restoring a sibling window of the same app
+            // must explicitly make and raise the prior window key again.
+            if status == 0 && prior.id != 0 && previous_pid == pid {
+                make_exact_window_key(previous_pid, prior.id as u32);
+                crate::ax::bindings::raise_exact_window_of_pid(previous_pid, prior.id as u32);
+            }
+            let restored = status == 0
+                && settles(Instant::now() + Duration::from_millis(250), || {
+                    front_psn() == Some(previous)
+                        && (prior.id == 0 || window_focused(previous_pid, prior.id as u32))
+                });
+            anyhow::ensure!(
+                restored,
+                "WindowServer did not confirm the prior foreground window"
+            );
+            Ok(())
+        },
+    )?;
+    if !exact && worker.first {
+        context.check()?;
+        anyhow::ensure!(
+            front_psn() == Some(previous),
+            "focus changed before activation"
         );
+        // When an attached sheet already holds key focus on `wid`, make/raise
+        // the sheet itself so we don't steal key status back to the blocked
+        // parent window.
+        let key_wid = current_key.filter(|w| w.is(wid)).map_or(wid, |w| w.own);
+        let front = || {
+            let status = unsafe { set(&psn, key_wid, 0x400) };
+            crate::apps::invalidate_frontmost_pid_cache();
+            make_exact_window_key(pid, key_wid);
+            crate::ax::bindings::raise_exact_window_of_pid(pid, key_wid);
+            status == 0
+        };
+        let fronted = || front_psn() == Some(psn) && window_focused(pid, wid);
+        anyhow::ensure!(front(), "WindowServer rejected foreground activation");
+        if !settles(activation_end(), fronted) {
+            if hid {
+                check_window_owner_from(pid, wid, owner_of())?;
+            }
+            front();
+            settles(activation_end(), fronted);
+        }
     }
+    context.check()?;
+    prepare()?;
+    context.check()?;
+    let delivered = deliver_then_repin_overlay(|| {
+        worker
+            .validate(|| {
+                let key = focused();
+                anyhow::ensure!(
+                    front_psn() == Some(psn) && key.map_or(!hid, |w| w.is(wid)),
+                    "exact target window did not become focused for foreground delivery{}",
+                    focus_failure_hint(pid, wid)
+                );
+                Ok(())
+            })
+            .and_then(|()| worker.run(action))
+    });
+    delivered.map(|()| true)
+}
 
+fn deliver_then_repin_overlay(action: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
     let result = action();
-    std::thread::sleep(std::time::Duration::from_millis(40));
-
-    if prev_ok {
-        unsafe { set_front(prev_psn.as_ptr() as *const c_void, 0, 0x400) };
-    }
-    // The raise put the target window over the agent cursor's overlay.
     crate::cursor::overlay::request_repin();
-
     result
 }
 
-fn preserves_exact_existing_focus(
-    previous_process_known: bool,
-    previous_psn: [u8; 8],
-    target_psn: [u8; 8],
-    focused_window_id: Option<crate::ax::exact_target::AxWindowId>,
-    target_window_id: u32,
+/// The target's exact window already has focus, so fronting it would only
+/// disturb it.
+fn keeps_exact_focus(
+    front: Psn,
+    target: Psn,
+    focused: Option<crate::ax::exact_target::AxWindowId>,
+    wid: u32,
 ) -> bool {
-    previous_process_known
-        && previous_psn == target_psn
-        && focused_window_id.is_some_and(|focused| focused.is(target_window_id))
+    front == target && focused.is_some_and(|focused| focused.is(wid))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        focus_failure_hint_from, foreground_turn, make_key_window_record, note_post_status,
-        preserves_exact_existing_focus, reset_windowserver_connection_invalid_for_test,
-        sibling_holds_focus, windowserver_connection_invalid, WINDOWSERVER_INVALID_CONNECTION,
-    };
+    use super::*;
     use crate::ax::exact_target::AxWindowId;
+
+    #[test]
+    fn exact_existing_focus_avoids_reactivation() {
+        let psn = [1, 2, 3, 4, 5, 6, 7, 8];
+        assert!(keeps_exact_focus(
+            psn,
+            psn,
+            Some(AxWindowId::window(42)),
+            42
+        ));
+    }
+
+    #[test]
+    fn a_focused_sheet_avoids_reactivation_for_the_sheet_and_its_window() {
+        let psn = [1, 2, 3, 4, 5, 6, 7, 8];
+        let sheet = Some(AxWindowId::sheet(43, 42));
+        assert!(keeps_exact_focus(psn, psn, sheet, 42));
+        assert!(keeps_exact_focus(psn, psn, sheet, 43));
+        assert!(!keeps_exact_focus(psn, psn, sheet, 41));
+    }
+
+    #[test]
+    fn process_or_window_uncertainty_requires_guarded_activation() {
+        let target = [1, 2, 3, 4, 5, 6, 7, 8];
+        let other = [8, 7, 6, 5, 4, 3, 2, 1];
+        let window = |id| Some(AxWindowId::window(id));
+        assert!(!keeps_exact_focus(other, target, window(42), 42));
+        assert!(!keeps_exact_focus(target, target, window(41), 42));
+        assert!(!keeps_exact_focus(target, target, None, 42));
+    }
 
     #[test]
     fn a_1002_post_status_is_remembered_and_other_failures_are_not() {
@@ -1746,18 +2354,249 @@ mod tests {
 
     #[test]
     fn focus_failure_names_the_dialog_that_holds_focus() {
-        let hint = focus_failure_hint_from(Some(true), Some((3991, "Delete Contents".into())));
+        let hint =
+            focus_failure_hint_from(3990, Some(true), Some((3991, "Delete Contents".into())));
         assert!(hint.contains("window_id 3991"), "{hint}");
         assert!(hint.contains("Delete Contents"), "{hint}");
     }
 
     #[test]
     fn focus_failure_on_an_invisible_target_says_it_cannot_be_key() {
-        let hint = focus_failure_hint_from(Some(false), Some((2497, "Morrowglass".into())));
+        let hint = focus_failure_hint_from(2496, Some(false), Some((2497, "Morrowglass".into())));
         assert!(hint.contains("not a visible window"), "{hint}");
         assert!(hint.contains("window_id 2497"), "{hint}");
-        assert_eq!(focus_failure_hint_from(Some(true), None), "");
-        assert_eq!(focus_failure_hint_from(None, None), "");
+        assert_eq!(focus_failure_hint_from(2496, Some(true), None), "");
+    }
+
+    #[test]
+    fn focus_failure_on_a_missing_target_names_the_closed_window() {
+        let alone = focus_failure_hint_from(122, None, None);
+        assert!(alone.contains("window_id 122"), "{alone}");
+        assert!(alone.contains("no longer exists"), "{alone}");
+        assert!(alone.contains("closed"), "{alone}");
+
+        let with_other = focus_failure_hint_from(122, None, Some((130, "Other Window".into())));
+        assert!(with_other.contains("window_id 122"), "{with_other}");
+        assert!(with_other.contains("no longer exists"), "{with_other}");
+        assert!(with_other.contains("window_id 130"), "{with_other}");
+        assert!(with_other.contains("Other Window"), "{with_other}");
+    }
+
+    #[test]
+    fn psn_of_window_only_falls_back_to_pid_when_skylight_symbols_are_absent() {
+        let window_psn = [1, 2, 3, 4, 5, 6, 7, 8];
+        let pid_psn = [8, 7, 6, 5, 4, 3, 2, 1];
+        assert_eq!(
+            resolve_psn_of_window(WindowPsnLookup::Found(window_psn), || {
+                panic!("must not fall back when SkyLight resolved the window")
+            }),
+            Some(window_psn)
+        );
+        assert_eq!(
+            resolve_psn_of_window(WindowPsnLookup::Missing, || {
+                panic!("must not fall back when SkyLight reported the window missing")
+            }),
+            None
+        );
+        assert_eq!(
+            resolve_psn_of_window(WindowPsnLookup::Unavailable, || Some(pid_psn)),
+            Some(pid_psn)
+        );
+        assert_eq!(
+            resolve_psn_of_window(WindowPsnLookup::Unavailable, || None),
+            None
+        );
+    }
+
+    #[test]
+    fn foreground_hid_activation_fails_fast_on_missing_or_foreign_window() {
+        use crate::windows::WindowOwner;
+
+        let start = Instant::now();
+        let err = with_activation_using_owner(
+            42,
+            122,
+            true,
+            false,
+            || WindowOwner::Unknown,
+            || panic!("prepare must not run for a closed window"),
+            || panic!("action must not run for a closed window"),
+        )
+        .unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "closed window must fail fast without waiting for focus settle"
+        );
+        let structured = foreground_target_tool_result(&err)
+            .expect("typed ForegroundTargetError")
+            .structured_content
+            .unwrap();
+        assert_eq!(structured["code"], "window_not_found");
+        assert_eq!(structured["pid"], 42);
+        assert_eq!(structured["window_id"], 122);
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["dispatched"], false);
+
+        let foreign_err = with_activation_using_owner(
+            42,
+            122,
+            true,
+            false,
+            || WindowOwner::ForeignPid {
+                owner_pid: 99,
+                owner_app_name: "OtherApp".into(),
+            },
+            || panic!("prepare must not run for a foreign window"),
+            || panic!("action must not run for a foreign window"),
+        )
+        .unwrap_err();
+        let foreign = foreground_target_tool_result(&foreign_err)
+            .expect("typed ForegroundTargetError")
+            .structured_content
+            .unwrap();
+        assert_eq!(foreign["code"], "window_pid_mismatch");
+        assert_eq!(foreign["pid"], 42);
+        assert_eq!(foreign["window_id"], 122);
+        assert_eq!(foreign["owner_pid"], 99);
+        assert_eq!(foreign["owner_app_name"], "OtherApp");
+        assert!(foreign["message"]
+            .as_str()
+            .unwrap()
+            .contains("owned by pid 99 (OtherApp), not pid 42"));
+
+        let unnamed_foreign = check_window_owner_from(
+            42,
+            122,
+            WindowOwner::ForeignPid {
+                owner_pid: 99,
+                owner_app_name: String::new(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            unnamed_foreign.to_string(),
+            "window_id 122 is owned by pid 99, not pid 42"
+        );
+        assert_eq!(
+            check_window_owner_from(42, 122, WindowOwner::SamePid),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn resolve_activation_psn_preverified_owner_checks_live_pid_and_falls_back() {
+        use crate::windows::WindowOwner;
+
+        let target_psn = [0, 0, 0, 0, 0, 0, 0, 1];
+        let foreign_psn = [0, 0, 0, 0, 0, 0, 0, 2];
+
+        // Matching live PSN pid skips describe_window (owner_of) completely.
+        assert_eq!(
+            resolve_activation_psn_with(
+                42,
+                100,
+                true,
+                true,
+                WindowPsnLookup::Found(target_psn),
+                |_| Some(42),
+                || panic!("matching live PSN pid must skip owner_of"),
+                || panic!("fallback_by_pid must not run"),
+            ),
+            Ok(Some(target_psn))
+        );
+
+        // Mismatched live PSN pid consults owner_of for exact WindowPidMismatch.
+        let mut owner_calls = 0usize;
+        assert_eq!(
+            resolve_activation_psn_with(
+                42,
+                100,
+                true,
+                true,
+                WindowPsnLookup::Found(foreign_psn),
+                |_| Some(99),
+                || {
+                    owner_calls += 1;
+                    WindowOwner::ForeignPid {
+                        owner_pid: 99,
+                        owner_app_name: "OtherApp".into(),
+                    }
+                },
+                || None,
+            ),
+            Err(ForegroundTargetError::WindowPidMismatch {
+                pid: 42,
+                window_id: 100,
+                owner_pid: 99,
+                owner_app_name: "OtherApp".into(),
+            })
+        );
+        assert_eq!(owner_calls, 1);
+
+        // Mismatched PSN where owner_of raced to SamePid still fails closed.
+        assert_eq!(
+            resolve_activation_psn_with(
+                42,
+                100,
+                true,
+                true,
+                WindowPsnLookup::Found(foreign_psn),
+                |_| None,
+                || WindowOwner::SamePid,
+                || None,
+            ),
+            Err(ForegroundTargetError::WindowNotFound {
+                pid: 42,
+                window_id: 100,
+            })
+        );
+
+        // Missing window consults owner_of and fails closed.
+        assert_eq!(
+            resolve_activation_psn_with(
+                42,
+                100,
+                true,
+                true,
+                WindowPsnLookup::Missing,
+                |_| panic!("missing window has no PSN"),
+                || WindowOwner::Unknown,
+                || None,
+            ),
+            Err(ForegroundTargetError::WindowNotFound {
+                pid: 42,
+                window_id: 100,
+            })
+        );
+
+        // Unavailable SPI with owner_preverified re-runs owner_of before fallback.
+        let mut unavail_owner_calls = 0usize;
+        assert_eq!(
+            resolve_activation_psn_with(
+                42,
+                100,
+                true,
+                true,
+                WindowPsnLookup::Unavailable,
+                |_| panic!("unavailable SPI has no PSN"),
+                || {
+                    unavail_owner_calls += 1;
+                    WindowOwner::SamePid
+                },
+                || Some(target_psn),
+            ),
+            Ok(Some(target_psn))
+        );
+        assert_eq!(unavail_owner_calls, 1);
+    }
+
+    #[test]
+    fn enter_exact_window_key_with_focused_reuses_matching_non_vcl_window() {
+        let focused = crate::ax::exact_target::AxWindowId::window(77);
+        let scope = enter_exact_window_key_for_toolkit_with_focused(42, 77, None, Some(focused))
+            .expect("matching non-VCL focused window returns AlreadyKey without AX IPC");
+        assert_eq!(scope.primed, KeyPrime::AlreadyKey);
+        assert!(!scope.posted_records());
     }
 
     #[test]
@@ -1765,46 +2604,14 @@ mod tests {
         assert!(sibling_holds_focus(Some(AxWindowId::window(237)), 235));
         assert!(!sibling_holds_focus(Some(AxWindowId::window(235)), 235));
         // A sheet attached to the target answers to the target's id.
-        let sheet = AxWindowId {
-            own: 240,
-            root: 235,
-        };
+        let sheet = AxWindowId::sheet(240, 235);
         assert!(!sibling_holds_focus(Some(sheet), 235));
         assert!(!sibling_holds_focus(None, 235));
     }
 
     #[test]
-    fn foreground_turns_serialize_across_threads_and_nest_on_one() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-        let inside = Arc::new(AtomicUsize::new(0));
-        let max_inside = Arc::new(AtomicUsize::new(0));
-        let threads: Vec<_> = (0..4)
-            .map(|_| {
-                let inside = inside.clone();
-                let max_inside = max_inside.clone();
-                std::thread::spawn(move || {
-                    let _turn = foreground_turn();
-                    // A nested helper on the holding thread must not deadlock.
-                    let _nested = foreground_turn();
-                    let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
-                    max_inside.fetch_max(now, Ordering::SeqCst);
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                    inside.fetch_sub(1, Ordering::SeqCst);
-                })
-            })
-            .collect();
-        for thread in threads {
-            thread.join().unwrap();
-        }
-        assert_eq!(max_inside.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
     fn make_key_records_address_only_the_exact_window() {
-        let press = make_key_window_record(0x7856_3412, 0x01);
-        let release = make_key_window_record(0x7856_3412, 0x02);
-        assert_eq!(press.len(), 0xF8);
+        let [press, release] = make_key_window_records(0x7856_3412);
         assert_eq!(press[0x04], 0xF8);
         assert_eq!(press[0x08], 0x01);
         assert_eq!(release[0x08], 0x02);
@@ -1814,54 +2621,301 @@ mod tests {
     }
 
     #[test]
-    fn exact_existing_focus_avoids_reactivation() {
-        let psn = [1, 2, 3, 4, 5, 6, 7, 8];
-        assert!(preserves_exact_existing_focus(
-            true,
-            psn,
-            psn,
-            Some(AxWindowId::window(42)),
-            42
-        ));
+    fn app_activation_records_are_appkit_application_events_for_the_window() {
+        let activated = app_activation_record(0x7856_3412, true);
+        let deactivated = app_activation_record(0x7856_3412, false);
+        for record in [&activated, &deactivated] {
+            assert_eq!(record[0x04], 0xF8);
+            // NSEventTypeAppKitDefined.
+            assert_eq!(record[0x08], 0x0D);
+            assert_eq!(&record[0x3C..0x40], &[0x12, 0x34, 0x56, 0x78]);
+        }
+        // NSEventSubtypeApplicationActivated / ...Deactivated.
+        assert_eq!(activated[0x8A], 0x01);
+        assert_eq!(deactivated[0x8A], 0x02);
     }
 
     #[test]
-    fn a_focused_sheet_avoids_reactivation_for_the_sheet_and_its_window() {
-        let psn = [1, 2, 3, 4, 5, 6, 7, 8];
-        let sheet = Some(AxWindowId { own: 43, root: 42 });
-        assert!(preserves_exact_existing_focus(true, psn, psn, sheet, 42));
-        assert!(preserves_exact_existing_focus(true, psn, psn, sheet, 43));
-        assert!(!preserves_exact_existing_focus(true, psn, psn, sheet, 41));
+    fn window_at_point_below_rejects_non_finite_coordinates_and_picks_order_op() {
+        assert_eq!(super::find_window_order_op(0), 1);
+        assert_eq!(super::find_window_order_op(42), -1);
+        assert_eq!(super::window_at_point_below(f64::NAN, 0.0, 0), None);
+        assert_eq!(super::window_at_point_below(0.0, f64::INFINITY, 0), None);
+        assert_eq!(
+            super::window_at_point_below(f64::NEG_INFINITY, 0.0, 42),
+            None
+        );
     }
 
     #[test]
-    fn process_or_window_uncertainty_requires_guarded_activation() {
-        let target = [1, 2, 3, 4, 5, 6, 7, 8];
-        let other = [8, 7, 6, 5, 4, 3, 2, 1];
-        assert!(!preserves_exact_existing_focus(
-            false,
-            target,
-            target,
-            Some(AxWindowId::window(42)),
-            42
-        ));
-        assert!(!preserves_exact_existing_focus(
-            true,
-            other,
-            target,
-            Some(AxWindowId::window(42)),
-            42
-        ));
-        assert!(!preserves_exact_existing_focus(
-            true,
-            target,
-            target,
-            Some(AxWindowId::window(41)),
-            42
-        ));
-        assert!(!preserves_exact_existing_focus(
-            true, target, target, None, 42
-        ));
+    fn parse_managed_display_spaces_reads_valid_maps_and_rejects_malformed_inputs() {
+        use core_foundation::{
+            array::CFArray,
+            base::{CFType, TCFType},
+            dictionary::CFDictionary,
+            number::CFNumber,
+            string::CFString,
+        };
+
+        let space_dict = |key: &str, id: i64| -> CFType {
+            CFDictionary::from_CFType_pairs(&[(
+                CFString::new(key).as_CFType(),
+                CFNumber::from(id).as_CFType(),
+            )])
+            .as_CFType()
+        };
+        let display_dict = |id: &str, current: CFType, spaces: Vec<CFType>| -> CFType {
+            let spaces_arr = CFArray::from_CFTypes(&spaces);
+            CFDictionary::from_CFType_pairs(&[
+                (
+                    CFString::new("Display Identifier").as_CFType(),
+                    CFString::new(id).as_CFType(),
+                ),
+                (CFString::new("Current Space").as_CFType(), current),
+                (CFString::new("Spaces").as_CFType(), spaces_arr.as_CFType()),
+            ])
+            .as_CFType()
+        };
+        let wrap_displays = |items: &[CFType]| -> CFArray<CFType> { CFArray::from_CFTypes(items) };
+
+        // Valid multi-display array, including ManagedSpaceID fallback when id64 is absent.
+        let disp_a = display_dict(
+            "UUID-A",
+            space_dict("id64", 1),
+            vec![space_dict("id64", 1), space_dict("ManagedSpaceID", 2)],
+        );
+        let disp_b = display_dict(
+            "UUID-B",
+            space_dict("ManagedSpaceID", 3),
+            vec![space_dict("id64", 3), space_dict("id64", 4)],
+        );
+        let valid = wrap_displays(&[disp_a.clone(), disp_b.clone()]);
+        let parsed = parse_managed_display_spaces(valid.as_CFTypeRef()).expect("valid map");
+        assert_eq!(
+            parsed.space_to_display_current_space,
+            HashMap::from([(1, 1), (2, 1), (3, 3), (4, 3)])
+        );
+        assert_eq!(
+            parsed.display_current_space,
+            HashMap::from([("UUID-A".to_owned(), 1), ("UUID-B".to_owned(), 3)])
+        );
+
+        // Empty array parses to empty maps (every lookup falls back).
+        let empty = wrap_displays(&[]);
+        assert_eq!(
+            parse_managed_display_spaces(empty.as_CFTypeRef()),
+            Some(ManagedDisplaySpaces::default())
+        );
+
+        // Null and wrong root type fail closed.
+        assert_eq!(parse_managed_display_spaces(std::ptr::null()), None);
+        let not_array = CFString::new("oops");
+        assert_eq!(parse_managed_display_spaces(not_array.as_CFTypeRef()), None);
+
+        // Malformed entries fail closed.
+        let corrupt_id64 = CFDictionary::from_CFType_pairs(&[
+            (
+                CFString::new("id64").as_CFType(),
+                CFString::new("bad").as_CFType(),
+            ),
+            (
+                CFString::new("ManagedSpaceID").as_CFType(),
+                CFNumber::from(1i64).as_CFType(),
+            ),
+        ])
+        .as_CFType();
+        let bad_cases = [
+            wrap_displays(&[CFString::new("not-a-dict").as_CFType()]),
+            wrap_displays(&[display_dict(
+                "",
+                space_dict("id64", 1),
+                vec![space_dict("id64", 1)],
+            )]),
+            wrap_displays(&[display_dict(
+                "UUID-A",
+                space_dict("id64", 0),
+                vec![space_dict("id64", 1)],
+            )]),
+            wrap_displays(&[display_dict(
+                "UUID-A",
+                space_dict("id64", -1),
+                vec![space_dict("id64", 1)],
+            )]),
+            wrap_displays(&[display_dict(
+                "UUID-A",
+                corrupt_id64,
+                vec![space_dict("id64", 1)],
+            )]),
+            wrap_displays(&[display_dict(
+                "UUID-A",
+                space_dict("id64", 1),
+                vec![space_dict("id64", 0)],
+            )]),
+            // Conflicting duplicate display identifier.
+            wrap_displays(&[
+                disp_a.clone(),
+                display_dict("UUID-A", space_dict("id64", 9), vec![space_dict("id64", 9)]),
+            ]),
+            // Same space ID mapped under two displays with different current Spaces.
+            wrap_displays(&[
+                disp_a,
+                display_dict("UUID-B", space_dict("id64", 3), vec![space_dict("id64", 2)]),
+            ]),
+        ];
+        for bad in bad_cases {
+            assert_eq!(parse_managed_display_spaces(bad.as_CFTypeRef()), None);
+        }
+    }
+
+    #[test]
+    fn space_query_maps_single_display_and_fails_closed_for_multi_display_or_missing() {
+        let managed = ManagedDisplaySpaces {
+            space_to_display_current_space: HashMap::from([(1, 1), (2, 1), (3, 3), (4, 3)]),
+            display_current_space: HashMap::from([
+                ("UUID-A".to_owned(), 1),
+                ("UUID-B".to_owned(), 3),
+            ]),
+            all_displays_single_space: false,
+        };
+        let query = SpaceQuery::from_managed_for_test(managed);
+
+        // Single-display and multi-display independent Spaces resolve with 0 fallback calls.
+        assert_eq!(
+            query.current_space_for_window_with(
+                &[2],
+                || panic!("must not query display for single-display Space"),
+                |_: &()| panic!("must not query live display Space"),
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            query.current_space_for_window_with(
+                &[1, 2],
+                || panic!("must not query display for same-display Spaces"),
+                |_: &()| panic!("must not query live display Space"),
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            query.current_space_for_window_with(
+                &[4],
+                || panic!("must not query display for secondary-display Space"),
+                |_: &()| panic!("must not query live display Space"),
+            ),
+            Some(3)
+        );
+
+        // Sticky window spanning displays resolves display then uses snapshot without live IPC.
+        let mut display_calls = 0usize;
+        assert_eq!(
+            query.current_space_for_window_with(
+                &[2, 4],
+                || {
+                    display_calls += 1;
+                    Some(("UUID-B".to_owned(), ()))
+                },
+                |_: &()| panic!("sticky window with known Spaces must reuse snapshot display map"),
+            ),
+            Some(3)
+        );
+        assert_eq!(display_calls, 1);
+
+        // Spanning window that also contains an unmapped Space fails closed to live IPC
+        // instead of trusting the snapshot, then caches the live result per display UUID.
+        let mut live_calls = 0usize;
+        assert_eq!(
+            query.current_space_for_window_with(
+                &[2, 99, 4],
+                || Some(("UUID-A".to_owned(), ())),
+                |_: &()| {
+                    live_calls += 1;
+                    Some(99)
+                },
+            ),
+            Some(99)
+        );
+        assert_eq!(live_calls, 1);
+
+        // Subsequent unmapped lookup on the same display reuses the per-enumeration live cache.
+        assert_eq!(
+            query.current_space_for_window_with(
+                &[100],
+                || Some(("UUID-A".to_owned(), ())),
+                |_: &()| panic!("live display Space must be cached within one SpaceQuery"),
+            ),
+            Some(99)
+        );
+
+        // Empty slice and missing/malformed snapshot fall back and cache 0/None per display UUID.
+        let empty_query = SpaceQuery::from_managed_for_test(ManagedDisplaySpaces::default());
+        let mut empty_live_calls = 0usize;
+        assert_eq!(
+            empty_query.current_space_for_window_with(
+                &[],
+                || Some(("Main".to_owned(), ())),
+                |_: &()| {
+                    empty_live_calls += 1;
+                    Some(0)
+                },
+            ),
+            None
+        );
+        assert_eq!(empty_live_calls, 1);
+        assert_eq!(
+            empty_query.current_space_for_window_with(
+                &[1],
+                || Some(("Main".to_owned(), ())),
+                |_: &()| panic!("cached None/0 must not re-query within one SpaceQuery"),
+            ),
+            None
+        );
+        assert_eq!(
+            empty_query.current_space_for_window_with(
+                &[1],
+                || None::<(String, ())>,
+                |_: &()| panic!("missing display must return None without querying current Space"),
+            ),
+            None
+        );
+
+        // A new SpaceQuery starts with a fresh cache (no cross-enumeration sharing).
+        let fresh_query = SpaceQuery::from_managed_for_test(ManagedDisplaySpaces::default());
+        assert_eq!(
+            fresh_query.current_space_for_window_with(
+                &[1],
+                || Some(("Main".to_owned(), ())),
+                |_: &()| Some(7),
+            ),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn app_window_order_in_preserves_front_to_back_layer0_on_screen_windows() {
+        let desc = |window_id, pid, layer, is_on_screen| crate::windows::WindowDescription {
+            window_id,
+            pid,
+            app_name: "App".into(),
+            title: String::new(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer,
+            is_on_screen,
+            alpha: 1.0,
+        };
+        let windows = [
+            desc(10, 99, 0, true),
+            desc(11, 42, 3, true),
+            desc(12, 42, 0, false),
+            desc(13, 42, 0, true),
+            desc(14, 42, 0, true),
+        ];
+        assert_eq!(app_window_order_in(&windows, 42), vec![13, 14]);
+        assert!(app_window_order_in(&windows, 7).is_empty());
     }
 }
 
@@ -1881,10 +2935,7 @@ mod key_prime_tests {
     /// Sheet 15304 attached to window 167 is the app's focused window.
     fn sheet_focused() -> KeyFocus {
         KeyFocus {
-            window: Some(AxWindowId {
-                own: 15304,
-                root: 167,
-            }),
+            window: Some(AxWindowId::sheet(15304, 167)),
             element_window: Some(15304),
         }
     }
@@ -1938,14 +2989,15 @@ mod key_prime_tests {
         assert_eq!(r, Ok(KeyPrime::AlreadyKey));
     }
 
-    /// LibreOffice that was never active: AX names the window but no element
-    /// has focus, and keys are dropped. It must be primed, not trusted.
+    /// LibreOffice (VCL) that was never active: AX names the window but no
+    /// element has focus, and keys are dropped. It must be primed, not trusted.
     #[test]
     fn focused_window_without_focused_element_is_primed() {
         let focus = Cell::new(at(Some(7), None));
         let records = Cell::new(0);
-        let r = prime_exact_window_key(
+        let r = super::prime_exact_window_key_with(
             7,
+            true,
             || focus.get(),
             || {
                 records.set(records.get() + 1);
@@ -1956,6 +3008,255 @@ mod key_prime_tests {
         );
         assert_eq!(r, Ok(KeyPrime::KeyRecords));
         assert_eq!(records.get(), 1);
+    }
+
+    /// Standard apps (e.g. Safari with no focused form control) report
+    /// `AXFocusedWindow == target` and `element_window == None`. They must be
+    /// accepted as `AlreadyKey` without posting key-window records or spinning.
+    #[test]
+    fn standard_app_without_focused_element_is_already_key() {
+        assert!(!super::toolkit_requires_focused_element(None));
+        assert!(!super::toolkit_requires_focused_element(Some(
+            crate::input::pointer_toolkit::PointerReadingToolkit::Tk
+        )));
+        assert!(!super::toolkit_requires_focused_element(Some(
+            crate::input::pointer_toolkit::PointerReadingToolkit::GdkQuartz
+        )));
+        assert!(super::toolkit_requires_focused_element(Some(
+            crate::input::pointer_toolkit::PointerReadingToolkit::Vcl
+        )));
+
+        let r = prime_exact_window_key(
+            7,
+            || at(Some(7), None),
+            || panic!("must not post key records for non-VCL app"),
+            || panic!("must not write AXFocusedWindow for non-VCL app"),
+        );
+        assert_eq!(r, Ok(KeyPrime::AlreadyKey));
+    }
+
+    /// `enter_exact_window_key_with` must check `settled_on_with` before reading
+    /// `app_window_order` (`CGWindowListCopyWindowInfo`), and only require
+    /// `element_window` for VCL.
+    #[test]
+    fn enter_exact_window_key_checks_settled_before_window_order() {
+        let order_reads = Cell::new(0);
+        let scope = super::enter_exact_window_key_with(
+            42,
+            7,
+            false,
+            || at(Some(7), None),
+            || {
+                order_reads.set(order_reads.get() + 1);
+                vec![7]
+            },
+            |_| panic!("must not post key records when already settled"),
+            || panic!("must not set AXFocusedWindow when already settled"),
+            |_| panic!("must not describe blocker"),
+        )
+        .expect("already settled");
+        assert!(!scope.posted_records());
+        assert_eq!(
+            order_reads.get(),
+            0,
+            "must skip app_window_order when settled"
+        );
+        drop(scope);
+
+        // LibreOffice/VCL (require_element_window = true) must still prime and read order.
+        let focus = Cell::new(at(Some(7), None));
+        let vcl_orders = Cell::new(0);
+        let vcl_posts = Cell::new(0);
+        let scope = super::enter_exact_window_key_with(
+            42,
+            7,
+            true,
+            || focus.get(),
+            || {
+                vcl_orders.set(vcl_orders.get() + 1);
+                vec![7]
+            },
+            |_| {
+                vcl_posts.set(vcl_posts.get() + 1);
+                focus.set(at(Some(7), Some(7)));
+                true
+            },
+            || panic!("ax"),
+            |_| String::new(),
+        )
+        .expect("vcl primed");
+        assert!(scope.posted_records());
+        assert_eq!(vcl_orders.get(), 1);
+        assert_eq!(vcl_posts.get(), 1);
+        scope.keep();
+    }
+
+    #[test]
+    fn managed_space_cache_hits_invalidates_expires_and_tracks_single_space() {
+        use super::{
+            install_active_space_observers_with, lock_managed_space_cache, managed_space_cache,
+            managed_spaces_snapshot_with, CachedManagedSpaces, ManagedDisplaySpaces,
+            ManagedSpaceCache, MANAGED_SPACE_CACHE_TTL,
+        };
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        let single = ManagedDisplaySpaces {
+            space_to_display_current_space: HashMap::from([(1, 1)]),
+            display_current_space: HashMap::from([("A".to_owned(), 1)]),
+            all_displays_single_space: true,
+        };
+        assert_eq!(single.sole_space_id(), Some(1));
+
+        let dual_single = ManagedDisplaySpaces {
+            space_to_display_current_space: HashMap::from([(1, 1), (2, 2)]),
+            display_current_space: HashMap::from([("A".to_owned(), 1), ("B".to_owned(), 2)]),
+            all_displays_single_space: true,
+        };
+        assert_eq!(dual_single.sole_space_id(), None);
+        assert!(dual_single.all_displays_single_space);
+
+        let multi = ManagedDisplaySpaces {
+            space_to_display_current_space: HashMap::from([(1, 1), (2, 1)]),
+            display_current_space: HashMap::from([("A".to_owned(), 1)]),
+            all_displays_single_space: false,
+        };
+        assert_eq!(multi.sole_space_id(), None);
+
+        let cache = Mutex::new(ManagedSpaceCache::new());
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let fetches = Cell::new(0u32);
+        let ttl = MANAGED_SPACE_CACHE_TTL;
+        assert_eq!(ttl, Duration::from_secs(60));
+
+        // Before observer installation, reads always fetch live and do not cache.
+        for _ in 0..2 {
+            let (sid, _) = managed_spaces_snapshot_with(
+                &cache,
+                ttl,
+                || clock.get(),
+                || {
+                    fetches.set(fetches.get() + 1);
+                    (Some(1), single.clone())
+                },
+            );
+            assert_eq!(sid, Some(1));
+        }
+        assert_eq!(fetches.get(), 2);
+        assert!(lock_managed_space_cache(&cache).entry.is_none());
+
+        // Failed display-reconfiguration registration keeps caching disabled.
+        assert!(!install_active_space_observers_with(
+            &cache,
+            || {},
+            || false
+        ));
+        let _ = managed_spaces_snapshot_with(
+            &cache,
+            ttl,
+            || clock.get(),
+            || {
+                fetches.set(fetches.get() + 1);
+                (Some(1), single.clone())
+            },
+        );
+        assert_eq!(fetches.get(), 3);
+        assert!(!lock_managed_space_cache(&cache).observer_installed);
+        assert!(lock_managed_space_cache(&cache).entry.is_none());
+
+        // Once workspace and display-reconfiguration observers succeed, caching is active.
+        assert!(install_active_space_observers_with(&cache, || {}, || true));
+        assert!(lock_managed_space_cache(&cache).observer_installed);
+
+        // Empty (failed) parses are not cached.
+        let _ = managed_spaces_snapshot_with(
+            &cache,
+            ttl,
+            || clock.get(),
+            || {
+                fetches.set(fetches.get() + 1);
+                (None, ManagedDisplaySpaces::default())
+            },
+        );
+        let (sid, m) = managed_spaces_snapshot_with(
+            &cache,
+            ttl,
+            || clock.get(),
+            || {
+                fetches.set(fetches.get() + 1);
+                (Some(1), single.clone())
+            },
+        );
+        assert_eq!(sid, Some(1));
+        assert!(m.all_displays_single_space);
+        assert_eq!(fetches.get(), 5);
+
+        // Hit within TTL (including past the former 5 s boundary).
+        for elapsed in [4, 10, 59] {
+            clock.set(t0 + Duration::from_secs(elapsed));
+            let (sid2, _) = managed_spaces_snapshot_with(
+                &cache,
+                ttl,
+                || clock.get(),
+                || panic!("space cache must hit within TTL at {elapsed}s"),
+            );
+            assert_eq!(sid2, Some(1));
+        }
+
+        // Explicit invalidation forces refetch and blocks stale concurrent writer.
+        cache.lock().unwrap().invalidate();
+        let _ = managed_spaces_snapshot_with(
+            &cache,
+            ttl,
+            || clock.get(),
+            || {
+                fetches.set(fetches.get() + 1);
+                cache.lock().unwrap().invalidate();
+                (Some(99), single.clone())
+            },
+        );
+        let (sid3, _) = managed_spaces_snapshot_with(
+            &cache,
+            ttl,
+            || clock.get(),
+            || {
+                fetches.set(fetches.get() + 1);
+                (Some(2), multi.clone())
+            },
+        );
+        assert_eq!(sid3, Some(2));
+        assert_eq!(fetches.get(), 7);
+
+        // TTL expiry refreshes.
+        clock.set(clock.get() + ttl);
+        let (sid4, _) = managed_spaces_snapshot_with(
+            &cache,
+            ttl,
+            || clock.get(),
+            || {
+                fetches.set(fetches.get() + 1);
+                (Some(1), single.clone())
+            },
+        );
+        assert_eq!(sid4, Some(1));
+        assert_eq!(fetches.get(), 8);
+
+        // Display-reconfiguration callback invalidates the global managed-space cache.
+        let before_generation = {
+            let mut global = lock_managed_space_cache(managed_space_cache());
+            global.entry = Some(CachedManagedSpaces {
+                fetched_at: t0,
+                current_space_id: Some(1),
+                managed: std::sync::Arc::new(single),
+            });
+            global.generation
+        };
+        crate::capture::trigger_display_reconfiguration_for_test();
+        let global = lock_managed_space_cache(managed_space_cache());
+        assert_ne!(global.generation, before_generation);
+        assert!(global.entry.is_none());
     }
 
     #[test]
@@ -2049,6 +3350,31 @@ mod key_prime_tests {
     fn nothing_to_restore_when_only_the_target_is_left() {
         assert_eq!(restore_target(7, Some(7), &[7], &[7]), None);
         assert_eq!(restore_target(7, None, &[], &[7]), None);
+    }
+
+    /// Only an app's own first-run windows are closed for the caller. A
+    /// question about the caller's work (Delete Contents, a Save prompt) and
+    /// a document window must never be.
+    #[test]
+    fn only_first_run_windows_are_dismissed() {
+        for title in [
+            "Welcome to LibreOffice!",
+            "welcome to GnuCash",
+            "Tip of the Day",
+            "GnuCash Tip Of The Day",
+        ] {
+            assert!(super::is_first_run_window_title(title), "{title}");
+        }
+        for title in [
+            "Delete Contents",
+            "Save changes?",
+            "Welcome.ods",
+            "kestrel-wharf-reconciliation.ods",
+            "Open",
+            "",
+        ] {
+            assert!(!super::is_first_run_window_title(title), "{title}");
+        }
     }
 
     /// The Find & Replace leak: the dialog keeps key, nothing redirects. Must

@@ -467,6 +467,7 @@ Request for `SandboxService.CreateSandbox`.
 | `profile` | 40 | `string` | Size profile: "rollout" or "default". |
 | `spacesd` | 41 | optional `bool` | Inject cua-spacesd into an image without it. Unset: yes. |
 | `local_pool` | 42 | `string` | A local pool (`PoolService`): the sandbox takes its image and shape. (4, the Cua Cloud pool, is reserved.) |
+| `files` | 43 | `string` | Whether a local gVisor container keeps its files across a stop and a start: "keep" (the default when empty) or "discard" (it starts warm and can take memory checkpoints, and its root filesystem is gone after a stop). Other kinds keep their disk and ignore it. Anything else is rejected. |
 
 ### CreateSandboxResponse
 

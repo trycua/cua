@@ -81,6 +81,7 @@ pub(crate) struct DesktopState {
     pub ctx: ServerContext,
     pub leases: Arc<InputLeases>,
     pub screenshots: Mutex<VecDeque<ScreenshotRecord>>,
+    pub clipboard: Mutex<computer::ClipboardState>,
     pub a11y: Mutex<HashMap<String, A11ySnapshotRecord>>,
     pub quic: Mutex<Option<media_quic::QuicMedia>>,
     /// Who drives the pointer (presence ownership and probe idle gating).
@@ -154,6 +155,7 @@ impl DesktopServiceProvider {
             ctx,
             leases,
             screenshots: Mutex::new(VecDeque::new()),
+            clipboard: Mutex::new(computer::ClipboardState::default()),
             a11y: Mutex::new(HashMap::new()),
             quic: Mutex::new(None),
             activity: cua_spacesd_session::input_activity::global().clone(),
@@ -487,11 +489,11 @@ impl ServiceProvider for DesktopServiceProvider {
     }
 
     fn tool_provider(&self) -> Option<Arc<dyn cua_driver_core::server::ToolProvider>> {
-        // Share the provider bundle's registry so the Driver service, /mcp
+        // Share the provider bundle's driver so the Driver service, /mcp
         // and the desktop services drive one cua-driver (one cursor overlay).
-        self.state.backend.tool_registry().map(|registry| {
+        self.state.backend.driver().map(|driver| {
             Arc::new(InputTools {
-                inner: registry as Arc<dyn cua_driver_core::server::ToolProvider>,
+                inner: driver as Arc<dyn cua_driver_core::server::ToolProvider>,
                 activity: self.state.activity.clone(),
             }) as Arc<dyn cua_driver_core::server::ToolProvider>
         })
@@ -584,8 +586,12 @@ pub(crate) fn injects_input(tool: &str) -> bool {
 
 #[tonic::async_trait]
 impl cua_driver_core::server::ToolProvider for InputTools {
-    fn tools_list(&self) -> serde_json::Value {
-        self.inner.tools_list()
+    async fn tools_list(&self) -> serde_json::Value {
+        self.inner.tools_list().await
+    }
+
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        self.inner.admission_inventory()
     }
 
     async fn invoke_tool(

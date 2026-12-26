@@ -939,7 +939,7 @@ mod tests {
         let sdk = crate::sdk_adapter::SdkAdapter::load(crate::build_driver_without_cursor())
             .await
             .expect("SDK adapter");
-        let expected = sdk.tools_list();
+        let expected = sdk.tools_list().await;
         let response = dispatch(
             br#"{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}"#,
             &sdk,
@@ -958,7 +958,7 @@ mod tests {
         let (driver, sdk, calls) = crate::probe_sdk().await;
         let call = || {
             dispatch(
-                br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_screen_size","arguments":{}}}"#,
+                br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_windows","arguments":{}}}"#,
                 &sdk,
                 "http-pending",
             )

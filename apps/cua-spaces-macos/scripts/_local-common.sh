@@ -55,7 +55,7 @@ STABLE_HELPER_LABEL="com.trycua.spaces.helper"
 STABLE_APP_PARENT="/Applications"                   # CuaChannel::app_path
 STABLE_APP_DIR_NAME="Cua Spaces.app"
 STABLE_HOME_DIR_NAME=".cua"                         # CuaChannel::home_dir
-STABLE_CLI_NAME="cua"                               # CuaChannel::cli_name
+STABLE_CLI_NAME="cua-spaces"                        # CuaChannel::cli_name
 STABLE_LUME_DIR_NAME=".lume"                        # CuaChannel::lume_dir
 STABLE_VOLUME_NAME="Cua Volume"                     # CuaChannel::volume_name
 
@@ -356,6 +356,7 @@ stable_owned_paths() {
         "$STABLE_APP_PARENT/$STABLE_APP_DIR_NAME" \
         "$home/$STABLE_HOME_DIR_NAME" \
         "$home/.local/bin/$STABLE_CLI_NAME" \
+        "$home/.local/bin/cua" \
         "$home/$STABLE_LUME_DIR_NAME" \
         "$home/$STABLE_VOLUME_NAME" \
         "$home/Library/Application Support/$STABLE_BUNDLE_ID"

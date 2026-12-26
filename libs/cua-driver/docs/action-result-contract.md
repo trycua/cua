@@ -41,10 +41,11 @@ an unconfirmed action.
 | Field | Values |
 | --- | --- |
 | `effect` | `confirmed`, `partial`, `unverifiable`, `suspected_noop`, `refused` |
-| `route` | `accessibility`, `synthetic_events`, `global_input`, `dom`, `trusted_input` |
+| `route` | `accessibility`, `synthetic_events`, `global_input`, `system_api`, `trusted_input` |
 | `delivery.mode` | `background`, `foreground`, `not_applicable`, `unknown` |
 | `evidence[].kind` | `value_readback`, `window_change` |
 | `evidence[].detail` | optional human readback behind the evidence |
+| `committed` | optional; `committed`, `not_committed`, `unproven` |
 | `summary` | optional; the result text, verbatim |
 | `error.code` / `error.hint` | only with `effect: refused` |
 | `hint` | optional; one short sentence saying what to do next (see [Recovery hints](#recovery-hints)) |
@@ -54,14 +55,13 @@ an unconfirmed action.
 
 The action-result tools are:
 
-`click`, `double_click`, `right_click`, `scroll`, `drag`, `mouse_drag`,
-`parallel_mouse_drag`, `move_cursor`, `mouse_button_down`, `mouse_button_up`,
-`type_text`, `type_text_chars`, `press_key`, `hotkey`, `set_value`,
-`set_window_frame`, `invoke_menu`, `browser_click`, `browser_pointer`, and
-`browser_type`.
+`click`, `scroll`, `drag`, `parallel_mouse_drag`, `type_text`, `press_key`, `set_value`,
+`set_window_frame` and `invoke_menu`.
 
-Other mutating tools such as application launch, window activation, browser
-navigation, dialogs, uploads, and downloads retain their own typed results.
+Application launch, window activation and browser commands have their own
+results. `browser_cdp` returns a CDP result and a navigation counter. Verify
+the expected page state before repeating an action, especially when a
+navigation interrupted the command.
 
 Every tool that advertises a native pointer, keyboard, menu, or window-frame
 capability must be an action-result tool. `protocol_schema_test`
@@ -77,10 +77,9 @@ P1 items now resolve as follows:
 | Tool | Outcome |
 | --- | --- |
 | `type_text`, `click`, `drag`, `scroll` (P0) | shipped: action-result tools |
-| `set_value`, `right_click`, `double_click`, `press_key`, `hotkey` | shipped: action-result tools |
-| `type_text_chars` | shipped: a hidden alias of `type_text` with the same result |
-| `get_window_state`, `get_desktop_state`, `zoom` | not applicable: read-only |
-| `page`, `launch_app` | not applicable: their own typed results, not input rungs |
+| `set_value`, `press_key` | shipped: action-result tools |
+| `get_window_state`, `get_desktop_state` | not applicable: read-only |
+| `browser_cdp`, `launch_app` | not applicable: their own typed results, not input rungs |
 
 The fix is the shared dispatch seam (`ToolRegistry::invoke_with_context`), not
 per-tool code. It turns any platform payload into an `ActionResult`, reports
@@ -99,6 +98,22 @@ The invariants are:
 - `partial` has `delivery.delivered_count`;
 - `refused` has neither delivery nor evidence;
 - `error` appears only on `refused`.
+
+Contract 0.9 adds `committed` separately from delivery and value readback
+(RFC #4009). On macOS, `set_value` retypes native non-secure single-line
+bound fields, selecting the old value in UTF-16 units, then ends editing.
+`committed` means the typed value survived and the control lost keyboard
+focus; a refused gesture or replaced value is `not_committed`, and a value
+that cannot be read back after the gesture is `unproven`. An AX-only
+value echo is at most `unproven`, and a write to web content is always
+`unproven`. Other actions omit the field, except native
+`type_text`, which reports `unproven` because it does not end editing. Secure
+fields keep AX-only writes: a masked or unreadable value gives no safe length
+for a whole-value selection.
+
+Typed writes already use the application's edit model, so they do not run
+the document net-zero edit used after direct AX writes. Neither a committed
+field nor an edited document proves the file was saved.
 
 ## Recovery hints
 
@@ -165,14 +180,7 @@ an error, and it is never sent for a step that already runs inside `run_steps`
 or `run_script`. The logic is in `rust/crates/cua-driver-core/src/batch_nudge.rs`.
 
 `suspected_noop` is advisory. It means a bounded readable state remained
-unchanged, not that the action failed. For a ref-targeted `browser_click`,
-on both the `dom_event` and `trusted` routes, the readback covers bounded
-semantic and form state on the target plus the document URL. A change in it
-reports `confirmed` with `value_readback` evidence. An unchanged readback
-remains `unverifiable`, with readback evidence: effects elsewhere on the page
-can be invisible to that readback, so verify the expected postcondition before
-retrying. A missing readback, a click that opens a page dialog, and a
-coordinate-targeted click carry no readback evidence and stay `unverifiable`.
+unchanged. Verify the expected postcondition before retrying.
 
 ## Window target resolution
 
@@ -255,8 +263,8 @@ actuator details.
   `MoveCursorOutput` types with `ActionResult`.
 - Do not read coordinates, `scope`, `path`, `transport`, or request targets from
   an action response; retain request context in the caller if it is needed.
-- `move_cursor` no longer echoes `x`/`y`; call `get_cursor_position` when the
-  observed pointer location is needed.
+- To hover, use `click` with `button: "none"`. Read the OS pointer position with
+  `get_desktop_state` and `metadata_only: "pointer"`.
 - Treat `unverifiable` as unknown action effect, not failure and not success.
 - Treat MCP `isError` as transport/tool failure; inspect a successful
   `ActionResult` separately.

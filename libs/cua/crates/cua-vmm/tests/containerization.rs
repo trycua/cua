@@ -78,7 +78,13 @@ async fn a_space_runs_stops_resumes_and_is_deleted() {
         Some("CUA_ENV_TOKEN=tok-0123456789\n")
     );
     assert_eq!(f.file("c/sb-one.envmode").unwrap().trim(), "600");
-    assert!(!rt.config().root.join("run").join("sb-one.env").exists());
+    assert_eq!(
+        std::fs::read_dir(rt.config().root.join("run"))
+            .map(|d| d.count())
+            .unwrap_or(0),
+        0,
+        "temporary env file must be removed"
+    );
 
     // Lookups.
     assert_eq!(rt.status("sb-one").await.unwrap(), Status::Running);

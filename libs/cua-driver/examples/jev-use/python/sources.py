@@ -9,8 +9,8 @@ control and which Driver tool acts on it.
 
 Implemented sources:
 
-- ``BrowserSemanticSource`` reads a ``get_browser_state`` ``semantic_v2``
-  snapshot and acts through ``browser_type`` / ``browser_click`` on its refs.
+- FixturePageSource reads the loopback form with tab CDP and addresses
+  its controls by the remote object IDs returned by Chromium.
 - ``VisualRegionSource`` reads a validated ``parse_visual_regions`` result and
   acts through a capture-bound ``click`` on a region's center.
 - ``NativeAccessibilitySource`` (RFC #4268) reads the eligible native elements
@@ -21,6 +21,7 @@ Implemented sources:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Mapping, Protocol
 
@@ -42,6 +43,15 @@ def _freeze(value: Any) -> Any:
     return value
 
 
+def _wire(value: Any) -> Any:
+    """Turn deeply frozen CDP params into plain MCP JSON at the transport boundary."""
+    if isinstance(value, Mapping):
+        return {key: _wire(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_wire(item) for item in value]
+    return value
+
+
 def _ascii_lower(value: str) -> str:
     return "".join(chr(ord(char) + 32) if "A" <= char <= "Z" else char for char in value)
 
@@ -60,6 +70,9 @@ class Candidate:
     snapshot_id: str | None = None
     risk: frozenset[str] = frozenset()
 
+    def wire_arguments(self) -> dict[str, Any]:
+        return _wire(self.arguments)
+
     def __post_init__(self) -> None:
         object.__setattr__(self, "arguments", _freeze(dict(self.arguments)))
         object.__setattr__(self, "risk", frozenset(self.risk))
@@ -70,8 +83,8 @@ class Control:
     """One addressable element a source found in its observation.
 
     ``value`` is the element's current value when the source can read it (never
-    sent to a model; tasks summarize it). ``handle`` is source-private: a page
-    ref for the browser source, a ``VisualRegion`` for the visual source.
+    sent to a model; tasks summarize it). ``handle`` is source-private: a CDP
+    object ID for the browser source, a ``VisualRegion`` for the visual source.
     """
 
     source: SourceKind
@@ -95,43 +108,55 @@ class CandidateSource(Protocol):
 
     def find(self, role: str, name: str) -> Control | None: ...
 
-    def click(self, control: Control, *, candidate_id: str, description: str) -> Candidate | None: ...
+    def click(
+        self, control: Control, *, candidate_id: str, description: str
+    ) -> Candidate | None: ...
 
     def type_text(
         self, control: Control, text: str, *, candidate_id: str, description: str
     ) -> Candidate | None: ...
 
 
+FIXTURE_ACTION = (Path(__file__).resolve().parents[1] / "fixture_action.js").read_text()
+
+
+def fixture_action(
+    target_id: str, tab_id: str, object_id: str, text: str | None = None
+) -> dict[str, Any]:
+    return {
+        "target_id": target_id,
+        "tab_id": tab_id,
+        "method": "Runtime.callFunctionOn",
+        "params": {
+            "objectId": object_id,
+            "functionDeclaration": FIXTURE_ACTION,
+            "arguments": [] if text is None else [{"value": text}],
+        },
+    }
+
+
 @dataclass(frozen=True)
-class BrowserSemanticSource:
-    """Controls from a ``get_browser_state`` snapshot, acted on through its refs."""
+class FixturePageSource:
+    """The fixture's field and Submit buttons from a single CDP read."""
 
     snapshot: Mapping[str, Any]
     kind: ClassVar[SourceKind] = "page"
 
     def require_target(self) -> dict[str, Any]:
-        """Return the browser target every page candidate addresses.
-
-        Raises ``KeyError`` when the snapshot has no target or tab.
-        """
         return {"target_id": self.snapshot["target_id"], "tab_id": self.snapshot["tab_id"]}
 
     def find(self, role: str, name: str) -> Control | None:
-        refs = self.snapshot.get("refs") or []
-        ref = next(
-            (item for item in refs if item.get("role") == role and item.get("name") == name),
-            None,
-        )
-        if ref is None:
-            return None
-        return Control("page", role, name, ref.get("value"), ref)
+        for item in self.snapshot.get("controls") or []:
+            if item.get("role") == role and item.get("name") == name and item.get("objectId"):
+                return Control("page", role, name, item.get("value"), item["objectId"])
+        return None
 
     def click(self, control: Control, *, candidate_id: str, description: str) -> Candidate:
         return Candidate(
             candidate_id,
             description,
-            "browser_click",
-            {**self.require_target(), "ref": control.handle["ref"], "input_route": "dom_event"},
+            "browser_cdp",
+            fixture_action(**self.require_target(), object_id=control.handle),
             source="page",
         )
 
@@ -141,8 +166,8 @@ class BrowserSemanticSource:
         return Candidate(
             candidate_id,
             description,
-            "browser_type",
-            {**self.require_target(), "ref": control.handle["ref"], "text": text, "replace": True},
+            "browser_cdp",
+            fixture_action(**self.require_target(), object_id=control.handle, text=text),
             source="page",
         )
 
@@ -250,9 +275,7 @@ class NativeAccessibilitySource:
         return Control("ax", native.role_class, native.label, native.value, native)
 
     def find(self, role: str, name: str) -> Control | None:
-        matches = [
-            item for item in self.controls if item.role_class == role and item.label == name
-        ]
+        matches = [item for item in self.controls if item.role_class == role and item.label == name]
         return self.control(matches[0]) if len(matches) == 1 else None
 
     def _target(self) -> dict[str, Any]:

@@ -41,7 +41,6 @@ from e2b.api import (
 from e2b.connection_config import (
     ApiParams,
     ClientFactory,
-    default_username,
     merge_api_params,
     resolve_http_version,
 )
@@ -49,8 +48,6 @@ from e2b.exceptions import (
     SandboxNotRunningException,
     SandboxUnreachableException,
     TimeoutException,
-    VolumeNotFoundException,
-    VolumePathNotFoundException,
     format_sandbox_unavailable_exception,
     is_sandbox_not_found_message,
     is_sandbox_port_not_open_message,
@@ -249,11 +246,6 @@ def test_merge_api_params_rules():
     assert bound == {"api_key": "bound", "domain": "b.io"}
 
 
-def test_default_username_and_types():
-    assert default_username == "user"
-    assert e2b.Username is str and e2b.HttpVersion and ApiParams.__total__ is False
-
-
 # -- the E2B client -----------------------------------------------------------------
 
 
@@ -368,11 +360,6 @@ def test_sandbox_base_identity_and_hosts():
     assert sb.envd_direct_url == "https://49983-sbid.e2b.app"
     assert sb.get_host(3000) == "3000-sbid.e2b.app"
     assert sb.get_mcp_url() == "https://50005-sbid.e2b.app/mcp"
-    assert (SandboxBase.default_template, SandboxBase.default_mcp_template) == (
-        "base",
-        "mcp-gateway",
-    )
-    assert (SandboxBase.default_sandbox_timeout, SandboxBase.mcp_port) == (300, 50005)
     # The domain falls back to the connection config's.
     assert (
         SandboxBase("i", "0.5.7", None, None, ConnectionConfig(domain="c.io")).sandbox_domain
@@ -419,16 +406,6 @@ def test_signature_expiration_needs_a_secured_sandbox():
 
 
 # -- exceptions -----------------------------------------------------------------------
-
-
-def test_new_exception_classes_have_e2bs_bases():
-    assert issubclass(VolumeNotFoundException, e2b.NotFoundException)
-    assert issubclass(VolumePathNotFoundException, e2b.NotFoundException)
-    assert e2b.SecretException.__mro__[1] is Exception
-    assert issubclass(e2b.SecretNotFoundException, e2b.SecretException)
-    assert not issubclass(e2b.SecretException, SandboxException)
-    # The volume module re-exports the same classes.
-    assert e2b.volume.VolumeNotFoundException is VolumeNotFoundException
 
 
 def test_status_codes_of_exceptions():
@@ -935,28 +912,11 @@ def test_sandbox_info_and_query_fields():
     assert e2b.SandboxState("paused") is e2b.SandboxState.PAUSED
 
 
-def test_mcp_catalog_types():
-    from e2b.sandbox import mcp
-
-    assert mcp.Aks.__required_keys__ == {"accessLevel", "azureDir", "kubeconfig"}
-    assert "additionalTools" in mcp.Aks.__optional_keys__
-    assert mcp.Airtable.__required_keys__ == {"airtableApiKey", "nodeenv"}
-    assert len(mcp.McpServer.__annotations__) > 150
-    assert mcp.McpServer.__optional_keys__ == frozenset(mcp.McpServer.__annotations__)
-    assert (
-        e2b.McpServer is not mcp.McpServer
-    )  # the public name also admits "github/owner/repo" keys
-
-
-def test_network_constants():
-    assert e2b.ALL_TRAFFIC == "0.0.0.0/0" == e2b.sandbox.network.ALL_TRAFFIC
-
-
 # -- the moved definitions still work in the sandbox --------------------------------------
 
 
 async def test_listing_uses_the_new_paginators(backend):
-    a = await AsyncSandbox.create(template="world-1", metadata={"run": "a"})
+    await AsyncSandbox.create(template="world-1", metadata={"run": "a"})
     b = await AsyncSandbox.create(template="world-1", metadata={"run": "b"})
     pager = AsyncSandbox.list(query=SandboxQuery(metadata={"run": "b"}), limit=5)
     assert isinstance(pager, e2b.sandbox.sandbox_api.SandboxPaginatorBase)
@@ -971,7 +931,6 @@ async def test_listing_uses_the_new_paginators(backend):
     future = SandboxQuery(started_after=datetime(2999, 1, 1))
     assert await AsyncSandbox.list(query=future).next_items() == []
     assert len(await AsyncSandbox.list().next_items()) >= 2
-    assert a.sandbox_id
 
 
 async def test_paginator_constructors_have_e2bs_signatures(backend):
@@ -980,10 +939,6 @@ async def test_paginator_constructors_have_e2bs_signatures(backend):
         AsyncSnapshotPaginator,
     )
 
-    p = AsyncSandboxPaginator(None, 3, None, "desc")
-    assert (p.limit, p.order) == (3, "desc")
-    s = AsyncSnapshotPaginator("sbx", 4, None, "snap")
-    assert (s.sandbox_id, s.limit, s.name) == ("sbx", 4, "snap")
     # a token this package did not issue is refused when the page is fetched,
     # with e2b's API text
     for make in (

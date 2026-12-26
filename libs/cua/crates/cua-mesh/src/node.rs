@@ -136,8 +136,11 @@ pub fn hostname() -> String {
         .ok()
         .filter(|h| !h.is_empty())
         .or_else(|| {
-            std::process::Command::new("hostname")
-                .output()
+            let mut cmd = std::process::Command::new("hostname");
+            // A console program: no window from the app or daemon (#7641).
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+            cmd.output()
                 .ok()
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         })
@@ -449,11 +452,13 @@ impl Mesh {
     /// Waits until the coordinator welcomed this node and sent a map.
     pub async fn wait_ready(&self, timeout: Duration) -> Result<()> {
         let mut rx = self.inner.control.state.subscribe();
-        // Ready, or a coordinator that says it has no mesh or refuses this
-        // node (a revoked device): no point waiting for either to change.
+        // Ready, or a coordinator that says it has no mesh (or speaks an
+        // unsupported version) or refuses this node (a revoked device): no
+        // point waiting for either to change.
         let ready = rx.wait_for(|s| {
             (s.connected && s.has_netmap)
                 || s.denied.is_some()
+                || s.unsupported
                 || s.last_error
                     .as_deref()
                     .is_some_and(|e| e.contains("no mesh coordinator"))
@@ -462,12 +467,25 @@ impl Mesh {
             Ok(Ok(s)) if s.connected && s.has_netmap => Ok(()),
             _ => {
                 let s = self.inner.control.state.borrow().clone();
+                if s.connected && s.has_netmap {
+                    return Ok(());
+                }
                 if let Some(reason) = s.denied {
                     return Err(Error::Refused(reason));
+                }
+                if s.unsupported {
+                    return Err(Error::Unsupported(
+                        s.last_error
+                            .unwrap_or_else(|| "the relay has no mesh coordinator".into()),
+                    ));
                 }
                 Err(match s.last_error {
                     Some(e) if e.contains("no mesh coordinator") => Error::Unsupported(e),
                     Some(e) => Error::Unreachable(e),
+                    None if s.connected => Error::Unreachable(
+                        "the mesh coordinator did not answer (connected, waiting for the initial network map)"
+                            .into(),
+                    ),
                     None => Error::Unreachable("the mesh coordinator did not answer".into()),
                 })
             }
@@ -1091,6 +1109,24 @@ pub struct Forward {
     stop: coord::tokio_util_cancel::Token,
 }
 
+impl Forward {
+    /// Stops the forward and waits until its TCP port refuses: dropping it
+    /// only asks its tasks to stop, so the listener can accept for a
+    /// moment after the drop returns. Every task is aborted before the
+    /// first wait, so a caller that gives up early leaks none of them.
+    /// (UDP flows still being read may hold the UDP port a moment longer.)
+    pub async fn close(mut self) {
+        self.stop.cancel();
+        let tasks = std::mem::take(&mut self.tasks);
+        for t in &tasks {
+            t.abort();
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+    }
+}
+
 impl Drop for Forward {
     fn drop(&mut self) {
         self.stop.cancel();
@@ -1563,5 +1599,200 @@ mod tests {
         assert!(!is_overlay("utun2", v4("10.8.0.2")));
         assert!(!is_overlay("utun4", v4("100.128.0.1")));
         assert!(!is_overlay("en0", v4("192.168.1.100")));
+    }
+
+    #[tokio::test]
+    async fn wait_ready_distinguishes_connected_waiting_for_netmap() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        // 1. Coordinator accepts, welcomes and answers Ping with Pong, but never sends Netmap.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let (mut sink, mut stream) = ws.split();
+            let server_key = crate::key::SecretKey::generate();
+            let challenge = proto::ServerMsg::Challenge {
+                version: proto::VERSION,
+                server_key: server_key.public(),
+                nonce: "00".repeat(16),
+            };
+            sink.send(WsMessage::Text(
+                serde_json::to_string(&challenge).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+            let Some(Ok(WsMessage::Text(raw))) = stream.next().await else {
+                panic!("expected hello");
+            };
+            let proto::ClientMsg::Hello { node_key, .. } = serde_json::from_str(&raw).unwrap()
+            else {
+                panic!("expected hello variant");
+            };
+            let welcome = proto::ServerMsg::Welcome {
+                version: proto::VERSION,
+                addr: node_key.mesh_addr(),
+                mode: proto::Mode::Account,
+                stun: Vec::new(),
+                usage: 0,
+            };
+            sink.send(WsMessage::Text(
+                serde_json::to_string(&welcome).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(WsMessage::Text(raw))) = stream.next().await {
+                if matches!(serde_json::from_str(&raw), Ok(proto::ClientMsg::Ping)) {
+                    sink.send(WsMessage::Text(
+                        serde_json::to_string(&proto::ServerMsg::Pong)
+                            .unwrap()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+            }
+        });
+        let mut cfg = MeshConfig::new(
+            format!("http://{addr}"),
+            NodeKind::Client,
+            None,
+            crate::static_auth(Vec::new()),
+        );
+        cfg.relay_only = true;
+        let mesh = Mesh::start(cfg).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !mesh.control_state().connected {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "node never reached connected state"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let err = mesh
+            .wait_ready(Duration::from_millis(150))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(mesh.control_state().connected, "welcomed");
+        assert!(!mesh.control_state().has_netmap, "no netmap yet");
+        assert!(
+            msg.contains("the mesh coordinator did not answer")
+                && msg.contains("waiting for the initial network map"),
+            "unexpected error: {msg}"
+        );
+        mesh.shutdown();
+        server.abort();
+
+        // 2. Listener accepts TCP and never replies: generic timeout message.
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        let _hold = tokio::spawn(async move {
+            let (_tcp, _) = silent.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let mut cfg = MeshConfig::new(
+            format!("http://{silent_addr}"),
+            NodeKind::Client,
+            None,
+            crate::static_auth(Vec::new()),
+        );
+        cfg.relay_only = true;
+        let mesh = Mesh::start(cfg).await.unwrap();
+        let err = mesh
+            .wait_ready(Duration::from_millis(200))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            Error::Unreachable("the mesh coordinator did not answer".into())
+        );
+        mesh.shutdown();
+    }
+
+    #[tokio::test]
+    async fn wait_ready_short_circuits_on_unsupported() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        // 1. Coordinator speaks an unsupported protocol version: sets
+        // `s.unsupported = true` with a message that does not contain
+        // "no mesh coordinator". `wait_ready` must return immediately.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let (mut sink, mut stream) = ws.split();
+            let server_key = crate::key::SecretKey::generate();
+            let challenge = proto::ServerMsg::Challenge {
+                version: proto::VERSION + 1,
+                server_key: server_key.public(),
+                nonce: "00".repeat(16),
+            };
+            sink.send(WsMessage::Text(
+                serde_json::to_string(&challenge).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+            let _ = stream.next().await;
+        });
+        let mut cfg = MeshConfig::new(
+            format!("http://{addr}"),
+            NodeKind::Client,
+            None,
+            crate::static_auth(Vec::new()),
+        );
+        cfg.relay_only = true;
+        let mesh = Mesh::start(cfg).await.unwrap();
+        let started = Instant::now();
+        let err = mesh.wait_ready(Duration::from_secs(10)).await.unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "wait_ready waited too long on unsupported coordinator: {:?}",
+            started.elapsed()
+        );
+        assert!(mesh.control_state().unsupported);
+        match err {
+            Error::Unsupported(msg) => assert!(msg.contains("speaks mesh v"), "{msg}"),
+            other => panic!("expected Error::Unsupported, got {other:?}"),
+        }
+        mesh.shutdown();
+        server.abort();
+
+        // 2. Setting `s.unsupported = true` with no `last_error` still wakes
+        // and returns `Error::Unsupported` immediately.
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        let _hold = tokio::spawn(async move {
+            let (_tcp, _) = silent.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let mut cfg = MeshConfig::new(
+            format!("http://{silent_addr}"),
+            NodeKind::Client,
+            None,
+            crate::static_auth(Vec::new()),
+        );
+        cfg.relay_only = true;
+        let mesh = Mesh::start(cfg).await.unwrap();
+        let state = mesh.inner.control.state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            state.send_modify(|s| {
+                s.unsupported = true;
+                s.last_error = None;
+            });
+        });
+        let started = Instant::now();
+        let err = mesh.wait_ready(Duration::from_secs(10)).await.unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(
+            err,
+            Error::Unsupported("the relay has no mesh coordinator".into())
+        );
+        mesh.shutdown();
     }
 }

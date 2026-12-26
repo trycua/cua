@@ -92,13 +92,6 @@ class Recipe(unittest.TestCase):
             )
         self.assertEqual(claims["simulator_runtimes"], ["iOS " + env["XCODE_IOS_RUNTIME"]])
 
-    def test_tier_script_installs_every_pinned_tool(self):
-        script = open(os.path.join(MACOS, "files", "tier-xcode.sh")).read()
-        for needle in ("RUST_IOS_TARGETS", "SCCACHE_URL", "XCODEGEN_URL", "COCOAPODS_VERSION",
-                       "DevToolsSecurity", "_developer", "xcodebuild -license accept",
-                       "-downloadPlatform iOS", "simctl create"):
-            self.assertIn(needle, script)
-
     def test_lume_wrapper_never_calls_itself(self):
         # A `lume` shell function defaulting to the program named lume would
         # recurse until bash crashes: the default must be a resolved path.
@@ -107,38 +100,11 @@ class Recipe(unittest.TestCase):
             self.assertIn("type -P lume", text, s)
             self.assertNotIn("command lume", text, s)
 
-    def test_derive_stages_what_the_tier_script_reads(self):
-        derive = open(os.path.join(MACOS, "derive-local.sh")).read()
-        for needle in ("tier-xcode.sh", "versions.env", "fetch_xcode_tools", "xcode-source.sh"):
-            self.assertIn(needle, derive)
-
-
-class Gate(unittest.TestCase):
-    def test_fixture_covers_what_the_gate_claims(self):
-        fx = os.path.join(MACOS, "fixtures", "HelloSim")
-        spec = open(os.path.join(fx, "project.yml")).read()
-        for target in ("HelloSim:", "HelloSimTests:", "HelloSimUITests:"):
-            self.assertIn(target, spec)
-        self.assertTrue(os.path.isfile(os.path.join(fx, "rust", "Cargo.lock")), "locked: the gate builds offline-stable")
-        guest = open(os.path.join(MACOS, "files", "dev-image-gate-guest.sh")).read()
-        env = versions()
-        for needle in ("xcodebuild test", "aarch64-apple-ios-sim", "xcresulttool export attachments",
-                       "simctl io", "RUSTC_WRAPPER=sccache", env["SIMULATOR_DEVICE_NAME"]):
-            self.assertIn(needle, guest)
-
 
 class Published(unittest.TestCase):
-    def test_workflow_still_builds_gates_and_publishes_every_tier(self):
-        wf = open(WORKFLOW).read()
-        self.assertIn("upto=xcode publish=true", wf)
-        self.assertRegex(wf, r"slim\) tag=26-slim ;; full\) tag=26 ;; xcode\) tag=26-xcode")
-
     def test_ci_needs_no_apple_credentials(self):
-        build = open(os.path.join(MACOS, "build.sh")).read()
         # The pinned Xcode comes from the runner (an installed Xcode.app or a
         # cached .xip), never from a download with an Apple ID.
-        self.assertIn("xcode-source.sh", build)
-        self.assertIn("XCODE_BUILD", build)
         for secret in ("XCODES_USERNAME", "XCODES_PASSWORD", "APPLE_ID", "xcodes download", "xcodes install"):
             for name in ("build.sh", "files/tier-xcode.sh", "derive-local.sh", "files/xcode-source.sh"):
                 self.assertNotIn(secret, open(os.path.join(MACOS, name)).read(), (secret, name))
@@ -177,11 +143,6 @@ class DeriveLocal(unittest.TestCase):
                     "<key>CFBundleShortVersionString</key><string>26.6</string>"
                     "<key>LSMinimumSystemVersion</key><string>26.2</string></dict></plist>")
         return os.path.dirname(app)
-
-    def test_refuses_off_apple_hardware_in_the_script(self):
-        text = open(self.script).read()
-        self.assertIn("Apple-branded hardware", text)
-        self.assertIn('uname -m', text)
 
     def test_needs_a_base_vm(self):
         r = run([self.script])

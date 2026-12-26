@@ -5,12 +5,14 @@ The native KWin capture adapter uses Plasma window-management UUIDs and
 `org.kde.KWin.ScreenShot2.CaptureWindow` with that UUID and checks the returned
 `windowId`. It does not crop the active desktop or activate the target.
 
-`bring_to_front` and `invoke_menu` are the calls that change focus. They activate
-the exact UUID through Plasma window management and confirm the window's state
-from KWin, and they send no global input afterwards.
+`bring_to_front` and foreground `invoke_menu` activate the exact UUID through
+Plasma window management and confirm the window's state from KWin. Background
+`invoke_menu` uses the command's published AT-SPI action directly and refuses
+when it would need to open a menu.
 
-The optional Cua KWin effect is not required for this capture path. The adapter
-does not enable KWin raw keyboard or pointer input.
+The optional Cua KWin helper is not required for this capture path. The adapter
+alone does not enable KWin raw keyboard or pointer input; the helper's input
+gate does, in the foreground.
 
 ## Input limitations
 
@@ -19,14 +21,16 @@ action or targeted editable-text operation can still work without raw input.
 A control with no usable semantic action gets no pointer fallback, and a native
 window ID never reaches X11 injection.
 
-Background pointer fallback returns `background_unavailable`. Foreground raw
-input returns `foreground_unavailable`, on any window: KWin's existing
-portal/libei path is focus-bound, not window-bound. Activating a UUID and reading
-back focus would leave a race between that check and input delivery. A
-compositor-side target-bound input API is required before these requests can be
-enabled. Installing the read-only Cua KWin helper or restarting AT-SPI does not
-supply that capability. Only `bring_to_front` checks the window's current PID, and
-it returns `foreground_unavailable` when another process owns the window.
+Background pointer fallback returns `background_unavailable`. KWin's
+portal/libei path is focus-bound, not window-bound, so activating a UUID and
+reading back focus would leave a race between that check and input delivery.
+Foreground raw input therefore runs only with the Cua KWin helper's input gate
+(protocol 2) loaded: KWin then lets the driver's input reach that window or
+nothing. Without the gate it returns `foreground_unavailable`, and restarting
+AT-SPI does not change that. See
+[the helper's README](../kwin-target-helper/README.md). Only `bring_to_front`
+checks the window's current PID, and it returns `foreground_unavailable` when
+another process owns the window.
 
 ## Turning it on and off
 
@@ -52,6 +56,12 @@ without this adapter: window capture on KWin returns `surface_identity_unproven`
 and `bring_to_front` returns `foreground_unavailable`. Window ids listed while
 it was on become unknown ids, so the next call refuses them and the caller lists
 windows again.
+
+`on` also loads the Cua KWin helper, when it is installed, and has KWin start
+it with every session (`cua_kwin_target_helperEnabled=true` under `[Plugins]`
+in `kwinrc`). `off` unloads it and removes that entry. `status` prints a
+`kwin helper:` line that says whether the helper is installed, loaded, and set
+to start, and what to run when it is not.
 
 A screenshot Deny saved in the desktop portal (`xdg-desktop-portal` permission
 store, table `screenshot`) keeps the adapter off, because `ScreenShot2` doesn't
@@ -112,8 +122,18 @@ activate an absent Activity Manager service.
 
 If Plasma window management is unavailable, discovery retains the existing
 helper/AT-SPI fallbacks. Those fallback IDs are not KWin UUIDs and do not become
-eligible for native KWin capture. A native capture error does not fall back to
-an unrelated desktop crop: it returns `surface_identity_unproven`.
+eligible for native KWin capture. The driver never substitutes a desktop crop.
+
+KWin can keep the last rendered image while a minimized window's controls
+change. If KWin reports the window minimized before or after a capture,
+`get_window_state` returns `screenshot_frame_valid:false` and
+`screenshot_error.code:"window_minimized"`. The accessibility tree remains
+available. A screenshot-only request fails without publishing an image or
+capture ID. Restore the window before relying on pixels.
+
+When one process publishes multiple windows or AT-SPI trees, the driver
+requires a unique match between the KWin caption and an accessible frame name. Two
+indistinguishable windows can still be captured independently by UUID.
 
 Captures exclude the pointer and window shadow, include decorations, and use
 logical resolution to match the reported window coordinate frame. KWin can return
@@ -158,7 +178,8 @@ cargo test -p cua-driver-e2e --test kwin_native_capture_test --locked -- \
 This manual test creates two fullscreen windows with identical PID and title
 but different solid colors. Both screenshots must retain their own color,
 including the covered window. It checks repeated capture, logical dimensions,
-owner mismatch, closure, resize, stable IDs and minimized visibility. Run it
+owner mismatch, closure, resize, stable IDs, ambiguous accessibility trees,
+background menu delivery without raising the window, and refusal of stale minimized captures. Run it
 at scale 1 and scale 2. It also checks exact refusal codes for raw foreground
 input and semantic-click pointer fallback without dispatching to X11, that none
 of them raises the covered window, and that `bring_to_front` refuses a wrong owner

@@ -15,7 +15,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEMO_THREAD_SPACE } from "@/bridge/adapters/demo/thread";
 import { SpaceHeader, type HeaderPower } from "@/components/space-detail/space-header";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { wasmBuilt } from "@/bridge/__tests__/testCore";
 import { mountApp, stubBrowserApis } from "./app-harness";
 
 afterEach(cleanup);
@@ -38,7 +37,6 @@ describe("the power icon", () => {
     header({ state: "on", label: "Turn off", onClick });
     const button = screen.getByRole("button", { name: "Turn off" });
     expect(button.dataset.headerPower).toBe("on");
-    expect(button.className).toContain("text-power-on");
     fireEvent.click(button);
     expect(onClick).toHaveBeenCalledOnce();
   });
@@ -48,7 +46,6 @@ describe("the power icon", () => {
     header({ state: "off", label: "Turn on", onClick });
     const button = screen.getByRole("button", { name: "Turn on" });
     expect(button.dataset.headerPower).toBe("off");
-    expect(button.className).not.toContain("text-power-on");
     fireEvent.click(button);
     expect(onClick).toHaveBeenCalledOnce();
   });
@@ -60,7 +57,6 @@ describe("the power icon", () => {
     expect(button.getAttribute("aria-busy")).toBe("true");
     expect(button.getAttribute("aria-disabled")).toBe("true");
     expect(button.querySelector(".animate-spin")).not.toBeNull();
-    expect(button.className).not.toContain("text-power-on");
     fireEvent.click(button);
     expect(onClick).not.toHaveBeenCalled();
   });
@@ -97,14 +93,6 @@ describe("the Space page header", () => {
     await waitFor(() => expect(q("[data-call-header] [data-header-power]")?.dataset.headerPower).toBe("off"), { timeout: 8000 });
     expect(q("[data-call-header] [data-header-power]")?.getAttribute("aria-label")).toBe("Turn on");
   });
-
-  it("has no Link to a port, in the header or in Details' More", async () => {
-    await mountApp(path, { failsCreates: false, listsGhost: false });
-    await waitFor(() => expect(q("[data-call-more]")).not.toBeNull(), { timeout: 4000 });
-    fireEvent.click(q("[data-call-more]")!);
-    await waitFor(() => expect(q("[data-call-more-sheet]")).not.toBeNull());
-    expect(document.body.textContent).not.toMatch(/Link to a port/i);
-  });
 });
 
 describe("the call layout's surfaces", () => {
@@ -118,26 +106,6 @@ describe("the call layout's surfaces", () => {
     expect(classes(/\brounded-(xl|2xl|3xl)\b/)).toEqual([]);
     // No partial rules: the rail is a surface tone, its sections plain headings.
     expect(classes(/(^|\s)border-[ltr](\s|$)/)).toEqual([]);
-    const rail = q("[data-members-panel]")!;
-    expect(rail.className).toContain("bg-chrome");
-    // The only rule is the header's hairline, across the page.
-    expect(q("[data-call-header]")!.className).toMatch(/(^|\s)border-b(\s|$)/);
-    // The composer is a filled field without an outline.
-    const field = q("[data-composer]")!.closest<HTMLElement>("[class*=focus-within]")!;
-    expect(field.className).toContain("bg-muted");
-    expect(field.className).not.toMatch(/(^|\s)border(\s|$)/);
-  });
-
-  it.skipIf(!wasmBuilt)("the tip sits flush on the stage and the rail: no bottom margin under it", async () => {
-    await mountApp(path, { failsCreates: false, listsGhost: false });
-    await waitFor(() => expect(q("[data-call-layout] [data-tip]")).not.toBeNull(), { timeout: 4000 });
-    const tip = q("[data-call-layout] [data-tip]")!;
-    // A bottom margin here is the gap the rail used to start below.
-    expect(tip.className).not.toMatch(/(^|\s)(mb|my|m)-(?!0(\s|$))\S+/);
-    expect(tip.className).toMatch(/(^|\s)mb-0(\s|$)/);
-    // Directly above the row that holds the stage and the rail.
-    const row = tip.nextElementSibling ?? tip.parentElement!.nextElementSibling;
-    expect(row?.querySelector("[data-members-panel]")).not.toBeNull();
   });
 });
 

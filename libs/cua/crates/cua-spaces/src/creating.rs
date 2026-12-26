@@ -47,6 +47,11 @@ pub enum Made {
         name: String,
         /// Nothing had that name before.
         fresh: bool,
+        /// Per-create ownership id recorded on the instance and state file so
+        /// undo never deletes an instance made by another concurrent create.
+        /// `None` on journals written before ownership tracking.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        create_id: Option<String>,
     },
     /// A relay machine the create registered.
     RelayMachine {
@@ -424,6 +429,150 @@ pub(crate) fn journals(home: &Path) -> Vec<(String, Journal)> {
     out
 }
 
+/// Maximum age (seconds) of a create (the 600 s budget, twice). Used both when
+/// process liveness cannot be checked (Windows) and to bound the window in
+/// which a dead retained journal without a token can claim a persisted local
+/// sandbox.
+const MAX_CREATE_AGE_SECS: u64 = 1200;
+
+/// One dead (retained) local create journal's claim on a `fresh: true` sandbox.
+#[derive(Debug, Clone)]
+struct DeadLocalClaim {
+    started: u64,
+    token: String,
+}
+
+/// Local sandbox names currently claimed by `Spaces::create` journals under a
+/// home directory.
+#[derive(Debug, Default)]
+pub(crate) struct LocalClaims {
+    /// Names claimed by at least one live (still-running) local create journal.
+    live: std::collections::HashSet<String>,
+    /// Names recorded as `Made::LocalSandbox { fresh: true, .. }` by a dead
+    /// (retained) local create journal.
+    dead: std::collections::HashMap<String, Vec<DeadLocalClaim>>,
+}
+
+impl LocalClaims {
+    /// Whether a persisted local sandbox with `name`, optional `created_at`
+    /// (Unix seconds), and optional `env_token` is claimed by an in-progress
+    /// or matching dead-retained create journal.
+    pub(crate) fn claims(
+        &self,
+        name: &str,
+        created_at: Option<u64>,
+        env_token: Option<&str>,
+    ) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        if self.live.contains(name) {
+            return true;
+        }
+        let Some(entries) = self.dead.get(name) else {
+            return false;
+        };
+        let Some(created_at) = created_at else {
+            return false;
+        };
+        entries.iter().any(|c| {
+            c.started > 0
+                && created_at >= c.started
+                && if c.token.trim().is_empty() {
+                    created_at <= c.started.saturating_add(MAX_CREATE_AGE_SECS)
+                } else {
+                    env_token == Some(c.token.as_str())
+                }
+        })
+    }
+}
+
+/// Local sandbox names currently claimed by a `Spaces::create` journal under
+/// `home` (in flight, or interrupted and retained for recovery/cleanup).
+///
+/// A journal whose [`Made::LocalSandbox`] recorded `fresh: false` reused a
+/// pre-existing sandbox name and does not claim it here. A dead journal (its
+/// process is gone) with an empty `made` list recorded nothing created and
+/// claims nothing; a dead journal with `Made::LocalSandbox { fresh: true, .. }`
+/// matches a persisted sandbox created at or after `started` with the exact
+/// same `env_token` when the journal carries one (regardless of pull
+/// duration), or within its create window when the journal has no token, so
+/// pre-existing sandboxes and sandboxes recreated after manual cleanup are not
+/// hidden.
+pub(crate) fn local_in_progress(home: &Path) -> LocalClaims {
+    let mut out = LocalClaims::default();
+    for (_, j) in journals(home) {
+        if j.kind != "local" {
+            continue;
+        }
+        let borrowed = |name: &str| {
+            j.made.iter().any(|m| {
+                matches!(
+                    m,
+                    Made::LocalSandbox {
+                        name: n,
+                        fresh: false,
+                        ..
+                    } if n == name
+                )
+            })
+        };
+        let is_gone = gone(&j);
+        if is_gone {
+            if j.made.is_empty() {
+                continue;
+            }
+            for m in &j.made {
+                if let Made::LocalSandbox {
+                    name, fresh: true, ..
+                } = m
+                    && !name.is_empty()
+                    && !borrowed(name)
+                {
+                    out.dead
+                        .entry(name.clone())
+                        .or_default()
+                        .push(DeadLocalClaim {
+                            started: j.started,
+                            token: j.token.clone(),
+                        });
+                }
+            }
+            continue;
+        }
+        if !j.name.is_empty() && !borrowed(&j.name) {
+            out.live.insert(j.name.clone());
+        }
+        if let Some(name) = j.id.strip_prefix("local:").filter(|n| !n.is_empty())
+            && !borrowed(name)
+        {
+            out.live.insert(name.to_string());
+        }
+        for m in &j.made {
+            if let Made::LocalSandbox {
+                name, fresh: true, ..
+            } = m
+                && !name.is_empty()
+                && !borrowed(name)
+            {
+                out.live.insert(name.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Whether a persisted local sandbox is claimed by an in-progress or matching
+/// dead-retained local create journal under `home` (see [`local_in_progress`]).
+pub(crate) fn has_local_journal(
+    home: &Path,
+    name: &str,
+    created_at: Option<u64>,
+    env_token: Option<&str>,
+) -> bool {
+    !name.is_empty() && local_in_progress(home).claims(name, created_at, env_token)
+}
+
 /// Whether the process that wrote `j` is gone. Where liveness cannot be
 /// checked (Windows), a journal older than any create (the 600 s budget,
 /// twice) counts.
@@ -434,7 +583,7 @@ pub(crate) fn gone(j: &Journal) -> bool {
     if cfg!(unix) {
         !cua_host::service::process_alive(j.pid)
     } else {
-        now_secs().saturating_sub(j.started) > 1200
+        now_secs().saturating_sub(j.started) > MAX_CREATE_AGE_SECS
     }
 }
 
@@ -562,26 +711,61 @@ impl Spaces {
         let mut done: Vec<String> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
         let mut local = false;
+        let mut local_deleted = false;
+        let mut not_owned = false;
         for made in j.made.iter().rev() {
             match made {
-                Made::LocalSandbox { name, fresh } => {
+                Made::LocalSandbox {
+                    name,
+                    fresh,
+                    create_id,
+                } => {
                     local = true;
                     if !fresh {
                         done.push(format!("left {name} as it was (it existed before)"));
                         continue;
                     }
                     let sbx = &self.inner.sandboxes;
-                    let r = match sbx.delete(name).await {
-                        Ok(()) => Ok(true),
-                        Err(cua_sandbox_core::Error::NotFound(_)) => {
-                            sbx.delete_local_instance(name).await
-                        }
-                        Err(e) => Err(e),
+                    let owned = create_id.as_deref().filter(|id| !id.is_empty());
+                    let r = match owned {
+                        Some(cid) => sbx.delete_local_instance_owned(name, cid).await,
+                        None => match sbx.delete(name).await {
+                            Ok(()) => Ok(cua_sandbox_core::DeleteOwned::Deleted),
+                            Err(cua_sandbox_core::Error::NotFound(_)) => {
+                                sbx.delete_local_instance(name).await.map(|removed| {
+                                    if removed {
+                                        cua_sandbox_core::DeleteOwned::Deleted
+                                    } else {
+                                        cua_sandbox_core::DeleteOwned::NotFound
+                                    }
+                                })
+                            }
+                            Err(e) => Err(e),
+                        },
                     };
                     match r {
-                        Ok(true) => done.push("removed its VM or container".into()),
-                        Ok(false) => {}
-                        Err(e) => failed.push(format!("{name}: {e}")),
+                        Ok(cua_sandbox_core::DeleteOwned::Deleted) => {
+                            local_deleted = true;
+                            done.push("removed its VM or container".into());
+                        }
+                        Ok(cua_sandbox_core::DeleteOwned::NotFound) => {
+                            if owned.is_some_and(|cid| sbx.take_discarded_create(cid)) {
+                                done.push("removed its VM or container".into());
+                            }
+                            continue;
+                        }
+                        Ok(cua_sandbox_core::DeleteOwned::NotOwned) => {
+                            not_owned = true;
+                            if let Some(cid) = owned {
+                                sbx.take_discarded_create(cid);
+                            }
+                            done.push(format!("left {name} as it was (belongs to another create)"));
+                            continue;
+                        }
+                        Err(e) => {
+                            failed.push(format!("{name}: {e}"));
+                            continue;
+                        }
                     }
                     // Say exactly what is left: the engine is asked again,
                     // so a container it finished making after the delete
@@ -631,7 +815,7 @@ impl Spaces {
             .made
             .iter()
             .any(|m| matches!(m, Made::LocalSandbox { fresh: false, .. }));
-        if !j.id.is_empty() && !borrowed {
+        if !j.id.is_empty() && !borrowed && !not_owned && (j.kind != "local" || local_deleted) {
             let _ = self.inner.registry.remove(&j.id);
         }
         let mut msg = format!("Cancelled {}", display(&j.id, &j.name));
@@ -689,6 +873,7 @@ mod tests {
         let made = Made::LocalSandbox {
             name: "a".into(),
             fresh: true,
+            create_id: None,
         };
         j.record(made.clone());
         j.record(made.clone());
@@ -750,5 +935,42 @@ mod tests {
         drop(flight);
         assert!(find_running(home.path(), "local:dropped").is_none());
         register(home.path(), &key).expect("free again once its flight was dropped");
+    }
+
+    #[test]
+    fn dead_claim_with_matching_token_ignores_max_create_age() {
+        let mut claims = LocalClaims::default();
+        claims.dead.insert(
+            "slow".into(),
+            vec![DeadLocalClaim {
+                started: 1_000,
+                token: "tok-128bit".into(),
+            }],
+        );
+        let far_later = 1_000 + MAX_CREATE_AGE_SECS + 3_600;
+        assert!(claims.claims("slow", Some(1_000), Some("tok-128bit")));
+        assert!(claims.claims("slow", Some(far_later), Some("tok-128bit")));
+        assert!(!claims.claims("slow", Some(far_later), Some("tok-other")));
+        assert!(!claims.claims("slow", Some(far_later), None));
+        assert!(!claims.claims("slow", Some(999), Some("tok-128bit")));
+        assert!(!claims.claims("slow", None, Some("tok-128bit")));
+    }
+
+    #[test]
+    fn dead_claim_with_blank_token_uses_max_create_age_window() {
+        for blank in ["", "   "] {
+            let mut claims = LocalClaims::default();
+            claims.dead.insert(
+                "blank".into(),
+                vec![DeadLocalClaim {
+                    started: 1_000,
+                    token: blank.into(),
+                }],
+            );
+            assert!(!claims.claims("blank", Some(999), None));
+            assert!(claims.claims("blank", Some(1_000), None));
+            assert!(claims.claims("blank", Some(1_000 + MAX_CREATE_AGE_SECS), None));
+            assert!(!claims.claims("blank", Some(1_000 + MAX_CREATE_AGE_SECS + 1), None));
+        }
     }
 }

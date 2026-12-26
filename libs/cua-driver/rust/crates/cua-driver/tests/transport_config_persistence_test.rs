@@ -9,13 +9,8 @@
 //! visible to the next. MCP in-session visibility is owned by
 //! `protocol_tools_call_test::get_config_and_check_permissions`.
 //!
-//! Uses `max_image_dimension` as the persisted key. `capture_mode` /
-//! `capture_scope` are NO LONGER settings (`capture_scope` is per-session), so
-//! `max_image_dimension` is the remaining
-//! disk-persisted config field and the right probe for this transport behavior.
-//!
-//! The test is `#[ignore]`: an anonymous CLI `set_config` mutates the real
-//! on-disk config, so it saves the prior value and restores it. Run explicitly:
+//! The image test shares a temporary home across daemon restarts. The older
+//! `max_image_dimension` probe saves and restores its prior value. Run it with
 //!   cargo test -p cua-driver --test transport_config_persistence_test -- --ignored --nocapture
 
 use cua_driver_testkit::{CliDriver, Driver};
@@ -64,4 +59,49 @@ fn cli_set_config_visible_across_daemon_backed_invocations() {
             serde_json::json!({ "key": KEY, "value": orig }),
         );
     }
+}
+
+#[test]
+fn packed_image_preferences_validate_persist_and_reset_through_the_cli() {
+    let home = tempfile::tempdir().unwrap();
+    let start = || CliDriver::with_daemon_env(&[("HOME", home.path().to_str().unwrap())]);
+    let config = |driver: &CliDriver, args: &[&str], ok: bool| {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_cua-driver"))
+            .args(["config", "--socket", driver.daemon_socket().unwrap()])
+            .args(args)
+            .env("HOME", home.path())
+            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), ok, "{args:?}: {result:?}");
+        String::from_utf8(if ok { result.stdout } else { result.stderr })
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let first = start();
+    assert_eq!(config(&first, &["get", "image.format"], true), "png");
+    assert_eq!(config(&first, &["get", "image.quality"], true), "85");
+    config(&first, &["set", "image.format", "jpeg"], true);
+    config(&first, &["set", "image.quality", "75"], true);
+    for (key, value) in [
+        ("image.format", "webp"),
+        ("image.quality", "96"),
+        ("image.quality", "0"),
+        ("image.quality", "1.5"),
+    ] {
+        let error = config(&first, &["set", key, value], false);
+        assert!(error.contains(key), "{error}");
+    }
+    drop(first);
+    let second = start();
+    assert_eq!(config(&second, &["get", "image.format"], true), "jpeg");
+    assert_eq!(config(&second, &["get", "image.quality"], true), "75");
+    config(&second, &["set", "image.format", "default"], true);
+    assert_eq!(config(&second, &["get", "image.format"], true), "png");
+    assert_eq!(config(&second, &["get", "image.quality"], true), "75");
+    config(&second, &["set", "image.format", "jpeg"], true);
+    config(&second, &["reset"], true);
+    assert_eq!(config(&second, &["get", "image.format"], true), "png");
+    assert_eq!(config(&second, &["get", "image.quality"], true), "85");
 }

@@ -32,14 +32,65 @@ pub(crate) trait PlatformMainHooks {
 
     /// Run `work` for the rest of the process and return the exit code.
     ///
-    /// `work` runs on its own thread. On macOS the process exits with its
-    /// code, while the main thread runs `on_main` and then, when `on_main`
-    /// returns `true`, the AppKit overlay. Elsewhere the main thread joins
-    /// `work` and `on_main` never runs. A panic in `work` exits 101.
+    /// `work` runs on its own thread. On macOS the main thread runs `on_main`,
+    /// then the AppKit overlay when `on_main` returns `true` (preserving direct
+    /// process exit when `work` finishes during `on_main` or AppKit's loop).
+    /// When `on_main` returns `false` (or after an early return), the main
+    /// thread pumps `CFRunLoopGetMain()` and `_dispatch_main_q` via
+    /// `platform_macos::run_main_runloop()`, stops it when `work` finishes,
+    /// joins `work`, and returns its exit code so `main` can finish CLI and
+    /// telemetry cleanup. Elsewhere the main thread joins `work` and `on_main`
+    /// never runs. A panic in `work` exits 101.
     fn run_long_lived(
         work: impl FnOnce() -> i32 + Send + 'static,
         on_main: impl FnOnce() -> bool,
     ) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MainLoopMode {
+    PendingOrAppKit,
+    RunLoop,
+}
+
+#[cfg(target_os = "macos")]
+fn pump_main_runloop_until(
+    done: &std::sync::atomic::AtomicBool,
+    worker: std::thread::JoinHandle<i32>,
+) -> i32 {
+    while !done.load(std::sync::atomic::Ordering::Acquire) {
+        platform_macos::run_main_runloop();
+    }
+    worker.join().unwrap_or(101)
+}
+
+#[cfg(target_os = "macos")]
+impl Platform {
+    /// Run `work` on a background thread while the OS main thread pumps
+    /// `CFRunLoopGetMain()` and `_dispatch_main_q` without initializing AppKit.
+    ///
+    /// When `work` finishes (or panics), it stops the main run loop and
+    /// returns the exit code cleanly so `main` executes `cli::complete` and
+    /// `telemetry::flush_pending` instead of bypassing them with
+    /// `std::process::exit`.
+    pub(crate) fn run_with_main_runloop(work: impl FnOnce() -> i32 + Send + 'static) -> i32 {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let done = Arc::new(AtomicBool::new(false));
+        let worker_done = Arc::clone(&done);
+        let worker = std::thread::Builder::new()
+            .name("cua-serve".into())
+            .spawn(move || {
+                let code =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or(101);
+                worker_done.store(true, Ordering::Release);
+                platform_macos::stop_main_runloop();
+                code
+            })
+            .expect("spawn long-lived worker thread");
+        pump_main_runloop_until(&done, worker)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -83,20 +134,38 @@ impl PlatformMainHooks for Platform {
         work: impl FnOnce() -> i32 + Send + 'static,
         on_main: impl FnOnce() -> bool,
     ) -> i32 {
-        // AppKit's event loop is process-long, so `work` finishing, or
-        // panicking, is what ends the process.
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Mutex,
+        };
+
+        let mode = Arc::new(Mutex::new(MainLoopMode::PendingOrAppKit));
+        let done = Arc::new(AtomicBool::new(false));
+        let worker_mode = Arc::clone(&mode);
+        let worker_done = Arc::clone(&done);
         let worker = std::thread::Builder::new()
             .name("cua-serve".into())
             .spawn(move || {
-                let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
-                std::process::exit(code.unwrap_or(101))
+                let code =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or(101);
+                if *worker_mode.lock().unwrap_or_else(|e| e.into_inner())
+                    == MainLoopMode::PendingOrAppKit
+                {
+                    // AppKit's event loop (and blocking `on_main` prompts such
+                    // as the permissions gate) do not unwind on `CFRunLoopStop`,
+                    // so `work` finishing or panicking ends the process there.
+                    std::process::exit(code);
+                }
+                worker_done.store(true, Ordering::Release);
+                platform_macos::stop_main_runloop();
+                code
             })
             .expect("spawn long-lived worker thread");
         if on_main() {
             platform_macos::cursor::overlay::run_on_main_thread();
         }
-        let _ = worker.join();
-        101
+        *mode.lock().unwrap_or_else(|e| e.into_inner()) = MainLoopMode::RunLoop;
+        pump_main_runloop_until(&done, worker)
     }
 }
 
@@ -143,9 +212,17 @@ impl ServeGate {
                 }
             },
         );
-        crate::serve::settle_permission_gate(driver, gate_result.is_ok(), move || {
-            gate::wait_for_grants(&slow_opts)
+        let gate_passed = gate_result.is_ok();
+        crate::serve::settle_permission_gate(driver, gate_passed, move || {
+            let result = gate::wait_for_grants(&slow_opts);
+            if result.is_ok() {
+                platform_macos::capture::start_capture_warmup();
+            }
+            result
         });
+        if gate_passed {
+            platform_macos::capture::start_capture_warmup();
+        }
         let gate_context = gate::telemetry_context();
         if gate_context.engaged {
             telemetry::capture_permissions_gate_completed(

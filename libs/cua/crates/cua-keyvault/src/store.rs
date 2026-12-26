@@ -98,11 +98,25 @@ impl Keys {
     }
 }
 
+// The delivery and its intended log entries become durable together. The
+// extra field is absent outside an unfinished delivery. Older readers ignore it.
+#[derive(Serialize, Deserialize)]
+struct StoredMeta<M, P> {
+    #[serde(flatten)]
+    meta: M,
+    #[serde(default)]
+    pending_delivery: P,
+}
+
 /// A vault on disk; locked until [`Vault::unlock`].
 pub struct Vault {
     dir: PathBuf,
     header: Header,
     audit: AuditLog,
+    // A locked suffix cannot be anchored by opening the vault. Resume its
+    // interrupted delivery only when the caller would seal that suffix.
+    deferred_delivery: Vec<AuditEntry>,
+    recovery_blocked: bool,
     keys: Option<Keys>,
     meta: Option<Meta>,
     /// Monotonic generation anchor kept outside the sealed files, to detect a
@@ -223,6 +237,8 @@ impl Vault {
             dir: dir.to_path_buf(),
             header,
             audit,
+            deferred_delivery: Vec::new(),
+            recovery_blocked: false,
             keys: Some(Keys::from_vmk(vmk)),
             meta: Some(Meta::default()),
             anchor: None,
@@ -256,6 +272,8 @@ impl Vault {
             dir: dir.to_path_buf(),
             header,
             audit,
+            deferred_delivery: Vec::new(),
+            recovery_blocked: false,
             keys: None,
             meta: None,
             anchor: None,
@@ -304,7 +322,10 @@ impl Vault {
             match protector.unwrap(&self.header.vault_id, rec) {
                 Ok(vmk) => {
                     let keys = Keys::from_vmk(vmk);
-                    let meta = self.load_meta(&keys)?;
+                    let StoredMeta {
+                        meta,
+                        pending_delivery,
+                    } = self.load_meta(&keys)?;
                     // Anti-rollback: refuse state older than the external
                     // monotonic anchor (red-team F5). Fail closed.
                     if let Some(anchor) = &self.anchor {
@@ -320,6 +341,12 @@ impl Vault {
                     }
                     self.keys = Some(keys);
                     self.meta = Some(meta);
+                    if !pending_delivery.is_empty()
+                        && let Err(error) = self.resume_delivery(pending_delivery)
+                    {
+                        self.lock();
+                        return Err(error);
+                    }
                     return Ok(());
                 }
                 Err(e) => last = e,
@@ -330,6 +357,8 @@ impl Vault {
 
     /// Forgets every key (they are zeroized on drop).
     pub fn lock(&mut self) {
+        self.deferred_delivery.clear();
+        self.recovery_blocked = false;
         self.keys = None;
         self.meta = None;
     }
@@ -338,7 +367,7 @@ impl Vault {
         self.keys.as_ref().ok_or(Error::Locked)
     }
 
-    fn load_meta(&self, keys: &Keys) -> Result<Meta> {
+    fn load_meta(&self, keys: &Keys) -> Result<StoredMeta<Meta, Vec<AuditEntry>>> {
         let raw = std::fs::read(self.dir.join("meta.sealed"))?;
         let sealed: Sealed = serde_json::from_slice(&raw)
             .map_err(|e| Error::Corrupt(format!("meta.sealed: {e}")))?;
@@ -348,15 +377,44 @@ impl Vault {
     }
 
     fn save_meta(&mut self) -> Result<()> {
-        let head = self.audit.head().clone();
+        self.save_with_delivery(&[])
+    }
+
+    fn save_with_delivery(&mut self, pending_delivery: &[AuditEntry]) -> Result<()> {
+        self.persist_meta(pending_delivery, self.audit.head().clone())
+    }
+
+    fn persist_meta(
+        &mut self,
+        pending_delivery: &[AuditEntry],
+        head: crate::audit::Head,
+    ) -> Result<()> {
         let meta = self.meta.as_mut().ok_or(Error::Locked)?;
         meta.generation += 1;
-        meta.audit_head = head;
+        // Preserve the sealed evidence on unrelated metadata writes, including
+        // pruning on unlock. A mismatched log must never become the new anchor.
+        let pending_delivery = if self.recovery_blocked {
+            &self.deferred_delivery[..]
+        } else {
+            meta.audit_head = head;
+            pending_delivery
+        };
         let generation = meta.generation;
-        let plain = Zeroizing::new(serde_json::to_vec(meta)?);
+        let plain = Zeroizing::new(if pending_delivery.is_empty() {
+            serde_json::to_vec(meta)?
+        } else {
+            serde_json::to_vec(&StoredMeta {
+                meta,
+                pending_delivery,
+            })?
+        });
         let keys = self.keys.as_ref().ok_or(Error::Locked)?;
         let sealed = crypto::seal(&keys.meta, &meta_aad(&self.header.vault_id), &plain)?;
         write_private(&self.dir.join("meta.sealed"), &serde_json::to_vec(&sealed)?)?;
+        #[cfg(unix)]
+        if !pending_delivery.is_empty() {
+            std::fs::File::open(&self.dir)?.sync_all()?;
+        }
         // Advance the external anti-rollback high-water mark after the write
         // lands (red-team F5).
         if let Some(anchor) = &self.anchor {
@@ -376,7 +434,14 @@ impl Vault {
         let mut draft = meta.clone();
         let out = f(&mut draft)?;
         *meta = draft;
-        self.save_meta()?;
+        if self.recovery_blocked || self.deferred_delivery.is_empty() {
+            self.save_meta()?;
+        } else {
+            // The kill switch and revocations must persist even when the log
+            // is unwritable. Keep the remaining plan with the changed index.
+            let plan = self.stage_deferred_delivery()?;
+            self.try_delivery_recovery(plan);
+        }
         Ok(out)
     }
 
@@ -832,12 +897,171 @@ impl Vault {
     /// Appends an audit event (MAC'd when unlocked) and re-anchors the head
     /// in the sealed metadata.
     pub fn audit(&mut self, event: AuditEvent) -> Result<AuditEntry> {
+        self.finish_deferred_delivery()?;
         let key = self.keys.as_ref().map(|k| &k.audit);
         let entry = self.audit.append(event, key)?;
         if self.keys.is_some() {
             self.save_meta()?;
         }
         Ok(entry)
+    }
+
+    // Only an exact prefix of the sealed plan may be resumed. A damaged
+    // log must stay visible to verify_audit, just as on an ordinary unlock.
+    fn resume_delivery(&mut self, pending: Vec<AuditEntry>) -> Result<()> {
+        let base = &self.meta.as_ref().ok_or(Error::Locked)?.audit_head;
+        let key = &self.keys.as_ref().ok_or(Error::Locked)?.audit;
+        let Some(done) = self.audit.delivery_prefix(key, base, &pending)? else {
+            self.recovery_blocked = true;
+            self.deferred_delivery = pending;
+            return Ok(());
+        };
+        if done > 0
+            && let Err(e) = self.audit.sync()
+        {
+            tracing::warn!(error = %e, "keyvault audit sync failed");
+            self.recovery_blocked = true;
+            self.deferred_delivery = pending;
+            return Ok(());
+        }
+        if self.audit.head().seq > base.seq + done as u64 {
+            if done == pending.len() {
+                // Close the plan at its last authenticated entry. A later
+                // locked event stays outside the anchor until a normal save.
+                let original = base.clone();
+                if let Err(e) = self.persist_meta(&[], pending[done - 1].head()) {
+                    tracing::warn!(error = %e, "keyvault audit close deferred");
+                    self.meta.as_mut().ok_or(Error::Locked)?.audit_head = original;
+                    self.recovery_blocked = true;
+                    self.deferred_delivery = pending;
+                }
+                return Ok(());
+            }
+            self.deferred_delivery = pending.into_iter().skip(done).collect();
+            return Ok(());
+        }
+        self.try_delivery_recovery(pending);
+        Ok(())
+    }
+
+    fn stage_deferred_delivery(&mut self) -> Result<Vec<AuditEntry>> {
+        let pending = self.prepare_delivery(std::iter::empty())?;
+        self.save_with_delivery(&pending)?;
+        Ok(pending)
+    }
+
+    fn append_deferred_delivery(&mut self, pending: Vec<AuditEntry>) -> Result<()> {
+        // Keep the original plan and anchor across later metadata updates
+        // until a fresh unlock can determine how much reached disk.
+        let anchor = self.meta()?.audit_head.clone();
+        if let Err(error) = self.complete_delivery(&pending) {
+            self.meta.as_mut().ok_or(Error::Locked)?.audit_head = anchor;
+            self.recovery_blocked = true;
+            self.deferred_delivery = pending;
+            return Err(error);
+        }
+        self.deferred_delivery.clear();
+        Ok(())
+    }
+
+    fn try_delivery_recovery(&mut self, plan: Vec<AuditEntry>) {
+        if let Err(e) = self.append_deferred_delivery(plan) {
+            tracing::warn!(error = %e, "keyvault audit recovery deferred");
+        }
+    }
+
+    fn finish_deferred_delivery(&mut self) -> Result<()> {
+        if self.recovery_blocked {
+            return Err(Error::Corrupt(
+                "delivery audit incomplete; verify the log and reopen the vault".into(),
+            ));
+        }
+        if self.deferred_delivery.is_empty() {
+            return Ok(());
+        }
+        let plan = self.stage_deferred_delivery()?;
+        self.append_deferred_delivery(plan)
+    }
+
+    fn complete_delivery(&mut self, rest: &[AuditEntry]) -> Result<()> {
+        let written = self.audit.head().seq;
+        for entry in rest.iter().skip_while(|e| e.seq <= written) {
+            if let Err(err) = self.audit.append_prepared(entry) {
+                // A short write can leave an incomplete line. Never append a
+                // second copy if the write completed but its sync failed.
+                let check = self
+                    .audit
+                    .verify(Some(&self.keys()?.audit), Some(self.audit.head()))?;
+                if !check.ok() {
+                    return Err(err);
+                }
+                if entry.seq > self.audit.head().seq {
+                    self.audit.append_prepared(entry)?;
+                } else {
+                    self.audit.sync()?;
+                }
+            }
+        }
+        match self.save_meta() {
+            Err(Error::Io(_)) => self.save_meta(),
+            result => result,
+        }
+    }
+
+    fn prepare_delivery(
+        &self,
+        events: impl IntoIterator<Item = AuditEvent>,
+    ) -> Result<Vec<AuditEntry>> {
+        let key = &self.keys()?.audit;
+        let mut head = if self.recovery_blocked {
+            self.meta()?.audit_head.clone()
+        } else {
+            self.audit.head().clone()
+        };
+        let mut pending = Vec::new();
+        for e in &self.deferred_delivery {
+            let entry = if self.recovery_blocked {
+                e.clone()
+            } else {
+                AuditLog::prepare_at(&head, e.event.clone(), Some(key), e.ts_ms)
+            };
+            head = entry.head();
+            pending.push(entry);
+        }
+        for event in events {
+            let entry = AuditLog::prepare(&head, event, Some(key));
+            if serde_json::to_vec(&entry)?.len() >= crate::audit::MAX_LINE_BYTES {
+                tracing::warn!("keyvault audit entry too large");
+                continue;
+            }
+            head = entry.head();
+            pending.push(entry);
+        }
+        Ok(pending)
+    }
+
+    pub(crate) fn record_delivery(
+        &mut self,
+        events: impl IntoIterator<Item = AuditEvent>,
+        update: impl FnOnce(&mut Meta),
+    ) -> Result<()> {
+        // Another authorized import may have finished while the audit log
+        // was unavailable. Track both imports so either can still be wiped.
+        let pending = self.prepare_delivery(events)?;
+        update(self.meta.as_mut().ok_or(Error::Locked)?);
+        if self.recovery_blocked {
+            self.deferred_delivery = pending;
+            return self.save_meta();
+        }
+        if let Err(error) = self.save_with_delivery(&pending) {
+            // The rename can succeed before the generation anchor fails.
+            self.deferred_delivery = pending;
+            return Err(error);
+        }
+        if !pending.is_empty() {
+            self.try_delivery_recovery(pending);
+        }
+        Ok(())
     }
 
     /// Recent audit entries.
@@ -849,7 +1073,14 @@ impl Vault {
     pub fn verify_audit(&self) -> Result<Verification> {
         let keys = self.keys()?;
         let anchor = self.meta()?.audit_head.clone();
-        self.audit.verify(Some(&keys.audit), Some(&anchor))
+        let mut result = self.audit.verify(Some(&keys.audit), Some(&anchor))?;
+        if result.ok() && !self.deferred_delivery.is_empty() {
+            result.tamper = Some(crate::audit::Tamper {
+                line: result.entries + 1,
+                reason: "delivery audit incomplete".into(),
+            });
+        }
+        Ok(result)
     }
 }
 
@@ -995,6 +1226,201 @@ mod tests {
         assert!(matches!(v2.unlock(&pp()), Err(Error::Corrupt(_))));
     }
 
+    fn delivery(item: &str) -> AuditEvent {
+        AuditEvent {
+            kind: "teleport.deliver".into(),
+            actor: "t".into(),
+            caller_fp: "fp".into(),
+            item: Some(item.into()),
+            target: Some("dev-1".into()),
+            decision: "allow".into(),
+            detail: String::new(),
+        }
+    }
+
+    #[test]
+    fn reopening_an_interrupted_delivery_finishes_only_the_missing_records() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let first = AuditLog::prepare(
+            v.audit.head(),
+            delivery("first"),
+            Some(&v.keys().unwrap().audit),
+        );
+        let last = AuditLog::prepare(
+            &first.head(),
+            delivery("last"),
+            Some(&v.keys().unwrap().audit),
+        );
+        let expected = [first, last];
+        v.save_with_delivery(&expected).unwrap();
+        v.audit.append_prepared(&expected[0]).unwrap();
+        drop(v);
+
+        for _ in 0..2 {
+            let mut reopened = Vault::open(&dir).unwrap();
+            reopened.unlock(&pp()).unwrap();
+            assert_eq!(reopened.audit_tail(3).unwrap(), expected);
+            assert!(reopened.verify_audit().unwrap().ok());
+        }
+    }
+
+    #[test]
+    fn locked_attempt_survives_restart_before_the_next_metadata_write() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let entry = AuditLog::prepare_at(
+            v.audit.head(),
+            delivery("last"),
+            Some(&v.keys().unwrap().audit),
+            42,
+        );
+        v.save_with_delivery(&[entry]).unwrap();
+        v.lock();
+        let mut denied = delivery("denied");
+        denied.kind = "vault.unlock".into();
+        denied.decision = "deny".into();
+        denied.item = None;
+        v.audit(denied.clone()).unwrap();
+        drop(v);
+
+        let mut v = Vault::open(&dir).unwrap();
+        v.unlock(&pp()).unwrap();
+        assert!(!v.verify_audit().unwrap().ok());
+        v.update_meta(|_| Ok(())).unwrap();
+        let entries = v.audit_tail(3).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].event, denied);
+        assert_eq!(entries[1].event, delivery("last"));
+        assert_eq!(entries[1].ts_ms, 42);
+        let verified = v.verify_audit().unwrap();
+        assert!(verified.ok());
+        assert_eq!(verified.unauthenticated, 1);
+    }
+
+    #[test]
+    fn interrupted_delivery_does_not_adopt_an_unrelated_entry() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let entry = AuditLog::prepare(
+            v.audit.head(),
+            delivery("expected"),
+            Some(&v.keys().unwrap().audit),
+        );
+        v.save_with_delivery(&[entry]).unwrap();
+        v.audit
+            .append(delivery("other"), Some(&v.keys.as_ref().unwrap().audit))
+            .unwrap();
+        drop(v);
+
+        let mut reopened = Vault::open(&dir).unwrap();
+        reopened.unlock(&pp()).unwrap();
+        assert!(!reopened.verify_audit().unwrap().ok());
+        assert_eq!(reopened.audit_tail(2).unwrap().len(), 1);
+        reopened
+            .update_meta(|m| {
+                m.settings.disabled = true;
+                Ok(())
+            })
+            .unwrap();
+        drop(reopened);
+        let mut reopened = Vault::open(&dir).unwrap();
+        reopened.unlock(&pp()).unwrap();
+        assert!(reopened.meta().unwrap().settings.disabled);
+        assert!(!reopened.verify_audit().unwrap().ok());
+        assert!(reopened.audit(delivery("another")).is_err());
+    }
+
+    #[test]
+    fn unrelated_partial_line_stays_visible_after_unlock() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let entry = AuditLog::prepare(
+            v.audit.head(),
+            delivery("last"),
+            Some(&v.keys().unwrap().audit),
+        );
+        v.save_with_delivery(&[entry]).unwrap();
+        drop(v);
+        let path = dir.join("audit.log");
+        let bad = br#"{"seq":9,"ts_ms":"#;
+        std::fs::write(&path, bad).unwrap();
+        let mut v = Vault::open(&dir).unwrap();
+        v.unlock(&pp()).unwrap();
+        assert!(!v.verify_audit().unwrap().ok());
+        assert_eq!(std::fs::read(path).unwrap(), bad);
+    }
+
+    #[test]
+    fn completed_imports_stay_wipeable_while_the_audit_log_is_unavailable() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let log = dir.join("audit.log");
+        let saved = dir.join("saved.log");
+        std::fs::rename(&log, &saved).unwrap();
+        for id in ["first", "second"] {
+            v.record_delivery([delivery(id)], |m| {
+                m.deliveries.push(crate::model::Delivery {
+                    import_id: id.into(),
+                    target: "local:test".into(),
+                    provider_id: "chrome".into(),
+                    items: vec![id.into()],
+                    caller_fp: String::new(),
+                    delivered_ms: 1,
+                    expires_ms: u64::MAX,
+                    wiped: false,
+                });
+            })
+            .unwrap();
+        }
+        std::fs::rename(&saved, &log).unwrap();
+        assert!(!v.verify_audit().unwrap().ok());
+        drop(v);
+        let mut reopened = Vault::open(&dir).unwrap();
+        reopened.unlock(&pp()).unwrap();
+        let imports: Vec<_> = reopened
+            .meta()
+            .unwrap()
+            .deliveries
+            .iter()
+            .filter(|d| d.live(2))
+            .map(|d| d.import_id.as_str())
+            .collect();
+        assert_eq!(imports, ["first", "second"]);
+        assert!(reopened.verify_audit().unwrap().ok());
+        let entries = reopened.audit_tail(3).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].event, delivery("first"));
+        assert_eq!(entries[1].event, delivery("second"));
+    }
+
+    #[test]
+    fn an_oversized_delivery_does_not_drop_adjacent_audit_entries() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let oversized = "x".repeat(crate::audit::MAX_LINE_BYTES);
+        v.record_delivery(
+            vec![delivery("first"), delivery(&oversized), delivery("last")],
+            |_| {},
+        )
+        .unwrap();
+        drop(v);
+
+        let mut v = Vault::open(&dir).unwrap();
+        v.unlock(&pp()).unwrap();
+        let entries = v.audit_tail(3).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].event, delivery("first"));
+        assert_eq!(entries[1].event, delivery("last"));
+        assert!(v.verify_audit().unwrap().ok());
+    }
+
     #[test]
     fn audit_head_is_anchored_in_the_sealed_meta() {
         let d = tempfile::tempdir().unwrap();
@@ -1103,62 +1529,6 @@ mod tests {
 
     fn vault(d: &tempfile::TempDir) -> Vault {
         Vault::create(&d.path().join("kv"), &[&pp()]).unwrap()
-    }
-
-    #[test]
-    fn saving_an_app_twice_upserts_by_key_and_never_duplicates() {
-        let d = tempfile::tempdir().unwrap();
-        let mut v = vault(&d);
-        let batch = |tag: &str| {
-            vec![
-                (
-                    item(ItemKind::Cookie, Some("github.com"), "user_session"),
-                    sample_payload(tag),
-                ),
-                (
-                    item(ItemKind::Cookie, Some("github.com"), "_gh_sess"),
-                    sample_payload(tag),
-                ),
-                (
-                    item(ItemKind::File, None, "Default/Bookmarks"),
-                    sample_payload(tag),
-                ),
-            ]
-        };
-        let first = v.upsert_items(batch("a")).unwrap();
-        assert!(first.iter().all(|u| u.outcome == UpsertOutcome::Created));
-        let created = v.meta().unwrap().items.clone();
-        assert_eq!(created.len(), 3);
-
-        // The user unlocks one item between the two saves.
-        let id0 = first[0].id.clone();
-        v.update_meta(|m| {
-            m.items.get_mut(&id0).unwrap().policy.unattended = true;
-            Ok(())
-        })
-        .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(3));
-
-        // Same value: unchanged, timestamps move, nothing duplicates.
-        let again = v.upsert_items(batch("a")).unwrap();
-        assert_eq!(v.meta().unwrap().items.len(), 3);
-        assert!(again.iter().all(|u| u.outcome == UpsertOutcome::Unchanged));
-        assert_eq!(
-            again.iter().map(|u| &u.id).collect::<Vec<_>>(),
-            first.iter().map(|u| &u.id).collect::<Vec<_>>()
-        );
-        let it = &v.meta().unwrap().items[&id0];
-        assert_eq!(it.created_ms, created[&id0].created_ms);
-        assert!(it.updated_ms > created[&id0].updated_ms, "updated-at moves");
-        assert_eq!(it.rev, 1, "an unchanged value is not rewritten");
-        assert!(it.policy.unattended, "saving again keeps the lock state");
-
-        // A changed value: updated in place with a new revision.
-        let changed = v.upsert_items(batch("b")).unwrap();
-        assert!(changed.iter().all(|u| u.outcome == UpsertOutcome::Updated));
-        assert_eq!(v.meta().unwrap().items.len(), 3);
-        assert_eq!(v.meta().unwrap().items[&id0].rev, 2);
-        assert_eq!(v.read_payload(&id0).unwrap(), sample_payload("b"));
     }
 
     #[test]

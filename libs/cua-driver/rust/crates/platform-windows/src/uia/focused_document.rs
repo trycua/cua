@@ -8,11 +8,10 @@
 //! predicate leaves the existing input route available. Once SetValue starts,
 //! failures are unverifiable and must not be retried through another route.
 
-use std::sync::{
-    atomic::{AtomicBool, AtomicU8, Ordering},
-    Arc,
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use cua_driver_core::single_flight::Claim;
+use cua_driver_core::typed_text::normalize_newlines;
 use windows::core::Interface;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{
@@ -29,6 +28,7 @@ use super::windows_enum::{run_focused_document_uia, UiaDeadlineError};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FocusedDocumentTypeOutcome {
     NotApplicable,
+    Unanswered,
     Confirmed,
     Unknown(&'static str),
 }
@@ -45,26 +45,25 @@ pub(crate) fn try_type_focused_document_append(
     }
 
     let text = text.to_owned();
-    let state = Arc::new(AtomicU8::new(0));
-    let worker_state = Arc::clone(&state);
-    match run_focused_document_uia(move |cancelled| {
+    let write = Claim::default();
+    let worker_write = write.clone();
+    match run_focused_document_uia(target_hwnd, move |cancelled| {
         let outcome = try_type_focused_document_append_unbounded(
             target_hwnd,
             expected_pid,
             &text,
             &cancelled,
-            &worker_state,
+            &worker_write,
         );
         PENDING_WRITE.store(false, Ordering::Release);
         outcome
     }) {
         Ok(outcome) => outcome,
-        Err(error) => focused_document_worker_error(
+        Err((error, probe_is_for_target)) => focused_document_worker_error(
             error,
-            state
-                .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
-                .unwrap_or_else(|state| state),
+            !write.cancel(),
             PENDING_WRITE.load(Ordering::Acquire),
+            probe_is_for_target,
         ),
     }
 }
@@ -74,7 +73,7 @@ fn try_type_focused_document_append_unbounded(
     expected_pid: Option<u32>,
     text: &str,
     cancelled: &AtomicBool,
-    state: &AtomicU8,
+    write: &Claim,
 ) -> FocusedDocumentTypeOutcome {
     use windows::core::BSTR;
     use windows::Win32::System::Com::{
@@ -188,11 +187,7 @@ fn try_type_focused_document_append_unbounded(
         // If the UIA deadline fired during pre-write checks, do not start a
         // write after the caller has already returned an unknown result.
         PENDING_WRITE.store(true, Ordering::Release);
-        if cancelled.load(Ordering::Acquire)
-            || state
-                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-        {
+        if cancelled.load(Ordering::Acquire) || !write.begin() {
             return not_applicable("cancelled_before_write");
         }
 
@@ -272,7 +267,10 @@ fn try_type_focused_document_append_unbounded(
             }
             Ok(())
         })();
-        classify_focused_document_write(true, write_result)
+        match write_result {
+            Ok(()) => FocusedDocumentTypeOutcome::Confirmed,
+            Err(stage) => FocusedDocumentTypeOutcome::Unknown(stage),
+        }
     })();
 
     outcome
@@ -341,37 +339,27 @@ fn focused_document_eligible(
     exact_target && writable_value && single_text_selection && value_is_empty && document_matches
 }
 
-fn classify_focused_document_write(
-    set_value_attempted: bool,
-    result: Result<(), &'static str>,
-) -> FocusedDocumentTypeOutcome {
-    if !set_value_attempted {
-        return FocusedDocumentTypeOutcome::NotApplicable;
-    }
-    match result {
-        Ok(()) => FocusedDocumentTypeOutcome::Confirmed,
-        Err(stage) => FocusedDocumentTypeOutcome::Unknown(stage),
-    }
-}
-
-fn normalize_document_line_endings(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
-}
-
 fn normalized_text_matches(expected: &str, actual: &str) -> bool {
-    normalize_document_line_endings(expected) == normalize_document_line_endings(actual)
+    normalize_newlines(expected) == normalize_newlines(actual)
 }
 
 fn focused_document_worker_error(
     error: UiaDeadlineError,
-    state: u8,
+    write_began: bool,
     pending_write: bool,
+    probe_is_for_target: bool,
 ) -> FocusedDocumentTypeOutcome {
     if pending_write {
         return FocusedDocumentTypeOutcome::Unknown("focused UIA write is still in flight");
     }
-    if state == 0 {
-        return FocusedDocumentTypeOutcome::NotApplicable;
+    if !write_began {
+        return match error {
+            UiaDeadlineError::Timeout => FocusedDocumentTypeOutcome::Unanswered,
+            UiaDeadlineError::Busy if probe_is_for_target => FocusedDocumentTypeOutcome::Unanswered,
+            UiaDeadlineError::Busy | UiaDeadlineError::Unavailable => {
+                FocusedDocumentTypeOutcome::NotApplicable
+            }
+        };
     }
     match error {
         UiaDeadlineError::Busy => FocusedDocumentTypeOutcome::NotApplicable,
@@ -387,8 +375,8 @@ fn focused_document_worker_error(
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_focused_document_write, focused_document_eligible, focused_document_worker_error,
-        normalize_document_line_endings, normalized_text_matches, FocusedDocumentTypeOutcome,
+        focused_document_eligible, focused_document_worker_error, normalized_text_matches,
+        FocusedDocumentTypeOutcome,
     };
     use crate::uia::windows_enum::UiaDeadlineError;
 
@@ -407,52 +395,44 @@ mod tests {
     }
 
     #[test]
-    fn only_fully_verified_post_write_state_is_confirmed() {
-        assert_eq!(
-            classify_focused_document_write(false, Err("probe failed")),
-            FocusedDocumentTypeOutcome::NotApplicable
-        );
-        assert_eq!(
-            classify_focused_document_write(true, Err("caret failed")),
-            FocusedDocumentTypeOutcome::Unknown("caret failed")
-        );
-        assert_eq!(
-            classify_focused_document_write(true, Ok(())),
-            FocusedDocumentTypeOutcome::Confirmed
-        );
-    }
-
-    #[test]
     fn busy_during_pending_write_disallows_native_fallback() {
         assert!(matches!(
-            focused_document_worker_error(UiaDeadlineError::Busy, 0, true),
+            focused_document_worker_error(UiaDeadlineError::Busy, false, true, true),
             FocusedDocumentTypeOutcome::Unknown(_)
         ));
+    }
+
+    #[test]
+    fn an_unavailable_worker_before_the_write_allows_native_fallback() {
         assert_eq!(
-            focused_document_worker_error(UiaDeadlineError::Busy, 0, false),
+            focused_document_worker_error(UiaDeadlineError::Unavailable, false, false, true),
             FocusedDocumentTypeOutcome::NotApplicable
         );
     }
 
     #[test]
-    fn worker_errors_before_write_allow_native_fallback() {
-        for error in [
-            UiaDeadlineError::Busy,
-            UiaDeadlineError::Timeout,
-            UiaDeadlineError::Unavailable,
-        ] {
+    fn a_probe_past_its_deadline_or_still_running_before_the_write_sends_no_keys() {
+        for error in [UiaDeadlineError::Timeout, UiaDeadlineError::Busy] {
             assert_eq!(
-                focused_document_worker_error(error, 0, false),
-                FocusedDocumentTypeOutcome::NotApplicable
+                focused_document_worker_error(error, false, false, true),
+                FocusedDocumentTypeOutcome::Unanswered
             );
         }
+    }
+
+    #[test]
+    fn a_probe_still_running_for_another_window_allows_native_fallback() {
+        assert_eq!(
+            focused_document_worker_error(UiaDeadlineError::Busy, false, false, false),
+            FocusedDocumentTypeOutcome::NotApplicable
+        );
     }
 
     #[test]
     fn worker_errors_after_write_never_enable_a_second_input_route() {
         for error in [UiaDeadlineError::Timeout, UiaDeadlineError::Unavailable] {
             assert!(matches!(
-                focused_document_worker_error(error, 1, false),
+                focused_document_worker_error(error, true, false, true),
                 FocusedDocumentTypeOutcome::Unknown(_)
             ));
         }
@@ -460,10 +440,6 @@ mod tests {
 
     #[test]
     fn line_ending_checks_preserve_blank_lines_and_non_ascii_text() {
-        assert_eq!(
-            normalize_document_line_endings("one\r\n\r\ntwo\rthree\n"),
-            "one\n\ntwo\nthree\n"
-        );
         assert!(normalized_text_matches(
             "one\r\n\r\ntwo\r\u{676d}\u{5dde}\u{4e1c}",
             "one\n\ntwo\n\u{676d}\u{5dde}\u{4e1c}"

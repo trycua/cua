@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Decide whether a pull request needs a macOS Swift sample build.
+"""Decide whether a pull request or push needs a macOS Swift sample build.
 
 Two workflows build a Swift sample on macOS 26 against the cua SDK dylib
 (28 to 33 macOS minutes each): ci-infinite-canvas-swift.yml and the `swift` job
@@ -14,8 +14,8 @@ Usage:
 The workflows have no event-level `paths:` filter: a cheap ubuntu scope job is
 the only thing that always runs, so the `ci:full` label, pushes to main and the
 nightly schedule reach it whatever changed. A push to main is scoped like a pull
-request, by the paths the push changed (the workflow lists them for the openkoalabot
-lane; an empty listing fails closed to the full build). `scope` writes GitHub Actions
+request. Both workflows pass an empty listing for forced pushes and incomplete
+comparisons, which runs the full build. `scope` writes GitHub Actions
 outputs (`run`, plus `typescript` for the openkoalabot lane, and `reason`).
 `check-manifests` fails when the dependency map below no longer matches the
 repository.

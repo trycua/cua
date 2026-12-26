@@ -76,7 +76,7 @@ impl IssuerClient for FakeIssuer {
     async fn account(&self) -> Result<IssuerAccount, IssuerError> {
         Ok(IssuerAccount {
             account: "a1b2c3d4e5f6".into(),
-            issuer: "https://oidc.cua.ai/a/a1b2c3d4e5f6".into(),
+            issuer: "https://oidc.example/a/a1b2c3d4e5f6".into(),
             subject: "account:a1b2c3d4e5f6".into(),
         })
     }
@@ -216,7 +216,7 @@ async fn handle(State(s): State<S>, headers: HeaderMap, body: Bytes) -> axum::re
         "AssumeRoleWithWebIdentity" if st.untrusted => (
             StatusCode::FORBIDDEN,
             [("content-type", "text/xml")],
-            "<ErrorResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><Error><Type>Sender</Type><Code>InvalidIdentityToken</Code><Message>No OpenIDConnect provider found in your account for https://oidc.cua.ai/a/a1b2c3d4e5f6</Message></Error><RequestId>r</RequestId></ErrorResponse>",
+            "<ErrorResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><Error><Type>Sender</Type><Code>InvalidIdentityToken</Code><Message>No OpenIDConnect provider found in your account for https://oidc.example/a/a1b2c3d4e5f6</Message></Error><RequestId>r</RequestId></ErrorResponse>",
         )
             .into_response(),
         _ if p.get("DryRun").map(String::as_str) == Some("true") => (
@@ -810,10 +810,10 @@ async fn other_clouds_and_sealed_tokens_say_what_works_today() {
         .await
         .unwrap();
     assert_eq!(c.provider.status, "failed");
-    // Without a budget and pool keys a token stays on this device (`--no-sealed`).
+    // Without a budget and pool keys a token stays on this device.
     assert_eq!(
         c.next.unwrap().run.as_deref(),
-        Some("cua cloud connect hetzner --no-sealed --token-stdin")
+        Some("cua cloud connect hetzner --token-stdin")
     );
     let c = w
         .clouds

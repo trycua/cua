@@ -69,6 +69,11 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
     )
     linux_payload = linux_runtime + linux_helper
     linux_binaries = linux_runtime[:-1]
+    linux_cli_runtime = (
+        "cua-driver",
+        "cua-cursor-theme",
+    )
+    linux_cli_payload = linux_cli_runtime + linux_helper + ("LICENSE", "THIRD_PARTY_NOTICES.md")
     for arch in ("x86_64", "arm64"):
         stage = f"cua-driver-rs-{version}-linux-{arch}"
         contracts.extend(
@@ -92,6 +97,13 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
                     binary_members=linux_binaries,
                     binary_format="elf",
                 ),
+                ArchiveContract(
+                    f"{stage}-cli.tar.gz",
+                    linux_cli_payload,
+                    linux_cli_runtime,
+                    binary_members=linux_cli_runtime,
+                    binary_format="elf",
+                ),
             )
         )
 
@@ -103,8 +115,14 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
         "cua_driver_node_runtime.node",
         "cua_driver_abi.h",
     )
+    windows_cli_binaries = (
+        "cua-driver.exe",
+        "cua-cursor-theme.exe",
+        "cua-driver-uia.exe",
+    )
     for arch in ("x86_64", "arm64"):
         stage = f"cua-driver-rs-{version}-windows-{arch}"
+        cli_stage = f"{stage}-cli"
         contracts.extend(
             (
                 ArchiveContract(
@@ -121,6 +139,17 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
                     binary_members=windows_payload[:-1],
                     binary_format="pe",
                 ),
+                ArchiveContract(
+                    f"{cli_stage}.zip",
+                    tuple(
+                        f"{cli_stage}/{member}"
+                        for member in (*windows_cli_binaries, "LICENSE", "THIRD_PARTY_NOTICES.md")
+                    ),
+                    binary_members=tuple(
+                        f"{cli_stage}/{member}" for member in windows_cli_binaries
+                    ),
+                    binary_format="pe",
+                ),
             )
         )
 
@@ -131,6 +160,7 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
         "cua_driver_node_runtime.node",
         "cua_driver_abi.h",
         "CuaDriver.app/Contents/Info.plist",
+        "CuaDriver.app/Contents/Helpers/cua-launch-helper",
         "CuaDriver.app/Contents/MacOS/cua-driver",
         "CuaDriver.app/Contents/MacOS/cua-cursor-theme",
         "CuaDriver.app/Contents/Resources/AppIcon.icns",
@@ -145,6 +175,7 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
         "cua-cursor-theme",
         "libcua_driver_sdk.dylib",
         "cua_driver_node_runtime.node",
+        "CuaDriver.app/Contents/Helpers/cua-launch-helper",
         "CuaDriver.app/Contents/MacOS/cua-driver",
         "CuaDriver.app/Contents/MacOS/cua-cursor-theme",
     )
@@ -157,6 +188,7 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
                 (
                     f"{stage}/cua-driver",
                     f"{stage}/cua-cursor-theme",
+                    f"{stage}/CuaDriver.app/Contents/Helpers/cua-launch-helper",
                     f"{stage}/CuaDriver.app/Contents/MacOS/cua-driver",
                     f"{stage}/CuaDriver.app/Contents/MacOS/cua-cursor-theme",
                 ),
@@ -166,26 +198,55 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
             )
         )
 
-    contracts.append(
-        ArchiveContract(
-            f"cua-driver-rs-{version}-darwin-universal-binary.tar.gz",
-            (
-                "cua-driver",
-                "cua-cursor-theme",
-                "libcua_driver_sdk.dylib",
-                "cua_driver_node_runtime.node",
-                "cua_driver_abi.h",
-            ),
-            ("cua-driver", "cua-cursor-theme"),
-            binary_members=(
-                "cua-driver",
-                "cua-cursor-theme",
-                "libcua_driver_sdk.dylib",
-                "cua_driver_node_runtime.node",
-            ),
-            binary_format="mach-o",
-        )
+    macos_app_payload = (
+        "CuaDriver.app/Contents/Info.plist",
+        "CuaDriver.app/Contents/Helpers/cua-launch-helper",
+        "CuaDriver.app/Contents/MacOS/cua-driver",
+        "CuaDriver.app/Contents/MacOS/cua-cursor-theme",
+        "CuaDriver.app/Contents/Resources/AppIcon.icns",
     )
+    macos_app_binaries = (
+        "CuaDriver.app/Contents/Helpers/cua-launch-helper",
+        "CuaDriver.app/Contents/MacOS/cua-driver",
+        "CuaDriver.app/Contents/MacOS/cua-cursor-theme",
+    )
+    for arch in ("arm64", "x86_64"):
+        cli_stage = f"cua-driver-rs-{version}-darwin-{arch}-cli"
+        contracts.append(
+            ArchiveContract(
+                f"{cli_stage}.tar.gz",
+                tuple(
+                    f"{cli_stage}/{member}"
+                    for member in (*macos_app_payload, "LICENSE", "THIRD_PARTY_NOTICES.md")
+                ),
+                tuple(f"{cli_stage}/{member}" for member in macos_app_binaries),
+                tuple(f"{cli_stage}/{member}" for member in macos_optional),
+                tuple(f"{cli_stage}/{member}" for member in macos_app_binaries),
+                "mach-o",
+            )
+        )
+
+    for variant in ("universal", "arm64", "x86_64"):
+        contracts.append(
+            ArchiveContract(
+                f"cua-driver-rs-{version}-darwin-{variant}-binary.tar.gz",
+                (
+                    "cua-driver",
+                    "cua-cursor-theme",
+                    "libcua_driver_sdk.dylib",
+                    "cua_driver_node_runtime.node",
+                    "cua_driver_abi.h",
+                ),
+                ("cua-driver", "cua-cursor-theme"),
+                binary_members=(
+                    "cua-driver",
+                    "cua-cursor-theme",
+                    "libcua_driver_sdk.dylib",
+                    "cua_driver_node_runtime.node",
+                ),
+                binary_format="mach-o",
+            )
+        )
     return tuple(contracts)
 
 

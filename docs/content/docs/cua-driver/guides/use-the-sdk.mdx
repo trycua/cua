@@ -88,7 +88,9 @@ try {
 } finally {
   await driver.endSession(EndSessionInput.new({}));
   await driver.shutdown();
-  driver.uniffiDestroy();
+  if (CuaDriver.instanceOf(driver)) {
+    driver.uniffiDestroy();
+  }
 }
 ```
 
@@ -97,6 +99,18 @@ try {
 
 In TypeScript, `shutdown()` stops admitting work and awaits admitted calls;
 `uniffiDestroy()` then frees the native handle. Call both, in that order.
+`create()` and `connect()` return `CuaDriverLike`, which does not declare
+`uniffiDestroy()`, so narrow with `CuaDriver.instanceOf()` first.
+
+### Read geometry without capturing pixels
+
+Import `DesktopMetadata` from the same SDK. On `GetDesktopStateInput`, set
+`metadata_only=DesktopMetadata.DISPLAY` in Python or
+`metadataOnly: DesktopMetadata.Display` in TypeScript for the display width,
+height and scale factor. Use `DesktopMetadata.POINTER` or
+`DesktopMetadata.Pointer` for the current pointer position. These calls
+return structured data without an image. A compositor that hides pointer
+coordinates can report `available: false`.
 
 ## Act on a window and verify it
 
@@ -134,7 +148,7 @@ async def main() -> None:
             pid=app.pid, window_id=window.window_id, session=None, query=None,
             include_accessibility_tree=True, include_screenshot=True,
             screenshot_out_file=None, max_elements=None, max_depth=None,
-            max_dimension=None, max_image_dimension=None,
+            max_image_dimension=None,
         )
 
         async def snapshot():
@@ -209,7 +223,9 @@ try {
   console.log('Verified:', count.value, '->', updated.value);
 } finally {
   await driver.shutdown();
-  driver.uniffiDestroy();
+  if (CuaDriver.instanceOf(driver)) {
+    driver.uniffiDestroy();
+  }
 }
 ```
 
@@ -234,6 +250,21 @@ A complete runnable version that types into a local browser fixture and
 confirms the value through a separate `/state` endpoint lives in
 `libs/cua-driver/examples/agent-sdks` (`fixture_server.py`, then
 `native_driver.py` or `npm run native`).
+
+### Choose the gesture
+
+| Intent | Python | TypeScript |
+| --- | --- | --- |
+| Double click | `count=2` | `count: 2` |
+| Open a context menu | `button=ClickButton.RIGHT` | `button: ClickButton.Right` |
+| Hover at coordinates | `button=ClickButton.NONE` | `button: ClickButton.None` |
+| Keyboard shortcut | `PressKeyInput` with `key` and `modifiers` | `PressKeyInput` with `key` and `modifiers` |
+
+Use a coordinate position for hover and leave the click count unset. A desktop
+target moves the system pointer. For a press, movement and release in one
+gesture, use `drag`. To change a session's cursor, pass its label and any
+combination of `enabled`, `motion`, `theme` and `badge` to `SetAgentCursorInput`.
+The remaining settings keep their values.
 
 ## Constructors
 
@@ -278,7 +309,9 @@ const driver = CuaDriver.connect(connection.socketPath);
 
 // Shutdown, in order:
 await driver.shutdown();
-driver.uniffiDestroy();
+if (CuaDriver.instanceOf(driver)) {
+  driver.uniffiDestroy();
+}
 await host.stop();
 host.uniffiDestroy();
 ```
@@ -312,23 +345,29 @@ Python exposes the same objects:
   `health_report` with `{"include":["bundle_identity"]}` to confirm the parent
   app's bundle ID.
 
-- **Bound the post-action window wait.** After each input action the driver
-  watches the window list to report a menu, dialog, or new window the action
-  opened. For an action that opens nothing, the wait lasts 1000 ms on macOS and
-  800 ms for Linux X11 foreground delivery. Set
-  `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` (0 to 10000; `0` skips it) and
-  `CUA_DRIVER_WINDOW_CHANGE_POLL_MS` (5 to 1000) in the daemon's launch
-  environment to shorten it; `EmbeddedCuaDriverHost` admits both in its
-  `environment` option. On macOS the wait also holds the focus-restore
-  lease, so a shorter wait shortens that protection. Windows ignores both.
+- **Bound post-action observation.** Set `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS`
+  in the launch environment or the `environment` option of
+  `EmbeddedCuaDriverHost`. The range is 0 to 10000 ms. The default is 1000 ms
+  on macOS and 800 ms for Linux X11 foreground delivery. Zero turns off the
+  window report and late attribution. On macOS this also shortens focus
+  protection. Notifications wake the reader, so the legacy
+  `CUA_DRIVER_WINDOW_CHANGE_POLL_MS` setting has no effect.
 
-- **Keep the full cursor glide inside batches.** On macOS a step of
-  `run_steps` or `run_script` waits at most 120 ms for the agent cursor and
-  100 ms for a window change, because another step follows at once. The last
-  step of a `run_steps` batch and every direct call keep the full waits. Set
-  `CUA_DRIVER_BATCH_PACING=full` in the daemon's launch environment to give
-  every step the full waits, for example when you record a demo;
-  `EmbeddedCuaDriverHost` admits it.
+- **Choose when to wait for a window.** By default, macOS compares the
+  visible windows immediately after a direct, batch or script action. A live
+  session already watches the desktop and skips this comparison. Focus
+  protection can continue after the response. The next action by the same
+  caller on the same process can report a late window separately in
+  `earlier_new_windows`. Read back any effect you depend on.
+  - For a synchronous macOS wait, set `CUA_DRIVER_BATCH_PACING=full` at
+    launch. The driver waits up to 95 ms or the shorter host deadline on
+    each call. Passing `post_action_wait: "none"` skips the report even
+    with full pacing.
+  - X11 foreground delivery compares immediately after a client acknowledgement.
+    Without one, the report waits up to 100 ms for a direct call or final
+    step and 65 ms for other steps, scripts and live sessions. Full pacing
+    selects the host deadline. Focus and grab checks still run.
+  - Windows has no synchronous window-change report.
 
 - **Shorten macOS keystroke pacing.** The macOS adapter waits 8 ms between
   synthesized key events. Set `CUA_DRIVER_KEY_GAP_MS` (2 to 100) in the same

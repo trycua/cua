@@ -9,11 +9,12 @@
 //! recognised, an IPC failure refuses instead of falling back to the generic
 //! wlr-foreign-toplevel title join, which would lose the niri id namespace.
 //!
-//! niri 26.04 reports a position only for floating windows
-//! (`tile_pos_in_workspace_view`): a tiled window's place depends on the
-//! view's scroll position, which IPC does not report. Window capture and
-//! window-coordinate pointer input therefore refuse a tiled window; the
-//! desktop scope reaches it with pixels of the single output.
+//! niri reports a position only for a window in the workspace view
+//! (`tile_pos_in_workspace_view`). Since niri#4711 (after 26.04) that
+//! includes tiled windows while they intersect the view, so window capture
+//! and window-coordinate pointer input work on them too. On releases before
+//! that, both refuse a tiled window unless niri offers per-toplevel capture
+//! (niri#4599); the desktop scope reaches it with pixels of the output.
 //!
 //! Pointer input and window capture first wait, a few short reads at most,
 //! for two consecutive reads that agree on the target, then check the layout
@@ -34,9 +35,16 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use super::compositor_peer::{peer_pid, wayland_connection_with_timeout};
-use crate::interaction::{self, settled};
+use super::compositor_peer::peer_pid;
+use cua_driver_core::desktop_state::foreground::{
+    confirm, newer_choice, operation_deadline, reach, settled, Miss, Point, SETTLE_CAP,
+};
 
+use super::frame::{valid_dimensions, DesktopFrame, DesktopSnapshot, FrameOutput};
+use super::gate::{AimedPoint, InputGate, PointerTarget};
+use super::geometry::Rect;
+use crate::routes::Backend;
+mod adapter;
 mod capture;
 mod focus;
 mod gate;
@@ -46,7 +54,10 @@ mod scene;
 #[cfg(test)]
 mod test_support;
 
+pub(super) use self::adapter::Adapter;
 pub use self::ipc::is_session;
+#[cfg(test)]
+pub(crate) use self::keyboard::call_budget as keyboard_budget;
 #[cfg(test)]
 use self::test_support::*;
 pub(crate) use self::{capture::*, focus::*, gate::*, ipc::*, scene::*};
@@ -99,28 +110,21 @@ pub fn pointer_space() -> Result<(i32, i32, u32, u32)> {
 
 /// The desktop frame (the single output's logical rectangle) and the pointer
 /// layout, from one snapshot.
-pub fn desktop_snapshot() -> Result<super::hyprland::DesktopSnapshot> {
+pub fn desktop_snapshot() -> Result<DesktopSnapshot> {
     desktop_snapshot_in(&ipc().scene()?)
 }
 
-fn desktop_snapshot_in(scene: &Scene) -> Result<super::hyprland::DesktopSnapshot> {
-    let (output, logical) = scene.single_output()?;
-    Ok(super::hyprland::DesktopSnapshot {
-        frame: super::hyprland::DesktopFrame {
-            x: logical.x,
-            y: logical.y,
-            width: logical.width,
-            height: logical.height,
-            scale: logical.scale,
-            outputs: vec![frame_output(output, logical)],
-        },
+fn desktop_snapshot_in(scene: &Scene) -> Result<DesktopSnapshot> {
+    Ok(DesktopSnapshot {
+        frame: screen_frame_in(scene)?,
         pointer: Some(scene.pointer_space()?),
     })
 }
 
-fn frame_output(output: &IpcOutput, logical: &IpcLogical) -> super::hyprland::FrameOutput {
-    super::hyprland::FrameOutput {
+fn frame_output(output: &IpcOutput, logical: &IpcLogical) -> FrameOutput {
+    FrameOutput {
         name: output.name.clone(),
+        scale: logical.scale,
         x: logical.x,
         y: logical.y,
         width: logical.width,
@@ -129,64 +133,22 @@ fn frame_output(output: &IpcOutput, logical: &IpcLogical) -> super::hyprland::Fr
 }
 
 /// Every enabled output's logical rectangle, and their bounding box with the
-/// largest scale, as Hyprland reports its frame. Desktop-scope input still
-/// needs a single output; reporting sizes does not.
-fn screen_frame_in(scene: &Scene) -> Result<super::hyprland::DesktopFrame> {
-    let mut outputs = Vec::new();
-    let mut scale: f64 = 0.0;
-    for (output, logical) in scene.laid_out() {
-        let logical = logical.checked()?;
-        scale = scale.max(logical.scale);
-        outputs.push(frame_output(output, logical));
-    }
-    let rects: Vec<Rect> = outputs
-        .iter()
-        .map(|output| Rect {
-            x: output.x,
-            y: output.y,
-            width: output.width,
-            height: output.height,
-        })
-        .collect();
-    let (x, y, width, height) = bounding_box(&rects).context("niri has no enabled output")?;
-    Ok(super::hyprland::DesktopFrame {
-        x,
-        y,
-        width,
-        height,
-        scale,
-        outputs,
-    })
+/// largest scale, as Hyprland reports its frame. Desktop scope uses this
+/// frame: the capture composes every output and a point must land on one of
+/// them, not in a gap.
+fn screen_frame_in(scene: &Scene) -> Result<DesktopFrame> {
+    let outputs = scene
+        .laid_out()
+        .into_iter()
+        .map(|(output, logical)| Ok(frame_output(output, logical.checked()?)))
+        .collect::<Result<Vec<_>>>()?;
+    Backend::Niri.desktop_frame(outputs)
 }
 
-/// The output frame plus the monitor list `get_screen_size` reports, in the
-/// shape the Hyprland adapter publishes.
-pub fn screen_report() -> Result<(super::hyprland::DesktopFrame, serde_json::Value)> {
-    let scene = ipc().scene()?;
-    let frame = screen_frame_in(&scene)?;
-    let monitors = frame
-        .outputs
-        .iter()
-        .map(|output| {
-            serde_json::json!({
-                "name": output.name,
-                "width": output.width,
-                "height": output.height,
-                "scale": scene.outputs[&output.name]
-                    .logical
-                    .as_ref()
-                    .map_or(frame.scale, |logical| logical.scale),
-                "powered": true,
-                "frame_x": output.x - frame.x,
-                "frame_y": output.y - frame.y,
-            })
-        })
-        .collect();
-    Ok((frame, serde_json::Value::Array(monitors)))
+pub fn screen_report() -> Result<(DesktopFrame, serde_json::Value)> {
+    Ok(screen_frame_in(&ipc().scene()?)?.screen_report())
 }
 
-/// wl_output transform of every enabled output, by name, for orienting a
-/// capture of one of them.
 pub fn output_transforms() -> Result<HashMap<String, u32>> {
     ipc()
         .scene()?
@@ -196,22 +158,16 @@ pub fn output_transforms() -> Result<HashMap<String, u32>> {
         .collect()
 }
 
-/// Doctor note: `None` without `NIRI_SOCKET`, otherwise whether this process
-/// drives niri, its version and the single-output limit.
+/// Doctor note for a configured or discovered niri session, including
+/// the compositor version and the single-output limit.
 pub fn health_note() -> Option<String> {
-    if std::env::var_os("NIRI_SOCKET").is_none_or(|socket| socket.is_empty()) {
-        return None;
-    }
     if !is_session() {
-        return Some(inactive_health(
-            probe(
-                RECOGNIZED.get().copied(),
-                crate::interaction::operation_deadline(QUERY_TIMEOUT),
-            )
-            .0,
-        ));
+        if std::env::var_os("NIRI_SOCKET").is_none_or(|socket| socket.is_empty()) {
+            return None;
+        }
+        return Some(inactive_health(probe(operation_deadline(QUERY_TIMEOUT))));
     }
-    if let Err(reason) = recognised() {
+    if let Err(reason) = crate::wayland_display::IpcCompositor::Niri.peer() {
         return Some(format!(
             "niri: {reason:#}; niri window ids, focus and geometry refuse."
         ));
@@ -223,13 +179,13 @@ pub fn health_note() -> Option<String> {
     ))
 }
 
-fn inactive_health(attestation: Attestation) -> String {
-    match attestation {
-        Attestation::Unrelated(reason) | Attestation::Refused(reason) => format!(
+fn inactive_health(result: Result<()>) -> String {
+    match result {
+        Err(reason) => format!(
             "niri: NIRI_SOCKET is not this session's compositor ({reason}); niri window ids, \
              focus and geometry are off."
         ),
-        Attestation::Attested(_) => "niri: NIRI_SOCKET is this session's niri, but this process \
+        Ok(()) => "niri: NIRI_SOCKET is this session's niri, but this process \
              does not use the niri adapter (inject mode or the native Wayland backend is off)."
             .to_owned(),
     }
@@ -239,8 +195,9 @@ fn describe_health(version: &str, outputs: Result<usize>) -> String {
     match outputs {
         Ok(1) => format!("niri {version}: IPC attested to WAYLAND_DISPLAY."),
         Ok(count) => format!(
-            "niri {version}: IPC attested to WAYLAND_DISPLAY; window capture and desktop \
-             input refuse because {count} outputs are enabled (one is supported)."
+            "niri {version}: IPC attested to WAYLAND_DISPLAY; window-coordinate input \
+             refuses because {count} outputs are enabled (window capture and desktop scope \
+             are supported)."
         ),
         Err(error) => format!(
             "niri {version}: IPC attested to WAYLAND_DISPLAY; the output layout is \
@@ -285,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn desktop_snapshot_uses_the_single_output_and_refuses_several() {
+    fn desktop_snapshot_spans_every_output() {
         let one = scene(
             vec![],
             vec![],
@@ -313,10 +270,18 @@ mod tests {
             ],
             false,
         );
+        let snapshot = desktop_snapshot_in(&two).unwrap();
         assert_eq!(
-            desktop_snapshot_in(&two).unwrap_err().to_string(),
-            "niri window capture and desktop input support a single output; this layout has 2"
+            (
+                snapshot.frame.x,
+                snapshot.frame.y,
+                snapshot.frame.width,
+                snapshot.frame.height
+            ),
+            (0, 0, 3840, 1080)
         );
+        assert_eq!(snapshot.frame.outputs.len(), 2);
+        assert_eq!(snapshot.frame.outputs[1].name, "DP-2");
     }
 
     #[test]
@@ -339,20 +304,38 @@ mod tests {
     }
 
     #[test]
+    fn screen_frame_refuses_a_bounding_box_too_large_to_compose() {
+        let sparse = scene(
+            vec![],
+            vec![],
+            vec![
+                output("DP-1", 0, 0, (1920, 1080), 1.0, "Normal"),
+                output("DP-2", 60000, 60000, (1920, 1080), 1.0, "Normal"),
+            ],
+            false,
+        );
+        assert!(screen_frame_in(&sparse)
+            .unwrap_err()
+            .to_string()
+            .contains("too large for one desktop frame"));
+    }
+
+    #[test]
     fn health_note_states_attestation_and_the_single_output_limit() {
         assert_eq!(
             describe_health("26.04 (8ed0da4)", Ok(1)),
             "niri 26.04 (8ed0da4): IPC attested to WAYLAND_DISPLAY."
         );
-        assert!(describe_health("26.04", Ok(2)).contains("refuse because 2 outputs are enabled"));
+        assert!(describe_health("26.04", Ok(2))
+            .contains("window-coordinate input refuses because 2 outputs are enabled"));
         assert_eq!(
-            inactive_health(Attestation::Unrelated(
-                "NIRI_SOCKET is served by pid 1 but WAYLAND_DISPLAY by pid 2".into()
-            )),
+            inactive_health(Err(anyhow!(
+                "NIRI_SOCKET is served by pid 1 but WAYLAND_DISPLAY by pid 2"
+            ))),
             "niri: NIRI_SOCKET is not this session's compositor (NIRI_SOCKET is served by pid 1 \
              but WAYLAND_DISPLAY by pid 2); niri window ids, focus and geometry are off."
         );
-        assert!(inactive_health(Attestation::Attested(1)).starts_with(
+        assert!(inactive_health(Ok(())).starts_with(
             "niri: NIRI_SOCKET is this session's niri, but this process does not use"
         ));
     }

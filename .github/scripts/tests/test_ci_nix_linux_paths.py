@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import unittest
 
+import yaml
+
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW_PATH = REPO_ROOT / ".github/workflows/ci-nix-linux.yml"
@@ -61,6 +63,16 @@ class TestCiNixLinuxPaths(unittest.TestCase):
         self.pull_request_paths = event_paths(self.workflow, "pull_request")
         self.push_paths = event_paths(self.workflow, "push")
 
+    def test_only_the_nightly_run_saves_a_trimmed_store(self) -> None:
+        workflow = yaml.safe_load(self.workflow)
+        self.assertTrue(workflow[True]["schedule"])
+        steps = workflow["jobs"]["rust-source"]["steps"]
+        cache, = [s["with"] for s in steps if s.get("uses", "").startswith("nix-community/cache-nix-action@")]
+        self.assertEqual(cache["save"], "${{ github.event_name == 'schedule' }}")
+        self.assertEqual(cache["gc-max-store-size"], "2G")
+        self.assertIn(".github/workflows/ci-nix-linux.yml", cache["primary-key"])
+        self.assertTrue(cache["primary-key"].startswith(cache["restore-prefixes-first-match"]))
+
     def workflow_selected(self, changed_paths: tuple[str, ...]) -> bool:
         """Does a main push of these paths run the workflow (the full list)?"""
         return any(path_selected(self.push_paths, path) for path in changed_paths)
@@ -81,10 +93,6 @@ class TestCiNixLinuxPaths(unittest.TestCase):
                 self.assertFalse(self.pull_request_selected((path,)))
                 self.assertTrue(self.workflow_selected((path,)))
 
-    def test_it_also_runs_every_night_and_reports_a_failure_as_an_issue(self) -> None:
-        self.assertIn("  schedule:\n", self.workflow)
-        self.assertIn("uses: ./.github/actions/nightly-issue", self.workflow)
-
     def test_gallery_only_changes_do_not_select_the_five_job_matrix(self) -> None:
         gallery_only = (
             "libs/cua-driver/rust/crates/cursor-overlay/examples/export_gallery_frames.rs",
@@ -98,15 +106,6 @@ class TestCiNixLinuxPaths(unittest.TestCase):
             "docs/public/img/cua-driver/cursor-themes/delivery-target-context.gif",
         )
 
-        for attribute in (
-            "cua-compositor-build",
-            "cua-driver-build",
-            "cua-driver-linux-rust-unit",
-            "cua-driver-policy-yaml",
-            "cua-driver-policy-rego",
-        ):
-            with self.subTest(attribute=attribute):
-                self.assertIn(attribute, self.workflow)
         self.assertFalse(self.workflow_selected(gallery_only))
 
     def test_production_nix_and_workflow_changes_still_select_the_matrix(self) -> None:

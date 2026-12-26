@@ -32,7 +32,8 @@ test('normalizedRole matches the Driver normalizer cases', () => {
     AXTextField: 'textfield',
     'combo box': 'combobox',
   };
-  for (const [raw, expected] of Object.entries(cases)) assert.equal(normalizedRole(raw), expected, raw);
+  for (const [raw, expected] of Object.entries(cases))
+    assert.equal(normalizedRole(raw), expected, raw);
 });
 
 test('each platform maps its raw roles and excludes the rest', () => {
@@ -80,7 +81,8 @@ test('each platform maps its raw roles and excludes the rest', () => {
     linux: ['label', 'slider', 'page tab', 'frame'],
   };
   for (const platform of PLATFORMS) {
-    for (const raw of excluded[platform]) assert.equal(roleClass(raw, platform), null, `${platform} ${raw}`);
+    for (const raw of excluded[platform])
+      assert.equal(roleClass(raw, platform), null, `${platform} ${raw}`);
   }
   assert.equal(roleClass(undefined, 'macos'), null);
 });

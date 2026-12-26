@@ -23,6 +23,14 @@ struct Runtime {
     listed: Vec<String>,
     /// Instances other than `bake` do not exist (so fork names are free).
     only_bake: bool,
+    /// Optional status to report for `bake` after `checkpoint`.
+    status_after_checkpoint: Mutex<Option<InstanceStatus>>,
+    /// Optional error returned by `checkpoint` after applying `status_after_checkpoint`.
+    fail_checkpoint: Mutex<Option<String>>,
+    /// Live status reported by `status` (defaults to `Running`).
+    live_status: Mutex<Option<InstanceStatus>>,
+    /// Live endpoints returned by `endpoints` (if `Some`).
+    live_endpoints: Mutex<Option<LocalEndpoints>>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -56,6 +64,12 @@ impl LocalRuntime for Runtime {
 
     async fn checkpoint(&self, name: &str, checkpoint: &str) -> RuntimeResult<()> {
         self.log(format!("checkpoint {name} {checkpoint}"));
+        if let Some(next) = self.status_after_checkpoint.lock().unwrap().clone() {
+            *self.live_status.lock().unwrap() = Some(next);
+        }
+        if let Some(err) = self.fail_checkpoint.lock().unwrap().clone() {
+            return Err(RuntimeError::Other(err));
+        }
         Ok(())
     }
 
@@ -104,7 +118,12 @@ impl LocalRuntime for Runtime {
         if self.only_bake && name != "bake" {
             return Err(RuntimeError::NotFound(name.into()));
         }
-        Ok(InstanceStatus::Running)
+        Ok(self
+            .live_status
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(InstanceStatus::Running))
     }
 
     async fn delete(&self, name: &str) -> RuntimeResult<()> {
@@ -113,7 +132,11 @@ impl LocalRuntime for Runtime {
     }
 
     async fn endpoints(&self, name: &str) -> RuntimeResult<LocalEndpoints> {
-        Err(RuntimeError::NotFound(name.into()))
+        self.live_endpoints
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| RuntimeError::NotFound(name.into()))
     }
 }
 
@@ -411,4 +434,37 @@ fn records_without_holds_read_as_explicit_checkpoints() {
     // And serializing an explicit one adds no new keys (old readers).
     let v = serde_json::to_value(&rec).unwrap();
     assert!(v.get("release_with_forks").is_none() && v.get("holders").is_none());
+}
+
+#[tokio::test]
+async fn checkpoint_reconciles_rotated_endpoints_and_stopped_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(Runtime::default());
+    *rt.live_endpoints.lock().unwrap() = Some(LocalEndpoints {
+        host: "127.0.0.1".into(),
+        ports: [(3211u16, 44321u16), (22u16, 44022u16)].into(),
+        ..Default::default()
+    });
+    let sbx = manager(rt.clone(), &dir);
+    sbx.checkpoint("bake", "world").await.unwrap();
+    let SandboxState::Local(l) = sbx.state().load("bake").unwrap() else {
+        panic!("expected local sandbox state");
+    };
+    assert_eq!(l.status, "running");
+    assert_eq!(l.api_port, 44321);
+    assert_eq!(
+        l.exposed_ports.as_ref().and_then(|p| p.get("22")).copied(),
+        Some(44022)
+    );
+
+    // A checkpoint failure that leaves the VM stopped updates the state file
+    // so `power_state` and CI pool capacity checks stop counting it as running.
+    *rt.status_after_checkpoint.lock().unwrap() = Some(InstanceStatus::Stopped);
+    *rt.fail_checkpoint.lock().unwrap() = Some("did not resume".into());
+    assert!(sbx.checkpoint("bake", "world-2").await.is_err());
+    assert_eq!(
+        sbx.power_state("bake"),
+        Some(cua_sandbox_core::PowerState::Stopped)
+    );
+    assert_eq!(sbx.state().load("bake").unwrap().status(), "stopped");
 }

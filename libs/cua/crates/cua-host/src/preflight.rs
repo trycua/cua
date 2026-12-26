@@ -122,7 +122,7 @@ fn check_permissions_output(driver_bin: &Path) -> Option<Vec<u8>> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = PERMISSION_CHECK_TIMEOUT;
-        let out = std::process::Command::new(driver_bin)
+        let out = crate::service::no_window(&mut std::process::Command::new(driver_bin))
             .arg("check-permissions")
             .output()
             .ok()?;
@@ -308,7 +308,7 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("no GUI"), "{msg}");
         assert!(msg.contains("Automatic login"), "{msg}");
-        assert!(msg.contains("cua host setup"), "{msg}");
+        assert!(msg.contains("cua-spaces host setup"), "{msg}");
         assert_eq!(
             *probe.want_uid.lock().unwrap_or_else(|e| e.into_inner()),
             Some(current_uid()),

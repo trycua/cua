@@ -19,9 +19,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-// The canonical Linux image: it carries cua-spacesd, so a create waits for it.
-const IMAGE: &str = "ghcr.io/trycua/linux:24.04-disk";
-
 fn core(home: &std::path::Path) -> Arc<AppCore> {
     AppCore::new(CoreConfig::hermetic(home))
 }
@@ -275,21 +272,7 @@ async fn an_unreachable_space_is_listed_within_the_probe_bound() {
 async fn runtime_image_pairing_errors_come_from_the_sdk() {
     let home = tempfile::tempdir().unwrap();
     let app = core(home.path());
-    // Cua Cloud has ended: a cloud create fails with the one message, before
-    // any pairing check, whatever the runtime.
-    for runtime in [Some("gvisor"), Some("firecracker"), Some("qemu"), None] {
-        let e = app
-            .create_space(SpaceCreateConfig {
-                on: Some("cloud".into()),
-                image: Some(IMAGE.into()),
-                runtime: runtime.map(Into::into),
-                ..Default::default()
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(e, CLOUD_ENDED, "{runtime:?}: {e}");
-    }
-    // A kind that contradicts the runtime is refused locally too.
+    // A kind that contradicts the runtime is refused locally.
     let e = app
         .create_space(SpaceCreateConfig {
             on: Some("local".into()),

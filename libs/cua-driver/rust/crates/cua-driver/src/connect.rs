@@ -393,11 +393,23 @@ impl Env {
 }
 
 fn run_cli(program: &Path, args: &[&str]) -> Result<(), String> {
-    let output = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("could not run {}: {e}", program.display()))?;
+    // A just-written executable is briefly ETXTBSY while a concurrent fork
+    // still holds its write descriptor; that is not an answer, so retry.
+    let mut attempts = 0;
+    let output = loop {
+        match Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+        {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 20 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => break result,
+        }
+    }
+    .map_err(|e| format!("could not run {}: {e}", program.display()))?;
     if output.status.success() {
         return Ok(());
     }
@@ -726,13 +738,13 @@ pub fn run_connect(
                     "cua-driver connect: unknown agent '{name}'. Use claude, codex, cursor or droid, \
                      or `cua-driver mcp-config --client {name}` for other agents."
                 );
-                std::process::exit(2);
+                crate::cli::exit(2);
             }
         }
     }
     let Some(env) = Env::from_process() else {
         eprintln!("cua-driver connect: could not find your home folder.");
-        std::process::exit(1);
+        crate::cli::exit(1);
     };
     let bin = stable_binary_path();
     let results = connect_agents(&env, &agents, &bin, tools, dry_run, replace);
@@ -789,7 +801,7 @@ pub fn run_connect(
         }
     }
     if exit_failed(&results) {
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 }
 

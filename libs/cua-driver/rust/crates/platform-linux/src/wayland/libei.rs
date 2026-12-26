@@ -41,8 +41,8 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::wayland::xkb;
 use crossbeam_channel::{bounded, Receiver, Sender};
-use xkbcommon::xkb;
 
 use super::kwin_keystate::{lock_keys, LockKeys};
 use super::portal::RestoreToken;
@@ -50,26 +50,9 @@ use super::text_keys::{
     chromium_receives, find_key, modifier_chords, refused, text_sym, with_line_feeds, xkb1, Xkb1,
     EVDEV_OFFSET,
 };
-use crate::input::action::Action;
+use crate::input::{action::Action, Request};
 
-/// Buttons the public API exposes. Mapped to evdev codes in the worker
-/// thread so the libei surface only sees evdev integers.
-#[derive(Debug, Clone, Copy)]
-pub enum Button {
-    Left,
-    Right,
-    Middle,
-}
-
-impl Button {
-    fn to_evdev(self) -> u32 {
-        match self {
-            Button::Left => 0x110,   // BTN_LEFT
-            Button::Right => 0x111,  // BTN_RIGHT
-            Button::Middle => 0x112, // BTN_MIDDLE
-        }
-    }
-}
+pub use super::pointer::PointerButton as Button;
 
 /// One evdev keyboard state transition in a [`key_sequence`] request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,57 +63,10 @@ pub enum KeyTransition {
 
 const MAX_KEY_SEQUENCE_TRANSITIONS: usize = 64;
 
-/// EIS frame timestamps are CLOCK_MONOTONIC microseconds, not per-command
-/// sequence numbers. Mutter discards transactions carrying the old 0,1,2...
-/// placeholders. Keep them strictly increasing even when several frames are
-/// emitted inside one microsecond.
-fn event_time_us() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    let mut ts = unsafe {
-        let mut value: libc::timespec = std::mem::zeroed();
-        if libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut value) == 0 {
-            (value.tv_sec as u64)
-                .saturating_mul(1_000_000)
-                .saturating_add((value.tv_nsec as u64) / 1_000)
-        } else {
-            0
-        }
-    };
-    loop {
-        let previous = LAST.load(Ordering::Relaxed);
-        ts = ts.max(previous.saturating_add(1));
-        if LAST
-            .compare_exchange_weak(previous, ts, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-        {
-            return ts;
-        }
-    }
-}
-
-/// Commands the worker thread accepts. Each carries a reply channel so
-/// the caller blocks until the EIS server has received the event.
 enum Cmd {
-    WaitReady {
-        interface: &'static str,
-        reply: Sender<anyhow::Result<()>>,
-    },
-    Click {
-        x: f64,
-        y: f64,
-        button: Button,
-        reply: Sender<anyhow::Result<()>>,
-    },
-    MoveAbsolute {
-        x: f64,
-        y: f64,
-        reply: Sender<anyhow::Result<()>>,
-    },
-    Scroll {
-        dx: f64,
-        dy: f64,
+    Input {
+        event: Input,
+        action: Option<Arc<Action>>,
         reply: Sender<anyhow::Result<()>>,
     },
     TypeText {
@@ -139,27 +75,67 @@ enum Cmd {
         ticket: Arc<TextTicket>,
         /// The tool call this text serves: nothing goes out once it is over.
         action: Option<Arc<Action>>,
-        reply: Sender<anyhow::Result<()>>,
+        /// One-time Shift probe press emitted while this command waited for
+        /// keyboard settlement, counted alongside the text's own presses.
+        probe_presses: u64,
+        reply: Sender<anyhow::Result<u64>>,
     },
-    PressKey {
-        keycode: u32,
-        reply: Sender<anyhow::Result<()>>,
+    Shutdown,
+}
+
+pub(super) enum Input {
+    WaitReady(&'static str),
+    Click {
+        x: f64,
+        y: f64,
+        button: Button,
     },
-    KeySequence {
-        transitions: Vec<KeyTransition>,
-        reply: Sender<anyhow::Result<()>>,
+    MoveAbsolute {
+        x: f64,
+        y: f64,
     },
+    Scroll {
+        dx: f64,
+        dy: f64,
+    },
+    Keys(Vec<KeyTransition>),
     Drag {
-        from_x: f64,
-        from_y: f64,
-        to_x: f64,
-        to_y: f64,
+        from: (f64, f64),
+        to: (f64, f64),
         steps: u32,
         duration_ms: u64,
         button: Button,
-        reply: Sender<anyhow::Result<()>>,
     },
-    Shutdown,
+}
+
+impl Input {
+    fn interface(&self) -> &'static str {
+        match self {
+            Self::WaitReady(interface) => interface,
+            Self::Keys(_) => "ei_keyboard",
+            Self::Scroll { .. } => "ei_scroll",
+            _ => "ei_pointer_absolute",
+        }
+    }
+
+    pub(super) fn send(self, req: Request<'_>) -> anyhow::Result<()> {
+        if let Self::Keys(keys) = &self {
+            validate_key_sequence(keys)?;
+            if keys.is_empty() {
+                return Ok(());
+            }
+        }
+        ensure_started()?;
+        let (reply, rx) = bounded(1);
+        tx()?
+            .send(Cmd::Input {
+                event: self,
+                action: req.action.cloned(),
+                reply,
+            })
+            .map_err(|e| anyhow::anyhow!("libei worker channel closed: {e}"))?;
+        wait_for_reply(rx)
+    }
 }
 
 static TX: OnceLock<Sender<Cmd>> = OnceLock::new();
@@ -225,10 +201,10 @@ impl TextTicket {
 
 /// Wait for a text's reply. `wait` is how long the worker may go without moving.
 fn wait_for_text(
-    rx: &Receiver<anyhow::Result<()>>,
+    rx: &Receiver<anyhow::Result<u64>>,
     ticket: &TextTicket,
     wait: Duration,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     let mut seen = ticket.progress();
     loop {
         match rx.recv_timeout(wait) {
@@ -253,6 +229,13 @@ fn wait_for_text(
     }
 }
 
+/// The name this process gives its libei client. KWin prefixes every device
+/// it creates for the client with it, which is how the KWin input gate tells
+/// this process's devices from any other program's (see `kwin_gate`).
+pub fn client_name() -> String {
+    format!("cua-driver {}", std::process::id())
+}
+
 /// Spawn the libei worker thread (idempotent — safe to call from every
 /// MCP tool invocation; subsequent calls are no-ops).
 pub fn ensure_started() -> anyhow::Result<()> {
@@ -271,76 +254,29 @@ pub fn ensure_started() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn wait_until_ready(interface: &'static str) -> anyhow::Result<()> {
-    ensure_started()?;
-    let (tx_r, rx_r) = bounded(1);
-    tx()?
-        .send(Cmd::WaitReady {
-            interface,
-            reply: tx_r,
-        })
-        .map_err(|e| anyhow::anyhow!("libei worker channel closed: {e}"))?;
-    wait_for_reply(rx_r)
-}
-
 /// Negotiate a resumed absolute-pointer device without emitting input.
 /// Callers can then restore target activation after a portal consent dialog.
 pub fn wait_pointer_ready() -> anyhow::Result<()> {
-    wait_until_ready("ei_pointer_absolute")
+    Input::WaitReady("ei_pointer_absolute").send(Request::default())
 }
 
 /// Negotiate a resumed scroll device without emitting input.
 pub fn wait_scroll_ready() -> anyhow::Result<()> {
-    wait_until_ready("ei_scroll")
+    Input::WaitReady("ei_scroll").send(Request::default())
 }
 
 /// Negotiate a resumed keyboard device without emitting input.
 pub fn wait_keyboard_ready() -> anyhow::Result<()> {
-    wait_until_ready("ei_keyboard")
+    Input::WaitReady("ei_keyboard").send(Request::default())
 }
 
-// ── Public API ───────────────────────────────────────────────────────────
-
-/// Move the cursor to absolute (x, y) within the announced device region,
-/// then press + release `button`. Blocks until the EIS server has
-/// received the event sequence.
+/// Move the pointer and click at an absolute EIS coordinate.
 pub fn click(x: f64, y: f64, button: Button) -> anyhow::Result<()> {
-    ensure_started()?;
-    let (tx_r, rx_r) = bounded(1);
-    tx()?
-        .send(Cmd::Click {
-            x,
-            y,
-            button,
-            reply: tx_r,
-        })
-        .map_err(|e| anyhow::anyhow!("libei worker channel closed: {e}"))?;
-    wait_for_reply(rx_r)
+    Input::Click { x, y, button }.send(Request::default())
 }
 
-/// Move the cursor to absolute (x, y) inside the device region (no
-/// button press).
 pub fn move_absolute(x: f64, y: f64) -> anyhow::Result<()> {
-    ensure_started()?;
-    let (tx_r, rx_r) = bounded(1);
-    tx()?
-        .send(Cmd::MoveAbsolute { x, y, reply: tx_r })
-        .map_err(|e| anyhow::anyhow!("libei worker channel closed: {e}"))?;
-    wait_for_reply(rx_r)
-}
-
-/// Scroll by (dx, dy) logical units. Positive y scrolls down.
-pub fn scroll(dx: f64, dy: f64) -> anyhow::Result<()> {
-    ensure_started()?;
-    let (tx_r, rx_r) = bounded(1);
-    tx()?
-        .send(Cmd::Scroll {
-            dx,
-            dy,
-            reply: tx_r,
-        })
-        .map_err(|e| anyhow::anyhow!("libei worker channel closed: {e}"))?;
-    wait_for_reply(rx_r)
+    Input::MoveAbsolute { x, y }.send(Request::default())
 }
 
 /// Type `text` into whatever has keyboard focus: exactly, or refused with
@@ -348,16 +284,34 @@ pub fn scroll(dx: f64, dy: f64) -> anyhow::Result<()> {
 /// `ei_text` (libei 1.6+) when that is the only way and no X11 app has focus.
 /// Returns once all of it has been sent and acknowledged, however long that takes.
 pub fn type_text(text: &str) -> anyhow::Result<()> {
-    ensure_started()?;
-    send_text(tx()?, text, DesktopFacts::read(), REPLY_WAIT)
+    type_text_counted(Request::default(), text).map(drop)
 }
 
+/// Like [`type_text`], returning the number of keyboard `Press` events emitted
+/// (including any one-time Shift probe triggered by this call, excluding
+/// `ei_text` UTF-8 commits).
+pub(super) fn type_text_counted(req: Request<'_>, text: &str) -> anyhow::Result<u64> {
+    ensure_started()?;
+    send_text_counted(req, tx()?, text, DesktopFacts::read(req), REPLY_WAIT)
+}
+
+#[cfg(test)]
 fn send_text(
     worker: &Sender<Cmd>,
     text: &str,
     desktop: DesktopFacts,
     wait: Duration,
 ) -> anyhow::Result<()> {
+    send_text_counted(Request::default(), worker, text, desktop, wait).map(drop)
+}
+
+fn send_text_counted(
+    req: Request<'_>,
+    worker: &Sender<Cmd>,
+    text: &str,
+    desktop: DesktopFacts,
+    wait: Duration,
+) -> anyhow::Result<u64> {
     let (tx_r, rx_r) = bounded(1);
     let ticket = Arc::new(TextTicket::default());
     worker
@@ -365,7 +319,8 @@ fn send_text(
             text: text.to_string(),
             desktop,
             ticket: ticket.clone(),
-            action: crate::input::action::current(),
+            action: req.action.cloned(),
+            probe_presses: 0,
             reply: tx_r,
         })
         .map_err(|e| anyhow::anyhow!("libei worker channel closed: {e}"))?;
@@ -382,10 +337,14 @@ struct DesktopFacts {
     active_layout: Option<u32>,
     /// The lock keys, from the compositor itself, when it says.
     lock_keys: Option<LockKeys>,
+    /// Whether a KWin input gate binds this input to one window. The gate sees
+    /// only events that pass KWin's input filters, and KWin hands `ei_text`'s
+    /// text to the input method outside them, so text must go as keys.
+    window_bound: bool,
 }
 
 impl DesktopFacts {
-    fn read() -> Self {
+    fn read(req: Request<'_>) -> Self {
         let keyboard_known = EIS_REPORTS_KEYBOARD.load(Ordering::Acquire);
         Self {
             x11_app_may_have_focus: x11_app_may_have_focus(),
@@ -393,6 +352,7 @@ impl DesktopFacts {
                 .then(super::kwin_helper::active_layout)
                 .flatten(),
             lock_keys: (!keyboard_known).then(lock_keys).flatten(),
+            window_bound: req.gate.is_some(),
         }
     }
 }
@@ -406,42 +366,6 @@ static EIS_REPORTS_KEYBOARD: AtomicBool = AtomicBool::new(false);
 pub fn text_pacing(text: &str) -> Duration {
     let parts = u32::try_from(text_parts(text).len()).unwrap_or(u32::MAX);
     PART_SETTLE.saturating_mul(2).saturating_mul(parts)
-}
-
-/// Press + release a key by evdev code (e.g. `KEY_ENTER` = 28). For
-/// modifier combos use the keyboard interface's modifier state explicitly.
-pub fn press_key(keycode: u32) -> anyhow::Result<()> {
-    ensure_started()?;
-    let (tx_r, rx_r) = bounded(1);
-    tx()?
-        .send(Cmd::PressKey {
-            keycode,
-            reply: tx_r,
-        })
-        .map_err(|e| anyhow::anyhow!("libei worker channel closed: {e}"))?;
-    wait_for_reply(rx_r)
-}
-
-/// Submit an ordered sequence of evdev key press/release transitions.
-///
-/// The worker emits every transition in one emulation session and frames each
-/// transition separately, allowing callers to hold modifiers while pressing a
-/// key. Requests are capped to keep the synchronous worker responsive.
-pub fn key_sequence(transitions: &[KeyTransition]) -> anyhow::Result<()> {
-    validate_key_sequence(transitions)?;
-    if transitions.is_empty() {
-        return Ok(());
-    }
-
-    ensure_started()?;
-    let (tx_r, rx_r) = bounded(1);
-    tx()?
-        .send(Cmd::KeySequence {
-            transitions: transitions.to_vec(),
-            reply: tx_r,
-        })
-        .map_err(|e| anyhow::anyhow!("libei worker channel closed: {e}"))?;
-    wait_for_reply(rx_r)
 }
 
 fn validate_key_sequence(transitions: &[KeyTransition]) -> anyhow::Result<()> {
@@ -461,36 +385,6 @@ fn emit_key_transitions(transitions: &[KeyTransition], mut emit: impl FnMut(KeyT
     }
 }
 
-/// Press `button` at (from_x, from_y), move through `steps` interpolated points
-/// to (to_x, to_y), then release — a genuine button-held drag (text selection /
-/// drag-and-drop / slider). Coordinates are absolute within the announced
-/// device region, like [`click`].
-pub fn drag(
-    from_x: f64,
-    from_y: f64,
-    to_x: f64,
-    to_y: f64,
-    steps: u32,
-    duration_ms: u64,
-    button: Button,
-) -> anyhow::Result<()> {
-    ensure_started()?;
-    let (tx_r, rx_r) = bounded(1);
-    tx()?
-        .send(Cmd::Drag {
-            from_x,
-            from_y,
-            to_x,
-            to_y,
-            steps,
-            duration_ms,
-            button,
-            reply: tx_r,
-        })
-        .map_err(|e| anyhow::anyhow!("libei worker channel closed: {e}"))?;
-    wait_for_reply(rx_r)
-}
-
 /// Cleanly stop the worker thread.
 pub fn shutdown() {
     if let Some(tx) = TX.get() {
@@ -504,22 +398,11 @@ pub fn shutdown() {
 // the negotiated input region. It runs a calloop event loop that handles
 // both the EIS protocol and the inbound command channel.
 
-/// Owns the resources that must outlive a single libei call so the portal
-/// RemoteDesktop + EIS session stays alive for the whole worker-thread lifetime.
-///
-/// GNOME/Mutter (and KDE) tie the RemoteDesktop session — and therefore the
-/// handed-off EIS fd — to the D-Bus connection that created it. The previous
-/// code dropped the ashpd proxy/session (and the tokio runtime backing their
-/// zbus connection) at the end of `open_eis_context`, before the calloop loop
-/// even started, so the session died immediately on those compositors (#2105).
-/// Holding these for the worker's lifetime keeps the connection — and the
-/// session — open. The direct `$LIBEI_SOCKET` fast path has no portal
-/// session, so it carries `None`.
-#[allow(dead_code)] // fields are keep-alive only; never read
+/// The portal ties the EIS fd to the creating D-Bus connection. Keep the
+/// proxy and session on the shared bus worker until the libei worker exits.
 enum PortalKeepAlive {
     None,
     Portal {
-        _rt: tokio::runtime::Runtime,
         _proxy: ashpd::desktop::remote_desktop::RemoteDesktop,
         _session: ashpd::desktop::Session<ashpd::desktop::remote_desktop::RemoteDesktop>,
     },
@@ -527,7 +410,7 @@ enum PortalKeepAlive {
 
 fn worker(rx: Receiver<Cmd>) -> anyhow::Result<()> {
     // Phase 1 — acquire an EIS context (plus, on the portal path, a keep-alive
-    // that owns the ashpd RemoteDesktop session + its tokio runtime).
+    // that owns the ashpd RemoteDesktop session).
     let (context, _portal_keepalive) =
         open_eis_context().map_err(|e| anyhow::anyhow!("failed to obtain EIS connection: {e}"))?;
 
@@ -564,18 +447,7 @@ fn open_eis_context() -> anyhow::Result<(reis::ei::Context, PortalKeepAlive)> {
     use ashpd::enumflags2::BitFlags;
     use std::os::unix::net::UnixStream;
 
-    // A multi-threaded runtime (1 worker) so the zbus connection backing the
-    // RemoteDesktop session keeps being driven after this fn returns. The
-    // session must stay live for the whole worker lifetime (#2105); a
-    // current-thread runtime would freeze the connection the moment we stop
-    // calling `block_on`, and GNOME/KDE would tear the session down.
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .map_err(|e| anyhow::anyhow!("failed to build tokio runtime for ashpd: {e}"))?;
-
-    let (fd, proxy, session) = rt.block_on(async {
+    let (fd, proxy, session) = crate::session_bus::runtime().block_on(async {
         let connection = super::portal::fresh_session_connection().await?;
         let proxy = RemoteDesktop::with_connection(connection)
             .await
@@ -628,7 +500,6 @@ fn open_eis_context() -> anyhow::Result<(reis::ei::Context, PortalKeepAlive)> {
     Ok((
         ctx,
         PortalKeepAlive::Portal {
-            _rt: rt,
             _proxy: proxy,
             _session: session,
         },
@@ -689,11 +560,13 @@ fn run_calloop(context: reis::ei::Context, rx: Receiver<Cmd>) -> anyhow::Result<
         // stale ones out. Per-command (not one global gate) so a keyboard-only
         // session doesn't make keyboard commands wait 20s for a pointer device.
         // Input stays in order, so nothing starts while a text is going out.
-        if pending
-            .iter()
-            .any(|(cmd, _)| matches!(cmd, Cmd::TypeText { .. }))
+        if let Some((Cmd::TypeText { probe_presses, .. }, _)) = pending
+            .iter_mut()
+            .find(|(cmd, _)| matches!(cmd, Cmd::TypeText { ticket, .. } if !ticket.is_abandoned()))
         {
-            state.probe_keyboard();
+            if state.probe_keyboard() {
+                *probe_presses = probe_presses.saturating_add(1);
+            }
         }
         if !pending.is_empty() {
             let mut still = Vec::with_capacity(pending.len());
@@ -743,6 +616,7 @@ struct EisState {
     /// connection-global (libei's `ei_get_serial`), while readiness is tracked
     /// per device below.
     last_serial: u32,
+    last_frame: std::cell::Cell<u64>,
     /// Last device lifecycle event. Mutter 46 may advertise a provisional
     /// absolute pointer before seat binding, then a second live device. Waiting
     /// briefly for this stream to settle avoids dispatching to the transient one.
@@ -779,6 +653,14 @@ struct DeviceData {
 }
 
 impl EisState {
+    /// Mutter expects strictly increasing CLOCK_MONOTONIC microseconds
+    /// within a connection, even for frames sent in the same microsecond.
+    fn event_time_us(&self) -> u64 {
+        let next = super::pointer::monotonic_us().max(self.last_frame.get().saturating_add(1));
+        self.last_frame.set(next);
+        next
+    }
+
     fn handle_eis_readable(
         &mut self,
         context: &mut reis::ei::Context,
@@ -806,7 +688,7 @@ impl EisState {
         match event {
             Event::Handshake(handshake, reis::ei::handshake::Event::HandshakeVersion { .. }) => {
                 handshake.handshake_version(1);
-                handshake.name("cua-driver");
+                handshake.name(&client_name());
                 handshake.context_type(reis::ei::handshake::ContextType::Sender);
                 // Advertise the interface set + versions that reis 0.7's own
                 // EIS client examples use against real compositors. The
@@ -999,18 +881,8 @@ impl EisState {
             return;
         }
         // The keymap buffer is NUL-terminated text.
-        let text = match buf.iter().position(|&b| b == 0) {
-            Some(n) => String::from_utf8_lossy(&buf[..n]).into_owned(),
-            None => String::from_utf8_lossy(&buf).into_owned(),
-        };
-        self.keymap = xkb::Keymap::new_from_string(
-            &xkb::Context::new(
-                xkb::CONTEXT_NO_DEFAULT_INCLUDES | xkb::CONTEXT_NO_ENVIRONMENT_NAMES,
-            ),
-            text,
-            xkb::KEYMAP_FORMAT_TEXT_V1,
-            xkb::KEYMAP_COMPILE_NO_FLAGS,
-        );
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        self.keymap = xkb::Keymap::compile(&String::from_utf8_lossy(&buf[..end]));
     }
 
     /// True once the device THIS command needs has been negotiated and
@@ -1024,40 +896,50 @@ impl EisState {
             return false;
         }
         match cmd {
-            Cmd::WaitReady { interface, .. } => self.device_with_interface(interface).is_some(),
-            Cmd::Click { .. } | Cmd::MoveAbsolute { .. } | Cmd::Drag { .. } => {
-                self.device_with_interface("ei_pointer_absolute").is_some()
-            }
-            Cmd::Scroll { .. } => self.device_with_interface("ei_scroll").is_some(),
-            Cmd::PressKey { .. } | Cmd::KeySequence { .. } => {
-                self.device_with_interface("ei_keyboard").is_some()
-            }
-            Cmd::TypeText { .. } => {
+            Cmd::Input { event, .. } => self.device_with_interface(event.interface()).is_some(),
+            Cmd::TypeText { ticket, .. } => {
                 let keyboard = self.device_with_interface("ei_keyboard").is_some();
-                (self.device_with_interface("ei_text").is_some() || keyboard)
-                    && (!keyboard || self.keyboard_settled())
+                ticket.is_abandoned()
+                    || ((self.device_with_interface("ei_text").is_some() || keyboard)
+                        && (!keyboard || self.keyboard_settled()))
             }
             Cmd::Shutdown => true,
         }
     }
 
     fn handle_command(&mut self, cmd: Cmd) {
-        if let Cmd::TypeText {
-            text,
-            desktop,
-            ticket,
-            action,
-            reply,
-        } = cmd
-        {
-            self.start_text(&text, desktop, ticket, action, reply);
-            return;
-        }
-        let result = self.run_command(&cmd);
-        let needs_sync = !matches!(cmd, Cmd::WaitReady { .. });
-        let Some(reply) = cmd.into_reply() else {
-            return;
+        let (event, action, reply) = match cmd {
+            Cmd::TypeText {
+                text,
+                desktop,
+                ticket,
+                action,
+                probe_presses,
+                reply,
+            } => {
+                self.start_text(&text, desktop, ticket, action, probe_presses, reply);
+                return;
+            }
+            Cmd::Input {
+                event,
+                action,
+                reply,
+            } => (event, action, reply),
+            Cmd::Shutdown => return,
         };
+        let req = Request {
+            action: action.as_ref(),
+            ..Default::default()
+        };
+        let result = match event {
+            // Each step of a drag admits its own events so the lock is
+            // released between frames and the button can always be released.
+            Input::Drag { .. } => self.run_command(req, &event),
+            _ => req
+                .admit(|| self.run_command(req, &event))
+                .and_then(|result| result),
+        };
+        let needs_sync = !matches!(event, Input::WaitReady(_));
         if result.is_ok() && needs_sync {
             if let (Some(connection), Some(context)) = (&self.connection, &self.context) {
                 // A socket flush is not delivery. Hold the caller's focus guard
@@ -1081,26 +963,27 @@ impl EisState {
 
     /// A command that waited longer than its caller: fail it without running it.
     fn expire_command(&self, cmd: Cmd) {
-        let detail = match &cmd {
-            Cmd::WaitReady { interface, .. } => {
-                format!("no resumed EIS {interface} device negotiated within 20s")
+        match cmd {
+            Cmd::Input { event, reply, .. } => {
+                let detail = match event {
+                    Input::WaitReady(interface) => {
+                        format!("no resumed EIS {interface} device negotiated within 20s")
+                    }
+                    _ => NOT_READY.to_string(),
+                };
+                let _ = reply.send(Err(anyhow::anyhow!(detail)));
             }
-            Cmd::TypeText { .. } => refused(NOT_READY).to_string(),
-            _ => NOT_READY.to_string(),
-        };
-        if let Some(reply) = cmd.into_reply() {
-            let _ = reply.send(Err(anyhow::anyhow!(detail)));
+            Cmd::TypeText { reply, .. } => {
+                let _ = reply.send(Err(refused(NOT_READY)));
+            }
+            Cmd::Shutdown => {}
         }
     }
 
-    fn run_command(&mut self, cmd: &Cmd) -> anyhow::Result<()> {
+    fn run_command(&mut self, req: Request<'_>, cmd: &Input) -> anyhow::Result<()> {
         match cmd {
-            Cmd::WaitReady { interface, .. } => {
-                self.device_with_interface(interface).ok_or_else(|| {
-                    anyhow::anyhow!("no resumed EIS {interface} device negotiated within 20s")
-                })?;
-            }
-            Cmd::Click { x, y, button, .. } => {
+            Input::WaitReady(_) => return Ok(()),
+            Input::Click { x, y, button } => {
                 let device = self.pointer_device_for(*x, *y)?;
                 let serial = self.last_serial;
                 let ptr_abs =
@@ -1108,16 +991,14 @@ impl EisState {
                 let btn = require_device_interface::<reis::ei::Button>(&self.devices, &device)?;
 
                 ptr_abs.motion_absolute(*x as f32, *y as f32);
-                btn.button(button.to_evdev(), reis::ei::button::ButtonState::Press);
-                device.frame(serial, event_time_us());
-                btn.button(button.to_evdev(), reis::ei::button::ButtonState::Released);
-                device.frame(serial, event_time_us());
+                btn.button(*button as u32, reis::ei::button::ButtonState::Press);
+                device.frame(serial, self.event_time_us());
+                btn.button(*button as u32, reis::ei::button::ButtonState::Released);
+                device.frame(serial, self.event_time_us());
             }
-            Cmd::Drag {
-                from_x,
-                from_y,
-                to_x,
-                to_y,
+            Input::Drag {
+                from: (from_x, from_y),
+                to: (to_x, to_y),
                 steps,
                 duration_ms,
                 button,
@@ -1139,44 +1020,54 @@ impl EisState {
                 let (from_rx, from_ry) = (*from_x as f32, *from_y as f32);
                 let (to_rx, to_ry) = (*to_x as f32, *to_y as f32);
 
-                ptr_abs.motion_absolute(from_rx, from_ry);
-                device.frame(serial, event_time_us());
-                btn.button(button.to_evdev(), reis::ei::button::ButtonState::Press);
-                device.frame(serial, event_time_us());
-                if let Some(context) = self.context.as_ref() {
-                    let _ = context.flush();
-                }
+                req.admit(|| {
+                    ptr_abs.motion_absolute(from_rx, from_ry);
+                    device.frame(serial, self.event_time_us());
+                    btn.button(*button as u32, reis::ei::button::ButtonState::Press);
+                    device.frame(serial, self.event_time_us());
+                    if let Some(context) = self.context.as_ref() {
+                        let _ = context.flush();
+                    }
+                })?;
                 // Bound the interpolation: run_command executes synchronously in
                 // the worker loop, so a huge step count would block EIS event
                 // processing (incl. Ping) and balloon the unflushed request queue.
                 let n = (*steps).clamp(1, 500);
                 let delay = drag_step_delay(*duration_ms, n);
-                for s in 1..=n {
+                let moving = (1..=n).try_for_each(|s| {
                     let t = s as f32 / n as f32;
                     let ix = from_rx + (to_rx - from_rx) * t;
                     let iy = from_ry + (to_ry - from_ry) * t;
-                    ptr_abs.motion_absolute(ix, iy);
-                    device.frame(serial, event_time_us());
-                    if let Some(context) = self.context.as_ref() {
-                        let _ = context.flush();
-                    }
+                    req.admit(|| {
+                        ptr_abs.motion_absolute(ix, iy);
+                        device.frame(serial, self.event_time_us());
+                        if let Some(context) = self.context.as_ref() {
+                            let _ = context.flush();
+                        }
+                    })?;
                     if !delay.is_zero() {
-                        crate::interaction::pause(delay);
+                        req.pause(delay);
                     }
+                    anyhow::Ok(())
+                });
+                // Once pressed, always release, including after cancellation.
+                btn.button(*button as u32, reis::ei::button::ButtonState::Released);
+                device.frame(serial, self.event_time_us());
+                if let Some(ctx) = &self.context {
+                    let _ = ctx.flush();
                 }
-                btn.button(button.to_evdev(), reis::ei::button::ButtonState::Released);
-                device.frame(serial, event_time_us());
+                return moving;
             }
-            Cmd::MoveAbsolute { x, y, .. } => {
+            Input::MoveAbsolute { x, y } => {
                 let device = self.pointer_device_for(*x, *y)?;
                 let serial = self.last_serial;
                 let ptr_abs =
                     require_device_interface::<reis::ei::PointerAbsolute>(&self.devices, &device)?;
 
                 ptr_abs.motion_absolute(*x as f32, *y as f32);
-                device.frame(serial, event_time_us());
+                device.frame(serial, self.event_time_us());
             }
-            Cmd::Scroll { dx, dy, .. } => {
+            Input::Scroll { dx, dy } => {
                 let device = self.device_with_interface("ei_scroll").ok_or_else(|| {
                     anyhow::anyhow!("no EIS scroll device negotiated yet — wait for handshake")
                 })?;
@@ -1184,21 +1075,9 @@ impl EisState {
                 let scroll = require_device_interface::<reis::ei::Scroll>(&self.devices, &device)?;
 
                 scroll.scroll(*dx as f32, *dy as f32);
-                device.frame(serial, event_time_us());
+                device.frame(serial, self.event_time_us());
             }
-            Cmd::PressKey { keycode, .. } => {
-                let device = self.device_with_interface("ei_keyboard").ok_or_else(|| {
-                    anyhow::anyhow!("no EIS keyboard device negotiated yet — wait for handshake")
-                })?;
-                let serial = self.last_serial;
-                let kb = require_device_interface::<reis::ei::Keyboard>(&self.devices, &device)?;
-
-                kb.key(*keycode, reis::ei::keyboard::KeyState::Press);
-                device.frame(serial, event_time_us());
-                kb.key(*keycode, reis::ei::keyboard::KeyState::Released);
-                device.frame(serial, event_time_us());
-            }
-            Cmd::KeySequence { transitions, .. } => {
+            Input::Keys(transitions) => {
                 let device = self.device_with_interface("ei_keyboard").ok_or_else(|| {
                     anyhow::anyhow!("no EIS keyboard device negotiated yet — wait for handshake")
                 })?;
@@ -1215,10 +1094,9 @@ impl EisState {
                         }
                     };
                     kb.key(keycode, state);
-                    device.frame(serial, event_time_us());
+                    device.frame(serial, self.event_time_us());
                 });
             }
-            Cmd::TypeText { .. } | Cmd::Shutdown => {}
         }
         if let Some(ctx) = self.context.as_ref() {
             let _ = ctx.flush();
@@ -1238,22 +1116,29 @@ impl EisState {
     /// Before the first text, tap Shift: a no-op in any app, but a change, so KWin
     /// 6.8 reports the keyboard's layout and locks. EIS acknowledges the tap after
     /// any such report. A compositor that says nothing by then never will.
-    fn probe_keyboard(&mut self) {
+    ///
+    /// Returns `true` when this call emitted the one-time Shift tap.
+    fn probe_keyboard(&mut self) -> bool {
         const SHIFT: u32 = 42;
         match &self.keyboard_probe {
-            KeyboardProbe::Finished => {}
+            KeyboardProbe::Finished => false,
             KeyboardProbe::Sent(_, sent) => {
                 if sent.elapsed() >= ACK_WAIT {
                     self.keyboard_probe = KeyboardProbe::Finished;
                 }
+                false
             }
             KeyboardProbe::NotSent if self.keyboard.is_some() => {
                 self.keyboard_probe = KeyboardProbe::Finished;
+                false
             }
             KeyboardProbe::NotSent if self.device_is_settled() => {
-                self.keyboard_probe = self.tap_shift(SHIFT);
+                let probe = self.tap_shift(SHIFT);
+                let sent = matches!(probe, KeyboardProbe::Sent(..));
+                self.keyboard_probe = probe;
+                sent
             }
-            KeyboardProbe::NotSent => {}
+            KeyboardProbe::NotSent => false,
         }
     }
 
@@ -1307,7 +1192,8 @@ impl EisState {
         desktop: DesktopFacts,
         ticket: Arc<TextTicket>,
         action: Option<Arc<Action>>,
-        reply: Sender<anyhow::Result<()>>,
+        probe_presses: u64,
+        reply: Sender<anyhow::Result<u64>>,
     ) {
         if !ticket.begin() {
             let _ = reply.send(Err(refused(NOT_READY)));
@@ -1318,6 +1204,7 @@ impl EisState {
                 self.text_job = Some(TextJob {
                     total: steps.iter().map(TextStep::chars).sum(),
                     done: 0,
+                    presses: probe_presses,
                     steps: steps.into(),
                     settle,
                     next_step_at: Instant::now(),
@@ -1359,6 +1246,12 @@ impl EisState {
                      lose text it gets another way",
                 ));
             }
+            if desktop.window_bound {
+                return Err(refused(
+                    "the compositor offers no keyboard, and the text it takes another way \
+                     would bypass KWin's input gate that binds it to the target window",
+                ));
+            }
             if text.contains('\n') {
                 return Err(refused(
                     "the compositor offers no keyboard to press Return for a line break",
@@ -1367,7 +1260,7 @@ impl EisState {
             return Ok((vec![TextStep::Utf8(text.into_owned())], Duration::ZERO));
         }
         let ei_text = self.device_with_interface("ei_text").is_some();
-        let keys_only = !ei_text || desktop.x11_app_may_have_focus;
+        let keys_only = !ei_text || desktop.x11_app_may_have_focus || desktop.window_bound;
         if keys_only || text.contains('\n') {
             // Return is a key too, so a line break needs a keyboard state keys can trust.
             let (map, keyboard) = match &self.keymap {
@@ -1397,7 +1290,7 @@ impl EisState {
         match self.drive_text(&mut job) {
             Ok(false) => self.text_job = Some(job),
             Ok(true) => {
-                let _ = job.reply.send(Ok(()));
+                let _ = job.reply.send(Ok(job.presses));
             }
             Err(error) => {
                 let error = job.stopped(error);
@@ -1409,7 +1302,7 @@ impl EisState {
     /// True once all of the text has gone out and been acknowledged.
     fn drive_text(&self, job: &mut TextJob) -> anyhow::Result<bool> {
         anyhow::ensure!(!job.ticket.is_abandoned(), "the caller stopped waiting");
-        if let Some((_, sent, _)) = &job.unacknowledged {
+        if let Some((_, sent, _, _)) = &job.unacknowledged {
             anyhow::ensure!(sent.elapsed() < ACK_WAIT, NOT_ACKNOWLEDGED);
             return Ok(false);
         }
@@ -1424,8 +1317,9 @@ impl EisState {
             None => self.send_text_step(step)?,
         };
         let chars = step.chars();
+        let presses = step.presses();
         job.steps.pop_front();
-        job.unacknowledged = Some((callback, Instant::now(), chars));
+        job.unacknowledged = Some((callback, Instant::now(), chars, presses));
         Ok(false)
     }
 
@@ -1439,7 +1333,7 @@ impl EisState {
                     .device_with_interface("ei_text")
                     .ok_or_else(|| anyhow::anyhow!("the EIS text device went away"))?;
                 require_device_interface::<reis::ei::Text>(&self.devices, &device)?.utf8(text);
-                device.frame(serial, event_time_us());
+                device.frame(serial, self.event_time_us());
             }
             TextStep::Return => self.send_tap(KEY_ENTER)?,
             TextStep::Keys(keys) => self.send_keys(keys)?,
@@ -1461,7 +1355,7 @@ impl EisState {
         let serial = self.last_serial;
         let send = |code: u32, state| {
             kb.key(code, state);
-            device.frame(serial, event_time_us());
+            device.frame(serial, self.event_time_us());
         };
         for key in keys {
             key.modifiers.iter().for_each(|&m| send(m, Press));
@@ -1543,24 +1437,6 @@ fn drag_step_delay(duration_ms: u64, steps: u32) -> std::time::Duration {
     )
 }
 
-impl Cmd {
-    fn into_reply(self) -> Option<Sender<anyhow::Result<()>>> {
-        match self {
-            Cmd::WaitReady { reply, .. }
-            | Cmd::Click { reply, .. }
-            | Cmd::MoveAbsolute { reply, .. }
-            | Cmd::Scroll { reply, .. }
-            | Cmd::TypeText { reply, .. }
-            | Cmd::PressKey { reply, .. }
-            | Cmd::KeySequence { reply, .. }
-            | Cmd::Drag { reply, .. } => Some(reply),
-            Cmd::Shutdown => None,
-        }
-    }
-}
-
-/// Write what is queued. A full socket is no failure: the rest stays queued and
-/// the worker loop writes it, so the input still goes out.
 fn flush_to_eis(context: &reis::ei::Context) -> anyhow::Result<()> {
     match context.flush().map_err(std::io::Error::from) {
         Err(error) if error.kind() != std::io::ErrorKind::WouldBlock => Err(error.into()),
@@ -1593,6 +1469,19 @@ impl TextStep {
             TextStep::Keys(keys) => keys.len(),
         }
     }
+
+    /// Number of keyboard `Press` transitions this step emits (matching the
+    /// press-only counting in KWin's input gate).
+    fn presses(&self) -> u64 {
+        match self {
+            TextStep::Utf8(_) => 0,
+            TextStep::Return => 1,
+            TextStep::Keys(keys) => keys
+                .iter()
+                .map(|key| (key.modifiers.len() as u64).saturating_add(1))
+                .sum(),
+        }
+    }
 }
 
 struct TextJob {
@@ -1600,21 +1489,24 @@ struct TextJob {
     settle: Duration,
     total: usize,
     done: usize,
+    presses: u64,
     next_step_at: Instant,
-    /// The step EIS has not acknowledged: its callback, when it went, its characters.
-    unacknowledged: Option<(reis::ei::Callback, Instant, usize)>,
+    /// The step EIS has not acknowledged: its callback, when it went, its
+    /// characters, and its keyboard press count.
+    unacknowledged: Option<(reis::ei::Callback, Instant, usize, u64)>,
     ticket: Arc<TextTicket>,
     action: Option<Arc<Action>>,
-    reply: Sender<anyhow::Result<()>>,
+    reply: Sender<anyhow::Result<u64>>,
 }
 
 impl TextJob {
     fn acknowledge(&mut self, callback: &reis::ei::Callback) {
-        if let Some((_, _, chars)) = self
+        if let Some((_, _, chars, presses)) = self
             .unacknowledged
-            .take_if(|(waiting_for, _, _)| waiting_for == callback)
+            .take_if(|(waiting_for, _, _, _)| waiting_for == callback)
         {
             self.done += chars;
+            self.presses = self.presses.saturating_add(presses);
             self.next_step_at = Instant::now() + self.settle;
             self.ticket.advance();
         }
@@ -1628,7 +1520,7 @@ impl TextJob {
         match &self.unacknowledged {
             None if done == 0 => error,
             None => anyhow::anyhow!("type_text stopped after {done} of {total} characters: {error:#}"),
-            Some((_, _, chars)) => anyhow::anyhow!(
+            Some((_, _, chars, _)) => anyhow::anyhow!(
                 "type_text stopped after {done} of {total} characters, and the next {chars} may have gone out: {error:#}"
             ),
         }
@@ -2207,6 +2099,16 @@ mod tests {
     }
 
     #[test]
+    fn frame_clock_is_strictly_increasing_per_connection() {
+        let worker = EisState::default();
+        let now = worker.event_time_us();
+        worker.last_frame.set(now + 1_000_000);
+        assert_eq!(worker.event_time_us(), now + 1_000_001);
+        assert_eq!(worker.event_time_us(), now + 1_000_002);
+        assert_eq!(EisState::default().last_frame.get(), 0);
+    }
+
+    #[test]
     fn drag_duration_is_distributed_across_motion_frames() {
         let delay = drag_step_delay(500, 30);
         assert_eq!(delay, std::time::Duration::from_micros(16_666));
@@ -2281,7 +2183,16 @@ mod tests {
 
     #[test]
     fn drag_across_regions_of_one_device_holds_button_over_unchanged_endpoints() {
-        let (result, events) = record(|| drag(0.0, 0.0, 6237.0, 1014.0, 4, 0, Button::Left));
+        let (result, events) = record(|| {
+            Input::Drag {
+                from: (0.0, 0.0),
+                to: (6237.0, 1014.0),
+                steps: 4,
+                duration_ms: 0,
+                button: Button::Left,
+            }
+            .send(Request::default())
+        });
         result.unwrap();
         assert_eq!(events.first(), Some(&motion("wide", 0.0, 0.0)));
         assert_eq!(events[1], Emitted::Button(LEFT, true));
@@ -2292,7 +2203,16 @@ mod tests {
 
     #[test]
     fn drag_endpoint_outside_selected_device_fails_before_any_event() {
-        let (result, events) = record(|| drag(100.0, 100.0, 11_000.0, 100.0, 4, 0, Button::Left));
+        let (result, events) = record(|| {
+            Input::Drag {
+                from: (100.0, 100.0),
+                to: (11_000.0, 100.0),
+                steps: 4,
+                duration_ms: 0,
+                button: Button::Left,
+            }
+            .send(Request::default())
+        });
         assert_eq!(
             result.unwrap_err().to_string(),
             "libei: (11000, 100) lies outside every announced pointer region"
@@ -2306,7 +2226,14 @@ mod tests {
             (
                 click(8000.0, 100.0, Button::Left),
                 move_absolute(8000.0, 100.0),
-                drag(8000.0, 100.0, 100.0, 100.0, 4, 0, Button::Left),
+                Input::Drag {
+                    from: (8000.0, 100.0),
+                    to: (100.0, 100.0),
+                    steps: 4,
+                    duration_ms: 0,
+                    button: Button::Left,
+                }
+                .send(Request::default()),
             )
         });
         for r in [result.0, result.1, result.2] {
@@ -2494,6 +2421,24 @@ mod typing_route_tests {
     }
 
     #[test]
+    fn text_bound_to_a_window_goes_as_keys_never_through_ei_text() {
+        let bound = DesktopFacts {
+            window_bound: true,
+            ..DesktopFacts::default()
+        };
+        let send_bound = |text: &str| send_text(tx()?, text, bound, WAIT);
+        let (results, events) = record(|| (send_bound("ab"), send_bound("añ")));
+        results.0.unwrap();
+        assert_eq!(
+            results.1.unwrap_err().to_string(),
+            "foreground_unavailable: the active keyboard layout has no key for \"ñ\". Use \
+             set_value on the element, or clipboard_write and then hotkey ctrl+v; nothing was typed"
+        );
+        const B: u32 = 48;
+        assert_eq!(events, [tap(A), tap(B)].concat());
+    }
+
+    #[test]
     fn line_breaks_go_as_keys_when_the_layout_can_type_it_all() {
         let (result, events) = typed("a\r\nb\n", false);
         result.unwrap();
@@ -2563,7 +2508,9 @@ mod typing_route_tests {
     fn with_only_ei_text_a_line_goes_out_and_x11_or_line_breaks_are_refused() {
         let (results, events) = record(|| {
             control(Control::KeyboardDevice { resumed: false });
-            wait_until_ready("ei_text").unwrap();
+            Input::WaitReady("ei_text")
+                .send(Request::default())
+                .unwrap();
             let results = (send("ab", false), send("ab", true), send("a\nb", false));
             control(Control::KeyboardDevice { resumed: true });
             wait_keyboard_ready().unwrap();
@@ -2617,15 +2564,45 @@ mod typing_route_tests {
     }
 
     #[test]
+    fn an_abandoned_request_cannot_deliver_queued_clicks_or_keys() {
+        let action = Action::new(Duration::from_secs(10));
+        action.abandon();
+        let (results, events) = record(|| {
+            let req = Request::new(&action);
+            [
+                Input::Click {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Button::Left,
+                }
+                .send(req),
+                Input::Keys(vec![KeyTransition::Press(28), KeyTransition::Release(28)]).send(req),
+            ]
+        });
+        for result in results {
+            assert_eq!(
+                crate::input::foreground::error_code(&result.unwrap_err()),
+                Some(crate::input::foreground::CODE_TIMEOUT)
+            );
+        }
+        assert!(events.is_empty());
+    }
+
+    #[test]
     fn a_text_stops_when_its_tool_call_is_over() {
         let (result, events) = record(|| {
             let action = Action::new(Duration::from_secs(60));
-            let _bound = crate::input::action::bind(action.clone());
             let typing = thread::spawn({
                 let action = action.clone();
                 move || {
-                    let _bound = crate::input::action::bind(action);
-                    send("🙂\n🙂\n🙂\n🙂\n🙂\n🙂", false)
+                    send_text_counted(
+                        Request::new(&action),
+                        tx()?,
+                        "🙂\n🙂\n🙂\n🙂\n🙂\n🙂",
+                        facts(false),
+                        WAIT,
+                    )
+                    .map(drop)
                 }
             });
             thread::sleep(PART_SETTLE);
@@ -2702,6 +2679,7 @@ mod typing_route_tests {
                     desktop: facts(true),
                     ticket,
                     action: None,
+                    probe_presses: 0,
                     reply,
                 })
                 .unwrap();
@@ -2755,10 +2733,10 @@ mod typing_route_tests {
                     ticket.advance();
                     thread::sleep(STEP / 2);
                 }
-                reply.send(Ok(())).unwrap();
+                reply.send(Ok(3)).unwrap();
             }
         });
-        wait_for_text(&rx, &ticket, STEP * 2).unwrap();
+        assert_eq!(wait_for_text(&rx, &ticket, STEP * 2).unwrap(), 3);
         worker.join().unwrap();
 
         // Stuck after starting: the caller stops it, and says it may be partial.
@@ -2801,6 +2779,7 @@ mod typing_route_tests {
             x11_app_may_have_focus: true,
             active_layout: Some(DE),
             lock_keys: Some(LockKeys::default()),
+            window_bound: false,
         };
 
         // The first text taps Shift, once, to see if the compositor reports it.
@@ -2832,6 +2811,28 @@ mod typing_route_tests {
     }
 
     #[test]
+    fn first_text_count_includes_one_time_shift_probe_and_later_calls_do_not() {
+        const SHIFT: u32 = 42;
+        let local = LocalEis::start(None);
+        let de = DesktopFacts {
+            x11_app_may_have_focus: true,
+            active_layout: Some(DE),
+            lock_keys: Some(LockKeys::default()),
+            window_bound: true,
+        };
+
+        let first = send_text_counted(Request::default(), &local.tx, "y", de, WAIT).unwrap();
+        let first_events = std::mem::take(&mut *local.log.lock().unwrap());
+        assert_eq!(first_events, [tap(SHIFT), tap(Z)].concat());
+        assert_eq!(first, 2);
+
+        let second = send_text_counted(Request::default(), &local.tx, "y", de, WAIT).unwrap();
+        let second_events = std::mem::take(&mut *local.log.lock().unwrap());
+        assert_eq!(second_events, tap(Z));
+        assert_eq!(second, 1);
+    }
+
+    #[test]
     fn with_the_key_states_unknown_or_a_modifier_held_no_key_goes_out() {
         const SHIFT: u32 = 42;
         let local = LocalEis::start(None);
@@ -2839,6 +2840,7 @@ mod typing_route_tests {
             x11_app_may_have_focus: true,
             active_layout: Some(0),
             lock_keys: None,
+            window_bound: false,
         };
 
         // A held Shift would turn digits into symbols too, so nothing goes out.
@@ -2938,15 +2940,7 @@ mod key_plan_tests {
     };"#;
 
     fn keymap() -> xkb::Keymap {
-        xkb::Keymap::new_from_string(
-            &xkb::Context::new(
-                xkb::CONTEXT_NO_DEFAULT_INCLUDES | xkb::CONTEXT_NO_ENVIRONMENT_NAMES,
-            ),
-            KEYMAP.to_string(),
-            xkb::KEYMAP_FORMAT_TEXT_V1,
-            xkb::KEYMAP_COMPILE_NO_FLAGS,
-        )
-        .expect("test keymap compiles")
+        xkb::Keymap::compile(KEYMAP).expect("test keymap compiles")
     }
 
     fn plan(text: &str) -> anyhow::Result<Vec<TypedKey>> {
@@ -2962,6 +2956,14 @@ mod key_plan_tests {
 
     const LEFT_SHIFT: u32 = 42;
     const RIGHT_ALT: u32 = 100;
+
+    #[test]
+    fn text_step_counts_keyboard_presses_including_modifiers() {
+        let keys = vec![key(19, &[LEFT_SHIFT]), key(4, &[]), key(12, &[])];
+        assert_eq!(TextStep::Keys(keys).presses(), 4);
+        assert_eq!(TextStep::Return.presses(), 1);
+        assert_eq!(TextStep::Utf8("abc".into()).presses(), 0);
+    }
 
     #[test]
     fn levels_are_read_from_the_keymap_not_guessed() {

@@ -53,15 +53,13 @@ with `set_config`:
 | `cursor.motion.effects.ripple` | A ring that expands from each click point. |
 | `cursor.motion.effects.squish` | The pointer shrinks briefly on each click and springs back. |
 
-The motion effects can also be set per session with `set_agent_cursor_motion`
+The motion effects can also be set per session with `set_agent_cursor.motion`
 (see below). Reduced-motion mode removes the float, rotation, and every
 motion effect (the halo stays).
 
 The cursor never draws action marks. Whatever the agent does (click, type,
 press keys, scroll, drag, open a menu), it stays the plain arrow, and custom
-themes paint only their `idle` animation. The old `cursor.marks` setting is
-retired: it is still accepted so existing configs and callers keep working,
-but it does nothing.
+themes paint only their `idle` animation.
 
 The badge below the pointer follows the `cursor.badges` setting, which applies
 to every cursor at once:
@@ -97,7 +95,7 @@ milliseconds when it ends. They do not reveal a session name that has already
 faded. An unlabeled session gets a compact marker-and-chips badge.
 
 A session can hide its name without renaming itself or hiding the cursor:
-`set_agent_cursor_badge` with `show_session_label: false`, or
+`set_agent_cursor` with `badge: {"show_session_label":false}`, or
 `start_session` with `cursor_badge: {"show_session_label": false}` to hide it
 before the cursor first shows. The name then never appears, on reveal, on hover
 or next to other cursors, in any badge mode; the delivery and target chips
@@ -128,30 +126,30 @@ Authorization is enforced separately.
 
 ## Use the default theme
 
-Declare a session, then pass that session to cursor controls:
+Run these commands against a daemon with the overlay enabled. Live controls
+return `facility_unavailable` when the host has no renderer or the session
+suppresses the overlay for human input.
 
 ```bash
 cua-driver start_session '{"session":"demo"}'
-cua-driver set_agent_cursor_enabled \
-  '{"session":"demo","enabled":true}'
-cua-driver set_agent_cursor_theme \
-  '{"session":"demo","theme_id":"cua.default","reduced_motion":"auto"}'
+cua-driver set_agent_cursor \
+  '{"session":"demo","enabled":true,"theme":{"theme_id":"cua.default","reduced_motion":"auto"}}'
 cua-driver get_agent_cursor_state '{"session":"demo"}'
 ```
 
-`get_agent_cursor_state` always includes `position`. It is `null` until the
+A successful `get_agent_cursor_state` response includes `position`. It is `null` until the
 session cursor first moves, then `{"x": ..., "y": ...}`: the screen point the
 cursor tip was last placed on.
 
 Keyboard actions place a named session's cursor before the input.
-`press_key`, `hotkey`, and `type_text` put it on the targeted element, else
+`press_key` and `type_text` put it on the targeted element, else
 at its last position, else at the target window's centre, so a session whose
 first action is a keyboard action shows its cursor on that window. A
 desktop-scope call (no `pid` or `window_id`) uses the frontmost window, and
 the hardware pointer's position when no window geometry is available. Anonymous
 calls keep their existing cursor behavior.
 
-`set_agent_cursor_motion` changes how the cursor moves and when it hides. It
+`set_agent_cursor.motion` changes how the cursor moves and when it hides. It
 does not change artwork. `style` picks the trajectory: `signature_arc` (the
 default), `spring_settle`, `magnetic`, `comet_swoop`, `adaptive`, or `classic`
 (the previous Dubins glide). `timing` is `native` (the style's own), `fitts`
@@ -169,24 +167,20 @@ The default theme fill is derived from the declared `session` id. There is no
 separate fill-color tool argument. Installed custom themes keep the colors
 compiled into their own artwork.
 
-The same five typed operations are available on `CuaDriver` and
-`CuaDriverSession` in the Python and TypeScript SDKs:
-
-- `set_agent_cursor_enabled`
-- `set_agent_cursor_motion`
-- `set_agent_cursor_theme`
-- `set_agent_cursor_badge`
-- `get_agent_cursor_state`
+Both `CuaDriver` and `CuaDriverSession` expose two typed operations in Python
+and TypeScript. Use `set_agent_cursor` to change one or more of `enabled`,
+`motion`, `theme`, and `badge`. Omitted settings stay unchanged.
+Use `get_agent_cursor_state` to inspect the cursor.
 
 `StartSessionInput.cursor_theme` may select an installed theme when the session
 is created. `reduced_motion` is `auto`, `on`, or `off`. `auto` follows the host
 accessibility preference where the platform exposes one.
 
 `StartSessionInput.cursor_motion` sets the session's motion (the fields of
-`set_agent_cursor_motion` without `session`) before the cursor is first shown,
+`set_agent_cursor.motion`) before the cursor is first shown,
 and `start_session` echoes it. A saved default comes from
 `cua-driver config set cursor.motion.style|timing|effects.<name>`. Precedence:
-`set_agent_cursor_motion`, then `start_session.cursor_motion`, then the saved
+`set_agent_cursor.motion`, then `start_session.cursor_motion`, then the saved
 default, then the built-in `signature_arc`. Reduced motion wins over all of
 them.
 
@@ -304,8 +298,8 @@ cua-driver cursor-theme list
 Then select it by ID:
 
 ```bash
-cua-driver set_agent_cursor_theme \
-  '{"session":"demo","theme_id":"com.example.cursor.studio"}'
+cua-driver set_agent_cursor \
+  '{"session":"demo","theme":{"theme_id":"com.example.cursor.studio"}}'
 ```
 
 Remove it with:

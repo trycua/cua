@@ -1,42 +1,114 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use cua_driver_contract::ClickButton;
-use cua_driver_core::{
-    action_record::ActionTransport,
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-    tool_args::parse_legacy_click_input,
-};
-use serde_json::{json, Value};
-use std::sync::Arc;
+use crate::foreground_error::foreground_input_error;
+use cua_driver_core::desktop_state::spawn_blocking;
+use cua_driver_core::{action_record::ActionTransport, protocol::ToolResult};
+use serde_json::json;
 
+use windows::Win32::UI::Accessibility::{
+    UIA_ButtonControlTypeId, UIA_PaneControlTypeId, UIA_CONTROLTYPE_ID,
+};
+
+use crate::uia::snapshot::RetainedElement;
+
+#[cfg(test)]
+use super::impl_::ToolState;
 use super::impl_::{
-    bitmap_to_screen, element_target_rect, is_windowless_desktop_action, minimized_element_refusal,
-    overlay_glide_to, overlay_glide_to_target, pin_overlay_above, resolve_cursor_key,
-    resolve_onscreen_point_with_scroll, restore_foreground_polling_best_effort, screenshot_scale,
-    winui3_background_gesture, ToolState,
+    app_unresponsive_refusal, bitmap_to_screen, element_target_rect, minimized_element_refusal,
+    overlay_glide_to, pin_overlay_above, prepare_pixel_click, resolve_cursor_key,
+    resolve_onscreen_point_with_scroll, screenshot_scale, winui3_background_gesture,
 };
 
-fn tool_result_text(result: ToolResult) -> String {
+fn structured_code(result: &ToolResult) -> Option<String> {
     result
-        .content
-        .into_iter()
-        .find_map(|content| match content {
-            cua_driver_core::protocol::Content::Text { text, .. } => Some(text),
-            _ => None,
-        })
-        .unwrap_or_else(|| "element action was refused".to_owned())
+        .structured_content
+        .as_ref()
+        .and_then(|structured| structured["code"].as_str())
+        .map(str::to_owned)
+}
+
+fn unknown_effect_after_failed_calls(
+    failed_calls: &[ActionTransport],
+    cause_code: Option<&str>,
+    message: impl FnOnce(&str) -> String,
+) -> ToolResult {
+    let failed: Vec<String> = failed_calls
+        .iter()
+        .map(|call| format!("{call:?}"))
+        .collect();
+    let mut structured = json!({
+        "code": "background_unavailable",
+        "reason": "earlier_call_failed",
+        "effect": "unverifiable",
+        "verified": false,
+        "path": "ax",
+        "failed_calls": failed,
+    });
+    if let Some(cause) = cause_code {
+        structured["cause_code"] = json!(cause);
+    }
+    ToolResult::error(message(&failed.join(", "))).with_structured(structured)
+}
+
+fn background_click_refusal(
+    refusal: ToolResult,
+    failed_calls: &[ActionTransport],
+    idx: usize,
+) -> Box<ToolResult> {
+    if failed_calls.is_empty() {
+        return Box::new(refusal);
+    }
+    let cause = structured_code(&refusal);
+    let shown = cause.as_deref().unwrap_or("refusal");
+    Box::new(unknown_effect_after_failed_calls(
+        failed_calls,
+        cause.as_deref(),
+        |failed| {
+            format!(
+                "Element [{idx}] was refused ({shown}) after an earlier pattern call failed \
+                 ({failed}). No fallback input was sent. The click effect is unknown; read the \
+                 window and check the target before another action."
+            )
+        },
+    ))
+}
+
+fn background_send_failure(
+    reply: ToolResult,
+    failed_calls: &[ActionTransport],
+    idx: usize,
+) -> ToolResult {
+    if failed_calls.is_empty() {
+        return reply;
+    }
+    let cause = structured_code(&reply);
+    let shown = cause.as_deref().unwrap_or("send error");
+    unknown_effect_after_failed_calls(failed_calls, cause.as_deref(), |failed| {
+        format!(
+            "Element [{idx}]'s fallback click did not complete ({shown}) after an earlier \
+             pattern call failed ({failed}). The click effect is unknown; read the window and \
+             check the target before another action."
+        )
+    })
 }
 
 fn capture_admission_refusal(error: anyhow::Error) -> ToolResult {
     let code = cua_driver_core::capture_runtime::admission_error_code(&error);
-    ToolResult::error(format!("Capture-bound click refused: {error}")).with_structured(json!({
+    let hint = cua_driver_core::capture_runtime::admission_session_hint(&error);
+    let mut structured = json!({
         "code": code,
         "effect": "refused",
         "detail": error.to_string(),
-    }))
+    });
+    let message = match hint {
+        Some(hint) => {
+            structured["hint"] = json!(hint);
+            format!("Capture-bound click refused: {error}. {hint}")
+        }
+        None => format!("Capture-bound click refused: {error}"),
+    };
+    ToolResult::error(message).with_structured(structured)
 }
 
 // ── click ─────────────────────────────────────────────────────────────────────
@@ -93,7 +165,279 @@ fn finish_pixel_uia_attempt(
     ))
 }
 
+/// How one UIA pattern action on a clicked element ended.
+enum ElementPatternAction {
+    /// The element does not offer the pattern.
+    Unsupported,
+    Done,
+    Failed(String),
+    /// The call started and the app's handler has not returned yet.
+    HandlerRunning,
+    /// The provider did not answer in time; nothing was sent.
+    NoResponse,
+}
+
+/// Run one pattern action on `element` under the pattern-action deadline.
+fn element_pattern_action<P: windows::core::Interface + 'static>(
+    element: RetainedElement,
+    hwnd: u64,
+    pattern_id: windows::Win32::UI::Accessibility::UIA_PATTERN_ID,
+    act: fn(&P) -> windows::core::Result<()>,
+) -> ElementPatternAction {
+    use crate::uia::windows_enum::{
+        run_pattern_action_with_deadline, PatternActionWait, PATTERN_ACTION_TIMEOUT,
+    };
+    use windows::core::Interface;
+    use windows::Win32::UI::Accessibility::IUIAutomationElement;
+    let wait = run_pattern_action_with_deadline(
+        "element pattern action",
+        PATTERN_ACTION_TIMEOUT,
+        move |start| {
+            // `element` holds the reference; this view must not release it.
+            let view = std::mem::ManuallyDrop::new(unsafe {
+                IUIAutomationElement::from_raw(element.as_ptr() as *mut _)
+            });
+            let Some(pattern) = unsafe { view.GetCurrentPattern(pattern_id) }
+                .ok()
+                .and_then(|pattern| pattern.cast::<P>().ok())
+            else {
+                return ElementPatternAction::Unsupported;
+            };
+            if !start.begin() {
+                return ElementPatternAction::NoResponse;
+            }
+            match crate::uia::fg_bypass::run_with_uwp_bypass(hwnd as isize, || act(&pattern)) {
+                Ok(()) => ElementPatternAction::Done,
+                Err(error) => ElementPatternAction::Failed(error.to_string()),
+            }
+        },
+    );
+    match wait {
+        PatternActionWait::Finished(outcome) => outcome,
+        PatternActionWait::Started => ElementPatternAction::HandlerRunning,
+        PatternActionWait::NotStarted => ElementPatternAction::NoResponse,
+    }
+}
+
+/// Read the control type and, for a dialog button, its current native
+/// handle. Both reads share the pattern-action deadline.
+fn click_control_info(
+    element: RetainedElement,
+    dialog: bool,
+) -> Option<(UIA_CONTROLTYPE_ID, Option<u64>)> {
+    use crate::uia::windows_enum::{
+        run_pattern_action_with_deadline, PatternActionWait, PATTERN_ACTION_TIMEOUT,
+    };
+    use windows::core::Interface;
+    use windows::Win32::UI::Accessibility::IUIAutomationElement;
+    let wait = run_pattern_action_with_deadline(
+        "element control type",
+        PATTERN_ACTION_TIMEOUT,
+        move |_| {
+            // `element` holds the reference; this view must not release it.
+            let view = std::mem::ManuallyDrop::new(unsafe {
+                IUIAutomationElement::from_raw(element.as_ptr() as *mut _)
+            });
+            let kind = unsafe { view.CurrentControlType() }.unwrap_or_default();
+            // The cached native handle alone cannot authorize a focus change.
+            // Re-read it under the same provider deadline for dialog buttons.
+            let button = if dialog
+                && (kind == UIA_ButtonControlTypeId
+                    || kind == UIA_PaneControlTypeId
+                    || kind == UIA_CONTROLTYPE_ID(0))
+            {
+                element.native_window_handle()
+            } else {
+                None
+            };
+            (kind, button)
+        },
+    );
+    match wait {
+        PatternActionWait::Finished(control_type) => Some(control_type),
+        PatternActionWait::Started | PatternActionWait::NotStarted => None,
+    }
+}
+
+/// A modal shown without activation may leave the input queue empty or
+/// pointing at its disabled owner. The first Invoke can then only set focus.
+/// Ask the dialog to select the exact pushbutton on its own queue first.
+/// Do not request foreground activation, attach input queues, or retry Invoke.
+fn prepare_dialog_button(
+    element: &RetainedElement,
+    hwnd: u64,
+    pid: u32,
+    target: u64,
+) -> anyhow::Result<()> {
+    use crate::input::{delivery::read_class_name, keyboard::gui_thread_active_and_focus};
+    use crate::win32::{window_owner, window_owner_pid};
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowLongW, GetWindowThreadProcessId, IsWindowVisible,
+        PostMessageW, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, BS_TYPEMASK, GWL_STYLE, WM_NEXTDLGCTL,
+    };
+
+    let Some(owner) = window_owner(hwnd) else {
+        return Ok(());
+    };
+    if element.read_while_minimized
+        || element.in_web_content
+        || element.cached_native_window_handle() != Some(target)
+    {
+        return Ok(());
+    }
+    let dialog = HWND(hwnd as *mut _);
+    let button = HWND(target as *mut _);
+    let parent = HWND(owner as *mut _);
+    let thread = |h| unsafe { GetWindowThreadProcessId(h, None) };
+    let tid = thread(dialog);
+    let foreground = unsafe { GetForegroundWindow() };
+    let eligible = || {
+        tid != 0
+            && !foreground.0.is_null()
+            && thread(foreground) != tid
+            && unsafe { GetForegroundWindow() } == foreground
+            && thread(dialog) == tid
+            && thread(button) == tid
+            && thread(parent) == tid
+            && window_owner_pid(hwnd) == Some(pid)
+            && window_owner(hwnd) == Some(owner)
+            && !unsafe { IsWindowEnabled(parent) }.as_bool()
+            && unsafe { IsWindowEnabled(dialog) }.as_bool()
+            && unsafe { IsWindowEnabled(button) }.as_bool()
+            && unsafe { IsWindowVisible(button) }.as_bool()
+            && super::press_key::native_parent(target) == hwnd
+            && read_class_name(hwnd) == "#32770"
+            && read_class_name(target).eq_ignore_ascii_case("Button")
+            && matches!(
+                unsafe { GetWindowLongW(button, GWL_STYLE) } & BS_TYPEMASK,
+                BS_PUSHBUTTON | BS_DEFPUSHBUTTON
+            )
+            && crate::input::mouse::hits_control(hwnd, target, element.center.0, element.center.1)
+    };
+    if !eligible()
+        || !needs_dialog_focus(
+            owner,
+            gui_thread_active_and_focus(dialog)
+                .map(|(active, focus)| (active.0 as u64, focus.0 as u64)),
+        )
+    {
+        return Ok(());
+    }
+    // With lParam = TRUE the message names an exact control, never a
+    // relative tab stop. Wait for queue state before issuing any click.
+    unsafe {
+        PostMessageW(
+            Some(dialog),
+            WM_NEXTDLGCTL,
+            WPARAM(target as usize),
+            LPARAM(1),
+        )?
+    };
+    let end = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < end {
+        if !eligible() {
+            break;
+        }
+        if gui_thread_active_and_focus(dialog) == Some((dialog, button)) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    anyhow::bail!("the dialog did not select the requested button")
+}
+
+fn needs_dialog_focus(owner: u64, state: Option<(u64, u64)>) -> bool {
+    matches!(state, Some((0, 0))) || state.is_some_and(|(active, _)| active == owner)
+}
+
+fn dialog_button_unavailable(reason: &str) -> ToolResult {
+    cua_driver_core::delivery::background_unavailable_result(
+        format!("Could not prepare the background dialog button: {reason}. No click was sent."),
+        "background_unavailable",
+        reason,
+        json!({"event_kind": "mouse_click", "path": "ax"}),
+    )
+}
+
+/// Click an element through the first UIA pattern that succeeds, in
+/// `element_click_pattern_order` for its control type.
+///
+/// Each call is wrapped in the UWP foreground-steal bypass. PR #1699's WinUI3
+/// control parity tests surfaced these pattern-dispatch gaps: PostMessage does
+/// not reach WinUI3 CheckBox / RadioButton / ComboBox handlers (CoreInput
+/// dispatcher).
+///
+/// Each call runs on its own thread with a deadline. Invoke runs the app's
+/// handler before it returns, so a button that opens a modal dialog would
+/// otherwise hold the click until the dialog closed. Each worker holds its own
+/// retained reference, so the element outlives a call still running when the
+/// click returns. `None` means no pattern performed the click.
+fn click_element_patterns(
+    element: &RetainedElement,
+    hwnd: u64,
+    idx: usize,
+    (cx, cy): (i32, i32),
+    dialog_pid: Option<u32>,
+    failed_calls: &mut Vec<ActionTransport>,
+) -> anyhow::Result<Option<BackgroundElementClick>> {
+    let timeout_secs = crate::uia::windows_enum::PATTERN_ACTION_TIMEOUT.as_secs();
+    let Some((control_type, button)) = click_control_info(element.clone(), dialog_pid.is_some())
+    else {
+        return Ok(Some(BackgroundElementClick::Refused(Box::new(
+            app_unresponsive_refusal(format!(
+                "UIA provider for [{idx}] did not report its control type within \
+                 {timeout_secs}s; nothing was sent."
+            )),
+        ))));
+    };
+    if let Some((pid, target)) = dialog_pid.zip(button) {
+        if let Err(error) = prepare_dialog_button(element, hwnd, pid, target) {
+            return Ok(Some(BackgroundElementClick::DialogUnavailable(
+                error.to_string(),
+            )));
+        }
+    }
+    for pattern in element_click_pattern_order(control_type) {
+        let (name, transport, outcome) = pattern.run(element.clone(), hwnd);
+        let message = match outcome {
+            ElementPatternAction::Unsupported => continue,
+            ElementPatternAction::Failed(error) => {
+                tracing::debug!(target: "click", "UIA {name} on [{idx}]: {error}, trying the next pattern");
+                failed_calls.push(transport);
+                continue;
+            }
+            ElementPatternAction::NoResponse => {
+                let refusal = app_unresponsive_refusal(format!(
+                    "UIA provider for [{idx}] did not answer a {name} request within \
+                     {timeout_secs}s; nothing was sent."
+                ));
+                return Ok(Some(BackgroundElementClick::Refused(
+                    background_click_refusal(refusal, failed_calls, idx),
+                )));
+            }
+            ElementPatternAction::Done => {
+                format!("✅ Performed UIA {name} on [{idx}] (screen ({cx},{cy})).")
+            }
+            ElementPatternAction::HandlerRunning => format!(
+                "✅ Performed UIA {name} on [{idx}] (screen ({cx},{cy})). The app's handler \
+                 had not returned after {timeout_secs}s, which usually means it opened a \
+                 modal dialog; call get_window_state to see it."
+            ),
+        };
+        return Ok(Some(BackgroundElementClick::Semantic {
+            message,
+            transport,
+            failed_calls: std::mem::take(failed_calls),
+        }));
+    }
+    Ok(None)
+}
+
 enum BackgroundElementClick {
+    DialogUnavailable(String),
     Semantic {
         message: String,
         transport: ActionTransport,
@@ -109,6 +453,138 @@ enum BackgroundElementClick {
         y: i32,
         failed_calls: Vec<ActionTransport>,
     },
+    Refused(Box<ToolResult>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ElementClickPattern {
+    Invoke,
+    Toggle,
+    SelectionItem,
+    ExpandCollapse,
+    /// Only an explicit `action:"collapse"` runs this.
+    Collapse,
+}
+
+impl ElementClickPattern {
+    fn run(
+        self,
+        element: RetainedElement,
+        hwnd: u64,
+    ) -> (&'static str, ActionTransport, ElementPatternAction) {
+        use windows::Win32::UI::Accessibility::{
+            IUIAutomationExpandCollapsePattern as ExpandCollapse,
+            IUIAutomationInvokePattern as Invoke, IUIAutomationSelectionItemPattern as Selection,
+            IUIAutomationTogglePattern as Toggle, UIA_ExpandCollapsePatternId, UIA_InvokePatternId,
+            UIA_SelectionItemPatternId, UIA_TogglePatternId,
+        };
+        match self {
+            Self::Invoke => (
+                "Invoke",
+                ActionTransport::WindowsUiaInvoke,
+                element_pattern_action(element, hwnd, UIA_InvokePatternId, |p: &Invoke| unsafe {
+                    p.Invoke()
+                }),
+            ),
+            Self::Toggle => (
+                "Toggle",
+                ActionTransport::WindowsUiaToggle,
+                element_pattern_action(element, hwnd, UIA_TogglePatternId, |p: &Toggle| unsafe {
+                    p.Toggle()
+                }),
+            ),
+            Self::SelectionItem => (
+                "SelectionItem.Select",
+                ActionTransport::WindowsUiaSelection,
+                element_pattern_action(
+                    element,
+                    hwnd,
+                    UIA_SelectionItemPatternId,
+                    |p: &Selection| unsafe { p.Select() },
+                ),
+            ),
+            Self::ExpandCollapse => (
+                "ExpandCollapse.Expand",
+                ActionTransport::WindowsUiaExpandCollapse,
+                element_pattern_action(
+                    element,
+                    hwnd,
+                    UIA_ExpandCollapsePatternId,
+                    |p: &ExpandCollapse| unsafe { p.Expand() },
+                ),
+            ),
+            Self::Collapse => (
+                "ExpandCollapse.Collapse",
+                ActionTransport::WindowsUiaExpandCollapse,
+                element_pattern_action(
+                    element,
+                    hwnd,
+                    UIA_ExpandCollapsePatternId,
+                    |p: &ExpandCollapse| unsafe { p.Collapse() },
+                ),
+            ),
+        }
+    }
+}
+
+fn pattern_performed(name: &str, idx: usize, outcome: &ElementPatternAction) -> String {
+    let mut message = format!("✅ Performed UIA {name} on [{idx}].");
+    if matches!(outcome, ElementPatternAction::HandlerRunning) {
+        message.push_str(" The app had not returned yet; call get_window_state to see the result.");
+    }
+    message
+}
+
+/// The pattern and result `path` for an explicit `action` on a UIA element.
+/// Select replaces the whole selection, so a modified, repeated or non-left
+/// select stays a real click.
+fn explicit_action_pattern(
+    action: &str,
+    plain_click: bool,
+) -> Option<(ElementClickPattern, &'static str)> {
+    match action {
+        "select" if plain_click => Some((ElementClickPattern::SelectionItem, "uia_selection")),
+        "expand" => Some((ElementClickPattern::ExpandCollapse, "uia_expand_collapse")),
+        "collapse" => Some((ElementClickPattern::Collapse, "uia_expand_collapse")),
+        _ => None,
+    }
+}
+
+/// Whether `action` has no MSAA equivalent. A non-plain select is a real click.
+fn action_needs_uia(action: &str, plain_click: bool) -> bool {
+    action == "collapse" || (action == "select" && plain_click)
+}
+
+/// Whether an element click may run UIA patterns instead of real input.
+fn click_uses_patterns(action: &str, button: &str, count: usize, plain_click: bool) -> bool {
+    matches!(button, "left" | "middle") && count == 1 && (action != "select" || plain_click)
+}
+
+/// The order in which a single element click tries UIA patterns. A click on a
+/// list, tree or tab item selects it, so those try SelectionItem first. Their
+/// Invoke runs the item's default action, not a click: WinForms and the MSAA
+/// proxy give every list item an Invoke, and a WinForms ListBox item's Invoke
+/// only focuses it, so Invoke-first reported success with nothing selected. Everything
+/// else keeps Invoke first: buttons and links, then Toggle for checkboxes, then
+/// SelectionItem for radio buttons, then ExpandCollapse for combo boxes.
+fn element_click_pattern_order(
+    control_type: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID,
+) -> [ElementClickPattern; 4] {
+    use windows::Win32::UI::Accessibility::{
+        UIA_ListItemControlTypeId, UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId,
+    };
+    use ElementClickPattern::*;
+    if [
+        UIA_ListItemControlTypeId,
+        UIA_TreeItemControlTypeId,
+        UIA_TabItemControlTypeId,
+    ]
+    .contains(&control_type)
+    {
+        [SelectionItem, Invoke, Toggle, ExpandCollapse]
+    } else {
+        [Invoke, Toggle, SelectionItem, ExpandCollapse]
+    }
 }
 
 fn background_element_click_result(
@@ -148,138 +624,76 @@ fn background_element_click_result(
         .with_action_record(record)
 }
 
-pub struct ClickTool {
-    pub(crate) state: Arc<ToolState>,
+impl super::backend::Native {
+    /// Button presses and overlay-only hovers share the capture bitmap frame.
+    pub(super) fn window_point(
+        &self,
+        call: &cua_driver_core::call::Call,
+        pid: u32,
+        hwnd: u64,
+        (x, y): (f64, f64),
+        capture_point: Option<(f64, f64)>,
+    ) -> Result<(i32, i32), ToolResult> {
+        let (px, py) = if let Some((mapped_x, mapped_y)) = capture_point {
+            crate::capture_admission::round_action_point(mapped_x, mapped_y)
+                .map_err(capture_admission_refusal)?
+        } else {
+            let ratio = screenshot_scale(&self.state, call, pid, Some(hwnd))?;
+            ((x * ratio) as i32, (y * ratio) as i32)
+        };
+        Ok(bitmap_to_screen(hwnd, px, py))
+    }
 }
 
-static CLICK_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-#[async_trait]
-impl Tool for ClickTool {
-    fn def(&self) -> &ToolDef {
-        CLICK_DEF.get_or_init(|| ToolDef {
-            name: "click".into(),
-            // Description matches Swift `ClickTool.swift` semantics (left-click
-            // primitive with two addressing modes — element_token via UIA, or
-            // window-local pixel coords via PostMessage).  Windows-only schema
-            // extras (`button`; `action` limited to "expand"; no
-            // `debug_image_out`) apply here.
-            description: "Left-click against a target pid. **Prefer `element_token` over \
-                pixel coordinates** — element_token works on backgrounded / minimized / \
-                hidden / off-desktop windows, surfaces a stable handle that survives \
-                rebuilds, and tells you what you're clicking via the cached element's \
-                role + label. Reach for `x, y` only when the target is a canvas / video / \
-                WebGL / custom-drawn surface that doesn't appear in the UIA tree.\n\n\
-                Two addressing modes:\n\n\
-                - `element_token` (from the last `get_window_state` snapshot \
-                of that window) — performs the UIA Invoke pattern on the cached element via \
-                PostMessage. No cursor move, no focus steal. Requires a prior \
-                `get_window_state(pid, window_id)` in this turn; the token is stale once \
-                the next snapshot of the same window replaces it.\n\n\
-                - `x`, `y` (window-local screenshot pixels, top-left origin of the PNG \
-                returned by `get_window_state`). On `delivery_mode:\"background\"` (the \
-                default), cua-driver FIRST does a UIA hit-test at the resolved \
-                screen position: if the deepest invokable element under that point exposes \
-                `InvokePattern`, it's invoked through the accessibility channel — same \
-                background-safe path as the `element_token` mode, no foreground swap, no \
-                visible flash. **This makes pixel clicks on UWP / WinUI3 / Win11 packaged \
-                apps work flash-free out of the box** — agents should default to \
-                `delivery_mode:\"background\"` even on XAML hosts whose CoreInput dispatcher \
-                drops raw PostMessage. The PostMessage(WM_LBUTTONDOWN/UP) fallback only \
-                runs when the UIA hit-test misses (canvas / video / WebGL / custom-drawn \
-                surfaces with no UIA peer), and on those targets `delivery_mode:\"background\"` \
-                returns a structured `background_unavailable` error if PostMessage is \
-                known to drop too — at which point you switch to `delivery_mode:\"foreground\"`. \
-                **Always try the default `background` click first and let that error be \
-                your signal — do NOT pass `foreground` preemptively because the target \
-                'looks like' GTK/Chromium/etc. The driver decides when background is \
-                impossible; a guessed foreground click needlessly steals the user's focus.** \
-                `count: 2` posts two down/up pairs for a double-click. Pixel clicks need \
-                a visible on-screen window to anchor the coordinate conversion (errors \
-                with `pid X has no on-screen window` otherwise).\n\n\
-                Exactly one of `element_token` or (`x` AND `y`) must be provided. \
-                `pid` is required for window scope and omitted for desktop scope. After a `zoom` call, \
-                pass `from_zoom=true` to auto-translate zoom-image coords back to \
-                full-window space.\n\n\
-                Windows-only convenience: `button: \"left\"|\"right\"|\"middle\"` switches \
-                the mouse button (Swift exposes right-click as a separate `right_click` \
-                tool). `action: \"expand\"` on an `element_token` opens the element \
-                through UIA ExpandCollapsePattern (the dropdown half of an MSAA split \
-                button); other actions use the default invoke. `debug_image_out` isn't \
-                supported yet.".into(),
-            input_schema: json!({
-                "type":"object","properties":{
-                    "session": cua_driver_core::tool_schema::session_schema(),
-                    "pid":{"type":"integer","description":"Target process ID for window scope. Optional with element_token (the token carries the pid). Omit with scope=desktop for screen-absolute coordinates from get_desktop_state."},
-                    "window_id":{"type":"integer","description":"HWND of the target window. Omit when element_token is supplied (the token carries it)."},
-                    "element_token": cua_driver_core::tool_schema::element_token_schema(),
-                    "action":{"type":"string","description":"Accessibility action for an element_token target. \"expand\" opens the element through UIA ExpandCollapsePattern, or clicks the dropdown half of an MSAA split button. Omit for the default invoke."},
-                    "capture_id":{"type":"string","minLength":1,"description":"Optional ID from get_window_state or get_desktop_state. When present, x and y are admitted against that exact capture and the ID is consumed before native dispatch."},
-                    "x":{"type":"number","description":"X in window-local screenshot pixels — same space as the PNG get_window_state returns. Must be provided together with y."},
-                    "y":{"type":"number","description":"Y in window-local screenshot pixels. Must be provided together with x."},
-                    "button": cua_driver_core::tool_schema::button_schema(),
-                    "count":{"type":"integer","minimum":1,"maximum":3,"description":"Click count — 1 (single), 2 (double), 3 (triple). Default 1."},
-                    "modifier": cua_driver_core::tool_schema::modifier_schema(),
-                    "from_zoom":{"type":"boolean","description":"When true, x and y are pixel coordinates in the last `zoom` image for this pid. The driver maps them back to window coords."},
-                    "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Coordinate frame (default \"window\"). Pass \"desktop\" with x,y and no pid/window_id for a screen-absolute click in get_desktop_state coordinates."},
-                    "delivery_mode": crate::input::delivery::delivery_mode_schema()
-                },"additionalProperties":false
-            }),
-            read_only: false, destructive: true, idempotent: false, open_world: true,
-        })
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
+impl super::backend::Native {
+    pub(super) async fn deliver_click(
+        &self,
+        input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Click>,
+    ) -> ToolResult {
         use crate::input::delivery::{DeliveryMode, EventKind};
         use crate::uia::snapshot::SnapshotKind;
-        use cua_driver_core::tool_args::ArgsExt;
-        let cursor_key = resolve_cursor_key(&args);
-
-        // ── Window-less screen-absolute branch (desktop target) ───────────────
-        // When the caller gives x,y with NO pid/window_id, treat x,y as TRUE
-        // SCREEN pixels. The core registry has already enforced the session's
-        // effective capture scope; this local check validates the action form.
-        let has_pid = args.get("pid").map(|v| !v.is_null()).unwrap_or(false);
-        let has_window_id = args.get("window_id").map(|v| !v.is_null()).unwrap_or(false);
-        let has_xy = args.get("x").map(|v| v.is_number()).unwrap_or(false)
-            && args.get("y").map(|v| v.is_number()).unwrap_or(false);
-        if !has_pid && !has_window_id && has_xy {
-            if !is_windowless_desktop_action(&args) {
-                return ToolResult::error(
-                    "click: x,y given with no pid/window_id requires scope=\"desktop\"; \
-                     use get_desktop_state to pick coordinates, or pass a pid/window_id.",
-                )
-                .with_structured(json!({
-                    "code": "desktop_coordinate_scope_required",
-                    "suggestion": "pass scope=desktop",
-                }));
+        use cua_driver_core::os_backend::{Click, Input};
+        let Input {
+            call,
+            desktop,
+            pid,
+            window_id,
+            element: resolved,
+            point,
+            action:
+                Click {
+                    button,
+                    count,
+                    modifiers,
+                    action,
+                    recorded,
+                    ..
+                },
+        } = input;
+        // The recorder already photographed the point the call named. When
+        // scrolling moved it, show where the input lands instead.
+        let record_moved_aim = |hwnd: u64, x: i32, y: i32| {
+            if let Some(recorded) = &recorded {
+                recorded.capture(hwnd, i64::from(pid), || {
+                    crate::capture::screenshot_window_click_target(hwnd, x, y)
+                });
             }
-            let input = match parse_legacy_click_input(&args) {
-                Ok(input) => input,
-                Err(result) => return result,
-            };
-            let button = input
-                .button
-                .unwrap_or(ClickButton::Left)
-                .as_str()
-                .to_owned();
-            let count = input.count.unwrap_or(1) as usize;
-            if count == 0 {
-                return ToolResult::error("click.count must be at least 1.")
-                    .with_structured(json!({ "code": "invalid_arguments" }));
-            }
-            let modifiers: Vec<String> = args.str_array("modifier");
+        };
+        let delivery = call.delivery;
+        let cursor_key = resolve_cursor_key(&call);
+        if desktop {
+            let (x, y) = point.expect("desktop click requires a point");
             let capture_point = match self.state.capture_bridge.as_ref() {
                 Some(bridge) => match bridge.admit_click(
-                    &args,
+                    &call,
                     crate::capture_admission::WindowsCaptureTarget::PrimaryDesktop,
-                    input.x,
-                    input.y,
+                    x,
+                    y,
                 ) {
                     Ok(point) => point,
                     Err(error) => return capture_admission_refusal(error),
                 },
-                None if args.get("capture_id").is_some() => {
+                None if call.capture_id.is_some() => {
                     return capture_admission_refusal(anyhow::anyhow!(
                         "capture service is unavailable"
                     ))
@@ -293,7 +707,7 @@ impl Tool for ClickTool {
                         Err(error) => return capture_admission_refusal(error),
                     }
                 }
-                None => (input.x as i32, input.y as i32),
+                None => (x as i32, y as i32),
             };
 
             // Resolve the application window before moving the agent cursor.
@@ -318,7 +732,7 @@ impl Tool for ClickTool {
             let hwnd_u = root.0 as u64;
 
             // Animate the agent cursor to the screen point, then click.
-            overlay_glide_to(&cursor_key, sx as f64, sy as f64).await;
+            overlay_glide_to(&cursor_key, sx as f64, sy as f64, None);
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse {
@@ -328,9 +742,10 @@ impl Tool for ClickTool {
             );
 
             // Click the HWND that owned the pixel before the driver overlay
-            // moved there. The active SendInput path performs the foreground
-            // swap and UIPI checks needed for Chromium and retained-mode apps.
-            let send_result = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
+            // moved there. The desktop SendInput path keeps the UIPI check but
+            // does not activate or restack the window: Windows routes the point
+            // and owns any focus change, as it does for a physical click.
+            let send_result = spawn_blocking(move || -> anyhow::Result<u64> {
                 let mod_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::send_click_synthesized_desktop_mods(
                     hwnd_u, sx, sy, count, &button, &mod_refs,
@@ -356,47 +771,16 @@ impl Tool for ClickTool {
                     // SendInput dispatched but is not driver-verifiable (no read-back).
                     .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" }))
                 }
-                Ok(Err(e)) => ToolResult::error(e.to_string()),
+                Ok(Err(e)) => foreground_input_error(e, hwnd_u),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }
 
-        let pid = match args.require_u32("pid") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let resolved = match self.state.snapshots.resolve(pid as i32, &args) {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
-        let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(args.opt_u64("window_id"));
+        let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(window_id);
         if let Some(refusal) = super::impl_::refuse_if_disabled(pid, &admitted, "click").await {
             return refusal;
         }
-        let x = args.opt_f64("x");
-        let y = args.opt_f64("y");
-        // Surface 5: explicit rejection of unknown buttons so a typo doesn't fall
-        // through to the SendInput `_ => MOUSEEVENTF_LEFTDOWN/UP` default and
-        // silently emit a left-click. Empty / missing keeps back-compat.
-        let button_raw = args.str_or("button", "left").to_lowercase();
-        if !matches!(button_raw.as_str(), "" | "left" | "right" | "middle") {
-            return ToolResult::error(format!(
-                "click: unknown button \"{button_raw}\" — expected one of left, right, middle."
-            ));
-        }
-        let button = if button_raw.is_empty() {
-            "left".to_string()
-        } else {
-            button_raw
-        };
-        let count = args.u64_or("count", 1) as usize;
-        // macOS click `modifier` surface: held keys (cmd/shift/option/ctrl). Only
-        // the SendInput rung (delivery_mode:"foreground" pixel tap, and the
-        // window-less desktop-scope click above) can hold them; the background
-        // UIA-Invoke / PostMessage rungs have no keyboard state to carry them, so
-        // a modifier passed to a background click is necessarily ignored there.
-        let modifiers: Vec<String> = args.str_array("modifier");
-        let delivery = DeliveryMode::from_args(&args);
+        let (x, y) = point.unzip();
         if !modifiers.is_empty() && delivery != DeliveryMode::Foreground {
             return ToolResult::error(
                 "click modifiers require delivery_mode:\"foreground\" on Windows; UIA and \
@@ -412,21 +796,17 @@ impl Tool for ClickTool {
             }));
         }
         // Optional `action` arg picks among the actions exposed in the
-        // accessibility tree. Today this only changes behavior for MSAA
-        // BUTTONDROPDOWN: `"expand"` clicks the right-edge (dropdown arrow
-        // half) instead of the center (press half). Defaults to first
-        // action in the element's `actions=[...]` list, which preserves
-        // existing semantics for UIA elements.
-        let action_req = args
-            .get("action")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        // accessibility tree. `explicit_action_pattern` maps it for UIA
+        // elements. On an MSAA BUTTONDROPDOWN, `"expand"` clicks the
+        // right-edge (dropdown arrow half) instead of the center (press half).
+
+        let plain_click = modifiers.is_empty() && count == 1 && button == "left";
 
         // Resolve HWND: explicit, or auto from pid.
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
-                let windows = tokio::task::spawn_blocking({
+                let windows = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -445,15 +825,10 @@ impl Tool for ClickTool {
                 }
             }
         };
-        let capture_point = if args.get("capture_id").is_some() {
-            if elem_idx.is_some()
-                || x.is_none()
-                || y.is_none()
-                || hwnd_opt.is_none()
-                || args.get("from_zoom").and_then(Value::as_bool) == Some(true)
-            {
+        let capture_point = if call.capture_id.is_some() {
+            if elem_idx.is_some() || x.is_none() || y.is_none() || hwnd_opt.is_none() {
                 return capture_admission_refusal(anyhow::anyhow!(
-                    "capture_id requires x, y, and an exact window_id; element and zoom coordinates are not capture-bound"
+                    "capture_id requires x, y, and an exact window_id; element actions are not capture-bound"
                 ));
             }
             let Some(bridge) = &self.state.capture_bridge else {
@@ -462,7 +837,7 @@ impl Tool for ClickTool {
                 ));
             };
             match bridge.admit_click(
-                &args,
+                &call,
                 crate::capture_admission::WindowsCaptureTarget::Window {
                     pid,
                     window_id: hwnd,
@@ -480,12 +855,13 @@ impl Tool for ClickTool {
 
         // Arm this only after capture admission so stale or mismatched IDs have
         // no native side effect before the click is refused.
-        let _noact = match (delivery != DeliveryMode::Foreground, hwnd_opt) {
-            (true, Some(h)) => Some(crate::input::NoActivateGuard::arm(
-                windows::Win32::Foundation::HWND(h as *mut _),
-            )),
-            _ => None,
-        };
+        let _noact =
+            match super::impl_::background_guard(hwnd_opt, delivery != DeliveryMode::Foreground)
+                .await
+            {
+                Ok(guard) => guard,
+                Err(refusal) => return refusal,
+            };
 
         if let Some(idx) = elem_idx {
             // ── MSAA dispatch (SAL/VCL targets) ────────────────────────────
@@ -503,11 +879,16 @@ impl Tool for ClickTool {
                 .as_ref()
                 .map(|element| (element.kind, element.msaa_role))
             {
+                if action_needs_uia(&action, plain_click) {
+                    return ToolResult::error(format!(
+                        "action:{action:?} requires a UIA element, but element [{idx}] is MSAA."
+                    ));
+                }
                 const ROLE_BUTTONDROPDOWN: i32 = 0x38;
                 const ROLE_BUTTONMENU: i32 = 0x39;
                 const ROLE_BUTTONDROPDOWNGRID: i32 = 0x3A;
                 const ROLE_SPLITBUTTON: i32 = 0x3E;
-                let want_expand = action_req.as_deref() == Some("expand");
+                let want_expand = action == "expand";
                 let is_dropdown_role = matches!(
                     role,
                     Some(
@@ -562,13 +943,17 @@ impl Tool for ClickTool {
                     }
                 }
                 pin_overlay_above(&cursor_key, hwnd);
-                overlay_glide_to_target(
+                overlay_glide_to(
                     &cursor_key,
                     tx as f64,
                     ty as f64,
                     element_target_rect(admitted.as_ref(), (0, 0)),
-                )
-                .await;
+                );
+                if let Some(refusal) =
+                    super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "click")
+                {
+                    return refusal;
+                }
                 crate::overlay::send_command(
                     cursor_key.clone(),
                     cursor_overlay::OverlayCommand::ClickPulse {
@@ -577,12 +962,9 @@ impl Tool for ClickTool {
                     },
                 );
                 let btn_fg = button.clone();
-                let prev_fg_addr = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-                };
                 let mods_owned = modifiers.clone();
                 let activate = delivery == DeliveryMode::Foreground;
-                let send_result = tokio::task::spawn_blocking({
+                let send_result = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -599,7 +981,6 @@ impl Tool for ClickTool {
                     }
                 })
                 .await;
-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 let half = if want_expand { "dropdown" } else { "press" };
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
@@ -608,7 +989,7 @@ impl Tool for ClickTool {
                     .with_structured(
                         json!({ "path": "msaa", "verified": false, "effect": "unverifiable" }),
                     ),
-                    Ok(Err(e)) => ToolResult::error(e.to_string()),
+                    Ok(Err(e)) => foreground_input_error(e, hwnd),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -630,13 +1011,17 @@ impl Tool for ClickTool {
             // from an off-screen button.
             // Step 2: pin overlay to target window, then animate to screen coords.
             pin_overlay_above(&cursor_key, hwnd);
-            overlay_glide_to_target(
+            overlay_glide_to(
                 &cursor_key,
                 cx as f64,
                 cy as f64,
                 element_target_rect(admitted.as_ref(), (0, 0)),
-            )
-            .await;
+            );
+            if let Some(refusal) =
+                super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "click")
+            {
+                return refusal;
+            }
             // Step 3: click pulse + actual click.
             crate::overlay::send_command(
                 cursor_key.clone(),
@@ -648,58 +1033,61 @@ impl Tool for ClickTool {
             let btn = button.clone();
 
             // An explicit accessibility action is a semantic request, not a
-            // pixel gesture hint. Route expand through ExpandCollapsePattern
+            // pixel gesture hint. Route it through the element's UIA pattern
             // even when foreground delivery was allowed; this reliably opens
             // WPF/WinUI menus and tree nodes whose visual click target is
             // transient or scroll-adjusted.
-            if action_req.as_deref() == Some("expand") {
-                let expand = tokio::task::spawn_blocking({
-                    let admitted = admitted.clone();
-                    move || -> anyhow::Result<()> {
-                        let _admission = &admitted;
-                        use windows::core::Interface;
-                        use windows::Win32::UI::Accessibility::{
-                            IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-                            UIA_ExpandCollapsePatternId,
-                        };
-
-                        let retained = admitted.as_ref().ok_or_else(|| {
-                            anyhow::anyhow!("element [{idx}] is not in the UIA cache")
-                        })?;
-                        if !retained.is_uia() {
-                            anyhow::bail!("element [{idx}] is not a UIA element");
-                        }
-                        let element = std::mem::ManuallyDrop::new(unsafe {
-                            IUIAutomationElement::from_raw(retained.as_ptr() as *mut _)
-                        });
-                        let pattern = unsafe {
-                            element
-                                .GetCurrentPattern(UIA_ExpandCollapsePatternId)
-                                .and_then(|value| {
-                                    value.cast::<IUIAutomationExpandCollapsePattern>()
-                                })
-                        }
-                        .map_err(|error| {
-                            anyhow::anyhow!("ExpandCollapsePattern unavailable: {error}")
-                        })?;
-                        let result =
-                            crate::uia::fg_bypass::run_with_uwp_bypass(hwnd as isize, || unsafe {
-                                pattern.Expand()
-                            });
-                        result.map_err(|error| {
-                            anyhow::anyhow!("ExpandCollapse.Expand failed: {error}")
-                        })
-                    }
-                })
-                .await;
-                return match expand {
-                    Ok(Ok(())) => ToolResult::text(format!(
-                        "✅ Expanded UIA element [{idx}] via ExpandCollapsePattern."
-                    ))
-                    .with_structured(json!({ "path": "uia_expand_collapse", "verified": false, "effect": "unverifiable" })),
-                    Ok(Err(error)) => ToolResult::error(error.to_string()),
-                    Err(error) => ToolResult::error(format!("Task error: {error}")),
+            let explicit = explicit_action_pattern(&action, plain_click);
+            if let (Some((pattern, path)), Some(element)) = (explicit, admitted.clone()) {
+                let (name, _, outcome) =
+                    match spawn_blocking(move || pattern.run(element, hwnd)).await {
+                        Ok(attempt) => attempt,
+                        Err(error) => return ToolResult::error(format!("Task error: {error}")),
+                    };
+                let timeout_secs = crate::uia::windows_enum::PATTERN_ACTION_TIMEOUT.as_secs();
+                let is_native_radio = |element: &RetainedElement| {
+                    element.cached_native_window_handle().is_some_and(|handle| {
+                        !crate::win32::windows::window_closed_or_hidden(handle)
+                            && crate::uia::inspect_win32_control_role(handle as isize)
+                                == Some("RadioButton")
+                    })
                 };
+                let failure = match outcome {
+                    ElementPatternAction::Done | ElementPatternAction::HandlerRunning => {
+                        return ToolResult::text(pattern_performed(name, idx, &outcome))
+                            .with_structured(json!({
+                                "path": path,
+                                "verified": false,
+                                "effect": "unverifiable",
+                            }));
+                    }
+                    // `win32_fallback_action` advertises select on native radio
+                    // buttons without the pattern; the click below selects them.
+                    ElementPatternAction::Unsupported
+                        if action == "select" && admitted.as_ref().is_some_and(is_native_radio) =>
+                    {
+                        // The UIA call can outlive the original owner state.
+                        if let Some(refusal) =
+                            super::impl_::refuse_blocked_window(pid, hwnd, None, "click")
+                        {
+                            return refusal;
+                        }
+                        None
+                    }
+                    ElementPatternAction::Unsupported => Some(format!(
+                        "Element [{idx}] does not support UIA {name}, or no longer exists."
+                    )),
+                    ElementPatternAction::Failed(error) => {
+                        Some(format!("UIA {name} on [{idx}] failed: {error}"))
+                    }
+                    ElementPatternAction::NoResponse => Some(format!(
+                        "UIA provider for [{idx}] did not answer a {name} request within \
+                         {timeout_secs}s; nothing was sent."
+                    )),
+                };
+                if let Some(message) = failure {
+                    return ToolResult::error(message);
+                }
             }
 
             // delivery_mode:"foreground" — skip UIA Invoke and use SendInput at the
@@ -716,21 +1104,24 @@ impl Tool for ClickTool {
                 // stale rectangle is still inside the outer HWND. Ask the item
                 // to scroll itself into view before trusting that rectangle.
                 let recorded_center = (cx, cy);
-                let (cx, cy) = if !modifiers.is_empty() {
+                let scrolled =
                     admitted
-                        .clone()
-                        .and_then(|retained| {
-                            retained.is_uia().then(|| unsafe {
-                                crate::uia::scroll::scroll_into_view_and_recenter(
-                                    hwnd,
-                                    retained.as_ptr(),
-                                )
-                            })
-                        })
-                        .flatten()
-                        .unwrap_or((cx, cy))
-                } else {
-                    (cx, cy)
+                        .as_ref()
+                        .filter(|_| !modifiers.is_empty())
+                        .map(|retained| {
+                            crate::uia::windows_enum::scroll_into_view_bounded(hwnd, retained)
+                        });
+                let (cx, cy) = match scrolled {
+                    Some(Err(())) => {
+                        return app_unresponsive_refusal(format!(
+                            "Element [{idx}] did not answer whether it scrolled into view within \
+                             4 s (its app took longer, or has not returned an earlier UI \
+                             Automation call), so a foreground click was refused before any \
+                             input. Retry once the app responds."
+                        ));
+                    }
+                    Some(Ok(Some(point))) => point,
+                    _ => (cx, cy),
                 };
                 let (cx, cy) = match resolve_onscreen_point_with_scroll(
                     &admitted,
@@ -744,14 +1135,16 @@ impl Tool for ClickTool {
                     Err(result) => return result,
                 };
                 if (cx, cy) != recorded_center {
-                    crate::recording_hooks::capture_dispatch_click_target(hwnd, pid, cx, cy);
+                    record_moved_aim(hwnd, cx, cy);
+                }
+                if let Some(refusal) =
+                    super::impl_::refuse_covered_control(hwnd, idx, admitted.as_ref(), cx, cy)
+                {
+                    return refusal;
                 }
                 let btn_fg = btn.clone();
                 let mods_owned = modifiers.clone();
-                let prev_fg_addr = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-                };
-                let send_result = tokio::task::spawn_blocking({
+                let send_result = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -762,13 +1155,12 @@ impl Tool for ClickTool {
                     }
                 })
                 .await;
-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Performed SendInput click on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
                     ))
                     .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" })),
-                    Ok(Err(e)) => ToolResult::error(e.to_string()),
+                    Ok(Err(e)) => foreground_input_error(e, hwnd),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -820,7 +1212,39 @@ impl Tool for ClickTool {
                         }
                     }));
                 }
-                let posted = tokio::task::spawn_blocking({
+                let mut failed_calls = Vec::new();
+                // A posted click may not activate a background browser tab;
+                // Select does. Other host items stay on the posted click:
+                // Select may only highlight an address-bar suggestion.
+                if let Some(tab) = admitted.clone().filter(RetainedElement::is_browser_tab) {
+                    let pattern = ElementClickPattern::SelectionItem;
+                    match spawn_blocking(move || pattern.run(tab, hwnd)).await {
+                        Ok((
+                            name,
+                            transport,
+                            outcome @ (ElementPatternAction::Done
+                            | ElementPatternAction::HandlerRunning),
+                        )) => {
+                            return background_element_click_result(
+                                pattern_performed(name, idx, &outcome),
+                                transport,
+                                vec![],
+                            )
+                        }
+                        Ok((_, transport, ElementPatternAction::Failed(_))) => {
+                            failed_calls.push(transport)
+                        }
+                        Ok(_) => {}
+                        Err(error) => return ToolResult::error(format!("Task error: {error}")),
+                    }
+                    // The UIA call can outlive the original owner state.
+                    if let Some(refusal) =
+                        super::impl_::refuse_blocked_window(pid, hwnd, None, "click")
+                    {
+                        return *background_click_refusal(refusal, &failed_calls, idx);
+                    }
+                }
+                let posted = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -835,9 +1259,13 @@ impl Tool for ClickTool {
                          (background, no foreground swap)."
                         ),
                         ActionTransport::WindowsPostMessage,
-                        vec![],
+                        failed_calls,
                     ),
-                    Ok(Err(error)) => ToolResult::error(error.to_string()),
+                    Ok(Err(error)) => background_send_failure(
+                        ToolResult::error(error.to_string()),
+                        &failed_calls,
+                        idx,
+                    ),
                     Err(error) => ToolResult::error(format!("Task error: {error}")),
                 };
             }
@@ -851,149 +1279,105 @@ impl Tool for ClickTool {
             //     different patterns; keep PostMessage for now)
             //   - count > 1 (double-click semantics aren't an Invoke
             //     concept — PostMessage produces the actual WM_LBUTTONDBLCLK)
-            let use_uia_invoke = (btn == "left" || btn == "middle") && count == 1;
-            let result = tokio::task::spawn_blocking({ let admitted = admitted.clone(); move || -> anyhow::Result<BackgroundElementClick> {
-                let _admission = &admitted;
-                let mut failed_calls = Vec::new();
-                // Direct Chromium UIA Invoke can return S_OK without firing a
-                // DOM event while occluded. Try the honest coordinate actuator
-                // first: it lands while visible and reports occlusion without
-                // raising the window when hidden.
-                if delivery.is_background()
-                    && crate::input::is_chromium_target_window(hwnd)
-                {
-                    let (cx, cy) = resolve_onscreen_point_with_scroll(
-                        &admitted, hwnd, idx, cx, cy, "clicking",
-                    )
-                    .map_err(|result| anyhow::anyhow!(tool_result_text(result)))?;
-                    return Ok(BackgroundElementClick::Inject { x: cx, y: cy, failed_calls });
-                }
-                if use_uia_invoke {
-                    // Retain the element out of the cache (AddRef under the
-                    // cache lock) so it can't be freed by a concurrent
-                    // get_window_state on the same (pid, hwnd) while this click
-                    // is mid-flight (use-after-free → daemon crash). The guard
-                    // lives to the end of this `if let` block, past every UIA
-                    // pattern dispatch below; its Release fires when it drops.
-                    if let Some(element_guard) = admitted.as_ref() {
-                        let ptr = element_guard.as_ptr();
-                        use windows::Win32::UI::Accessibility::{
-                            IUIAutomationElement, IUIAutomationInvokePattern,
-                            IUIAutomationTogglePattern, IUIAutomationSelectionItemPattern,
-                            IUIAutomationExpandCollapsePattern,
-                            UIA_InvokePatternId, UIA_TogglePatternId,
-                            UIA_SelectionItemPatternId, UIA_ExpandCollapsePatternId,
+            //   - `select` with a middle button, which stays a real click
+            let use_uia_invoke = click_uses_patterns(&action, &btn, count, plain_click);
+            let result = spawn_blocking({
+                let admitted = admitted.clone();
+                move || -> anyhow::Result<BackgroundElementClick> {
+                    let _admission = &admitted;
+                    let mut failed_calls = Vec::new();
+                    // Direct Chromium UIA Invoke can return S_OK without firing a
+                    // DOM event while occluded. Try the honest coordinate actuator
+                    // first: it lands while visible and reports occlusion without
+                    // raising the window when hidden.
+                    if delivery.is_background() && crate::input::is_chromium_target_window(hwnd) {
+                        let (cx, cy) = match resolve_onscreen_point_with_scroll(
+                            &admitted, hwnd, idx, cx, cy, "clicking",
+                        ) {
+                            Ok(point) => point,
+                            Err(refusal) => {
+                                return Ok(BackgroundElementClick::Refused(Box::new(refusal)))
+                            }
                         };
-                        use windows::core::Interface;
-                        let elem: IUIAutomationElement =
-                            unsafe { IUIAutomationElement::from_raw(ptr as *mut _) };
-
-                        // Try patterns in order of click-semantics specificity:
-                        //   1. Invoke      - buttons / hyperlinks (canonical)
-                        //   2. Toggle      - checkboxes (no Invoke)
-                        //   3. SelectionItem - radio buttons, listbox items
-                        //   4. ExpandCollapse - combo boxes, tree nodes
-                        // Each call is wrapped in the UWP foreground-steal bypass.
-                        //
-                        // Why this order: PR #1699's WinUI3 control parity tests
-                        // surfaced these pattern-dispatch gaps. Without these
-                        // fallthroughs, cua-driver couldn't drive WinUI3
-                        // CheckBox / RadioButton / ComboBox because PostMessage
-                        // doesn't reach their handlers (CoreInput dispatcher).
-                        let invoke_result = unsafe { elem.GetCurrentPattern(UIA_InvokePatternId) };
-                        if let Ok(pattern) = invoke_result {
-                            if let Ok(inv) = pattern.cast::<IUIAutomationInvokePattern>() {
-                                let outcome = crate::uia::fg_bypass::run_with_uwp_bypass(
-                                    hwnd as isize, || unsafe { inv.Invoke() });
-                                match outcome {
-                                    Ok(()) => {
-                                        std::mem::forget(elem);
-                                        return Ok(BackgroundElementClick::Semantic { message: format!(
-                                            "✅ Performed UIA Invoke on [{idx}] (screen ({cx},{cy}))."
-                                        ), transport: ActionTransport::WindowsUiaInvoke, failed_calls });
-                                    }
-                                    Err(e) => tracing::debug!(target: "click",
-                                        "UIA Invoke on [{idx}]: {e}, trying Toggle"),
-                                }
-                                failed_calls.push(ActionTransport::WindowsUiaInvoke);
-                            }
-                        }
-                        let toggle_result = unsafe { elem.GetCurrentPattern(UIA_TogglePatternId) };
-                        if let Ok(pattern) = toggle_result {
-                            if let Ok(tg) = pattern.cast::<IUIAutomationTogglePattern>() {
-                                let outcome = crate::uia::fg_bypass::run_with_uwp_bypass(
-                                    hwnd as isize, || unsafe { tg.Toggle() });
-                                if outcome.is_ok() {
-                                    std::mem::forget(elem);
-                                    return Ok(BackgroundElementClick::Semantic { message: format!(
-                                        "✅ Performed UIA Toggle on [{idx}] (screen ({cx},{cy}))."
-                                    ), transport: ActionTransport::WindowsUiaToggle, failed_calls });
-                                }
-                                failed_calls.push(ActionTransport::WindowsUiaToggle);
-                            }
-                        }
-                        let sel_result = unsafe { elem.GetCurrentPattern(UIA_SelectionItemPatternId) };
-                        if let Ok(pattern) = sel_result {
-                            if let Ok(si) = pattern.cast::<IUIAutomationSelectionItemPattern>() {
-                                let outcome = crate::uia::fg_bypass::run_with_uwp_bypass(
-                                    hwnd as isize, || unsafe { si.Select() });
-                                if outcome.is_ok() {
-                                    std::mem::forget(elem);
-                                    return Ok(BackgroundElementClick::Semantic { message: format!(
-                                        "✅ Performed UIA SelectionItem.Select on [{idx}] (screen ({cx},{cy}))."
-                                    ), transport: ActionTransport::WindowsUiaSelection, failed_calls });
-                                }
-                                failed_calls.push(ActionTransport::WindowsUiaSelection);
-                            }
-                        }
-                        let exp_result = unsafe { elem.GetCurrentPattern(UIA_ExpandCollapsePatternId) };
-                        if let Ok(pattern) = exp_result {
-                            if let Ok(ec) = pattern.cast::<IUIAutomationExpandCollapsePattern>() {
-                                let outcome = crate::uia::fg_bypass::run_with_uwp_bypass(
-                                    hwnd as isize, || unsafe { ec.Expand() });
-                                if outcome.is_ok() {
-                                    std::mem::forget(elem);
-                                    return Ok(BackgroundElementClick::Semantic { message: format!(
-                                        "✅ Performed UIA ExpandCollapse.Expand on [{idx}] (screen ({cx},{cy}))."
-                                    ), transport: ActionTransport::WindowsUiaExpandCollapse, failed_calls });
-                                }
-                                failed_calls.push(ActionTransport::WindowsUiaExpandCollapse);
-                            }
-                        }
-                        std::mem::forget(elem);
+                        return Ok(BackgroundElementClick::Inject {
+                            x: cx,
+                            y: cy,
+                            failed_calls,
+                        });
                     }
+                    if use_uia_invoke {
+                        if let Some(element) = admitted.as_ref() {
+                            let dialog_pid = (delivery.is_background()
+                                && btn == "left"
+                                && crate::input::delivery::read_class_name(hwnd) == "#32770")
+                                .then_some(pid);
+                            if let Some(done) = click_element_patterns(
+                                element,
+                                hwnd,
+                                idx,
+                                (cx, cy),
+                                dialog_pid,
+                                &mut failed_calls,
+                            )? {
+                                return Ok(done);
+                            }
+                        }
+                    }
+                    if delivery.is_background()
+                        && crate::input::delivery::would_be_silently_dropped(
+                            hwnd,
+                            EventKind::MouseClick,
+                        )
+                    {
+                        let (cx, cy) = match resolve_onscreen_point_with_scroll(
+                            &admitted, hwnd, idx, cx, cy, "clicking",
+                        ) {
+                            Ok(point) => point,
+                            Err(refusal) => {
+                                return Ok(BackgroundElementClick::Refused(
+                                    background_click_refusal(refusal, &failed_calls, idx),
+                                ))
+                            }
+                        };
+                        return Ok(BackgroundElementClick::Inject {
+                            x: cx,
+                            y: cy,
+                            failed_calls,
+                        });
+                    }
+                    if admitted
+                        .as_ref()
+                        .is_some_and(|element| element.read_while_minimized)
+                    {
+                        let (x, y) = match resolve_onscreen_point_with_scroll(
+                            &admitted, hwnd, idx, cx, cy, "clicking",
+                        ) {
+                            Ok(point) => point,
+                            Err(refusal) => {
+                                return Ok(BackgroundElementClick::Refused(
+                                    background_click_refusal(refusal, &failed_calls, idx),
+                                ))
+                            }
+                        };
+                        return Ok(BackgroundElementClick::Post { x, y, failed_calls });
+                    }
+                    Ok(BackgroundElementClick::Post {
+                        x: cx,
+                        y: cy,
+                        failed_calls,
+                    })
                 }
-                if delivery.is_background()
-                    && crate::input::delivery::would_be_silently_dropped(
-                        hwnd,
-                        EventKind::MouseClick,
-                    )
-                {
-                    let (cx, cy) = resolve_onscreen_point_with_scroll(
-                        &admitted,
-                        hwnd,
-                        idx,
-                        cx,
-                        cy,
-                        "clicking",
-                    )
-                    .map_err(|result| anyhow::anyhow!(tool_result_text(result)))?;
-                    return Ok(BackgroundElementClick::Inject { x: cx, y: cy, failed_calls });
-                }
-                if admitted.as_ref().is_some_and(|element| element.read_while_minimized) {
-                    let (x, y) =
-                        resolve_onscreen_point_with_scroll(&admitted, hwnd, idx, cx, cy, "clicking")
-                            .map_err(|result| anyhow::anyhow!(tool_result_text(result)))?;
-                    return Ok(BackgroundElementClick::Post { x, y, failed_calls });
-                }
-                Ok(BackgroundElementClick::Post { x: cx, y: cy, failed_calls })
-            } }).await;
+            })
+            .await;
             let plan = match result {
                 Ok(Ok(plan)) => plan,
                 Ok(Err(e)) => return ToolResult::error(e.to_string()),
                 Err(e) => return ToolResult::error(format!("Task error: {e}")),
             };
             let (x, y, failed_calls, inject) = match plan {
+                BackgroundElementClick::DialogUnavailable(reason) => {
+                    return dialog_button_unavailable(&reason);
+                }
                 BackgroundElementClick::Semantic {
                     message,
                     transport,
@@ -1003,11 +1387,10 @@ impl Tool for ClickTool {
                 }
                 BackgroundElementClick::Inject { x, y, failed_calls } => (x, y, failed_calls, true),
                 BackgroundElementClick::Post { x, y, failed_calls } => (x, y, failed_calls, false),
+                BackgroundElementClick::Refused(refusal) => return *refusal,
             };
-            // Return to the dispatch task before capturing: task-local recording
-            // context does not propagate into the blocking scroll resolver.
             if (x, y) != (cx, cy) {
-                crate::recording_hooks::capture_dispatch_click_target(hwnd, pid, x, y);
+                record_moved_aim(hwnd, x, y);
             }
             let btn = button.clone();
             let action_name = if btn == "right" {
@@ -1015,7 +1398,11 @@ impl Tool for ClickTool {
             } else {
                 "PostMessage click"
             };
-            let sent = tokio::task::spawn_blocking({
+            // A failed pattern or a scroll can also outlive the original owner state.
+            if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "click") {
+                return *background_click_refusal(refusal, &failed_calls, idx);
+            }
+            let sent = spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
@@ -1040,50 +1427,38 @@ impl Tool for ClickTool {
                     };
                     background_element_click_result(message, transport, failed_calls)
                 }
-                Ok(Err(error)) if inject => crate::input::delivery::background_injection_error(
-                    hwnd,
-                    EventKind::MouseClick,
-                    &error,
+                Ok(Err(error)) if inject => background_send_failure(
+                    crate::input::delivery::background_injection_error(
+                        hwnd,
+                        EventKind::MouseClick,
+                        &error,
+                    ),
+                    &failed_calls,
+                    idx,
                 ),
-                Ok(Err(error)) => ToolResult::error(error.to_string()),
-                Err(error) => ToolResult::error(format!("Task error: {error}")),
+                Ok(Err(error)) => background_send_failure(
+                    ToolResult::error(error.to_string()),
+                    &failed_calls,
+                    idx,
+                ),
+                Err(error) => background_send_failure(
+                    ToolResult::error(format!("Task error: {error}")),
+                    &failed_calls,
+                    idx,
+                ),
             }
-        } else if let (Some(mut px), Some(mut py)) = (x, y) {
-            let from_zoom = args
-                .get("from_zoom")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if let Some((mapped_x, mapped_y)) = capture_point {
-                let (mapped_x, mapped_y) =
-                    match crate::capture_admission::round_action_point(mapped_x, mapped_y) {
-                        Ok(point) => point,
-                        Err(error) => return capture_admission_refusal(error),
-                    };
-                px = f64::from(mapped_x);
-                py = f64::from(mapped_y);
-            } else if from_zoom {
-                match self.state.zoom_context(&args, pid, Some(hwnd)) {
-                    Ok(ctx) => {
-                        let (wx, wy) = ctx.zoom_to_window(px, py);
-                        px = wx;
-                        py = wy;
-                    }
-                    Err(refusal) => return refusal,
-                }
-            } else if !args.bool_or("_native_coordinates", false) {
-                let ratio = match screenshot_scale(&self.state, &args, pid, Some(hwnd)) {
-                    Ok(ratio) => ratio,
-                    Err(refusal) => return refusal,
-                };
-                px *= ratio;
-                py *= ratio;
-            }
-            // px/py are bitmap pixels — see `bitmap_to_screen` for the
-            // mapping (DWM-frame top-left + 1-px inset, NOT ClientToScreen).
-            let (sx_i, sy_i) = bitmap_to_screen(hwnd, px as i32, py as i32);
+        } else {
+            let (x, y) = point.expect("a click has an element or a point");
+            let (sx_i, sy_i) = match self.window_point(&call, pid, hwnd, (x, y), capture_point) {
+                Ok(point) => point,
+                Err(refusal) => return refusal,
+            };
             let (sx, sy) = (sx_i as f64, sy_i as f64);
-            pin_overlay_above(&cursor_key, hwnd);
-            overlay_glide_to(&cursor_key, sx, sy).await;
+            if let Some(refusal) =
+                prepare_pixel_click(pid, hwnd, &cursor_key, (sx_i, sy_i), "click").await
+            {
+                return refusal;
+            }
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse { x: sx, y: sy },
@@ -1122,11 +1497,8 @@ impl Tool for ClickTool {
             // background-safe and would deliver the click without the
             // foreground swap the caller asked for).
             if delivery == DeliveryMode::Foreground {
-                let prev_fg_addr = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-                };
                 let mods_owned = modifiers.clone();
-                let send_result = tokio::task::spawn_blocking({
+                let send_result = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -1137,7 +1509,6 @@ impl Tool for ClickTool {
                     }
                 })
                 .await;
-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
                 return match send_result {
                     Ok(Ok(())) => {
                         let click_word = match count {
@@ -1150,7 +1521,7 @@ impl Tool for ClickTool {
                         ))
                         .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" }))
                     }
-                    Ok(Err(e)) => ToolResult::error(e.to_string()),
+                    Ok(Err(e)) => foreground_input_error(e, hwnd),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -1174,7 +1545,7 @@ impl Tool for ClickTool {
                 && count == 1
                 && crate::input::is_chromium_target_window(hwnd)
             {
-                let posted = tokio::task::spawn_blocking({
+                let posted = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -1202,7 +1573,7 @@ impl Tool for ClickTool {
             // fully occluded structured refusal.
             if delivery.is_background() && crate::input::is_chromium_target_window(hwnd) {
                 let btn2 = btn.clone();
-                let inj = tokio::task::spawn_blocking({
+                let inj = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -1225,7 +1596,7 @@ impl Tool for ClickTool {
             }
             let use_uia = (btn == "left" || btn == "middle") && count == 1;
             if use_uia {
-                let outcome = tokio::task::spawn_blocking({
+                let outcome = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -1249,7 +1620,7 @@ impl Tool for ClickTool {
                 && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseClick)
             {
                 let btn2 = btn.clone();
-                let inj = tokio::task::spawn_blocking({
+                let inj = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -1280,7 +1651,7 @@ impl Tool for ClickTool {
 
             // bitmap pixels -> screen (DWM-frame origin + inset). Use
             // post_click_screen so we don't double-ClientToScreen.
-            let result = tokio::task::spawn_blocking({
+            let result = spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
@@ -1301,10 +1672,30 @@ impl Tool for ClickTool {
                 Ok(Err(e)) => ToolResult::error(e.to_string()),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             }
-        } else {
-            // Match Swift's error wording for the missing-target case.
-            ToolResult::error("Provide element_token or (x, y) to address the click target.")
         }
+    }
+}
+
+#[cfg(test)]
+mod dialog_button_tests {
+    #[test]
+    fn failed_dialog_selection_is_a_typed_background_refusal() {
+        let result = super::dialog_button_unavailable("selection failed");
+        assert_eq!(result.is_error, Some(true));
+        let data = result.structured_content.unwrap();
+        assert_eq!(data["code"], "background_unavailable");
+        assert_eq!(data["effect"], "refused");
+        assert_eq!(data["escalation"]["reason"], "selection failed");
+    }
+
+    #[test]
+    fn only_an_idle_or_disabled_owner_queue_needs_dialog_focus() {
+        use super::needs_dialog_focus;
+        assert!(needs_dialog_focus(9, Some((9, 11))));
+        assert!(needs_dialog_focus(9, Some((0, 0))));
+        assert!(!needs_dialog_focus(9, Some((0, 11))));
+        assert!(!needs_dialog_focus(9, Some((10, 11))));
+        assert!(!needs_dialog_focus(9, None));
     }
 }
 
@@ -1445,6 +1836,108 @@ mod pixel_click_transport_tests {
 }
 
 #[cfg(test)]
+mod background_click_refusal_tests {
+    use super::{background_click_refusal, ActionTransport};
+    use cua_driver_core::protocol::{Content, ToolResult};
+    use serde_json::json;
+
+    fn refusal(code: &str) -> ToolResult {
+        ToolResult::error(format!(
+            "refused: {code}. Retry this action with delivery_mode:\"foreground\"."
+        ))
+        .with_structured(json!({
+            "status": "refused",
+            "code": code,
+            "effect": "refused",
+            "escalation": {"recommended": "foreground", "reason": "r"},
+        }))
+    }
+
+    fn assert_unknown_effect(result: &ToolResult, cause: &str, failed: serde_json::Value) {
+        let text: String = result
+            .content
+            .iter()
+            .filter_map(|content| match content {
+                Content::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(!text.contains("foreground"), "{text}");
+        let structured = result
+            .structured_content
+            .as_ref()
+            .expect("structured reply");
+        assert!(
+            !structured.to_string().contains("foreground"),
+            "{structured}"
+        );
+        assert!(structured.get("escalation").is_none(), "{structured}");
+        assert!(structured.get("suggestion").is_none(), "{structured}");
+        assert_eq!(structured["code"], "background_unavailable");
+        assert_eq!(structured["reason"], "earlier_call_failed");
+        assert_eq!(structured["effect"], "unverifiable");
+        assert_eq!(structured["path"], "ax");
+        assert_eq!(structured["cause_code"], cause);
+        assert_eq!(structured["failed_calls"], failed);
+    }
+
+    #[test]
+    fn a_refusal_before_any_pattern_call_reaches_the_caller_unchanged() {
+        for code in ["app_unresponsive", "element_not_visible"] {
+            let carried = background_click_refusal(refusal(code), &[], 4);
+            assert_eq!(carried.structured_content, refusal(code).structured_content);
+        }
+    }
+
+    #[test]
+    fn a_refusal_after_a_failed_pattern_call_has_an_unknown_effect() {
+        for code in [
+            "app_unresponsive",
+            "element_not_visible",
+            "element_disabled",
+        ] {
+            let carried =
+                background_click_refusal(refusal(code), &[ActionTransport::WindowsUiaInvoke], 4);
+            assert_unknown_effect(&carried, code, json!(["WindowsUiaInvoke"]));
+        }
+    }
+
+    #[test]
+    fn a_dialog_after_a_failed_tab_select_never_claims_nothing_was_sent() {
+        let carried = background_click_refusal(
+            crate::tools::impl_::element_disabled_refusal(7, "click"),
+            &[ActionTransport::WindowsUiaSelection],
+            4,
+        );
+        assert_unknown_effect(&carried, "element_disabled", json!(["WindowsUiaSelection"]));
+        assert!(!format!("{:?}", carried.content).contains("Nothing was sent"));
+    }
+
+    #[test]
+    fn a_failed_send_after_a_failed_pattern_call_has_an_unknown_effect() {
+        let kept = super::background_send_failure(refusal("background_occluded"), &[], 4);
+        assert_eq!(
+            kept.structured_content,
+            refusal("background_occluded").structured_content
+        );
+
+        let wrapped = super::background_send_failure(
+            refusal("background_occluded"),
+            &[
+                ActionTransport::WindowsUiaInvoke,
+                ActionTransport::WindowsUiaToggle,
+            ],
+            4,
+        );
+        assert_unknown_effect(
+            &wrapped,
+            "background_occluded",
+            json!(["WindowsUiaInvoke", "WindowsUiaToggle"]),
+        );
+    }
+}
+
+#[cfg(test)]
 mod background_element_click_record_tests {
     use super::{background_element_click_result, ActionTransport};
 
@@ -1513,7 +2006,6 @@ mod background_element_click_record_tests {
 
 #[cfg(test)]
 mod click_capture_id_schema_tests {
-    use super::ClickTool;
     use cua_driver_core::tool::Tool;
 
     /// The portable click contract pins `button` and the other accepted
@@ -1521,13 +2013,104 @@ mod click_capture_id_schema_tests {
     /// allows, so the non-empty bound is pinned here.
     #[test]
     fn schema_requires_non_empty_capture_id() {
-        let tool = ClickTool {
-            state: super::ToolState::new(None),
-        };
+        let tool = super::ToolState::new(None).tool(cua_driver_core::os_backend::Operation::Click);
         let d = tool.def();
         let props = d.input_schema.get("properties").expect("properties");
         let capture_id = props.get("capture_id").expect("capture_id field present");
         assert_eq!(capture_id["type"], "string");
         assert_eq!(capture_id["minLength"], 1);
+    }
+}
+
+#[cfg(test)]
+mod explicit_action_tests {
+    use super::{
+        action_needs_uia, click_uses_patterns, explicit_action_pattern, ElementClickPattern::*,
+    };
+
+    #[test]
+    fn each_explicit_action_runs_its_own_pattern() {
+        for (action, expected) in [
+            ("select", Some((SelectionItem, "uia_selection"))),
+            ("expand", Some((ExpandCollapse, "uia_expand_collapse"))),
+            ("collapse", Some((Collapse, "uia_expand_collapse"))),
+            ("invoke", None),
+            ("", None),
+        ] {
+            assert_eq!(explicit_action_pattern(action, true), expected, "{action}");
+        }
+    }
+
+    #[test]
+    fn a_select_that_is_not_a_plain_click_stays_real_input() {
+        assert_eq!(explicit_action_pattern("select", false), None);
+        assert!(!action_needs_uia("select", false));
+        assert!(action_needs_uia("select", true));
+        assert!(action_needs_uia("collapse", false));
+        assert!(!action_needs_uia("expand", true));
+        assert!(!click_uses_patterns("select", "middle", 1, false));
+        assert!(click_uses_patterns("select", "left", 1, true));
+        assert!(click_uses_patterns("", "middle", 1, false));
+        assert!(!click_uses_patterns("", "left", 2, false));
+        assert!(!click_uses_patterns("", "right", 1, false));
+    }
+}
+
+#[cfg(test)]
+mod element_click_pattern_order_tests {
+    use super::{element_click_pattern_order, ElementClickPattern::*};
+    use windows::Win32::UI::Accessibility::{
+        UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ListItemControlTypeId,
+        UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId,
+    };
+
+    #[test]
+    fn item_clicks_select_before_invoking() {
+        for item in [
+            UIA_ListItemControlTypeId,
+            UIA_TreeItemControlTypeId,
+            UIA_TabItemControlTypeId,
+        ] {
+            assert_eq!(
+                element_click_pattern_order(item),
+                [SelectionItem, Invoke, Toggle, ExpandCollapse]
+            );
+        }
+        for control in [
+            UIA_ButtonControlTypeId,
+            UIA_CheckBoxControlTypeId,
+            UIA_RadioButtonControlTypeId,
+        ] {
+            assert_eq!(
+                element_click_pattern_order(control),
+                [Invoke, Toggle, SelectionItem, ExpandCollapse]
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod capture_admission_refusal_tests {
+    use super::capture_admission_refusal;
+    use cua_driver_core::capture_runtime::{
+        CaptureActionError, CaptureLookupError, CAPTURE_SESSION_HINT,
+    };
+
+    #[test]
+    fn session_explained_misses_carry_the_session_hint() {
+        let refusal = capture_admission_refusal(anyhow::Error::new(CaptureActionError::Lookup(
+            CaptureLookupError::GenerationMismatch,
+        )));
+        let data = refusal.structured_content.unwrap();
+        assert_eq!(data["code"], "capture_generation_mismatch");
+        assert_eq!(data["effect"], "refused");
+        assert_eq!(data["hint"], CAPTURE_SESSION_HINT);
+
+        let refusal = capture_admission_refusal(anyhow::Error::new(
+            CaptureActionError::NativeActionFrameMismatch,
+        ));
+        let data = refusal.structured_content.unwrap();
+        assert_eq!(data["code"], "capture_frame_mismatch");
+        assert!(data.get("hint").is_none());
     }
 }

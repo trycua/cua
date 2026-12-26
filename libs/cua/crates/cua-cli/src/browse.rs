@@ -2,9 +2,7 @@
 //! `sandbox_create {"browser": true}` preset.
 //!
 //! The browser runs INSIDE the sandbox and is driven by the sandbox's own
-//! cua-driver (embedded in cua-spacesd) through its typed browser tools
-//! (`browser_prepare`, `get_browser_state`, `browser_navigate`,
-//! `browser_click`, `browser_type`, ...). This module only chains the
+//! cua-driver embedded in cua-spacesd. This module chains the browser
 //! setup calls every agent would otherwise make one by one: wait for the
 //! desktop, launch a driver-owned throwaway Chromium profile, find its
 //! window, bind it, and optionally open a first URL. All input stays with
@@ -56,7 +54,11 @@ pub async fn driver_call(env: &SpacesdClient, tool: &str, args: Value) -> Result
     let structured = (!resp.structured_json.trim().is_empty())
         .then(|| serde_json::from_str::<Value>(&resp.structured_json).ok())
         .flatten();
-    if resp.is_error {
+    if resp.is_error
+        || structured
+            .as_ref()
+            .is_some_and(|v| v["status"] == "refused")
+    {
         let detail = structured
             .as_ref()
             .map(Value::to_string)
@@ -96,23 +98,26 @@ fn tab_of(bind: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// What an agent needs to drive the bound browser with `call_tool`: one
-/// call template plus the extra arguments of each browser tool.
+/// A runnable call for the exact tab and examples for subsequent commands.
 fn next_steps(space: &str, session: &str, target: &str, tab: &str) -> Value {
     json!({
         "call_tool": {
             "space": space,
-            "tool": "<one of tools>",
-            "arguments": {"session": session, "target_id": target, "tab_id": tab, "...": "the tool's own arguments"},
+            "tool": "browser_cdp",
+            "arguments": {
+                "session": session, "target_id": target, "tab_id": tab,
+                "method": "Runtime.evaluate",
+                "params": {"expression": "document.body.innerText", "returnByValue": true},
+            },
         },
-        "tools": {
-            "browser_navigate": {"url": "https://example.com"},
-            "get_browser_state": {"snapshot_format": "semantic_v2", "include_screenshot": false},
-            "browser_click": {"ref": "p1:0", "delivery_mode": "foreground"},
-            "browser_type": {"ref": "p1:0", "text": "hello", "replace": true},
-            "browser_pointer": {"action": "scroll", "ref": "p1:0", "delta_y": 600, "delivery_mode": "foreground"},
-        },
-        "note": "Read (get_browser_state) before acting: refs (p<snapshot>:<n>) come from the latest read and change after every page change. include_screenshot=true returns the tab as an image. Submit a field with browser_type text \"\\n\" and mode \"keystrokes\". delivery_mode foreground is fine here: the browser runs alone inside the sandbox. Delete the sandbox when done (sandbox_delete).",
+        "commands": [
+            {"method": "Page.navigate", "params": {"url": "https://example.com"}},
+            {"method": "Runtime.evaluate", "params": {"expression": "document.querySelector('input')?.focus()"}},
+            {"method": "Input.insertText", "params": {"text": "hello"}, "delivery_mode": "foreground"},
+            {"method": "Input.dispatchMouseEvent", "params": {"type": "mouseWheel", "x": 100, "y": 100, "deltaX": 0, "deltaY": 600}, "delivery_mode": "foreground"},
+            {"method": "Page.captureScreenshot", "params": {"format": "png"}},
+        ],
+        "note": "Keep the tab IDs and replace method and params for each browser_cdp call. Read result.result.value after Runtime.evaluate. Verify the page after changes. Use foreground delivery only in this dedicated sandbox. With packed driver MCP, use browser steps instead. Delete the sandbox when done (sandbox_delete).",
     })
 }
 
@@ -176,14 +181,28 @@ pub async fn start(
         .to_string();
     let tab =
         tab_of(&bind).ok_or_else(|| CuaError::Env(format!("bind returned no tab: {bind}")))?;
-    let mut page = json!({"url": "about:blank"});
-    if let Some(u) = url.filter(|u| !u.is_empty()) {
-        page = driver_call(
+    let mut page_url = "about:blank".to_owned();
+    if let Some(url) = url.filter(|u| !u.is_empty()) {
+        driver_call(
             &env,
-            "browser_navigate",
-            json!({"session": session, "target_id": target, "tab_id": tab, "url": u}),
+            "browser_cdp",
+            json!({"session": session, "target_id": target, "tab_id": tab,
+                   "method": "Page.navigate", "params": {"url": url}}),
         )
         .await?;
+        // Page.navigate reports a frame id. Read the committed URL after redirects.
+        let page = driver_call(
+            &env,
+            "browser_cdp",
+            json!({"session": session, "target_id": target, "tab_id": tab,
+                   "method": "Page.getFrameTree"}),
+        )
+        .await?;
+        page_url = page
+            .pointer("/result/frameTree/frame/url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CuaError::Env("the browser returned no page URL".into()))?
+            .to_owned();
     }
     Ok(json!({
         "space": sb,
@@ -196,7 +215,7 @@ pub async fn start(
             "target_id": target,
             "tab_id": tab,
         },
-        "url": page["url"],
+        "url": page_url,
         "next": next_steps(sb, session, &target, &tab),
     }))
 }
@@ -331,14 +350,22 @@ mod tests {
         assert_eq!(call["arguments"]["session"], "s");
         assert_eq!(call["arguments"]["target_id"], "bt-1");
         assert_eq!(call["arguments"]["tab_id"], "tab-1");
-        for tool in [
-            "browser_navigate",
-            "get_browser_state",
-            "browser_click",
-            "browser_type",
+        assert_eq!(call["tool"], "browser_cdp");
+        assert_eq!(call["arguments"]["method"], "Runtime.evaluate");
+        for method in [
+            "Page.navigate",
+            "Input.insertText",
+            "Input.dispatchMouseEvent",
+            "Page.captureScreenshot",
         ] {
-            assert!(n["tools"].get(tool).is_some(), "{tool}");
+            assert!(
+                n["commands"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|command| command["method"] == method && command["params"].is_object()),
+                "{method}"
+            );
         }
-        assert_eq!(n["tools"]["browser_click"]["delivery_mode"], "foreground");
     }
 }

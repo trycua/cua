@@ -70,13 +70,6 @@ function clockedDemo() {
 }
 
 describe("demo agents", () => {
-  it("lists four persistent agents across Claude Code, Codex, Hermes and OpenClaw", async () => {
-    const { adapter } = clockedDemo();
-    const agents = await adapter.call("agents.list", {});
-    expect(agents.map((a) => a.harness).sort()).toEqual(["claude-code", "hermes", "openai-codex", "openclaw"]);
-    adapter.dispose?.();
-  });
-
   it("refuses runs in a Space that is off", async () => {
     const { adapter } = clockedDemo();
     await expect(adapter.call("agents.runs", { spaceId: "local:agent-sandbox" })).rejects.toMatchObject({ code: "space_off" });

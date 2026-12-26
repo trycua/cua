@@ -6,10 +6,10 @@
 //! [`LocalIpcClient`] is the one synchronous client: the daemon request path
 //! and the SDK's trusted service session both send newline-delimited JSON
 //! through it, with the same connect retry, poll slices and deadline on every
-//! OS. [`LocalIpcStream`] is the async connection the MCP proxy and the MCP
-//! envelope relay hold open. Framing beyond one line per message, and the
-//! request protocol itself, belong to the callers.
+//! OS. [`LocalIpcStream`] is the async connection for [`lanes`] and the
+//! separately negotiated MCP envelope relay.
 
+pub mod lanes;
 #[cfg(windows)]
 mod windows;
 
@@ -371,11 +371,13 @@ pub struct LocalIpcStream(AsyncStream);
 impl LocalIpcStream {
     pub async fn connect(path: &str, policy: ConnectPolicy) -> std::io::Result<Self> {
         let give_up = Instant::now() + policy.budget;
+        #[cfg(windows)]
+        let path = crate::paths::normalize_socket_path(path);
         loop {
             #[cfg(unix)]
             let attempt = AsyncStream::connect(path).await;
             #[cfg(windows)]
-            let attempt = tokio::net::windows::named_pipe::ClientOptions::new().open(path);
+            let attempt = tokio::net::windows::named_pipe::ClientOptions::new().open(&path);
             match attempt {
                 Ok(stream) => return Ok(Self(stream)),
                 Err(error) => match policy.pause(give_up, &error) {

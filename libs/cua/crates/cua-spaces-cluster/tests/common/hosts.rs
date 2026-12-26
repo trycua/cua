@@ -85,6 +85,8 @@ pub struct FakeSpacesState {
     pub spaces: Vec<pb::HostSpace>,
     pub next_port: u32,
     pub deleted: Vec<String>,
+    pub fail_delete: bool,
+    pub delete_attempts: usize,
 }
 
 pub struct FakeSpacesSvc {
@@ -158,6 +160,12 @@ impl pb::host_spaces_service_server::HostSpacesService for FakeSpacesSvc {
     ) -> Result<tonic::Response<pb::DeleteHostSpaceResponse>, tonic::Status> {
         let id = req.into_inner().space;
         let mut g = self.spaces.0.lock().unwrap();
+        g.delete_attempts += 1;
+        if g.fail_delete {
+            return Err(tonic::Status::failed_precondition(format!(
+                "delete blocked for {id}"
+            )));
+        }
         let before = g.spaces.len();
         g.spaces.retain(|s| s.local_space != id);
         if g.spaces.len() == before {

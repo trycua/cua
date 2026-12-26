@@ -36,6 +36,8 @@ pub struct FakeLume {
     /// `POST /lume/vms/:name/run` never answers (a boot a cancelled create
     /// cut off).
     pub hang_run: bool,
+    /// Observe local metadata at the boot request, before `finish_start`.
+    pub before_run: Option<fn(&str)>,
     /// A booted VM stops on its own before it gets an address (the guest
     /// crashed: "stopped while booting").
     pub boot_fails: bool,
@@ -48,6 +50,15 @@ pub struct FakeLume {
     /// A Lume with vsock forwards: a run with `forwards` reports these host
     /// ports (guest port as a string key) with the guest agent answering.
     pub vsock_forwards: Option<Value>,
+    /// Number of `GET /lume/vms/:name` polls after `suspend` that still report
+    /// `running` before flipping to `stopped` (simulates delayed lock release).
+    pub suspend_running_polls: u32,
+    /// Number of `POST /lume/vms/:name/run` calls that return 202 while
+    /// leaving the VM `stopped` (simulates an async `runVM` failure).
+    pub run_stays_stopped: u32,
+    /// Number of `GET /lume/vms/:name` polls after `run` of a saved-state VM
+    /// that keep `savedState: true` before reporting it consumed.
+    pub restore_polls: u32,
 }
 
 /// An async pull: it reports `step` more bytes of `total` on each
@@ -141,16 +152,40 @@ fn handle(st: &mut FakeLume, method: &str, path: &str, body: Value) -> (u16, Val
         ("POST", "/lume/vms/clone") => {
             let src = body["name"].as_str().unwrap();
             let new = body["newName"].as_str().unwrap().to_string();
+            let with_state = body["withSavedState"].as_bool().unwrap_or(false);
             let Some(mut vm) = st.vms.get(src).cloned() else {
                 return not_found(src);
             };
+            if vm["status"] == "running" {
+                return (
+                    400,
+                    json!({ "message": format!("VM '{src}' is already running") }),
+                );
+            }
             vm["name"] = json!(new);
+            vm["savedState"] = json!(with_state && vm["savedState"].as_bool().unwrap_or(false));
             st.vms.insert(new, vm);
             (200, json!({ "message": "cloned" }))
         }
         ("GET", "/lume/vms") => (200, Value::Array(st.vms.values().cloned().collect())),
         ("GET", _) => match st.vms.get_mut(name) {
             Some(vm) => {
+                if let Some(left) = vm.get("stoppingPolls").and_then(Value::as_u64) {
+                    if left > 0 {
+                        vm["stoppingPolls"] = json!(left - 1);
+                    } else {
+                        vm.as_object_mut().unwrap().remove("stoppingPolls");
+                        vm["status"] = json!("stopped");
+                    }
+                }
+                if let Some(left) = vm.get("restoringPolls").and_then(Value::as_u64) {
+                    if left > 0 {
+                        vm["restoringPolls"] = json!(left - 1);
+                    } else {
+                        vm.as_object_mut().unwrap().remove("restoringPolls");
+                        vm["savedState"] = json!(false);
+                    }
+                }
                 let seen = vm.clone();
                 if vm.get("crashing").is_some() {
                     vm["status"] = json!("stopped");
@@ -179,20 +214,60 @@ fn handle(st: &mut FakeLume, method: &str, path: &str, body: Value) -> (u16, Val
                 json!({ "message": "VM settings updated successfully" }),
             )
         }
-        ("POST", p) if p.ends_with("/run") => {
-            let name = p.trim_start_matches("/lume/vms/").trim_end_matches("/run");
+        ("POST", p) if p.ends_with("/suspend") => {
+            let name = p
+                .trim_start_matches("/lume/vms/")
+                .trim_end_matches("/suspend");
+            let polls = st.suspend_running_polls;
             let Some(vm) = st.vms.get_mut(name) else {
                 return not_found(name);
             };
+            vm["savedState"] = json!(true);
+            vm["ipAddress"] = Value::Null;
+            if polls > 0 {
+                vm["status"] = json!("running");
+                vm["stoppingPolls"] = json!(polls);
+            } else {
+                vm["status"] = json!("stopped");
+            }
+            (200, json!({ "message": "VM suspended", "name": name }))
+        }
+        ("POST", p) if p.ends_with("/run") => {
+            let name = p.trim_start_matches("/lume/vms/").trim_end_matches("/run");
+            if let Some(before_run) = st.before_run {
+                before_run(name);
+            }
+            let stay_stopped = if st.run_stays_stopped > 0 {
+                st.run_stays_stopped -= 1;
+                true
+            } else {
+                false
+            };
+            let restore_polls = st.restore_polls;
+            let boot_fails = st.boot_fails;
+            let vsock_forwards = st.vsock_forwards.clone();
+            let Some(vm) = st.vms.get_mut(name) else {
+                return not_found(name);
+            };
+            if stay_stopped {
+                return (202, json!({ "message": "starting" }));
+            }
             vm["status"] = json!("running");
-            if st.boot_fails {
+            if vm["savedState"].as_bool().unwrap_or(false) {
+                if restore_polls > 0 {
+                    vm["restoringPolls"] = json!(restore_polls);
+                } else {
+                    vm["savedState"] = json!(false);
+                }
+            }
+            if boot_fails {
                 // Seen running once, then stopped, never with an address.
                 vm["crashing"] = json!(true);
             } else {
                 vm["ipAddress"] = json!("192.0.2.10");
             }
             let wants_forwards = body["forwards"].as_array().is_some_and(|f| !f.is_empty());
-            if let (Some(forwards), true) = (&st.vsock_forwards, wants_forwards) {
+            if let (Some(forwards), true) = (&vsock_forwards, wants_forwards) {
                 vm["vsock"] = json!(true);
                 vm["forwards"] = forwards.clone();
             }

@@ -66,7 +66,7 @@ pub type DesktopPointWindowResolver =
 
 /// `pid` -> the window a pid-only action without a point should mean: the
 /// pid's currently active (focused) window, else its topmost on-screen one.
-/// Keyboard actions (`type_text`, `hotkey`, `press_key`) name no point, and a
+/// Keyboard actions (`type_text`, `press_key`) name no point, and a
 /// multi-window app (GIMP + docks) otherwise refused every one of them.
 pub type PidFallbackWindowResolver = Arc<dyn Fn(i64) -> Option<u64> + Send + Sync + 'static>;
 
@@ -74,7 +74,7 @@ pub type PidFallbackWindowResolver = Arc<dyn Fn(i64) -> Option<u64> + Send + Syn
 pub type SnapshotWindowResolver = Arc<dyn Fn(i64, &str) -> Option<u64> + Send + Sync + 'static>;
 
 /// Call arguments -> who their `element_token` belonged to, and that process's
-/// current snapshots (see `SnapshotStore::token_owner`), so a stale refusal can
+/// current snapshots (see `Observations::token_owner`), so a stale refusal can
 /// name what is current instead of only saying the token is stale.
 pub type TokenPidResolver = Arc<dyn Fn(&Value) -> TokenOwner + Send + Sync + 'static>;
 /// What the platform knows about why a pid has no window, for the
@@ -193,7 +193,15 @@ impl Tool for PidOnlyWindowTargetGuard {
             .await
     }
 
-    async fn invoke(&self, mut args: Value) -> ToolResult {
+    async fn invoke(&self, args: Value) -> ToolResult {
+        self.invoke_recorded(args, None).await
+    }
+
+    async fn invoke_recorded(
+        &self,
+        mut args: Value,
+        click: Option<Arc<crate::recording::DispatchClick>>,
+    ) -> ToolResult {
         if let Some(resolver) = &self.token_pid_resolver {
             if let Err(refusal) =
                 crate::element_token::fill_pid_from_token(&mut args, |args| resolver(args))
@@ -211,11 +219,11 @@ impl Tool for PidOnlyWindowTargetGuard {
                 .get("element_token")
                 .is_some_and(|value| !value.is_null())
         {
-            return self.inner.invoke(args).await;
+            return self.inner.invoke_recorded(args, click).await;
         }
 
         let Some(pid) = args.get("pid").and_then(Value::as_i64) else {
-            return self.inner.invoke(args).await;
+            return self.inner.invoke_recorded(args, click).await;
         };
         // An element addressed through a snapshot belongs to the window that
         // snapshot was taken of (a popup menu, a dialog): route there rather
@@ -231,7 +239,7 @@ impl Tool for PidOnlyWindowTargetGuard {
                 if let Some(object) = args.as_object_mut() {
                     object.insert("window_id".to_owned(), window_id.into());
                 }
-                return self.inner.invoke(args).await;
+                return self.inner.invoke_recorded(args, click).await;
             }
         }
         let candidates = self.candidates.clone();
@@ -272,7 +280,7 @@ impl Tool for PidOnlyWindowTargetGuard {
                 if let Some(object) = args.as_object_mut() {
                     object.insert("window_id".to_owned(), candidate.window_id.into());
                 }
-                self.inner.invoke(args).await
+                self.inner.invoke_recorded(args, click).await
             }
             PidWindowTargetResolution::Ambiguous(candidates) => {
                 if let (Some(resolver), Some((x, y))) =
@@ -289,7 +297,7 @@ impl Tool for PidOnlyWindowTargetGuard {
                             if let Some(object) = args.as_object_mut() {
                                 object.insert("window_id".to_owned(), window_id.into());
                             }
-                            let result = self.inner.invoke(args).await;
+                            let result = self.inner.invoke_recorded(args, click).await;
                             return note_resolved_window(result, candidate);
                         }
                     }
@@ -315,7 +323,7 @@ impl Tool for PidOnlyWindowTargetGuard {
                             if let Some(object) = args.as_object_mut() {
                                 object.insert("window_id".to_owned(), window_id.into());
                             }
-                            let result = self.inner.invoke(args).await;
+                            let result = self.inner.invoke_recorded(args, click).await;
                             return note_resolved_window(result, candidate);
                         }
                     }
@@ -523,6 +531,72 @@ mod tests {
         )));
         assert!(attesting.has_independent_input_lane(&serde_json::json!({"own_seat": true})));
         assert!(!attesting.has_independent_input_lane(&serde_json::json!({})));
+    }
+
+    /// Reports the window of a recorded click it was handed.
+    struct RecordedClickTool(EchoTool);
+
+    #[async_trait]
+    impl Tool for RecordedClickTool {
+        fn def(&self) -> &ToolDef {
+            self.0.def()
+        }
+
+        async fn invoke(&self, _args: Value) -> ToolResult {
+            ToolResult::text("not recorded")
+        }
+
+        async fn invoke_recorded(
+            &self,
+            args: Value,
+            click: Option<Arc<crate::recording::DispatchClick>>,
+        ) -> ToolResult {
+            ToolResult::text("recorded").with_structured(serde_json::json!({
+                "window_id": args["window_id"],
+                "recorded": click.is_some(),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn every_route_through_the_guard_keeps_the_recorded_click() {
+        let guard = PidOnlyWindowTargetGuard::new(
+            Box::new(RecordedClickTool(EchoTool {
+                calls: Arc::default(),
+            })),
+            Arc::new(|pid| match pid {
+                1 => vec![candidate(7)],
+                _ => vec![candidate(7), candidate(8)],
+            }),
+        )
+        .with_snapshot_resolver(Arc::new(|_, handle| (handle == "popup").then_some(9)))
+        .with_point_resolver(Arc::new(|_, _, _| Some(8)))
+        .with_fallback_resolver(Arc::new(|_| Some(7)));
+        for (args, window_id) in [
+            (serde_json::json!({"pid": 1, "window_id": 5}), Some(5)),
+            (serde_json::json!({}), None),
+            (
+                serde_json::json!({"pid": 1, "snapshot_id": "popup"}),
+                Some(9),
+            ),
+            (serde_json::json!({"pid": 1}), Some(7)),
+            (
+                serde_json::json!({"pid": 2, "scope": "desktop", "x": 1, "y": 1}),
+                Some(8),
+            ),
+            (serde_json::json!({"pid": 2}), Some(7)),
+        ] {
+            for click in [
+                None,
+                Some(Arc::new(crate::recording::DispatchClick::new(7, 1))),
+            ] {
+                let recorded = click.is_some();
+                let result = guard.invoke_recorded(args.clone(), click).await;
+                let structured = result.structured_content.expect("reached the tool");
+                assert_eq!(structured["recorded"], recorded, "{args}");
+                assert_eq!(structured["window_id"].as_u64(), window_id, "{args}");
+            }
+        }
     }
 
     #[tokio::test]

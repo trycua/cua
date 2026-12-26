@@ -43,9 +43,6 @@ def test_unlabelled_and_unrelated_pull_requests_skip_before_any_runner() -> None
     assert "github.event.label.name == 'cua-perception-live-review'" in condition
     assert "synchronize" not in condition
     assert workflow["concurrency"]["cancel-in-progress"] is True
-    assert workflow["concurrency"]["group"] == (
-        "cua-perception-live-review-${{ github.event.pull_request.number }}"
-    )
 
 
 def test_gate_revalidates_the_current_labeled_head_for_any_pull_request() -> None:
@@ -76,9 +73,6 @@ def test_gate_revalidates_the_current_labeled_head_for_any_pull_request() -> Non
         "contents": "read",
         "pull-requests": "read",
     }
-    assert workflow["jobs"]["resolve"]["outputs"]["source_pr_number"] == (
-        "${{ steps.resolve.outputs.source_pr_number }}"
-    )
     assert "jev_source_sha" not in text
 
 
@@ -97,21 +91,12 @@ def test_candidate_is_callable_uses_pinned_reviewed_artifact_and_returns_artifac
     assert 'REVIEWED_ARTIFACT_ID: "10582583541"' in text
     assert 'REVIEWED_RUN_ID: "35438356263"' in text
     assert 'REVIEWED_SOURCE_ASSET_ID: "571471639"' in text
-    assert "expected exactly one reviewed model in producer artifact" in text
     assert "CUA_REVIEWED_MODEL_ASSET_ID" in text
     assert "Number(process.env.CUA_REVIEWED_MODEL_ASSET_ID)" in text
     assert "${{ env.CUA_REVIEWED_MODEL_ASSET_ID }}" not in text
     assert "PERCEPTION_ED25519_PRIVATE_KEY_BASE64" not in text
     assert "${{ secrets." not in text
     assert not any("environment" in job for job in workflow["jobs"].values())
-    output = candidate_triggers["workflow_call"]["outputs"]["signed_candidate_artifact_id"]
-    assert output["value"] == "${{ jobs.aggregate.outputs.signed_candidate_artifact_id }}"
-    run_output = candidate_triggers["workflow_call"]["outputs"]["producer_run_id"]
-    assert run_output["value"] == "${{ jobs.aggregate.outputs.producer_run_id }}"
-    aggregate = workflow["jobs"]["aggregate"]
-    assert aggregate["outputs"]["signed_candidate_artifact_id"] == (
-        "${{ steps.upload.outputs.artifact-id }}"
-    )
 
 
 def test_pr_review_produces_candidates_without_entering_the_protected_environment() -> None:

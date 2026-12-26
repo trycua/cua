@@ -31,10 +31,4 @@ describe("plan and usage copy", () => {
     const text = readFileSync(join(SRC, file), "utf8");
     for (const word of OLD_WORDS) expect(text).not.toMatch(word);
   });
-
-  it("the Settings usage row says computers in use", () => {
-    const text = readFileSync(join(SRC, "i18n/locales/en/settings.json"), "utf8");
-    expect(text).toContain("Computers in use right now");
-    expect(text).toContain("computers in use at once");
-  });
 });

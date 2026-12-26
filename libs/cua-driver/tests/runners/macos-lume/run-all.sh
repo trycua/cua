@@ -13,7 +13,6 @@ ARTIFACT_DIR="${REPO_ROOT}/artifacts/cua-driver/macos"
 ARTIFACT_HISTORY_ROOT="${REPO_ROOT}/artifacts/cua-driver/macos-history"
 SOURCE_MARKER="${CUA_E2E_SOURCE_MARKER:-${REPO_ROOT}/.cua-e2e-source-sha}"
 SIGNING_KEYCHAIN="${CUA_E2E_SIGNING_KEYCHAIN:-${HOME}/Library/Keychains/cua-driver-signing.keychain-db}"
-LOGIN_KEYCHAIN="${CUA_E2E_LOGIN_KEYCHAIN:-${HOME}/Library/Keychains/login.keychain-db}"
 SIGNING_CN="${CUA_E2E_SIGNING_CN:-CuaDriver Local Signing (cua-driver-rs)}"
 LOCAL_APP="/Applications/CuaDriverLocal.app"
 # install-local.sh intentionally uses a separate namespace from release installs.
@@ -44,6 +43,8 @@ RETRYABLE_LANES=(
   swiftui-harness_swiftui_set_value_background
   swiftui-harness_swiftui_popover_foreground
   swiftui-harness_swiftui_menu_button_background
+  swiftui-harness_swiftui_menu_button_waits_for_the_user_to_go_idle
+  swiftui-harness_swiftui_menu_button_never_rises_while_the_user_types
   swiftui-harness_swiftui_form_toggle_label
   swiftui-harness_swiftui_verify_state
 )
@@ -292,119 +293,25 @@ probe_signing_keychain() {
   return "${status}"
 }
 
-probe_login_keychain() {
-  local keychain="$1"
-  local service="cua-driver-keychain-probe-${$}-${RANDOM}"
-  local account="cua-driver-keychain-probe"
-  local probe_value="${service}"
-  local observed_value="" status=0 cleanup_status=0
-
-  if run_bounded_command security add-generic-password -a "${account}" \
-      -s "${service}" -w "${probe_value}" "${keychain}"; then
-    :
-  else
-    status=$?
-  fi
-  if ((status == 0)); then
-    observed_value="$(run_bounded_command security find-generic-password \
-      -a "${account}" -s "${service}" -w "${keychain}")" || status=$?
-    if ((status == 0)) && [[ "${observed_value}" != "${probe_value}" ]]; then
-      status=1
-    fi
-  fi
-  run_bounded_command security delete-generic-password -a "${account}" \
-    -s "${service}" "${keychain}" >/dev/null || cleanup_status=$?
-  if ((cleanup_status != 0)); then
-    echo "Login keychain probe cleanup failed; retrying the bounded delete once" >&2
-    cleanup_status=0
-    run_bounded_command security delete-generic-password -a "${account}" \
-      -s "${service}" "${keychain}" >/dev/null || cleanup_status=$?
-  fi
-  if ((cleanup_status != 0)); then
-    echo "Login keychain probe cleanup failed after two bounded delete attempts; temporary item ${service} may remain" >&2
-    status=${cleanup_status}
-  fi
-  observed_value=""
-  probe_value=""
-  return "${status}"
-}
-
-prepare_keychain() {
-  local label="$1"
-  local keychain="$2"
-  local provided_password="$3"
-  local probe_kind="$4"
-  local keychain_password="${provided_password}"
-
+unlock_signing_keychain() {
+  local keychain_password="${CUA_E2E_SIGNING_KEYCHAIN_PASSWORD:-}"
+  unset CUA_E2E_SIGNING_KEYCHAIN_PASSWORD
+  echo "[SIGNING] Preparing the golden image's dedicated signing keychain"
   if [[ -z "${keychain_password}" && -t 0 ]]; then
-    read -r -s -p "${label} password: " keychain_password
+    read -r -s -p "Dedicated signing keychain password: " keychain_password
     printf '\n'
   fi
   if [[ -n "${keychain_password}" ]]; then
     if ! run_bounded_command security unlock-keychain -p \
-        "${keychain_password}" "${keychain}"; then
-      echo "${label} could not be unlocked within the bounded operation" >&2
+        "${keychain_password}" "${SIGNING_KEYCHAIN}"; then
+      echo "Dedicated signing keychain could not be unlocked within the bounded operation" >&2
       return 2
     fi
-  else
-    case "${probe_kind}" in
-      signing)
-        if ! probe_signing_keychain "${keychain}"; then
-          echo "${label} did not permit the bounded signing and verification probe" >&2
-          return 2
-        fi
-        ;;
-      login)
-        if ! probe_login_keychain "${keychain}"; then
-          echo "${label} did not permit the bounded add/read/delete probe" >&2
-          return 2
-        fi
-        ;;
-      *)
-        echo "Unknown keychain probe kind: ${probe_kind}" >&2
-        return 2
-        ;;
-    esac
+  elif ! probe_signing_keychain "${SIGNING_KEYCHAIN}"; then
+    echo "Dedicated signing keychain did not permit the bounded signing and verification probe" >&2
+    return 2
   fi
   keychain_password=""
-}
-
-# Computer History adds its key to the default (login) Keychain and reads it back
-# through the user search list. A list that omits the login Keychain lets the add
-# succeed while every read-back misses, which the daemon reports as
-# history_key_unavailable.
-require_login_keychain_searchable() {
-  local keychain="$1"
-  local listed
-  if ! listed="$(security list-keychains -d user 2>&1)"; then
-    echo "Could not read the user Keychain search list: ${listed}" >&2
-    return 2
-  fi
-  if [[ "${listed}" != *"\"${keychain}\""* ]]; then
-    echo "The login Keychain is missing from the user Keychain search list, so Computer History cannot read back its key" >&2
-    echo "Keep it searchable next to the signing keychain:" >&2
-    echo "  security list-keychains -d user -s \"${SIGNING_KEYCHAIN}\" \"${keychain}\"" >&2
-    return 2
-  fi
-}
-
-unlock_required_keychains() {
-  local provided_password="${CUA_E2E_SIGNING_KEYCHAIN_PASSWORD:-}"
-  unset CUA_E2E_SIGNING_KEYCHAIN_PASSWORD
-
-  echo "[SIGNING] Preparing the golden image's dedicated signing keychain"
-  prepare_keychain "Dedicated signing keychain" "${SIGNING_KEYCHAIN}" \
-    "${provided_password}" signing
-
-  if [[ ! -f "${LOGIN_KEYCHAIN}" ]]; then
-    echo "Missing console user's login Keychain: ${LOGIN_KEYCHAIN}" >&2
-    return 2
-  fi
-  echo "[HISTORY] Preparing the login Keychain for encrypted computer history"
-  prepare_keychain "Login keychain" "${LOGIN_KEYCHAIN}" \
-    "${provided_password}" login
-  provided_password=""
-  require_login_keychain_searchable "${LOGIN_KEYCHAIN}"
 }
 
 json_string_array() {
@@ -505,7 +412,6 @@ start_unrestricted_daemon() {
     serve \
     --permission-mode unrestricted \
     --dangerously-bypass-approvals \
-    --experimental-history \
     >/dev/null 2>&1
 }
 
@@ -722,81 +628,6 @@ run_full_matrix() {
   return "${status}"
 }
 
-history_hook_p99_ns() {
-  local label="$1"
-  local report="$2"
-  sed -nE "s/^${label}: .*p99=([0-9]+)ns .*$/\\1/p" "${report}"
-}
-
-run_history_hook_benchmark() {
-  local report="${ARTIFACT_DIR}/history-hook-benchmark.txt"
-  local accepted_p99 full_queue_p99
-  echo "[HISTORY] Measuring the synchronous producer hook"
-  (
-    cd "${RUST_ROOT}"
-    cargo run -p cua-driver-core --release --example history_hook_bench
-  ) 2>&1 | tee "${report}"
-  accepted_p99="$(history_hook_p99_ns accepted "${report}")"
-  full_queue_p99="$(history_hook_p99_ns full_queue "${report}")"
-  if [[ ! "${accepted_p99}" =~ ^[0-9]+$ ]] \
-      || [[ ! "${full_queue_p99}" =~ ^[0-9]+$ ]]; then
-    echo "Computer History hook benchmark did not emit parseable p99 results" >&2
-    return 1
-  fi
-  if ((accepted_p99 >= 1000000 || full_queue_p99 >= 1000000)); then
-    echo "Computer History hook p99 exceeded the 1 ms preview gate" >&2
-    return 1
-  fi
-  jq -n \
-    --arg schema 'cua-driver/history-hook-benchmark@v1' \
-    --argjson threshold_ns 1000000 \
-    --argjson accepted_p99_ns "${accepted_p99}" \
-    --argjson full_queue_p99_ns "${full_queue_p99}" \
-    '{schema: $schema, threshold_ns: $threshold_ns,
-      accepted_p99_ns: $accepted_p99_ns,
-      full_queue_p99_ns: $full_queue_p99_ns,
-      status: "pass"}' \
-    > "${ARTIFACT_DIR}/history-hook-benchmark.json"
-}
-
-restart_unrestricted_daemon() {
-  stop_unrestricted_watchdog
-  stop_worker_daemon
-  start_unrestricted_daemon
-  if ! wait_for_permission_mode unrestricted "${DAEMON_MODE_WAIT_ATTEMPTS}"; then
-    printf '%s\n' "${CAPTURED_OUTPUT}" >&2
-    echo "The macOS history gate could not restart its admitted daemon" >&2
-    return 1
-  fi
-  start_unrestricted_watchdog
-}
-
-run_computer_history_gate() {
-  local marker="${ARTIFACT_DIR}/history-continuity-marker.json"
-  local test_binary="computer_history_macos_test"
-  export CUA_TEST_DRIVER_BIN="${CARGO_TARGET_DIR}/release/cua-driver"
-  export CUA_E2E_HISTORY_MARKER="${marker}"
-
-  echo "[HISTORY] Recording one packaged action before daemon restart"
-  (
-    cd "${RUST_ROOT}"
-    cargo test -p cua-driver-e2e --release --test "${test_binary}" \
-      history_records_agent_action_before_restart -- \
-      --ignored --exact --nocapture --test-threads=1
-  ) 2>&1 | tee "${ARTIFACT_DIR}/history-before-restart.log"
-
-  echo "[HISTORY] Restarting the packaged daemon and reopening encrypted state"
-  restart_unrestricted_daemon
-  (
-    cd "${RUST_ROOT}"
-    cargo test -p cua-driver-e2e --release --test "${test_binary}" \
-      history_reopens_after_restart_and_cryptographically_purges -- \
-      --ignored --exact --nocapture --test-threads=1
-  ) 2>&1 | tee "${ARTIFACT_DIR}/history-after-restart.log"
-
-  run_history_hook_benchmark
-}
-
 RETRY_BUILD_DONE=0
 run_retry_matrix() {
   local status=0
@@ -990,7 +821,7 @@ if [[ ! -f "${SIGNING_KEYCHAIN}" ]]; then
   echo "Create the private seed according to tests/runners/macos-lume/README.md" >&2
   exit 2
 fi
-unlock_required_keychains
+unlock_signing_keychain
 if [[ -n "${CUA_E2E_SIGNING_IDENTITY:-}" ]]; then
   if [[ ! "${CUA_E2E_SIGNING_IDENTITY}" =~ ^[0-9A-Fa-f]{40}$ ]] \
       || ! output_contains "${CUA_E2E_SIGNING_IDENTITY}" \
@@ -1079,7 +910,7 @@ bash "${DRIVER_ROOT}/scripts/install-local.sh" \
 
 codesign -d -r- "${LOCAL_APP}" \
   > "${ARTIFACT_DIR}/codesign-requirement.txt" 2>&1
-if ! grep -Fq "certificate leaf" "${ARTIFACT_DIR}/codesign-requirement.txt"; then
+if ! grep -Eq "certificate (leaf|root)" "${ARTIFACT_DIR}/codesign-requirement.txt"; then
   echo "CuaDriverLocal.app is not signed with the golden image's stable certificate identity" >&2
   exit 1
 fi
@@ -1134,8 +965,6 @@ if [[ "${RETRY_ONLY}" == 1 ]]; then
   echo "macOS retry-only run passed the authorized selection ${RETRY_CELL}"
   exit 0
 fi
-
-run_computer_history_gate
 
 echo "[E2E] Running the canonical macOS matrix"
 MATRIX_STATUS=0

@@ -4,11 +4,15 @@
   {
    "abstract": "Run the stdio MCP server.",
    "arguments": [],
-   "discussion": "On Windows and Linux, bare cua-driver mcp owns its runtime directly and shuts it down on stdin EOF. On macOS it proxies to CuaDriver.app so desktop permissions retain the app identity. Pass --direct to make the macOS MCP process own the runtime and TCC attribution, or --socket to select an explicit daemon endpoint.",
+   "discussion": "Use apps to select a desktop app and computer to observe and act on it. When policy permits, browser attaches to the selected or front browser and returns tabs and page changes. Pass pid or app on browser to select a process in the same call. Use query to search the page, image for a screenshot, or steps to batch page JavaScript, CDP commands, tab changes and waits. For trajectory recording, use cua-driver recording or the individual tools listed by --legacy-mcp. --pid PID serves only computer, locked to that process. On Windows and Linux, bare cua-driver mcp owns the runtime until stdin closes. On macOS it connects to CuaDriver.app to retain the app identity for desktop permissions. Pass --direct for a process-owned runtime and TCC attribution. --legacy-mcp, --socket, --text-only and embedded hosts serve the full registry.",
    "examples": [
     {
      "command": "cua-driver mcp",
      "description": "Run the stdio MCP server (what MCP clients launch)"
+    },
+    {
+     "command": "cua-driver mcp --allow-foreground --image-format jpeg --image-quality 75",
+     "description": "Allow window activation and default to JPEG screenshots"
     },
     {
      "command": "cua-driver mcp --socket /tmp/cua-driver.sock",
@@ -32,6 +36,24 @@
      "default_value": false,
      "help": "Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note.",
      "name": "text-only",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Allow apps focus, browser targeting and DevTools setup to bring windows forward. Computer input stays in the background.",
+     "name": "allow-foreground",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Allow explicit app focus, foreground input and screen crops. Default delivery is background.",
+     "name": "foreground",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "List the full registry, including the individual browser tools.",
+     "name": "legacy-mcp",
      "short_name": null
     }
    ],
@@ -77,6 +99,30 @@
      "name": "grant",
      "short_name": null,
      "type": "String"
+    },
+    {
+     "default_value": null,
+     "help": "Default screenshot format for computer and browser (png or jpeg). Overrides image.format for this connection.",
+     "is_optional": true,
+     "name": "image-format",
+     "short_name": null,
+     "type": "String"
+    },
+    {
+     "default_value": null,
+     "help": "Default JPEG quality (1 to 95). Overrides image.quality for this connection.",
+     "is_optional": true,
+     "name": "image-quality",
+     "short_name": null,
+     "type": "Number"
+    },
+    {
+     "default_value": null,
+     "help": "Serve only the live computer tool, locked to this process. Owns its runtime on every platform.",
+     "is_optional": true,
+     "name": "pid",
+     "short_name": null,
+     "type": "Number"
     }
    ],
    "subcommands": []
@@ -244,12 +290,6 @@
      "help": "Disable the agent cursor overlay for this daemon.",
      "name": "no-overlay",
      "short_name": null
-    },
-    {
-     "default_value": false,
-     "help": "Admit the encrypted local Computer History early preview for this daemon launch.",
-     "name": "experimental-history",
-     "short_name": null
     }
    ],
    "name": "serve",
@@ -379,24 +419,201 @@
    "subcommands": []
   },
   {
-   "abstract": "Revoke one or all live authorization/session scopes.",
+   "abstract": "Manage live, in-memory runtime grants on a running daemon without restarting.",
    "arguments": [],
-   "discussion": "Revocation is deny-only and never accepts an approval token.",
+   "default_subcommand": "status",
+   "discussion": "Grants are kept only in daemon memory (never written to disk) and apply only in standard permission mode. Granting requires an interactive terminal and daemon-enforced human confirmation (macOS LocalAuthentication or a single-use terminal code). Revocation is deny-only and works without a terminal.",
+   "examples": [
+    {
+     "command": "cua-driver grant",
+     "description": "Show active startup and live grants on the running daemon"
+    }
+   ],
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Emit machine-readable JSON output.",
+     "name": "json",
+     "short_name": null
+    }
+   ],
+   "name": "grant",
+   "options": [
+    {
+     "default_value": null,
+     "help": "Override the daemon socket or named-pipe path.",
+     "is_optional": true,
+     "name": "socket",
+     "short_name": null,
+     "type": "String"
+    }
+   ],
+   "subcommands": [
+    {
+     "abstract": "Grant attachment to existing logged-in Chromium browser profiles without restarting the daemon.",
+     "arguments": [],
+     "discussion": "Requires an interactive terminal (stdin and stderr must be a TTY) and daemon-enforced confirmation. Optional capability manifests still narrow what an agent can access.",
+     "examples": [
+      {
+       "command": "cua-driver grant existing-profile --browser chrome --ttl 30m",
+       "description": "Interactively grant existing-profile attachment for Chrome for 30 minutes"
+      },
+      {
+       "command": "cua-driver grant existing-profile",
+       "description": "Interactively grant existing-profile attachment for all Chromium browsers until exit or revoke"
+      }
+     ],
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable JSON output.",
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "name": "existing-profile",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Chromium browser to grant (chrome, chromium, edge, brave, arc, helium, vivaldi, opera, dia, or all). Repeat for several.",
+       "is_optional": true,
+       "is_repeatable": true,
+       "name": "browser",
+       "short_name": null,
+       "type": "String"
+      },
+      {
+       "default_value": null,
+       "help": "Optional expiry duration between 1s and 24h (for example 30m or 2h). Omit to keep until daemon exit or revoke.",
+       "is_optional": true,
+       "name": "ttl",
+       "short_name": null,
+       "type": "String"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path.",
+       "is_optional": true,
+       "name": "socket",
+       "short_name": null,
+       "type": "String"
+      }
+     ],
+     "subcommands": []
+    },
+    {
+     "abstract": "Show active startup and live grants on the running daemon. The default subcommand.",
+     "arguments": [],
+     "discussion": "",
+     "examples": [
+      {
+       "command": "cua-driver grant status --json",
+       "description": "Show active startup and live grants as JSON"
+      }
+     ],
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable JSON output.",
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "name": "status",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path.",
+       "is_optional": true,
+       "name": "socket",
+       "short_name": null,
+       "type": "String"
+      }
+     ],
+     "subcommands": []
+    },
+    {
+     "abstract": "Immediately revoke an active grant (and close grant-backed browser connections).",
+     "arguments": [
+      {
+       "help": "Grant name to revoke (for example existing-profile).",
+       "is_optional": false,
+       "name": "grant",
+       "type": "String"
+      }
+     ],
+     "discussion": "Deny-only, unprompted, and works without a terminal. To revoke one browser when an 'all' grant is active, revoke the whole grant first and re-grant specific browsers.",
+     "examples": [
+      {
+       "command": "cua-driver grant revoke existing-profile",
+       "description": "Immediately revoke the active existing-profile grant"
+      },
+      {
+       "command": "cua-driver grant revoke existing-profile --browser chrome",
+       "description": "Revoke Chrome from a scoped existing-profile grant"
+      }
+     ],
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Emit machine-readable JSON output.",
+       "name": "json",
+       "short_name": null
+      }
+     ],
+     "name": "revoke",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Revoke only this Chromium browser from a scoped grant. Repeat for several.",
+       "is_optional": true,
+       "is_repeatable": true,
+       "name": "browser",
+       "short_name": null,
+       "type": "String"
+      },
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path.",
+       "is_optional": true,
+       "name": "socket",
+       "short_name": null,
+       "type": "String"
+      }
+     ],
+     "subcommands": []
+    }
+   ]
+  },
+  {
+   "abstract": "Revoke one session, one active grant, or every live authorization scope.",
+   "arguments": [],
+   "discussion": "Revocation is deny-only, works without a terminal, and never accepts an approval token. Pass exactly one of --session, --grant, or --all.",
    "examples": [
     {
      "command": "cua-driver revoke --session 3f9c2a",
      "description": "Stop and revoke one session"
     },
     {
+     "command": "cua-driver revoke --grant existing-profile",
+     "description": "Immediately revoke the active existing-profile grant"
+    },
+    {
      "command": "cua-driver revoke --all",
-     "description": "Stop and revoke every live session"
+     "description": "Stop and revoke every live session and active grant"
     }
    ],
    "flags": [
     {
      "default_value": false,
-     "help": "Stop and revoke every live session.",
+     "help": "Stop and revoke every live session and active grant.",
      "name": "all",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Emit machine-readable JSON output.",
+     "name": "json",
      "short_name": null
     }
    ],
@@ -407,6 +624,23 @@
      "help": "Exact session id to stop and revoke.",
      "is_optional": true,
      "name": "session",
+     "short_name": null,
+     "type": "String"
+    },
+    {
+     "default_value": null,
+     "help": "Active grant name to revoke (for example existing-profile).",
+     "is_optional": true,
+     "name": "grant",
+     "short_name": null,
+     "type": "String"
+    },
+    {
+     "default_value": null,
+     "help": "With --grant, revoke only this Chromium browser from a scoped grant. Repeat for several.",
+     "is_optional": true,
+     "is_repeatable": true,
+     "name": "browser",
      "short_name": null,
      "type": "String"
     },
@@ -496,216 +730,6 @@
      ],
      "flags": [],
      "name": "list",
-     "options": [],
-     "subcommands": []
-    }
-   ]
-  },
-  {
-   "abstract": "Encrypted, metadata-only Computer History early preview: lifecycle and local inspection.",
-   "arguments": [],
-   "default_subcommand": "status",
-   "discussion": "The daemon must be admitted for the preview (`cua-driver serve --experimental-history`); `enable` restarts a local daemon with it when needed.",
-   "examples": [
-    {
-     "command": "cua-driver history",
-     "description": "Print the Computer History state"
-    }
-   ],
-   "flags": [
-    {
-     "default_value": false,
-     "help": "Emit machine-readable output.",
-     "name": "json",
-     "short_name": null
-    }
-   ],
-   "name": "history",
-   "options": [
-    {
-     "default_value": null,
-     "help": "Override the daemon socket or named-pipe path.",
-     "is_optional": true,
-     "name": "socket",
-     "short_name": null,
-     "type": "String"
-    }
-   ],
-   "subcommands": [
-    {
-     "abstract": "Turn on the Computer History preview (admits it on a local daemon if needed).",
-     "arguments": [],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver history enable",
-       "description": "Turn on the Computer History preview"
-      }
-     ],
-     "flags": [],
-     "name": "enable",
-     "options": [],
-     "subcommands": []
-    },
-    {
-     "abstract": "Turn Computer History off; recorded chunks stay until deleted.",
-     "arguments": [],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver history disable",
-       "description": "Turn Computer History off"
-      }
-     ],
-     "flags": [],
-     "name": "disable",
-     "options": [],
-     "subcommands": []
-    },
-    {
-     "abstract": "Pause recording without turning the preview off.",
-     "arguments": [],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver history pause",
-       "description": "Pause recording"
-      }
-     ],
-     "flags": [],
-     "name": "pause",
-     "options": [],
-     "subcommands": []
-    },
-    {
-     "abstract": "Resume recording after pause.",
-     "arguments": [],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver history resume",
-       "description": "Resume recording"
-      }
-     ],
-     "flags": [],
-     "name": "resume",
-     "options": [],
-     "subcommands": []
-    },
-    {
-     "abstract": "Print the Computer History state. The default subcommand.",
-     "arguments": [],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver history status --json",
-       "description": "Print the state as JSON"
-      }
-     ],
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Emit machine-readable output.",
-       "name": "json",
-       "short_name": null
-      }
-     ],
-     "name": "status",
-     "options": [],
-     "subcommands": []
-    },
-    {
-     "abstract": "Seal the current chunk to disk now.",
-     "arguments": [],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver history flush",
-       "description": "Seal the current chunk now"
-      }
-     ],
-     "flags": [],
-     "name": "flush",
-     "options": [],
-     "subcommands": []
-    },
-    {
-     "abstract": "List recent metadata-only events.",
-     "arguments": [
-      {
-       "help": "Most events to print.",
-       "is_optional": true,
-       "name": "limit",
-       "type": "Number"
-      }
-     ],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver history list 20",
-       "description": "List the 20 most recent events"
-      }
-     ],
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Emit machine-readable output.",
-       "name": "json",
-       "short_name": null
-      }
-     ],
-     "name": "list",
-     "options": [],
-     "subcommands": []
-    },
-    {
-     "abstract": "Print one event by its sequence number.",
-     "arguments": [
-      {
-       "help": "Event sequence number.",
-       "is_optional": false,
-       "name": "sequence",
-       "type": "Number"
-      }
-     ],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver history show 42 --json",
-       "description": "Print event 42 as JSON"
-      }
-     ],
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Emit machine-readable output.",
-       "name": "json",
-       "short_name": null
-      }
-     ],
-     "name": "show",
-     "options": [],
-     "subcommands": []
-    },
-    {
-     "abstract": "Delete the encrypted chunks and their native credential-store key. Needs --yes.",
-     "arguments": [],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver history delete --yes",
-       "description": "Delete every recorded chunk and its key"
-      }
-     ],
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Confirm irreversible deletion of encrypted chunks and their native credential-store key.",
-       "name": "yes",
-       "short_name": null
-      }
-     ],
-     "name": "delete",
      "options": [],
      "subcommands": []
     }
@@ -1021,9 +1045,20 @@
       {
        "command": "cua-driver recording start ~/cua-trajectories/demo1",
        "description": "Record turns into a directory"
+      },
+      {
+       "command": "cua-driver recording start ~/cua-trajectories/demo1 --video",
+       "description": "Also record recording.mp4 for `recording render`"
       }
      ],
-     "flags": [],
+     "flags": [
+      {
+       "default_value": false,
+       "help": "Also record the screen to recording.mp4, which `recording render` reads.",
+       "name": "video",
+       "short_name": null
+      }
+     ],
      "name": "start",
      "options": [],
      "subcommands": []
@@ -1187,8 +1222,16 @@
        "type": "String"
       }
      ],
-     "discussion": "Cursor motion defaults are saved keys that apply to sessions started afterwards: cursor.motion.style (signature_arc, spring_settle, magnetic, comet_swoop, adaptive, classic), cursor.motion.timing (native, fitts, fixed) and cursor.motion.effects.<trail|glow|magnet|ripple|squish> (on, off, default). Use default for a key to clear it, or cursor.motion default to clear all. A start_session cursor_motion or a set_agent_cursor_motion call overrides the saved default. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on, off or default and on by default; cursor.rotate is heading (default), lean, off or default. All apply to every cursor at once. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. A value passed on the call always wins.",
+     "discussion": "New packed MCP sessions use image.format (png or jpeg) and image.quality (1 to 95) for screenshots. Use default to restore png or JPEG quality 85. Session flags override saved settings and explicit tool arguments take precedence. Cursor motion defaults are saved keys that apply to sessions started afterwards: cursor.motion.style (signature_arc, spring_settle, magnetic, comet_swoop, adaptive, classic), cursor.motion.timing (native, fitts, fixed) and cursor.motion.effects.<trail|glow|magnet|ripple|squish> (on, off, default). Use default for a key to clear it, or cursor.motion default to clear all. A start_session cursor_motion or a set_agent_cursor call overrides the saved default. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on, off or default and on by default; cursor.rotate is heading (default), lean, off or default. All apply to every cursor at once. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe and run_script getState. Use 0 or default to restore 1000 ms (2000 on the first Linux read, 4000 for Chromium/Electron). A value passed on the call always wins.",
      "examples": [
+      {
+       "command": "cua-driver config set image.format jpeg",
+       "description": "Default to JPEG screenshots in new packed MCP sessions"
+      },
+      {
+       "command": "cua-driver config set image.quality 75",
+       "description": "Set the default JPEG quality"
+      },
       {
        "command": "cua-driver config set max_image_dimension 1568",
        "description": "Downscale screenshots to at most 1568 px"
@@ -1519,7 +1562,7 @@
   {
    "abstract": "Check that Cua Driver works on this computer.",
    "arguments": [],
-   "discussion": "Checks permissions, a screen read, Cua Driver's own pointer, and (macOS) typing in a background TextEdit window that is closed without saving. Exit code is 0 when everything works and 1 when something needs fixing.",
+   "discussion": "Checks the macOS permissions (Linux and Windows have none to check), a screen read, Cua Driver's own pointer, and (macOS) typing in a background TextEdit window that is closed without saving. Exit code is 0 when everything works and 1 when something needs fixing.",
    "examples": [
     {
      "command": "cua-driver test",
@@ -1543,13 +1586,13 @@
    "subcommands": []
   },
   {
-   "abstract": "Print a pasteable install-layout and permission-attribution report.",
+   "abstract": "Print a diagnostic report to paste into an issue.",
    "arguments": [],
-   "discussion": "",
+   "discussion": "On macOS it reports the running build and its code signature, Accessibility and Screen Recording status, the install layout, TCC database rows, and config and state paths. On Windows it reports the running build, whether the daemon's named pipe answers, and the doctor probes.",
    "examples": [
     {
      "command": "cua-driver diagnose",
-     "description": "Print an install and permission report to paste into an issue"
+     "description": "Print a diagnostic report to paste into an issue"
     }
    ],
    "flags": [],
@@ -1649,13 +1692,13 @@
    "options": [],
    "subcommands": [
     {
-     "abstract": "Show the setting and the desktop entry. The default subcommand.",
+     "abstract": "Show the setting, the desktop entry and the Cua KWin helper. The default subcommand.",
      "arguments": [],
      "discussion": "",
      "examples": [
       {
        "command": "cua-driver kwin-capture status",
-       "description": "Show the setting and the desktop entry"
+       "description": "Show the setting, the desktop entry and the Cua KWin helper"
       }
      ],
      "flags": [],
@@ -1666,7 +1709,7 @@
     {
      "abstract": "Turn it on; on KWin 6.7 and older also write the desktop entry KWin checks.",
      "arguments": [],
-     "discussion": "A screenshot Deny saved in the desktop portal keeps it off unless --override-portal-deny is given.",
+     "discussion": "A screenshot Deny saved in the desktop portal keeps it off unless --override-portal-deny is given. Also loads the Cua KWin helper, when it is installed, and has KWin start it with every session.",
      "examples": [
       {
        "command": "cua-driver kwin-capture on",
@@ -1686,7 +1729,7 @@
      "subcommands": []
     },
     {
-     "abstract": "Turn it off and remove the desktop entry.",
+     "abstract": "Turn it off, remove the desktop entry and unload the Cua KWin helper.",
      "arguments": [],
      "discussion": "",
      "examples": [
@@ -2423,7 +2466,7 @@
   {
    "abstract": "Configure a session's agent cursor from the command line.",
    "arguments": [],
-   "discussion": "Forwards to the set_agent_cursor_motion tool on the running daemon. Fields you leave out keep their current value.",
+   "discussion": "Forwards to the set_agent_cursor tool on the running daemon. Fields you leave out keep their current value.",
    "examples": [
     {
      "command": "cua-driver cursor motion --session demo --style magnetic",
@@ -2555,7 +2598,7 @@
   },
   {
    "code": 64,
-   "meaning": "Usage error: an unknown or missing subcommand or argument, or conflicting flags (for example `revoke` without exactly one of `--session` or `--all`, or an authorization flag passed to `mcp`)."
+   "meaning": "Usage error: an unknown or missing subcommand or argument, or conflicting flags (for example `revoke` without exactly one of `--session`, `--grant`, or `--all`, or an authorization flag passed to `mcp`)."
   }
  ],
  "name": "cua-driver"

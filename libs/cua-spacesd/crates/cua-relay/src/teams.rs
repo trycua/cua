@@ -30,7 +30,7 @@
 //! Persisted as one JSON file (atomic replace) next to the machine
 //! directory; in memory without one.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -193,6 +193,77 @@ pub struct TeamAudit {
     pub machine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+type ApprovedDevices = HashMap<String, HashMap<String, HashSet<String>>>;
+
+/// Point-in-time indexed view of team grants, memberships and device approvals
+/// for one mesh map recomputation pass.
+#[derive(Default)]
+pub(crate) struct TeamsSnapshot {
+    /// `machine_id -> [(team_id, grant_owner)]`.
+    grants_by_machine: HashMap<String, Vec<(String, String)>>,
+    /// `team_id -> { account }`.
+    members_by_team: HashMap<String, HashSet<String>>,
+    /// `team_id -> [machine_id]`.
+    machines_by_team: HashMap<String, Vec<String>>,
+    /// `account -> [team_id]`.
+    teams_by_account: HashMap<String, Vec<String>>,
+    /// `account -> device -> { team_id }` where the first record was approved.
+    approved_devices: ApprovedDevices,
+}
+
+impl TeamsSnapshot {
+    pub(crate) fn teams_for(&self, machine: &str, owner: &str, account: &str) -> Vec<&str> {
+        let Some(grants) = self.grants_by_machine.get(machine) else {
+            return Vec::new();
+        };
+        grants
+            .iter()
+            .filter(|(team, grant_owner)| {
+                grant_owner == owner
+                    && self
+                        .members_by_team
+                        .get(team)
+                        .is_some_and(|members| members.contains(account))
+            })
+            .map(|(team, _)| team.as_str())
+            .collect()
+    }
+
+    pub(crate) fn accounts_for_machine<'a>(
+        &'a self,
+        machine: &str,
+        owner: &'a str,
+    ) -> impl Iterator<Item = &'a str> {
+        self.grants_by_machine
+            .get(machine)
+            .into_iter()
+            .flatten()
+            .filter(move |(_, grant_owner)| grant_owner == owner)
+            .filter_map(|(team, _)| self.members_by_team.get(team))
+            .flat_map(|members| members.iter().map(String::as_str))
+    }
+
+    pub(crate) fn machines_for_account(&self, account: &str) -> impl Iterator<Item = &str> {
+        self.teams_by_account
+            .get(account)
+            .into_iter()
+            .flatten()
+            .filter_map(|team| self.machines_by_team.get(team))
+            .flat_map(|machines| machines.iter().map(String::as_str))
+    }
+
+    pub(crate) fn device_approved_any(&self, teams: &[&str], account: &str, device: &str) -> bool {
+        let Some(approved) = self
+            .approved_devices
+            .get(account)
+            .and_then(|by_device| by_device.get(device))
+        else {
+            return false;
+        };
+        teams.iter().any(|team| approved.contains(*team))
+    }
 }
 
 /// A team.
@@ -1478,6 +1549,57 @@ impl Teams {
                 .and_then(|t| t.device(account, device))
                 .is_some_and(|d| d.state == DeviceApproval::Approved)
         })
+    }
+
+    /// Indexed snapshot of team memberships, machine grants and device
+    /// approvals for one mesh map recomputation pass (one lock).
+    pub(crate) fn mesh_snapshot(&self) -> TeamsSnapshot {
+        let state = self.state.lock().expect("teams");
+        let mut snap = TeamsSnapshot::default();
+        for t in state.teams.values() {
+            let mut members = HashSet::with_capacity(t.members.len());
+            for m in &t.members {
+                if members.insert(m.account.clone()) {
+                    snap.teams_by_account
+                        .entry(m.account.clone())
+                        .or_default()
+                        .push(t.id.clone());
+                }
+            }
+            snap.members_by_team.insert(t.id.clone(), members);
+            let mut machines = Vec::with_capacity(t.grants.len());
+            for (machine_id, grant) in &t.grants {
+                snap.grants_by_machine
+                    .entry(machine_id.clone())
+                    .or_default()
+                    .push((t.id.clone(), grant.owner.clone()));
+                machines.push(machine_id.clone());
+            }
+            snap.machines_by_team.insert(t.id.clone(), machines);
+            let mut seen_devices: HashSet<(&str, &str)> = HashSet::new();
+            for d in &t.devices {
+                if seen_devices.insert((d.account.as_str(), d.device.as_str()))
+                    && d.state == DeviceApproval::Approved
+                {
+                    snap.approved_devices
+                        .entry(d.account.clone())
+                        .or_default()
+                        .entry(d.device.clone())
+                        .or_default()
+                        .insert(t.id.clone());
+                }
+            }
+        }
+        snap
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_team_for_test(&self, team: Team) {
+        self.state
+            .lock()
+            .expect("teams")
+            .teams
+            .insert(team.id.clone(), team);
     }
 
     /// [`Self::check_device`] across the teams a machine is reached

@@ -184,6 +184,9 @@ pub fn spawn_blocking<T: Send + 'static>(
 /// something is sent that needs no focus loan: an accessibility write, a menu
 /// action, an activation, a script or an app launch.
 pub fn check_abort() -> anyhow::Result<()> {
+    if !crate::preemption::ever_armed() {
+        return Ok(());
+    }
     CURRENT
         .try_with(Dispatch::check_abort)
         .unwrap_or_else(|_| crate::preemption::admit_send_since(None))

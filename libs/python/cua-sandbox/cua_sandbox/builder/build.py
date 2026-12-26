@@ -20,6 +20,7 @@ import json
 import logging
 import re
 import shlex
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -463,6 +464,9 @@ async def create_session_disk(
     image. If the image carries a direct disk
     path and no layers, that disk is returned as-is (no overlay).
 
+    An existing file is never overwritten: if ``name`` already has an overlay,
+    the new one gets a unique suffix.
+
     Returns the disk path to boot.
     """
     # If image has a direct disk path and nothing to bake in, use it directly
@@ -490,7 +494,7 @@ async def create_session_disk(
     # Create ephemeral session overlay
     session_disk = session_overlay_path(name)
     if session_disk.exists():
-        session_disk.unlink()
+        session_disk = session_disk.with_stem(f"{session_disk.stem}-{uuid.uuid4().hex[:8]}")
     create_overlay(backing, session_disk)
 
     return session_disk

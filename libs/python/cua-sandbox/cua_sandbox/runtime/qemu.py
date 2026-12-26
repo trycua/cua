@@ -274,6 +274,8 @@ class QEMUBaremetalRuntime(Runtime):
         self.extra_args = extra_args or []
         self.use_sdk = use_sdk
         self._processes: dict[str, subprocess.Popen] = {}
+        # Overlays this runtime created for ephemeral VMs, the only disks it may delete.
+        self._session_disks: dict[str, Path] = {}
 
     def _qemu_bin(self) -> str:
         from cua_sandbox.runtime.qemu_installer import qemu_bin
@@ -339,15 +341,22 @@ class QEMUBaremetalRuntime(Runtime):
 
         from cua_sandbox.builder.build import create_session_disk, has_build_work
 
+        self._session_disks.pop(name, None)
         # If image has build work or no direct disk path, use the builder to resolve
+        overlay: Optional[Path] = None
         if not opts.get("disk_path") and not image._disk_path and image.kind == "vm":
-            disk_path = str(await create_session_disk(image, name))
+            overlay = await create_session_disk(image, name)
+            disk_path = str(overlay)
         elif has_build_work(image) and (image._disk_path or opts.get("disk_path")):
             # Has a base disk AND user layers/env/files — build user image + session overlay
             base = Path(opts.get("disk_path") or image._disk_path)
-            disk_path = str(await create_session_disk(image, name, base_disk=base))
+            overlay = await create_session_disk(image, name, base_disk=base)
+            disk_path = str(overlay)
         else:
             disk_path = opts.get("disk_path") or image._disk_path
+
+        if overlay is not None and ephemeral:
+            self._session_disks[name] = Path(overlay)
 
         if not disk_path:
             raise ValueError(
@@ -361,8 +370,6 @@ class QEMUBaremetalRuntime(Runtime):
             self._iso_path = disk_path
             disk_path = str(self._create_disk_for_iso(name, opts.get("disk_size_gb", 32)))
             logger.info(f"Created qcow2 disk for ISO install: {disk_path}")
-
-        self._session_disk = Path(disk_path) if ephemeral else None
 
         from cua_sandbox.runtime.docker import _find_free_port
 
@@ -509,6 +516,7 @@ class QEMUBaremetalRuntime(Runtime):
             # daemonize mode: QEMU forks to background and parent exits immediately
             result = subprocess.run(cmd, capture_output=True, text=True)
             if result.returncode != 0:
+                self._remove_session_disk(name)
                 raise RuntimeError(f"QEMU launch failed: {result.stderr}")
         else:
             # Popen mode: keep reference to the process (Windows, or when -daemonize removed)
@@ -519,6 +527,7 @@ class QEMUBaremetalRuntime(Runtime):
             time.sleep(2)
             if proc.poll() is not None:
                 stderr = proc.stderr.read().decode() if proc.stderr else ""
+                self._remove_session_disk(name)
                 raise RuntimeError(f"QEMU launch failed (exit {proc.returncode}): {stderr}")
 
         use_qmp = is_android or self.use_qmp_transport
@@ -682,6 +691,17 @@ class QEMUBaremetalRuntime(Runtime):
 
         return cmd
 
+    def _remove_session_disk(self, name: str) -> None:
+        """Delete the overlay this runtime created for ``name``, if any."""
+        session_disk = self._session_disks.pop(name, None)
+        if session_disk is None:
+            return
+        try:
+            session_disk.unlink(missing_ok=True)
+            logger.info(f"Removed session disk: {session_disk}")
+        except OSError as exc:
+            logger.warning(f"Could not remove session disk {session_disk}: {exc}")
+
     async def stop(self, name: str) -> None:
         if self._is_native(name):
             await self._native_runtime().delete(name)
@@ -709,14 +729,7 @@ class QEMUBaremetalRuntime(Runtime):
             except Exception as e:
                 logger.warning(f"Failed to stop QEMU VM {name}: {e}")
 
-        # Clean up ephemeral session disk
-        session_disk = getattr(self, "_session_disk", None)
-        if session_disk and session_disk.exists() and "sessions" in str(session_disk):
-            try:
-                session_disk.unlink()
-                logger.info(f"Removed session disk: {session_disk}")
-            except OSError:
-                pass
+        self._remove_session_disk(name)
 
         from cua_sandbox import sandbox_state
 
@@ -978,6 +991,8 @@ class QEMUWSL2Runtime(Runtime):
         self.arch = arch
         self.extra_args = extra_args or []
         self._processes: dict[str, subprocess.Popen] = {}
+        # Overlays this runtime created for ephemeral VMs, the only disks it may delete.
+        self._session_disks: dict[str, Path] = {}
 
     @staticmethod
     def _wsl(cmd: str, timeout: float = 30) -> str:
@@ -1055,22 +1070,27 @@ class QEMUWSL2Runtime(Runtime):
 
         from cua_sandbox.builder.build import create_session_disk, has_build_work
 
+        self._session_disks.pop(name, None)
         # Resolve disk path
+        overlay: Optional[Path] = None
         if not opts.get("disk_path") and not image._disk_path and image.kind == "vm":
-            disk_path = str(await create_session_disk(image, name))
+            overlay = await create_session_disk(image, name)
+            disk_path = str(overlay)
         elif has_build_work(image) and (image._disk_path or opts.get("disk_path")):
             base = Path(opts.get("disk_path") or image._disk_path)
-            disk_path = str(await create_session_disk(image, name, base_disk=base))
+            overlay = await create_session_disk(image, name, base_disk=base)
+            disk_path = str(overlay)
         else:
             disk_path = opts.get("disk_path") or image._disk_path
+
+        if overlay is not None and ephemeral:
+            self._session_disks[name] = Path(overlay)
 
         if not disk_path:
             raise ValueError(
                 "WSL2 QEMU requires a disk image path. "
                 "Use Image.from_file('/path/to/disk.qcow2') or pass disk_path='...'"
             )
-
-        self._session_disk = Path(disk_path) if ephemeral else None
 
         memory = opts.get("memory_mb", self.memory_mb)
         cpus = opts.get("cpu_count", self.cpu_count)
@@ -1148,6 +1168,7 @@ class QEMUWSL2Runtime(Runtime):
             timeout=30,
         )
         if result.returncode != 0:
+            self._remove_session_disk(name)
             raise RuntimeError(f"QEMU WSL2 launch failed: {result.stderr}")
 
         info = RuntimeInfo(
@@ -1158,6 +1179,17 @@ class QEMUWSL2Runtime(Runtime):
         )
         await self.is_ready(info)
         return info
+
+    def _remove_session_disk(self, name: str) -> None:
+        """Delete the overlay this runtime created for ``name``, if any."""
+        session_disk = self._session_disks.pop(name, None)
+        if session_disk is None:
+            return
+        try:
+            session_disk.unlink(missing_ok=True)
+            logger.info(f"Removed session disk: {session_disk}")
+        except OSError as exc:
+            logger.warning(f"Could not remove session disk {session_disk}: {exc}")
 
     async def stop(self, name: str) -> None:
         native = getattr(self, "_native", None)
@@ -1173,13 +1205,7 @@ class QEMUWSL2Runtime(Runtime):
         except Exception as e:
             logger.warning(f"Failed to stop QEMU VM {name} in WSL2: {e}")
 
-        session_disk = getattr(self, "_session_disk", None)
-        if session_disk and session_disk.exists() and "sessions" in str(session_disk):
-            try:
-                session_disk.unlink()
-                logger.info(f"Removed session disk: {session_disk}")
-            except OSError:
-                pass
+        self._remove_session_disk(name)
 
     async def is_ready(self, info: RuntimeInfo, timeout: float = 120) -> bool:
         # Daemon-agnostic: the VM process is up; the interfaces wait for

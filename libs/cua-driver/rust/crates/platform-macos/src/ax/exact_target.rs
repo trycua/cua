@@ -571,6 +571,30 @@ unsafe fn ax_window_records(
     (records, union.complete, false)
 }
 
+/// The refusal for `pid` once a request to it failed with
+/// `kAXErrorAPIDisabled`.
+pub(crate) fn accessibility_denied_refusal(
+    pid: i32,
+    window_id: Option<u32>,
+) -> cua_driver_core::background_input::BackgroundRefusal {
+    cua_driver_core::background_input::accessibility_denied_refusal(
+        pid,
+        window_id,
+        crate::permissions::accessibility_scope().to_denied_scope(),
+    )
+}
+
+/// Whether `pid` refuses accessibility now. One read, for an action that
+/// failed after the gate admitted it. A denial is answered at once, so an app
+/// that is only slow costs at most the shortest messaging timeout.
+pub(crate) fn denies_accessibility(pid: i32) -> bool {
+    use super::bindings::{copy_ax_windows_or_error, kAXErrorAPIDisabled};
+    Ax::app(pid).is_some_and(|app| unsafe {
+        super::responsiveness::apply_messaging_timeout(*app, None, 0.0);
+        copy_ax_windows_or_error(*app).is_err_and(|error| error == kAXErrorAPIDisabled)
+    })
+}
+
 fn accessibility_denied_from_ax(
     api_disabled: bool,
     scope: impl FnOnce() -> crate::permissions::AccessibilityScope,

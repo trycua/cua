@@ -343,9 +343,10 @@ pub use cua_driver_core::delivery::DeliveryMode;
 /// requested target, and the safe next route when one exists. No actuator ran.
 pub(crate) fn background_refusal_result(
     pid: i32,
-    window_id: u32,
+    window_id: impl Into<Option<u32>>,
     refusal: &cua_driver_core::background_input::BackgroundRefusal,
 ) -> cua_driver_core::protocol::ToolResult {
+    let window_id: Option<u32> = window_id.into();
     let mut structured = serde_json::json!({
         "code": refusal.code,
         "effect": "refused",

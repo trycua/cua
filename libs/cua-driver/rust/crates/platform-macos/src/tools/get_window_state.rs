@@ -2612,7 +2612,7 @@ fn accessibility_denied_escalation(
         }
     };
     format!(
-        "observation-only: the screenshot in this response IS the requested window, but \
+        "observation-only: any screenshot in this response IS the requested window, but \
          background input is refused and foreground escalation will not grant accessibility \
          access. {action}"
     )

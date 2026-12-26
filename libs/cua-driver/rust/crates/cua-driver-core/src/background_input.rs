@@ -95,6 +95,26 @@ pub fn accessibility_denied_explanation(scope: AccessibilityDeniedScope) -> &'st
     }
 }
 
+/// The refusal for an app that denied accessibility, whether the gate saw it
+/// or a request after the gate did. It advises no input route: fronting the
+/// window does not grant access.
+pub fn accessibility_denied_refusal(
+    pid: i32,
+    window_id: Option<u32>,
+    scope: AccessibilityDeniedScope,
+) -> BackgroundRefusal {
+    let window = window_id.map_or(String::new(), |id| format!(" window {id}"));
+    BackgroundRefusal {
+        code: refusal_codes::ACCESSIBILITY_DENIED,
+        reason: format!(
+            "pid {pid}{window} refused accessibility (kAXErrorAPIDisabled): {}; background \
+             input is refused and foreground escalation will not grant access",
+            accessibility_denied_explanation(scope)
+        ),
+        advice: None,
+    }
+}
+
 /// Fresh facts about one exact target, gathered by the platform shell.
 ///
 /// Unknown facts must stay unknown: gatherers must not guess a value merely to
@@ -334,18 +354,11 @@ pub fn decide_background_input(
     // not an off-Space or unresolved window. Advising foreground input would
     // fail or silently drop events, so name the cause and advise no input route.
     if let Some(scope) = facts.accessibility_denied {
-        return refuse(
-            refusal_codes::ACCESSIBILITY_DENIED,
-            format!(
-                "pid {} window {} refused accessibility (kAXErrorAPIDisabled): {}; \
-                 background input is refused and foreground escalation will not grant \
-                 access",
-                target.pid,
-                target.window_id,
-                accessibility_denied_explanation(scope)
-            ),
-            None,
-        );
+        return BackgroundInputDecision::Refuse(accessibility_denied_refusal(
+            target.pid,
+            Some(target.window_id),
+            scope,
+        ));
     }
 
     match facts.element {

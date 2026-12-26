@@ -1219,7 +1219,7 @@ impl super::backend::Native {
                     if let Some(refusal) =
                         super::impl_::refuse_blocked_window(pid, hwnd, None, "click")
                     {
-                        return refusal;
+                        return *background_click_refusal(refusal, &failed_calls, idx);
                     }
                 }
                 let posted = spawn_blocking({
@@ -1239,7 +1239,11 @@ impl super::backend::Native {
                         ActionTransport::WindowsPostMessage,
                         failed_calls,
                     ),
-                    Ok(Err(error)) => ToolResult::error(error.to_string()),
+                    Ok(Err(error)) => background_send_failure(
+                        ToolResult::error(error.to_string()),
+                        &failed_calls,
+                        idx,
+                    ),
                     Err(error) => ToolResult::error(format!("Task error: {error}")),
                 };
             }

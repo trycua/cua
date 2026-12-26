@@ -148,7 +148,7 @@ impl Dispatch<wl_output::WlOutput, usize> for Report {
                 height,
                 ..
             } => {
-                if super::is_current_output_mode(flags) {
+                if super::connection::is_current_output_mode(flags) {
                     rect.mode_width = width;
                     rect.mode_height = height;
                 }
@@ -260,10 +260,20 @@ const FIRST_UNDISTORTED_RELEASE: (u32, u32) = (6, 6);
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DistortedCapture {
     pub outputs: Vec<String>,
-    pub kwin_version: String,
+    kwin_version: String,
 }
 
 impl DistortedCapture {
+    /// What a reply that shows this capture adds to its text.
+    pub(crate) fn note(&self) -> String {
+        format!(
+            "; KWin {} captures rotated output {} distorted: this screenshot does \
+             not match the screen there, and desktop input there is refused",
+            self.kwin_version,
+            self.outputs.join(", ")
+        )
+    }
+
     /// Refuse a layout point on one of these outputs: a pixel read off the
     /// screenshot there is not that point on the screen.
     pub(crate) fn admit(

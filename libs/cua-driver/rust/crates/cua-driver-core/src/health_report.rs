@@ -137,6 +137,8 @@ pub struct CheckData {
     pub capture_ready_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_warmup_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessibility_scope: Option<String>,
 }
 
 impl CheckData {
@@ -158,6 +160,7 @@ impl CheckData {
             && self.capture_ready.is_none()
             && self.capture_ready_reason.is_none()
             && self.capture_warmup_ms.is_none()
+            && self.accessibility_scope.is_none()
     }
 }
 
@@ -1010,6 +1013,11 @@ mod tests {
         assert!(CheckData::default().is_empty());
         assert!(!CheckData {
             capture_ready: Some(false),
+            ..Default::default()
+        }
+        .is_empty());
+        assert!(!CheckData {
+            accessibility_scope: Some("per_app".into()),
             ..Default::default()
         }
         .is_empty());

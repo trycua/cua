@@ -214,6 +214,7 @@ fn popup_key_refusal(
     })
 }
 
+#[cfg(test)]
 fn should_clear_after_gate(
     has_snapshot: bool,
     elapsed: std::time::Duration,
@@ -239,7 +240,7 @@ pub(super) fn press_background_key(
     modifiers: &[&str],
 ) -> anyhow::Result<()> {
     let Some(route) = crate::windows::PanelRoute::find(pid, Some(wid), true) else {
-        return crate::input::keyboard::press_key(pid, key, modifiers);
+        return crate::input::keyboard::press_key_direct(pid, key, modifiers);
     };
     if !crate::input::keyboard::press_key_while(route.recipient, key, modifiers, || {
         route.holds(pid, Some(wid))
@@ -331,6 +332,7 @@ impl super::backend::Native {
                 crate::input::keyboard::press_key_global(prompt, &key_for_input, &modifier_refs)
             })
             .await;
+            crate::apps::invalidate_frontmost_pid_cache();
             return match result {
                 Ok(Ok(())) => cua_driver_core::os_backend::desktop_input_result(
                     format!("Pressed '{key}' on the desktop."),
@@ -388,7 +390,7 @@ impl super::backend::Native {
             }
         }
         let pre_focus_ptr: Option<usize> = pre_focus_guard.as_ref().map(|g| g.as_ptr());
-        let mut pre_key_windows = crate::windows::OnScreenWindows::default();
+        let mut action_snapshot = crate::windows::ActionWindowSnapshot::default();
 
         // An arrow, Space or Return on a closed popup button opens its menu,
         // and in a window another app covers that raises the window above the
@@ -399,7 +401,7 @@ impl super::backend::Native {
             if key_may_open_background_popup(fg, point.is_some(), &key, &modifier_refs) {
                 let target = pre_focus_guard.clone();
                 let doing = format!("pressing \"{display_key}\"");
-                let mut windows = std::mem::take(&mut pre_key_windows);
+                let mut windows = std::mem::take(action_snapshot.on_screen_mut());
                 let outcome = spawn_blocking(move || {
                     let refusal = popup_key_refusal(
                         pid,
@@ -417,7 +419,7 @@ impl super::backend::Native {
                     if let Some(refusal) = refusal {
                         return refusal;
                     }
-                    pre_key_windows = windows;
+                    *action_snapshot.on_screen_mut() = windows;
                 }
             }
         }
@@ -435,7 +437,7 @@ impl super::backend::Native {
                     // Menu-equivalent lookup walks AX menus and may acquire a
                     // key scope or run focus_by_pixel; discard any earlier
                     // snapshot before entering it.
-                    pre_key_windows.clear();
+                    action_snapshot.invalidate_after_mutation();
                 }
                 let chord_display = super::menu_equivalent::format_chord_display(&modifiers, &key);
                 match super::menu_equivalent::try_run_background_menu_equivalent(
@@ -466,11 +468,13 @@ impl super::backend::Native {
                 .await
                 {
                     super::menu_equivalent::BackgroundMenuDispatch::Handled(result) => {
+                        crate::apps::invalidate_frontmost_pid_cache();
                         return result;
                     }
                     super::menu_equivalent::BackgroundMenuDispatch::FallThrough(scope) => {
                         if scope.is_some() {
-                            pre_key_windows.clear();
+                            action_snapshot.invalidate_after_mutation();
+                            crate::apps::invalidate_frontmost_pid_cache();
                         }
                         key_scope = scope;
                     }
@@ -486,7 +490,7 @@ impl super::backend::Native {
         // including the px focus click. delivery_mode:"foreground" stays the
         // caller's explicit last resort and is not gated here.
         if !fg && point.is_none() && element_index.is_none() && is_paste_combo(&modifiers, &key) {
-            pre_key_windows.clear();
+            action_snapshot.on_screen_mut().clear();
             if let Some(wid) = window_id {
                 let chrome = spawn_blocking(move || {
                     super::type_text::is_browser_pid(pid)
@@ -511,30 +515,31 @@ impl super::backend::Native {
 
         let under_lock = match window_id.filter(|_| !fg) {
             Some(wid) => {
-                let gate_started = std::time::Instant::now();
                 let action = super::window_keyboard_action(
                     cua_driver_core::background_input::BackgroundAction::GenericKey,
                 );
-                let admitted = match super::gate_background_keys(
+                let initial_window = action_snapshot.cached_window_description(wid).cloned();
+                let outcome = match super::gate_background_keys_with_window(
                     pid,
                     wid,
                     pre_focus_ptr,
                     action,
                     locked_input,
+                    initial_window,
                 )
                 .await
                 {
-                    Ok(under_lock) => under_lock,
+                    Ok(outcome) => outcome,
                     Err(refusal) => return refusal,
                 };
-                if should_clear_after_gate(
-                    pre_key_windows.as_deref().is_some(),
-                    gate_started.elapsed(),
-                    cua_driver_core::background_retry::RetryPolicy::DEFAULT,
-                ) {
-                    pre_key_windows.clear();
+                if outcome.retried {
+                    action_snapshot.invalidate_after_mutation();
                 }
-                admitted
+                if let Some(window) = outcome.window {
+                    action_snapshot.seed_window_description(window);
+                }
+                action_snapshot.seed_focused_window(outcome.focused_window, outcome.gate_epoch);
+                outcome.under_lock
             }
             None => false,
         };
@@ -544,19 +549,29 @@ impl super::backend::Native {
         // Under a lock it cannot be confirmed, and the caller accepted that.
         let _key_scope = match key_scope {
             Some(scope) => Some(scope),
-            None => match super::acquire_key_scope(pid, window_id, fg || under_lock).await {
-                Ok(scope) => scope,
-                Err(refusal) => return refusal,
-            },
+            None => {
+                let known_focused = action_snapshot.cached_focused_window();
+                match super::acquire_key_scope_with_focused(
+                    pid,
+                    window_id,
+                    fg || under_lock,
+                    known_focused,
+                )
+                .await
+                {
+                    Ok(scope) => scope,
+                    Err(refusal) => return refusal,
+                }
+            }
         };
-        if pre_key_windows.as_deref().is_some()
+        if action_snapshot.on_screen().as_deref().is_some()
             && _key_scope.as_ref().is_some_and(|scope| {
                 scope.posted_records()
                     || crate::input::pointer_toolkit::detect(pid)
                         == Some(crate::input::pointer_toolkit::PointerReadingToolkit::GdkQuartz)
             })
         {
-            pre_key_windows.clear();
+            action_snapshot.on_screen_mut().clear();
         }
 
         if let (true, Some(wid), Some(_)) = (under_lock, window_id, point) {
@@ -568,7 +583,7 @@ impl super::backend::Native {
         // plain background path (the focus-click already handled fronting if fg).
         let px_focus = point.is_some();
         if let Some(point) = point {
-            pre_key_windows.clear();
+            action_snapshot.invalidate_after_mutation();
             if let Err(e) = super::focus_by_pixel(
                 &self.state,
                 cua_driver_core::os_backend::FocusClick {
@@ -591,7 +606,7 @@ impl super::backend::Native {
         // snapshotting windows, or entering foreground HID activation so a
         // closed window fails fast instead of waiting on focus settle.
         if fg && !px_focus {
-            pre_key_windows.clear();
+            action_snapshot.on_screen_mut().clear();
             if let Some(wid) = window_id {
                 match spawn_blocking(move || {
                     crate::input::skylight::check_window_owner(pid as libc::pid_t, wid)
@@ -613,11 +628,15 @@ impl super::backend::Native {
         // a named session's cursor on the element, or its remembered position,
         // or the window centre, so a keyboard-first session stays visible.
         if !px_focus {
-            super::cursor_tools::position_keyboard_cursor(
+            let known_bounds = window_id
+                .and_then(|wid| action_snapshot.cached_window_description(wid))
+                .map(|w| w.bounds.clone());
+            super::cursor_tools::position_keyboard_cursor_with_bounds(
                 &self.state,
                 &call,
                 window_id,
                 pre_focus_guard.as_ref(),
+                known_bounds,
             )
             .await;
         }
@@ -630,16 +649,18 @@ impl super::backend::Native {
         // The AX focus_element() pre-write also runs inside the closure
         // so any reflex activations it triggers are caught by both the
         // wildcard snapshot suppressor and the targeted FocusGuard lease.
-        let prior_front = KEY_FOCUS.prior();
-        let snapshot =
-            WindowChangeDetector::snapshot_with_windows(prior_front, &mut pre_key_windows);
+        let prior_front = action_snapshot.prior_front();
+        let snapshot = WindowChangeDetector::snapshot_with_windows(
+            prior_front,
+            action_snapshot.on_screen_mut(),
+        );
         let prompt = call.prompt;
 
-        let result = KEY_FOCUS.suppressed_over(
+        let result = KEY_FOCUS.suppressed(
             (!fg).then_some(pid),
             prior_front,
             "press_key.CGEvent",
-            pre_key_windows.as_deref().map(stacked),
+            action_snapshot.on_screen().as_deref().map(stacked),
             || async move {
                 spawn_blocking(move || {
                     let pre_focus_ptr = pre_focus_guard.as_ref().map(|guard| guard.as_ptr());
@@ -679,7 +700,7 @@ impl super::backend::Native {
                             });
                         }
                         return dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
-                            crate::input::skylight::with_foreground_hid_activation(
+                            crate::input::skylight::with_foreground_hid_activation_verified_owner(
                                 pid as libc::pid_t,
                                 wid,
                                 || {
@@ -734,7 +755,9 @@ impl super::backend::Native {
         )
         .await;
 
+        crate::apps::invalidate_frontmost_pid_cache();
         let changes = snapshot.detect_async().await;
+        crate::apps::invalidate_frontmost_pid_cache();
 
         let delivery_outcome = match result {
             Ok(result) => map_delivery_outcome(result),

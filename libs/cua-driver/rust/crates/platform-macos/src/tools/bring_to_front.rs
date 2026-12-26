@@ -16,11 +16,7 @@ use cua_driver_core::pacing::poll_until;
 #[cfg(test)]
 use cua_driver_core::tool::Tool;
 use cua_driver_core::{
-    desktop_state::{
-        desktop,
-        exact_front::{self, Front, Outcome},
-        DesktopSnapshot, Window,
-    },
+    desktop_state::{desktop, DesktopSnapshot, Window},
     protocol::ToolResult,
     tool::DesktopLease,
 };
@@ -30,6 +26,7 @@ use serde_json::{json, Value};
 
 use super::process_exists;
 use crate::ax::bindings::raise_exact_window_of_pid;
+use crate::focus::front::{await_process, confirm_front, remains_front, Front, Outcome};
 use crate::windows::{
     is_description_indicator_shaped, overlap_area, WindowBounds, WindowDescription,
 };
@@ -259,7 +256,7 @@ fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
     let process_front_window_on_display =
         front_window_of_process_on_target_display(&windows, &displays, pid, window_id);
     ExactWindowObservation {
-        workspace_frontmost_pid: crate::apps::frontmost_pid(),
+        workspace_frontmost_pid: crate::apps::frontmost_pid_fresh(),
         front_process_matches_target: crate::input::skylight::front_process_matches(pid, window_id),
         focused_window_id: crate::ax::bindings::focused_window_id_of_pid(pid)
             .map(|window| window.own),
@@ -293,7 +290,7 @@ fn wait_for_exact_window(
         pid: pid as u32,
         id: window_id.into(),
     };
-    let (observation, timed_out) = exact_front::confirm(
+    let (observation, timed_out) = confirm_front(
         target,
         before,
         || observe_exact_window(pid, window_id),
@@ -322,6 +319,7 @@ pub(crate) fn activate_exact_window_blocking(pid: i32, window_id: u32) -> bool {
     unsafe {
         app.activateWithOptions(NSApplicationActivationOptions::NSApplicationActivateAllWindows)
     };
+    crate::apps::invalidate_frontmost_pid_cache();
     raise_exact_window_of_pid(pid, window_id);
     let observation = wait_for_exact_window(pid, window_id, before);
     !observation.timed_out && observation.front(pid, window_id).exact()
@@ -335,7 +333,9 @@ pub(crate) fn reactivate_application(pid: i32) -> bool {
     let Ok(app) = running_application(pid) else {
         return false;
     };
-    unsafe { app.activateWithOptions(NSApplicationActivationOptions::empty()) }
+    let activated = unsafe { app.activateWithOptions(NSApplicationActivationOptions::empty()) };
+    crate::apps::invalidate_frontmost_pid_cache();
+    activated
 }
 
 fn exact_result(
@@ -490,7 +490,7 @@ impl super::backend::Native {
                 }));
             }
 
-            if let Some((request_accepted, confirmed)) = exact_front::already(
+            if let Some((request_accepted, confirmed)) = remains_front(
                 || observe_exact_window(pid, window_id),
                 |seen| already_front(*seen, pid, window_id),
                 || {
@@ -498,6 +498,7 @@ impl super::backend::Native {
                         crate::input::skylight::make_exact_window_key(pid, window_id);
                     let cocoa_accepted =
                         unsafe { app.activateWithOptions(NSApplicationActivationOptions::empty()) };
+                    crate::apps::invalidate_frontmost_pid_cache();
                     native_key_requested || cocoa_accepted
                 },
             ) {
@@ -520,6 +521,7 @@ impl super::backend::Native {
                     NSApplicationActivationOptions::NSApplicationActivateAllWindows,
                 )
             };
+            crate::apps::invalidate_frontmost_pid_cache();
             let ax_window_requested = raise_exact_window_of_pid(pid, window_id);
             let path = match (
                 skylight_process_accepted,
@@ -554,7 +556,8 @@ impl super::backend::Native {
         let request_accepted = unsafe {
             app.activateWithOptions(NSApplicationActivationOptions::NSApplicationActivateAllWindows)
         };
-        let activated = exact_front::await_process(|| crate::apps::frontmost_pid() == Some(pid));
+        crate::apps::invalidate_frontmost_pid_cache();
+        let activated = await_process(|| crate::apps::frontmost_pid_fresh() == Some(pid));
         let structured = json!({
             "status": if activated { "activated" } else if request_accepted { "partial" } else { "failed" },
             "code": if activated { "bring_to_front_process_verified" } else { "bring_to_front_process_unverified" },
@@ -580,6 +583,7 @@ impl super::backend::Native {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::focus::front::FRONT_TIMEOUT;
     use std::time::Instant;
 
     const NO_WAIT: Duration = Duration::ZERO;
@@ -780,7 +784,7 @@ mod tests {
             "run through own_process_activation_does_not_block_the_async_worker"
         );
         // A Prohibited app never activates, so the process check polls for
-        // the whole exact_front::TIMEOUT.
+        // the whole FRONT_TIMEOUT.
         unsafe {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             let _: bool = msg_send![app, setActivationPolicy: 2i64];
@@ -811,10 +815,7 @@ mod tests {
         });
         let structured = result.structured_content.expect("structured result");
         assert_eq!(structured["code"], "bring_to_front_process_unverified");
-        assert!(
-            elapsed >= exact_front::TIMEOUT,
-            "poll ended early: {elapsed:?}"
-        );
+        assert!(elapsed >= FRONT_TIMEOUT, "poll ended early: {elapsed:?}");
         // One worker thread: a blocked invoke lets the ticker run zero times.
         assert!(
             ticks_during >= 20,
@@ -837,7 +838,7 @@ mod tests {
             started.elapsed()
         });
         assert!(
-            lane_wait >= exact_front::TIMEOUT / 2,
+            lane_wait >= FRONT_TIMEOUT / 2,
             "lane handed on while the worker still ran: {lane_wait:?}"
         );
     }

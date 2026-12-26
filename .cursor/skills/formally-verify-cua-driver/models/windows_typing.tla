@@ -5,7 +5,7 @@
 \* (platform-windows/src/input/keyboard.rs:736) and the text body of
 \* send_text_synthesized_paced_after_focus (:615), after the target has been
 \* confirmed in front and the input queue attached. The restore rule is
-\* restores_previous in cua-driver-core/src/desktop_state/typing_turn.rs.
+\* restores_previous in platform-windows/src/foreground_error.rs.
 \* Windows: U (the user's window, foreground before the turn), T (the target),
 \* O (any other window, such as a popup that takes the foreground).
 \*
@@ -18,12 +18,12 @@
 \*
 \* Check with EveryState:
 \*   everystate -config windows_typing.cfg windows_typing.tla
-\*     the rule in typing_turn.rs: every invariant holds
+\*     the rule in foreground_error.rs: every invariant holds
 \*   everystate -config windows_typing_always.cfg windows_typing.tla
 \*     the old rule (restore on every exit): NoLateKeystroke fails on a stall
 EXTENDS Naturals
 CONSTANTS N,           \* events the turn will insert
-          RestoreRule  \* "always" (old) or "drained" (typing_turn.rs)
+          RestoreRule  \* "always" (old) or "drained" (foreground_error.rs)
 VARIABLES front,   \* "U", "T" or "O"
           sent,    \* events inserted so far
           pending, \* inserted events the target thread has not read
@@ -72,7 +72,7 @@ Wake == reader = "hung" /\ reader' = "live"
 OtherTakesFront == /\ ~done /\ front = "T" /\ front' = "O"
                    /\ UNCHANGED <<sent, pending, reader, turn, done, userGot, stolen>>
 
-\* restores_previous (typing_turn.rs), applied at keyboard.rs:827
+\* restores_previous (foreground_error.rs), applied at keyboard.rs:827
 Restores == IF RestoreRule = "always" THEN TRUE ELSE turn \in {"drained", "notsent"}
 Finish == /\ turn # "sending" /\ ~done /\ done' = TRUE
           /\ front' = IF Restores THEN "U" ELSE front

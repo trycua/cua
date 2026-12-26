@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.50](https://github.com/trycua/cua/compare/bench-v0.4.49...bench-v0.4.50) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-bench:** replace retired o4-mini default judge model with gpt-5.6-terra ([#9211](https://github.com/trycua/cua/issues/9211)) ([014f782](https://github.com/trycua/cua/commit/014f782e613bd2789e9a9aaaaebf23bb5071659d))
+
 ## [0.4.49](https://github.com/trycua/cua/compare/bench-v0.4.48...bench-v0.4.49) (2026-12-23)
 
 

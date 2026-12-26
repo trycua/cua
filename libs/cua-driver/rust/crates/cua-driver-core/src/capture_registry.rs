@@ -30,7 +30,7 @@ use std::fmt;
 use std::io::Cursor;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
@@ -482,7 +482,13 @@ pub struct CaptureActionAdmission {
     pub action_x: f64,
     pub action_y: f64,
     pub native_action_dimensions: NativeActionDimensions,
-    pub digest: ContentDigest,
+    png: Arc<StoredPng>,
+}
+
+impl CaptureActionAdmission {
+    pub fn digest(&self) -> ContentDigest {
+        self.png.digest()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Error, PartialEq)]
@@ -580,11 +586,35 @@ pub fn admission_session_hint(error: &anyhow::Error) -> Option<&'static str> {
         .and_then(CaptureActionError::session_hint)
 }
 
+/// Immutable PNG bytes, hashed the first time a reader asks for the digest.
+/// Most captures are never read back, so publication does not pay for it.
+struct StoredPng {
+    bytes: Arc<[u8]>,
+    digest: OnceLock<ContentDigest>,
+}
+
+impl StoredPng {
+    fn digest(&self) -> ContentDigest {
+        *self
+            .digest
+            .get_or_init(|| ContentDigest(Sha256::digest(&self.bytes).into()))
+    }
+}
+
+impl fmt::Debug for StoredPng {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StoredPng")
+            .field("byte_len", &self.bytes.len())
+            .field("digest", &self.digest.get())
+            .finish()
+    }
+}
+
 #[derive(Clone)]
 struct StoredCapture {
     id: CaptureId,
-    png_bytes: Arc<[u8]>,
-    digest: ContentDigest,
+    png: Arc<StoredPng>,
     target: CaptureTarget,
     encoded_dimensions: EncodedScreenshotDimensions,
     native_action_dimensions: NativeActionDimensions,
@@ -599,8 +629,7 @@ impl fmt::Debug for StoredCapture {
         formatter
             .debug_struct("StoredCapture")
             .field("id", &self.id)
-            .field("byte_len", &self.png_bytes.len())
-            .field("digest", &self.digest)
+            .field("png", &self.png)
             .field("target", &self.target)
             .field("encoded_dimensions", &self.encoded_dimensions)
             .field("native_action_dimensions", &self.native_action_dimensions)
@@ -621,11 +650,11 @@ impl PerceptionCapture {
     }
 
     pub fn png_bytes(&self) -> Arc<[u8]> {
-        self.0.png_bytes.clone()
+        self.0.png.bytes.clone()
     }
 
     pub fn digest(&self) -> ContentDigest {
-        self.0.digest
+        self.0.png.digest()
     }
 
     pub fn target(&self) -> &CaptureTarget {
@@ -697,34 +726,18 @@ impl CaptureRegistry {
         if registration.png_bytes.len() > self.config.max_total_bytes {
             return Err(CaptureStoreError::CaptureTooLarge);
         }
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(self.config.max_encoded_width);
-        limits.max_image_height = Some(self.config.max_encoded_height);
-        limits.max_alloc = Some(self.config.max_decoded_bytes);
-        let decoder = image::codecs::png::PngDecoder::with_limits(
-            Cursor::new(&registration.png_bytes),
-            limits,
-        )
-        .map_err(map_png_admission_error)?;
-        let decoded_dimensions = decoder.dimensions();
-        if decoded_dimensions
-            != (
-                registration.encoded_dimensions.width,
-                registration.encoded_dimensions.height,
-            )
-        {
-            return Err(CaptureStoreError::InvalidEncodedDimensions);
-        }
-        if decoder.total_bytes() > self.config.max_decoded_bytes {
-            return Err(CaptureStoreError::PngDecodeLimitExceeded);
-        }
+        self.check_png_header(&registration.png_bytes, registration.encoded_dimensions)?;
         registration
             .screenshot_to_action
             .validate_extent(registration.encoded_dimensions)?;
-        image::DynamicImage::from_decoder(decoder).map_err(map_png_admission_error)?;
-        let png_bytes: Arc<[u8]> = registration.png_bytes.into();
-        let byte_len = png_bytes.len();
-        let digest = ContentDigest(Sha256::digest(&png_bytes).into());
+        if !has_complete_image_data(&registration.png_bytes) {
+            return Err(CaptureStoreError::InvalidPng);
+        }
+        let png = Arc::new(StoredPng {
+            bytes: registration.png_bytes.into(),
+            digest: OnceLock::new(),
+        });
+        let byte_len = png.bytes.len();
         let created_at = self.clock.now();
         let expires_at = created_at
             .checked_add(self.config.ttl)
@@ -764,8 +777,7 @@ impl CaptureRegistry {
         };
         let capture = StoredCapture {
             id,
-            png_bytes,
-            digest,
+            png,
             target: registration.target,
             encoded_dimensions: registration.encoded_dimensions,
             native_action_dimensions: registration.native_action_dimensions,
@@ -778,6 +790,29 @@ impl CaptureRegistry {
         inner.insertion_order.push_back(id);
         inner.captures.insert(id, capture);
         Ok(id)
+    }
+
+    /// Check the PNG's header against the declared dimensions and the registry
+    /// limits. This never inflates the pixels: every publisher has just encoded
+    /// them, and a full decode costs as much as the encode did.
+    fn check_png_header(
+        &self,
+        png_bytes: &[u8],
+        dimensions: EncodedScreenshotDimensions,
+    ) -> Result<(), CaptureStoreError> {
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(self.config.max_encoded_width);
+        limits.max_image_height = Some(self.config.max_encoded_height);
+        limits.max_alloc = Some(self.config.max_decoded_bytes);
+        let decoder = image::codecs::png::PngDecoder::with_limits(Cursor::new(png_bytes), limits)
+            .map_err(map_png_admission_error)?;
+        if decoder.dimensions() != (dimensions.width, dimensions.height) {
+            return Err(CaptureStoreError::InvalidEncodedDimensions);
+        }
+        if decoder.total_bytes() > self.config.max_decoded_bytes {
+            return Err(CaptureStoreError::PngDecodeLimitExceeded);
+        }
+        Ok(())
     }
 
     /// Read immutable screenshot material without making it action-capable.
@@ -845,7 +880,7 @@ impl CaptureRegistry {
             action_x,
             action_y,
             native_action_dimensions: capture.native_action_dimensions,
-            digest: capture.digest,
+            png: Arc::clone(&capture.png),
         };
         if consume {
             self.remove_capture(&mut inner, request.capture_id);
@@ -972,7 +1007,7 @@ impl CaptureRegistry {
         for capture in inner.captures.values() {
             let weight = match metric {
                 EvictionMetric::CaptureCount => 1,
-                EvictionMetric::TotalBytes => capture.png_bytes.len(),
+                EvictionMetric::TotalBytes => capture.png.bytes.len(),
             };
             let entry = per_session.entry(&capture.binding.session_id).or_default();
             *entry = entry.saturating_add(weight);
@@ -1011,7 +1046,7 @@ impl CaptureRegistry {
     fn remove_capture(&self, inner: &mut RegistryInner, id: CaptureId) -> usize {
         let mut removed_bytes = 0;
         if let Some(capture) = inner.captures.remove(&id) {
-            removed_bytes = capture.png_bytes.len();
+            removed_bytes = capture.png.bytes.len();
             inner.total_bytes = inner.total_bytes.saturating_sub(removed_bytes);
         }
         if let Some(index) = inner
@@ -1235,6 +1270,30 @@ fn map_png_admission_error(error: image::ImageError) -> CaptureStoreError {
     } else {
         CaptureStoreError::InvalidPng
     }
+}
+
+/// Whether every chunk through the end of the image data is present and followed
+/// by another chunk, so a cut off file is refused without inflating it. Damage
+/// inside the compressed data is left to whoever decodes the pixels.
+fn has_complete_image_data(png: &[u8]) -> bool {
+    const SIGNATURE_LEN: usize = 8;
+    const CRC_LEN: usize = 4;
+    let mut rest = png.get(SIGNATURE_LEN..).unwrap_or_default();
+    let mut seen_data = false;
+    while let Some((&[l0, l1, l2, l3, kind @ ..], body)) = rest.split_first_chunk::<8>() {
+        let is_data = kind == *b"IDAT";
+        if seen_data && !is_data {
+            // Anything but a chunk type here means a length above was wrong.
+            return kind.iter().all(u8::is_ascii_alphabetic);
+        }
+        let len = u32::from_be_bytes([l0, l1, l2, l3]) as usize;
+        let Some(next) = len.checked_add(CRC_LEN).and_then(|end| body.get(end..)) else {
+            return false;
+        };
+        seen_data |= is_data;
+        rest = next;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1592,6 +1651,102 @@ mod tests {
             ScreenshotToActionTransform::new(1.0, 2.0, 2.0, 4.0, 0.0, 0.0),
             Err(CaptureStoreError::InvalidTransform)
         );
+    }
+
+    /// The verdict of the full decode that publication used to run.
+    fn fully_decodes(png: &[u8]) -> bool {
+        image::load_from_memory_with_format(png, image::ImageFormat::Png).is_ok()
+    }
+
+    #[test]
+    fn a_cut_off_png_is_refused_exactly_where_a_full_decode_refuses_it() {
+        let service = CaptureService::new(config(4, 10_000)).unwrap();
+        let publish = |bytes: &[u8]| {
+            service.publish(publication(
+                bytes.to_vec(),
+                CaptureTarget::PrimaryDesktop,
+                "session-a",
+                1,
+            ))
+        };
+        let whole = png(2, 2, 42);
+        for len in 0..=whole.len() {
+            let cut = &whole[..len];
+            let stored = publish(cut);
+            assert_eq!(stored.is_ok(), fully_decodes(cut), "cut to {len} bytes");
+            if let Err(error) = stored {
+                assert_eq!(error, CaptureStoreError::InvalidPng, "cut to {len} bytes");
+            }
+        }
+
+        // Every damaged bit before the pixel data gets the same verdict too.
+        let data = whole.windows(4).position(|kind| kind == b"IDAT").unwrap() + 4;
+        for bit in 0..data * 8 {
+            let mut damaged = whole.clone();
+            damaged[bit / 8] ^= 1 << (bit % 8);
+            assert_eq!(
+                publish(&damaged).is_ok(),
+                fully_decodes(&damaged),
+                "bit {} of byte {}",
+                bit % 8,
+                bit / 8
+            );
+        }
+        let mut trailing = whole;
+        trailing.extend_from_slice(b"trailing bytes");
+        assert_eq!(publish(&trailing).is_ok(), fully_decodes(&trailing));
+    }
+
+    #[test]
+    fn a_multi_chunk_png_is_accepted_only_with_all_of_its_data() {
+        let whole = png(2, 2, 42);
+        let data = whole.windows(4).position(|kind| kind == b"IDAT").unwrap() - 4;
+        let (head, tail) = whole.split_at(data);
+        let mut empty_first = head.to_vec();
+        // An empty IDAT, then the real one. The CRC is that of the bare type.
+        empty_first.extend_from_slice(&[0, 0, 0, 0]);
+        empty_first.extend_from_slice(b"IDAT");
+        empty_first.extend_from_slice(&0x35AF_061E_u32.to_be_bytes());
+        let first_chunk_end = empty_first.len();
+        empty_first.extend_from_slice(tail);
+        assert!(has_complete_image_data(&empty_first));
+        assert!(fully_decodes(&empty_first));
+        assert!(!has_complete_image_data(&empty_first[..first_chunk_end]));
+        assert!(!has_complete_image_data(head), "no image data at all");
+    }
+
+    #[test]
+    fn the_digest_is_computed_once_when_first_read() {
+        let service = CaptureService::new(config(4, 10_000)).unwrap();
+        let owner = service.binding("session-a", 1).unwrap();
+        let bytes = png(2, 2, 42);
+        let expected = Sha256::digest(&bytes);
+        let id = service
+            .publish(publication(
+                bytes,
+                CaptureTarget::PrimaryDesktop,
+                "session-a",
+                1,
+            ))
+            .unwrap();
+        let first = service.read_for_perception(id, &owner).unwrap();
+        assert!(first.0.png.digest.get().is_none(), "publication hashed it");
+        assert_eq!(first.digest().as_bytes(), expected.as_slice());
+        let second = service.read_for_perception(id, &owner).unwrap();
+        assert!(
+            second.0.png.digest.get().is_some(),
+            "readers share the hash"
+        );
+
+        let admission = service
+            .admit_action(action_request(
+                id,
+                owner,
+                CaptureTarget::PrimaryDesktop,
+                (2, 2),
+            ))
+            .unwrap();
+        assert_eq!(admission.digest(), first.digest());
     }
 
     #[test]

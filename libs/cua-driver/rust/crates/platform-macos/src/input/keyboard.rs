@@ -69,6 +69,12 @@ pub fn press_key(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> 
     press_key_while(pid, key, modifiers, || true).map(|_| ())
 }
 
+/// Like [`press_key`], skipping the `PanelRoute::find` lookup when the caller
+/// already checked whether the addressed window routes to a panel service.
+pub fn press_key_direct(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
+    press_key_direct_while(pid, key, modifiers, || true).map(|_| ())
+}
+
 /// [`press_key`], with `may_send` checked once both events are built,
 /// immediately before key-down goes out. `Ok(false)` when it refused and
 /// nothing was sent; once key-down is out, key-up always follows.
@@ -82,6 +88,15 @@ pub fn press_key_while(
     // that process, not in the app that owns the frame.
     let pid =
         crate::windows::PanelRoute::find(pid, None, true).map_or(pid, |route| route.recipient);
+    press_key_direct_while(pid, key, modifiers, may_send)
+}
+
+fn press_key_direct_while(
+    pid: i32,
+    key: &str,
+    modifiers: &[&str],
+    may_send: impl FnOnce() -> bool,
+) -> anyhow::Result<bool> {
     // Handle "+" / "plus" → Shift+= (US keyboard layout).
     let (key_code, flags) = if key == "+" || key.to_lowercase() == "plus" {
         (
@@ -96,9 +111,10 @@ pub fn press_key_while(
     };
 
     let [down, up] = pid_key_press(key_code, flags);
+    let source = agent_event_source()?;
     let (down, up) = (
-        key_event(down.0, down.1, down.2)?,
-        key_event(up.0, up.1, up.2)?,
+        key_event_with_source(&source, down.0, down.1, down.2)?,
+        key_event_with_source(&source, up.0, up.1, up.2)?,
     );
     send_press(pid, &down, &up, may_send)
 }
@@ -378,6 +394,7 @@ fn post_hid_key(event: &CGEvent) {
         return;
     }
     event.post(core_graphics::event::CGEventTapLocation::HID);
+    crate::apps::invalidate_frontmost_pid_cache();
 }
 
 /// Test seam for [`post_hid_key`]: while a [`hid_sink::Capture`] is live on
@@ -729,6 +746,7 @@ pub(super) fn post_keyboard_event(pid: i32, event: &CGEvent) {
     if !crate::input::skylight::post_to_pid(pid, event.as_ptr().cast()) {
         event.post_to_pid(pid);
     }
+    crate::apps::invalidate_frontmost_pid_cache();
 }
 
 /// Test seam for [`post_keyboard_event`]: while a [`pid_sink::Capture`] is
@@ -835,15 +853,24 @@ mod pid_sink {
     }
 }
 
-fn key_event(key_code: u16, key_down: bool, flags: CGEventFlags) -> anyhow::Result<CGEvent> {
-    let source = agent_event_source()?;
-    let event = CGEvent::new_keyboard_event(source, key_code, key_down)
+fn key_event_with_source(
+    source: &CGEventSource,
+    key_code: u16,
+    key_down: bool,
+    flags: CGEventFlags,
+) -> anyhow::Result<CGEvent> {
+    let event = CGEvent::new_keyboard_event(source.clone(), key_code, key_down)
         .map_err(|_| anyhow::anyhow!("CGEvent::new_keyboard_event failed"))?;
     // HIDSystemState can inherit physically held modifiers. Always overwrite
     // the event flags, including the empty case, so an unrelated Shift/Caps
     // state cannot leak into a targeted key press.
     event.set_flags(flags);
     Ok(event)
+}
+
+fn key_event(key_code: u16, key_down: bool, flags: CGEventFlags) -> anyhow::Result<CGEvent> {
+    let source = agent_event_source()?;
+    key_event_with_source(&source, key_code, key_down, flags)
 }
 
 pub(super) fn modifier_flags(modifiers: &[&str]) -> CGEventFlags {

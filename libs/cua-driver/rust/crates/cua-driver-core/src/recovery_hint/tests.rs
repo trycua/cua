@@ -391,6 +391,34 @@ fn an_unresponsive_app_waits_then_reads_the_same_window_again() {
 }
 
 #[test]
+fn an_earlier_failed_call_reads_the_window_and_never_retries_in_the_foreground() {
+    let hint = hint_for(
+        "click",
+        &window_seed(),
+        true,
+        json!({
+            "code": "background_unavailable",
+            "reason": "earlier_call_failed",
+            "effect": "unverifiable",
+            "escalation": {"recommended": "foreground", "reason": "r"},
+        }),
+    );
+    assert_eq!(
+        hint.hint,
+        "An earlier UI Automation call failed and may have taken effect. Read the window again and \
+         check the target before you act again."
+    );
+    assert!(!hint.hint.contains("foreground"));
+    assert_eq!(
+        call_value(&hint),
+        json!({
+            "tool": "get_window_state",
+            "arguments": {"pid": 4242, "window_id": 17, "session": "run-1"},
+        })
+    );
+}
+
+#[test]
 fn a_window_target_comes_from_the_typed_target_when_the_call_has_no_top_level_ids() {
     let hint = hint_for(
         "click",
@@ -1066,6 +1094,24 @@ fn an_unanswered_browser_prompt_asks_the_user_to_allow_and_retries_the_attach() 
         json!({"status": "refused", "refusal": {"code": "browser_consent_required"}}),
     );
     assert!(hint.hint.contains("Retrying will not"), "{}", hint.hint);
+
+    // A gate-aware get_browser_state refusal must not synthesize a doomed
+    // existing_profile browser_prepare next_call.
+    let missing = hint_for(
+        "get_browser_state",
+        &window_seed(),
+        true,
+        json!({"status": "refused", "refusal": {
+            "code": "browser_consent_required",
+            "detail": {"reason": "launch_grant_required", "launch_grant": "existing-profile"},
+        }}),
+    );
+    assert!(
+        missing.hint.contains("--grant existing-profile"),
+        "{}",
+        missing.hint
+    );
+    assert_eq!(call_value(&missing)["tool"], "get_window_state");
 }
 
 #[test]

@@ -62,9 +62,7 @@ pub enum PromptInput {
 impl PromptInput {
     /// The `os_security_prompt` adapter's decision for `mode`.
     pub fn for_mode(mode: PermissionMode) -> Self {
-        let adapter = crate::authorization::ENFORCEMENT_ADAPTERS
-            .iter()
-            .find(|adapter| adapter.id == ADAPTER_ID)
+        let adapter = crate::authorization::enforcement_adapter(ADAPTER_ID)
             .expect("the os_security_prompt adapter is declared");
         match adapter.profile_behavior.for_mode(mode) {
             ModeBehavior::Allow => Self::Allow,

@@ -17,7 +17,7 @@ stateDiagram-v2
   Confirming --> Expired: deadline without stable evidence
 ```
 
-`Activation::sample` in `cua-driver-core/src/desktop_state/exact_front.rs`
+`Streak::after` in `platform-macos/src/focus/front.rs`
 requires the process to be frontmost, the exact AX
 window to have focus and the ordinary target window to be visible and
 first among that process’s windows on its display. A change during a
@@ -60,6 +60,6 @@ focus changes, separate from the implementation’s candidate timer.
 
 See [the verification commands](observation.md#reproduce) with
 `activation.cfg` and `activation.tla`. The tests in
-`exact_front.rs` exercise elapsed time, PID-only and stale notices, partial
+`focus/front.rs` exercise elapsed time, PID-only and stale notices, partial
 native evidence, bounce and timeout. Those in
 `platform-macos/src/tools/bring_to_front.rs` check what each native read shows.

@@ -91,7 +91,7 @@ fn start(
         }
     };
     ensure!(
-        !plan.uses_display_crop,
+        plan.source_rect.is_none(),
         "live window stream requires desktopIndependentWindow filter"
     );
     // A small surface is sufficient. The ordinary SDK still takes the

@@ -875,6 +875,11 @@ fn background_unavailable(c: &Ctx) -> RecoveryHint {
              is not a drag first (Move button, menu item, shortcut). {foreground}"
         ))
         .call(c.read_window()),
+        (_, Some("earlier_call_failed")) => RecoveryHint::new(
+            "An earlier UI Automation call failed and may have taken effect. Read the window again \
+             and check the target before you act again.",
+        )
+        .call(c.read_window()),
         (_, Some("electron_main_process_unavailable")) => RecoveryHint::new(format!(
             "This Electron window cannot take a background drag. Use the app's own controls (button, \
              menu item or keyboard route). {foreground}"
@@ -960,6 +965,20 @@ fn browser_consent_required(c: &Ctx) -> RecoveryHint {
              get_window_state.",
         )
         .call(c.attach_browser());
+    }
+    if matches!(
+        reason,
+        Some("launch_grant_required" | "existing_profile_not_authorized")
+    ) {
+        let message = if reason == Some("launch_grant_required") {
+            "Existing-profile attachment needs --grant existing-profile. Run `cua-driver grant \
+             existing-profile` without restarting, restart with that grant, use an isolated \
+             browser, or call get_window_state."
+        } else {
+            "Existing-profile attachment is not authorized for this window. Launch an isolated \
+             browser or read the page with get_window_state instead."
+        };
+        return RecoveryHint::new(message).call(c.read_window());
     }
     if c.tool == "browser_prepare" {
         return RecoveryHint::new(

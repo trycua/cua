@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! The macOS window list under
-//! [`cua_driver_core::fast_path::desktop_pointer`].
+//! The macOS window list under [`cua_driver_core::desktop_pointer`].
 
 use crate::windows::{on_screen_descriptions, WindowDescription};
 use cua_driver_core::{
-    fast_path::desktop_pointer::{self, WindowUnderPoint},
+    desktop_pointer::{self, WindowUnderPoint},
     protocol::ToolResult,
 };
 
@@ -51,6 +50,25 @@ pub(crate) async fn check(
     points: Vec<(f64, f64)>,
 ) -> Option<ToolResult> {
     desktop_pointer::check(
+        tool,
+        points,
+        call.delivery,
+        crate::apps::frontmost_pid,
+        on_screen_descriptions,
+        |windows, point| window_under_point(windows, point),
+    )
+    .await
+}
+
+/// Like [`check`], returning the captured all-layer on-screen window list when
+/// admitted so the caller can reuse it immediately for prompt protection with
+/// no intervening sleep, warp, or event dispatch.
+pub(crate) async fn check_keeping_windows(
+    tool: &'static str,
+    call: &cua_driver_core::call::Call,
+    points: Vec<(f64, f64)>,
+) -> Result<Option<Vec<WindowDescription>>, ToolResult> {
+    desktop_pointer::check_keeping_windows(
         tool,
         points,
         call.delivery,

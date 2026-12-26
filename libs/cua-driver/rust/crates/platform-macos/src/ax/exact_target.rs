@@ -19,7 +19,7 @@ use super::bindings::{
     copy_children, copy_children_checked, copy_children_limited, copy_element_attr,
     copy_string_attr, focused_element_of_pid, AXUIElementRef, Ax,
 };
-use crate::windows::{describe_window, resolve_window_owner, WindowOwner};
+use crate::windows::{describe_window, WindowOwner};
 
 /// Bounded `AXParent` ascent used when an element does not expose `AXWindow`.
 const MAX_ANCESTRY_DEPTH: usize = 40;
@@ -702,8 +702,39 @@ pub(crate) fn gather_background_facts_for(
     count_competing_keyboard: bool,
     count_locked_siblings: bool,
 ) -> BackgroundTargetFacts {
+    gather_background_facts_with_window(
+        pid,
+        window_id,
+        element_ptr,
+        count_competing_keyboard,
+        count_locked_siblings,
+        None,
+    )
+    .0
+}
+
+/// Like [`gather_background_facts_for`], reusing `initial_window` when its
+/// `window_id` matches `window_id` (skipping a redundant `describe_window` IPC)
+/// and returning the observed `WindowDescription` so callers can reuse its
+/// bounds downstream in the same request.
+pub(crate) fn gather_background_facts_with_window(
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    count_competing_keyboard: bool,
+    count_locked_siblings: bool,
+    initial_window: Option<crate::windows::WindowDescription>,
+) -> (
+    BackgroundTargetFacts,
+    Option<crate::windows::WindowDescription>,
+    Option<AxWindowId>,
+) {
     super::responsiveness::install_default_messaging_timeout();
-    let window_server = match resolve_window_owner(pid, window_id) {
+    let described = match initial_window.filter(|w| w.window_id == window_id) {
+        Some(window) => Some(window),
+        None => describe_window(window_id),
+    };
+    let window_server = match crate::windows::window_owner(described.clone(), pid) {
         WindowOwner::SamePid => WindowServerOwnership::SamePid,
         WindowOwner::Unknown => WindowServerOwnership::NotFound,
         WindowOwner::ForeignPid { owner_pid, .. } => {
@@ -772,7 +803,16 @@ pub(crate) fn gather_background_facts_for(
         0
     };
 
-    let screen_locked = crate::session::screen_locked();
+    // Avoid issuing a synchronous `CGSessionCopyCurrentDictionary` IPC on every
+    // unlocked action when AX already found the target window. Read fresh when
+    // `locked_input` is set, when the target is absent from AX (a locked
+    // session hides every app's `AXWindows`), or when the app is unresponsive;
+    // otherwise consult the event-invalidated screen-lock cache.
+    let screen_locked = if count_locked_siblings || target.is_none() || app_unresponsive {
+        crate::session::screen_locked_fresh()
+    } else {
+        crate::session::screen_locked()
+    };
     let locked_on_screen_siblings = if screen_locked && count_locked_siblings {
         locked_on_screen_siblings(
             window_id,
@@ -782,17 +822,21 @@ pub(crate) fn gather_background_facts_for(
         None
     };
 
-    BackgroundTargetFacts {
-        window_server,
-        ax_window_present: target.is_some(),
-        target_minimized: target.and_then(|record| record.minimized),
-        app_hidden,
-        competing_keyboard_destinations,
-        element: element.unwrap_or(ElementAncestry::NotAddressed),
-        screen_locked,
-        locked_on_screen_siblings,
-        app_unresponsive,
-    }
+    (
+        BackgroundTargetFacts {
+            window_server,
+            ax_window_present: target.is_some(),
+            target_minimized: target.and_then(|record| record.minimized),
+            app_hidden,
+            competing_keyboard_destinations,
+            element: element.unwrap_or(ElementAncestry::NotAddressed),
+            screen_locked,
+            locked_on_screen_siblings,
+            app_unresponsive,
+        },
+        described,
+        focused_window_id,
+    )
 }
 
 /// The pid's on-screen windows other than the target, on every layer and of

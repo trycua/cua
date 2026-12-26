@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.45.14](https://github.com/trycua/cua/compare/cua-spaces-v0.45.13...cua-spaces-v0.45.14) (2026-12-26)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.35.7 in Cua Spaces ([#10440](https://github.com/trycua/cua/issues/10440)) ([b24669d](https://github.com/trycua/cua/commit/b24669d4bc14c704eee5d961aa9cf3bec049c1f2))
+
+## [0.45.13](https://github.com/trycua/cua/compare/cua-spaces-v0.45.12...cua-spaces-v0.45.13) (2026-12-25)
+
+
+### Performance Improvements
+
+* **keyvault:** save the index once per delivery ([#10353](https://github.com/trycua/cua/issues/10353)) ([482f9c0](https://github.com/trycua/cua/commit/482f9c037a5c6c77ca2048f53a5414d7cf51ffc6))
+
+## [0.45.12](https://github.com/trycua/cua/compare/cua-spaces-v0.45.11...cua-spaces-v0.45.12) (2026-12-25)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.35.6 in Cua Spaces ([#10412](https://github.com/trycua/cua/issues/10412)) ([b9e99b0](https://github.com/trycua/cua/commit/b9e99b04c5be58465606fe83770bb3c8b5acfc0e))
+
+## [0.45.11](https://github.com/trycua/cua/compare/cua-spaces-v0.45.10...cua-spaces-v0.45.11) (2026-12-25)
+
+
+### Bug Fixes
+
+* **spaces:** start Linux with the GPU off after the GPU process fails ([#9002](https://github.com/trycua/cua/issues/9002)) ([39c052c](https://github.com/trycua/cua/commit/39c052c4ce6fc3b6f87abc2c4f64f7bcbfd0164e))
+
 ## [0.45.10](https://github.com/trycua/cua/compare/cua-spaces-v0.45.9...cua-spaces-v0.45.10) (2026-12-25)
 
 

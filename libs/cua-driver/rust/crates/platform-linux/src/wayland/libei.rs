@@ -52,7 +52,7 @@ use super::text_keys::{
 };
 use crate::input::{action::Action, Request};
 
-pub use super::PointerButton as Button;
+pub use super::pointer::PointerButton as Button;
 
 /// One evdev keyboard state transition in a [`key_sequence`] request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -656,7 +656,7 @@ impl EisState {
     /// Mutter expects strictly increasing CLOCK_MONOTONIC microseconds
     /// within a connection, even for frames sent in the same microsecond.
     fn event_time_us(&self) -> u64 {
-        let next = super::monotonic_us().max(self.last_frame.get().saturating_add(1));
+        let next = super::pointer::monotonic_us().max(self.last_frame.get().saturating_add(1));
         self.last_frame.set(next);
         next
     }
@@ -881,18 +881,8 @@ impl EisState {
             return;
         }
         // The keymap buffer is NUL-terminated text.
-        let text = match buf.iter().position(|&b| b == 0) {
-            Some(n) => String::from_utf8_lossy(&buf[..n]).into_owned(),
-            None => String::from_utf8_lossy(&buf).into_owned(),
-        };
-        self.keymap = xkb::Keymap::new_from_string(
-            &xkb::Context::new(
-                xkb::CONTEXT_NO_DEFAULT_INCLUDES | xkb::CONTEXT_NO_ENVIRONMENT_NAMES,
-            ),
-            text,
-            xkb::KEYMAP_FORMAT_TEXT_V1,
-            xkb::KEYMAP_COMPILE_NO_FLAGS,
-        );
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        self.keymap = xkb::Keymap::compile(&String::from_utf8_lossy(&buf[..end]));
     }
 
     /// True once the device THIS command needs has been negotiated and
@@ -2950,15 +2940,7 @@ mod key_plan_tests {
     };"#;
 
     fn keymap() -> xkb::Keymap {
-        xkb::Keymap::new_from_string(
-            &xkb::Context::new(
-                xkb::CONTEXT_NO_DEFAULT_INCLUDES | xkb::CONTEXT_NO_ENVIRONMENT_NAMES,
-            ),
-            KEYMAP.to_string(),
-            xkb::KEYMAP_FORMAT_TEXT_V1,
-            xkb::KEYMAP_COMPILE_NO_FLAGS,
-        )
-        .expect("test keymap compiles")
+        xkb::Keymap::compile(KEYMAP).expect("test keymap compiles")
     }
 
     fn plan(text: &str) -> anyhow::Result<Vec<TypedKey>> {

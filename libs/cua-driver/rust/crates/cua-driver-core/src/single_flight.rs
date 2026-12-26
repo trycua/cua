@@ -173,6 +173,67 @@ impl SingleFlight {
         self.run_for(0, thread_name, timeout, work)
     }
 
+    /// Start `work` on its own thread under this gate and send its outcome
+    /// (`Some(value)` on return, `None` if `work` unwinds) through `sender`
+    /// after the gate permit is released.
+    ///
+    /// Unlike [`Self::run`], the caller controls the receiving channel and can
+    /// keep waiting past a hedge point or multiplex multiple flights on one
+    /// channel. Call [`SingleFlightFlight::complete`] once a message from this
+    /// flight is observed; dropping the handle beforehand expires its deadline.
+    pub fn spawn<T, E>(
+        self: &Arc<Self>,
+        thread_name: &str,
+        sender: mpsc::Sender<E>,
+        wrap: impl FnOnce(Option<T>) -> E + Send + 'static,
+        work: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
+    ) -> Result<SingleFlightFlight, Unanswered>
+    where
+        T: Send + 'static,
+        E: Send + 'static,
+    {
+        self.spawn_for(0, thread_name, sender, wrap, work)
+    }
+
+    /// [`Self::spawn`] for work on `target`, which a refusal names.
+    pub fn spawn_for<T, E>(
+        self: &Arc<Self>,
+        target: u64,
+        thread_name: &str,
+        sender: mpsc::Sender<E>,
+        wrap: impl FnOnce(Option<T>) -> E + Send + 'static,
+        work: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
+    ) -> Result<SingleFlightFlight, Unanswered>
+    where
+        T: Send + 'static,
+        E: Send + 'static,
+    {
+        let permit = self.try_acquire_for(target).map_err(Unanswered::Refused)?;
+        let deadline = permit.deadline();
+        // A thread that does not start drops the closure and the permit with
+        // it, reopening the gate without expiring the deadline.
+        std::thread::Builder::new()
+            .name(thread_name.into())
+            .spawn(move || {
+                // Reverse declaration order ensures `permit` drops (releasing
+                // the gate) before `notify` sends `wrap(None)` when `work`
+                // unwinds.
+                let mut notify = NotifyOnDrop {
+                    sender,
+                    wrap: Some(wrap),
+                    value: None,
+                };
+                let permit = permit;
+                let result = work(permit.timeout_flag());
+                drop(permit);
+                notify.value = Some(result);
+            })
+            .map_err(Unanswered::NotStarted)?;
+        Ok(SingleFlightFlight {
+            deadline: Some(deadline),
+        })
+    }
+
     /// [`Self::run`] for work on `target`, which a refusal names.
     pub fn run_for<T: Send + 'static>(
         self: &Arc<Self>,
@@ -181,19 +242,22 @@ impl SingleFlight {
         timeout: Duration,
         work: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
     ) -> Result<T, Unanswered> {
-        let permit = self.try_acquire_for(target).map_err(Unanswered::Refused)?;
-        let deadline = permit.deadline();
-        // A thread that does not start drops the closure, and the permit with
-        // it, which reopens the gate.
-        let answer = run_within(thread_name, timeout, move || {
-            let result = work(permit.timeout_flag());
-            drop(permit);
-            result
-        });
-        if matches!(answer, Err(Unanswered::TimedOut)) {
-            deadline.expire();
+        let (sender, receiver) = mpsc::channel();
+        let mut flight = self.spawn_for(target, thread_name, sender, |value| value, work)?;
+        match receiver.recv_timeout(timeout) {
+            Ok(Some(value)) => {
+                flight.complete();
+                Ok(value)
+            }
+            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                flight.complete();
+                Err(Unanswered::Lost)
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                drop(flight);
+                Err(Unanswered::TimedOut)
+            }
         }
-        answer
     }
 
     /// Whether a worker currently holds the gate.
@@ -293,6 +357,55 @@ impl SingleFlightDeadline {
                 }
             }
             Gate::Open | Gate::Cooling { .. } => *gate = self.gate.after_timeout(),
+        }
+    }
+}
+
+struct NotifyOnDrop<T, E, W: FnOnce(Option<T>) -> E> {
+    sender: mpsc::Sender<E>,
+    wrap: Option<W>,
+    value: Option<T>,
+}
+
+impl<T, E, W: FnOnce(Option<T>) -> E> Drop for NotifyOnDrop<T, E, W> {
+    fn drop(&mut self) {
+        if let Some(wrap) = self.wrap.take() {
+            let _ = self.sender.send(wrap(self.value.take()));
+        }
+    }
+}
+
+/// Caller handle for a worker launched via [`SingleFlight::spawn`] or
+/// [`SingleFlight::spawn_for`].
+///
+/// Dropping the handle without calling [`Self::complete`] expires its
+/// [`SingleFlightDeadline`], setting the worker's timeout flag and marking the
+/// gate stalled until the worker releases its permit.
+#[derive(Debug)]
+pub struct SingleFlightFlight {
+    deadline: Option<SingleFlightDeadline>,
+}
+
+impl SingleFlightFlight {
+    /// Record that the worker's completion was observed so dropping this
+    /// handle does not mark the gate stalled or start a cooldown.
+    pub fn complete(&mut self) {
+        self.deadline = None;
+    }
+
+    /// Signal the worker's timeout flag and mark the gate stalled if the
+    /// worker has not yet returned.
+    pub fn expire(mut self) {
+        if let Some(deadline) = self.deadline.take() {
+            deadline.expire();
+        }
+    }
+}
+
+impl Drop for SingleFlightFlight {
+    fn drop(&mut self) {
+        if let Some(deadline) = self.deadline.take() {
+            deadline.expire();
         }
     }
 }
@@ -561,6 +674,79 @@ mod tests {
                 .unwrap(),
             3
         );
+    }
+
+    #[test]
+    fn spawned_flight_notifies_on_return_and_panic_and_expires_on_drop() {
+        let gate = Arc::new(SingleFlight::new(Duration::from_secs(60)));
+        let (tx, rx) = mpsc::channel::<(&str, Option<u8>)>();
+
+        let mut flight = gate
+            .spawn("test-spawn-ok", tx.clone(), |v| ("ok", v), |_| 9)
+            .expect("spawn succeeds");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("ok", Some(9))
+        );
+        // Gate is already open before notification arrives.
+        assert_eq!(state(&gate), Gate::Open);
+        flight.complete();
+        drop(flight);
+        assert_eq!(state(&gate), Gate::Open);
+
+        // Even with another sender clone alive, a panicking worker sends None
+        // after releasing the gate.
+        let mut panic_flight = gate
+            .spawn(
+                "test-spawn-panic",
+                tx.clone(),
+                |v| ("panic", v),
+                |_| -> u8 { panic!("worker died") },
+            )
+            .expect("spawn after complete");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ("panic", None)
+        );
+        assert_eq!(state(&gate), Gate::Open);
+        panic_flight.complete();
+        drop(panic_flight);
+        assert_eq!(state(&gate), Gate::Open);
+
+        // Dropping a flight before completion marks the gate stalled and sets
+        // the worker's timeout flag while holding the gate until it exits.
+        let zero_gate = Arc::new(SingleFlight::new(Duration::ZERO));
+        let (release, blocked) = mpsc::channel::<()>();
+        let (flag_tx, flag_rx) = mpsc::channel::<bool>();
+        let slow_flight = zero_gate
+            .spawn(
+                "test-spawn-slow",
+                tx,
+                |v| ("slow", v),
+                move |timed_out| {
+                    let _ = blocked.recv();
+                    let _ = flag_tx.send(timed_out.load(Ordering::Acquire));
+                    4
+                },
+            )
+            .expect("spawn slow");
+        assert!(zero_gate.is_in_flight());
+        drop(slow_flight);
+        drop(rx);
+        assert!(matches!(
+            zero_gate.try_acquire_for(1),
+            Err(Refusal::Busy {
+                stalled: Some(_),
+                ..
+            })
+        ));
+        release.send(()).unwrap();
+        assert!(flag_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        let end = Instant::now() + Duration::from_secs(5);
+        while zero_gate.is_in_flight() && Instant::now() < end {
+            std::thread::yield_now();
+        }
+        assert_eq!(state(&zero_gate), Gate::Open);
     }
 
     #[test]

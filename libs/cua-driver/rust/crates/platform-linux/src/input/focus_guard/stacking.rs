@@ -8,8 +8,8 @@
 //! change the user's window, grab input or reassert a previous selection.
 
 use super::*;
+use crate::input::handback::{MAPPING_GUARD, RESTORE_LIMIT};
 use cua_driver_core::desktop_state::desktop;
-use cua_driver_core::desktop_state::handback::{MAPPING_GUARD, RESTORE_LIMIT};
 
 const PROMPT_REACTION: Duration = Duration::from_millis(320);
 

@@ -41,7 +41,10 @@ use cua_driver_core::desktop_state::foreground::{
 };
 
 use super::frame::{valid_dimensions, DesktopFrame, DesktopSnapshot, FrameOutput};
+use super::gate::{AimedPoint, InputGate, PointerTarget};
+use super::geometry::Rect;
 use crate::routes::Backend;
+mod adapter;
 mod capture;
 mod focus;
 mod gate;
@@ -51,7 +54,10 @@ mod scene;
 #[cfg(test)]
 mod test_support;
 
+pub(super) use self::adapter::Adapter;
 pub use self::ipc::is_session;
+#[cfg(test)]
+pub(crate) use self::keyboard::call_budget as keyboard_budget;
 #[cfg(test)]
 use self::test_support::*;
 pub(crate) use self::{capture::*, focus::*, gate::*, ipc::*, scene::*};
@@ -161,7 +167,7 @@ pub fn health_note() -> Option<String> {
         }
         return Some(inactive_health(probe(operation_deadline(QUERY_TIMEOUT))));
     }
-    if let Err(reason) = crate::wayland_display::WaylandCompositor::Niri.peer() {
+    if let Err(reason) = crate::wayland_display::IpcCompositor::Niri.peer() {
         return Some(format!(
             "niri: {reason:#}; niri window ids, focus and geometry refuse."
         ));

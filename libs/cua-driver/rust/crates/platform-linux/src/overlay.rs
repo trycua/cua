@@ -3992,12 +3992,14 @@ mod tests {
                     Ok((image.into_png()?, report))
                 }),
                 ("root_region", |_, (ox, oy)| {
-                    crate::capture::screenshot_root_region_png_with_overlay_report(
-                        i32::from(ox),
-                        i32::from(oy),
-                        480,
-                        360,
-                    )
+                    let (image, report) =
+                        crate::capture::screenshot_root_region_image_with_overlay_report(
+                            i32::from(ox),
+                            i32::from(oy),
+                            480,
+                            360,
+                        )?;
+                    Ok((image.into_png()?, report))
                 }),
             ],
         )

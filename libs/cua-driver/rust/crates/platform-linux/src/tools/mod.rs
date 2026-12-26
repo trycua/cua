@@ -10,7 +10,7 @@
 use cua_driver_core::tool::ToolRegistry;
 
 #[cfg(target_os = "linux")]
-mod backend;
+pub(crate) mod backend;
 #[cfg(target_os = "linux")]
 mod bring_to_front;
 #[cfg(target_os = "linux")]
@@ -43,6 +43,8 @@ mod parallel_mouse_drag;
 mod press_key;
 #[cfg(target_os = "linux")]
 mod scroll;
+#[cfg(target_os = "linux")]
+mod seat_input;
 #[cfg(target_os = "linux")]
 mod set_value;
 #[cfg(target_os = "linux")]

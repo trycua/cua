@@ -2,11 +2,11 @@
 \* Copyright (c) 2026 Cua AI, Inc.
 ---- MODULE admission ----
 \* Runtime admission and the macOS permission gate: enum Admission in
-\* cua-driver-sdk/src/runtime.rs, set by cua-driver/src/main.rs and cua-driver/src/serve.rs
+\* cua-driver-core/src/driver_surface.rs, set by cua-driver/src/main.rs and cua-driver/src/serve.rs
 \* (set_permission_gate_pending, settle_permission_gate).
 \* Every route (daemon socket call, trusted socket session, MCP HTTP, MCP
-\* envelopes, SDK) reaches a tool through invoke_with_context_and_evidence
-\* or RuntimeSession::invoke, both of which refuse while AwaitingPermissions.
+\* envelopes, SDK) reaches a tool through DriverSurface::dispatch
+\* or SurfaceSession::invoke, both of which refuse while AwaitingPermissions.
 \*
 \* Three switches:
 \*   PollAfterTimeout  a gate that timed out keeps polling on its own thread
@@ -55,8 +55,8 @@ SlowPollOpens == /\ PollAfterTimeout /\ poll = "timedout" /\ grants = "granted" 
 \* Not on main: a revoke noticed while serving re-gates (CAS Open -> Awaiting).
 Regated == /\ Regate /\ adm = "Open" /\ grants = "missing" /\ adm' = "Awaiting"
            /\ UNCHANGED <<grants, poll, call, ranPending, everClosed>>
-\* shutdown stores Closed (runtime.rs:284-287). Closed is terminal: the CAS in
-\* set_awaiting_permissions (:260-272) only moves Open <-> Awaiting.
+\* shutdown stores Closed (driver_surface.rs). Closed is terminal: the CAS in
+\* set_awaiting_permissions only moves Open <-> Awaiting.
 Shutdown == /\ adm # "Closed" /\ adm' = "Closed" /\ everClosed' = TRUE
             /\ UNCHANGED <<grants, poll, call, ranPending>>
 

@@ -3,16 +3,17 @@
 
 //! Read a compact renderer result and encode the selected tab’s viewport.
 
+use super::session::{is_forbidden, receipt, Attached};
 use super::*;
+use crate::live::{call_browser_view, MAX_FRAME_BYTES};
+use anyhow::bail;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::{browser::view_params, image_utils::CapturedImage};
 use std::collections::HashSet;
 
 const OUTPUT_LIMIT: usize = 8_000;
-const VIEW: &str = include_str!("view.js");
 
 pub(super) struct LastView {
-    tab: String,
     url: String,
     nav_epoch: Option<u64>,
     lines: Vec<String>,
@@ -76,9 +77,7 @@ fn render_body(view: LastView, last: &mut Option<LastView>, query: Option<&str>)
     }
     let body = last
         .as_ref()
-        .filter(|prior| {
-            prior.tab == view.tab && prior.url == view.url && prior.nav_epoch == view.nav_epoch
-        })
+        .filter(|prior| prior.url == view.url && prior.nav_epoch == view.nav_epoch)
         .and_then(|prior| compact_delta(&prior.lines, &view.lines))
         .unwrap_or_else(|| view.lines.join("\n"));
     *last = Some(view);
@@ -123,56 +122,41 @@ fn ax_lines(ax: &Value, query: Option<&str>) -> Vec<String> {
     lines
 }
 
+fn tab_header(page: &Attached) -> String {
+    let mut parts = vec![format!("*{}", page.tab().name)];
+    let others = page.tabs.iter().filter(|tab| tab.name != page.tab().name);
+    parts.extend(others.take(11).map(|tab| {
+        let (title, url) = (truncate(&tab.title, 40), truncate(&tab.url, 70));
+        format!("{} {title} {url}", tab.name)
+    }));
+    if page.tabs.len() > parts.len() {
+        parts.push(format!("+{} more", page.tabs.len() - parts.len()));
+    }
+    format!("Tabs: {}", parts.join(" | "))
+}
+
 impl Host<'_> {
-    pub(super) async fn cdp_receipt(&self, method: &str, params: Value) -> Result<Value> {
-        let mut args = self.binding()?.args()?;
-        args["method"] = json!(method);
-        args["params"] = params;
-        args["delivery_mode"] = json!(self.delivery());
-        let (data, _) = self.page_call("browser_cdp", args).await?;
-        Ok(data)
+    /// Send one command to the selected tab and return its receipt.
+    pub(super) async fn page_call(&self, method: &str, params: Value) -> Result<Value> {
+        let page = self.live.browser.attached()?;
+        let command = page.command(method, params);
+        self.send(&page.driver, "browser_cdp", command).await
     }
 
-    fn tab_header(&self) -> Result<String> {
-        let binding = self.binding()?;
-        let mut parts = vec![format!("*{}", binding.tab_id)];
-        for tab in binding
-            .tabs
-            .iter()
-            .filter(|t| t.id != binding.tab_id)
-            .take(11)
-        {
-            parts.push(format!(
-                "{} {} {}",
-                tab.id,
-                truncate(&tab.title, 40),
-                truncate(&tab.url, 70)
-            ));
-        }
-        if binding.tabs.len() > parts.len() {
-            parts.push(format!("+{} more", binding.tabs.len() - parts.len()));
-        }
-        Ok(format!("Tabs: {}", parts.join(" | ")))
+    /// Run the driver's own read-only page script, which a manifest that forbids
+    /// the actor's code still allows on its origins.
+    async fn read_view(&self, query: Option<&str>) -> Result<Value> {
+        let page = self.live.browser.attached()?;
+        let command = page.command("Runtime.evaluate", view_params(query));
+        let command = self.admit("browser_cdp", command)?;
+        receipt(call_browser_view(&page.driver, command).await?)
     }
 
     pub(super) async fn observe(&mut self, query: Option<&str>) -> Result<String> {
-        let mut header = self.tab_header()?;
-        let binding = self.binding()?;
-        let tab = binding.tab()?;
-        let expression = format!(
-            "{VIEW}({})",
-            serde_json::to_string(query.unwrap_or_default())?
-        );
-        let eval = timeout(
-            Duration::from_secs(5),
-            self.cdp_receipt(
-                "Runtime.evaluate",
-                json!({
-                    "expression":expression, "returnByValue":true, "timeout":1500
-                }),
-            ),
-        )
-        .await;
+        let page = self.live.browser.attached()?;
+        let mut header = tab_header(page);
+        let tab = page.tab();
+        let eval = timeout(Duration::from_secs(5), self.read_view(query)).await;
         let receipt = match &eval {
             Ok(Ok(r)) => r,
             _ => &Value::Null,
@@ -205,6 +189,7 @@ impl Host<'_> {
             if error_code(error) == Some("browser_action_unavailable") {
                 return Ok(format!("{header}\n{error}"));
             }
+            ensure!(!is_forbidden(error), "{header} {error}");
         }
         let mut lines = Vec::new();
         let controls = value["controls"].as_array().map_or(&[][..], Vec::as_slice);
@@ -234,7 +219,7 @@ impl Host<'_> {
             header.push_str("\nAccessibility:");
             match timeout(
                 Duration::from_millis(1800),
-                self.cdp_receipt("Accessibility.getFullAXTree", json!({})),
+                self.page_call("Accessibility.getFullAXTree", json!({})),
             )
             .await
             {
@@ -254,26 +239,18 @@ impl Host<'_> {
             lines.push("(no page text yet)".into());
         }
         let view = LastView {
-            tab: tab.id.clone(),
             url: url.into(),
             nav_epoch: receipt["nav_epoch"].as_u64(),
             lines,
         };
-        let binding = self.live.browser.attached_mut()?;
-        if binding
-            .last_view
-            .as_ref()
-            .is_some_and(|old| old.url != view.url)
-        {
-            binding.last_view = None;
-        }
-        let body = render_body(view, &mut binding.last_view, query);
+        let last = &mut self.live.browser.attached_mut()?.last_view;
+        let body = render_body(view, last, query);
         Ok(truncate(&format!("{header}\n{body}"), OUTPUT_LIMIT))
     }
 
     pub(super) async fn capture_image(&self, capture: Capture) -> Result<Value> {
         let mut reply = self
-            .cdp_receipt(
+            .page_call(
                 "Page.captureScreenshot",
                 json!({
                     "format":"png", "fromSurface":true, "captureBeyondViewport":false
@@ -291,10 +268,7 @@ impl Host<'_> {
                 CapturedImage::Png(png).encode(capture.max_dim, capture.encoding)?;
             ensure!(width > 0 && height > 0, "Empty tab image");
             let data = STANDARD.encode(bytes);
-            ensure!(
-                data.len() <= crate::live::MAX_FRAME_BYTES,
-                "Oversized tab image"
-            );
+            ensure!(data.len() <= MAX_FRAME_BYTES, "Oversized tab image");
             Ok(json!({"type":"image","mimeType":capture.encoding.mime_type(),"data":data}))
         })
         .await?
@@ -305,9 +279,8 @@ impl Host<'_> {
 mod tests {
     use super::*;
 
-    fn view(tab: &str, url: &str, lines: &[&str]) -> LastView {
+    fn view(url: &str, lines: &[&str]) -> LastView {
         LastView {
-            tab: tab.into(),
             url: url.into(),
             nav_epoch: Some(1),
             lines: lines.iter().map(|s| (*s).into()).collect(),
@@ -315,22 +288,18 @@ mod tests {
     }
 
     #[test]
-    fn deltas_only_compare_full_views_of_the_same_tab_and_url() {
+    fn deltas_only_compare_full_views_of_the_same_url() {
         let mut last = None;
         let initial = || {
             view(
-                "t1",
                 "a",
                 &["unchanged long first line", "old", "old", "unchanged last"],
             )
         };
         assert!(render_body(initial(), &mut last, None).contains("first line"));
         assert!(render_body(initial(), &mut last, None).contains("no page changes"));
-        assert!(
-            render_body(view("t1", "a", &[]), &mut last, Some("unrelated")).contains("No matches")
-        );
+        assert!(render_body(view("a", &[]), &mut last, Some("unrelated")).contains("No matches"));
         let changed = view(
-            "t1",
             "a",
             &["unchanged long first line", "new", "old", "unchanged last"],
         );
@@ -338,20 +307,16 @@ mod tests {
             render_body(changed, &mut last, None),
             "[delta -1 +1]\n- old\n+ new"
         );
-        for (tab, url) in [("t2", "a"), ("t2", "b")] {
-            assert_eq!(
-                render_body(view(tab, url, &["old"]), &mut last, None),
-                "old"
-            );
-        }
+        let elsewhere = render_body(view("b", &["old"]), &mut last, None);
+        assert_eq!(elsewhere, "old");
         assert_eq!(truncate("a🙌b", 2), "a🙌…");
     }
 
     #[test]
     fn a_new_document_at_the_same_url_starts_a_fresh_view() {
-        let first = view("t1", "https://fixture.test/", &["ready"]);
+        let first = view("https://fixture.test/", &["ready"]);
         let mut last = Some(first);
-        let mut next = view("t1", "https://fixture.test/", &["ready"]);
+        let mut next = view("https://fixture.test/", &["ready"]);
         next.nav_epoch = Some(2);
         assert_eq!(render_body(next, &mut last, None), "ready");
     }
@@ -359,8 +324,8 @@ mod tests {
     #[test]
     fn delta_omits_unchanged_rows_between_separate_updates() {
         let middle = "unchanged control with a long label and coordinates";
-        let old = view("t1", "a", &["a", middle, "b"]);
-        let new = view("t1", "a", &["c", middle, "d"]);
+        let old = view("a", &["a", middle, "b"]);
+        let new = view("a", &["c", middle, "d"]);
         assert_eq!(
             compact_delta(&old.lines, &new.lines).unwrap(),
             "[delta -2 +2]\n- a\n- b\n+ c\n+ d"

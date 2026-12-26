@@ -9,9 +9,9 @@ use crate::{
     call::{Call, Pixels},
     delivery::DeliveryMode,
     element_token::ResolvedElement,
+    observations::SnapshotPayload,
     protocol::ToolResult,
     security_prompt::PromptInput,
-    snapshot_store::SnapshotPayload,
     text_sanitize::strip_unless_literal,
     tool_args::{parse_typed_projection, ArgsExt},
 };
@@ -20,6 +20,7 @@ use cua_driver_contract::{
     TypeTextInput,
 };
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 pub struct Key {
     pub key: String,
@@ -474,6 +475,7 @@ impl FocusClick<'_> {
                     modifiers: Vec::new(),
                     action: if focus_only { "focus" } else { "press" }.into(),
                     debug_image_out: None,
+                    recorded: None,
                 },
                 desktop: false,
                 pid: self.pid,
@@ -520,7 +522,9 @@ impl Hover {
         } else {
             None
         };
-        if !desktop && !crate::desktop_state::Dispatch::draw_cursor() {
+        let macos_foreground_window =
+            platform == Platform::Macos && window.is_some() && call.delivery.is_foreground();
+        if !desktop && !macos_foreground_window && !crate::desktop_state::Dispatch::draw_cursor() {
             return Err(ToolResult::error("Enable the agent cursor for this session to move its overlay, or choose desktop scope to move the real pointer."));
         }
         Ok(Self {
@@ -544,6 +548,40 @@ fn real_pointer_control_requires_explicit_desktop_scope() {
     }
 }
 
+#[tokio::test]
+async fn macos_foreground_window_hover_parses_without_agent_cursor() {
+    use crate::desktop_state::DesktopMode;
+    DesktopMode::Foreground
+        .scope(async {
+            let ok = Hover::parse(
+                &json!({"x": 4, "y": 5, "pid": 1, "window_id": 2, "delivery_mode": "foreground"}),
+                Platform::Macos,
+            )
+            .expect("macOS foreground window hover moves the real pointer");
+            assert!(!ok.desktop);
+            assert!(ok.window.is_some());
+            assert!(ok.call.delivery.is_foreground());
+
+            assert!(Hover::parse(
+                &json!({"x": 4, "y": 5, "delivery_mode": "foreground"}),
+                Platform::Macos,
+            )
+            .is_err());
+            assert!(
+                Hover::parse(&json!({"x": 4, "y": 5, "pid": 1, "window_id": 2}), Platform::Macos)
+                    .is_err()
+            );
+            for other in [Platform::Linux, Platform::Windows] {
+                assert!(Hover::parse(
+                    &json!({"x": 4, "y": 5, "pid": 1, "window_id": 2, "delivery_mode": "foreground"}),
+                    other,
+                )
+                .is_err());
+            }
+        })
+        .await;
+}
+
 pub struct Click {
     pub button: String,
     pub count: usize,
@@ -551,6 +589,9 @@ pub struct Click {
     pub action: String,
     /// Where to write an image of the clicked point, for diagnostics.
     pub debug_image_out: Option<String>,
+    /// Set when the call's turn is being recorded. A backend that moves the
+    /// aim while it prepares the target captures the final one here.
+    pub recorded: Option<Arc<crate::recording::DispatchClick>>,
 }
 
 pub(super) enum Pointer<B: OsBackend> {
@@ -559,9 +600,16 @@ pub(super) enum Pointer<B: OsBackend> {
 }
 
 impl<B: OsBackend> Pointer<B> {
-    pub(super) async fn deliver(self, os: &B) -> ToolResult {
+    pub(super) async fn deliver(
+        self,
+        os: &B,
+        recorded: Option<Arc<crate::recording::DispatchClick>>,
+    ) -> ToolResult {
         match self {
-            Self::Click(input) => os.click(input).await,
+            Self::Click(mut input) => {
+                input.action.recorded = recorded;
+                os.click(input).await
+            }
             Self::Hover(hover) => os.hover(hover).await,
         }
     }
@@ -634,6 +682,7 @@ impl<B: OsBackend> Pointer<B> {
             modifiers: args.str_array("modifier"),
             action,
             debug_image_out: args.opt_str("debug_image_out"),
+            recorded: None,
         };
         let input = Input::resolve(os, args, call, click, desktop, pid)?;
         require_point(args, "click", input.index().is_some())?;

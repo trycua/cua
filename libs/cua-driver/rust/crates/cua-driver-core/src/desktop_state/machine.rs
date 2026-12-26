@@ -1,0 +1,1388 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! The state of one physical desktop while the driver works behind the user,
+//! shared by all registries. Native notices and the focus loan sit behind one
+//! lock and one condition. What only one OS has to guard, its own crate keeps.
+//!
+//! A notice is a reason to re-read the native fact, never proof of input
+//! delivery. No platform call, client callback or I/O runs under the lock.
+//! See cua-driver/models/desktop_state.tla for the admission/cleanup boundary.
+
+use super::loan::Loan;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use tokio::sync::{watch, Notify};
+
+/// Structural events kept for a reader that falls behind.
+const JOURNAL: usize = 128;
+/// A client can start menus that it never ends.
+const MAX_MUTED_MENUS: usize = 64;
+
+/// Zero denotes a field the OS could not supply (e.g. process activation
+/// before a key-window notification). Unknown fields never prove identity.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    pub pid: u32,
+    pub id: u64,
+}
+
+impl Window {
+    /// A notice can retire a hint or prompt a native readback. PID lookup
+    /// can fail after destruction. A known different PID always wins.
+    pub(super) fn matches_notice(self, notice: Window) -> bool {
+        if notice.id == 0 {
+            return notice.pid != 0 && self.pid == notice.pid;
+        }
+        self.id == notice.id && (self.pid == 0 || notice.pid == 0 || self.pid == notice.pid)
+    }
+
+    /// Require a live owner match. A sibling or popup can legitimately
+    /// gain focus and must be left alone.
+    pub fn can_restore(self, prior: Self, active: Self) -> bool {
+        let known = |w: Self| w.pid != 0 && w.id != 0;
+        known(self) && known(prior) && prior.id != self.id && self == active
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Focus(Window),
+    Open(Window),
+    Close(Window),
+    Configure(Window),
+    /// The native window inventory or its stacking order changed.
+    WindowList,
+    Modal(Window),
+    Menu(Window, bool),
+    Paint(u64),
+    Cursor,
+    Connected,
+    Disconnected,
+}
+
+/// Epoch is the revision of desktop structure. Sequence also advances for
+/// repaint and cursor wakes. Only the former can invalidate a native proof.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DesktopSnapshot {
+    /// Native structural notifications are available. Without them an
+    /// explicit wait still needs its bounded native readback.
+    pub connected: bool,
+    pub epoch: u64,
+    pub sequence: u64,
+    pub focus: Option<Window>,
+    pub focus_epoch: u64,
+    pub windows_epoch: u64,
+    pub menu: Option<Window>,
+    pub paint: Option<(u64, u64)>,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) view: DesktopSnapshot,
+    /// Structural events alone. No pixels, AX data, strings or caller tokens.
+    pub(super) changes: VecDeque<(u64, Instant, Event)>,
+    pub(super) loan: Option<Loan>,
+    /// The thread that expires and restores loans runs.
+    pub(super) timer: bool,
+    filter: Filter,
+    /// Starts the native feed for a target.
+    feeder: Option<fn(Window)>,
+    /// The source whose end is the desktop's. Zero is none.
+    source: u64,
+    /// The last id given to a source.
+    sources: u64,
+}
+
+impl State {
+    fn apply(&mut self, event: Event) {
+        let view = &mut self.view;
+        view.sequence += 1;
+        match event {
+            Event::Paint(window) => return view.paint = Some((window, view.sequence)),
+            Event::Cursor => return,
+            _ => view.epoch += 1,
+        }
+        let epoch = view.epoch;
+        match event {
+            Event::Focus(window) => {
+                view.focus = (window != Window::default()).then_some(window);
+                view.focus_epoch = epoch;
+            }
+            Event::Open(_) | Event::Modal(_) | Event::WindowList => view.windows_epoch = epoch,
+            Event::Menu(window, true) => view.menu = Some(window),
+            Event::Menu(window, false) => {
+                view.menu = view.menu.filter(|m| !m.matches_notice(window))
+            }
+            Event::Close(window) => {
+                view.windows_epoch = epoch;
+                view.menu = view.menu.filter(|m| !m.matches_notice(window));
+                view.paint = view.paint.filter(|&(id, _)| id != window.id);
+                if view.focus.is_some_and(|f| f.matches_notice(window)) {
+                    (view.focus, view.focus_epoch) = (None, epoch);
+                }
+            }
+            Event::Disconnected => {
+                *view = DesktopSnapshot {
+                    epoch,
+                    sequence: view.sequence,
+                    focus_epoch: epoch,
+                    windows_epoch: epoch,
+                    ..Default::default()
+                }
+            }
+            Event::Connected => view.connected = true,
+            Event::Configure(_) | Event::Paint(_) | Event::Cursor => {}
+        }
+        if self.changes.len() == JOURNAL {
+            self.changes.pop_front();
+        }
+        self.changes.push_back((epoch, Instant::now(), event));
+        if let Some(loan) = &mut self.loan {
+            loan.observe(event, epoch);
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct DesktopState {
+    /// The one generation clock of the driver's own activations. Odd while
+    /// the user's desktop is isolated from the driver's work. A right to undo
+    /// lasts for the era it was armed in.
+    era: AtomicU64,
+    state: Mutex<State>,
+    pub(super) changed: Condvar,
+    pub(super) wake: Notify,
+    /// Taken before `state`, never after it, and held across the slow start
+    /// or end of a native resource, so two of them cannot overlap.
+    native: Mutex<Option<Source>>,
+}
+
+static DESKTOP: OnceLock<DesktopState> = OnceLock::new();
+
+pub fn desktop() -> &'static DesktopState {
+    DESKTOP.get_or_init(DesktopState::default)
+}
+
+/// The desktop while it is isolated. An idle foreground action never
+/// initializes the machine, takes its lock or moves its clock.
+pub(super) fn isolated() -> Option<&'static DesktopState> {
+    DESKTOP.get().filter(|desktop| desktop.is_isolated())
+}
+
+pub(super) fn unpoisoned<T>(locked: Result<T, PoisonError<T>>) -> T {
+    locked.unwrap_or_else(PoisonError::into_inner)
+}
+
+impl DesktopState {
+    pub(super) fn is_isolated(&self) -> bool {
+        self.era() % 2 == 1
+    }
+
+    pub(super) fn era(&self) -> u64 {
+        self.era.load(Ordering::SeqCst)
+    }
+
+    /// Isolate the desktop, and answer the era that lasts until the driver
+    /// activates an app or hands the desktop over.
+    pub(super) fn enter(&self) -> u64 {
+        self.era.fetch_or(1, Ordering::SeqCst) | 1
+    }
+
+    /// End every right to undo, together with isolation when `leave`.
+    pub(super) fn end_era(&self, leave: bool) {
+        let step = if leave { 1 } else { 2 };
+        let next = |era: u64| (era % 2 == 1).then_some(era + step);
+        let _ = self
+            .era
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, next);
+    }
+
+    /// The driver itself activates an app now, possibly outside the input
+    /// lane. That cancels watches but drains nobody else's loan.
+    pub fn note_activation(&self) {
+        self.end_era(false);
+    }
+
+    pub(super) fn lock(&self) -> MutexGuard<'_, State> {
+        unpoisoned(self.state.lock())
+    }
+
+    pub(super) fn notify(&self) {
+        self.changed.notify_all();
+        self.wake.notify_waiters();
+    }
+
+    pub fn snapshot(&self) -> DesktopSnapshot {
+        self.lock().view
+    }
+
+    /// The feeder and native send admission share this linearization point.
+    pub fn publish(&self, event: Event) {
+        self.lock().apply(event);
+        self.notify();
+    }
+
+    /// The one bounded wait. Reads first, again whenever `mark` of the view
+    /// moves and at least each `tick`, and a last time at `deadline`, even
+    /// when notices are missing or coalesced. The view is taken before the
+    /// read, so a notice that races the read is not slept through.
+    fn wait<T>(
+        &self,
+        deadline: Instant,
+        tick: Duration,
+        mark: fn(&DesktopSnapshot) -> u64,
+        mut read: impl FnMut(DesktopSnapshot) -> Option<T>,
+    ) -> Option<T> {
+        loop {
+            let before = self.snapshot();
+            let expired = Instant::now() >= deadline;
+            if let Some(value) = read(before) {
+                return Some(value);
+            }
+            if expired {
+                return None;
+            }
+            let left = deadline.saturating_duration_since(Instant::now()).min(tick);
+            let unmoved = |s: &mut State| mark(&s.view) == mark(&before);
+            drop(unpoisoned(self.changed.wait_timeout_while(
+                self.lock(),
+                left,
+                unmoved,
+            )));
+        }
+    }
+
+    /// Read again on every notice, also of a repaint or the cursor.
+    pub fn until<T>(
+        &self,
+        deadline: Instant,
+        read: impl FnMut(DesktopSnapshot) -> Option<T>,
+    ) -> Option<T> {
+        self.wait(deadline, Duration::MAX, |s| s.sequence, read)
+    }
+
+    /// Read again on every structural change, and at least each `tick`, for a
+    /// native fact whose own notification can be missing or coalesced.
+    pub fn poll<T>(
+        &self,
+        deadline: Instant,
+        tick: Duration,
+        mut read: impl FnMut() -> Option<T>,
+    ) -> Option<T> {
+        self.wait(deadline, tick, |s| s.epoch, |_| read())
+    }
+
+    /// Readback is mandatory even when an event names the desired target.
+    /// A cached match from before the request cannot complete the wait.
+    pub fn confirm(&self, deadline: Instant, mut matches: impl FnMut() -> bool) -> bool {
+        self.poll(deadline, Duration::MAX, || matches().then_some(()))
+            .is_some()
+    }
+
+    /// Require a fresh matching notification and native readback. When
+    /// events are coalesced or unavailable only a final positive read can
+    /// establish focus. The timeout itself never establishes success.
+    pub fn confirm_focus(
+        &self,
+        before: DesktopSnapshot,
+        target: Window,
+        deadline: Instant,
+        mut read: impl FnMut() -> bool,
+    ) -> bool {
+        let due = |now: DesktopSnapshot| {
+            let noticed = now.focus_epoch > before.focus_epoch
+                && now.focus.is_some_and(|w| target.matches_notice(w));
+            noticed || Instant::now() >= deadline
+        };
+        let read = |now| (due(now) && read()).then_some(());
+        self.wait(deadline, Duration::MAX, |s| s.epoch, read)
+            .is_some()
+    }
+
+    /// Park until the desktop's structure is past `epoch` or `deadline`
+    /// passes: one turn of a loop that read the epoch before its own facts.
+    pub fn changed_after(&self, epoch: u64, deadline: Instant) {
+        let changed = |s: DesktopSnapshot| (s.epoch != epoch).then_some(());
+        self.wait(deadline, Duration::MAX, |s| s.epoch, changed);
+    }
+
+    /// Async equivalent for a caller that has already sampled its predicate.
+    /// A timeout still lets the caller retry explicit accessibility conditions
+    /// on applications that do not publish changes.
+    pub async fn changed_since(&self, before: DesktopSnapshot, limit: Duration) {
+        let changed = self.wake.notified();
+        if self.snapshot().sequence == before.sequence {
+            let _ = tokio::time::timeout(limit, changed).await;
+        }
+    }
+
+    /// Sleep up to `limit`, waking sooner when the window list or the focus
+    /// changed after `before`, but never before `floor`, so a burst of events
+    /// cannot make the caller scan the desktop back to back. Without a
+    /// connected watcher this is a plain sleep.
+    pub async fn windows_changed_since(
+        &self,
+        before: DesktopSnapshot,
+        limit: Duration,
+        floor: Duration,
+    ) {
+        if !before.connected {
+            return tokio::time::sleep(limit).await;
+        }
+        let floor = tokio::time::Instant::now() + limit.min(floor);
+        let changed = async {
+            let mut seen = before;
+            self.moved(&mut seen, |s| (s.windows_epoch, s.focus_epoch))
+                .await;
+            tokio::time::sleep_until(floor).await;
+        };
+        let _ = tokio::time::timeout(limit, changed).await;
+    }
+
+    /// Wait until the desktop's structure is past `seen`, which follows the
+    /// view. Cursor and paint traffic does not count. On a desktop without
+    /// native notifications this ends after `fallback`, however much repaints.
+    pub async fn structure_changed(&self, seen: &mut DesktopSnapshot, fallback: Duration) {
+        let connected = seen.connected;
+        let changed = self.moved(seen, |s| s.epoch);
+        if connected {
+            changed.await;
+        } else {
+            let _ = tokio::time::timeout(fallback, changed).await;
+        }
+    }
+
+    /// Follow the view from `seen` until `mark` of it moves. Cancel-safe.
+    async fn moved<M: PartialEq>(
+        &self,
+        seen: &mut DesktopSnapshot,
+        mark: fn(&DesktopSnapshot) -> M,
+    ) {
+        let before = mark(seen);
+        while mark(seen) == before {
+            self.changed_since(*seen, Duration::MAX).await;
+            *seen = self.snapshot();
+        }
+    }
+
+    /// A reason to sample the UI again. A paint belongs to the specific
+    /// surface. A menu or new window may belong to a sibling of that surface.
+    /// Neither notification establishes that the action succeeded.
+    pub fn reaction_since(&self, before: DesktopSnapshot, target: Window, end: Instant) -> bool {
+        let painted = |(id, seq)| target.id != 0 && id == target.id && seq > before.sequence;
+        self.snapshot().paint.is_some_and(painted)
+            || self.change_since(before.epoch, end, target.pid).is_some()
+    }
+
+    pub fn change_since(&self, epoch: u64, until: Instant, pid: u32) -> Option<Event> {
+        self.lock().changes.iter().find_map(|&(at, time, event)| {
+            (at > epoch
+                && time <= until
+                && matches!(event,
+                    Event::Open(w) | Event::Close(w) | Event::Modal(w) | Event::Menu(w, true)
+                        if w.pid == pid && pid != 0
+                ))
+            .then_some(event)
+        })
+    }
+
+    /// Return every `Open` or `Modal` window with a nonzero id published
+    /// strictly after `epoch`, together with whether the caller should fall
+    /// back to a full scan because the journal wrapped past `epoch + 1` or
+    /// recorded a `WindowList`, `Disconnected`, or zero-id `Open`/`Modal`
+    /// transition.
+    pub fn window_events_since(&self, epoch: u64) -> (Vec<Window>, bool) {
+        let state = self.lock();
+        let mut needs_full_scan = if let Some(&(first, _, _)) = state.changes.front() {
+            first > epoch.saturating_add(1)
+        } else {
+            state.view.epoch > epoch
+        };
+        let mut opened = Vec::new();
+        for &(at, _, event) in &state.changes {
+            if at <= epoch {
+                continue;
+            }
+            match event {
+                Event::Open(w) | Event::Modal(w) if w.id != 0 => opened.push(w),
+                Event::Open(_) | Event::Modal(_) | Event::WindowList | Event::Disconnected => {
+                    needs_full_scan = true;
+                }
+                _ => {}
+            }
+        }
+        (opened, needs_full_scan)
+    }
+
+    /// Return ordered nonzero-id window lifecycle events (`true` for
+    /// `Open`/`Modal`, `false` for `Close`) published strictly after `epoch`,
+    /// paired with the snapshot read under the same lock. Returns `None` when
+    /// disconnected, when the journal wrapped past `epoch + 1`, or when any
+    /// `WindowList`, `Disconnected`, or zero-id `Open`/`Modal` event requires
+    /// a full window-list scan.
+    pub fn window_lifecycle_since(
+        &self,
+        epoch: u64,
+    ) -> Option<(DesktopSnapshot, Vec<(Window, bool)>)> {
+        let state = self.lock();
+        if !state.view.connected {
+            return None;
+        }
+        let wrapped = if let Some(&(first, _, _)) = state.changes.front() {
+            first > epoch.saturating_add(1)
+        } else {
+            state.view.epoch > epoch
+        };
+        if wrapped {
+            return None;
+        }
+        let mut events = Vec::new();
+        for &(at, _, event) in &state.changes {
+            if at <= epoch {
+                continue;
+            }
+            match event {
+                Event::Open(w) | Event::Modal(w) if w.id != 0 => events.push((w, true)),
+                Event::Close(w) if w.id != 0 => events.push((w, false)),
+                Event::Open(_) | Event::Modal(_) | Event::WindowList | Event::Disconnected => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        Some((state.view, events))
+    }
+
+    /// Only the native callback for this particular subscription may mark
+    /// its frames ready. A global paint for a reused id cannot wake it.
+    pub fn surface(&'static self, window: u64) -> (Repaint, watch::Receiver<u64>) {
+        let (frames, updates) = watch::channel(0);
+        let repaint = Repaint {
+            desktop: self,
+            window,
+            frames,
+        };
+        (repaint, updates)
+    }
+}
+
+/// The publishing half of one live surface, not a global frame cache.
+#[derive(Clone)]
+pub struct Repaint {
+    desktop: &'static DesktopState,
+    window: u64,
+    frames: watch::Sender<u64>,
+}
+
+impl Repaint {
+    pub fn publish(&self) {
+        self.desktop.publish(Event::Paint(self.window));
+        self.frames.send_modify(|n| *n += 1);
+    }
+
+    pub async fn closed(&self) {
+        self.frames.closed().await;
+    }
+}
+
+// ── The native source ────────────────────────────────────────────────────────
+
+/// Rounded `(x, y, width, height)` of a window the user can see.
+pub type Bounds = (i32, i32, i32, i32);
+type Stop = Box<dyn FnOnce() + Send>;
+
+/// The one native subscription behind the journal.
+struct Source {
+    id: u64,
+    scope: u32,
+    /// None when it did not report in time.
+    stop: Option<Stop>,
+    thread: JoinHandle<()>,
+}
+
+/// A source thread's report that it has subscribed.
+pub struct Ready(mpsc::SyncSender<(bool, Stop)>);
+
+impl Ready {
+    /// Report whether every required notice is covered, and how to end the
+    /// source. `false` means nobody waits for it any more, so it must return.
+    pub fn up(self, connected: bool, stop: impl FnOnce() + Send + 'static) -> bool {
+        self.0.send((connected, Box::new(stop))).is_ok()
+    }
+}
+
+/// Disconnects the desktop as its source's thread ends, also by a panic.
+struct SourceEnd(&'static DesktopState, u64);
+
+impl Drop for SourceEnd {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        if state.source == self.1 {
+            state.source = 0;
+            self.0.set_connected(&mut state, false);
+        }
+    }
+}
+
+impl DesktopState {
+    /// Registry construction only installs the hook. Start native services
+    /// at the first authorized view or action, never on discovery.
+    pub fn install(&self, feed: fn(Window)) {
+        self.lock().feeder.get_or_insert(feed);
+    }
+
+    pub(super) fn watch(&self, target: Window) {
+        let feeder = self.lock().feeder;
+        if let Some(feed) = feeder {
+            feed(target);
+        }
+    }
+
+    /// A read can start the first subscription but must not retarget a
+    /// worker's AX feed, even between lane acquisition and the loan.
+    pub(super) fn observe_target(&self, target: Window) {
+        let state = self.lock();
+        if target.pid == 0 || state.loan.is_some() {
+            return;
+        }
+        let Some(_lease) = crate::tool::DesktopLease::try_claim() else {
+            return;
+        };
+        drop(state);
+        self.watch(target);
+    }
+
+    /// Keep one native source running for `scope`, on a thread of its own,
+    /// and report whether the desktop is subscribed. A source for another
+    /// scope, or one that did not report in time, is ended and joined before
+    /// the next starts. `run` returns when its subscription ends.
+    pub fn feed(
+        &'static self,
+        name: &str,
+        scope: u32,
+        wait: Duration,
+        run: impl FnOnce(Ready) + Send + 'static,
+    ) -> bool {
+        let mut native = unpoisoned(self.native.lock());
+        let (running, id) = {
+            let mut state = self.lock();
+            let running = state.source;
+            let current = |s: &Source| s.id == running && s.scope == scope;
+            if native.as_ref().is_some_and(current) {
+                return state.view.connected;
+            }
+            // From here on, the end of the previous source is not the desktop's.
+            state.sources += 1;
+            state.source = state.sources;
+            (running, state.source)
+        };
+        if let Some(previous) = native.take() {
+            if let Some(stop) = previous.stop.filter(|_| previous.id == running) {
+                stop();
+            }
+            let _ = previous.thread.join();
+        }
+
+        let (ready, started) = mpsc::sync_channel(0);
+        let thread = thread::Builder::new().name(name.into()).spawn(move || {
+            let _end = SourceEnd(self, id);
+            run(Ready(ready));
+        });
+        let report = match &thread {
+            Ok(_) => started.recv_timeout(wait).ok(),
+            Err(_) => None,
+        };
+        // A source that reports from now on is told that nobody waits.
+        drop(started);
+        let (connected, stop) = report.map_or((false, None), |(up, stop)| (up, Some(stop)));
+        let mut state = self.lock();
+        let lives = state.source == id;
+        if stop.is_none() {
+            state.source = 0;
+        }
+        self.set_connected(&mut state, connected && lives);
+        *native = thread.ok().map(|thread| Source {
+            id,
+            scope,
+            stop,
+            thread,
+        });
+        if !connected {
+            tracing::warn!(name, "could not subscribe to desktop events");
+        }
+        connected
+    }
+
+    fn set_connected(&self, state: &mut State, connected: bool) {
+        if state.view.connected != connected {
+            state.apply(if connected {
+                Event::Connected
+            } else {
+                Event::Disconnected
+            });
+            self.notify();
+        }
+    }
+
+    /// Publish a native notice unless it repeats what is known. An open needs
+    /// the window's visible bounds. A move without them is always news.
+    pub fn notice(&self, event: Event, bounds: Option<Bounds>) {
+        let mut state = self.lock();
+        if state.filter.admits(event, bounds) {
+            state.apply(event);
+            self.notify();
+        }
+    }
+
+    /// Replace what the subscription knows with the windows open right now.
+    pub fn seed(&self, windows: impl IntoIterator<Item = (u64, Option<Bounds>)>) {
+        let mut filter = Filter::default();
+        for (id, bounds) in windows {
+            filter.adopt(id, bounds);
+        }
+        self.lock().filter = filter;
+    }
+
+    /// A window the caller already works with opens no more.
+    pub fn adopt(&self, id: u64, bounds: Option<Bounds>) {
+        self.lock().filter.adopt(id, bounds);
+    }
+
+    /// Like [`Self::adopt`], computing `bounds` outside the lock only when no
+    /// bounds are recorded for `id` yet (since `Filter::adopt` preserves any
+    /// existing `seen.bounds`).
+    pub fn adopt_with(&self, id: u64, fetch_bounds: impl FnOnce() -> Option<Bounds>) {
+        if id == 0 {
+            return;
+        }
+        {
+            let mut state = self.lock();
+            if let Some(seen) = state.filter.windows.get_mut(&id) {
+                if seen.bounds.is_some() {
+                    (seen.open, seen.passive) = (true, false);
+                    return;
+                }
+            }
+        }
+        let bounds = fetch_bounds();
+        self.adopt(id, bounds);
+    }
+
+    pub fn is_open(&self, id: u64) -> bool {
+        let state = self.lock();
+        state.filter.windows.get(&id).is_some_and(|w| w.open)
+    }
+
+    /// A popup that leaves focus alone opens and closes without a word,
+    /// unless it takes focus or a menu later.
+    pub fn ignore_popup(&self, id: u64) {
+        let mut state = self.lock();
+        let seen = state.filter.windows.entry(id).or_default();
+        seen.passive = id != 0 && !seen.open;
+    }
+
+    /// A hidden window may open again under the same id.
+    pub fn forget(&self, id: u64) {
+        self.lock().filter.forget(id);
+    }
+
+    /// Drop a menu start that opened no menu, together with its end.
+    pub fn mute_menu(&self, id: u64, child: i32) {
+        let muted = &mut self.lock().filter.muted;
+        if muted.len() == MAX_MUTED_MENUS {
+            muted.pop_front();
+        }
+        muted.push_back((id, child));
+    }
+
+    /// Whether this menu end belongs to a muted start.
+    pub fn unmute_menu(&self, id: u64, child: i32) -> bool {
+        let muted = &mut self.lock().filter.muted;
+        let at = muted.iter().rposition(|&menu| menu == (id, child));
+        at.and_then(|at| muted.remove(at)).is_some()
+    }
+}
+
+#[derive(Default)]
+struct Seen {
+    open: bool,
+    /// Opened without taking focus. Its close is not news either.
+    passive: bool,
+    bounds: Option<Bounds>,
+}
+
+/// What the source has already reported. Toolkits repeat themselves: a text
+/// reflow resends a move, an old window is announced as created, a suggestion
+/// list starts a menu that never opens. Adapters translate their notices.
+/// Only a fact that changed reaches the journal.
+#[derive(Default)]
+struct Filter {
+    windows: HashMap<u64, Seen>,
+    muted: VecDeque<(u64, i32)>,
+}
+
+impl Filter {
+    fn adopt(&mut self, id: u64, bounds: Option<Bounds>) {
+        if id != 0 {
+            let seen = self.windows.entry(id).or_default();
+            (seen.open, seen.passive) = (true, false);
+            seen.bounds = seen.bounds.or(bounds);
+        }
+    }
+
+    fn admits(&mut self, event: Event, bounds: Option<Bounds>) -> bool {
+        match event {
+            // Hidden, cloaked and 1 px windows are toolkit helpers.
+            Event::Open(w) => {
+                let Some(bounds) = bounds.filter(|b| w.id != 0 && b.2 >= 2 && b.3 >= 2) else {
+                    return false;
+                };
+                let seen = self.windows.entry(w.id).or_default();
+                seen.passive = false;
+                let news = !std::mem::replace(&mut seen.open, true);
+                if news {
+                    seen.bounds = Some(bounds);
+                }
+                news
+            }
+            Event::Configure(w) => bounds.is_none_or(|now| {
+                let seen = self.windows.entry(w.id).or_default();
+                seen.bounds.replace(now) != Some(now)
+            }),
+            Event::Close(w) => !self.forget(w.id).is_some_and(|seen| seen.passive),
+            Event::Focus(w) | Event::Modal(w) | Event::Menu(w, _) => {
+                if let Some(seen) = self.windows.get_mut(&w.id) {
+                    seen.passive = false;
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn forget(&mut self, id: u64) -> Option<Seen> {
+        self.muted.retain(|&(window, _)| window != id);
+        self.windows.remove(&id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop_state::UndoWatch;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::Arc;
+
+    /// Poll a fact that holds from the `holds_at`th read on, publishing
+    /// `events` during the first read. Answers the reads taken and the time.
+    fn polled(
+        limit: Duration,
+        poll: Duration,
+        holds_at: usize,
+        events: &[Event],
+    ) -> (bool, usize, Duration) {
+        let desktop = DesktopState::default();
+        let (started, mut reads) = (Instant::now(), 0);
+        let held = desktop.poll(started + limit, poll, || {
+            reads += 1;
+            if reads == 1 {
+                events.iter().for_each(|event| desktop.publish(*event));
+            }
+            (reads >= holds_at).then_some(())
+        });
+        (held.is_some(), reads, started.elapsed())
+    }
+
+    #[test]
+    fn a_poll_reads_again_on_a_structural_change_and_at_every_interval() {
+        let ms = Duration::from_millis;
+        let closed = Event::Menu(Window { pid: 42, id: 7 }, false);
+        // An answer already there is taken even past the deadline.
+        assert_eq!(polled(ms(0), ms(5000), 1, &[]).1, 1);
+        // A change that races the read is not slept through.
+        let (held, reads, took) = polled(ms(5000), ms(5000), 2, &[closed]);
+        assert!(held && reads == 2 && took < ms(2000), "{took:?}");
+        // A paint or cursor notice is no structural change.
+        let quiet = [Event::Paint(7), Event::Cursor];
+        let (held, reads, took) = polled(ms(2000), ms(20), 3, &quiet);
+        assert!(held && reads == 3 && took >= ms(40), "{took:?}");
+        let (held, reads, _) = polled(ms(25), ms(10), usize::MAX, &[]);
+        assert!(!held && reads >= 2);
+        assert_eq!(polled(ms(0), ms(5000), usize::MAX, &[]).1, 1);
+        // The last read is at the deadline, also between two intervals.
+        let desktop = DesktopState::default();
+        let end = Instant::now() + ms(25);
+        let expired = || (Instant::now() >= end).then_some(());
+        assert!(desktop.poll(end, ms(10), expired).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_wait_for_windows_wakes_on_a_window_or_focus_change_but_not_before_the_floor() {
+        let ms = Duration::from_millis;
+        let window = Window { pid: 42, id: 7 };
+        let waited = |connected: bool, event: Option<Event>, limit, floor| async move {
+            let desktop = DesktopState::default();
+            desktop.set_connected(&mut desktop.lock(), connected);
+            let before = desktop.snapshot();
+            event.into_iter().for_each(|event| desktop.publish(event));
+            let started = Instant::now();
+            desktop.windows_changed_since(before, limit, floor).await;
+            started.elapsed()
+        };
+        let took = waited(true, Some(Event::Open(window)), ms(5000), ms(30)).await;
+        assert!(took >= ms(30) && took < ms(2000), "{took:?}");
+        // A paint is neither, and nothing wakes a wait without a watcher.
+        let took = waited(true, Some(Event::Paint(7)), ms(40), ms(1)).await;
+        assert!(took >= ms(40), "{took:?}");
+        let took = waited(false, Some(Event::Open(window)), ms(40), ms(1)).await;
+        assert!(took >= ms(40), "{took:?}");
+    }
+
+    #[test]
+    fn a_poll_wakes_on_a_change_from_another_thread() {
+        let desktop = Arc::new(DesktopState::default());
+        let closed = Arc::new(AtomicBool::new(false));
+        let (notifier, menu) = (desktop.clone(), closed.clone());
+        let started = Instant::now();
+        let thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            menu.store(true, Ordering::Release);
+            notifier.publish(Event::Menu(Window { pid: 42, id: 7 }, false));
+        });
+        let poll = Duration::from_secs(5);
+        let held = desktop.poll(started + poll, poll, || {
+            closed.load(Ordering::Acquire).then_some(())
+        });
+        thread.join().unwrap();
+        assert!(held.is_some() && started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn notices_do_not_enter_isolation_and_a_handoff_retires_watches_once() {
+        let desktop: &'static DesktopState = Box::leak(Box::default());
+        desktop.publish(Event::Connected);
+        assert!(!desktop.is_isolated());
+        desktop.note_activation();
+        assert_eq!(desktop.era(), 0);
+
+        let watch = UndoWatch::arm_on(|| desktop);
+        assert!(watch.is_armed());
+        assert!(desktop.is_isolated());
+        desktop.end_era(true);
+        assert!(!watch.is_armed());
+        assert!(!desktop.is_isolated());
+        desktop.end_era(true);
+        desktop.note_activation();
+        assert_eq!(desktop.era(), 2, "the next era");
+    }
+
+    #[test]
+    fn a_gesture_restores_only_its_own_activation() {
+        let target = Window { pid: 42, id: 1 };
+        let previous = Window { pid: 7, id: 3 };
+        assert!(target.can_restore(previous, target));
+        for now in [
+            Window::default(),
+            previous,
+            Window { pid: 42, id: 2 },
+            Window { pid: 7, id: 1 },
+        ] {
+            assert!(!target.can_restore(previous, now));
+        }
+        assert!(!target.can_restore(target, target));
+        assert!(!target.can_restore(Window::default(), target));
+    }
+
+    #[tokio::test]
+    async fn a_read_cannot_redirect_the_feeder_while_activation_is_starting() {
+        let state = DesktopState::default();
+        state.install(|_| panic!("changed an active subscription"));
+        let _call = crate::tool::DesktopCall::acquire().await.unwrap();
+        state.observe_target(Window { id: 3, pid: 4 });
+    }
+
+    #[test]
+    fn only_a_new_paint_of_this_surface_or_an_owned_change_prompts_readback() {
+        let state = DesktopState::default();
+        let target = Window { id: 8, pid: 2 };
+        state.publish(Event::Paint(8));
+        let before = state.snapshot();
+        let reaction = || state.reaction_since(before, target, Instant::now());
+        assert!(!reaction());
+        state.publish(Event::Cursor);
+        state.publish(Event::Paint(9));
+        state.publish(Event::Open(Window { id: 9, pid: 3 }));
+        assert!(!reaction());
+        state.publish(Event::Paint(8));
+        assert!(reaction());
+        let before = state.snapshot();
+        state.publish(Event::Modal(Window { id: 10, pid: 2 }));
+        assert!(state.reaction_since(before, target, Instant::now()));
+    }
+
+    #[tokio::test]
+    async fn a_structural_wait_ignores_damage_and_observes_disconnect() {
+        let state = DesktopState::default();
+        state.publish(Event::Connected);
+        let mut seen = state.snapshot();
+        state.publish(Event::Paint(7));
+        state.publish(Event::Cursor);
+        {
+            let wait = state.structure_changed(&mut seen, Duration::ZERO);
+            tokio::pin!(wait);
+            tokio::select! {
+                biased;
+                _ = &mut wait => panic!("paint or fallback woke a connected watch"),
+                _ = tokio::task::yield_now() => {}
+            }
+            state.publish(Event::Disconnected);
+            wait.await;
+        }
+        assert!(!seen.connected && !state.snapshot().connected);
+        state.structure_changed(&mut seen, Duration::ZERO).await;
+    }
+
+    #[tokio::test]
+    async fn a_follower_that_fell_behind_catches_up_with_the_latest_view() {
+        let state = DesktopState::default();
+        let mut seen = state.snapshot();
+        let focus = Event::Focus(Window { id: 1, pid: 2 });
+        for event in [focus, Event::Cursor, Event::Paint(1)] {
+            state.publish(event);
+        }
+        for _ in 0..=JOURNAL {
+            state.publish(focus);
+        }
+        state.structure_changed(&mut seen, Duration::MAX).await;
+        assert_eq!(seen, state.snapshot());
+        assert_eq!((seen.paint, seen.focus_epoch), (Some((1, 3)), 130));
+        assert_eq!(state.lock().changes.len(), JOURNAL);
+        state.publish(Event::Disconnected);
+        state.structure_changed(&mut seen, Duration::MAX).await;
+        assert!(seen.focus.is_none() && seen.paint.is_none());
+    }
+
+    #[test]
+    fn a_destroy_without_a_pid_still_retires_the_matching_hints() {
+        let state = DesktopState::default();
+        let held = Window { id: 8, pid: 2 };
+        state.publish(Event::Focus(held));
+        state.publish(Event::Menu(held, true));
+        state.publish(Event::Paint(held.id));
+        let before = state.snapshot();
+        state.publish(Event::Close(Window { id: 7, pid: 0 }));
+        assert_eq!(state.snapshot().focus, Some(held));
+        assert_eq!(state.snapshot().menu, Some(held));
+        state.publish(Event::Close(Window { id: 8, pid: 0 }));
+        let after = state.snapshot();
+        assert!(after.focus.is_none() && after.menu.is_none() && after.paint.is_none());
+        assert!(after.focus_epoch > before.focus_epoch);
+    }
+
+    #[test]
+    fn a_late_close_cannot_erase_a_different_owner_of_the_same_id() {
+        let state = DesktopState::default();
+        let old = Window { id: 8, pid: 2 };
+        let new = Window { id: 8, pid: 3 };
+        state.publish(Event::Menu(old, true));
+        state.publish(Event::Menu(new, true));
+        state.publish(Event::Focus(new));
+        state.publish(Event::Menu(old, false));
+        state.publish(Event::Close(old));
+        assert_eq!(state.snapshot().menu, Some(new));
+        assert_eq!(state.snapshot().focus, Some(new));
+        state.publish(Event::Menu(Window { id: 0, ..new }, false));
+        state.publish(Event::Focus(Window::default()));
+        assert!(state.snapshot().menu.is_none() && state.snapshot().focus.is_none());
+    }
+
+    #[tokio::test]
+    async fn recycled_ids_do_not_route_frames_between_streams() {
+        let (a, mut first) = desktop().surface(27);
+        let (_b, second) = desktop().surface(27);
+        a.publish();
+        first.changed().await.unwrap();
+        assert!(!second.has_changed().unwrap());
+        drop(first);
+        a.closed().await;
+    }
+
+    const RECT: Option<Bounds> = Some((84, 31, 940, 680));
+
+    fn window(id: u64) -> Window {
+        Window { pid: 1, id }
+    }
+
+    #[test]
+    fn only_new_visible_windows_and_real_moves_are_news() {
+        let mut filter = Filter::default();
+        filter.adopt(100, RECT);
+        filter.adopt(0, RECT);
+        let moved = Some((120, 31, 940, 680));
+        for (event, bounds, news) in [
+            // A text reflow resends the geometry of a window that stayed put.
+            (Event::Configure(window(100)), RECT, false),
+            (Event::Configure(window(100)), moved, true),
+            (Event::Configure(window(100)), moved, false),
+            (Event::Configure(window(100)), None, true),
+            // An open window announced late, then helpers nobody can see.
+            (Event::Open(window(100)), moved, false),
+            (Event::Open(window(0)), RECT, false),
+            (Event::Open(window(201)), None, false),
+            (Event::Open(window(202)), Some((0, 0, 1, 1)), false),
+            // Created and then shown. After it closes, the id is new again.
+            (Event::Open(window(203)), RECT, true),
+            (Event::Open(window(203)), RECT, false),
+            (Event::Close(window(203)), None, true),
+            (Event::Open(window(203)), RECT, true),
+            (Event::Close(window(0)), None, true),
+        ] {
+            assert_eq!(filter.admits(event, bounds), news, "{event:?} {bounds:?}");
+        }
+        filter.forget(203);
+        assert!(filter.admits(Event::Open(window(203)), RECT));
+    }
+
+    #[test]
+    fn a_passive_popup_closes_quietly_unless_it_became_active() {
+        let machine = DesktopState::default();
+        let news = |event| machine.lock().filter.admits(event, RECT);
+        machine.ignore_popup(501);
+        assert!(!news(Event::Close(window(501))));
+        assert!(news(Event::Close(window(501))), "dropped once");
+        // An open window never turns passive, and a refused open changes nothing.
+        assert!(news(Event::Open(window(502))));
+        machine.ignore_popup(502);
+        assert!(news(Event::Close(window(502))));
+        machine.ignore_popup(503);
+        assert!(!machine.lock().filter.admits(Event::Open(window(503)), None));
+        assert!(news(Event::Configure(window(503))));
+        assert!(!news(Event::Close(window(503))));
+        for activity in [
+            Event::Open(window(504)),
+            Event::Focus(window(504)),
+            Event::Modal(window(504)),
+            Event::Menu(window(504), true),
+            Event::Menu(window(504), false),
+        ] {
+            machine.ignore_popup(504);
+            assert!(!machine.is_open(504));
+            assert!(news(activity));
+            assert!(news(Event::Close(window(504))), "{activity:?}");
+        }
+        machine.ignore_popup(505);
+        machine.seed([]);
+        assert!(news(Event::Close(window(505))));
+    }
+
+    #[test]
+    fn adopt_with_skips_fetch_when_bounds_already_known_and_clears_passive() {
+        let machine = DesktopState::default();
+        machine.seed([(10, RECT)]);
+        // Mark the already-bounded entry passive as can happen before adoption.
+        machine.lock().filter.windows.get_mut(&10).unwrap().passive = true;
+        machine.lock().filter.windows.get_mut(&10).unwrap().open = false;
+
+        let calls = AtomicUsize::new(0);
+        machine.adopt_with(10, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Some((99, 99, 99, 99))
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(machine.is_open(10));
+        {
+            let state = machine.lock();
+            let seen = &state.filter.windows[&10];
+            assert!(!seen.passive);
+            assert_eq!(seen.bounds, RECT);
+        }
+
+        // Clearing passive means a subsequent Close is admitted as news.
+        assert!(machine.lock().filter.admits(Event::Close(window(10)), None));
+    }
+
+    #[test]
+    fn adopt_with_fetches_when_missing_or_bounds_none_or_after_forget() {
+        let machine = DesktopState::default();
+        let calls = AtomicUsize::new(0);
+
+        // Absent id fetches bounds once.
+        machine.adopt_with(20, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            None
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(machine.is_open(20));
+
+        // Previously adopted with `None` bounds still fetches until populated.
+        machine.adopt_with(20, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            RECT
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(machine.lock().filter.windows[&20].bounds, RECT);
+
+        // Once bounds are present, subsequent adopt_with skips the fetch.
+        machine.adopt_with(20, || panic!("bounds already populated"));
+
+        // After forget, adopt_with fetches again.
+        machine.forget(20);
+        let moved = Some((1, 2, 300, 400));
+        machine.adopt_with(20, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            moved
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(machine.lock().filter.windows[&20].bounds, moved);
+    }
+
+    #[test]
+    fn adopt_with_ignores_zero_id_without_fetching() {
+        let machine = DesktopState::default();
+        machine.adopt_with(0, || panic!("zero window id must not invoke fetch_bounds"));
+        assert!(!machine.is_open(0));
+    }
+
+    #[test]
+    fn muted_menus_pair_their_ends_and_stay_bounded() {
+        let desktop = DesktopState::default();
+        desktop.mute_menu(100, -9);
+        desktop.mute_menu(100, -9);
+        assert!(desktop.unmute_menu(100, -9) && desktop.unmute_menu(100, -9));
+        assert!(!desktop.unmute_menu(100, -9));
+        desktop.mute_menu(100, -11);
+        desktop.mute_menu(200, -11);
+        desktop.forget(100);
+        assert!(!desktop.unmute_menu(100, -11) && desktop.unmute_menu(200, -11));
+        for child in 0..=MAX_MUTED_MENUS as i32 {
+            desktop.mute_menu(300, child);
+        }
+        assert!(!desktop.unmute_menu(300, 0));
+        assert!(desktop.unmute_menu(300, MAX_MUTED_MENUS as i32));
+    }
+
+    #[test]
+    fn one_source_runs_per_scope_and_its_end_disconnects() {
+        let machine: &'static DesktopState = Box::leak(Box::default());
+        let wait = Duration::from_secs(5);
+        let source = |ready: Ready| {
+            let (stop, stopped) = mpsc::channel::<()>();
+            if ready.up(true, move || drop(stop)) {
+                let _ = stopped.recv();
+            }
+        };
+        assert!(machine.feed("one", 1, wait, source));
+        assert!(machine.feed("same", 1, wait, |_| panic!("already running")));
+        let first = machine.snapshot();
+        // Moving to another process stops the first source. Its end is not
+        // the desktop's.
+        assert!(machine.feed("two", 2, wait, source));
+        assert_eq!(machine.snapshot().epoch, first.epoch);
+        // A source that cannot subscribe leaves the desktop unsubscribed, and
+        // the next watch tries again.
+        assert!(!machine.feed("broken", 3, wait, |_| {}));
+        assert!(!machine.snapshot().connected);
+        assert!(machine.feed("again", 3, wait, |ready| {
+            ready.up(true, || {});
+        }));
+        let ended = || machine.until(Instant::now() + wait, |s| (!s.connected).then_some(()));
+        assert!(ended().is_some(), "its thread returned");
+    }
+
+    #[test]
+    fn switching_scopes_joins_previous_source_before_spawning_next() {
+        let machine: &'static DesktopState = Box::leak(Box::default());
+        let wait = Duration::from_secs(5);
+        let current = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let teardowns = Arc::new(AtomicUsize::new(0));
+
+        let mut initial_epoch = None;
+        for scope in 1..=50u32 {
+            let current_ref = Arc::clone(&current);
+            let max_ref = Arc::clone(&max_concurrent);
+            let teardowns_ref = Arc::clone(&teardowns);
+            assert!(machine.feed("switch", scope, wait, move |ready| {
+                let active = current_ref.fetch_add(1, Ordering::AcqRel) + 1;
+                max_ref.fetch_max(active, Ordering::AcqRel);
+                let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+                if ready.up(true, move || {
+                    let _ = stop_tx.try_send(());
+                }) {
+                    let _ = stop_rx.recv();
+                }
+                thread::yield_now();
+                teardowns_ref.fetch_add(1, Ordering::AcqRel);
+                current_ref.fetch_sub(1, Ordering::AcqRel);
+            }));
+            let epoch = machine.snapshot().epoch;
+            if let Some(expected) = initial_epoch {
+                assert_eq!(epoch, expected, "scope switch must not emit disconnect");
+            } else {
+                initial_epoch = Some(epoch);
+            }
+            assert_eq!(
+                teardowns.load(Ordering::Acquire),
+                (scope - 1) as usize,
+                "previous source must finish teardown before next source starts"
+            );
+        }
+
+        // Stop the final active source cleanly.
+        assert!(!machine.feed("stop", 999, wait, |_| {}));
+        assert_eq!(max_concurrent.load(Ordering::Acquire), 1);
+        assert_eq!(current.load(Ordering::Acquire), 0);
+        assert_eq!(teardowns.load(Ordering::Acquire), 50);
+    }
+
+    #[test]
+    fn timeout_tracks_draining_thread_and_prevents_overlap() {
+        let machine: &'static DesktopState = Box::leak(Box::default());
+        let current = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let late_ready_accepted = Arc::new(AtomicBool::new(true));
+        let next_started = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+
+        let c1 = Arc::clone(&current);
+        let m1 = Arc::clone(&max_concurrent);
+        let late = Arc::clone(&late_ready_accepted);
+        let first = machine.feed("slow", 1, Duration::from_millis(25), move |ready| {
+            let active = c1.fetch_add(1, Ordering::AcqRel) + 1;
+            m1.fetch_max(active, Ordering::AcqRel);
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            let accepted = ready.up(true, || {});
+            late.store(accepted, Ordering::Release);
+            c1.fetch_sub(1, Ordering::AcqRel);
+        });
+        assert!(!first);
+        assert!(!machine.snapshot().connected);
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("slow source started");
+
+        let c2 = Arc::clone(&current);
+        let m2 = Arc::clone(&max_concurrent);
+        let ns = Arc::clone(&next_started);
+        let waiter = thread::spawn(move || {
+            machine.feed("next", 2, Duration::from_secs(5), move |ready| {
+                ns.store(true, Ordering::Release);
+                let active = c2.fetch_add(1, Ordering::AcqRel) + 1;
+                m2.fetch_max(active, Ordering::AcqRel);
+                let _ = ready.up(true, || {});
+                c2.fetch_sub(1, Ordering::AcqRel);
+            })
+        });
+
+        // Give the waiter a moment to take the native lock and join the
+        // draining thread; the next source must still not have started.
+        thread::sleep(Duration::from_millis(30));
+        assert!(
+            !next_started.load(Ordering::Acquire),
+            "next source must wait until the draining thread exits"
+        );
+
+        release_tx.send(()).unwrap();
+        assert!(waiter.join().unwrap());
+        assert!(next_started.load(Ordering::Acquire));
+        assert!(
+            !late_ready_accepted.load(Ordering::Acquire),
+            "late Ready::up after timeout must return false"
+        );
+        assert_eq!(max_concurrent.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn early_stop_before_park_does_not_leak() {
+        let machine: &'static DesktopState = Box::leak(Box::default());
+        let wait = Duration::from_secs(5);
+        let current = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let first_exited = Arc::new(AtomicBool::new(false));
+        let (stopped_tx, stopped_rx) = mpsc::sync_channel::<()>(1);
+        let (allow_park_tx, allow_park_rx) = mpsc::sync_channel::<()>(1);
+
+        let c1 = Arc::clone(&current);
+        let m1 = Arc::clone(&max_concurrent);
+        let exited = Arc::clone(&first_exited);
+        assert!(machine.feed("early", 1, wait, move |ready| {
+            let active = c1.fetch_add(1, Ordering::AcqRel) + 1;
+            m1.fetch_max(active, Ordering::AcqRel);
+            let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+            if ready.up(true, move || {
+                let _ = stop_tx.try_send(());
+                let _ = stopped_tx.send(());
+            }) {
+                // Delay parking until the caller has already invoked `stop`.
+                let _ = allow_park_rx.recv();
+                let _ = stop_rx.recv();
+            }
+            exited.store(true, Ordering::Release);
+            c1.fetch_sub(1, Ordering::AcqRel);
+        }));
+
+        let c2 = Arc::clone(&current);
+        let m2 = Arc::clone(&max_concurrent);
+        let switcher = thread::spawn(move || {
+            machine.feed("replacement", 2, wait, move |ready| {
+                let active = c2.fetch_add(1, Ordering::AcqRel) + 1;
+                m2.fetch_max(active, Ordering::AcqRel);
+                let _ = ready.up(true, || {});
+                c2.fetch_sub(1, Ordering::AcqRel);
+            })
+        });
+
+        stopped_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stop callback fired before source parked");
+        allow_park_tx.send(()).unwrap();
+
+        assert!(switcher.join().unwrap());
+        assert!(first_exited.load(Ordering::Acquire));
+        assert_eq!(max_concurrent.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn window_events_since_flags_full_scan_for_zero_id_open_modal_window_list_and_disconnect() {
+        let machine = DesktopState::default();
+        machine.publish(Event::Connected);
+        let base = machine.snapshot().epoch;
+
+        let w1 = Window { pid: 7, id: 10 };
+        let w2 = Window { pid: 7, id: 11 };
+        machine.publish(Event::Open(w1));
+        machine.publish(Event::Modal(w2));
+        machine.publish(Event::Close(w1));
+        let (opened, full) = machine.window_events_since(base);
+        assert_eq!(opened, vec![w1, w2]);
+        assert!(!full);
+        let (_, lifecycle) = machine.window_lifecycle_since(base).expect("lifecycle");
+        assert_eq!(lifecycle, vec![(w1, true), (w2, true), (w1, false)]);
+
+        for event in [
+            Event::Open(Window { pid: 7, id: 0 }),
+            Event::Modal(Window { pid: 7, id: 0 }),
+            Event::WindowList,
+            Event::Disconnected,
+        ] {
+            let before = machine.snapshot().epoch;
+            machine.publish(event);
+            let (opened, full) = machine.window_events_since(before);
+            assert!(opened.is_empty(), "{event:?}");
+            assert!(full, "{event:?} must request full scan");
+            assert!(
+                machine.window_lifecycle_since(before).is_none(),
+                "{event:?} must invalidate incremental lifecycle replay"
+            );
+            if event == Event::Disconnected {
+                machine.publish(Event::Connected);
+            }
+        }
+    }
+}

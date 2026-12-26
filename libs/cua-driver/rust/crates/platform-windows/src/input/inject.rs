@@ -30,9 +30,10 @@
 //! Scope: left-button taps (single/double/triple). Right/middle have no clean
 //! touch mapping; callers fall back to their existing routing for those.
 
+use crate::focus::{ForegroundHold, FOREGROUND_HOLDS};
 use anyhow::{bail, Result};
 use core::ffi::c_void;
-use cua_driver_core::desktop_state::{desktop, Dispatch, ForegroundHold};
+use cua_driver_core::desktop_state::{desktop, Dispatch};
 use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::Duration;
@@ -62,10 +63,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PT_TOUCH, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL, WS_EX_NOACTIVATE,
 };
 
+/// How long the foreground window's thread gets to answer before a foreground
+/// swap skips attaching to it.
+const FOREGROUND_ANSWER_MS: u32 = 250;
+
 /// Prevent other processes from taking the foreground during a background
 /// launch. Windows clears this lock itself on genuine user input.
 pub(crate) fn hold_foreground() -> Option<ForegroundHold> {
-    desktop().hold_foreground(|lock| {
+    FOREGROUND_HOLDS.hold(|lock| {
         let done = unsafe { LockSetForegroundWindow(if lock { LSFW_LOCK } else { LSFW_UNLOCK }) };
         tracing::debug!(target: "launch_app.focus_lock", lock, ?done, "background launch");
         done.is_ok()
@@ -75,8 +80,11 @@ pub(crate) fn hold_foreground() -> Option<ForegroundHold> {
 /// Bring `target` to the foreground using the AttachThreadInput trick, which
 /// inherits the current foreground thread's FG-lock token so the swap is
 /// honored even on a foreground-locked session without UIAccess (mirrors the
-/// `bring_to_front` tool). Single attach, no retry loop — bounded. Returns
-/// whether `target` actually became foreground.
+/// `bring_to_front` tool). Single attach, no retry loop — bounded. A
+/// foreground window whose thread does not answer within
+/// `FOREGROUND_ANSWER_MS` is not attached to, since attaching to a hung thread
+/// waits until it pumps again. Returns whether `target` actually became
+/// foreground.
 pub(crate) unsafe fn force_foreground_attached(target: HWND) -> bool {
     let cur = GetForegroundWindow();
     if cur == target {
@@ -85,7 +93,7 @@ pub(crate) unsafe fn force_foreground_attached(target: HWND) -> bool {
     let my_tid = GetCurrentThreadId();
     let mut pid = 0u32;
     let cur_tid = GetWindowThreadProcessId(cur, Some(&mut pid));
-    let attached = cur_tid != 0 && cur_tid != my_tid;
+    let attached = cur_tid != 0 && cur_tid != my_tid && answers_within(cur, FOREGROUND_ANSWER_MS);
     if attached {
         let _ = AttachThreadInput(my_tid, cur_tid, true);
     }

@@ -1115,7 +1115,7 @@ else:
             })
             .unwrap();
         assert_eq!((admitted.action_x, admitted.action_y), (0.5, 0.5));
-        assert_eq!(admitted.digest.hex(), expected);
+        assert_eq!(admitted.digest().hex(), expected);
         assert_eq!(
             service
                 .admit_action(crate::capture_runtime::CaptureActionRequest {

@@ -16,7 +16,15 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-use crate::wayland_display::WaylandCompositor::Sway;
+use super::compositor::{
+    tree_transaction, Body, Focused, Listing, WaylandCompositor, FOCUSED_PID_CAP,
+};
+use super::foreign_toplevel::list_windows_with_sway;
+use super::windows::foreign_windows;
+use crate::input::Request;
+use crate::routes::{Backend, Outcome};
+use crate::wayland_display::IpcCompositor::Sway;
+use cua_driver_core::desktop_state::foreground::operation_deadline;
 
 const MAGIC: &[u8; 6] = b"i3-ipc";
 const RUN_COMMAND: u32 = 0;
@@ -68,14 +76,14 @@ fn request(kind: u32, payload: &[u8], deadline: Instant) -> Result<Vec<u8>> {
 }
 
 #[derive(Deserialize)]
-struct Outcome {
+struct CommandOutcome {
     success: bool,
     #[serde(default)]
     error: Option<String>,
 }
 
 fn command_outcome(command: &str, reply: &[u8]) -> Result<()> {
-    let outcomes: Vec<Outcome> =
+    let outcomes: Vec<CommandOutcome> =
         serde_json::from_slice(reply).context("invalid Sway command reply")?;
     if outcomes.is_empty() {
         bail!("Sway ran no command for `{command}`");
@@ -212,7 +220,7 @@ pub fn list_windows_checked() -> Result<Option<Vec<Window>>> {
         );
         return Ok(None);
     }
-    match tree(cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_CAP)) {
+    match tree(operation_deadline(QUERY_CAP)) {
         Err(_) if Sway.known() == Some(false) => Ok(None),
         result => result.map(Some),
     }
@@ -242,6 +250,63 @@ pub fn focus(pid: u32, id: u64, deadline: Instant) -> Result<()> {
         bail!("Sway did not confirm focus on exact container {id}");
     }
     Ok(())
+}
+
+fn configured() -> bool {
+    std::env::var_os("SWAYSOCK").is_some()
+}
+
+/// Sway as a [`WaylandCompositor`]: its tree supplies window ids, processes
+/// and places; input and capture are the generic wlroots protocols.
+pub(super) struct Adapter;
+
+impl WaylandCompositor for Adapter {
+    fn detect(&self) -> bool {
+        !matches!(list_windows_checked(), Ok(None))
+    }
+
+    fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
+        let listing = || {
+            let Some(sway) =
+                list_windows_checked().context("Sway IPC window enumeration unavailable")?
+            else {
+                return Ok(None);
+            };
+            let windows = list_windows_with_sway(&sway)
+                .context("Sway/wlroots window enumeration unavailable")?;
+            anyhow::Ok(Some((foreign_windows(windows, pid, Backend::Sway), None)))
+        };
+        Outcome::optional(listing())
+    }
+
+    fn window_pid(&self, id: u64) -> Outcome<Option<u32>> {
+        if !configured() {
+            return Outcome::NotApplicable;
+        }
+        let windows = list_windows().unwrap_or_default();
+        Outcome::Done(windows.iter().find(|w| w.id == id).map(|w| w.pid))
+    }
+
+    fn focused_pid(&self) -> Outcome<Option<u32>> {
+        if !configured() {
+            return Outcome::NotApplicable;
+        }
+        let focused = focused(operation_deadline(FOCUSED_PID_CAP));
+        Outcome::Done(focused.ok().flatten().map(|(pid, _)| pid))
+    }
+
+    fn with_focus(
+        &self,
+        req: Request<'_>,
+        target: cua_driver_core::desktop_state::Window,
+        body: &mut Body<'_>,
+    ) -> Outcome<Focused> {
+        match list_windows_checked() {
+            Ok(None) => Outcome::NotApplicable,
+            Ok(Some(windows)) => tree_transaction(req, target, &windows, focused, focus, body),
+            Err(_) => Outcome::Done(Focused::NotListed),
+        }
+    }
 }
 
 #[cfg(test)]

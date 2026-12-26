@@ -11,19 +11,17 @@
 //! afterwards. The previously active window is re-activated through EWMH (so
 //! the WM's own bookkeeping and stacking follow) and the previous core focus
 //! is re-set. When to do that, and which moves are left alone, is decided by
-//! `cua_driver_core::desktop_state::handback`.
+//! [`super::handback`].
 
 pub(crate) mod events;
 pub mod live;
 mod stacking;
 pub(crate) use stacking::accessibility;
 
+use super::handback::{self, Borrowed, FocusGuardReport, FocusNative, SavedFocus};
 use super::Request;
 use anyhow::{anyhow, Result};
-use cua_driver_core::desktop_state::handback::{self, Borrowed, FocusNative, SavedFocus};
-use cua_driver_core::desktop_state::{
-    DesktopMode, Dispatch, FocusGuardReport, Window as DesktopWindow,
-};
+use cua_driver_core::desktop_state::{DesktopMode, Dispatch, Window as DesktopWindow};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
@@ -882,7 +880,7 @@ fn resolve_managed_clients(
 #[cfg(test)]
 mod own_dialog_tests {
     use super::*;
-    use cua_driver_core::desktop_state::handback::Owed;
+    use crate::input::handback::Owed;
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
     use x11rb::protocol::xproto::ChangeWindowAttributesAux;

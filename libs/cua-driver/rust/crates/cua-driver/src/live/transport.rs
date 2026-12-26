@@ -465,7 +465,8 @@ async fn requests(
     let registry = desktop.filter(|d| d.registry.is_some());
     let mut observed =
         desktop.is_none() || registry.is_some_and(|d| matches!(d.registry, Some(Registry::Cli)));
-    let mut guard = cua_driver_core::desktop_state::desktop().subscribe();
+    let desktop_state = cua_driver_core::desktop_state::desktop();
+    let mut seen = desktop_state.snapshot();
     let mut warned = None;
     loop {
         let check = viewer.streaming() && live.ready().is_some_and(|(v, _)| Some(v.id) != warned);
@@ -484,7 +485,7 @@ async fn requests(
             _ = async {
                 if let Some((_, camera)) = live.ready() {
                     tokio::select! {
-                        _ = guard.structure_changed(std::time::Duration::from_millis(80)) => {}
+                        _ = desktop_state.structure_changed(&mut seen, std::time::Duration::from_millis(80)) => {}
                         _ = camera.wait_for_end() => {}
                     }
                 }

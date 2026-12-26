@@ -3,8 +3,8 @@
 
 use cua_driver_contract::Platform;
 use cua_driver_core::accessibility::Projection;
+use cua_driver_core::observations::{FrameUpdate, WindowGeometry};
 use cua_driver_core::os_backend::WindowImage;
-use cua_driver_core::snapshot_store::{FrameUpdate, WindowGeometry};
 
 use cua_driver_core::protocol::ToolResult;
 use serde_json::json;
@@ -143,6 +143,47 @@ mod get_window_state_actions_tests {
         assert_eq!(redact_password_value(secret.clone(), Some(false)), secret);
         assert_eq!(redact_password_value(secret.clone(), None), secret);
     }
+
+    #[test]
+    fn uipi_degradation_does_not_recommend_pixel_clicks() {
+        let mut structured = json!({});
+        let refusal = "uia_uipi_blocked: window 0x10 (pid 42) runs at High integrity";
+        apply_uia_refusal(&mut structured, refusal, true);
+        assert_eq!(structured["degraded"], true);
+        assert_eq!(structured["degraded_reason"], refusal);
+        assert_eq!(structured["escalation"]["recommended"], "elevate");
+        let reason = structured["escalation"]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("the screenshot in this response"),
+            "{reason}"
+        );
+        assert!(reason.contains("non-elevated"), "{reason}");
+        assert!(!reason.contains("Act by pixel"), "{reason}");
+    }
+
+    #[test]
+    fn an_unknown_integrity_level_recommends_a_pixel_action() {
+        let mut structured = json!({});
+        let refusal = "uia_integrity_unknown: window 0x10 (pid 42) denied access";
+        apply_uia_refusal(&mut structured, refusal, true);
+        assert_eq!(structured["degraded"], true);
+        assert_eq!(structured["degraded_reason"], refusal);
+        assert_eq!(structured["escalation"]["recommended"], "px");
+    }
+
+    #[test]
+    fn a_refused_tree_only_read_does_not_point_at_a_missing_screenshot() {
+        for refusal in ["uia_uipi_blocked: x", "uia_integrity_unknown: x"] {
+            let mut structured = json!({});
+            apply_uia_refusal(&mut structured, refusal, false);
+            let reason = structured["escalation"]["reason"].as_str().unwrap();
+            assert!(
+                !reason.contains("the screenshot in this response"),
+                "{reason}"
+            );
+            assert!(reason.contains("a new screenshot"), "{reason}");
+        }
+    }
 }
 
 /// The UIA walker's own caps, which bound the saved walk defaults.
@@ -187,6 +228,41 @@ async fn read_window<T, I>(
     }
     let (tree, image) = tokio::join!(biased; walk, capture);
     Ok((tree?, image))
+}
+
+/// Mark a `get_window_state` response degraded when its UIA walk was refused.
+/// For a confirmed higher-integrity target, UIPI blocks pixel clicks too
+/// (`PostMessage` / `SendInput`), so direct callers to observe the screenshot
+/// and run Cua Driver elevated (or use a non-elevated instance). When the level
+/// is unknown, input may work, so the next step is a pixel action.
+fn apply_uia_refusal(structured: &mut serde_json::Value, refusal: &str, has_screenshot: bool) {
+    let screenshot = if has_screenshot {
+        "the screenshot in this response"
+    } else {
+        "a new screenshot (this response has none)"
+    };
+    let (recommended, reason) = if refusal.starts_with(crate::input::UIA_UIPI_BLOCKED) {
+        (
+            "elevate",
+            format!(
+                "observation-only: UIPI blocks UI Automation and input (including pixel \
+                 clicks, PostMessage, and SendInput) against this window at Cua Driver's \
+                 current integrity level. Observe {screenshot}, run Cua Driver elevated to \
+                 interact with it, or interact with a non-elevated instance of the app."
+            ),
+        )
+    } else {
+        (
+            "px",
+            format!(
+                "the target's integrity level is unknown, so its UI Automation tree was not \
+                 read. Act by pixel (x,y) off {screenshot} and check the effect afterwards."
+            ),
+        )
+    };
+    structured["degraded"] = json!(true);
+    structured["degraded_reason"] = json!(refusal);
+    structured["escalation"] = json!({ "recommended": recommended, "reason": reason });
 }
 
 impl super::backend::Native {
@@ -408,6 +484,9 @@ impl super::backend::Native {
                     frame_input,
                 );
                 if let Some((tr, walk, chromium_occluded)) = walked {
+                    let uia_refusal = (tr.nodes.is_empty()
+                        && crate::input::is_uia_walk_refusal(&tr.tree_markdown))
+                    .then(|| tr.tree_markdown.clone());
                     let is_msaa = tr.nodes.iter().any(|node| node.msaa_role.is_some());
                     let mut tree = Projection::new(
                         tr.nodes.iter().map(crate::uia::UiaNode::row),
@@ -454,7 +533,9 @@ impl super::backend::Native {
                     // UIA tree means element_index has nothing to bind to, so the
                     // deliberate move is an element px action — read the screenshot
                     // already in this response and click by pixel (x,y).
-                    if is_msaa {
+                    if let Some(refusal) = uia_refusal {
+                        apply_uia_refusal(&mut structured, &refusal, screenshot_opt.is_some());
+                    } else if is_msaa {
                         structured["degraded"] = json!(true);
                         structured["degraded_reason"] = json!(
                             "msaa_fallback_partial: the UIA provider was unavailable and \
@@ -590,7 +671,14 @@ impl super::backend::Native {
                 );
 
                 let missing=content.is_empty().then(||format!("No content produced for window_id {hwnd}: the accessibility tree was skipped (include_accessibility_tree:false) and no screenshot was returned."));
-                view.finish(i64::from(pid), hwnd, content, structured, None, missing)
+                view.finish(
+                    &state.snapshots,
+                    (pid as i32, hwnd),
+                    content,
+                    structured,
+                    None,
+                    missing,
+                )
             }
             Err(e) => ToolResult::error(format!("Error: {e}")),
         }

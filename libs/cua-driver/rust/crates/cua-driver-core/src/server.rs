@@ -8,6 +8,7 @@ use std::time::Instant;
 use tracing::warn;
 
 use crate::authorization::authorize_tool_call;
+use crate::driver_surface::DriverSurface;
 use crate::mcp_result::{conforming_tool_result, tool_error_result};
 use crate::protocol::{initialize_result, InitializeMetadata, Request, Response, ResponseBody};
 use crate::tool::ToolRegistry;
@@ -61,6 +62,36 @@ impl ToolProvider for ToolRegistry {
     ) -> Result<serde_json::Value, String> {
         serde_json::to_value(self.invoke_from_trusted_adapter(name, arguments).await)
             .map_err(|error| format!("Serialize error: {error}"))
+    }
+}
+
+/// A shut-down surface offers no tools and answers no call.
+#[async_trait::async_trait]
+impl ToolProvider for DriverSurface {
+    async fn tools_list(&self) -> serde_json::Value {
+        if !self.is_running() {
+            return serde_json::json!({"tools": []});
+        }
+        self.registry().tools_list_live().await
+    }
+
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        std::borrow::Cow::Owned(self.registry().tools_list())
+    }
+
+    fn is_known_tool(&self, name: &str) -> bool {
+        DriverSurface::is_known_tool(self, name)
+    }
+
+    async fn invoke_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let result = DriverSurface::invoke_from_trusted_adapter(self, name, arguments)
+            .await
+            .ok_or("the Cua Driver runtime has been shut down")?;
+        serde_json::to_value(result).map_err(|error| format!("Serialize error: {error}"))
     }
 }
 
@@ -309,27 +340,6 @@ impl ToolRefusalCode {
             Some("browser_action_unavailable") => Self::BrowserActionUnavailable,
             Some("browser_origin_outside_scope") => Self::BrowserOriginOutsideScope,
             Some(_) | None => Self::Other,
-        }
-    }
-}
-
-impl From<crate::browser::refusal::BrowserRefusalCode> for ToolRefusalCode {
-    fn from(code: crate::browser::refusal::BrowserRefusalCode) -> Self {
-        use crate::browser::refusal::BrowserRefusalCode;
-        match code {
-            BrowserRefusalCode::BrowserRouteUnavailable => Self::BrowserRouteUnavailable,
-            BrowserRefusalCode::BrowserRequiresSetup => Self::BrowserRequiresSetup,
-            BrowserRefusalCode::BrowserBindingAmbiguous => Self::BrowserBindingAmbiguous,
-            BrowserRefusalCode::BrowserBindingStale => Self::BrowserBindingStale,
-            BrowserRefusalCode::BrowserWrongTargetRefused => Self::BrowserWrongTargetRefused,
-            BrowserRefusalCode::BrowserTabNotFound => Self::BrowserTabNotFound,
-            BrowserRefusalCode::BrowserConsentRequired => Self::BrowserConsentRequired,
-            BrowserRefusalCode::BrowserConsentRevoked => Self::BrowserConsentRevoked,
-            BrowserRefusalCode::BrowserActionUnavailable => Self::BrowserActionUnavailable,
-            BrowserRefusalCode::BrowserOriginOutsideScope => Self::BrowserOriginOutsideScope,
-            // Not a browser-specific code: the shared background refusal is
-            // classified through `ToolErrorClass::BackgroundUnavailable`.
-            BrowserRefusalCode::BackgroundUnavailable => Self::Other,
         }
     }
 }
@@ -1368,7 +1378,7 @@ mod observation_tests {
 
     #[test]
     fn browser_refusal_allowlist_matches_the_public_contract() {
-        use crate::browser::refusal::BrowserRefusalCode;
+        use crate::browser::BrowserRefusalCode;
         for code in [
             BrowserRefusalCode::BrowserRouteUnavailable,
             BrowserRefusalCode::BrowserRequiresSetup,
@@ -1380,7 +1390,8 @@ mod observation_tests {
             BrowserRefusalCode::BrowserConsentRevoked,
             BrowserRefusalCode::BrowserActionUnavailable,
         ] {
-            assert_eq!(ToolRefusalCode::from(code).as_str(), code.as_str());
+            let observed = ToolRefusalCode::from_wire_code(Some(code.as_str()));
+            assert_eq!(observed.as_str(), code.as_str());
         }
         let unknown = Response::ok(
             serde_json::json!(1),

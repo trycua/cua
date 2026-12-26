@@ -94,10 +94,18 @@ pub enum Command {
         socket: Option<String>,
         expected_pid: Option<u32>,
     },
+    Grant {
+        subcommand: GrantSubcommand,
+        socket: Option<String>,
+        json: bool,
+    },
     Revoke {
         socket: Option<String>,
         session: Option<String>,
         all: bool,
+        grant: Option<String>,
+        browsers: Vec<String>,
+        json: bool,
     },
     Status {
         socket: Option<String>,
@@ -231,6 +239,18 @@ pub enum Command {
     },
 }
 
+pub enum GrantSubcommand {
+    Status,
+    ExistingProfile {
+        browsers: Vec<String>,
+        ttl: Option<String>,
+    },
+    Revoke {
+        grant: String,
+        browsers: Vec<String>,
+    },
+}
+
 pub enum TelemetryCommand {
     InstallEvent,
     Enable,
@@ -253,6 +273,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--socket",
     "--permission-mode",
     "--grant",
+    "--browser",
+    "--ttl",
     "--capability-manifest",
     "--pid-file",
     "--expected-pid",
@@ -377,6 +399,7 @@ fn finite_command_name(verb: &str) -> Option<&'static str> {
         "connect" => "connect",
         "manifest" => "manifest",
         "stop" => "stop",
+        "grant" => "grant",
         "revoke" => "revoke",
         "status" => "status",
         "sessions" => "sessions",
@@ -542,6 +565,37 @@ fn mcp_command(
     })
 }
 
+/// Warning emitted when `--foreground` alone forces `direct = true` on macOS.
+fn foreground_direct_warning(
+    macos: bool,
+    foreground: bool,
+    explicit_direct: bool,
+    explicit_live: bool,
+) -> Option<&'static str> {
+    (macos && foreground && !explicit_direct && !explicit_live).then_some(
+        "cua-driver mcp: --foreground forces a direct runtime on macOS (TCC permissions attach to \
+         this host process instead of CuaDriver.app). Use --allow-foreground instead for \
+         daemon-backed prompt focus with CuaDriver.app TCC attribution, or pass --direct \
+         explicitly to silence this warning.",
+    )
+}
+
+fn parse_mcp_command(args: &[String], socket: Option<String>, grants: Vec<String>) -> Command {
+    let command = mcp_command(args, socket, grants).unwrap_or_else(|error| {
+        eprintln!("cua-driver mcp: {error}");
+        exit(64);
+    });
+    if let Some(warning) = foreground_direct_warning(
+        cfg!(target_os = "macos"),
+        args.iter().any(|a| a == "--foreground"),
+        args.iter().any(|a| a == "--direct"),
+        args.iter().any(|a| a == "--live"),
+    ) {
+        eprintln!("{warning}");
+    }
+    command
+}
+
 /// Parse the first non-flag positional argument from argv to determine which
 /// subcommand to run.  Cursor-overlay flags are consumed by `CursorConfig`
 /// independently; we only care about the first non-`--` arg here.
@@ -698,10 +752,17 @@ pub fn parse_command() -> Command {
         println!("  --approve-capability-manifest   Required with --capability-manifest; the trusted launcher asserts");
         println!("                                  that the human reviewed this exact manifest at startup.");
         println!();
-        println!("authorization revocation:");
-        println!("  cua-driver revoke --session <id>  Stop and revoke one session's grants.");
-        println!("  cua-driver revoke --all           Stop and revoke every live session.");
-        println!("                                      Revocation is deny-only and never needs a token.");
+        println!("authorization grants & revocation (live, no restart required):");
+        println!("  cua-driver grant existing-profile [--browser <product|all>]... [--ttl <dur>]");
+        println!("                                      Interactively grant existing-profile attachment in");
+        println!("                                      standard mode (requires human confirmation on a TTY).");
+        println!("  cua-driver grant status [--json]    Show active startup and live grants.");
+        println!("  cua-driver grant revoke existing-profile [--browser <product>]...");
+        println!("                                      Revoke an active existing-profile grant immediately.");
+        println!("  cua-driver revoke --session <id>    Stop and revoke one session's grants.");
+        println!("  cua-driver revoke --grant <name>    Revoke one active grant (optionally --browser <name>).");
+        println!("  cua-driver revoke --all             Stop and revoke every live session and active grant.");
+        println!("                                      Revocation is deny-only and never needs confirmation.");
         println!();
         println!("mcp options:");
         println!("  Use apps and computer for desktop apps. When allowed, browser attaches");
@@ -871,15 +932,9 @@ pub fn parse_command() -> Command {
                 eprintln!("  cua-driver mcp");
                 exit(0);
             }
-            mcp_command(&args, socket.clone(), grants.clone()).unwrap_or_else(|error| {
-                eprintln!("cua-driver mcp: {error}");
-                exit(64);
-            })
+            parse_mcp_command(&args, socket.clone(), grants.clone())
         }
-        Some("mcp") => mcp_command(&args, socket.clone(), grants.clone()).unwrap_or_else(|error| {
-            eprintln!("cua-driver mcp: {error}");
-            exit(64);
-        }),
+        Some("mcp") => parse_mcp_command(&args, socket.clone(), grants.clone()),
         Some("list-tools") => Command::ListTools,
         Some("connect") => Command::Connect {
             clients: flag_values(&args, "--client"),
@@ -909,16 +964,100 @@ pub fn parse_command() -> Command {
             socket,
             expected_pid: expected_stop_pid,
         },
+        Some("grant") => {
+            let json = args.iter().any(|a| a == "--json");
+            let browsers = flag_values(&args, "--browser");
+            let ttl_values = flag_values(&args, "--ttl");
+            if ttl_values.len() > 1 {
+                eprintln!("grant accepts at most one --ttl <duration>");
+                exit(64);
+            }
+            let ttl = ttl_values.into_iter().next();
+            let subcommand = match pos.next().unwrap_or("status") {
+                "status" => {
+                    if let Some(extra) = pos.next() {
+                        eprintln!("Unexpected argument '{extra}' for `grant status`");
+                        exit(64);
+                    }
+                    if !browsers.is_empty() || ttl.is_some() {
+                        eprintln!("`grant status` does not accept --browser or --ttl");
+                        exit(64);
+                    }
+                    GrantSubcommand::Status
+                }
+                "existing-profile" => {
+                    if let Some(extra) = pos.next() {
+                        eprintln!("Unexpected argument '{extra}' for `grant existing-profile`");
+                        exit(64);
+                    }
+                    GrantSubcommand::ExistingProfile { browsers, ttl }
+                }
+                "revoke" => {
+                    let Some(grant_name) = pos.next() else {
+                        eprintln!(
+                            "grant revoke requires a grant name (for example: existing-profile)"
+                        );
+                        exit(64);
+                    };
+                    if let Some(extra) = pos.next() {
+                        eprintln!("Unexpected argument '{extra}' for `grant revoke`");
+                        exit(64);
+                    }
+                    if ttl.is_some() {
+                        eprintln!("`grant revoke` does not accept --ttl");
+                        exit(64);
+                    }
+                    GrantSubcommand::Revoke {
+                        grant: grant_name.to_owned(),
+                        browsers,
+                    }
+                }
+                other => {
+                    eprintln!(
+                        "Unknown grant subcommand '{other}'. Valid: existing-profile, status, revoke"
+                    );
+                    exit(64);
+                }
+            };
+            Command::Grant {
+                subcommand,
+                socket,
+                json,
+            }
+        }
         Some("revoke") => {
+            if let Some(extra) = pos.next() {
+                eprintln!("Unexpected argument '{extra}' for `revoke`");
+                exit(64);
+            }
             let all = args.iter().any(|a| a == "--all");
-            if all == approval_session.is_some() {
-                eprintln!("revoke requires exactly one of --session <id> or --all");
+            let json = args.iter().any(|a| a == "--json");
+            let browsers = flag_values(&args, "--browser");
+            if grants.len() > 1 {
+                eprintln!("revoke accepts at most one --grant <name>");
+                exit(64);
+            }
+            let grant = grants.into_iter().next();
+            let selected = usize::from(all)
+                + usize::from(approval_session.is_some())
+                + usize::from(grant.is_some());
+            if selected != 1 {
+                eprintln!(
+                    "revoke requires exactly one of --session <id>, --grant <name>, or --all"
+                );
+                exit(64);
+            }
+            if !browsers.is_empty() && grant.is_none() {
+                eprintln!("revoke --browser can only be used together with --grant <name>");
                 exit(64);
             }
             Command::Revoke {
                 socket,
                 session: approval_session,
                 all,
+                grant,
+                browsers,
+                json,
             }
         }
         Some("status") => Command::Status {
@@ -1996,21 +2135,79 @@ where
     })
 }
 
+/// Check that every `--grant` requested by the caller is already active on a
+/// running daemon. Fails closed when the daemon is unreachable, omits
+/// `launch_grants` (older daemon), or lacks any requested grant.
+fn verify_running_daemon_grants(
+    socket_path: &str,
+    requested: &[String],
+    read_active: impl FnOnce() -> anyhow::Result<Option<std::collections::BTreeSet<String>>>,
+) -> anyhow::Result<()> {
+    use cua_driver_core::authorization::{launch_grant_cli_name, normalize_launch_grant};
+
+    let mut needed = std::collections::BTreeSet::new();
+    for grant in requested {
+        let canonical = normalize_launch_grant(grant).map_err(anyhow::Error::msg)?;
+        needed.insert(canonical);
+    }
+    let active = match read_active() {
+        Ok(Some(active)) => active,
+        Ok(None) => anyhow::bail!(
+            "--grant configures a newly launched runtime and the daemon already listening on \
+             {socket_path} did not report active launch_grants; run `cua-driver stop` and restart \
+             it with the same --grant option"
+        ),
+        Err(error) => anyhow::bail!(
+            "--grant configures a newly launched runtime and could not verify active grants on \
+             the daemon already listening on {socket_path} ({error}); run `cua-driver stop` and \
+             restart it with the same --grant option"
+        ),
+    };
+    let missing: Vec<&str> = needed
+        .iter()
+        .copied()
+        .filter(|grant| !active.contains(*grant))
+        .map(launch_grant_cli_name)
+        .collect();
+    if !missing.is_empty() {
+        let flags = missing
+            .iter()
+            .map(|grant| format!("--grant {grant}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        anyhow::bail!(
+            "daemon already listening on {socket_path} is missing requested grant(s): {}; \
+             --grant configures a newly launched runtime and cannot modify it. Run \
+             `cua-driver stop` and restart it with `{flags}`",
+            missing.join(", ")
+        );
+    }
+    Ok(())
+}
+
 /// Use the same endpoint, grant and embedded-host rules on startup and recovery.
 pub(crate) fn ensure_mcp_daemon(
     socket_path: &str,
     grants: &[String],
     on_startup: impl FnOnce(McpDaemonStartup, bool, &'static str),
 ) -> anyhow::Result<()> {
+    for grant in grants {
+        cua_driver_core::authorization::normalize_launch_grant(grant)
+            .map_err(anyhow::Error::msg)?;
+    }
     let mut on_startup = Some(on_startup);
     let already_running = crate::serve::is_daemon_listening(socket_path);
     if already_running && !grants.is_empty() {
-        if let Some(on_startup) = on_startup.take() {
-            on_startup(McpDaemonStartup::AlreadyRunning, false, "none");
+        let result = verify_running_daemon_grants(socket_path, grants, || {
+            cua_driver_core::daemon::request_authorization_status(socket_path)
+                .map(|status| cua_driver_core::authorization::launch_grants_from_status(&status))
+        });
+        if let Err(error) = result {
+            if let Some(on_startup) = on_startup.take() {
+                on_startup(McpDaemonStartup::AlreadyRunning, false, "none");
+            }
+            return Err(error);
         }
-        anyhow::bail!(
-            "--grant configures a newly launched runtime and cannot modify the daemon already listening on {socket_path}; restart it with the same --grant option"
-        );
     }
     let mut daemon = McpDaemonStartup::AlreadyRunning;
     if !already_running {
@@ -2199,11 +2396,23 @@ pub fn build_manifest() -> serde_json::Value {
             { "name": "stop",
               "description": "Stop a running daemon by sending it a shutdown request.",
               "args": [ { "name": "--socket", "type": "string", "description": "Override the daemon socket path." } ] },
+            { "name": "grant",
+              "description": "Manage live, in-memory runtime grants on a running daemon without restarting.",
+              "args": [
+                  { "name": "subcommand", "type": "positional-string", "description": "existing-profile | status | revoke. Default: status." },
+                  { "name": "--browser", "type": "repeatable-string", "description": "Scope or revoke specific Chromium browsers (chrome, chromium, edge, brave, arc, helium, vivaldi, opera, dia, or all when granting)." },
+                  { "name": "--ttl", "type": "string", "description": "Optional expiry duration (1s to 24h, for example 30m or 2h) for existing-profile." },
+                  { "name": "--json", "type": "flag", "description": "Emit machine-readable JSON output." },
+                  { "name": "--socket", "type": "string", "description": "Override the daemon socket path." }
+              ] },
             { "name": "revoke",
-              "description": "Revoke one session or every live authorization scope without minting new authority.",
+              "description": "Revoke one session, one active grant, or every live authorization scope without minting new authority.",
               "args": [
                   { "name": "--session", "type": "string", "description": "Exact session id to stop and revoke." },
-                  { "name": "--all", "type": "flag", "description": "Stop and revoke every live session." },
+                  { "name": "--grant", "type": "string", "description": "Active grant name to revoke (for example existing-profile)." },
+                  { "name": "--browser", "type": "repeatable-string", "description": "With --grant, revoke only specific Chromium browser(s)." },
+                  { "name": "--all", "type": "flag", "description": "Stop and revoke every live session and active grant." },
+                  { "name": "--json", "type": "flag", "description": "Emit machine-readable JSON output." },
                   { "name": "--socket", "type": "string", "description": "Override the daemon socket path." }
               ] },
             { "name": "status",
@@ -3441,7 +3650,7 @@ fn run_recording_render(args: &[String]) {
         }
     };
 
-    let opts = cua_driver_core::recording_render::RenderOptions {
+    let opts = cua_driver_core::recording::render::RenderOptions {
         no_zoom,
         default_scale: scale,
         fast_forward,
@@ -3453,7 +3662,7 @@ fn run_recording_render(args: &[String]) {
         if no_zoom { " (no-zoom baseline)" } else { "" },
         if fast_forward { " (fast-forward)" } else { "" }
     );
-    match cua_driver_core::recording_render::render(&input_dir, &output_path, &opts) {
+    match cua_driver_core::recording::render::render(&input_dir, &output_path, &opts) {
         Ok(res) => {
             println!("✅ Wrote {}", res.output_path.display());
             println!("   input_duration_ms: {:.0}", res.input_duration_ms);
@@ -3857,12 +4066,26 @@ fn permission_status_text(structured: &serde_json::Value, cli_name: &str) -> Str
     let b = |k: &str| structured.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
     let on_off = |on: bool| if on { "✅ on" } else { "❌ off" };
     let ax = b("accessibility");
+    let ax_scope = structured
+        .get("accessibility_scope")
+        .and_then(|v| v.as_str());
     let sr = b("screen_recording");
-    let _ = writeln!(
-        out,
-        "Accessibility (use your mouse and keyboard): {}",
-        on_off(ax)
-    );
+    if ax && ax_scope == Some("per_app") {
+        let _ = writeln!(
+            out,
+            "Accessibility (use your mouse and keyboard): ✅ on (selected apps only)"
+        );
+        let _ = writeln!(
+            out,
+            "  Unselected apps are denied, and selected apps set to Ask First still need your approval."
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Accessibility (use your mouse and keyboard): {}",
+            on_off(ax)
+        );
+    }
     let _ = writeln!(
         out,
         "Screen Recording (see your screen):          {}",
@@ -4579,6 +4802,7 @@ const HELP_SUBCOMMANDS: &[&str] = &[
     "connect",
     "mcp-config",
     "test",
+    "grant",
 ];
 
 fn cli_docs_json() -> serde_json::Value {
@@ -4733,6 +4957,7 @@ const CLI_DEFAULT_SUBCOMMANDS: &[(&str, &str)] = &[
     ("extension", "list"),
     ("channel", "status"),
     ("kwin-capture", "status"),
+    ("grant", "status"),
 ];
 
 /// The CLI surface without examples; `attach_cli_examples` adds those.
@@ -4750,7 +4975,7 @@ fn cli_docs_literal() -> serde_json::Value {
             {"code": 0, "meaning": "Success."},
             {"code": 1, "meaning": "Failure: the daemon is not running or is incompatible, a tool call returned an error, or the operation failed. `call` and direct tool invocations exit with the daemon's result code (1 on a tool error); `update --apply` passes through the installer's status."},
             {"code": 2, "meaning": "Invalid input: tool arguments that are not valid JSON, an unknown `mcp-config` client, or an `update --apply` refused on a local development install."},
-            {"code": 64, "meaning": "Usage error: an unknown or missing subcommand or argument, or conflicting flags (for example `revoke` without exactly one of `--session` or `--all`, or an authorization flag passed to `mcp`)."}
+            {"code": 64, "meaning": "Usage error: an unknown or missing subcommand or argument, or conflicting flags (for example `revoke` without exactly one of `--session`, `--grant`, or `--all`, or an authorization flag passed to `mcp`)."}
         ],
         "commands": [
             {
@@ -4852,16 +5077,77 @@ fn cli_docs_literal() -> serde_json::Value {
                 "subcommands": no_subcommands
             },
             {
-                "name": "revoke",
-                "abstract": "Revoke one or all live authorization/session scopes.",
-                "discussion": "Revocation is deny-only and never accepts an approval token.",
+                "name": "grant",
+                "abstract": "Manage live, in-memory runtime grants on a running daemon without restarting.",
+                "discussion": "Grants are kept only in daemon memory (never written to disk) and apply only in standard permission mode. Granting requires an interactive terminal and daemon-enforced human confirmation (macOS LocalAuthentication or a single-use terminal code). Revocation is deny-only and works without a terminal.",
                 "arguments": no_args,
                 "options": [
-                    {"name":"session","short_name":null,"help":"Exact session id to stop and revoke.","type":"String","default_value":null,"is_optional":true},
                     {"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}
                 ],
                 "flags": [
-                    {"name":"all","short_name":null,"help":"Stop and revoke every live session.","default_value":false}
+                    {"name":"json","short_name":null,"help":"Emit machine-readable JSON output.","default_value":false}
+                ],
+                "subcommands": [
+                    {
+                        "name": "existing-profile",
+                        "abstract": "Grant attachment to existing logged-in Chromium browser profiles without restarting the daemon.",
+                        "discussion": "Requires an interactive terminal (stdin and stderr must be a TTY) and daemon-enforced confirmation. Optional capability manifests still narrow what an agent can access.",
+                        "arguments": [],
+                        "options": [
+                            {"name":"browser","short_name":null,"help":"Chromium browser to grant (chrome, chromium, edge, brave, arc, helium, vivaldi, opera, dia, or all). Repeat for several.","type":"String","default_value":null,"is_optional":true,"is_repeatable":true},
+                            {"name":"ttl","short_name":null,"help":"Optional expiry duration between 1s and 24h (for example 30m or 2h). Omit to keep until daemon exit or revoke.","type":"String","default_value":null,"is_optional":true},
+                            {"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}
+                        ],
+                        "flags": [
+                            {"name":"json","short_name":null,"help":"Emit machine-readable JSON output.","default_value":false}
+                        ],
+                        "subcommands": []
+                    },
+                    {
+                        "name": "status",
+                        "abstract": "Show active startup and live grants on the running daemon. The default subcommand.",
+                        "discussion": "",
+                        "arguments": [],
+                        "options": [
+                            {"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}
+                        ],
+                        "flags": [
+                            {"name":"json","short_name":null,"help":"Emit machine-readable JSON output.","default_value":false}
+                        ],
+                        "subcommands": []
+                    },
+                    {
+                        "name": "revoke",
+                        "abstract": "Immediately revoke an active grant (and close grant-backed browser connections).",
+                        "discussion": "Deny-only, unprompted, and works without a terminal. To revoke one browser when an 'all' grant is active, revoke the whole grant first and re-grant specific browsers.",
+                        "arguments": [
+                            {"name":"grant","help":"Grant name to revoke (for example existing-profile).","type":"String","is_optional":false}
+                        ],
+                        "options": [
+                            {"name":"browser","short_name":null,"help":"Revoke only this Chromium browser from a scoped grant. Repeat for several.","type":"String","default_value":null,"is_optional":true,"is_repeatable":true},
+                            {"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}
+                        ],
+                        "flags": [
+                            {"name":"json","short_name":null,"help":"Emit machine-readable JSON output.","default_value":false}
+                        ],
+                        "subcommands": []
+                    }
+                ]
+            },
+            {
+                "name": "revoke",
+                "abstract": "Revoke one session, one active grant, or every live authorization scope.",
+                "discussion": "Revocation is deny-only, works without a terminal, and never accepts an approval token. Pass exactly one of --session, --grant, or --all.",
+                "arguments": no_args,
+                "options": [
+                    {"name":"session","short_name":null,"help":"Exact session id to stop and revoke.","type":"String","default_value":null,"is_optional":true},
+                    {"name":"grant","short_name":null,"help":"Active grant name to revoke (for example existing-profile).","type":"String","default_value":null,"is_optional":true},
+                    {"name":"browser","short_name":null,"help":"With --grant, revoke only this Chromium browser from a scoped grant. Repeat for several.","type":"String","default_value":null,"is_optional":true,"is_repeatable":true},
+                    {"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}
+                ],
+                "flags": [
+                    {"name":"all","short_name":null,"help":"Stop and revoke every live session and active grant.","default_value":false},
+                    {"name":"json","short_name":null,"help":"Emit machine-readable JSON output.","default_value":false}
                 ],
                 "subcommands": no_subcommands
             },
@@ -5212,9 +5498,20 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ("cua-driver serve --no-overlay", "Run without the agent cursor overlay"),
     ]),
     ("stop", &[("cua-driver stop", "Ask the running daemon to exit")]),
+    ("grant", &[("cua-driver grant", "Show active startup and live grants on the running daemon")]),
+    ("grant existing-profile", &[
+        ("cua-driver grant existing-profile --browser chrome --ttl 30m", "Interactively grant existing-profile attachment for Chrome for 30 minutes"),
+        ("cua-driver grant existing-profile", "Interactively grant existing-profile attachment for all Chromium browsers until exit or revoke"),
+    ]),
+    ("grant status", &[("cua-driver grant status --json", "Show active startup and live grants as JSON")]),
+    ("grant revoke", &[
+        ("cua-driver grant revoke existing-profile", "Immediately revoke the active existing-profile grant"),
+        ("cua-driver grant revoke existing-profile --browser chrome", "Revoke Chrome from a scoped existing-profile grant"),
+    ]),
     ("revoke", &[
         ("cua-driver revoke --session 3f9c2a", "Stop and revoke one session"),
-        ("cua-driver revoke --all", "Stop and revoke every live session"),
+        ("cua-driver revoke --grant existing-profile", "Immediately revoke the active existing-profile grant"),
+        ("cua-driver revoke --all", "Stop and revoke every live session and active grant"),
     ]),
     ("status", &[("cua-driver status", "Check whether the daemon is running")]),
     ("sessions", &[("cua-driver sessions --json", "List live sessions as JSON")]),
@@ -5544,18 +5841,26 @@ fn diagnose_tcc_section() -> String {
         .filter(|response| response.ok)
         .and_then(|response| response.result)
         .and_then(|result| result.get("structuredContent").cloned());
+    format_diagnose_tcc_section(status.as_ref())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn format_diagnose_tcc_section(status: Option<&serde_json::Value>) -> String {
     let display = |key: &str| {
         status
-            .as_ref()
             .and_then(|value| value.get(key))
             .and_then(serde_json::Value::as_bool)
             .map(|value| value.to_string())
             .unwrap_or_else(|| "unknown (daemon unavailable)".to_owned())
     };
     let ax = display("accessibility");
+    let ax_scope_line = status
+        .and_then(|value| value.get("accessibility_scope"))
+        .and_then(serde_json::Value::as_str)
+        .map(|scope| format!("accessibility scope: {scope}\n"))
+        .unwrap_or_default();
     let sr = display("screen_recording");
     let direct = status
-        .as_ref()
         .and_then(|value| value.get("direct_capture_status"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or("unknown (daemon unavailable)");
@@ -5563,6 +5868,7 @@ fn diagnose_tcc_section() -> String {
     format!(
         "## tcc probes (daemon)\n\
          accessibility     (AXIsProcessTrusted): {ax}\n\
+         {ax_scope_line}\
          screen recording  (CGPreflightScreenCaptureAccess): {sr}\n\
          direct capture    (prompt-capable probe): {direct}\n\n\
          diagnose is read-only and never runs the direct ScreenCaptureKit probe;\n\
@@ -6655,6 +6961,20 @@ mod tests {
     }
 
     #[test]
+    fn foreground_direct_warning_targets_macos_implicit_direct_only() {
+        let warning = foreground_direct_warning(true, true, false, false)
+            .expect("macOS --foreground without --direct/--live must warn");
+        assert!(warning.contains("--allow-foreground"), "{warning}");
+        assert!(warning.contains("CuaDriver.app"), "{warning}");
+        assert!(warning.contains("--direct"), "{warning}");
+        // Non-macOS, missing --foreground, or explicit --direct/--live stay silent.
+        assert_eq!(foreground_direct_warning(false, true, false, false), None);
+        assert_eq!(foreground_direct_warning(true, false, false, false), None);
+        assert_eq!(foreground_direct_warning(true, true, true, false), None);
+        assert_eq!(foreground_direct_warning(true, true, false, true), None);
+    }
+
+    #[test]
     fn unscoped_mcp_flags_choose_the_packed_or_legacy_surface() {
         use crate::live::Grant;
         let parse = |argv: &[&str]| {
@@ -6716,6 +7036,155 @@ mod tests {
         ] {
             assert_eq!(parse(argv).err().as_deref(), Some(error), "{argv:?}");
         }
+    }
+
+    #[test]
+    fn verify_running_daemon_grants_is_idempotent_and_fails_closed() {
+        use std::collections::BTreeSet;
+        let with_grant = || Ok(Some(BTreeSet::from([String::from("existing_profile")])));
+        let empty = || Ok(Some(BTreeSet::new()));
+
+        assert!(
+            verify_running_daemon_grants("/s", &args(&["existing-profile"]), with_grant).is_ok()
+        );
+        assert!(verify_running_daemon_grants(
+            "/s",
+            &args(&["existing_profile", "existing-profile"]),
+            with_grant,
+        )
+        .is_ok());
+
+        let missing = verify_running_daemon_grants("/s", &args(&["existing-profile"]), empty)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing.contains("missing requested grant(s): existing-profile"),
+            "{missing}"
+        );
+        assert!(missing.contains("cua-driver stop"), "{missing}");
+        assert!(missing.contains("--grant existing-profile"), "{missing}");
+
+        let omitted = verify_running_daemon_grants("/s", &args(&["existing-profile"]), || Ok(None))
+            .unwrap_err()
+            .to_string();
+        assert!(omitted.contains("launch_grants"), "{omitted}");
+
+        let unreachable = verify_running_daemon_grants("/s", &args(&["existing-profile"]), || {
+            Err(anyhow::anyhow!("timeout"))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(unreachable.contains("could not verify"), "{unreachable}");
+
+        let unknown = verify_running_daemon_grants("/s", &args(&["bogus"]), || {
+            panic!("unknown grant should fail before querying daemon")
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(unknown.contains("unknown launch grant"), "{unknown}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_mcp_daemon_accepts_running_daemon_with_matching_grant_and_rejects_missing() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        fn spawn_status_server(
+            socket_path: &std::path::Path,
+            payload: serde_json::Value,
+        ) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+            let listener = UnixListener::bind(socket_path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = stop.clone();
+            let handle = std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ =
+                                stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+                            let mut line = String::new();
+                            let read = BufReader::new(&stream).read_line(&mut line);
+                            if read.is_ok_and(|n| n > 0) {
+                                let reply = if line.contains("\"list\"") {
+                                    serde_json::json!({"ok": true, "result": []})
+                                } else if line.contains("\"authorization_status\"") {
+                                    serde_json::json!({"ok": true, "result": payload})
+                                } else {
+                                    continue;
+                                };
+                                let _ = writeln!(stream, "{reply}");
+                                let _ = stream.flush();
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (stop, handle)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ok_sock = dir.path().join("ok.sock");
+        let (stop_ok, handle_ok) = spawn_status_server(
+            &ok_sock,
+            serde_json::json!({"launch_grants": ["existing_profile"]}),
+        );
+        assert!(crate::serve::is_daemon_listening(ok_sock.to_str().unwrap()));
+        let mut recorded = None;
+        let res = ensure_mcp_daemon(
+            ok_sock.to_str().unwrap(),
+            &args(&["existing-profile"]),
+            |startup, success, _| recorded = Some((startup, success)),
+        );
+        stop_ok.store(true, Ordering::Relaxed);
+        let _ = handle_ok.join();
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(recorded, Some((McpDaemonStartup::AlreadyRunning, true)));
+
+        let miss_sock = dir.path().join("miss.sock");
+        let (stop_miss, handle_miss) =
+            spawn_status_server(&miss_sock, serde_json::json!({"launch_grants": []}));
+        assert!(crate::serve::is_daemon_listening(
+            miss_sock.to_str().unwrap()
+        ));
+        let mut recorded = None;
+        let err = ensure_mcp_daemon(
+            miss_sock.to_str().unwrap(),
+            &args(&["existing-profile"]),
+            |startup, success, _| recorded = Some((startup, success)),
+        )
+        .unwrap_err()
+        .to_string();
+        stop_miss.store(true, Ordering::Relaxed);
+        let _ = handle_miss.join();
+        assert!(err.contains("existing-profile"), "{err}");
+        assert_eq!(recorded, Some((McpDaemonStartup::AlreadyRunning, false)));
+    }
+
+    #[test]
+    fn ensure_mcp_daemon_rejects_unknown_grant_when_daemon_not_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("absent.sock");
+        let mut called = false;
+        let err = ensure_mcp_daemon(
+            absent.to_str().unwrap(),
+            &args(&["existing-profile", "bogus-grant"]),
+            |_, _, _| called = true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown launch grant"), "{err}");
+        assert!(err.contains("bogus-grant"), "{err}");
+        assert!(!called, "invalid grant must fail before daemon startup");
+        assert!(!absent.exists());
     }
 
     #[test]
@@ -7337,16 +7806,41 @@ mod tests {
 
         let on = serde_json::json!({
             "accessibility": true,
+            "accessibility_scope": "all_apps",
             "screen_recording": true,
             "screen_recording_capturable": true,
         });
         let text = permission_status_text(&on, "cua-driver");
         assert!(!text.contains("Next:"));
+        assert!(text.contains("Accessibility (use your mouse and keyboard): ✅ on\n"));
         assert!(text.contains("Test screenshot"));
+
+        let per_app = serde_json::json!({
+            "accessibility": true,
+            "accessibility_scope": "per_app",
+            "screen_recording": true,
+            "screen_recording_capturable": true,
+            "source": {"attribution": "driver-daemon"},
+        });
+        let per_app_text = permission_status_text(&per_app, "cua-driver");
+        assert!(
+            per_app_text.contains(
+                "Accessibility (use your mouse and keyboard): ✅ on (selected apps only)"
+            ),
+            "{per_app_text}"
+        );
+        assert!(
+            per_app_text.contains(
+                "Unselected apps are denied, and selected apps set to Ask First still need your approval."
+            ),
+            "{per_app_text}"
+        );
+        assert!(!per_app_text.contains("Next:"));
 
         for text in [
             permission_status_text(&off, "cua-driver"),
             permission_status_text(&on, "cua-driver"),
+            per_app_text,
             permission_status_unavailable("cua-driver", false).0,
             permission_status_unavailable("cua-driver", false).1,
         ] {
@@ -7354,6 +7848,45 @@ mod tests {
                 assert!(!text.contains(banned), "{text:?} contains {banned:?}");
             }
         }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn diagnose_tcc_section_reports_accessibility_scope_when_present() {
+        let with_scope = serde_json::json!({
+            "accessibility": true,
+            "accessibility_scope": "per_app",
+            "screen_recording": true,
+            "direct_capture_status": "not_checked",
+        });
+        let section = format_diagnose_tcc_section(Some(&with_scope));
+        assert!(
+            section.contains("accessibility     (AXIsProcessTrusted): true\n"),
+            "{section}"
+        );
+        assert!(
+            section.contains("accessibility scope: per_app\n"),
+            "{section}"
+        );
+
+        let without_scope = serde_json::json!({
+            "accessibility": true,
+            "screen_recording": false,
+            "direct_capture_status": "not_checked",
+        });
+        let legacy = format_diagnose_tcc_section(Some(&without_scope));
+        assert!(!legacy.contains("accessibility scope"), "{legacy}");
+
+        let unavailable = format_diagnose_tcc_section(None);
+        assert!(
+            unavailable
+                .contains("accessibility     (AXIsProcessTrusted): unknown (daemon unavailable)"),
+            "{unavailable}"
+        );
+        assert!(
+            !unavailable.contains("accessibility scope"),
+            "{unavailable}"
+        );
     }
 
     /// #4802: `call` does not start a daemon. Its hint names a start that

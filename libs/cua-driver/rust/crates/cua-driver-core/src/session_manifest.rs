@@ -8,27 +8,17 @@
 //! managed, and user policy layers; it cannot introduce unreviewed tools.
 
 use std::collections::HashSet;
-#[cfg(feature = "yaml")]
-use std::path::Component;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[cfg(feature = "yaml")]
-use serde::Deserialize;
-#[cfg(feature = "yaml")]
-use sha2::{Digest, Sha256};
+use serde_json::Value;
+
+use crate::authority::compiled_policy;
+pub use crate::policy::ToolDecision as ManifestDecision;
+use crate::policy::ToolLists;
 
 pub const CAPABILITY_MANIFEST_FILE_ENV: &str = "CUA_DRIVER_CAPABILITY_MANIFEST_FILE";
 pub const CAPABILITY_MANIFEST_APPROVED_ENV: &str = "CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ManifestDecision {
-    Allow,
-    Deny,
-    Ask,
-    Undeclared,
-}
 
 #[derive(Debug, Clone)]
 pub struct SessionManifest {
@@ -36,33 +26,39 @@ pub struct SessionManifest {
     sha256: String,
     expires_unix_ms: Option<u128>,
     idle_timeout: Option<Duration>,
-    allow: HashSet<String>,
-    deny: HashSet<String>,
-    ask: HashSet<String>,
+    tools: ToolLists,
     existing_profiles: HashSet<(i64, u64)>,
     existing_profile_kind: bool,
+    /// The isolated `browser_prepare` profile modes granted.
+    isolated_modes: HashSet<&'static str>,
     browser_origins: HashSet<String>,
     applications: Vec<ApplicationGrant>,
     desktop_applications: HashSet<i64>,
     desktop_windows: HashSet<(i64, u64)>,
     desktop_display: bool,
-    readable_paths: HashSet<String>,
-    writable_paths: HashSet<String>,
-    readable_roots: Vec<PathGrant>,
-    writable_roots: Vec<PathGrant>,
+    readable: PathGrants,
+    writable: PathGrants,
     denied_roots: Vec<PathBuf>,
     clipboard_content_kinds: HashSet<String>,
     terminable_pids: HashSet<i64>,
-    configuration_changes: Vec<(String, serde_json::Value)>,
+    configuration_changes: Vec<(String, Value)>,
 }
 
+/// One `resources.apps` entry. It covers every window of the program.
 #[derive(Debug, Clone)]
 struct ApplicationGrant {
-    bundle_id: Option<String>,
-    executable: Option<String>,
+    identity: ProgramIdentity,
     launch: bool,
-    all_windows: bool,
     terminate: TerminationGrant,
+}
+
+// Only the YAML manifest parser constructs these variants.
+#[cfg_attr(not(feature = "yaml"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProgramIdentity {
+    Bundle(String),
+    /// Canonical absolute path.
+    Executable(String),
 }
 
 // Only the YAML manifest parser constructs these variants.
@@ -74,10 +70,45 @@ enum TerminationGrant {
     Any,
 }
 
-#[derive(Debug, Clone)]
-struct PathGrant {
-    root: PathBuf,
-    recursive: bool,
+/// The files one `resources.files` section grants.
+#[derive(Debug, Clone, Default)]
+struct PathGrants {
+    exact: HashSet<String>,
+    /// Directories, and whether each covers everything below it or only its
+    /// direct children.
+    roots: Vec<(PathBuf, bool)>,
+}
+
+impl ProgramIdentity {
+    /// Whether a launch that names `value`, as a bundle id or as a path,
+    /// starts this program.
+    fn names(&self, value: &str, as_bundle: bool) -> bool {
+        match self {
+            Self::Bundle(granted) if as_bundle => {
+                !is_windows_path_identity(granted) && granted == value
+            }
+            Self::Executable(_) if as_bundle => false,
+            Self::Executable(granted) if granted == value => true,
+            Self::Bundle(granted) | Self::Executable(granted) => {
+                is_windows_path_identity(value) && same_windows_program(granted, value)
+            }
+        }
+    }
+}
+
+impl PathGrants {
+    fn allows(&self, path: &str) -> bool {
+        let candidate = Path::new(path);
+        self.exact.contains(path)
+            || self.roots.iter().any(|(root, recursive)| {
+                candidate == root
+                    || if *recursive {
+                        candidate.starts_with(root)
+                    } else {
+                        candidate.parent() == Some(root)
+                    }
+            })
+    }
 }
 
 impl SessionManifest {
@@ -109,78 +140,88 @@ impl SessionManifest {
             .any(|root| path_within(path, root) || path_within(root, path))
     }
 
-    pub fn counts(&self) -> (usize, usize, usize) {
-        (self.allow.len(), self.deny.len(), self.ask.len())
+    /// How many tools the manifest allows and denies.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.tools.allow.len(), self.tools.deny.len())
     }
 
     pub fn decision(&self, tool: &str) -> ManifestDecision {
-        if self.deny.contains(tool) {
-            ManifestDecision::Deny
-        } else if self.ask.contains(tool) {
-            ManifestDecision::Ask
-        } else if self.allow.contains(tool) {
-            ManifestDecision::Allow
-        } else {
-            ManifestDecision::Undeclared
-        }
+        self.tools.decision(tool)
     }
 
     /// Enforce resource fields for adapters that have completed migration.
     /// An allow-list entry for a tool never implies access to an undeclared
     /// browser process, native window, or origin.
-    pub fn authorize_call(&self, tool: &str, args: &serde_json::Value) -> Result<(), String> {
+    pub fn authorize_call(&self, tool: &str, args: &Value) -> Result<(), String> {
+        self.authorize_call_with_internal_view(tool, args, false)
+    }
+
+    /// Like [`Self::authorize_call`], except `allow_internal_browser_view` may
+    /// only be set by the trusted in-process Rust entry point (never from wire
+    /// arguments) to permit packed `browser`'s pinned read-only `view.js`
+    /// snapshot. Downstream `browser_bound_input` and `BrowserEngine::authorize_origin`
+    /// checks still confine the live tab to `resources.browser.origins`.
+    pub(crate) fn authorize_call_with_internal_view(
+        &self,
+        tool: &str,
+        args: &Value,
+        allow_internal_browser_view: bool,
+    ) -> Result<(), String> {
         match tool {
-            "browser_prepare"
-                if args
-                    .pointer("/strategy/kind")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("existing_profile") =>
-            {
-                let pid = args
-                    .get("pid")
-                    .and_then(serde_json::Value::as_i64)
-                    .ok_or_else(|| "bounded existing-profile access requires pid".to_owned())?;
-                let window_id = args
-                    .get("window_id")
-                    .and_then(serde_json::Value::as_u64)
-                    .ok_or_else(|| {
-                        "bounded existing-profile access requires window_id".to_owned()
-                    })?;
-                if !self.existing_profile_kind
-                    && !self.existing_profiles.contains(&(pid, window_id))
-                {
-                    return Err(format!(
-                        "browser pid {pid} window {window_id} is outside the capability manifest"
-                    ));
+            "browser_prepare" => self.authorize_browser_prepare(args),
+            "browser_cdp" => match args["method"].as_str() {
+                Some("Page.navigate") => {
+                    let url = text(args, "/params/url")
+                        .ok_or_else(|| "Page.navigate requires params.url".to_owned())?;
+                    self.authorize_browser_url(url)
                 }
-            }
-            "browser_cdp" if args["method"] == "Page.navigate" => {
-                let url = args
-                    .pointer("/params/url")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| "Page.navigate requires params.url".to_owned())?;
-                self.authorize_browser_url(url)?;
-            }
-            // An origin ceiling cannot bound arbitrary page code or a history entry.
-            "browser_cdp"
-                if matches!(
-                    args["method"].as_str(),
-                    Some(
-                        "Runtime.evaluate"
-                            | "Runtime.callFunctionOn"
-                            | "Page.navigateToHistoryEntry"
-                    )
-                ) =>
-            {
-                return Err(
+                Some("Runtime.evaluate")
+                    if allow_internal_browser_view
+                        && crate::browser::is_internal_view_params(&args["params"]) =>
+                {
+                    Ok(())
+                }
+                // An origin ceiling cannot bound arbitrary page code or a history entry.
+                Some(
+                    "Runtime.evaluate" | "Runtime.callFunctionOn" | "Page.navigateToHistoryEntry",
+                ) => Err(
                     "the capability manifest cannot restrict this method to an approved origin"
-                        .into(),
-                )
-            }
-            "launch_app" => self.authorize_launch(args)?,
-            _ => {}
+                        .to_owned(),
+                ),
+                _ => Ok(()),
+            },
+            "launch_app" => self.authorize_launch(args),
+            _ => Ok(()),
         }
-        Ok(())
+    }
+
+    /// Admit each browser a `browser_prepare` call asks for: the existing
+    /// profile it attaches to, and the isolated one it may launch.
+    fn authorize_browser_prepare(&self, args: &Value) -> Result<(), String> {
+        if text(args, "/strategy/kind") == Some("existing_profile") {
+            let missing = |field: &str| format!("bounded existing-profile access requires {field}");
+            let window = window_of(args, missing)?;
+            if !self.existing_profile_kind && !self.existing_profiles.contains(&window) {
+                let (pid, window_id) = window;
+                return Err(format!(
+                    "browser pid {pid} window {window_id} is outside the capability manifest"
+                ));
+            }
+        }
+        let mode = match args.get("profile").filter(|profile| !profile.is_null()) {
+            Some(profile) => profile["mode"].as_str().ok_or_else(|| {
+                "bounded isolated browser access requires profile.mode".to_owned()
+            })?,
+            None if args["allow_launch"] == true => "isolated_new",
+            None => return Ok(()),
+        };
+        if self.isolated_modes.contains(mode) {
+            Ok(())
+        } else {
+            Err(format!(
+                "isolated browser profile mode '{mode}' is outside the capability manifest"
+            ))
+        }
     }
 
     /// Admit a launch only when every identity the request names matches a
@@ -189,7 +230,7 @@ impl SessionManifest {
     /// `launch_path` and `path`), so each one present must pass on its own.
     /// A display name or command cannot be tied to an identity before the
     /// platform resolves it, so only exact bundle ids and absolute paths pass.
-    fn authorize_launch(&self, args: &serde_json::Value) -> Result<(), String> {
+    fn authorize_launch(&self, args: &Value) -> Result<(), String> {
         let mut identified = false;
         for field in ["bundle_id", "aumid", "name", "path", "launch_path"] {
             let Some(value) = args.get(field) else {
@@ -201,11 +242,10 @@ impl SessionManifest {
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| format!("bounded launch requires {field} to be a string"))?;
             identified = true;
-            let allowed = match field {
-                "bundle_id" | "aumid" => self.launch_grant_for_bundle_id(value),
-                _ => self.launch_grant_for_path(value),
-            };
-            if !allowed {
+            let names_bundle = matches!(field, "bundle_id" | "aumid");
+            if !self.applications.iter().any(|application| {
+                application.launch && application.identity.names(value, names_bundle)
+            }) {
                 return Err(format!(
                     "launch_app {field} '{value}' is outside the capability manifest"
                 ));
@@ -218,47 +258,16 @@ impl SessionManifest {
         }
     }
 
-    fn launch_grant_for_bundle_id(&self, bundle_id: &str) -> bool {
-        self.applications.iter().any(|application| {
-            application.launch
-                && application.bundle_id.as_deref().is_some_and(|allowed| {
-                    !is_windows_path_identity(allowed) && allowed == bundle_id
-                })
-        })
-    }
-
-    fn launch_grant_for_path(&self, path: &str) -> bool {
-        let windows_path = is_windows_path_identity(path)
-            .then(|| normalize_windows_executable_path(path))
-            .flatten();
-        self.applications.iter().any(|application| {
-            application.launch
-                && (application
-                    .executable
-                    .as_deref()
-                    .is_some_and(|allowed| Path::new(path).is_absolute() && allowed == path)
-                    || windows_path.as_deref().is_some_and(|actual| {
-                        [
-                            application.bundle_id.as_deref(),
-                            application.executable.as_deref(),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .filter(|allowed| is_windows_path_identity(allowed))
-                        .filter_map(normalize_windows_executable_path)
-                        .any(|allowed| allowed == actual)
-                    }))
-        })
-    }
-
     /// Validate a live top-level document after redirects and before input.
     pub fn authorize_browser_url(&self, raw: &str) -> Result<(), String> {
-        let origin = canonical_origin(raw)?;
-        if self.browser_origins.contains(&origin) {
-            Ok(())
-        } else {
-            Err("the live browser origin is outside the capability manifest".to_owned())
-        }
+        self.authorize_origin(&canonical_origin(raw)?)
+    }
+
+    fn authorize_origin(&self, origin: &str) -> Result<(), String> {
+        self.browser_origins
+            .contains(origin)
+            .then_some(())
+            .ok_or_else(|| "the live browser origin is outside the capability manifest".to_owned())
     }
 
     /// Match the implementation-attested resource of an active adapter
@@ -267,36 +276,26 @@ impl SessionManifest {
     pub fn authorize_protected_resource(
         &self,
         adapter_id: &str,
-        resource: &serde_json::Value,
+        resource: &Value,
     ) -> Result<(), String> {
-        let kind = resource
-            .get("kind")
-            .and_then(serde_json::Value::as_str)
+        let kind = text(resource, "/kind")
             .ok_or_else(|| format!("{adapter_id} did not attest a resource kind"))?;
-        let refused = || {
-            Err(format!(
-                "{adapter_id} resource kind '{kind}' is outside the capability manifest"
-            ))
+        let display = |what: &str| {
+            self.desktop_display
+                .then_some(())
+                .ok_or_else(|| format!("{what} is outside the capability manifest"))
         };
-        match adapter_id {
-            "private_observation" => match kind {
-                "window" => self.authorize_desktop_window(resource),
-                "application" => self.authorize_desktop_application(resource),
-                "display" => self.desktop_display.then_some(()).ok_or_else(|| {
-                    "desktop display observation is outside the capability manifest".to_owned()
-                }),
-                "session_trajectory_recording" => Ok(()),
-                _ => refused(),
-            },
-            "desktop_input" => match kind {
-                "window_input" => self.authorize_desktop_window(resource),
-                "application_input" => self.authorize_desktop_application(resource),
-                "display_input" => self.desktop_display.then_some(()).ok_or_else(|| {
-                    "desktop-wide input is outside the capability manifest".to_owned()
-                }),
-                _ => refused(),
-            },
-            "file_transfer_and_output" => {
+        match (adapter_id, kind) {
+            ("private_observation", "window") | ("desktop_input", "window_input") => {
+                self.authorize_desktop_window(resource)
+            }
+            ("private_observation", "application") | ("desktop_input", "application_input") => {
+                self.authorize_desktop_application(resource)
+            }
+            ("private_observation", "display") => display("desktop display observation"),
+            ("desktop_input", "display_input") => display("desktop-wide input"),
+            ("private_observation", "session_trajectory_recording") => Ok(()),
+            ("file_transfer_and_output", _) => {
                 // Stopping a live recording is never refused by files.deny:
                 // its directory was checked at start, and a refused stop would
                 // leave capture running and writing there.
@@ -305,105 +304,93 @@ impl SessionManifest {
                 }
                 self.authorize_file_resource(kind, resource)
             }
-            "clipboard" => {
-                if kind != "system_clipboard" {
-                    return refused();
-                }
-                self.authorize_clipboard(resource)
+            ("clipboard", "system_clipboard") => self.authorize_clipboard(resource),
+            ("browser_bound_input", _) => {
+                let origin = text(resource, "/live_origin")
+                    .ok_or_else(|| "browser resource did not attest a live origin".to_owned())?;
+                self.authorize_origin(origin)
             }
-            "browser_bound_input" => self.authorize_resource_origin(resource),
-            "process_control" => {
-                let pid = resource
-                    .pointer("/fingerprint/pid")
-                    .and_then(serde_json::Value::as_i64)
-                    .ok_or_else(|| "process control did not attest a pid".to_owned())?;
-                let driver_owned = resource
-                    .get("driver_owned")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let app_allowed = self.applications.iter().any(|application| {
-                    let identity_matches = application
-                        .executable
-                        .as_deref()
-                        .zip(
-                            resource
-                                .pointer("/fingerprint/executable")
-                                .and_then(serde_json::Value::as_str),
-                        )
-                        .is_some_and(|(allowed, actual)| allowed == actual);
-                    identity_matches
-                        && match application.terminate {
-                            TerminationGrant::Deny => false,
-                            TerminationGrant::DriverLaunched => driver_owned,
-                            TerminationGrant::Any => true,
-                        }
-                });
-                if self.terminable_pids.contains(&pid) || app_allowed {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "process pid {pid} is outside the capability manifest"
-                    ))
-                }
-            }
-            "driver_configuration" => {
-                let changes = resource
-                    .get("exact_changes")
-                    .and_then(serde_json::Value::as_object)
-                    .ok_or_else(|| {
-                        "driver configuration did not attest exact changes".to_owned()
-                    })?;
-                for (key, value) in changes {
-                    if !self
-                        .configuration_changes
-                        .iter()
-                        .any(|(allowed_key, allowed_value)| {
-                            allowed_key == key && allowed_value == value
-                        })
-                    {
-                        return Err(format!(
-                            "driver configuration change '{key}' is outside the capability manifest"
-                        ));
-                    }
-                }
-                Ok(())
-            }
-            _ => refused(),
+            ("process_control", _) => self.authorize_termination(resource),
+            ("driver_configuration", _) => self.authorize_configuration(resource),
+            _ => Err(format!(
+                "{adapter_id} resource kind '{kind}' is outside the capability manifest"
+            )),
         }
     }
 
-    fn authorize_desktop_window(&self, resource: &serde_json::Value) -> Result<(), String> {
+    fn authorize_termination(&self, resource: &Value) -> Result<(), String> {
         let pid = resource
-            .get("pid")
-            .and_then(serde_json::Value::as_i64)
-            .ok_or_else(|| "window resource did not attest a pid".to_owned())?;
-        let window_id = resource
-            .get("window_id")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| "window resource did not attest a window_id".to_owned())?;
-        if self.desktop_windows.contains(&(pid, window_id))
-            || self.existing_profiles.contains(&(pid, window_id))
-            || self.resource_matches_application(resource, true)
+            .pointer("/fingerprint/pid")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| "process control did not attest a pid".to_owned())?;
+        let driver_owned = resource["driver_owned"] == true;
+        let executable = text(resource, "/fingerprint/executable");
+        let granted = self.applications.iter().any(|application| {
+            let named = matches!(
+                &application.identity,
+                ProgramIdentity::Executable(path) if Some(path.as_str()) == executable
+            );
+            named
+                && match application.terminate {
+                    TerminationGrant::Deny => false,
+                    TerminationGrant::DriverLaunched => driver_owned,
+                    TerminationGrant::Any => true,
+                }
+        });
+        if granted || self.terminable_pids.contains(&pid) {
+            Ok(())
+        } else {
+            Err(format!(
+                "process pid {pid} is outside the capability manifest"
+            ))
+        }
+    }
+
+    fn authorize_configuration(&self, resource: &Value) -> Result<(), String> {
+        let changes = resource["exact_changes"]
+            .as_object()
+            .ok_or_else(|| "driver configuration did not attest exact changes".to_owned())?;
+        for change in changes {
+            if !self
+                .configuration_changes
+                .iter()
+                .any(|(key, value)| change == (key, value))
+            {
+                return Err(format!(
+                    "driver configuration change '{}' is outside the capability manifest",
+                    change.0
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn authorize_desktop_window(&self, resource: &Value) -> Result<(), String> {
+        let missing = |field: &str| format!("window resource did not attest a {field}");
+        let window = window_of(resource, missing)?;
+        if self.desktop_windows.contains(&window)
+            || self.existing_profiles.contains(&window)
+            || self.covers_application(resource)
         {
             Ok(())
         } else {
+            let (pid, window_id) = window;
             Err(format!(
                 "desktop pid {pid} window {window_id} is outside the capability manifest"
             ))
         }
     }
 
-    fn authorize_desktop_application(&self, resource: &serde_json::Value) -> Result<(), String> {
-        let pid = resource
-            .get("pid")
-            .and_then(serde_json::Value::as_i64)
+    fn authorize_desktop_application(&self, resource: &Value) -> Result<(), String> {
+        let pid = resource["pid"]
+            .as_i64()
             .ok_or_else(|| "application resource did not attest a pid".to_owned())?;
         if self.desktop_applications.contains(&pid)
             || self
                 .existing_profiles
                 .iter()
                 .any(|(profile_pid, _)| *profile_pid == pid)
-            || self.resource_matches_application(resource, false)
+            || self.covers_application(resource)
         {
             Ok(())
         } else {
@@ -413,14 +400,7 @@ impl SessionManifest {
         }
     }
 
-    fn resource_matches_application(
-        &self,
-        resource: &serde_json::Value,
-        require_all_windows: bool,
-    ) -> bool {
-        let bundle_id = resource
-            .get("bundle_id")
-            .and_then(serde_json::Value::as_str);
+    fn covers_application(&self, resource: &Value) -> bool {
         // The process path the platform adapter read from the OS for this
         // exact pid. It is the only identity an `executable` grant accepts.
         // `bundle_id` and `launch_path` come from `list_apps`, which on Windows
@@ -429,31 +409,18 @@ impl SessionManifest {
         // image. When the OS image path cannot be read, an executable grant
         // fails closed; `launch_path` is honoured only by `launch_app`, before
         // any process exists.
-        let attested_executable = resource
-            .pointer("/fingerprint/executable")
-            .and_then(serde_json::Value::as_str);
-        self.applications.iter().any(|application| {
-            (!require_all_windows || application.all_windows)
-                && (application.bundle_id.as_deref().is_some_and(|allowed| {
-                    bundle_grant_matches(allowed, bundle_id, attested_executable)
-                }) || application
-                    .executable
-                    .as_deref()
-                    .zip(attested_executable)
-                    .is_some_and(|(allowed, actual)| allowed == actual))
-        })
-    }
-
-    fn authorize_resource_origin(&self, resource: &serde_json::Value) -> Result<(), String> {
-        let origin = resource
-            .get("live_origin")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| "browser resource did not attest a live origin".to_owned())?;
-        if self.browser_origins.contains(origin) {
-            Ok(())
-        } else {
-            Err("the live browser origin is outside the capability manifest".to_owned())
-        }
+        let attested_executable = text(resource, "/fingerprint/executable");
+        let bundle_id = text(resource, "/bundle_id");
+        self.applications
+            .iter()
+            .any(|application| match &application.identity {
+                ProgramIdentity::Bundle(granted) => {
+                    bundle_grant_matches(granted, bundle_id, attested_executable)
+                }
+                ProgramIdentity::Executable(granted) => {
+                    Some(granted.as_str()) == attested_executable
+                }
+            })
     }
 
     /// Apply `resources.files.deny` before any allow grant. Every canonical
@@ -463,50 +430,38 @@ impl SessionManifest {
     /// `*_root`), and any link target found in it, is also refused when a
     /// denied path lies within it, because the files it touches there are not
     /// attested one by one.
-    fn refuse_denied_paths(&self, resource: &serde_json::Value) -> Result<(), String> {
-        if self.denied_roots.is_empty() {
-            return Ok(());
-        }
-        let Some(fields) = resource.as_object() else {
+    fn refuse_denied_paths(&self, resource: &Value) -> Result<(), String> {
+        let Some(fields) = resource.as_object().filter(|_| self.has_denied_paths()) else {
             return Ok(());
         };
         for (key, value) in fields {
             if !key.starts_with("canonical_") {
                 continue;
             }
-            let paths: Vec<&serde_json::Value> = match value {
-                serde_json::Value::Array(values) => values.iter().collect(),
-                other => vec![other],
-            };
+            let covers_contents = key.ends_with("_directory")
+                || key.ends_with("_root")
+                || key == "canonical_link_targets";
+            let paths = value
+                .as_array()
+                .map_or(std::slice::from_ref(value), Vec::as_slice);
             for path in paths {
                 let Some(path) = path.as_str() else {
                     return Err(format!(
                         "file resource attested a non-string {key} under files.deny"
                     ));
                 };
-                if self
-                    .denied_roots
-                    .iter()
-                    .any(|root| path_within(Path::new(path), root))
-                {
+                let mut denied = self.denied_roots.iter();
+                if denied.any(|root| path_within(Path::new(path), root)) {
                     return Err(format!(
                         "the path '{path}' is denied by the capability manifest files.deny"
                     ));
                 }
-                if key.ends_with("_directory")
-                    || key.ends_with("_root")
-                    || key == "canonical_link_targets"
-                {
-                    if let Some(root) = self
-                        .denied_roots
-                        .iter()
-                        .find(|root| path_within(root, Path::new(path)))
-                    {
-                        return Err(format!(
-                            "the directory '{path}' contains '{}', which the capability manifest files.deny denies",
-                            root.display()
-                        ));
-                    }
+                let mut denied = self.denied_roots.iter().filter(|_| covers_contents);
+                if let Some(root) = denied.find(|root| path_within(root, Path::new(path))) {
+                    return Err(format!(
+                        "the directory '{path}' contains '{}', which the capability manifest files.deny denies",
+                        root.display()
+                    ));
                 }
             }
         }
@@ -516,14 +471,10 @@ impl SessionManifest {
     /// Match a clipboard operation against `resources.clipboard`. Reading
     /// text also reports the clipboard's types, so `text` covers a
     /// types-only read.
-    fn authorize_clipboard(&self, resource: &serde_json::Value) -> Result<(), String> {
-        let operation = resource
-            .get("operation")
-            .and_then(serde_json::Value::as_str)
+    fn authorize_clipboard(&self, resource: &Value) -> Result<(), String> {
+        let operation = text(resource, "/operation")
             .ok_or_else(|| "clipboard did not attest an operation".to_owned())?;
-        let content_kind = resource
-            .get("content_kind")
-            .and_then(serde_json::Value::as_str)
+        let content_kind = text(resource, "/content_kind")
             .ok_or_else(|| "clipboard did not attest a content kind".to_owned())?;
         let declared = |kind: &str| self.clipboard_content_kinds.contains(kind);
         let allowed = match (operation, content_kind) {
@@ -541,48 +492,23 @@ impl SessionManifest {
         }
     }
 
-    fn authorize_file_resource(
-        &self,
-        kind: &str,
-        resource: &serde_json::Value,
-    ) -> Result<(), String> {
-        match kind {
-            "screenshot_output" => self.authorize_exact_path(
-                resource,
-                "canonical_output_path",
-                &self.writable_paths,
-                &self.writable_roots,
-            ),
-            "recording_output" | "recording_finalize" => self.authorize_exact_path(
-                resource,
-                "canonical_output_directory",
-                &self.writable_paths,
-                &self.writable_roots,
-            ),
-            "clipboard_local_file" => self.authorize_exact_path(
-                resource,
-                "canonical_source_path",
-                &self.readable_paths,
-                &self.readable_roots,
-            ),
-            _ => Err(format!(
-                "file resource kind '{kind}' is outside the capability manifest"
-            )),
-        }
-    }
-
-    fn authorize_exact_path(
-        &self,
-        resource: &serde_json::Value,
-        key: &str,
-        allowed: &HashSet<String>,
-        roots: &[PathGrant],
-    ) -> Result<(), String> {
-        let path = resource
-            .get(key)
-            .and_then(serde_json::Value::as_str)
+    fn authorize_file_resource(&self, kind: &str, resource: &Value) -> Result<(), String> {
+        let (key, granted) = match kind {
+            "screenshot_output" => ("canonical_output_path", &self.writable),
+            "recording_output" | "recording_finalize" => {
+                ("canonical_output_directory", &self.writable)
+            }
+            "clipboard_local_file" => ("canonical_source_path", &self.readable),
+            _ => {
+                return Err(format!(
+                    "file resource kind '{kind}' is outside the capability manifest"
+                ))
+            }
+        };
+        let path = resource[key]
+            .as_str()
             .ok_or_else(|| format!("file resource did not attest {key}"))?;
-        if path_allowed(path, allowed, roots) {
+        if granted.allows(path) {
             Ok(())
         } else {
             Err("the exact path is outside the capability manifest".to_owned())
@@ -613,212 +539,31 @@ impl SessionManifest {
     }
 }
 
-#[cfg(feature = "yaml")]
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawManifest {
-    version: u32,
-    #[serde(default)]
-    mode: Option<String>,
-    #[serde(default)]
-    expires_after: Option<String>,
-    #[serde(default)]
-    idle_timeout: Option<String>,
-    #[serde(default)]
-    resources: RawResources,
-    #[serde(default)]
-    allow: RawToolSet,
-    #[serde(default)]
-    deny: RawToolSet,
-    #[serde(default)]
-    ask: Option<RawToolSet>,
+fn text<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
+    value.pointer(pointer)?.as_str()
 }
 
-#[cfg(feature = "yaml")]
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawResources {
-    #[serde(default)]
-    apps: Vec<RawApplicationResource>,
-    #[serde(default)]
-    browser: RawBrowserResources,
-    #[serde(default)]
-    desktop: RawDesktopResources,
-    #[serde(default)]
-    files: RawFileResources,
-    #[serde(default)]
-    processes: RawProcessResources,
-    #[serde(default)]
-    driver_configuration: RawDriverConfigurationResources,
-    #[serde(default)]
-    clipboard: RawClipboardResources,
+/// The exact window `value` names, or what `missing` says about the field it
+/// lacks.
+fn window_of(value: &Value, missing: impl Fn(&str) -> String) -> Result<(i64, u64), String> {
+    let pid = value["pid"].as_i64().ok_or_else(|| missing("pid"))?;
+    let window_id = value["window_id"]
+        .as_u64()
+        .ok_or_else(|| missing("window_id"))?;
+    Ok((pid, window_id))
 }
 
-#[cfg(feature = "yaml")]
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawClipboardResources {
-    #[serde(default)]
-    system_clipboard: Option<RawSystemClipboard>,
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawSystemClipboard {
-    content_kind: Vec<String>,
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawBrowserResources {
-    #[serde(default)]
-    existing_profiles: Vec<RawExistingProfile>,
-    #[serde(default)]
-    profiles: Vec<RawBrowserProfile>,
-    #[serde(default)]
-    origins: Vec<String>,
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawBrowserProfile {
-    kind: String,
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawApplicationResource {
-    #[serde(default)]
-    bundle_id: Option<String>,
-    #[serde(default)]
-    executable: Option<String>,
-    #[serde(default)]
-    launch: bool,
-    #[serde(default)]
-    windows: Option<String>,
-    #[serde(default)]
-    terminate: Option<String>,
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawExistingProfile {
-    pid: i64,
-    window_id: u64,
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawDesktopResources {
-    #[serde(default)]
-    applications: Vec<i64>,
-    #[serde(default)]
-    windows: Vec<RawDesktopWindow>,
-    #[serde(default)]
-    display: bool,
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawDesktopWindow {
-    pid: i64,
-    window_id: u64,
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawFileResources {
-    #[serde(default)]
-    read: Vec<RawPathResource>,
-    #[serde(default)]
-    write: Vec<RawPathResource>,
-    #[serde(default)]
-    deny: Vec<String>,
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum RawPathResource {
-    Exact(String),
-    Directory {
-        dir: String,
-        #[serde(default)]
-        recursive: bool,
-    },
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawProcessResources {
-    #[serde(default)]
-    terminate: Vec<i64>,
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawDriverConfigurationResources {
-    #[serde(default)]
-    changes: Vec<RawConfigurationChange>,
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawConfigurationChange {
-    key: String,
-    value: serde_json::Value,
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawToolSet {
-    #[serde(default)]
-    tools: Vec<String>,
-}
-
-static CONFIGURED_MANIFEST: OnceLock<Result<Option<SessionManifest>, String>> = OnceLock::new();
-
-pub fn configured_session_manifest() -> Result<Option<&'static SessionManifest>, String> {
-    match CONFIGURED_MANIFEST.get_or_init(load_configured_manifest) {
-        Ok(manifest) => Ok(manifest.as_ref()),
+pub fn configured_capability_manifest() -> Result<Option<&'static SessionManifest>, String> {
+    match &compiled_policy().manifest {
+        Ok(manifest) => Ok(manifest.as_deref()),
         Err(error) => Err(error.clone()),
     }
 }
 
-pub fn configured_capability_manifest() -> Result<Option<&'static SessionManifest>, String> {
-    configured_session_manifest()
-}
-
-pub fn capability_manifest_configured() -> bool {
-    std::env::var_os(CAPABILITY_MANIFEST_FILE_ENV).is_some()
-}
-
-pub fn capability_manifest_approved() -> bool {
-    std::env::var(CAPABILITY_MANIFEST_APPROVED_ENV).is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
-fn load_configured_manifest() -> Result<Option<SessionManifest>, String> {
-    let Some(path) = std::env::var_os(CAPABILITY_MANIFEST_FILE_ENV) else {
-        return Ok(None);
-    };
-    load_manifest(Path::new(&path)).map(Some)
+pub(crate) fn load_configured_manifest() -> Result<Option<SessionManifest>, String> {
+    std::env::var_os(CAPABILITY_MANIFEST_FILE_ENV)
+        .map(|path| load_manifest(Path::new(&path)))
+        .transpose()
 }
 
 /// Load and validate an immutable capability manifest for a trusted
@@ -834,251 +579,248 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
         return Err(format!("capability manifest {} is empty", path.display()));
     }
     #[cfg(feature = "yaml")]
-    let raw: RawManifest = serde_yaml_ng::from_slice(&bytes).map_err(|error| {
-        format!(
-            "failed to parse capability manifest {}: {error}",
-            path.display()
-        )
-    })?;
+    return yaml::parse(path, &bytes);
     #[cfg(not(feature = "yaml"))]
-    return Err("capability manifest support requires the yaml feature".to_owned());
+    Err("capability manifest support requires the yaml feature".to_owned())
+}
 
-    #[cfg(feature = "yaml")]
-    {
-        let RawManifest {
-            version,
-            mode,
-            expires_after,
-            idle_timeout,
-            resources,
-            allow,
-            deny,
-            ask,
-        } = raw;
-        let RawResources {
-            apps: raw_applications,
-            browser,
-            desktop,
-            files,
-            processes,
-            driver_configuration,
-            clipboard,
-        } = resources;
-        let RawBrowserResources {
-            existing_profiles: raw_existing_profiles,
-            profiles: raw_browser_profiles,
-            origins: raw_browser_origins,
-        } = browser;
-        let RawDesktopResources {
-            applications: raw_desktop_applications,
-            windows: raw_desktop_windows,
-            display: desktop_display,
-        } = desktop;
-        let RawFileResources {
-            read: raw_readable_paths,
-            write: raw_writable_paths,
-            deny: raw_denied_paths,
-        } = files;
-        let RawProcessResources {
-            terminate: raw_terminable_pids,
-        } = processes;
-        let RawDriverConfigurationResources {
-            changes: raw_configuration_changes,
-        } = driver_configuration;
+/// The manifest file format, versions 1 to 3.
+#[cfg(feature = "yaml")]
+mod yaml {
+    use std::path::Component;
 
+    use serde::Deserialize;
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawManifest {
+        version: u32,
+        mode: Option<String>,
+        expires_after: Option<String>,
+        idle_timeout: Option<String>,
+        #[serde(default)]
+        resources: RawResources,
+        #[serde(default)]
+        allow: RawToolSet,
+        #[serde(default)]
+        deny: RawToolSet,
+        ask: Option<RawToolSet>,
+    }
+
+    #[derive(Default, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct RawToolSet {
+        tools: Vec<String>,
+    }
+
+    #[derive(Default, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct RawResources {
+        apps: Vec<RawApplication>,
+        browser: RawBrowser,
+        desktop: RawDesktop,
+        files: RawFiles,
+        processes: RawProcesses,
+        driver_configuration: RawDriverConfiguration,
+        clipboard: RawClipboard,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawApplication {
+        bundle_id: Option<String>,
+        executable: Option<String>,
+        #[serde(default)]
+        launch: bool,
+        windows: Option<String>,
+        terminate: Option<String>,
+    }
+
+    #[derive(Default, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct RawBrowser {
+        existing_profiles: Vec<RawWindow>,
+        profiles: Vec<RawBrowserProfile>,
+        origins: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawBrowserProfile {
+        kind: String,
+    }
+
+    #[derive(Default, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct RawDesktop {
+        applications: Vec<i64>,
+        windows: Vec<RawWindow>,
+        display: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawWindow {
+        pid: i64,
+        window_id: u64,
+    }
+
+    #[derive(Default, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct RawFiles {
+        read: Vec<RawPath>,
+        write: Vec<RawPath>,
+        deny: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawPath {
+        Exact(String),
+        Directory {
+            dir: String,
+            #[serde(default)]
+            recursive: bool,
+        },
+    }
+
+    #[derive(Default, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct RawProcesses {
+        terminate: Vec<i64>,
+    }
+
+    #[derive(Default, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct RawDriverConfiguration {
+        changes: Vec<RawConfigurationChange>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawConfigurationChange {
+        key: String,
+        value: Value,
+    }
+
+    #[derive(Default, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct RawClipboard {
+        system_clipboard: Option<RawSystemClipboard>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawSystemClipboard {
+        content_kind: Vec<String>,
+    }
+
+    /// Tools that reach the browser without its origin checks.
+    const ORIGIN_BYPASS_TOOLS: &[&str] = &[
+        "click",
+        "drag",
+        "scroll",
+        "type_text",
+        "press_key",
+        "set_value",
+        "run_steps",
+        "run_script",
+        "parallel_mouse_drag",
+        "get_window_state",
+        "verify_state",
+        "get_desktop_state",
+    ];
+
+    pub(super) fn parse(path: &Path, bytes: &[u8]) -> Result<SessionManifest, String> {
+        let raw: RawManifest = serde_yaml_ng::from_slice(bytes).map_err(|error| {
+            format!(
+                "failed to parse capability manifest {}: {error}",
+                path.display()
+            )
+        })?;
+        let version = raw.version;
         if !matches!(version, 1..=3) {
             return Err(format!(
-                "unsupported capability manifest version {}; expected 1, 2, or 3",
-                version
+                "unsupported capability manifest version {version}; expected 1, 2, or 3"
             ));
         }
         if version < 3 {
-            if mode.as_deref() != Some("bounded") {
+            if raw.mode.as_deref() != Some("bounded") {
                 return Err("legacy capability manifest mode must be bounded".to_owned());
             }
-        } else if mode.is_some() {
-            return Err("capability manifest version 3 must not declare mode".to_owned());
-        }
-        if version < 3 && (expires_after.is_none() || idle_timeout.is_none()) {
-            return Err(
-                "legacy capability manifests require expires_after and idle_timeout".to_owned(),
-            );
-        }
-        let expires_after = expires_after.as_deref().map(parse_duration).transpose()?;
-        let idle_timeout = idle_timeout.as_deref().map(parse_duration).transpose()?;
-        if expires_after.is_some_and(|duration| {
-            duration.is_zero() || duration > Duration::from_secs(24 * 60 * 60)
-        }) {
-            return Err("expires_after must be greater than zero and no more than 24h".to_owned());
-        }
-        if idle_timeout.is_some_and(|idle| {
-            idle.is_zero() || expires_after.is_some_and(|expires| idle > expires)
-        }) {
-            return Err("idle_timeout must be greater than zero and no more than expires_after when both are declared".to_owned());
-        }
-        let allow = validate_tools("allow", allow.tools)?;
-        let mut deny = validate_tools("deny", deny.tools)?;
-        let legacy_ask = if version < 3 {
-            validate_tools("ask", ask.unwrap_or_default().tools)?
-        } else if ask.is_some() {
-            return Err("capability manifest version 3 does not support ask.tools".to_owned());
-        } else {
-            HashSet::new()
-        };
-        for tool in legacy_ask {
-            if !deny.insert(tool.clone()) {
-                return Err(format!(
-                    "capability manifest tool '{tool}' appears in more than one decision set"
-                ));
-            }
-        }
-        let ask = HashSet::new();
-        if allow.is_empty() {
-            return Err("capability manifest allow.tools must not be empty".to_owned());
-        }
-        for tool in &allow {
-            if deny.contains(tool) || ask.contains(tool) {
-                return Err(format!(
-                    "capability manifest tool '{tool}' appears in more than one decision set"
-                ));
-            }
-        }
-        for tool in &deny {
-            if ask.contains(tool) {
-                return Err(format!(
-                    "capability manifest tool '{tool}' appears in more than one decision set"
-                ));
-            }
-        }
-        let mut existing_profiles = HashSet::new();
-        for profile in raw_existing_profiles {
-            if profile.pid <= 0 || profile.window_id == 0 {
+            if raw.expires_after.is_none() || raw.idle_timeout.is_none() {
                 return Err(
-                    "browser existing_profiles entries require positive pid and window_id"
-                        .to_owned(),
+                    "legacy capability manifests require expires_after and idle_timeout".to_owned(),
                 );
             }
-            if !existing_profiles.insert((profile.pid, profile.window_id)) {
-                return Err(format!(
-                    "browser existing_profiles repeats pid {} window {}",
-                    profile.pid, profile.window_id
-                ));
-            }
+        } else if raw.mode.is_some() {
+            return Err("capability manifest version 3 must not declare mode".to_owned());
         }
-        if version == 1 && !raw_browser_profiles.is_empty() {
+        let (expires_after, idle_timeout) = lifetimes(&raw)?;
+        let tools = tool_lists(version, raw.allow, raw.deny, raw.ask)?;
+        let resources = raw.resources;
+
+        let existing_profiles = windows(
+            "browser existing_profiles",
+            resources.browser.existing_profiles,
+        )?;
+        if version == 1 && !resources.browser.profiles.is_empty() {
             return Err(
                 "browser profiles require capability manifest version 2 or later".to_owned(),
             );
         }
         let mut existing_profile_kind = false;
-        for profile in raw_browser_profiles {
+        let mut isolated_modes = HashSet::new();
+        for profile in resources.browser.profiles {
             match profile.kind.trim() {
-                "isolated" | "isolated_new" => {}
+                "isolated" => isolated_modes.extend(["isolated_new", "isolated_named"]),
+                "isolated_new" => {
+                    isolated_modes.insert("isolated_new");
+                }
+                "isolated_named" => {
+                    isolated_modes.insert("isolated_named");
+                }
                 "existing_profile" => existing_profile_kind = true,
                 other => {
                     return Err(format!(
-                        "unsupported browser profile kind '{other}'; expected isolated or existing_profile"
+                        "unsupported browser profile kind '{other}'; expected isolated, isolated_new, isolated_named, or existing_profile"
                     ))
                 }
             }
         }
-        let mut browser_origins = HashSet::new();
-        for raw_origin in raw_browser_origins {
-            let origin = canonical_origin(&raw_origin)?;
-            if origin != raw_origin.trim().trim_end_matches('/') {
-                return Err(format!(
-                    "browser origin '{raw_origin}' must be an exact canonical origin without a path"
-                ));
-            }
-            if !browser_origins.insert(origin.clone()) {
-                return Err(format!("browser origins repeats '{origin}'"));
-            }
-        }
-        let desktop_applications =
-            validate_positive_pids("desktop applications", raw_desktop_applications)?;
-        if version == 1 && !raw_applications.is_empty() {
+        let browser_origins = origins(resources.browser.origins)?;
+        let desktop_applications = pids("desktop applications", resources.desktop.applications)?;
+        if version == 1 && !resources.apps.is_empty() {
             return Err(
                 "application identity resources require capability manifest version 2 or later"
                     .to_owned(),
             );
         }
-        let applications = validate_applications(raw_applications)?;
-        let mut desktop_windows = HashSet::new();
-        for window in raw_desktop_windows {
-            if window.pid <= 0 || window.window_id == 0 {
-                return Err("desktop windows entries require positive pid and window_id".to_owned());
-            }
-            if !desktop_windows.insert((window.pid, window.window_id)) {
-                return Err(format!(
-                    "desktop windows repeats pid {} window {}",
-                    window.pid, window.window_id
-                ));
-            }
-        }
-        let (readable_paths, readable_roots) =
-            validate_manifest_path_resources("files.read", raw_readable_paths, version)?;
-        let (writable_paths, writable_roots) =
-            validate_manifest_path_resources("files.write", raw_writable_paths, version)?;
-        let denied_roots = validate_manifest_paths("files.deny", raw_denied_paths)?
-            .into_iter()
-            .map(PathBuf::from)
-            .collect();
-        let mut clipboard_content_kinds = HashSet::new();
-        if let Some(system_clipboard) = clipboard.system_clipboard {
-            if system_clipboard.content_kind.is_empty() {
-                return Err("clipboard system_clipboard content_kind must not be empty".to_owned());
-            }
-            for kind in system_clipboard.content_kind {
-                let kind = kind.trim();
-                if !matches!(kind, "types" | "text" | "image" | "file_url") {
-                    return Err(format!(
-                        "unsupported clipboard content_kind '{kind}'; expected types, text, image, or file_url"
-                    ));
-                }
-                if !clipboard_content_kinds.insert(kind.to_owned()) {
-                    return Err(format!("clipboard content_kind repeats '{kind}'"));
-                }
-            }
-        }
-        let terminable_pids = validate_positive_pids("processes.terminate", raw_terminable_pids)?;
-        let mut configuration_changes = Vec::new();
-        for change in raw_configuration_changes {
-            let key = change.key.trim();
-            if key.is_empty() {
-                return Err(
-                    "driver_configuration changes require a non-empty config key".to_owned(),
-                );
-            }
-            if configuration_changes
-                .iter()
-                .any(|(existing_key, existing_value)| {
-                    existing_key == key && existing_value == &change.value
-                })
-            {
-                return Err(format!(
-                    "driver_configuration changes repeats exact change '{key}'"
-                ));
-            }
-            configuration_changes.push((key.to_owned(), change.value));
-        }
+        let applications = applications(resources.apps)?;
+        let desktop_windows = windows("desktop windows", resources.desktop.windows)?;
+        let readable = path_grants("files.read", resources.files.read, version)?;
+        let writable = path_grants("files.write", resources.files.write, version)?;
+        let denied_paths = resources
+            .files
+            .deny
+            .iter()
+            .map(|path| manifest_path("files.deny", path));
+        let denied_roots = unique(denied_paths, |path| {
+            format!("files.deny repeats path '{path}'")
+        })?
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        let clipboard_content_kinds = clipboard_kinds(resources.clipboard)?;
+        let terminable_pids = pids("processes.terminate", resources.processes.terminate)?;
+        let configuration_changes = configuration_changes(resources.driver_configuration)?;
         if !browser_origins.is_empty() {
-            const ORIGIN_BYPASS_TOOLS: &[&str] = &[
-                "click",
-                "drag",
-                "scroll",
-                "type_text",
-                "press_key",
-                "set_value",
-                "run_steps",
-                "run_script",
-                "parallel_mouse_drag",
-                "get_window_state",
-                "verify_state",
-                "get_desktop_state",
-            ];
             if let Some(tool) = ORIGIN_BYPASS_TOOLS
                 .iter()
-                .find(|tool| allow.contains(**tool))
+                .find(|tool| tools.allow.contains(**tool))
             {
                 return Err(format!(
                     "origin-scoped capability manifests cannot allow '{tool}' because it bypasses the browser origin checks"
@@ -1086,231 +828,376 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
             }
         }
 
-        let mut digest = Sha256::new();
         let digest_domain = if version == 3 {
             "cua-driver-capability-manifest"
         } else {
             "cua-driver-session-policy"
         };
-        digest.update(format!("{digest_domain}-v{version}\0").as_bytes());
-        digest.update(&bytes);
+        let digest = Sha256::new()
+            .chain_update(format!("{digest_domain}-v{version}\0"))
+            .chain_update(bytes);
         Ok(SessionManifest {
             version,
             sha256: format!("{:x}", digest.finalize()),
             expires_unix_ms: expires_after.map(|duration| now_unix_ms() + duration.as_millis()),
             idle_timeout,
-            allow,
-            deny,
-            ask,
+            tools,
             existing_profiles,
             existing_profile_kind,
+            isolated_modes,
             browser_origins,
             applications,
             desktop_applications,
             desktop_windows,
-            desktop_display,
-            readable_paths,
-            writable_paths,
-            readable_roots,
-            writable_roots,
+            desktop_display: resources.desktop.display,
+            readable,
+            writable,
             denied_roots,
             clipboard_content_kinds,
             terminable_pids,
             configuration_changes,
         })
     }
-}
 
-#[cfg(feature = "yaml")]
-fn validate_tools(section: &str, tools: Vec<String>) -> Result<HashSet<String>, String> {
-    let mut validated = HashSet::new();
-    for tool in tools {
-        let canonical = tool.trim().to_owned();
-        if canonical.is_empty()
-            || crate::authorization::advertised_risk_for(&canonical).class
-                == crate::authorization::RiskClass::Unclassified
+    /// `expires_after` and `idle_timeout`, when declared.
+    fn lifetimes(raw: &RawManifest) -> Result<(Option<Duration>, Option<Duration>), String> {
+        let declared = |value: &Option<String>| value.as_deref().map(parse_duration).transpose();
+        let expires_after = declared(&raw.expires_after)?;
+        let idle_timeout = declared(&raw.idle_timeout)?;
+        if expires_after
+            .is_some_and(|expires| expires.is_zero() || expires > Duration::from_secs(24 * 60 * 60))
         {
-            return Err(format!(
-                "capability manifest {section}.tools contains unknown or unreviewed tool '{tool}'"
-            ));
+            return Err("expires_after must be greater than zero and no more than 24h".to_owned());
         }
-        if !validated.insert(canonical.clone()) {
-            return Err(format!(
-                "capability manifest {section}.tools repeats '{canonical}'"
-            ));
+        if idle_timeout.is_some_and(|idle| {
+            idle.is_zero() || expires_after.is_some_and(|expires| idle > expires)
+        }) {
+            return Err("idle_timeout must be greater than zero and no more than expires_after when both are declared".to_owned());
         }
+        Ok((expires_after, idle_timeout))
     }
-    Ok(validated)
-}
 
-#[cfg(feature = "yaml")]
-fn validate_positive_pids(section: &str, pids: Vec<i64>) -> Result<HashSet<i64>, String> {
-    let mut validated = HashSet::new();
-    for pid in pids {
-        if pid <= 0 {
-            return Err(format!("{section} entries must be positive pids"));
+    /// The reviewed tools the manifest names. Before version 3 a tool could be
+    /// listed under `ask`, which denies it.
+    fn tool_lists(
+        version: u32,
+        allow: RawToolSet,
+        deny: RawToolSet,
+        ask: Option<RawToolSet>,
+    ) -> Result<ToolLists, String> {
+        let allow = reviewed_tools("allow", allow)?;
+        let mut deny = reviewed_tools("deny", deny)?;
+        if version == 3 && ask.is_some() {
+            return Err("capability manifest version 3 does not support ask.tools".to_owned());
         }
-        if !validated.insert(pid) {
-            return Err(format!("{section} repeats pid {pid}"));
+        let ask = reviewed_tools("ask", ask.unwrap_or_default())?;
+        let disjoint = |one: &HashSet<String>, other: &HashSet<String>| {
+            one.intersection(other).next().map_or(Ok(()), |tool| {
+                Err(format!(
+                    "capability manifest tool '{tool}' appears in more than one decision set"
+                ))
+            })
+        };
+        disjoint(&ask, &deny)?;
+        deny.extend(ask);
+        if allow.is_empty() {
+            return Err("capability manifest allow.tools must not be empty".to_owned());
         }
+        disjoint(&allow, &deny)?;
+        Ok(ToolLists { allow, deny })
     }
-    Ok(validated)
-}
 
-#[cfg(feature = "yaml")]
-fn validate_applications(
-    applications: Vec<RawApplicationResource>,
-) -> Result<Vec<ApplicationGrant>, String> {
-    let mut validated = Vec::new();
-    for raw in applications {
-        let bundle_id = raw
-            .bundle_id
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty());
-        let executable = raw
-            .executable
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty());
-        if bundle_id.is_some() == executable.is_some() {
-            return Err(
-                "each application resource must declare exactly one of bundle_id or executable"
-                    .to_owned(),
-            );
+    fn reviewed_tools(section: &str, listed: RawToolSet) -> Result<HashSet<String>, String> {
+        let reviewed = listed.tools.into_iter().map(|tool| {
+            let name = tool.trim();
+            if name.is_empty()
+                || crate::authorization::advertised_risk_for(name)
+                    == crate::authorization::RiskClass::Unclassified
+            {
+                return Err(format!(
+                    "capability manifest {section}.tools contains unknown or unreviewed tool '{tool}'"
+                ));
+            }
+            Ok(name.to_owned())
+        });
+        unique(reviewed, |tool| {
+            format!("capability manifest {section}.tools repeats '{tool}'")
+        })
+    }
+
+    /// Collect `items` up to the first error, or the first repeat.
+    fn unique<T: Eq + std::hash::Hash>(
+        items: impl Iterator<Item = Result<T, String>>,
+        repeated: impl Fn(&T) -> String,
+    ) -> Result<HashSet<T>, String> {
+        let mut seen = HashSet::new();
+        for item in items {
+            let item = item?;
+            if seen.contains(&item) {
+                return Err(repeated(&item));
+            }
+            seen.insert(item);
         }
-        let executable = executable
-            .map(|path| {
-                let path = Path::new(&path);
-                if !path.is_absolute() {
+        Ok(seen)
+    }
+
+    fn pids(section: &str, listed: Vec<i64>) -> Result<HashSet<i64>, String> {
+        let positive = listed.into_iter().map(|pid| {
+            (pid > 0)
+                .then_some(pid)
+                .ok_or_else(|| format!("{section} entries must be positive pids"))
+        });
+        unique(positive, |pid| format!("{section} repeats pid {pid}"))
+    }
+
+    fn windows(section: &str, listed: Vec<RawWindow>) -> Result<HashSet<(i64, u64)>, String> {
+        let positive = listed.into_iter().map(|RawWindow { pid, window_id }| {
+            (pid > 0 && window_id > 0)
+                .then_some((pid, window_id))
+                .ok_or_else(|| format!("{section} entries require positive pid and window_id"))
+        });
+        unique(positive, |(pid, window_id)| {
+            format!("{section} repeats pid {pid} window {window_id}")
+        })
+    }
+
+    fn origins(listed: Vec<String>) -> Result<HashSet<String>, String> {
+        let canonical = listed.into_iter().map(|raw| {
+            let origin = canonical_origin(&raw)?;
+            if origin != raw.trim().trim_end_matches('/') {
+                return Err(format!(
+                    "browser origin '{raw}' must be an exact canonical origin without a path"
+                ));
+            }
+            Ok(origin)
+        });
+        unique(canonical, |origin| {
+            format!("browser origins repeats '{origin}'")
+        })
+    }
+
+    fn clipboard_kinds(raw: RawClipboard) -> Result<HashSet<String>, String> {
+        let Some(declared) = raw.system_clipboard else {
+            return Ok(HashSet::new());
+        };
+        if declared.content_kind.is_empty() {
+            return Err("clipboard system_clipboard content_kind must not be empty".to_owned());
+        }
+        let known = declared.content_kind.iter().map(|kind| match kind.trim() {
+            kind @ ("types" | "text" | "image" | "file_url") => Ok(kind.to_owned()),
+            kind => Err(format!(
+                "unsupported clipboard content_kind '{kind}'; expected types, text, image, or file_url"
+            )),
+        });
+        unique(known, |kind| {
+            format!("clipboard content_kind repeats '{kind}'")
+        })
+    }
+
+    fn configuration_changes(raw: RawDriverConfiguration) -> Result<Vec<(String, Value)>, String> {
+        let mut changes = Vec::new();
+        for change in raw.changes {
+            let key = change.key.trim();
+            if key.is_empty() {
+                return Err(
+                    "driver_configuration changes require a non-empty config key".to_owned(),
+                );
+            }
+            let change = (key.to_owned(), change.value);
+            if changes.contains(&change) {
+                return Err(format!(
+                    "driver_configuration changes repeats exact change '{}'",
+                    change.0
+                ));
+            }
+            changes.push(change);
+        }
+        Ok(changes)
+    }
+
+    fn applications(listed: Vec<RawApplication>) -> Result<Vec<ApplicationGrant>, String> {
+        let mut granted = Vec::<ApplicationGrant>::new();
+        for raw in listed {
+            let declared = |value: Option<String>| {
+                value
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty())
+            };
+            let identity = match (declared(raw.bundle_id), declared(raw.executable)) {
+                (Some(bundle_id), None) => ProgramIdentity::Bundle(bundle_id),
+                (None, Some(path)) if !Path::new(&path).is_absolute() => {
                     return Err(
                         "application executable identities must be canonical absolute paths"
                             .to_owned(),
-                    );
+                    )
                 }
-                canonical_manifest_path(path)
-            })
-            .transpose()?;
-        let all_windows = match raw.windows.as_deref().unwrap_or("all") {
-            "all" => true,
-            other => {
+                (None, Some(path)) => {
+                    ProgramIdentity::Executable(canonical_manifest_path(Path::new(&path))?)
+                }
+                _ => return Err(
+                    "each application resource must declare exactly one of bundle_id or executable"
+                        .to_owned(),
+                ),
+            };
+            if let Some(other) = raw.windows.filter(|scope| scope != "all") {
                 return Err(format!(
                     "unsupported application windows scope '{other}'; expected all"
-                ))
+                ));
             }
-        };
-        let terminate = match raw.terminate.as_deref().unwrap_or("deny") {
-            "deny" => TerminationGrant::Deny,
-            "driver_launched" => TerminationGrant::DriverLaunched,
-            "any" => TerminationGrant::Any,
-            other => {
-                return Err(format!(
-                    "unsupported application terminate scope '{other}'; expected deny, driver_launched, or any"
-                ))
-            }
-        };
-        if validated.iter().any(|application: &ApplicationGrant| {
-            application.bundle_id == bundle_id && application.executable == executable
-        }) {
-            return Err("application resources repeat an identity".to_owned());
-        }
-        validated.push(ApplicationGrant {
-            bundle_id,
-            executable,
-            launch: raw.launch,
-            all_windows,
-            terminate,
-        });
-    }
-    Ok(validated)
-}
-
-#[cfg(feature = "yaml")]
-fn validate_manifest_path_resources(
-    section: &str,
-    resources: Vec<RawPathResource>,
-    version: u32,
-) -> Result<(HashSet<String>, Vec<PathGrant>), String> {
-    let mut exact = HashSet::new();
-    let mut roots = Vec::new();
-    for resource in resources {
-        match resource {
-            RawPathResource::Exact(path) => {
-                exact.extend(validate_manifest_paths(section, vec![path])?);
-            }
-            RawPathResource::Directory { dir, recursive } => {
-                if version < 2 {
+            let terminate = match raw.terminate.as_deref() {
+                None | Some("deny") => TerminationGrant::Deny,
+                Some("driver_launched") => TerminationGrant::DriverLaunched,
+                Some("any") => TerminationGrant::Any,
+                Some(other) => {
                     return Err(format!(
-                        "{section} directory roots require capability manifest version 2 or later"
-                    ));
+                        "unsupported application terminate scope '{other}'; expected deny, driver_launched, or any"
+                    ))
                 }
-                let canonical = validate_manifest_paths(section, vec![dir])?
-                    .into_iter()
-                    .next()
-                    .expect("one validated path");
-                let root = PathBuf::from(&canonical);
-                if root.exists() && !root.is_dir() {
-                    return Err(format!("{section} directory root must name a directory"));
-                }
-                if roots
-                    .iter()
-                    .any(|grant: &PathGrant| grant.root == root && grant.recursive == recursive)
-                {
-                    return Err(format!("{section} repeats directory root '{canonical}'"));
-                }
-                roots.push(PathGrant { root, recursive });
+            };
+            if granted.iter().any(|grant| grant.identity == identity) {
+                return Err("application resources repeat an identity".to_owned());
             }
+            granted.push(ApplicationGrant {
+                identity,
+                launch: raw.launch,
+                terminate,
+            });
         }
+        Ok(granted)
     }
-    Ok((exact, roots))
-}
 
-#[cfg(feature = "yaml")]
-fn validate_manifest_paths(section: &str, paths: Vec<String>) -> Result<HashSet<String>, String> {
-    let mut validated = HashSet::new();
-    for raw in paths {
+    fn path_grants(
+        section: &str,
+        listed: Vec<RawPath>,
+        version: u32,
+    ) -> Result<PathGrants, String> {
+        let mut granted = PathGrants::default();
+        for resource in listed {
+            let (dir, recursive) = match resource {
+                RawPath::Exact(path) => {
+                    granted.exact.insert(manifest_path(section, &path)?);
+                    continue;
+                }
+                RawPath::Directory { dir, recursive } => (dir, recursive),
+            };
+            if version < 2 {
+                return Err(format!(
+                    "{section} directory roots require capability manifest version 2 or later"
+                ));
+            }
+            let canonical = manifest_path(section, &dir)?;
+            let root = PathBuf::from(&canonical);
+            if root.exists() && !root.is_dir() {
+                return Err(format!("{section} directory root must name a directory"));
+            }
+            let root = (root, recursive);
+            if granted.roots.contains(&root) {
+                return Err(format!("{section} repeats directory root '{canonical}'"));
+            }
+            granted.roots.push(root);
+        }
+        Ok(granted)
+    }
+
+    /// The canonical form of one path a manifest names.
+    pub(super) fn manifest_path(section: &str, raw: &str) -> Result<String, String> {
         let trimmed = raw.trim();
         let path = Path::new(trimmed);
+        let refused = |why: &str| Err(format!("{section} path '{raw}' {why}"));
         if !path.is_absolute()
-            || path.components().any(|component| {
-                matches!(
-                    component,
-                    std::path::Component::ParentDir | std::path::Component::CurDir
-                )
-            })
+            || path
+                .components()
+                .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
         {
-            return Err(format!(
-                "{section} path '{raw}' must be absolute and contain no '..' components"
-            ));
+            return refused("must be absolute and contain no '..' components");
         }
         if path.parent().is_none() {
-            return Err(format!(
-                "{section} path '{raw}' must not name a filesystem root"
-            ));
+            return refused("must not name a filesystem root");
         }
-        if trimmed.len()
-            > path
-                .components()
-                .next()
-                .map_or(0, |root| root.as_os_str().len())
-            && (trimmed.ends_with('/') || trimmed.ends_with('\\'))
-        {
-            return Err(format!(
-                "{section} path '{raw}' must not end with a directory separator"
-            ));
+        if trimmed.ends_with(['/', '\\']) {
+            return refused("must not end with a directory separator");
         }
-        let normalized = path.to_string_lossy().into_owned();
-        if normalized != trimmed {
-            return Err(format!(
-                "{section} path '{raw}' must use its normalized spelling"
-            ));
+        if path.to_string_lossy() != trimmed {
+            return refused("must use its normalized spelling");
         }
-        let canonical = canonical_manifest_path(path).map_err(|error| {
-            format!("{section} path '{raw}' could not be resolved safely: {error}")
-        })?;
-        if !validated.insert(canonical.clone()) {
-            return Err(format!("{section} repeats path '{canonical}'"));
-        }
+        canonical_manifest_path(path)
+            .or_else(|error| refused(&format!("could not be resolved safely: {error}")))
     }
-    Ok(validated)
+
+    pub(super) fn canonical_manifest_path(path: &Path) -> Result<String, String> {
+        if path.exists() {
+            return std::fs::canonicalize(path)
+                .map(|path| path.to_string_lossy().into_owned())
+                .map_err(|error| error.to_string());
+        }
+
+        let mut existing = path;
+        let mut suffix = Vec::new();
+        while !existing.exists() {
+            match std::fs::symlink_metadata(existing) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err("path contains a broken symbolic link".to_owned())
+                }
+                Ok(_) => return Err("path contains an unavailable filesystem entry".to_owned()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                    return Err("an ancestor of the path is not a directory".to_owned())
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+            let name = existing
+                .file_name()
+                .ok_or_else(|| "path has no existing ancestor".to_owned())?;
+            suffix.push(name.to_os_string());
+            existing = existing
+                .parent()
+                .ok_or_else(|| "path has no existing ancestor".to_owned())?;
+        }
+        // Follow a symlinked deepest ancestor (macOS `/tmp` -> `/private/tmp`);
+        // `canonicalize` below records its resolved target.
+        let metadata = std::fs::metadata(existing).map_err(|error| error.to_string())?;
+        if !metadata.is_dir() {
+            return Err("deepest existing ancestor is not a directory".to_owned());
+        }
+        let mut canonical = std::fs::canonicalize(existing).map_err(|error| error.to_string())?;
+        for component in suffix.into_iter().rev() {
+            let component_path = PathBuf::from(&component);
+            if !matches!(
+                component_path.components().next(),
+                Some(Component::Normal(_))
+            ) || component_path.components().count() != 1
+            {
+                return Err("path contains an unsafe component".to_owned());
+            }
+            canonical.push(component);
+        }
+        Ok(canonical.to_string_lossy().into_owned())
+    }
+}
+
+/// Parse an explicit ASCII duration such as `30m` or `8h`.
+pub(crate) fn parse_duration(raw: &str) -> Result<Duration, String> {
+    let value = raw.trim();
+    if value.len() < 2 || !value.is_ascii() {
+        return Err(format!(
+            "invalid duration '{raw}'; use forms such as 30m or 8h"
+        ));
+    }
+    let (number, unit) = value.split_at(value.len() - 1);
+    let number = number
+        .parse::<u64>()
+        .map_err(|_| format!("invalid duration '{raw}'; use forms such as 30m or 8h"))?;
+    let seconds = match unit {
+        "s" => number,
+        "m" => number.saturating_mul(60),
+        "h" => number.saturating_mul(60 * 60),
+        _ => {
+            return Err(format!(
+                "invalid duration unit in '{raw}'; expected s, m, or h"
+            ))
+        }
+    };
+    Ok(Duration::from_secs(seconds))
 }
 
 /// Whether a `bundle_id` grant names a Windows program by file path (for
@@ -1379,6 +1266,14 @@ fn normalize_windows_executable_path(path: &str) -> Option<String> {
     (below_root > 0).then_some(normalized)
 }
 
+/// Whether a grant that names a Windows program by path names the program at
+/// `actual`. Fails closed for a path that does not normalize.
+fn same_windows_program(granted: &str, actual: &str) -> bool {
+    is_windows_path_identity(granted)
+        && normalize_windows_executable_path(granted)
+            .is_some_and(|granted| normalize_windows_executable_path(actual) == Some(granted))
+}
+
 /// Decide whether an application `bundle_id` grant covers a running process.
 ///
 /// `claimed_bundle_id` is what `list_apps` reported for the pid.
@@ -1400,30 +1295,10 @@ fn bundle_grant_matches(
     attested_executable: Option<&str>,
 ) -> bool {
     if is_windows_path_identity(granted_bundle_id) {
-        return match (
-            normalize_windows_executable_path(granted_bundle_id),
-            attested_executable.and_then(normalize_windows_executable_path),
-        ) {
-            (Some(granted), Some(actual)) => granted == actual,
-            _ => false,
-        };
+        return attested_executable
+            .is_some_and(|actual| same_windows_program(granted_bundle_id, actual));
     }
-    claimed_bundle_id.is_some_and(|actual| actual == granted_bundle_id)
-}
-
-fn path_allowed(path: &str, exact: &HashSet<String>, roots: &[PathGrant]) -> bool {
-    if exact.contains(path) {
-        return true;
-    }
-    let candidate = Path::new(path);
-    roots.iter().any(|grant| {
-        candidate == grant.root
-            || if grant.recursive {
-                candidate.starts_with(&grant.root)
-            } else {
-                candidate.parent() == Some(grant.root.as_path())
-            }
-    })
+    claimed_bundle_id == Some(granted_bundle_id)
 }
 
 /// Whether `candidate` is `root` or inside it, by path component. Windows
@@ -1438,57 +1313,6 @@ fn path_within(candidate: &Path, root: &Path) -> bool {
     } else {
         candidate.starts_with(root)
     }
-}
-
-#[cfg(feature = "yaml")]
-fn canonical_manifest_path(path: &Path) -> Result<String, String> {
-    if path.exists() {
-        return std::fs::canonicalize(path)
-            .map(|path| path.to_string_lossy().into_owned())
-            .map_err(|error| error.to_string());
-    }
-
-    let mut existing = path;
-    let mut suffix = Vec::new();
-    while !existing.exists() {
-        match std::fs::symlink_metadata(existing) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err("path contains a broken symbolic link".to_owned())
-            }
-            Ok(_) => return Err("path contains an unavailable filesystem entry".to_owned()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
-                return Err("an ancestor of the path is not a directory".to_owned())
-            }
-            Err(error) => return Err(error.to_string()),
-        }
-        let name = existing
-            .file_name()
-            .ok_or_else(|| "path has no existing ancestor".to_owned())?;
-        suffix.push(name.to_os_string());
-        existing = existing
-            .parent()
-            .ok_or_else(|| "path has no existing ancestor".to_owned())?;
-    }
-    // Follow a symlinked deepest ancestor (macOS `/tmp` -> `/private/tmp`);
-    // `canonicalize` below records its resolved target.
-    let metadata = std::fs::metadata(existing).map_err(|error| error.to_string())?;
-    if !metadata.is_dir() {
-        return Err("deepest existing ancestor is not a directory".to_owned());
-    }
-    let mut canonical = std::fs::canonicalize(existing).map_err(|error| error.to_string())?;
-    for component in suffix.into_iter().rev() {
-        let component_path = PathBuf::from(&component);
-        if !matches!(
-            component_path.components().next(),
-            Some(Component::Normal(_))
-        ) || component_path.components().count() != 1
-        {
-            return Err("path contains an unsafe component".to_owned());
-        }
-        canonical.push(component);
-    }
-    Ok(canonical.to_string_lossy().into_owned())
 }
 
 fn canonical_origin(raw: &str) -> Result<String, String> {
@@ -1514,32 +1338,7 @@ fn canonical_origin(raw: &str) -> Result<String, String> {
     Ok(origin)
 }
 
-#[cfg(any(feature = "yaml", test))]
-fn parse_duration(raw: &str) -> Result<Duration, String> {
-    let value = raw.trim();
-    if value.len() < 2 {
-        return Err(format!(
-            "invalid duration '{raw}'; use forms such as 30m or 8h"
-        ));
-    }
-    let (number, unit) = value.split_at(value.len() - 1);
-    let number = number
-        .parse::<u64>()
-        .map_err(|_| format!("invalid duration '{raw}'; use forms such as 30m or 8h"))?;
-    let seconds = match unit {
-        "s" => number,
-        "m" => number.saturating_mul(60),
-        "h" => number.saturating_mul(60 * 60),
-        _ => {
-            return Err(format!(
-                "invalid duration unit in '{raw}'; expected s, m, or h"
-            ))
-        }
-    };
-    Ok(Duration::from_secs(seconds))
-}
-
-fn now_unix_ms() -> u128 {
+pub(crate) fn now_unix_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1548,6 +1347,8 @@ fn now_unix_ms() -> u128 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "yaml")]
+    use super::yaml::{canonical_manifest_path, manifest_path};
     use super::*;
 
     #[cfg(feature = "yaml")]
@@ -1908,6 +1709,39 @@ allow:
                 &serde_json::json!({"method":"Runtime.evaluate"})
             )
             .is_err());
+        // Even an exact pinned view.js payload is rejected on the public path.
+        let view_call = serde_json::json!({
+            "method": "Runtime.evaluate",
+            "params": crate::browser::view_params(Some("Save")),
+            "_internal_browser_view": true,
+        });
+        assert!(manifest.authorize_call("browser_cdp", &view_call).is_err());
+        // Only the trusted internal view path admits the pinned read-only script.
+        manifest
+            .authorize_call_with_internal_view("browser_cdp", &view_call, true)
+            .unwrap();
+        // Even with the trusted flag, arbitrary JS and other methods stay blocked.
+        for blocked in [
+            serde_json::json!({
+                "method": "Runtime.evaluate",
+                "params": {"expression": "document.cookie", "returnByValue": true}
+            }),
+            serde_json::json!({
+                "method": "Runtime.callFunctionOn",
+                "params": {"functionDeclaration": "() => 1"}
+            }),
+            serde_json::json!({
+                "method": "Page.navigateToHistoryEntry",
+                "params": {"entryId": 1}
+            }),
+        ] {
+            assert!(
+                manifest
+                    .authorize_call_with_internal_view("browser_cdp", &blocked, true)
+                    .is_err(),
+                "{blocked}"
+            );
+        }
         manifest
             .authorize_browser_url("https://app.example.com/work?q=1")
             .unwrap();
@@ -1958,7 +1792,7 @@ allow:
             .unwrap();
     }
 
-    #[cfg(all(feature = "yaml", unix))]
+    #[cfg(all(unix, feature = "yaml"))]
     #[test]
     fn manifest_paths_resolve_a_symlinked_deepest_ancestor() {
         let root = tempfile::tempdir().unwrap();
@@ -2340,11 +2174,11 @@ allow:
             .expect("an absolute current directory has a filesystem root")
             .to_string_lossy()
             .into_owned();
-        let error = validate_manifest_paths("files.write", vec![root]).unwrap_err();
+        let error = manifest_path("files.write", &root).unwrap_err();
         assert!(error.contains("must not name a filesystem root"));
     }
 
-    #[cfg(all(feature = "yaml", unix))]
+    #[cfg(all(unix, feature = "yaml"))]
     #[test]
     fn manifest_file_resources_reject_broken_symlink_leaves() {
         use std::os::unix::fs::symlink;
@@ -2352,9 +2186,7 @@ allow:
         let dir = tempfile::tempdir().unwrap();
         let link = dir.path().join("broken-output");
         symlink(dir.path().join("missing-target"), &link).unwrap();
-        let error =
-            validate_manifest_paths("files.write", vec![link.to_string_lossy().into_owned()])
-                .unwrap_err();
+        let error = manifest_path("files.write", &link.to_string_lossy()).unwrap_err();
         assert!(error.contains("broken symbolic link"));
     }
 
@@ -2667,6 +2499,164 @@ resources:
         }
     }
 
+    #[cfg(feature = "yaml")]
+    #[cfg(feature = "yaml")]
+    #[test]
+    fn browser_profiles_gate_isolated_launches_by_mode() {
+        let with_profiles = |browser_yaml: &str| {
+            manifest(&format!(
+                r#"
+version: 3
+expires_after: 1h
+idle_timeout: 5m
+resources:
+  browser:
+{browser_yaml}
+allow:
+  tools: [browser_prepare]
+"#
+            ))
+            .unwrap()
+        };
+        let default_launch = serde_json::json!({"allow_launch": true});
+        let isolated_new =
+            serde_json::json!({"allow_launch": true, "profile": {"mode": "isolated_new"}});
+        let isolated_new_no_flag = serde_json::json!({"profile": {"mode": "isolated_new"}});
+        let isolated_named = serde_json::json!({
+            "allow_launch": true,
+            "profile": {"mode": "isolated_named", "name": "work"}
+        });
+        let isolated_named_no_flag =
+            serde_json::json!({"profile": {"mode": "isolated_named", "name": "work"}});
+        let existing = serde_json::json!({
+            "pid": 42,
+            "window_id": 7,
+            "strategy": {"kind": "existing_profile"}
+        });
+        let existing_with_nulls = serde_json::json!({
+            "pid": 42,
+            "window_id": 7,
+            "allow_launch": false,
+            "profile": null,
+            "strategy": {"kind": "existing_profile"}
+        });
+        let existing_plus_launch = serde_json::json!({
+            "pid": 42,
+            "window_id": 7,
+            "allow_launch": true,
+            "strategy": {"kind": "existing_profile"}
+        });
+        let probe_existing = serde_json::json!({"pid": 42});
+
+        // Existing profiles only (both exact window and kind) deny all isolated modes.
+        for block in [
+            "    existing_profiles: [{pid: 42, window_id: 7}]",
+            "    profiles:\n      - kind: existing_profile",
+        ] {
+            let loaded = with_profiles(block);
+            loaded.authorize_call("browser_prepare", &existing).unwrap();
+            loaded
+                .authorize_call("browser_prepare", &existing_with_nulls)
+                .unwrap();
+            loaded
+                .authorize_call("browser_prepare", &probe_existing)
+                .unwrap();
+            for denied in [
+                &default_launch,
+                &isolated_new,
+                &isolated_new_no_flag,
+                &isolated_named,
+                &isolated_named_no_flag,
+                &existing_plus_launch,
+            ] {
+                let err = loaded
+                    .authorize_call("browser_prepare", denied)
+                    .unwrap_err();
+                assert!(
+                    err.contains("outside the capability manifest"),
+                    "{block} / {denied}: {err}"
+                );
+            }
+        }
+
+        // `isolated_new` permits default + `isolated_new`, denies `isolated_named`.
+        let new_only = with_profiles("    profiles:\n      - kind: isolated_new");
+        new_only
+            .authorize_call("browser_prepare", &default_launch)
+            .unwrap();
+        new_only
+            .authorize_call("browser_prepare", &isolated_new)
+            .unwrap();
+        new_only
+            .authorize_call("browser_prepare", &isolated_new_no_flag)
+            .unwrap();
+        assert!(new_only
+            .authorize_call("browser_prepare", &isolated_named)
+            .is_err());
+        assert!(new_only
+            .authorize_call("browser_prepare", &isolated_named_no_flag)
+            .is_err());
+        assert!(new_only
+            .authorize_call("browser_prepare", &existing)
+            .is_err());
+
+        // `isolated_named` permits `isolated_named`, denies default + `isolated_new`.
+        let named_only = with_profiles("    profiles:\n      - kind: isolated_named");
+        named_only
+            .authorize_call("browser_prepare", &isolated_named)
+            .unwrap();
+        named_only
+            .authorize_call("browser_prepare", &isolated_named_no_flag)
+            .unwrap();
+        assert!(named_only
+            .authorize_call("browser_prepare", &default_launch)
+            .is_err());
+        assert!(named_only
+            .authorize_call("browser_prepare", &isolated_new)
+            .is_err());
+        assert!(named_only
+            .authorize_call("browser_prepare", &existing)
+            .is_err());
+
+        // `isolated` permits both `isolated_new` and `isolated_named`, still denies `existing_profile`.
+        let both = with_profiles("    profiles:\n      - kind: isolated");
+        both.authorize_call("browser_prepare", &default_launch)
+            .unwrap();
+        both.authorize_call("browser_prepare", &isolated_new)
+            .unwrap();
+        both.authorize_call("browser_prepare", &isolated_named)
+            .unwrap();
+        assert!(both.authorize_call("browser_prepare", &existing).is_err());
+
+        // Malformed or unknown profile modes fail closed even when `isolated` is granted.
+        for bad in [
+            serde_json::json!({"allow_launch": true, "profile": {}}),
+            serde_json::json!({"profile": "isolated_new"}),
+            serde_json::json!({"allow_launch": true, "profile": {"mode": "unknown"}}),
+        ] {
+            assert!(
+                both.authorize_call("browser_prepare", &bad).is_err(),
+                "{bad}"
+            );
+        }
+
+        // Unknown manifest profile kind is rejected at load time.
+        let err = manifest(
+            r#"
+version: 3
+resources:
+  browser:
+    profiles:
+      - kind: bogus
+allow:
+  tools: [browser_prepare]
+"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("unsupported browser profile kind"), "{err}");
+    }
+
+    #[cfg(feature = "yaml")]
     #[test]
     fn duration_parser_is_bounded_and_explicit() {
         assert_eq!(parse_duration("30m").unwrap(), Duration::from_secs(1800));

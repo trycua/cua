@@ -468,7 +468,6 @@ impl ActionExecutionRecord {
             // The dispatch seam adds these after the record is projected.
             hint: None,
             next_call: None,
-            fast_path: None,
             committed: self.committed,
         })
     }
@@ -736,6 +735,7 @@ fn transport_from_legacy(
         "uia" if tool_name == "scroll" => ActionTransport::WindowsUiaScroll,
         "uia" => ActionTransport::WindowsUiaInvoke,
         "uia_expand_collapse" => ActionTransport::WindowsUiaExpandCollapse,
+        "uia_selection" => ActionTransport::WindowsUiaSelection,
         "msaa" => ActionTransport::WindowsMsaaAction,
         "post_message" | "PostMessage" => ActionTransport::WindowsPostMessage,
         "SendInput" => ActionTransport::WindowsSendInput,
@@ -1983,6 +1983,7 @@ mod tests {
             "ax_fg",
             "uia",
             "uia_expand_collapse",
+            "uia_selection",
             "msaa",
             "post_message",
             "PostMessage",

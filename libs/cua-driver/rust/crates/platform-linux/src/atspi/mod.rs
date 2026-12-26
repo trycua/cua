@@ -953,7 +953,7 @@ pub(crate) fn verify_typed(
     native::verify_typed_ref(&written.object_ref, text, &written.before)
 }
 
-pub(crate) fn kwin_window_frame(
+pub(crate) fn window_frame(
     pid: u32,
     xid: u64,
     budget: std::time::Duration,
@@ -961,14 +961,14 @@ pub(crate) fn kwin_window_frame(
     native::resolve_kwin_frame_ref(pid, xid, budget)
 }
 
-pub(crate) fn probe_kwin_frame_focus(
+pub(crate) fn probe_frame_focus(
     frame: &native::ObjectRef,
     budget: std::time::Duration,
 ) -> crate::kwin_input_ready::ClientFocus {
     native::probe_kwin_frame_focus(frame, budget)
 }
 
-pub(crate) fn sync_kwin_frame(frame: &native::ObjectRef, budget: std::time::Duration) {
+pub(crate) fn sync_frame(frame: &native::ObjectRef, budget: std::time::Duration) {
     native::sync_kwin_frame(frame, budget);
 }
 
@@ -1363,7 +1363,7 @@ mod budget_tests {
 
     #[test]
     fn x11_property_metadata_does_not_advertise_snapshot_rows_or_actions() {
-        use cua_driver_core::snapshot_store::SnapshotPayload;
+        use cua_driver_core::observations::SnapshotPayload;
 
         let result = x11_property_tree(42, "Fallback window".into(), "fixture".into(), None);
         assert_eq!(result.tree_markdown, "- window \"Fallback window\"\n");
@@ -1395,7 +1395,7 @@ mod budget_tests {
     #[test]
     fn x11_fallback_handles_empty_metadata_line_breaks_and_empty_snapshot() {
         use cua_driver_core::element_token::token_for;
-        use cua_driver_core::snapshot_store::SnapshotPayload;
+        use cua_driver_core::observations::SnapshotPayload;
 
         let empty = x11_property_tree(7, String::new(), String::new(), None);
         assert_eq!(empty.tree_markdown, "- window \"\"\n");

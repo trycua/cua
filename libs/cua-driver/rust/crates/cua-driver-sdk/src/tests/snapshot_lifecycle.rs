@@ -3,8 +3,8 @@
 
 use super::{CuaDriver, DriverHostOptions};
 use cua_driver_core::element_token::{token_for, ResolvedElement};
+use cua_driver_core::observations::{register_runtime_store, Observations, SnapshotPayload};
 use cua_driver_core::protocol::ToolResult;
-use cua_driver_core::snapshot_store::{register_runtime_store, SnapshotPayload, SnapshotStore};
 use cua_driver_core::tool::{
     current_dispatch_runtime_scope, with_runtime_scope, Tool, ToolDef, ToolRegistry,
 };
@@ -28,7 +28,7 @@ impl SnapshotPayload for ProbePayload {
 }
 
 fn resolve<S: SnapshotPayload>(
-    cache: &SnapshotStore<S>,
+    cache: &Observations<S>,
     pid: i32,
     token: &str,
 ) -> Result<(u64, usize), String> {
@@ -56,7 +56,7 @@ struct CaptureProbe {
     native_finished: Notify,
     release: Mutex<Option<mpsc::Receiver<()>>>,
     published: Mutex<Option<(String, String)>>,
-    cache: Mutex<Option<Arc<SnapshotStore<ProbePayload>>>>,
+    cache: Mutex<Option<Arc<Observations<ProbePayload>>>>,
 }
 
 struct ReleaseNative(Option<mpsc::Sender<()>>);
@@ -84,7 +84,7 @@ thread_local! {
 struct CaptureTool {
     def: ToolDef,
     probe: Arc<CaptureProbe>,
-    cache: Arc<SnapshotStore<ProbePayload>>,
+    cache: Arc<Observations<ProbePayload>>,
 }
 
 #[async_trait::async_trait]
@@ -115,7 +115,7 @@ impl Tool for CaptureTool {
 
 fn register_capture_probe(registry: &mut ToolRegistry) {
     let probe = NEXT_PROBE.with(|probe| probe.borrow_mut().take().unwrap());
-    let cache = Arc::new(SnapshotStore::new());
+    let cache = Arc::new(Observations::new());
     register_runtime_store(&cache);
     *probe.cache.lock().unwrap() = Some(cache.clone());
     registry.register(Box::new(CaptureTool {
@@ -276,7 +276,7 @@ mod native {
     use crate::DriverBackend;
     use core_foundation::base::{CFGetRetainCount, CFTypeRef, TCFType};
     use core_foundation::string::CFString;
-    use cua_driver_core::snapshot_store::current_runtime_store;
+    use cua_driver_core::observations::current_runtime_store;
     use platform_macos::ax::snapshot::{AxSnapshot, RetainedElement, Snapshots};
 
     thread_local! {

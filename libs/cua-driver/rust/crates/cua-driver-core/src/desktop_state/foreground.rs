@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! The one foreground transaction: save the focus, focus the target and read
-//! it back, send the input, give the focus back. Adapters supply the native
-//! save, focus and restore steps and measure geometry. What an observed fact
-//! means is decided here.
+//! Moving the foreground. Adapters supply the native steps and reads. What an
+//! observed fact means, how long it must hold and who may act meanwhile is
+//! decided here.
+//!
+//! The one foreground transaction saves the focus, focuses the target and
+//! reads it back, sends the input and gives the focus back. A direct host runs
+//! it without any shared state.
 
-use super::{desktop, DesktopMode, Dispatch};
+use super::{DesktopMode, Dispatch};
 use crate::tool::DesktopLease;
 use anyhow::{bail, Result};
-use std::sync::{Condvar, Mutex, MutexGuard};
-use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 /// The one budget every cleanup gets once its action is over, even past
@@ -47,50 +48,6 @@ pub fn hold(
             return Ok(lease);
         }
         wait()?;
-    }
-}
-
-/// The thread that holds the [`Turn`], and the wait for it.
-static TURN: (Mutex<Option<ThreadId>>, Condvar) = (Mutex::new(None), Condvar::new());
-
-fn turn_holder() -> MutexGuard<'static, Option<ThreadId>> {
-    TURN.0.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// One thread's exclusive right to move the foreground, for adapters whose
-/// callers do not all come through a registry worker. Two activations at once
-/// restore each other's "previous" front window mid-flight, so the second one
-/// never sees its own window focused. A nested call on the holding thread
-/// passes through.
-pub struct Turn {
-    pub nested: bool,
-}
-
-impl Turn {
-    /// Wait for the turn. Watchers armed before it, including the previous
-    /// action's detached window watch, no longer undo an activation.
-    pub fn take() -> Self {
-        desktop().note_activation();
-        let me = Some(std::thread::current().id());
-        let mut holder = turn_holder();
-        let nested = *holder == me;
-        if !nested {
-            holder = TURN
-                .1
-                .wait_while(holder, |holder| holder.is_some())
-                .unwrap_or_else(|e| e.into_inner());
-            *holder = me;
-        }
-        Self { nested }
-    }
-}
-
-impl Drop for Turn {
-    fn drop(&mut self) {
-        if !self.nested {
-            *turn_holder() = None;
-            TURN.1.notify_one();
-        }
     }
 }
 
@@ -254,50 +211,6 @@ pub fn reach(point: &Point) -> Result<(), Miss> {
             unobscured: false, ..
         } => Err(Miss::Obscured),
         _ => Ok(()),
-    }
-}
-
-/// Where the input focus was after the body ran.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FocusAfter {
-    /// Inside the target toplevel.
-    Target,
-    /// Inside another toplevel owned by the same process (a dialog opened or
-    /// closed, a new document window, ...).
-    SamePid,
-    /// Somewhere else entirely.
-    Elsewhere,
-    /// Could not be determined before the post-check deadline.
-    Unknown,
-}
-
-impl FocusAfter {
-    /// Judge from where the focused window sits: inside the target, inside
-    /// another window of the target process, or owned by the target's pid.
-    /// The pid was read before the body, so a body that closed the target
-    /// (Escape on a dialog, alt+F4, a popup item click) still compares.
-    /// Unknown owners are elsewhere.
-    pub fn of(
-        in_target: bool,
-        in_target_process_window: bool,
-        target_pid: Option<u32>,
-        focused_pid: Option<u32>,
-    ) -> Self {
-        match (target_pid, focused_pid) {
-            _ if in_target => Self::Target,
-            _ if in_target_process_window => Self::SamePid,
-            (Some(target), Some(focused)) if target == focused => Self::SamePid,
-            _ => Self::Elsewhere,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Target => "target",
-            Self::SamePid => "same_pid",
-            Self::Elsewhere => "elsewhere",
-            Self::Unknown => "unknown",
-        }
     }
 }
 
@@ -514,17 +427,6 @@ mod tests {
     }
 
     #[test]
-    fn focus_after_prefers_the_target_then_its_process_and_never_guesses_an_owner() {
-        use FocusAfter::{Elsewhere, SamePid, Target};
-        assert_eq!(FocusAfter::of(true, false, None, None), Target);
-        assert_eq!(FocusAfter::of(false, true, None, None), SamePid);
-        assert_eq!(FocusAfter::of(false, false, Some(7), Some(7)), SamePid);
-        for (target, focused) in [(Some(7), Some(8)), (Some(7), None), (None, Some(7))] {
-            assert_eq!(FocusAfter::of(false, false, target, focused), Elsewhere);
-        }
-    }
-
-    #[test]
     fn a_restore_leaves_focus_only_on_a_third_choice() {
         assert_eq!(newer_choice(Some(3), Some(1), Some(2)), Some(3));
         assert_eq!(newer_choice(Some(1), Some(1), Some(2)), None);
@@ -561,31 +463,5 @@ mod tests {
                 .to_string()
                 .starts_with("foreground_unavailable:"));
         }
-    }
-
-    #[test]
-    fn foreground_turns_serialize_across_threads_and_nest_on_one() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let inside = std::sync::Arc::new(AtomicUsize::new(0));
-        let max_inside = std::sync::Arc::new(AtomicUsize::new(0));
-        let threads: Vec<_> = (0..4)
-            .map(|_| {
-                let inside = inside.clone();
-                let max_inside = max_inside.clone();
-                std::thread::spawn(move || {
-                    let _turn = Turn::take();
-                    // A nested helper on the holding thread must not deadlock.
-                    let _nested = Turn::take();
-                    let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
-                    max_inside.fetch_max(now, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(5));
-                    inside.fetch_sub(1, Ordering::SeqCst);
-                })
-            })
-            .collect();
-        for thread in threads {
-            thread.join().unwrap();
-        }
-        assert_eq!(max_inside.load(Ordering::SeqCst), 1);
     }
 }

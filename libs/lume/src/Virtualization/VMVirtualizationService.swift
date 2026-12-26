@@ -364,7 +364,7 @@ class BaseVirtualizationService: VMVirtualizationService {
     static func createStorageDeviceConfiguration(
         diskPath: Path,
         readOnly: Bool = false,
-        cachingMode: VZDiskImageCachingMode = .automatic
+        cachingMode: VZDiskImageCachingMode = .cached
     ) throws
         -> VZStorageDeviceConfiguration
     {
@@ -381,7 +381,7 @@ class BaseVirtualizationService: VMVirtualizationService {
     static func createUSBMassStorageDeviceConfiguration(
         diskPath: Path,
         readOnly: Bool = false,
-        cachingMode: VZDiskImageCachingMode = .automatic
+        cachingMode: VZDiskImageCachingMode = .cached
     )
         throws
         -> VZStorageDeviceConfiguration
@@ -555,26 +555,7 @@ final class DarwinVirtualizationService: BaseVirtualizationService {
         // Common configurations
         vzConfig.keyboards = [VZUSBKeyboardConfiguration()]
         vzConfig.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
-        var storageDevices = [try createStorageDeviceConfiguration(diskPath: config.diskPath)]
-        if let mount = config.mount {
-            storageDevices.append(
-                try createStorageDeviceConfiguration(diskPath: mount, readOnly: true))
-        }
-        // Add USB mass storage devices if specified
-        if #available(macOS 15.0, *), let usbPaths = config.usbMassStoragePaths, !usbPaths.isEmpty {
-            for usbPath in usbPaths {
-                storageDevices.append(
-                    try createUSBMassStorageDeviceConfiguration(diskPath: usbPath, readOnly: true))
-            }
-        }
-        // Attach additional read-write disks as virtio-blk (USB mass storage is rejected for macOS guests).
-        if let extraDisks = config.additionalDiskPaths {
-            for diskPath in extraDisks {
-                storageDevices.append(
-                    try createStorageDeviceConfiguration(diskPath: diskPath, readOnly: false))
-            }
-        }
-        vzConfig.storageDevices = storageDevices
+        vzConfig.storageDevices = try createStorageDevices(for: config)
         vzConfig.networkDevices = [
             try createNetworkDeviceConfiguration(
                 macAddress: config.macAddress,
@@ -651,6 +632,41 @@ final class DarwinVirtualizationService: BaseVirtualizationService {
 
         try vzConfig.validate()
         return vzConfig
+    }
+
+    static func createStorageDevices(for config: VMVirtualizationServiceContext) throws
+        -> [VZStorageDeviceConfiguration]
+    {
+        // Use .cached caching mode for macOS VMs (matching Linux VMs in 92db805488)
+        // to avoid F_NOCACHE physical NVMe amplification on repeated guest metadata
+        // reads under .automatic, while preserving .fsync synchronization.
+        let diskCachingMode = VZDiskImageCachingMode.cached
+        var storageDevices = [
+            try createStorageDeviceConfiguration(
+                diskPath: config.diskPath, cachingMode: diskCachingMode)
+        ]
+        if let mount = config.mount {
+            storageDevices.append(
+                try createStorageDeviceConfiguration(
+                    diskPath: mount, readOnly: true, cachingMode: diskCachingMode))
+        }
+        // Add USB mass storage devices if specified
+        if #available(macOS 15.0, *), let usbPaths = config.usbMassStoragePaths, !usbPaths.isEmpty {
+            for usbPath in usbPaths {
+                storageDevices.append(
+                    try createUSBMassStorageDeviceConfiguration(
+                        diskPath: usbPath, readOnly: true, cachingMode: diskCachingMode))
+            }
+        }
+        // Attach additional read-write disks as virtio-blk (USB mass storage is rejected for macOS guests).
+        if let extraDisks = config.additionalDiskPaths {
+            for diskPath in extraDisks {
+                storageDevices.append(
+                    try createStorageDeviceConfiguration(
+                        diskPath: diskPath, readOnly: false, cachingMode: diskCachingMode))
+            }
+        }
+        return storageDevices
     }
 
     static func generateMacAddress() -> String {

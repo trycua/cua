@@ -301,6 +301,14 @@ impl<T: Tool> Tool for ScreenLockGuardTool<T> {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        self.invoke_recorded(args, None).await
+    }
+
+    async fn invoke_recorded(
+        &self,
+        args: Value,
+        click: Option<std::sync::Arc<crate::recording::DispatchClick>>,
+    ) -> ToolResult {
         let scope = scope_for_args(&args);
         if scope.needs_probe() {
             let locked = crate::desktop_state::spawn_blocking(self.probe)
@@ -312,7 +320,7 @@ impl<T: Tool> Tool for ScreenLockGuardTool<T> {
                 return refusal;
             }
         }
-        self.inner.invoke(args).await
+        self.inner.invoke_recorded(args, click).await
     }
 }
 
@@ -447,6 +455,43 @@ mod tests {
             calls: calls.clone(),
         };
         (calls, ScreenLockGuardTool::new(tool, probe))
+    }
+
+    #[tokio::test]
+    async fn the_guard_keeps_the_recorded_click() {
+        struct SeesClick(CountingTool);
+
+        #[async_trait]
+        impl Tool for SeesClick {
+            fn def(&self) -> &ToolDef {
+                self.0.def()
+            }
+
+            async fn invoke(&self, _args: Value) -> ToolResult {
+                ToolResult::text("not recorded")
+            }
+
+            async fn invoke_recorded(
+                &self,
+                _args: Value,
+                click: Option<Arc<crate::recording::DispatchClick>>,
+            ) -> ToolResult {
+                ToolResult::text("recorded").with_structured(json!(click.is_some()))
+            }
+        }
+
+        let guard = ScreenLockGuardTool::new(
+            SeesClick(CountingTool {
+                calls: Arc::default(),
+            }),
+            || LockState::Unlocked,
+        );
+        let click = Arc::new(crate::recording::DispatchClick::new(2, 1));
+        for click in [None, Some(click)] {
+            let recorded = click.is_some();
+            let result = guard.invoke_recorded(json!({"pid": 1}), click).await;
+            assert_eq!(result.structured_content, Some(json!(recorded)));
+        }
     }
 
     #[tokio::test]

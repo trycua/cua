@@ -51,6 +51,13 @@ The video never passes through IPC:
   - Chromium's GPU blocklist still applies.
   - `CUA_SPACES_VIDEO_DECODE=software` turns hardware decode off, so you can
     compare.
+  - Linux safe GPU mode (#6113): when the GPU process crashes or fails to
+    launch, the app records it in `settings.json` (`gpuFailure`, with the
+    Chromium version) and starts the next time with `--disable-gpu`,
+    `--disable-gpu-sandbox` and software decode, before Chromium can give up
+    on the GPU and end the app. A Chromium update retries the GPU.
+    `CUA_SPACES_GPU=off` forces safe mode; `CUA_SPACES_GPU=on` ignores the
+    recorded failure.
   - The bench's stats and report carry Chromium's verdict as `videoDecode`
     (`app.getGPUFeatureStatus().video_decode`, what `chrome://gpu` shows):
     `enabled` means the GPU decodes, `unavailable_software` means it does not.

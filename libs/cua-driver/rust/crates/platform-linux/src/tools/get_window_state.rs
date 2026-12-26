@@ -3,15 +3,16 @@
 
 use cua_driver_contract::Platform;
 use cua_driver_core::accessibility::Projection;
+use cua_driver_core::observations::{FrameUpdate, Rows, WindowGeometry};
 use cua_driver_core::os_backend::WindowImage;
-use cua_driver_core::snapshot_store::{FrameUpdate, Rows, WindowGeometry};
 
 use crate::input::focus_guard::X as X11;
 
 use cua_driver_core::{
-    image_utils::CapturedImage, image_utils::ScreenshotEncoding, protocol::ToolResult,
-    window_target::describe_candidates, window_target::resolve_pid_window_target,
-    window_target::PidWindowTargetResolution, window_target::WindowTargetCandidate,
+    image_utils::capped_dimensions, image_utils::CapturedImage, image_utils::ScreenshotEncoding,
+    protocol::ToolResult, window_target::describe_candidates,
+    window_target::resolve_pid_window_target, window_target::PidWindowTargetResolution,
+    window_target::WindowTargetCandidate,
 };
 use serde_json::{json, Value};
 
@@ -52,14 +53,25 @@ fn megapixel_long_edge_cap(w: u32, h: u32, max_pixels: u64) -> Option<u32> {
     Some(edge)
 }
 
-/// The pid's topmost window when the KWin adapter listed it. Other compositors,
-/// and a KWin that doesn't let this executable enumerate, keep the existing choice.
-fn kwin_topmost_window(pid: u32) -> Option<u64> {
-    if !crate::wayland::is_wayland() || !crate::wayland::kwin_capture::may_be_session() {
+/// The pid's topmost window when a compositor that binds input to its windows
+/// listed it. Other compositors, and one that doesn't let this executable
+/// enumerate, keep the existing choice.
+fn listed_topmost_window(pid: u32) -> Option<u64> {
+    if !crate::wayland::gate::possible() {
         return None;
     }
     super::impl_::pid_fallback_window_resolver()(i64::from(pid))
-        .filter(|window| crate::wayland::kwin_capture::knows_window(*window))
+        .filter(|window| crate::wayland::gate::required(*window))
+}
+
+/// The one long-edge cap (`0`: none) for a `w`x`h` window capture: `max_dim`,
+/// lowered when the image it yields would still hold more than `max_pixels`.
+/// The lower cap comes from the raw size, so the delivered image always fits.
+fn window_long_edge_cap(w: u32, h: u32, max_dim: u32, max_pixels: u64) -> u32 {
+    let (fit_w, fit_h) = capped_dimensions(w, h, max_dim);
+    megapixel_long_edge_cap(fit_w, fit_h, max_pixels)
+        .and_then(|_| megapixel_long_edge_cap(w, h, max_pixels))
+        .unwrap_or(max_dim)
 }
 
 /// The window a pid-only read means when the input resolver chose none.
@@ -125,7 +137,64 @@ mod pid_read_tests {
 
 #[cfg(test)]
 mod megapixel_cap_tests {
-    use super::{megapixel_long_edge_cap, WINDOW_SCREENSHOT_MAX_PIXELS};
+    use super::{
+        capped_dimensions, megapixel_long_edge_cap, window_long_edge_cap,
+        WINDOW_SCREENSHOT_MAX_PIXELS,
+    };
+
+    fn delivered(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+        let cap = window_long_edge_cap(w, h, max_dim, WINDOW_SCREENSHOT_MAX_PIXELS);
+        capped_dimensions(w, h, cap)
+    }
+
+    /// The single cap must deliver what capping to `max_dim` first and to the
+    /// pixel limit second delivered.
+    #[test]
+    fn one_cap_delivers_the_size_two_passes_did() {
+        for (w, h, expected) in [
+            (1366, 768, (1366, 768)),
+            (1920, 1080, (1429, 804)),
+            (1920, 1200, (1356, 848)),
+            (2560, 1440, (1429, 804)),
+            (2560, 1600, (1356, 848)),
+            (3840, 2160, (1429, 804)),
+        ] {
+            let (first_w, first_h) = capped_dimensions(w, h, 1568);
+            let edge = megapixel_long_edge_cap(first_w, first_h, WINDOW_SCREENSHOT_MAX_PIXELS);
+            let two_passes = capped_dimensions(first_w, first_h, edge.unwrap_or(0));
+            assert_eq!(two_passes, expected, "{w}x{h}");
+            assert_eq!(delivered(w, h, 1568), expected, "{w}x{h}");
+        }
+    }
+
+    /// A compositor preview already fits the caller's cap, so its PNG must
+    /// reach the caller byte for byte: live previews compare those bytes.
+    #[test]
+    fn a_preview_that_fits_is_delivered_without_encoding_it_again() {
+        use super::{CapturedImage, ScreenshotEncoding};
+        let rgba = vec![7; 640 * 360 * 4];
+        let png = cua_driver_core::image_utils::encode_rgba_to_png(&rgba, 640, 360).unwrap();
+        let cap = window_long_edge_cap(640, 360, 640, WINDOW_SCREENSHOT_MAX_PIXELS);
+        let delivered = CapturedImage::Png(png.clone()).encode(cap, ScreenshotEncoding::Png);
+        assert_eq!(delivered.unwrap(), (png, 640, 360));
+    }
+
+    #[test]
+    fn the_one_cap_never_exceeds_either_limit() {
+        for max_dim in [0, 1, 640, 1568, 4096] {
+            for w in (1..4200).step_by(97) {
+                for h in (1..4200).step_by(89) {
+                    let (out_w, out_h) = delivered(w, h, max_dim);
+                    let pixels = u64::from(out_w) * u64::from(out_h);
+                    assert!(
+                        pixels <= WINDOW_SCREENSHOT_MAX_PIXELS,
+                        "{w}x{h} -> {out_w}x{out_h}"
+                    );
+                    assert!(max_dim == 0 || out_w.max(out_h) <= max_dim, "{w}x{h}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_window_shot_above_the_api_threshold_is_capped_below_it() {
@@ -669,7 +738,7 @@ impl super::backend::Native {
             None => {
                 let chosen = tokio::task::spawn_blocking(move || {
                     // A KWin handle first: X11's popup and focus reads can't choose among them.
-                    if let Some(window) = kwin_topmost_window(pid) {
+                    if let Some(window) = listed_topmost_window(pid) {
                         return PidRead::Window(window);
                     }
                     if let Some(popup) = X11::open().ok().and_then(|x| {
@@ -863,10 +932,10 @@ impl super::backend::Native {
             .map(|((w, h), scale)| WindowGeometry::new((f64::from(w), f64::from(h)), scale));
             let screenshot = if should_capture {
                 // A screenshot-only read with a size cap (a live preview) asks
-                // a GNOME helper with API 10 to downscale in the compositor,
-                // and keeps the window's full size for frame_scale.
+                // the compositor to downscale where it can, and keeps the
+                // window's full size for frame_scale.
                 let preview = if !want_tree && max_dim > 0 && crate::wayland::is_wayland() {
-                    crate::wayland::shell_helper::screenshot_window_preview(xid, pid, max_dim)
+                    crate::wayland::preview_window(xid, pid, max_dim)
                 } else {
                     None
                 };
@@ -879,11 +948,11 @@ impl super::backend::Native {
                                 .window_rect
                                 .ok_or_else(|| anyhow::anyhow!("window geometry unavailable"))
                                 .and_then(|(x, y, w, h)| {
-                                    crate::capture::screenshot_root_region_png_with_overlay_report(
+                                    crate::capture::screenshot_root_region_image_with_overlay_report(
                                         x, y, w, h,
                                     )
                                 })
-                                .map(|(png, report)| (CapturedImage::Png(png), Some(report)))
+                                .map(|(image, report)| (image, Some(report)))
                         },
                         || {
                             crate::desktop::desktop()
@@ -898,25 +967,20 @@ impl super::backend::Native {
                 };
                 match captured {
                     Ok((raw, original_size, report)) => {
-                        let (orig_w, orig_h) = match original_size {
-                            Some(size) => size,
-                            None => raw.dimensions()?,
-                        };
-                        // X11 can resize pixels directly. Only the final PNG
-                        // is delivered and published as an action frame.
-                        let (png, w, h) = raw.encode(max_dim, ScreenshotEncoding::Png)?;
+                        // A compositor preview is already smaller than its window:
+                        // the caps apply to its pixels, the scale to the window.
+                        let (raw_w, raw_h) = raw.dimensions()?;
+                        let (orig_w, orig_h) = original_size.unwrap_or((raw_w, raw_h));
                         // An explicit per-call max_image_dimension (0 = native)
                         // is authoritative; the model-safe cap applies otherwise.
+                        // Settling one cap up front resizes and encodes once.
                         let cap = if explicit_max_image_dimension {
-                            None
+                            max_dim
                         } else {
-                            megapixel_long_edge_cap(w, h, WINDOW_SCREENSHOT_MAX_PIXELS)
+                            let max_pixels = WINDOW_SCREENSHOT_MAX_PIXELS;
+                            window_long_edge_cap(raw_w, raw_h, max_dim, max_pixels)
                         };
-                        let png = match cap {
-                            Some(edge) => crate::capture::resize_png_if_needed(&png, edge)?,
-                            None => png,
-                        };
-                        let (w, h) = crate::capture::png_dimensions_pub(&png)?;
+                        let (png, w, h) = raw.encode(cap, ScreenshotEncoding::Png)?;
                         // Publish before writing `screenshot_out_file` so a
                         // concurrent lock transition never writes a stale PNG
                         // to disk and keeps the AT-SPI tree intact.
@@ -952,7 +1016,7 @@ impl super::backend::Native {
                     }
                     Err(error)
                         if crate::wayland::is_surface_identity_unproven(&error)
-                            || error.is::<crate::wayland::kwin_capture::WindowMinimized>()
+                            || error.is::<crate::wayland::WindowMinimized>()
                             || cua_driver_core::screen_lock::is_screen_locked_error(&error) =>
                     {
                         screenshot_error = Some(error);
@@ -1014,12 +1078,11 @@ impl super::backend::Native {
                 // A walk for a different window retires this session's old rows.
                 let rows = match &tree_opt {
                     Some(tr) if binds_window && !observation_only => Rows::Replace(
-                        crate::atspi::snapshot::update_snapshot(pid, xid, &tr.nodes, &tr.bounds),
+                        crate::atspi::snapshot::AtspiSnapshot::from_nodes_with_bounds(
+                            &tr.nodes, &tr.bounds,
+                        ),
                     ),
-                    Some(_) if !observation_only => {
-                        crate::atspi::snapshot::forget_window(pid, xid);
-                        Rows::Retire
-                    }
+                    Some(_) if !observation_only => Rows::Retire,
                     _ => Rows::Keep,
                 };
                 let update = view.snapshot(
@@ -1315,7 +1378,14 @@ impl super::backend::Native {
                   |error|format!(" and no screenshot could be captured ({error})"));
                   format!("No content produced for window_id {xid}: the accessibility tree was skipped (include_accessibility_tree:false){reason}.")
                 });
-                view.finish(i64::from(pid), xid, content, structured, None, missing)
+                view.finish(
+                    &state.snapshots,
+                    (pid as i32, xid),
+                    content,
+                    structured,
+                    None,
+                    missing,
+                )
             }
             Ok(Err(e)) => ToolResult::error(format!("Capture error: {e}")),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -1375,7 +1445,7 @@ fn window_capture_error(xid: u64, error: &anyhow::Error) -> Value {
     if cua_driver_core::screen_lock::is_screen_locked_error(error) {
         return cua_driver_core::screen_lock::window_screenshot_error_payload(xid, error);
     }
-    if error.is::<crate::wayland::kwin_capture::WindowMinimized>() {
+    if error.is::<crate::wayland::WindowMinimized>() {
         return json!({
             "code": "window_minimized",
             "window_id": xid,
@@ -1506,7 +1576,7 @@ mod get_window_state_actions_tests {
 
     #[test]
     fn element_entry_mints_token_only_for_snapshot_members() {
-        use cua_driver_core::snapshot_store::SnapshotPayload;
+        use cua_driver_core::observations::SnapshotPayload;
 
         let unproven = node(vec!["click".to_owned()]);
         let entry = unproven.row(None).element(Some(7)).unwrap();
@@ -1634,7 +1704,7 @@ mod window_capture_dimension_tests {
             .as_str()
             .is_some_and(|r| r.contains("org.gnome.ScreenSaver")));
 
-        let minimized = anyhow::Error::new(crate::wayland::kwin_capture::WindowMinimized);
+        let minimized = anyhow::Error::new(crate::wayland::WindowMinimized);
         assert_eq!(
             super::window_capture_error(99, &minimized)["code"],
             "window_minimized"

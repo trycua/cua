@@ -37,6 +37,7 @@ mod events;
 mod focus;
 pub mod health_report;
 pub mod overlay;
+#[cfg(target_os = "windows")]
 pub mod recording_hooks;
 pub mod terminal;
 pub mod tools;
@@ -141,6 +142,8 @@ mod capture_scale;
 mod capture_source;
 #[cfg(target_os = "windows")]
 mod clipboard;
+#[cfg(any(target_os = "windows", test))]
+mod print_window_hint;
 
 #[cfg(target_os = "windows")]
 pub mod wgc;

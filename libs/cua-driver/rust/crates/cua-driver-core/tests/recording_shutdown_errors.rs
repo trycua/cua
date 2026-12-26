@@ -4,10 +4,11 @@
 use std::{path::Path, process::Command, sync::Arc};
 
 use cua_driver_core::{
-    recording::RecordingSession,
-    recording_tools::{get_recording_state, start_recording, stop_recording},
-    video::set_video_backend_factory,
-    video_ffmpeg::FfmpegVideoBackendFactory,
+    recording::{
+        tools::{get_recording_state, start_recording, stop_recording},
+        RecordingSession,
+    },
+    video::{ffmpeg::FfmpegVideoBackendFactory, set_video_backend_factory},
 };
 use serde_json::{json, Value};
 

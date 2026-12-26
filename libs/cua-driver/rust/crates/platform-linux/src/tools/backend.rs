@@ -15,8 +15,8 @@ use cua_driver_core::{
 use std::sync::Arc;
 
 #[derive(Clone)]
-pub(super) struct Native {
-    pub(super) state: Arc<ToolState>,
+pub(crate) struct Native {
+    pub(crate) state: Arc<ToolState>,
 }
 
 #[cfg(test)]
@@ -39,7 +39,7 @@ impl OsBackend for Native {
     const PLATFORM: Platform = Platform::Linux;
 
     type Snapshot = crate::atspi::snapshot::AtspiSnapshot;
-    fn snapshots(&self) -> &cua_driver_core::snapshot_store::SnapshotStore<Self::Snapshot> {
+    fn snapshots(&self) -> &cua_driver_core::observations::Observations<Self::Snapshot> {
         &self.state.snapshots
     }
     fn processes(&self) -> &dyn BrowserPlatform {
@@ -126,6 +126,6 @@ impl OsBackend for Native {
     fn independent_drag(&self) -> bool {
         // The native synthetic seat refuses if unavailable. It cannot fall
         // back to primary-seat input after admission.
-        crate::wayland::is_wayland() && crate::wayland::hyprland::is_session()
+        crate::wayland::agent_seat::serves_session()
     }
 }

@@ -528,7 +528,7 @@
     "additionalProperties": false,
     "properties": {
      "action": {
-      "description": "Accessibility action for an element_token target. \"expand\" opens the element through UIA ExpandCollapsePattern, or clicks the dropdown half of an MSAA split button. Omit for the default invoke.",
+      "description": "Accessibility action for an element_token target. \"select\" invokes UIA SelectionItemPattern for a single left click without modifiers, \"expand\" or \"collapse\" invokes UIA ExpandCollapsePattern. For MSAA split buttons, \"expand\" clicks the dropdown half. Omit for the default invoke.",
       "type": "string"
      },
      "button": {
@@ -1720,16 +1720,6 @@
       ],
       "type": "string"
      },
-     "fast_path": {
-      "description": "Experimental fast path (default off). shadow: check cached targets at act time and report would-refuse verdicts; guard: refuse an action whose target changed since it was read (target_changed); on: guard, plus a small delta in each action result and tree-only re-reads. Runtime only, not saved; env CUA_DRIVER_FAST_PATH seeds it at start.",
-      "enum": [
-       "off",
-       "shadow",
-       "guard",
-       "on"
-      ],
-      "type": "string"
-     },
      "get_window_state.max_depth": {
       "description": "Saved get_window_state depth cap for reads that omit max_depth and pass no query or full_output: 1 to 25, or 0 to clear it and use 25. A max_depth passed on the call always wins. Saved to ~/.cua-driver/config.json and applied at once.",
       "maximum": 25,
@@ -1813,7 +1803,7 @@
    "read_only": true
   },
   {
-   "description": "Attach the browser tools to a browser. For a page in the user's running Chromium browser, call it once with pid, window_id, session and strategy {\"kind\":\"existing_profile\"} when get_browser_state refuses with browser_consent_required or browser_requires_setup, then call get_browser_state again and act with browser_cdp. It attaches, or refuses with nothing changed and says why. The user must have turned remote debugging on in that browser (chrome://inspect/#remote-debugging), and may have to allow the connection there; the driver never changes that setting or answers for them. Attaching to a user's profile also needs the runtime's authorization: --grant existing-profile or an embedding host in standard mode, a matching manifest in bounded mode. To launch a separate browser instead, pass allow_launch:true and profile {\"mode\":\"isolated_new\"}: it uses a fresh driver-owned profile, never the user's, and ends with the session (see lifecycle in the result). With pid, the copy uses that process's executable; without it, an installed Chrome, Edge, Brave or Chromium. An app that already offers a DevTools endpoint is reported as prepared with no side effects. Setup and recovery: `get_guide({topic:\"browser\"})`.",
+   "description": "Attach the browser tools to a browser. For a page in the user's running Chromium browser, call it once with pid, window_id, session and strategy {\"kind\":\"existing_profile\"} when get_browser_state refuses with browser_consent_required or browser_requires_setup, then call get_browser_state again and act with browser_cdp. It attaches, or refuses with nothing changed and says why. The user must have turned remote debugging on in that browser (chrome://inspect/#remote-debugging), and may have to allow the connection there; the driver never changes that setting or answers for them. Attaching to a user's profile also needs the runtime's authorization: --grant existing-profile or an embedding host in standard mode, a matching manifest in bounded mode. To launch a separate browser instead, pass allow_launch:true and profile {\"mode\":\"isolated_new\"}: it uses a fresh driver-owned profile, never the user's, and ends with the session (see lifecycle in the result). With pid, the copy uses that process's executable; without it, an installed Chrome, Edge, Brave or Chromium. An app that already offers a DevTools endpoint is reported as prepared with no side effects. When a window is already ready and uniquely bound (and get_browser_state is permitted), the result also includes target_id, window_id, and tabs so you can call browser_cdp directly without an extra get_browser_state call. Setup and recovery: `get_guide({topic:\"browser\"})`.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {

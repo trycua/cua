@@ -162,7 +162,7 @@ pub struct ToolBackend {
     tools: Arc<dyn DriverTools>,
     catalog: Arc<dyn NativeCatalog>,
     media: MediaProviders,
-    registry: Option<Arc<cua_driver_core::tool::ToolRegistry>>,
+    driver: Option<Arc<cua_driver_core::driver_surface::DriverSurface>>,
     platform: &'static str,
     /// Per window: the current snapshot generation and the driver's
     /// `element_token` per element (the only element target it accepts).
@@ -264,14 +264,14 @@ impl ToolBackend {
         tools: Arc<dyn DriverTools>,
         catalog: Arc<dyn NativeCatalog>,
         media: MediaProviders,
-        registry: Option<Arc<cua_driver_core::tool::ToolRegistry>>,
+        driver: Option<Arc<cua_driver_core::driver_surface::DriverSurface>>,
         platform: &'static str,
     ) -> Self {
         Self {
             tools,
             catalog,
             media,
-            registry,
+            driver,
             platform,
             a11y_generation: Mutex::new(HashMap::new()),
             next_generation: AtomicU64::new(1),
@@ -327,12 +327,12 @@ impl ToolBackend {
             inputs: bundle.inputs.clone(),
             audio,
         };
-        let registry = bundle.registry.clone();
+        let driver = bundle.driver.clone();
         Self::new(
-            Arc::new(RegistryTools(registry.clone())),
+            Arc::new(RegistryTools(driver.registry().clone())),
             Arc::new(BundleCatalog(Arc::new(bundle))),
             media,
-            Some(registry),
+            Some(driver),
             platform,
         )
     }
@@ -1045,8 +1045,8 @@ impl DesktopBackend for ToolBackend {
         self.media.clone()
     }
 
-    fn tool_registry(&self) -> Option<Arc<cua_driver_core::tool::ToolRegistry>> {
-        self.registry.clone()
+    fn driver(&self) -> Option<Arc<cua_driver_core::driver_surface::DriverSurface>> {
+        self.driver.clone()
     }
 
     fn features(&self) -> Vec<FeatureStatus> {
@@ -1240,7 +1240,7 @@ mod registry_tools_tests {
             .unwrap();
         let received = received.lock().unwrap().clone().expect("click ran");
         assert_eq!(
-            received[cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG],
+            received[cua_driver_core::observations::NATIVE_WINDOW_PIXELS_ARG],
             serde_json::json!(true)
         );
     }

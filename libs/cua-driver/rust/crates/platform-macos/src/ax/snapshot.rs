@@ -5,7 +5,7 @@ use super::batch::{NodeAttr, NodeAttributes};
 use super::bindings::{copy_action_names_checked, AXUIElementRef, Ax};
 use super::tree::{AXNode, AX_MESSAGING_TIMEOUT_SECONDS};
 use cua_driver_core::accessibility::TextColumns;
-use cua_driver_core::snapshot_store::{SnapshotPayload, SnapshotStore};
+use cua_driver_core::observations::{Observations, SnapshotPayload};
 
 /// What a snapshot showed the caller about one element: the attributes that
 /// say which control it is, read and normalised the way the tree prints them.
@@ -160,7 +160,7 @@ impl SnapshotPayload for AxSnapshot {
     }
 }
 
-pub type Snapshots = SnapshotStore<AxSnapshot>;
+pub type Snapshots = Observations<AxSnapshot>;
 
 #[cfg(test)]
 mod tests {

@@ -61,6 +61,19 @@ pub(crate) async fn position_keyboard_cursor(
     window_id: Option<u32>,
     element: Option<&RetainedElement>,
 ) {
+    position_keyboard_cursor_with_bounds(state, call, window_id, element, None).await;
+}
+
+/// Like [`position_keyboard_cursor`], reusing `known_bounds` from a
+/// request-scoped snapshot when available so the first keyboard action does not
+/// repeat `describe_window`.
+pub(crate) async fn position_keyboard_cursor_with_bounds(
+    state: &ToolState,
+    call: &cua_driver_core::call::Call,
+    window_id: Option<u32>,
+    element: Option<&RetainedElement>,
+    known_bounds: Option<crate::windows::WindowBounds>,
+) {
     let Some(cursor_key) = call.named_cursor() else {
         return;
     };
@@ -74,20 +87,25 @@ pub(crate) async fn position_keyboard_cursor(
         .and_then(|cursor| cursor.x.zip(cursor.y));
     let (window_center, pointer) =
         if cursor_overlay::keyboard_cursor_target(explicit, remembered, None, None).is_none() {
-            tokio::task::spawn_blocking(move || {
-                let center = window_id
-                    .and_then(crate::windows::window_bounds_by_id)
-                    .and_then(|bounds| {
-                        (bounds.width > 0.0 && bounds.height > 0.0).then_some((
-                            bounds.x + bounds.width / 2.0,
-                            bounds.y + bounds.height / 2.0,
-                        ))
-                    });
-                let pointer = center.is_none().then(pointer_location).flatten();
-                (center, pointer)
-            })
-            .await
-            .unwrap_or((None, None))
+            let bounds_center = |bounds: crate::windows::WindowBounds| {
+                (bounds.width > 0.0 && bounds.height > 0.0).then_some((
+                    bounds.x + bounds.width / 2.0,
+                    bounds.y + bounds.height / 2.0,
+                ))
+            };
+            if let Some(center) = known_bounds.and_then(bounds_center) {
+                (Some(center), None)
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    let center = window_id
+                        .and_then(crate::windows::window_bounds_by_id)
+                        .and_then(bounds_center);
+                    let pointer = center.is_none().then(pointer_location).flatten();
+                    (center, pointer)
+                })
+                .await
+                .unwrap_or((None, None))
+            }
         } else {
             (None, None)
         };

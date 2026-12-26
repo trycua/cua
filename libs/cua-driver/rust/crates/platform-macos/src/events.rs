@@ -428,9 +428,11 @@ fn handle_raw_event(raw: RawAxEvent) {
             };
             Event::Focus(Window { pid, id })
         }
-        "AXFocusedWindowChanged" | "AXApplicationActivated" | "AXApplicationDeactivated" => {
+        "AXApplicationActivated" | "AXApplicationDeactivated" => {
+            crate::apps::invalidate_frontmost_pid_cache();
             Event::Configure(Window { pid, id: 0 })
         }
+        "AXFocusedWindowChanged" => Event::Configure(Window { pid, id: 0 }),
         // `_AXUIElementGetWindow` maps child controls (e.g. DOM text nodes
         // reflowing while typing in Electron) to their enclosing window id,
         // and Chromium can emit spurious AXMoved/AXResized notifications on
@@ -527,6 +529,7 @@ pub fn watch(target: Window) {
         if !main_queue_available() {
             return;
         }
+        crate::window_change_detector::invalidate_known_windows();
         desktop().seed(
             crate::windows::on_screen_descriptions()
                 .into_iter()
@@ -536,7 +539,7 @@ pub fn watch(target: Window) {
         subscribe(pid, ready);
     });
     if target.id != 0 {
-        desktop().adopt(target.id, window_bounds(target.id));
+        desktop().adopt_with(target.id, || window_bounds(target.id));
     }
 }
 

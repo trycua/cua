@@ -23,8 +23,8 @@
 
 use crate::call::{Call, Pixels};
 use crate::element_token::SESSION_SCOPED_SNAPSHOTS;
+use crate::observations::NATIVE_WINDOW_PIXELS_ARG;
 use crate::protocol::ToolResult;
-use crate::snapshot_store::NATIVE_WINDOW_PIXELS_ARG;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -229,7 +229,7 @@ pub(crate) fn map_desktop_args_for_dispatch(args: &mut Value) {
 /// ([`NATIVE_WINDOW_PIXELS_ARG`]).
 ///
 /// Matches the `screenshot_context_missing` refusal contract used by
-/// `SnapshotStore` and `coordinate_space` (`reason`: `"desktop_never_read"` or
+/// `Observations` and `coordinate_space` (`reason`: `"desktop_never_read"` or
 /// `"session_missing"`). When invoked through [`crate::tool::ToolRegistry`],
 /// this reads the dispatch-time attestation stamped atomically with
 /// coordinate scaling by [`map_desktop_args_for_dispatch`]; direct calls

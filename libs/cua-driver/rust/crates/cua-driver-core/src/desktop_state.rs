@@ -5,24 +5,21 @@
 //! and the ordinary input lane. Background work owns its native guards until
 //! it drains, even if the caller disappears.
 
-pub mod app_activation;
-mod background;
-pub mod exact_front;
 pub mod foreground;
-pub mod typing_turn;
+mod loan;
+mod machine;
+mod undo;
 use crate::tool::DesktopLease;
-pub(crate) use background::acquired;
-use background::Owner;
-pub use background::{
-    desktop, handback, request, BackgroundMachine as DesktopState, Bounds, Decision,
-    DesktopSnapshot, DesktopUpdate, DesktopWatch, Event, FocusCleanupError, FocusGuard,
-    FocusGuardReport, ForegroundHold, FrameHandle, KeyFocus, KeyFocusNative, Mode, OnDialog,
-    OrderWatch, PendingRelease, Ready, Release, Repaint, SameAppWindow, StackedWindow,
-    SuppressionLease, UndoWatch, Undone, Window, WindowStack, Worker, MAX_BORROW_DURATION,
-    MAX_IDLE_GAP,
+pub(crate) use loan::acquired;
+use loan::Owner;
+pub use loan::{
+    request, FocusCleanupError, Mode, OnDialog, PendingRelease, Release, Worker,
+    MAX_BORROW_DURATION, MAX_IDLE_GAP,
 };
+pub use machine::{desktop, Bounds, DesktopSnapshot, DesktopState, Event, Ready, Repaint, Window};
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
+pub use undo::{UndoWatch, Undone};
 
 /// The host selects the desktop policy once for a request. A per-action
 /// foreground fallback on an isolated desktop still borrows and restores
@@ -117,21 +114,19 @@ impl Dispatch {
         self.mode == DesktopMode::Background || self.cursor_requested
     }
 
-    fn background_machine(&self) -> Option<&'static DesktopState> {
-        (self.mode == DesktopMode::Background).then(desktop)
-    }
-
     pub(crate) fn start_action(&self, target: Window) {
-        match self.background_machine() {
-            None => background::handoff(),
-            Some(machine) => machine.enter().watch(target),
+        if self.mode == DesktopMode::Background {
+            desktop().enter();
+            desktop().watch(target);
+        } else if let Some(desktop) = machine::isolated() {
+            desktop.end_era(true);
         }
     }
 
     /// A foreground read neither starts the native feed nor takes the input lane.
     pub(crate) fn start_view(&self, target: Window) {
-        if let Some(machine) = self.background_machine() {
-            machine.observe_target(target);
+        if self.mode == DesktopMode::Background {
+            desktop().observe_target(target);
         }
     }
 

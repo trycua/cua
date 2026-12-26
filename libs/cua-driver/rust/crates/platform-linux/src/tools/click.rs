@@ -9,18 +9,20 @@ use super::impl_::{
     attach_focus_guard, capture_admission_error, checked_element_local_coords, coordinate_scale,
     desktop_click_awaits_cursor_arrival, desktop_frame_unmapped, desktop_input_space,
     desktop_to_window_local, element_is_menu_role, element_needs_real_click, element_screen_center,
-    foreground_budget, foreground_hyprland_action, foreground_hyprland_refusal,
-    foreground_structured, hyprland_foreground, input_error_result, isolated_hyprland_action,
-    isolated_hyprland_background, isolated_hyprland_refusal, isolated_hyprland_result,
-    isolated_hyprland_task_error, keys_refused_for_focused_app_while_action_runs,
-    keys_refused_while_action_runs, non_ax_escalation, note_action_still_running,
-    parse_mouse_button, prepare_desktop_click_cursor, prove_token_element, push_evidence,
-    refuse_if_disabled, resolve_cursor_key, resolve_element_local_coords,
-    reveal_pointer_action_for, reveal_pointer_action_target_for, screenshot_scale,
-    spawn_blocking_bounded, spawn_isolated_hyprland, synthetic_pointer_is_dropped,
+    foreground_budget, foreground_structured, input_error_result,
+    keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs,
+    non_ax_escalation, note_action_still_running, parse_mouse_button, prepare_desktop_click_cursor,
+    prove_token_element, push_evidence, refuse_if_disabled, resolve_cursor_key,
+    resolve_element_local_coords, reveal_pointer_action_for, reveal_pointer_action_target_for,
+    screenshot_scale, spawn_blocking_bounded, synthetic_pointer_is_dropped,
     unavailable_chromium_background, unavailable_wayland_focused_input_background,
     window_local_to_screen, window_scope_unproven_refusal, with_pixel_points, x11_background_click,
     x11_pixel_click_no_focus_steal, AimedPoint, PointerRoute, ToolState,
+};
+use super::seat_input;
+use crate::wayland::agent_seat::{
+    self, Action,
+    DeliveryRoute::{Background, Foreground},
 };
 
 #[cfg(test)]
@@ -86,8 +88,8 @@ async fn reveal_element_click_placement(
 mod token_window_scope_tests {
     use super::{element_click_placement, stale_observed_element, token_element_for};
     use crate::atspi::native::{window_element_membership, ObjectRef};
-    use crate::atspi::snapshot::{cached_element, forget_window, update_snapshot, CachedElement};
-    use crate::atspi::{AtspiIdentity, AtspiNode, Snapshots, TokenElement};
+    use crate::atspi::snapshot::{cached_element, registered_store, AtspiSnapshot, CachedElement};
+    use crate::atspi::{AtspiIdentity, AtspiNode, TokenElement};
     use cua_driver_core::element_token::{token_for, ResolvedElement};
     use cua_driver_core::protocol::ToolResult;
 
@@ -191,12 +193,11 @@ mod token_window_scope_tests {
 
     #[test]
     fn a_proven_token_dispatches_to_its_own_element_while_another_window_is_retained() {
-        // Both windows' snapshots are retained: in the runtime store and in the
-        // (pid, window) side index.
-        let snapshots = Snapshots::new();
+        // Both windows' snapshots are retained.
+        let snapshots = registered_store("token-window-scope");
         let tokens =
             [(WINDOW_A, "/window_a/text"), (WINDOW_B, "/window_b/text")].map(|(window, path)| {
-                let payload = update_snapshot(PID, window, &[text_field(path)], &[]);
+                let payload = AtspiSnapshot::from_nodes_with_bounds(&[text_field(path)], &[]);
                 (snapshots.publish(PID as i32, window, payload), window, path)
             });
         let mut pid_only = Vec::new();
@@ -224,8 +225,6 @@ mod token_window_scope_tests {
         // The PID-only lookup the earlier dispatch used gives both tokens the same
         // window's element, so it acted on the wrong window for one of them.
         assert_eq!(pid_only[0], pid_only[1]);
-        forget_window(PID, WINDOW_A);
-        forget_window(PID, WINDOW_B);
     }
 
     #[test]
@@ -1253,7 +1252,7 @@ impl super::backend::Native {
                 return refusal;
             }
         }
-        let isolated_background = isolated_hyprland_background(delivery);
+        let seat = seat_input::route(delivery);
         let window_id_resolved = window_id;
         let token = match prove_token_element(pid, &resolved, "click").await {
             Ok(token) => token,
@@ -1325,9 +1324,9 @@ impl super::backend::Native {
             // that route before applying its background synthetic-input gate.
             // Plain Hyprland foreground clicks also retain semantic activation
             // for offscreen controls; other pointer gestures need raw input.
-            let foreground_hyprland = hyprland_foreground(delivery);
-            if foreground_hyprland && window_id_resolved.is_none() {
-                return foreground_hyprland_refusal(
+            if seat == Some(Foreground) && window_id_resolved.is_none() {
+                return seat_input::refusal(
+                    Foreground,
                     "an exact window_id or window-bound element token is required",
                 );
             }
@@ -1461,7 +1460,9 @@ impl super::backend::Native {
                     }
                     // AT-SPI errors can arrive after dispatch. Do not introduce a
                     // primary-seat replay when its semantic outcome is uncertain.
-                    Err(_) if foreground_hyprland => return foreground_ax_click_unknown(pid, idx),
+                    Err(_) if seat == Some(Foreground) => {
+                        return foreground_ax_click_unknown(pid, idx)
+                    }
                     // A doAction that failed after it was sent may have clicked: a
                     // pointer click on top of it would click twice.
                     Err(error) if crate::atspi::input_may_have_landed(&error) => {
@@ -1477,75 +1478,42 @@ impl super::backend::Native {
                     return input_error_result(error);
                 }
             }
-            if foreground_hyprland {
+            if let Some(route) = seat {
                 if !modifiers.is_empty() {
-                    return foreground_hyprland_refusal("modified clicks are unsupported");
+                    return seat_input::refusal(
+                        route,
+                        match route {
+                            Foreground => "modified clicks are unsupported",
+                            Background => {
+                                "modified element clicks are unavailable on native Wayland: \
+                                 isolated input does not carry pointer modifier state"
+                            }
+                        },
+                    );
                 }
                 let Some(xid) = window_id_resolved else {
-                    return foreground_hyprland_refusal(
+                    return seat_input::refusal(
+                        route,
                         "an exact window_id or window-bound element token is required",
                     );
                 };
-                let point = cua_driver_core::desktop_state::spawn_blocking(move || {
-                    resolve_element_local_coords(pid, &token, Some(xid))
-                })
-                .await;
-                let (x, y) = match point {
-                    Ok(Ok((_, x, y))) => (x, y),
-                    _ => {
-                        return foreground_hyprland_refusal(
-                            "could not resolve exact element coordinates",
-                        )
-                    }
+                let click = move || {
+                    resolve_element_local_coords(pid, &token, Some(xid)).map(|(_, x, y)| {
+                        Action::Click {
+                            x,
+                            y,
+                            button: u32::from(button),
+                            count,
+                        }
+                    })
                 };
-                return foreground_hyprland_action(
-                    &call,
-                    pid,
-                    xid,
-                    crate::wayland::hyprland_input::Action::Click {
-                        x,
-                        y,
-                        button: u32::from(button),
-                        count,
-                    },
-                )
-                .await;
-            }
-            if isolated_background {
-                if !modifiers.is_empty() {
-                    return isolated_hyprland_refusal(
-                        "modified element clicks are unavailable on native Wayland: \
-                         isolated input does not carry pointer modifier state",
-                    );
+                if route == Background {
+                    let click = move || click().map(agent_seat::Input::from);
+                    return seat_input::send(&call, pid, xid, route, click).await;
                 }
-                let Some(exact_xid) = window_id_resolved else {
-                    return isolated_hyprland_refusal(
-                        "an exact window_id or window-bound element token is required",
-                    );
-                };
-                let owner = call.named_cursor().map(str::to_owned);
-                let (_cancellation, dispatch) =
-                    match spawn_isolated_hyprland(&call, move |cancellation| {
-                        let (_, x, y) = resolve_element_local_coords(pid, &token, Some(exact_xid))?;
-                        crate::wayland::hyprland_input::execute(
-                            owner,
-                            pid,
-                            exact_xid,
-                            crate::wayland::hyprland_input::Action::Click {
-                                x,
-                                y,
-                                button: u32::from(button),
-                                count,
-                            },
-                            cancellation,
-                        )
-                    }) {
-                        Ok(dispatch) => dispatch,
-                        Err(refusal) => return refusal,
-                    };
-                return match dispatch.await {
-                    Ok(result) => isolated_hyprland_result(result),
-                    Err(error) => isolated_hyprland_task_error(error, false),
+                return match cua_driver_core::desktop_state::spawn_blocking(click).await {
+                    Ok(Ok(click)) => seat_input::send_action(&call, pid, xid, route, click).await,
+                    _ => seat_input::refusal(route, "could not resolve exact element coordinates"),
                 };
             }
             if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
@@ -1620,7 +1588,7 @@ impl super::backend::Native {
         // action of the control under a plain left click still lands: that
         // route tries it first and refuses only on a miss.
         let plain_left = button == 1 && count == 1 && modifiers.is_empty();
-        let chromium_atspi_only = match (!isolated_background)
+        let chromium_atspi_only = match (seat != Some(Background))
             .then(|| unavailable_chromium_background(pid, delivery))
             .flatten()
         {
@@ -1642,7 +1610,7 @@ impl super::backend::Native {
             )
             .with_structured(json!({ "code": "invalid_arguments" }));
         }
-        let native_refusal = (!isolated_background)
+        let native_refusal = (seat != Some(Background))
             .then(|| unavailable_wayland_focused_input_background(delivery, true))
             .flatten();
         // The screenshot point the capture was bound to, before it is mapped.
@@ -1747,33 +1715,20 @@ impl super::backend::Native {
             glide_target.map(|(sx, sy)| (sx.round() as i32, sy.round() as i32));
         let aimed = wayland_output_point.unwrap_or_else(|| (xi, yi).into());
         let (output_x, output_y) = aimed.point;
-        if hyprland_foreground(delivery) {
+        if let Some(route) = seat {
             if !modifiers.is_empty() {
-                return foreground_hyprland_refusal("modified clicks are unsupported");
-            }
-            if window_id_resolved.is_none() {
-                return foreground_hyprland_refusal("an exact window_id is required");
-            }
-            return foreground_hyprland_action(
-                &call,
-                pid,
-                xid,
-                crate::wayland::hyprland_input::Action::Click {
-                    x,
-                    y,
-                    button: u32::from(button),
-                    count,
-                },
-            )
-            .await;
-        }
-        if isolated_background {
-            if !modifiers.is_empty() {
-                return isolated_hyprland_refusal(
-                    "modified clicks are unsupported by isolated input",
+                return seat_input::refusal(
+                    route,
+                    match route {
+                        Foreground => "modified clicks are unsupported",
+                        Background => "modified clicks are unsupported by isolated input",
+                    },
                 );
             }
-            if button == 1 && count == 1 {
+            if route == Foreground && window_id_resolved.is_none() {
+                return seat_input::refusal(route, "an exact window_id is required");
+            }
+            if route == Background && button == 1 && count == 1 {
                 let semantic = cua_driver_core::desktop_state::spawn_blocking(move || {
                     crate::atspi::perform_action_at_screen_point(
                         crate::input::Request::default(),
@@ -1803,18 +1758,13 @@ impl super::backend::Native {
                     _ => {}
                 }
             }
-            return isolated_hyprland_action(
-                &call,
-                pid,
-                xid,
-                crate::wayland::hyprland_input::Action::Click {
-                    x,
-                    y,
-                    button: u32::from(button),
-                    count,
-                },
-            )
-            .await;
+            let click = Action::Click {
+                x,
+                y,
+                button: u32::from(button),
+                count,
+            };
+            return seat_input::send_action(&call, pid, xid, route, click).await;
         }
         let cursor_id_for_task = cursor_id.clone();
         let modifiers_for_task = modifiers.clone();

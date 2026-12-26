@@ -8,26 +8,26 @@
     "https://files.pythonhosted.org/packages/py2.py3/s/supervisor/supervisor-4.3.0-py2.py3-none-any.whl#sha256:0bcb763fddafba410f35cbde226aa7f8514b9fb82eb05a0c85f6588d1c13f8db",
     "https://archive.ubuntu.com/ubuntu/pool/main/x/xserver-xorg-video-dummy/xserver-xorg-video-dummy_0.3.8-2build1_amd64.deb#sha256:2ef60bd404142f7bb3d77a2886ac89d8a0dabc101d87ce7496ebe45f19ae8fc3"
   ],
-  "stamp": "20261225-7bfafa6",
+  "stamp": "20261225-189f6de",
   "dry_run": false,
   "promoted": true,
   "index": {
-    "ref": "ghcr.io/trycua/bench-osworld:verified-20261225-7bfafa6",
-    "digest": "sha256:105533dfb037c0a444c4644ff92ea80c7c0a1e016122d8fe61b2081df75a02df",
+    "ref": "ghcr.io/trycua/bench-osworld:verified-20261225-189f6de",
+    "digest": "sha256:e48bcdd4951fdc23b613c4678f4bc9c1d35c3bb6ceda73dd1bf2f6df40cf0cae",
     "floating": "ghcr.io/trycua/bench-osworld:verified"
   },
   "disk_index": {
-    "ref": "ghcr.io/trycua/bench-osworld:verified-disk-20261225-7bfafa6",
-    "digest": "sha256:93c16e3c39669e5013c754c3e429baecfba06f6932c2a67a6cffdf2695c2d96e",
+    "ref": "ghcr.io/trycua/bench-osworld:verified-disk-20261225-189f6de",
+    "digest": "sha256:6e361ab0453a468b414f5854bb29638aa51f32bac75e749f21d3c84cd04c1a89",
     "floating": "ghcr.io/trycua/bench-osworld:verified-disk"
   },
   "children": [
     {
       "arch": "amd64",
-      "rootfs": "sha256:2de14ae976de7315faa7804c52296d77a4c8c76ccc4fcd0e61769f4fd45ba835",
-      "containerdisk": "sha256:edc39a330da887b5041401a114b214e4645438a85e0a2780e81879b057eefc61"
+      "rootfs": "sha256:f871e6f99d3a8b607a5f72eee12ce81e025178f8207ebfd299f4203c2a9abc16",
+      "containerdisk": "sha256:72ae351b1ff9ddc9a4bb50878d8562edb926496d757320ad022f06bc14debb26"
     }
   ],
-  "pinned": "ghcr.io/trycua/bench-osworld@sha256:105533dfb037c0a444c4644ff92ea80c7c0a1e016122d8fe61b2081df75a02df",
-  "written": "2026-12-25T05:06:41Z"
+  "pinned": "ghcr.io/trycua/bench-osworld@sha256:e48bcdd4951fdc23b613c4678f4bc9c1d35c3bb6ceda73dd1bf2f6df40cf0cae",
+  "written": "2026-12-25T23:32:41Z"
 }

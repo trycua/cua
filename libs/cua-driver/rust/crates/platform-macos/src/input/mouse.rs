@@ -150,6 +150,16 @@ fn dispatch_mouse_event(route: PostRoute, pid: i32, event: &CGEvent) {
     }
 }
 
+/// Invalidate the cached frontmost pid when a mutating pointer gesture returns
+/// (including early exits after partial event posting).
+struct InvalidateFrontmostOnDrop;
+
+impl Drop for InvalidateFrontmostOnDrop {
+    fn drop(&mut self) {
+        crate::apps::invalidate_frontmost_pid_cache();
+    }
+}
+
 /// Move the hardware cursor to `point`, and re-couple it to the mouse-delta
 /// stream so a synthesized click hit-tests there, not at the old point.
 fn warp_cursor(point: CGPoint) -> Result<(), core_graphics::base::CGError> {
@@ -189,7 +199,37 @@ pub fn click_desktop(
     restore_cursor: bool,
     before_down: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    crate::security_prompt::refuse_point(prompt, x, y)?;
+    click_desktop_with_windows(
+        prompt,
+        (x, y),
+        button,
+        count,
+        modifiers,
+        restore_cursor,
+        before_down,
+        None,
+    )
+}
+
+/// Like [`click_desktop`], reusing `prechecked_windows` for prompt refusal when
+/// the caller just captured a fresh all-layer on-screen window list in the same
+/// call with no intervening sleep, warp, or event dispatch. Passing `None`
+/// captures a fresh snapshot via [`crate::security_prompt::refuse_point`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn click_desktop_with_windows(
+    prompt: PromptInput,
+    (x, y): (f64, f64),
+    button: PointerButton,
+    count: usize,
+    modifiers: &[&str],
+    restore_cursor: bool,
+    before_down: &dyn Fn() -> anyhow::Result<()>,
+    prechecked_windows: Option<&[crate::windows::WindowDescription]>,
+) -> anyhow::Result<()> {
+    match prechecked_windows {
+        Some(windows) => crate::security_prompt::refuse_point_in(windows, prompt, x, y)?,
+        None => crate::security_prompt::refuse_point(prompt, x, y)?,
+    }
     let point = CGPoint::new(x, y);
     let source = agent_event_source()?;
     let cursor = || CGEvent::new(source.clone()).map(|event| event.location());
@@ -220,6 +260,7 @@ pub fn click_desktop(
             sleep,
         );
     }
+    let _invalidate_frontmost = InvalidateFrontmostOnDrop;
     let result = with_global_modifier_keys(modifiers, |flags| {
         // The warp posts no mouse event, so a view that arms a control on
         // pointer movement (Blender's buttons, other hover-gated custom views)
@@ -400,25 +441,81 @@ extern "C" {
 /// Returns whether the private focus-without-raise recipe succeeded. Event
 /// posting remains best-effort when the private APIs are unavailable.
 pub fn prepare_background_pixel_click(pid: i32, wid: u32) -> bool {
-    // No AppKit transition is needed when the exact target already has
-    // both WindowServer and AX focus. Never infer this from the pid alone.
-    if super::skylight::key_focus_pid() == Some(pid)
-        && super::skylight::front_process_matches(pid, wid) == Some(true)
-        && crate::ax::bindings::focused_window_id_of_pid(pid).is_some_and(|w| w.own == wid)
-    {
+    prepare_background_pixel_click_with_focus(pid, wid, None, false, None).0
+}
+
+fn prepare_background_pixel_click_inner(
+    (pid, wid): (i32, u32),
+    known_front: Option<Option<i32>>,
+    target_owner_verified: bool,
+    key_focus_pid: impl FnOnce() -> Option<i32>,
+    front_process_matches: impl FnOnce() -> Option<bool>,
+    focused_window_id: impl FnOnce() -> Option<u32>,
+    activate: impl FnOnce() -> bool,
+) -> bool {
+    // When the caller already observed that another process (or no process) is
+    // frontmost, the target cannot already hold both WindowServer and AX focus.
+    let front_could_match = match known_front {
+        Some(Some(front)) => front == pid,
+        Some(None) => false,
+        None => true,
+    };
+    let already_focused = front_could_match
+        && key_focus_pid() == Some(pid)
+        && ((known_front == Some(Some(pid)) && target_owner_verified)
+            || front_process_matches() == Some(true))
+        && focused_window_id() == Some(wid);
+    if already_focused {
         return false;
     }
-    // Post only the focus record to the target. The defocus record to the
-    // current front process made the user's key window resign key, and
-    // re-activating that process afterwards did not make the window key
-    // again, so the user's typing was dropped until they clicked it.
-    let activated = super::skylight::activate_without_raise(pid, wid);
-    // Match Swift's settle interval so AppKit updates its active/key-window
-    // routing before the mouseMoved + primer + target stream arrives.
-    if activated {
-        sleep(Duration::from_millis(50));
-    }
-    activated
+    activate()
+}
+
+/// Like [`prepare_background_pixel_click`], reusing `known_front` (from a
+/// request-scoped `ActionWindowSnapshot`), `target_owner_verified` (whether
+/// this request already verified `wid` belongs to `pid`), and an optional
+/// `known_focused_window` (only when the desktop observer is connected and
+/// `epoch` has not changed since it was observed). Whenever the target could
+/// be frontmost, `key_focus_pid()` is still queried live so non-activating
+/// panels or split key focus are never missed.
+///
+/// Returns `(activated, target_psn)` so the caller can reuse `target_psn` when
+/// sending the matching defocus record during restore.
+pub(crate) fn prepare_background_pixel_click_with_focus(
+    pid: i32,
+    wid: u32,
+    known_front: Option<Option<i32>>,
+    target_owner_verified: bool,
+    known_focused_window: Option<u32>,
+) -> (bool, Option<super::skylight::WindowPsn>) {
+    let mut target_psn = None;
+    let activated = prepare_background_pixel_click_inner(
+        (pid, wid),
+        known_front,
+        target_owner_verified,
+        super::skylight::key_focus_pid,
+        || super::skylight::front_process_matches(pid, wid),
+        || {
+            known_focused_window
+                .or_else(|| crate::ax::bindings::focused_window_id_of_pid(pid).map(|w| w.own))
+        },
+        || {
+            // Post only the focus record to the target. The defocus record to the
+            // current front process made the user's key window resign key, and
+            // re-activating that process afterwards did not make the window key
+            // again, so the user's typing was dropped until they clicked it.
+            let psn = super::skylight::activate_without_raise_with_psn(pid, wid);
+            let activated = psn.is_some();
+            // Match Swift's settle interval so AppKit updates its active/key-window
+            // routing before the mouseMoved + primer + target stream arrives.
+            if activated {
+                target_psn = psn;
+                sleep(Duration::from_millis(50));
+            }
+            activated
+        },
+    );
+    (activated, target_psn)
 }
 
 /// The window-routing fields of an event posted to a pid.
@@ -684,7 +781,12 @@ impl Gesture {
 /// How a click posted to a pid must be delivered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PidClick {
+    /// Native AppKit/WebKit background click: leading `mouseMoved` plus target
+    /// down/up pairs with standard mouse pacing (no off-screen primer).
     Background,
+    /// Chromium/Electron/CEF/GPUI background click: leading `mouseMoved`,
+    /// off-screen `(-1, -1)` activation primer, and target down/up pairs.
+    BackgroundChromium,
     /// The target reads delivered `NSEvent` coordinates (Java AWT/Swing), and
     /// takes neither Chromium's activation primer nor its 1 ms tap.
     JavaAwt,
@@ -696,6 +798,19 @@ impl PidClick {
     pub fn routed(foreground: bool) -> Self {
         if foreground {
             Self::Foreground
+        } else {
+            Self::Background
+        }
+    }
+
+    /// Select the routed click posture for `pid`, enabling Chromium's
+    /// off-screen primer only for Chromium, Electron, CEF, WebView2, and GPUI
+    /// processes (using the cached per-process toolkit table).
+    pub fn routed_for_pid(pid: i32, foreground: bool) -> Self {
+        if foreground {
+            Self::Foreground
+        } else if super::pointer_toolkit::needs_chromium_primer(pid) {
+            Self::BackgroundChromium
         } else {
             Self::Background
         }
@@ -728,8 +843,11 @@ pub fn click_pid(
         (PointerButton::Left, _, PidClick::JavaAwt) => {
             (background_route(), ClickRecipe::mouse(true, 0), count)
         }
-        (PointerButton::Left, _, PidClick::Background) => {
+        (PointerButton::Left, _, PidClick::BackgroundChromium) => {
             (background_route(), ClickRecipe::CHROMIUM, count)
+        }
+        (PointerButton::Left, _, PidClick::Background) => {
+            (background_route(), ClickRecipe::mouse(false, 3), count)
         }
         (PointerButton::Right, _, PidClick::JavaAwt) => {
             (background_route(), ClickRecipe::mouse(false, 0), 1)
@@ -750,6 +868,7 @@ pub fn click_pid(
         flags: CGEventFlags::CGEventFlagNull,
         id: gesture_id(),
     };
+    let _invalidate_frontmost = InvalidateFrontmostOnDrop;
     for (index, step) in steps.iter().enumerate() {
         if Some(index) == target && !still_target() {
             return Ok(false);
@@ -899,6 +1018,7 @@ pub fn drag_background(
         .iter()
         .rfind(|step| step.kind == PointerKind::Dragged)
         .expect("a drag has at least one step");
+    let _invalidate_frontmost = InvalidateFrontmostOnDrop;
     let mut session: Option<bool> = None;
     for step in plan {
         if session.is_some() && step.kind == PointerKind::Dragged {
@@ -965,6 +1085,7 @@ pub fn drag_foreground(
     crate::security_prompt::refuse_points(prompt, &[from, to])?;
     let step_delay = Duration::from_millis(drag.duration_ms / drag.steps.max(1) as u64);
 
+    let _invalidate_frontmost = InvalidateFrontmostOnDrop;
     with_global_modifier_keys(drag.modifiers, |flags| {
         let dispatch = Dispatch::current();
         play_drag(
@@ -1551,7 +1672,7 @@ mod tests {
             in_window(),
             PointerButton::Left,
             2,
-            PidClick::Background,
+            PidClick::BackgroundChromium,
             &|| {
                 asked.set(asked.get() + 1);
                 false
@@ -1834,6 +1955,25 @@ mod tests {
             capture.posted(),
             [
                 Posted::new("MouseMoved", PostRoute::SkyLight, 0),
+                Posted::new("LeftMouseDown", PostRoute::SkyLight, 0),
+                Posted::new("LeftMouseUp", PostRoute::SkyLight, 0),
+            ]
+        );
+        assert_eq!(capture.locations(), [AT; 3]);
+    }
+
+    #[test]
+    fn chromium_background_left_click_includes_offscreen_primer_through_skylight() {
+        let capture = Capture::start(true);
+        click(
+            in_window(),
+            PointerButton::Left,
+            PidClick::BackgroundChromium,
+        );
+        assert_eq!(
+            capture.posted(),
+            [
+                Posted::new("MouseMoved", PostRoute::SkyLight, 0),
                 // Off-screen primer pair that satisfies Chromium's activation gate.
                 Posted::new("LeftMouseDown", PostRoute::SkyLight, 0),
                 Posted::new("LeftMouseUp", PostRoute::SkyLight, 0),
@@ -1841,6 +1981,7 @@ mod tests {
                 Posted::new("LeftMouseUp", PostRoute::SkyLight, 0),
             ]
         );
+        assert_eq!(capture.locations(), [AT, OFF_SCREEN, OFF_SCREEN, AT, AT]);
     }
 
     #[test]
@@ -1848,6 +1989,17 @@ mod tests {
         let capture = Capture::start(false);
         click(in_window(), PointerButton::Left, PidClick::Background);
         let posted = capture.posted();
+        assert_eq!(posted.len(), 3);
+        assert!(posted.iter().all(|p| p.route == PostRoute::PublicPid));
+
+        drop(capture);
+        let chromium = Capture::start(false);
+        click(
+            in_window(),
+            PointerButton::Left,
+            PidClick::BackgroundChromium,
+        );
+        let posted = chromium.posted();
         assert_eq!(posted.len(), 5);
         assert!(posted.iter().all(|p| p.route == PostRoute::PublicPid));
     }
@@ -2302,5 +2454,121 @@ mod tests {
         assert!(!cursor_at(CGPoint::new(101.0, 200.75), target));
         assert!(!cursor_at(CGPoint::new(100.25, 199.0), target));
         assert!(!cursor_at(CGPoint::new(0.0, 0.0), target));
+    }
+
+    #[test]
+    fn prepare_background_pixel_click_always_probes_live_key_focus_when_front_matches() {
+        // Matching known frontmost + verified owner skips front_process_matches,
+        // but still queries live key_focus_pid.
+        let mut key_probes = 0usize;
+        assert!(!prepare_background_pixel_click_inner(
+            (42, 10),
+            Some(Some(42)),
+            true,
+            || {
+                key_probes += 1;
+                Some(42)
+            },
+            || panic!("must skip front_process_matches when owner is verified"),
+            || Some(10),
+            || panic!("must not activate when already focused"),
+        ));
+        assert_eq!(key_probes, 1);
+
+        // Even when known_front == Some(Some(pid)) and DesktopState is connected
+        // and clean, a disagreeing (or missing) live key_focus_pid must trigger
+        // activate() (e.g. a non-activating panel holds key focus).
+        for (known_front, live_key_focus) in [
+            (Some(Some(42)), Some(777)),
+            (Some(Some(42)), None),
+            (None, Some(777)),
+        ] {
+            let mut key_probes = 0usize;
+            let mut front_probes = 0usize;
+            let mut act_calls = 0usize;
+            assert!(prepare_background_pixel_click_inner(
+                (42, 10),
+                known_front,
+                true,
+                || {
+                    key_probes += 1;
+                    live_key_focus
+                },
+                || {
+                    front_probes += 1;
+                    Some(true)
+                },
+                || Some(10),
+                || {
+                    act_calls += 1;
+                    true
+                },
+            ));
+            assert_eq!(key_probes, 1);
+            assert_eq!(front_probes, 0);
+            assert_eq!(act_calls, 1);
+        }
+
+        // Still activates when another window of pid is AX-focused.
+        let mut key_probes = 0usize;
+        let mut activated = 0usize;
+        assert!(prepare_background_pixel_click_inner(
+            (42, 10),
+            Some(Some(42)),
+            true,
+            || {
+                key_probes += 1;
+                Some(42)
+            },
+            || panic!("must skip front_process_matches when owner is verified"),
+            || Some(11),
+            || {
+                activated += 1;
+                true
+            },
+        ));
+        assert_eq!(key_probes, 1);
+        assert_eq!(activated, 1);
+
+        // Unverified owner or unknown front still probes front_process_matches.
+        for (known_front, verified) in [(Some(Some(42)), false), (None, true)] {
+            let mut key_probes = 0usize;
+            let mut front_probes = 0usize;
+            assert!(!prepare_background_pixel_click_inner(
+                (42, 10),
+                known_front,
+                verified,
+                || {
+                    key_probes += 1;
+                    Some(42)
+                },
+                || {
+                    front_probes += 1;
+                    Some(true)
+                },
+                || Some(10),
+                || panic!("must not activate when all checks match"),
+            ));
+            assert_eq!(key_probes, 1);
+            assert_eq!(front_probes, 1);
+        }
+
+        // Known different (or absent) frontmost pid skips key_focus_pid and activates directly.
+        for other_front in [Some(Some(99)), Some(None)] {
+            let mut other_activates = 0usize;
+            assert!(prepare_background_pixel_click_inner(
+                (42, 10),
+                other_front,
+                true,
+                || panic!("must skip key_focus_pid when another pid is frontmost"),
+                || panic!("must skip front_process_matches when another pid is frontmost"),
+                || panic!("must skip focused_window_id when another pid is frontmost"),
+                || {
+                    other_activates += 1;
+                    true
+                },
+            ));
+            assert_eq!(other_activates, 1);
+        }
     }
 }

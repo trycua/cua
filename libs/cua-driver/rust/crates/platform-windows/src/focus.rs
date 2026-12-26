@@ -4,6 +4,8 @@
 //! Unlike a launch, a pointer gesture has an exact target HWND. A sibling
 //! window or a popup in the same process may legitimately take focus (#8813).
 
+use std::sync::{Mutex, PoisonError};
+
 // A user may select the background target itself while a delayed
 // activation is in flight. Only compare a per-session time stamp. Unknown
 // activity cannot authorize changing focus on a passive reaction.
@@ -16,6 +18,38 @@ pub(crate) fn last_input() -> Option<u32> {
     unsafe { GetLastInputInfo(&mut info) }
         .as_bool()
         .then_some(info.dwTime)
+}
+
+/// The native foreground lock's holds in this process.
+pub(crate) static FOREGROUND_HOLDS: ForegroundHolds = ForegroundHolds(Mutex::new(0));
+
+/// Overlapping background launches share the one native foreground lock.
+pub(crate) struct ForegroundHolds(Mutex<usize>);
+
+impl ForegroundHolds {
+    /// `lock` takes the native lock (`true`), for the first hold, and releases
+    /// it after the last.
+    pub(crate) fn hold(&'static self, lock: fn(bool) -> bool) -> Option<ForegroundHold> {
+        let mut holds = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if *holds == 0 && !lock(true) {
+            return None;
+        }
+        *holds += 1;
+        Some(ForegroundHold(self, lock))
+    }
+}
+
+/// While any is alive, no other process can take the foreground.
+pub(crate) struct ForegroundHold(&'static ForegroundHolds, fn(bool) -> bool);
+
+impl Drop for ForegroundHold {
+    fn drop(&mut self) {
+        let mut holds = self.0 .0.lock().unwrap_or_else(PoisonError::into_inner);
+        *holds -= 1;
+        if *holds == 0 {
+            (self.1)(false);
+        }
+    }
 }
 
 pub(crate) fn begin(
@@ -112,4 +146,27 @@ pub(crate) fn pointer(
         Ok(())
     })?;
     Ok(worker)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_launches_share_one_foreground_lock() {
+        use std::sync::atomic::{AtomicI32, Ordering};
+        static LOCKED: AtomicI32 = AtomicI32::new(0);
+        let holds: &'static ForegroundHolds = Box::leak(Box::new(ForegroundHolds(Mutex::new(0))));
+        let lock = |take: bool| {
+            LOCKED.fetch_add(if take { 1 } else { -1 }, Ordering::SeqCst);
+            true
+        };
+        assert!(holds.hold(|_| false).is_none(), "refused");
+        let first = holds.hold(lock).unwrap();
+        let second = holds.hold(lock).unwrap();
+        drop(first);
+        assert_eq!(LOCKED.load(Ordering::SeqCst), 1);
+        drop(second);
+        assert_eq!(LOCKED.load(Ordering::SeqCst), 0);
+    }
 }

@@ -1,18 +1,18 @@
 \* SPDX-License-Identifier: MIT
 \* Copyright (c) 2026 Cua AI, Inc.
 ---- MODULE token ----
-\* The life of an element token in cua-driver-core/src/snapshot_store.rs and element_token.rs.
+\* The life of an element token in cua-driver-core/src/observations.rs and element_token.rs.
 \* One pid, two windows, one session, a bounded number of reads.
-\*   publish_snapshot (snapshot_store.rs:557-635) mints a snapshot id and retires the
-\*     window's previous snapshot, plus the oldest one once the pid's lane holds
-\*     LRU_CAP_PER_PID (element_token.rs:7, snapshot_store.rs:596-598);
-\*   remember_retired (:392-399) keeps the last RETIRED_MEMORY (:352) retired ids;
-\*   resolve (:878) acts only on a current snapshot, else stale_token_refusal names
-\*     the lane; a bare row resolves through row_snapshot (:222-250) only when this
+\*   Observations::record_read mints a snapshot id and State::publish retires the
+\*     window's previous snapshot, or the oldest one once the session holds
+\*     LRU_CAP_PER_PID (element_token.rs:7) of the pid: the lane;
+\*   State::remember_retired keeps the last RETIRED_READS retired ids;
+\*   Observations::resolve acts only on a current snapshot, else refusal::stale_token
+\*     names the lane; a bare row resolves through row_snapshot only when this
 \*     session read that window once and the read is still current;
-\*   a token-only call goes through fill_pid_from_token (element_token.rs:170) and
-\*     token_owner (snapshot_store.rs:859), which name the pid only while the id is
-\*     current or remembered (pid_of :421-429).
+\*   a token-only call goes through fill_pid_from_token (element_token.rs) and
+\*     Observations::token_owner, which name the pid only while the id is current
+\*     or remembered.
 \*
 \* Check with EveryState:
 \*   everystate -config token.cfg token.tla
@@ -74,7 +74,7 @@ ActHeld ==
   /\ UNCHANGED <<lane, win, held, rowFrom, rowWin, zoomed, reads, nextId, wreads, retired>>
 
 \* a remembered token, with or without a pid. Token-only: fill_pid_from_token
-\* (element_token.rs:170) -> token_owner (snapshot_store.rs:859): named iff the id is
+\* (element_token.rs) -> token_owner (observations.rs): named iff the id is
 \* still in the lane or in the retired memory.
 ActForgotten ==
   /\ \E id \in Minted :

@@ -489,11 +489,11 @@ impl ServiceProvider for DesktopServiceProvider {
     }
 
     fn tool_provider(&self) -> Option<Arc<dyn cua_driver_core::server::ToolProvider>> {
-        // Share the provider bundle's registry so the Driver service, /mcp
+        // Share the provider bundle's driver so the Driver service, /mcp
         // and the desktop services drive one cua-driver (one cursor overlay).
-        self.state.backend.tool_registry().map(|registry| {
+        self.state.backend.driver().map(|driver| {
             Arc::new(InputTools {
-                inner: registry as Arc<dyn cua_driver_core::server::ToolProvider>,
+                inner: driver as Arc<dyn cua_driver_core::server::ToolProvider>,
                 activity: self.state.activity.clone(),
             }) as Arc<dyn cua_driver_core::server::ToolProvider>
         })

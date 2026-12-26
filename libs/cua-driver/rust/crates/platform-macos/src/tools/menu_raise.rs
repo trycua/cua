@@ -123,11 +123,15 @@ fn defer_menu_button_with_windows(
     element_index: Option<usize>,
     element: AXUIElementRef,
     mut windows: Option<&mut crate::windows::OnScreenWindows>,
+    waited: Option<&mut bool>,
 ) -> Option<ToolResult> {
     if super::set_value::popup_menu_is_open(element)
         || !menu_would_raise(pid, window_id, windows.as_deref_mut())
     {
         return None;
+    }
+    if let Some(flag) = waited {
+        *flag = true;
     }
     // Waiting for user idle can span seconds; drop any cached pre-action
     // snapshot so downstream checks observe fresh window state afterwards.
@@ -161,16 +165,19 @@ pub(super) fn describe(element_index: Option<usize>, role: &str, label: &str) ->
 /// that would open a menu raising `window_id` over another app's window: the
 /// menu of a popup button, or the context menu of an element that advertises
 /// `AXShowMenu`. `context` is true for a right-click or show-menu.
-pub(super) fn background_menu_refusal_with_windows(
+/// Like [`background_menu_refusal_for_role_with_windows`], setting `*waited` to
+/// `true` if a menu-button check blocked waiting for user idle.
+pub(super) fn background_menu_refusal_with_windows_tracked(
     pid: i32,
     window_id: u32,
     element_index: Option<usize>,
     element: AXUIElementRef,
     context: bool,
     windows: Option<&mut crate::windows::OnScreenWindows>,
+    waited: &mut bool,
 ) -> Option<ToolResult> {
     let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
-    background_menu_refusal_for_role_with_windows(
+    background_menu_refusal_inner(
         pid,
         window_id,
         element_index,
@@ -178,9 +185,11 @@ pub(super) fn background_menu_refusal_with_windows(
         &role,
         context,
         windows,
+        Some(waited),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn background_menu_refusal_for_role_with_windows(
     pid: i32,
     window_id: u32,
@@ -188,10 +197,41 @@ pub(super) fn background_menu_refusal_for_role_with_windows(
     element: AXUIElementRef,
     role: &str,
     context: bool,
+    windows: Option<&mut crate::windows::OnScreenWindows>,
+    waited: Option<&mut bool>,
+) -> Option<ToolResult> {
+    background_menu_refusal_inner(
+        pid,
+        window_id,
+        element_index,
+        element,
+        role,
+        context,
+        windows,
+        waited,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn background_menu_refusal_inner(
+    pid: i32,
+    window_id: u32,
+    element_index: Option<usize>,
+    element: AXUIElementRef,
+    role: &str,
+    context: bool,
     mut windows: Option<&mut crate::windows::OnScreenWindows>,
+    waited: Option<&mut bool>,
 ) -> Option<ToolResult> {
     if role == "AXMenuButton" {
-        return defer_menu_button_with_windows(pid, window_id, element_index, element, windows);
+        return defer_menu_button_with_windows(
+            pid,
+            window_id,
+            element_index,
+            element,
+            windows,
+            waited,
+        );
     }
     if role == "AXPopUpButton" {
         if let Some(refusal) = super::set_value::background_popup_open_refusal_with_windows(

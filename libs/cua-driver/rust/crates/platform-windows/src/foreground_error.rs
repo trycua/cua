@@ -3,9 +3,8 @@
 
 //! How a foreground input call failed, as a caller must act on it: input that
 //! was never sent can be sent again, and input that was sent must not be
-//! (#10297).
+//! (#10297). Also when a turn of input may give the front back at all.
 
-use cua_driver_core::desktop_state::typing_turn::ForegroundNotRestored;
 use cua_driver_core::protocol::ToolResult;
 
 #[derive(Debug, thiserror::Error)]
@@ -76,11 +75,76 @@ pub(crate) fn foreground_input_error(error: anyhow::Error, window_id: u64) -> To
     }
 }
 
+// ── When a turn of input gives the front back ────────────────────────────────
+//
+// Input the target thread has not read yet is read by whichever window is
+// foreground at that moment (#4477), so restoring the previous window early
+// hands it the unread tail. A late keystroke in the user's window cannot be
+// undone; a target left in front costs one click. The rule is modelled in
+// `.cursor/skills/formally-verify-cua-driver/models/windows_typing.tla`.
+
+/// How a foreground input turn ended, by what is known about inserted input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TypingTurn {
+    /// Nothing was inserted.
+    NotSent,
+    /// The target thread read every inserted event.
+    Drained,
+    /// Inserted without a queue attachment, so the read cannot be observed;
+    /// a short fixed settle stands in for the drain.
+    Settled,
+    /// Inserted events may still be unread: a stalled unit, a short
+    /// `SendInput`, or a final drain that timed out.
+    Undrained,
+    /// Another window took the foreground between text units.
+    Lost,
+}
+
+/// Whether to give the previous foreground back. Never while inserted input
+/// may be unread, and never from a window that took the foreground itself.
+pub(crate) fn restores_previous(turn: TypingTurn) -> bool {
+    match turn {
+        TypingTurn::NotSent | TypingTurn::Drained | TypingTurn::Settled => true,
+        TypingTurn::Undrained | TypingTurn::Lost => false,
+    }
+}
+
+/// A failed turn that did not give the previous foreground back. Callers
+/// report `foreground_restored: false`.
+#[derive(Debug, thiserror::Error)]
+#[error("{error} Focus was not restored: {}", reason(*.turn))]
+pub(crate) struct ForegroundNotRestored {
+    pub(crate) error: anyhow::Error,
+    pub(crate) turn: TypingTurn,
+}
+
+fn reason(turn: TypingTurn) -> &'static str {
+    if turn == TypingTurn::Lost {
+        "another window took the foreground during the call, and the driver does not take \
+         it back."
+    } else {
+        "the target window stays in front so input it has not read yet cannot reach the \
+         previously foreground window. Bring that window back once the target settles."
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::desktop_state::typing_turn::TypingTurn;
     use serde_json::json;
+
+    #[test]
+    fn the_front_goes_back_only_when_no_unread_input_can_follow_it() {
+        for (turn, restores) in [
+            (TypingTurn::NotSent, true),
+            (TypingTurn::Drained, true),
+            (TypingTurn::Settled, true),
+            (TypingTurn::Undrained, false),
+            (TypingTurn::Lost, false),
+        ] {
+            assert_eq!(restores_previous(turn), restores, "{turn:?}");
+        }
+    }
 
     #[test]
     fn a_failure_says_in_its_code_whether_input_was_sent() {

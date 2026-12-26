@@ -3,7 +3,8 @@
 
 use cua_driver_core::{os_backend::ActivateWindow, protocol::ToolResult};
 
-use super::impl_::{foreground_hyprland_action, foreground_hyprland_refusal};
+use super::seat_input;
+use crate::wayland::agent_seat::{self, Action, DeliveryRoute::Foreground};
 
 impl super::backend::Native {
     pub(super) async fn bring_to_front(&self, target: ActivateWindow) -> ToolResult {
@@ -13,15 +14,16 @@ impl super::backend::Native {
             call,
         } = target;
         if crate::wayland::is_wayland() {
-            if crate::wayland::hyprland::is_session() {
+            if agent_seat::serves_session() {
                 let Some(window_id) = window_id else {
-                    return foreground_hyprland_refusal("an exact window_id is required");
+                    return seat_input::refusal(Foreground, "an exact window_id is required");
                 };
-                return foreground_hyprland_action(
+                return seat_input::send_action(
                     &call,
                     pid,
                     window_id,
-                    crate::wayland::hyprland_input::Action::Activate,
+                    Foreground,
+                    Action::Activate,
                 )
                 .await;
             }

@@ -29,8 +29,8 @@ use serde_json::{json, Value};
 
 use crate::capture_runtime::CaptureService;
 use crate::element_token::SESSION_SCOPED_SNAPSHOTS;
+use crate::observations::NATIVE_WINDOW_PIXELS_ARG;
 use crate::protocol::ToolResult;
-use crate::snapshot_store::NATIVE_WINDOW_PIXELS_ARG;
 
 /// The optional per-call action argument naming the pixel dimensions of the
 /// rescaled screenshot that supplied the action's coordinates.
@@ -303,8 +303,8 @@ fn record_window_state(
         return;
     }
     // Keep the prior screenshot frame across reads that omitted a screenshot
-    // (explicit `include_screenshot: false` or fast-path `since` re-reads) only
-    // while the window size did not change (if the backend's SnapshotStore
+    // (explicit `include_screenshot: false` or a cheap `since` re-read) only
+    // while the window size did not change (if the backend's Observations
     // dropped it, the backend itself refuses with screenshot_context_missing).
     if let Some(now) = window_size {
         if let Some(previous) = entry.windows.get(&(pid, window_id)) {

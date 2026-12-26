@@ -9,7 +9,9 @@
 //! session-requiring call omits a public label; explicit labels remain an
 //! optional coordination mechanism inside the same trusted namespace.
 
+use crate::authority::CallRefusal;
 use crate::protocol::ToolResult;
+use crate::session::{DispatchRefusal, SessionClaim};
 use crate::tool::{ToolDef, ToolRegistry};
 use crate::tool_args::parse_typed_input;
 use cua_driver_contract::{
@@ -156,24 +158,20 @@ fn start_session(args: Value) -> ToolResult {
     };
     let public_label = public_label_of(&args);
     let owner = owner_transport_of(&args, &id);
-    let (transport, client_kind) = crate::session::infer_transport_metadata(&owner);
     // Tombstone removal and owner binding are one atomic lifecycle
     // transition. A guessed public label cannot be claimed in the gap
     // between revival and activation.
-    let revived = match crate::session::activate_or_revive_session_for_owner(
+    let revived = match crate::session::start_session(&SessionClaim::new(
         &id,
         public_label.as_deref(),
         &owner,
-        public_label.is_none(),
-        transport,
-        client_kind,
         lifecycle_idle_ttl_of(&args),
-    ) {
+    )) {
         Ok(revived) => revived,
-        Err(crate::session::DispatchRefusal::OwnedByOtherTransport(holder)) => {
-            return crate::tool::session_owned_by_other_transport_refusal(
+        Err(refusal @ (DispatchRefusal::OwnedByOtherTransport(_) | DispatchRefusal::Suspended)) => {
+            return crate::tool::call_refusal(
+                CallRefusal::Session(refusal),
                 public_label.as_deref(),
-                holder,
             );
         }
         Err(_) => {
@@ -181,10 +179,6 @@ fn start_session(args: Value) -> ToolResult {
                 .with_structured(json!({ "code": "session_unavailable" }));
         }
     };
-    // Clear platform overlay tombstones only after successful revival.
-    if revived {
-        crate::session::fire_session_revive_for_owner(&id, &owner);
-    }
     let structured = serde_json::to_value(cua_driver_contract::StartSessionOutput {
         state: cua_driver_contract::SessionStateOutput {
             session: response_session_label(&args, &id),

@@ -117,6 +117,33 @@ async fn call(driver: &Driver, name: &str, args: Value) -> Result<ToolResult> {
     result
 }
 
+/// Trusted internal `browser_cdp` read for packed `browser`'s pinned read-only
+/// `view.js` snapshot. All caller-supplied steps must use [`call`].
+async fn call_browser_view(driver: &Driver, mut args: Value) -> Result<ToolResult> {
+    driver.target.verify()?;
+    use cua_driver_core::desktop_state::DesktopMode;
+    let mode = if driver.foreground {
+        DesktopMode::Foreground
+    } else {
+        DesktopMode::Background
+    };
+    let result = mode
+        .scope(async {
+            let transport = driver
+                .transport
+                .as_deref()
+                .context("internal browser view requires a desktop transport session")?;
+            scope_label(&mut args, &driver.scope, transport);
+            crate::proxy::stamp_direct_session_identity(&mut args, transport);
+            Box::pin(driver.sdk.call_browser_view_from_trusted_adapter(args))
+                .await
+                .map_err(anyhow::Error::from)
+        })
+        .await;
+    driver.target.verify()?;
+    result
+}
+
 fn structured(reply: &ToolResult) -> Result<Value> {
     Ok(serde_json::from_str(
         reply
@@ -349,7 +376,9 @@ fn dispatched(direct: bool, data: &Value) -> bool {
 // SDK recovery advice can refer to arguments the live actor cannot send.
 // Translate only typed failures, never provider text or app content.
 fn failure_hint(code: Option<&str>, step: &Value) -> Option<&'static str> {
-    if code == Some("background_unavailable") || step["code"] == "background_unavailable" {
+    if step["reason"] == "earlier_call_failed" {
+        Some("An earlier call may have taken effect. Check the target in the new view before another action.")
+    } else if code == Some("background_unavailable") || step["code"] == "background_unavailable" {
         if step["tool"] == "click" {
             Some("background_unavailable. Use set directly on a field or combo box. Only the host can grant foreground input.")
         } else {
@@ -928,7 +957,8 @@ impl Live {
         };
         // Subscribe before the authoritative window read. A modal can
         // open without repainting its parent.
-        let mut events = cua_driver_core::desktop_state::desktop().subscribe();
+        let desktop = cua_driver_core::desktop_state::desktop();
+        let mut seen = desktop.snapshot();
         loop {
             let now = self.windows(log).await?;
             if !stable(&self.windows, &now, camera.window)
@@ -938,7 +968,7 @@ impl Live {
                 return Ok(now);
             }
             let ready = tokio::select! {
-                _ = events.structure_changed(Duration::from_millis(120)) => false,
+                _ = desktop.structure_changed(&mut seen, Duration::from_millis(120)) => false,
                 _ = tokio::time::sleep_until(end) => true,
                 _ = async {
                     match until {
@@ -1732,6 +1762,15 @@ mod tests {
                 .chars()
                 .count(),
             1100
+        );
+    }
+
+    #[test]
+    fn an_earlier_failed_call_is_not_reported_as_missing_foreground_input() {
+        let step = json!({"code":"background_unavailable","reason":"earlier_call_failed"});
+        assert_eq!(
+            failure_hint(Some("background_unavailable"), &step),
+            Some("An earlier call may have taken effect. Check the target in the new view before another action.")
         );
     }
 

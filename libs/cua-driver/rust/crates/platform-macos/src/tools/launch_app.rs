@@ -277,10 +277,9 @@ async fn protect_launch(
     pid: i32,
     prior: i32,
     watch: cua_driver_core::desktop_state::UndoWatch,
-    wildcard: Option<cua_driver_core::desktop_state::SuppressionLease>,
+    wildcard: Option<crate::focus::undo::SuppressionLease>,
     slow: bool,
 ) -> bool {
-    use cua_driver_core::desktop_state::Decision;
     use std::time::Duration;
     // Overlap the leases so no notification slips between them.
     let lease = crate::key_focus_guard::KEY_FOCUS.suppress(
@@ -296,15 +295,15 @@ async fn protect_launch(
     drop(lease);
     for _ in 0..5 {
         if !watch.is_armed()
-            || crate::apps::frontmost_pid() != Some(pid)
-            || watch.decide(crate::hid_activity::user_switched_recently) == Decision::Leave
+            || crate::apps::frontmost_pid_fresh() != Some(pid)
+            || !watch.may_undo(crate::hid_activity::user_switched_recently)
         {
             break;
         }
         crate::apps::reactivate_app(prior);
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    let suppressed = crate::apps::frontmost_pid() != Some(pid);
+    let suppressed = crate::apps::frontmost_pid_fresh() != Some(pid);
     if slow && watch.is_armed() {
         tokio::spawn(async move {
             let _lease = crate::key_focus_guard::KEY_FOCUS.suppress(
@@ -320,7 +319,7 @@ async fn protect_launch(
                     period,
                     period,
                     Duration::from_secs(8),
-                    || crate::apps::frontmost_pid() == Some(pid),
+                    || crate::apps::frontmost_pid_fresh() == Some(pid),
                     crate::hid_activity::user_switched_recently,
                     || {
                         crate::apps::reactivate_app(prior);

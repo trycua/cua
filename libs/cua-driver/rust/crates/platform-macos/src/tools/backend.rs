@@ -15,8 +15,8 @@ use cua_driver_core::{
 use std::sync::Arc;
 
 #[derive(Clone)]
-pub(super) struct Native {
-    pub(super) state: Arc<ToolState>,
+pub(crate) struct Native {
+    pub(crate) state: Arc<ToolState>,
 }
 
 #[cfg(test)]
@@ -39,7 +39,7 @@ impl OsBackend for Native {
     const PLATFORM: Platform = Platform::Macos;
 
     type Snapshot = crate::ax::snapshot::AxSnapshot;
-    fn snapshots(&self) -> &cua_driver_core::snapshot_store::SnapshotStore<Self::Snapshot> {
+    fn snapshots(&self) -> &cua_driver_core::observations::Observations<Self::Snapshot> {
         &self.state.snapshots
     }
     fn admit_pid(

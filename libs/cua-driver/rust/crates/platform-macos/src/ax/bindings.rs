@@ -268,11 +268,27 @@ struct CFRangeValue {
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
 pub unsafe fn is_attribute_settable(element: AXUIElementRef, attr_name: &str) -> bool {
+    is_attribute_settable_checked(element, attr_name).unwrap_or(false)
+}
+
+/// [`is_attribute_settable`], preserving the `AXError` on failure so callers
+/// can detect a timed-out or unresponsive application.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn is_attribute_settable_checked(
+    element: AXUIElementRef,
+    attr_name: &str,
+) -> Result<bool, AXError> {
     let attr = CFStr::new(attr_name);
     let mut settable = 0_u8;
-    AXUIElementIsAttributeSettable(element, attr.as_concrete_TypeRef(), &mut settable)
-        == kAXErrorSuccess
-        && settable != 0
+    let err = AXUIElementIsAttributeSettable(element, attr.as_concrete_TypeRef(), &mut settable);
+    if err == kAXErrorSuccess {
+        Ok(settable != 0)
+    } else {
+        Err(err)
+    }
 }
 
 /// The value of an attribute, or `None` when the read succeeds with no value.
@@ -823,6 +839,17 @@ pub unsafe fn ancestry(element: AXUIElementRef, max: usize) -> impl Iterator<Ite
     .fuse()
 }
 
+/// Whether `hit` is `target` or a descendant within a few ancestors.
+///
+/// # Safety
+///
+/// Both must be valid `AXUIElementRef`s.
+pub(crate) unsafe fn is_self_or_ancestor(hit: AXUIElementRef, target: AXUIElementRef) -> bool {
+    const MAX_ANCESTORS: usize = 5;
+    Ax::retain(target)
+        .is_some_and(|target| ancestry(hit, MAX_ANCESTORS + 1).any(|element| element == target))
+}
+
 /// Whether `element` answers a read of `attr_name` with no value or as
 /// unsupported. A failed read is not an absence.
 ///
@@ -984,8 +1011,8 @@ pub(crate) unsafe fn set_bool_attr(
 pub enum AccessibilityOptIn {
     ManualAccessibility,
     EnhancedUserInterface,
-    /// `AXManualAccessibility` is unsupported and the app is neither Chromium
-    /// nor Electron: nothing was written, and nothing needs enabling.
+    /// The app is neither Chromium nor Electron: nothing was written, and
+    /// nothing needs enabling.
     NotNeeded,
     /// The app rejected the `AXEnhancedUserInterface` write, yet reads it back as set.
     Deferred,
@@ -997,13 +1024,14 @@ pub enum AccessibilityOptIn {
 /// Signal to a Chromium/Electron application root that a real assistive client
 /// is present so it materializes its full web-content accessibility tree.
 ///
+/// Checks `is_chromium_family` before issuing any AX IPC so native AppKit,
+/// Catalyst, and WebKit applications never pay an opt-in round trip (or a full
+/// messaging timeout when busy) and never receive `AXEnhancedUserInterface`.
+///
 /// `AXManualAccessibility` is the modern opt-in with no screen-reader side
 /// effects; `AXEnhancedUserInterface` is the legacy fallback some Electron
 /// builds expose instead (the modern attribute returns
-/// `kAXErrorAttributeUnsupported` on those builds). Native AppKit and Catalyst
-/// apps also accept the legacy attribute and switch into screen-reader mode
-/// for the rest of their life, so it is written only when
-/// `is_chromium_family` says the app is Chromium or Electron.
+/// `kAXErrorAttributeUnsupported` on those builds).
 ///
 /// # Safety
 ///
@@ -1019,11 +1047,99 @@ pub unsafe fn enable_chromium_accessibility(
     )
 }
 
+/// [`enable_chromium_accessibility`] with every AX IPC clamped to `deadline`.
+/// Returns any [`super::responsiveness::AxIpcStop`] caused by deadline expiry
+/// or a waited-out timeout so callers can short-circuit instead of cascading
+/// into subsequent AX calls.
+///
+/// # Safety
+///
+/// `app_element` must be a valid, live application `AXUIElementRef`.
+pub(crate) unsafe fn enable_chromium_accessibility_within(
+    app_element: AXUIElementRef,
+    deadline: Option<std::time::Instant>,
+    is_chromium_family: impl FnOnce() -> bool,
+) -> (AccessibilityOptIn, Option<super::responsiveness::AxIpcStop>) {
+    use super::responsiveness::{
+        apply_messaging_timeout, classify_ipc_error, AxIpcStop, RawTimeoutReset,
+        AX_MESSAGING_TIMEOUT_SECONDS,
+    };
+    let stop = std::cell::Cell::new(None);
+    let opt_in = choose_accessibility_opt_in(
+        |attr| {
+            let Some(applied) =
+                apply_messaging_timeout(app_element, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+            else {
+                if stop.get().is_none() {
+                    stop.set(Some(AxIpcStop::Timeout));
+                }
+                return kAXErrorCannotComplete;
+            };
+            let _reset = deadline.map(|_| RawTimeoutReset::new(app_element));
+            let started = std::time::Instant::now();
+            let err = set_bool_attr_true(app_element, attr);
+            if err != kAXErrorSuccess {
+                if let Some(ipc_stop) = classify_ipc_error(
+                    err,
+                    started.elapsed(),
+                    applied,
+                    deadline,
+                    std::time::Instant::now(),
+                ) {
+                    stop.set(Some(ipc_stop));
+                }
+            }
+            err
+        },
+        is_chromium_family,
+        |attr| {
+            if stop.get().is_some() {
+                return false;
+            }
+            let Some(applied) =
+                apply_messaging_timeout(app_element, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+            else {
+                if stop.get().is_none() {
+                    stop.set(Some(AxIpcStop::Timeout));
+                }
+                return false;
+            };
+            let _reset = deadline.map(|_| RawTimeoutReset::new(app_element));
+            let started = std::time::Instant::now();
+            match read_attr(app_element, attr) {
+                Ok(value) => value.as_ref().and_then(bool_of) == Some(true),
+                Err(err) => {
+                    if let Some(ipc_stop) = classify_ipc_error(
+                        err,
+                        started.elapsed(),
+                        applied,
+                        deadline,
+                        std::time::Instant::now(),
+                    ) {
+                        stop.set(Some(ipc_stop));
+                    }
+                    false
+                }
+            }
+        },
+    );
+    let stop = stop.get();
+    let opt_in = if stop.is_some() && opt_in == AccessibilityOptIn::Refused {
+        AccessibilityOptIn::NotAccepted
+    } else {
+        opt_in
+    };
+    (opt_in, stop)
+}
+
 fn choose_accessibility_opt_in(
     mut set_true: impl FnMut(&str) -> AXError,
     is_chromium_family: impl FnOnce() -> bool,
     reads_true: impl FnOnce(&str) -> bool,
 ) -> AccessibilityOptIn {
+    if !is_chromium_family() {
+        return AccessibilityOptIn::NotNeeded;
+    }
     let manual = set_true("AXManualAccessibility");
     if manual == kAXErrorSuccess {
         return AccessibilityOptIn::ManualAccessibility;
@@ -1033,9 +1149,6 @@ fn choose_accessibility_opt_in(
         // "this app has no such attribute" — don't bother with the legacy
         // fallback, and don't claim enablement happened.
         return AccessibilityOptIn::NotAccepted;
-    }
-    if !is_chromium_family() {
-        return AccessibilityOptIn::NotNeeded;
     }
     if set_true("AXEnhancedUserInterface") == kAXErrorSuccess {
         AccessibilityOptIn::EnhancedUserInterface
@@ -1053,12 +1166,24 @@ fn choose_accessibility_opt_in(
 ///
 /// `element` must be a valid, live window `AXUIElementRef`.
 pub unsafe fn ax_get_window_id(element: AXUIElementRef) -> Option<u32> {
+    ax_get_window_id_checked(element).ok().flatten()
+}
+
+/// [`ax_get_window_id`], preserving the `AXError` on failure so callers can
+/// distinguish a missing window id from a timed-out or unresponsive app.
+///
+/// # Safety
+///
+/// `element` must be a valid, live window `AXUIElementRef`.
+pub(crate) unsafe fn ax_get_window_id_checked(
+    element: AXUIElementRef,
+) -> Result<Option<u32>, AXError> {
     let mut wid: u32 = 0;
     let err = _AXUIElementGetWindow(element, &mut wid);
-    if err == kAXErrorSuccess && wid != 0 {
-        Some(wid)
+    if err == kAXErrorSuccess {
+        Ok((wid != 0).then_some(wid))
     } else {
-        None
+        Err(err)
     }
 }
 
@@ -1139,13 +1264,8 @@ unsafe fn cap_messaging_timeout(
     deadline: std::time::Instant,
     ceiling: Option<f32>,
 ) -> bool {
-    let left = deadline.saturating_duration_since(std::time::Instant::now());
-    if left.is_zero() {
-        return false;
-    }
-    let seconds = left.as_secs_f32();
-    AXUIElementSetMessagingTimeout(element, ceiling.map_or(seconds, |c| seconds.min(c)));
-    true
+    let max_seconds = ceiling.unwrap_or(super::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS);
+    super::responsiveness::clamp_messaging_timeout(element, deadline, max_seconds).is_some()
 }
 
 /// Whether `element` is an `AXWindow` whose CGWindowID is `window_id`, with
@@ -1253,6 +1373,186 @@ pub unsafe fn window_of_app(app: AXUIElementRef, pid: i32, window_id: u32) -> Op
         .find(|window| ax_get_window_id(**window) == Some(window_id))
 }
 
+/// Result of [`copy_ax_windows_including_within`], preserving each already-
+/// queried `_AXUIElementGetWindow` result so callers (`scope_top_level`) do not
+/// issue a second IPC for the same window element.
+pub(crate) struct AxWindowsRead {
+    /// `(window, known_window_id)` where `Some(id)` records an already-queried
+    /// `_AXUIElementGetWindow` result and `None` means it has not been queried yet.
+    pub(crate) windows: Vec<(Ax, Option<Option<u32>>)>,
+    pub(crate) error: Option<AXError>,
+    pub(crate) stop: Option<super::responsiveness::AxIpcStop>,
+}
+
+fn should_short_circuit_unlisted_probe(
+    error: AXError,
+    waited: std::time::Duration,
+    applied_timeout_s: f32,
+    deadline: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> (bool, Option<super::responsiveness::AxIpcStop>) {
+    if error == kAXErrorAPIDisabled {
+        return (true, None);
+    }
+    let stop =
+        super::responsiveness::classify_ipc_error(error, waited, applied_timeout_s, deadline, now);
+    (stop.is_some(), stop)
+}
+
+#[allow(clippy::type_complexity)]
+fn collect_ax_windows_including<W>(
+    requested: u32,
+    initial: Result<(Vec<W>, Option<AXError>), (AXError, Option<super::responsiveness::AxIpcStop>)>,
+    mut window_id_of: impl FnMut(&W) -> Result<Option<u32>, super::responsiveness::AxIpcStop>,
+    find_unlisted: impl FnOnce() -> Option<W>,
+) -> (
+    Vec<(W, Option<Option<u32>>)>,
+    Option<AXError>,
+    Option<super::responsiveness::AxIpcStop>,
+) {
+    let (raw_windows, error) = match initial {
+        Ok(ok) => ok,
+        Err((error, stop)) => return (Vec::new(), Some(error), stop),
+    };
+    let mut listed = false;
+    let mut stop = None;
+    let mut windows = Vec::with_capacity(raw_windows.len());
+    for window in raw_windows {
+        if !listed && stop.is_none() {
+            match window_id_of(&window) {
+                Ok(id) => {
+                    if id == Some(requested) {
+                        listed = true;
+                    }
+                    windows.push((window, Some(id)));
+                    continue;
+                }
+                Err(ipc_stop) => {
+                    stop = Some(ipc_stop);
+                }
+            }
+        }
+        windows.push((window, None));
+    }
+    if stop.is_some() || listed {
+        return (windows, error, stop);
+    }
+    if let Some(found) = find_unlisted() {
+        windows.push((found, Some(Some(requested))));
+    }
+    (windows, error, None)
+}
+
+/// [`copy_ax_windows_including_or_error`] bounded by `deadline`. Short-circuits
+/// without probing unlisted windows when `AXWindows` returns `kAXErrorAPIDisabled`
+/// or waits out its messaging timeout (or `deadline` expires).
+///
+/// # Safety
+///
+/// `app` must be the valid application element of `pid`.
+pub(crate) unsafe fn copy_ax_windows_including_within(
+    app: AXUIElementRef,
+    pid: i32,
+    window_id: u32,
+    deadline: Option<std::time::Instant>,
+) -> AxWindowsRead {
+    use super::responsiveness::{
+        apply_messaging_timeout, classify_ipc_error, AxIpcStop, ElementTimeoutReset,
+        RawTimeoutReset, AX_MESSAGING_TIMEOUT_SECONDS,
+    };
+    let Some(applied) = apply_messaging_timeout(app, deadline, AX_MESSAGING_TIMEOUT_SECONDS) else {
+        return AxWindowsRead {
+            windows: Vec::new(),
+            error: None,
+            stop: Some(AxIpcStop::Timeout),
+        };
+    };
+    let _app_reset = deadline.map(|_| RawTimeoutReset::new(app));
+    let started = std::time::Instant::now();
+    let initial = match copy_ax_windows_or_error(app) {
+        Ok(windows) => {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return AxWindowsRead {
+                    windows: windows.into_iter().map(|w| (w, None)).collect(),
+                    error: None,
+                    stop: Some(AxIpcStop::Timeout),
+                };
+            }
+            Ok((windows, None))
+        }
+        Err(error) => {
+            let now = std::time::Instant::now();
+            let (short_circuit, stop) = should_short_circuit_unlisted_probe(
+                error,
+                started.elapsed(),
+                applied,
+                deadline,
+                now,
+            );
+            if short_circuit {
+                Err((error, stop))
+            } else {
+                Ok((Vec::new(), Some(error)))
+            }
+        }
+    };
+    let (windows, error, mut stop) = collect_ax_windows_including(
+        window_id,
+        initial,
+        |window| {
+            let Some(applied) =
+                apply_messaging_timeout(**window, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+            else {
+                return Err(AxIpcStop::Timeout);
+            };
+            let _reset = deadline.map(|_| ElementTimeoutReset::new(window));
+            let started = std::time::Instant::now();
+            match ax_get_window_id_checked(**window) {
+                Ok(id) => Ok(id),
+                Err(error) => {
+                    if let Some(ipc_stop) = classify_ipc_error(
+                        error,
+                        started.elapsed(),
+                        applied,
+                        deadline,
+                        std::time::Instant::now(),
+                    ) {
+                        Err(ipc_stop)
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+        },
+        || {
+            let now = std::time::Instant::now();
+            let probe_cap = now + REMOTE_TOKEN_PROBE_DEADLINE;
+            let probe_deadline = deadline.map_or(probe_cap, |d| d.min(probe_cap));
+            if now >= probe_deadline {
+                return None;
+            }
+            find_unlisted_window(
+                false,
+                || copy_app_window_by_attribute(pid, window_id, probe_deadline),
+                || {
+                    should_probe_off_space_window(false, || {
+                        crate::windows::window_space_view_by_id(window_id)
+                    })
+                },
+                || copy_ax_window_by_remote_token(pid, window_id, probe_deadline),
+            )
+        },
+    );
+    if stop.is_none() && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        stop = Some(AxIpcStop::Timeout);
+    }
+    AxWindowsRead {
+        windows,
+        error,
+        stop,
+    }
+}
+
 /// `AXWindows` of `pid`'s application element, plus the requested window when
 /// `AXWindows` does not list it (see [`window_of_app`]).
 ///
@@ -1264,28 +1564,11 @@ pub unsafe fn copy_ax_windows_including_or_error(
     pid: i32,
     window_id: u32,
 ) -> (Vec<Ax>, Option<AXError>) {
-    let (mut windows, error) = match copy_ax_windows_or_error(app) {
-        Ok(windows) => (windows, None),
-        // Accessibility is off for this process: every other AX read fails
-        // the same way, so don't spend the deadline proving it again.
-        Err(error) if error == kAXErrorAPIDisabled => return (Vec::new(), Some(error)),
-        Err(error) => (Vec::new(), Some(error)),
-    };
-    let listed = windows
-        .iter()
-        .any(|window| ax_get_window_id(**window) == Some(window_id));
-    let deadline = std::time::Instant::now() + REMOTE_TOKEN_PROBE_DEADLINE;
-    windows.extend(find_unlisted_window(
-        listed,
-        || copy_app_window_by_attribute(pid, window_id, deadline),
-        || {
-            should_probe_off_space_window(false, || {
-                crate::windows::window_space_view_by_id(window_id)
-            })
-        },
-        || copy_ax_window_by_remote_token(pid, window_id, deadline),
-    ));
-    (windows, error)
+    let read = copy_ax_windows_including_within(app, pid, window_id, None);
+    (
+        read.windows.into_iter().map(|(window, _)| window).collect(),
+        read.error,
+    )
 }
 
 /// Every `AXWindow` of `pid`'s application: `AXWindows` ∪ `AXChildren` ∪
@@ -1662,11 +1945,20 @@ mod tests {
             (opt_in, written)
         };
         let manual_only = vec!["AXManualAccessibility".to_string()];
-        // A native app (TextEdit, Calculator, Stocks) rejects the modern
-        // attribute and must not get the legacy one.
+        // A native/WebKit app (Safari, TextEdit, Calculator) is skipped before
+        // any AXManualAccessibility or AXEnhancedUserInterface IPC is issued.
         assert_eq!(
             run(kAXErrorAttributeUnsupported, false),
-            (AccessibilityOptIn::NotNeeded, manual_only.clone())
+            (AccessibilityOptIn::NotNeeded, Vec::new())
+        );
+        assert_eq!(
+            run(kAXErrorSuccess, false),
+            (AccessibilityOptIn::NotNeeded, Vec::new())
+        );
+        // A Chromium-family app gets the modern opt-in first.
+        assert_eq!(
+            run(kAXErrorSuccess, true),
+            (AccessibilityOptIn::ManualAccessibility, manual_only.clone())
         );
         // An Electron build without the modern attribute keeps the fallback.
         assert_eq!(
@@ -1678,10 +1970,6 @@ mod tests {
                     "AXEnhancedUserInterface".to_string()
                 ]
             )
-        );
-        assert_eq!(
-            run(kAXErrorSuccess, false),
-            (AccessibilityOptIn::ManualAccessibility, manual_only.clone())
         );
         assert_eq!(
             run(kAXErrorFailure, true),
@@ -1901,5 +2189,99 @@ mod tests {
         ] {
             assert!(!is_absent_action_names_error(failure), "{failure}");
         }
+    }
+
+    #[test]
+    fn copy_ax_windows_short_circuits_unlisted_probe_after_timeout() {
+        use super::super::responsiveness::{AxIpcStop, AX_MESSAGING_TIMEOUT_SECONDS};
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        // Waiting out AXWindows with kAXErrorCannotComplete short-circuits as AppUnresponsive.
+        assert_eq!(
+            should_short_circuit_unlisted_probe(
+                kAXErrorCannotComplete,
+                Duration::from_millis(1_800),
+                AX_MESSAGING_TIMEOUT_SECONDS,
+                None,
+                now,
+            ),
+            (true, Some(AxIpcStop::AppUnresponsive))
+        );
+        // Clamped tail / expired deadline short-circuits as Timeout.
+        assert_eq!(
+            should_short_circuit_unlisted_probe(
+                kAXErrorCannotComplete,
+                Duration::from_millis(100),
+                0.1,
+                Some(now),
+                now,
+            ),
+            (true, Some(AxIpcStop::Timeout))
+        );
+        // kAXErrorAPIDisabled still short-circuits with no unresponsive stop.
+        assert_eq!(
+            should_short_circuit_unlisted_probe(
+                kAXErrorAPIDisabled,
+                Duration::from_millis(1),
+                AX_MESSAGING_TIMEOUT_SECONDS,
+                None,
+                now,
+            ),
+            (true, None)
+        );
+        // Fast kAXErrorCannotComplete before deadline does not short-circuit.
+        assert_eq!(
+            should_short_circuit_unlisted_probe(
+                kAXErrorCannotComplete,
+                Duration::from_millis(2),
+                AX_MESSAGING_TIMEOUT_SECONDS,
+                Some(now + Duration::from_secs(1)),
+                now,
+            ),
+            (false, None)
+        );
+
+        // collect_ax_windows_including skips find_unlisted when AXWindows timed out.
+        let (windows, error, stop) = collect_ax_windows_including::<&str>(
+            42,
+            Err((kAXErrorCannotComplete, Some(AxIpcStop::AppUnresponsive))),
+            |_| panic!("window_id_of must not run after short-circuit"),
+            || panic!("find_unlisted_window must not run after timeout"),
+        );
+        assert!(windows.is_empty());
+        assert_eq!(error, Some(kAXErrorCannotComplete));
+        assert_eq!(stop, Some(AxIpcStop::AppUnresponsive));
+
+        // It also skips find_unlisted and later windows when window_id_of times out.
+        let mut queried = Vec::new();
+        let (windows, _, stop) = collect_ax_windows_including(
+            42,
+            Ok((vec!["w1", "w2"], None)),
+            |w| {
+                queried.push(*w);
+                Err(AxIpcStop::Timeout)
+            },
+            || panic!("find_unlisted_window must not run when window_id lookup timed out"),
+        );
+        assert_eq!(queried, vec!["w1"]);
+        assert_eq!(windows, vec![("w1", None), ("w2", None)]);
+        assert_eq!(stop, Some(AxIpcStop::Timeout));
+
+        // When the first window matches, later windows stay unqueried (None) and
+        // already-queried ids are preserved so scope_top_level does not re-query them.
+        let mut queried = Vec::new();
+        let (windows, _, stop) = collect_ax_windows_including(
+            42,
+            Ok((vec!["w1", "w2"], None)),
+            |w| {
+                queried.push(*w);
+                Ok(Some(42))
+            },
+            || panic!("listed window must not run find_unlisted_window"),
+        );
+        assert_eq!(queried, vec!["w1"]);
+        assert_eq!(windows, vec![("w1", Some(Some(42))), ("w2", None)]);
+        assert_eq!(stop, None);
     }
 }

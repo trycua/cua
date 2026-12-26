@@ -670,6 +670,66 @@ fn coordinate_click_keeps_wayland_background_refusal_ahead_of_screenshot_context
     );
 }
 
+/// The element clicks native Wayland refuses whatever the element. Only the
+/// nested compositor clicks a window without focusing it.
+fn wayland_element_refusal(
+    delivery: crate::input::delivery::DeliveryMode,
+    modified: bool,
+) -> Option<ToolResult> {
+    if modified {
+        return Some(input_error_result(anyhow::anyhow!(
+            "modified element clicks are unavailable on native Wayland: the pointer route cannot carry keyboard modifier state"
+        )));
+    }
+    unavailable_wayland_focused_input_background(delivery, true)
+}
+
+/// Click the centre of an element on native Wayland and name the route. An
+/// element without a window, a verified place in it or a pointer that may
+/// click there is refused before the focus or the pointer moves.
+fn wayland_element_click(
+    req: crate::input::Request<'_>,
+    pid: u32,
+    xid: Option<u64>,
+    token: &crate::atspi::TokenElement,
+    count: u32,
+    button: u8,
+) -> anyhow::Result<&'static str> {
+    let xid = xid.ok_or_else(|| no_wayland_pointer("its window is unknown"))?;
+    // Refuses empty bounds, whose centre is a corner and not the element.
+    element_screen_center(pid, token, Some(xid)).map_err(no_wayland_pointer)?;
+    let local = if crate::wayland::is_inject_mode() {
+        // The control socket may report a content size smaller than the
+        // surface it clicks, so the centre is not held to that size.
+        resolve_element_local_coords(pid, token, Some(xid))
+    } else if let Some(gap) = crate::wayland::element_pointer_gap(xid) {
+        return Err(no_wayland_pointer(gap));
+    } else if let Some(unplaced) = crate::wayland::compositor::unplaced_refusal(xid) {
+        return Err(no_wayland_pointer(unplaced));
+    } else {
+        checked_element_local_coords(pid, token, Some(xid))
+    };
+    let (_, x, y) = local.map_err(no_wayland_pointer)?;
+    let aim = || {
+        crate::wayland::window_local_to_output(xid, x.round() as i32, y.round() as i32)
+            .map_err(no_wayland_pointer)
+    };
+    crate::wayland::click_window(req, pid, xid, (x, y), aim, count, button)
+}
+
+fn no_wayland_pointer(reason: impl std::fmt::Display) -> anyhow::Error {
+    let reason = reason.to_string();
+    let reason = reason
+        .strip_prefix("foreground_unavailable: ")
+        .unwrap_or(&reason);
+    anyhow::anyhow!(
+        "foreground_unavailable: this Wayland element has no pointer fallback ({reason}). Use invoke_menu for a menu command or click a verified pixel with x and y."
+    )
+}
+
+#[cfg(test)]
+mod wayland_tests;
+
 /// Where a foreground element click may put the real pointer.
 enum ForegroundElementPlacement {
     /// The element centre lies inside the target window (or a popup of the
@@ -1521,19 +1581,47 @@ impl super::backend::Native {
                 return refusal;
             }
             if crate::wayland::is_wayland() {
-                if !modifiers.is_empty() {
-                    return input_error_result(anyhow::anyhow!(
-                        "modified element clicks are unavailable on native Wayland: the pointer route cannot carry keyboard modifier state"
-                    ));
+                if let Some(refusal) = wayland_element_refusal(delivery, !modifiers.is_empty()) {
+                    return refusal;
                 }
-                if !delivery.is_foreground() {
-                    return crate::input::delivery::background_unavailable_error(
-                        crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-                    );
-                }
-                return input_error_result(anyhow::anyhow!(
-                    "foreground_unavailable: this Wayland element has no pointer fallback. Use invoke_menu for a menu command or click a verified pixel with x and y."
-                ));
+                let result =
+                    spawn_blocking_bounded("element click", foreground_budget(0), move |req| {
+                        wayland_element_click(req, pid, xid_hint, &token, count as u32, button)
+                    })
+                    .await;
+                return match result {
+                    Ok(Ok(path)) => {
+                        let mode = if delivery.is_foreground() {
+                            "foreground"
+                        } else {
+                            "background"
+                        };
+                        attach_focused_cell(
+                            ToolResult::text(format!(
+                                "Pointer click on [{idx}] (pid {pid}) × {count} \
+                                 (delivery_mode={mode})."
+                            ))
+                            .with_structured(json!({
+                                "path": path,
+                                "verified": false,
+                                "effect": "unverifiable",
+                                "delivery_mode": mode,
+                            })),
+                            pid,
+                        )
+                        .await
+                    }
+                    Ok(Err(error))
+                        if !delivery.is_foreground()
+                            && crate::input::foreground::error_code(&error).is_some() =>
+                    {
+                        crate::input::delivery::background_unavailable_error(
+                            crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
+                        )
+                    }
+                    Ok(Err(error)) => input_error_result(error),
+                    Err(error) => ToolResult::error(format!("Task error: {error}")),
+                };
             }
 
             // Only X11 background delivery remains. Give a plain click its
@@ -1805,24 +1893,19 @@ impl super::backend::Native {
                             _ => {}
                         }
                     }
-                    if crate::wayland::is_inject_mode() {
-                        crate::wayland::inject_click(req, pid, x, y, count as u32, button)?;
-                        return Ok(("wayland_cua_compositor", None, None, None));
-                    }
-                    if !delivery.is_foreground() {
+                    if !delivery.is_foreground() && !crate::wayland::is_inject_mode() {
                         return Ok(("background_unavailable", None, None, None));
                     }
-                    // Native Wayland: focus+raise the target toplevel
-                    // (foreign-toplevel `activate`), then drive `count` virtual-pointer
-                    // button events. Wayland injection routes to the compositor focus.
-                    crate::interaction::with_target_foreground(
+                    let path = crate::wayland::click_window(
                         req,
                         pid,
                         xid,
-                        crate::interaction::session_policy().click,
-                        |req| crate::wayland::click_focused(req, aimed, count as u32, button),
+                        (x, y),
+                        || Ok(aimed),
+                        count as u32,
+                        button,
                     )?;
-                    return Ok(("wayland_activate", None, None, None));
+                    return Ok((path, None, None, None));
                 }
                 // X11 injection. Tiered no-focus-steal delivery (background):
                 //   1. Plain left single-click → AT-SPI doAction at that point.

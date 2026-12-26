@@ -444,12 +444,7 @@ pub(super) fn event_time_ms() -> u32 {
 /// readiness wait, re-enter the exact foreground guard *after* readiness so
 /// KWin/GNOME/Sway ownership and focus are freshly verified immediately before
 /// the actual libei dispatch.
-pub fn click_focused(
-    req: Request<'_>,
-    at: AimedPoint,
-    count: u32,
-    button: u8,
-) -> anyhow::Result<()> {
+fn click_focused(req: Request<'_>, at: AimedPoint, count: u32, button: u8) -> anyhow::Result<()> {
     with_libei_fallback(
         || click_vptr(req, None, at, count, button, None),
         #[cfg(feature = "portal-input")]
@@ -468,6 +463,54 @@ pub fn click_focused(
             libei_click(req, x, y, count, button)
         },
     )
+}
+
+/// Click `at`, a window-local point, with the session's own Wayland pointer and
+/// name the route. No X11 event ever stands in. The nested compositor reaches
+/// the window's surface without focus; elsewhere the window takes the focus
+/// for the click, after `aim` has mapped the point to the output.
+pub(crate) fn click_window(
+    req: Request<'_>,
+    pid: u32,
+    window_id: u64,
+    at: (f64, f64),
+    aim: impl FnOnce() -> anyhow::Result<AimedPoint>,
+    count: u32,
+    button: u8,
+) -> anyhow::Result<&'static str> {
+    if super::is_inject_mode() {
+        super::inject_click(req, pid, at.0, at.1, count, button)?;
+        return Ok("wayland_cua_compositor");
+    }
+    let aimed = aim()?;
+    crate::interaction::with_target_foreground(
+        req,
+        pid,
+        window_id,
+        crate::interaction::session_policy().click,
+        |req| click_focused(req, aimed, count, button),
+    )?;
+    Ok("wayland_activate")
+}
+
+/// Why no pointer route may click an element of `window_id`, asked before the
+/// focus moves. A window whose compositor gates its input takes only points
+/// the caller verified, not one derived from an element's frame.
+pub(crate) fn element_pointer_gap(window_id: u64) -> Option<&'static str> {
+    pointer_gap(super::gate::required(window_id), || {
+        super::probe_managers().is_ok_and(|managers| managers.virtual_pointer)
+            || (PORTAL_INPUT_ENABLED && attested_name().is_none())
+    })
+}
+
+fn pointer_gap(gated: bool, routed: impl FnOnce() -> bool) -> Option<&'static str> {
+    if gated {
+        Some("its compositor accepts only a verified point")
+    } else if !routed() {
+        Some("this session has no virtual pointer or portal input")
+    } else {
+        None
+    }
 }
 
 /// Deliver the `count` events of one gesture, the presses of a click train
@@ -1055,7 +1098,7 @@ fn refuse_libei(name: &str, detail: &str) -> anyhow::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// A point past the pointer space is clamped onto another pixel; the
@@ -1237,6 +1280,22 @@ mod tests {
         assert_eq!(crate::input::foreground::error_code(&stopped), None);
     }
 
+    #[test]
+    fn a_gated_window_or_a_session_without_a_pointer_has_no_element_route() {
+        let asked = std::cell::Cell::new(false);
+        let gated = pointer_gap(true, || {
+            asked.set(true);
+            true
+        });
+        assert_eq!(gated, Some("its compositor accepts only a verified point"));
+        assert!(!asked.get(), "a gated window needs no probe");
+        assert_eq!(
+            pointer_gap(false, || false),
+            Some("this session has no virtual pointer or portal input")
+        );
+        assert_eq!(pointer_gap(false, || true), None);
+    }
+
     /// The pointer always moves before a desktop click or scroll, even when
     /// it already sits on the target pixel (corners and 1-pixel outputs too).
     #[test]
@@ -1247,7 +1306,7 @@ mod tests {
         assert_eq!(approach_pixel(0, 1), 0, "a 1-pixel output has nowhere else");
     }
 
-    mod vptr_output_mode_tests {
+    pub(crate) mod vptr_output_mode_tests {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixStream;
 
@@ -1261,14 +1320,14 @@ mod tests {
         const MODE_PREFERRED: u32 = 0x2;
 
         #[derive(Clone, Debug)]
-        struct OutputSpec {
-            name: &'static str,
-            transform: i32,
-            modes: Vec<(u32, i32, i32)>,
+        pub(crate) struct OutputSpec {
+            pub(crate) name: &'static str,
+            pub(crate) transform: i32,
+            pub(crate) modes: Vec<(u32, i32, i32)>,
         }
 
         #[derive(Debug, PartialEq, Eq)]
-        enum VptrReq {
+        pub(crate) enum VptrReq {
             MotionAbsolute {
                 x: u32,
                 y: u32,
@@ -1283,7 +1342,7 @@ mod tests {
             Destroy,
         }
 
-        fn push_string(out: &mut Vec<u8>, s: &str) {
+        pub(crate) fn push_string(out: &mut Vec<u8>, s: &str) {
             let bytes = s.as_bytes();
             let padded = (bytes.len() + 4) & !3;
             out.extend_from_slice(&((bytes.len() + 1) as u32).to_ne_bytes());
@@ -1291,7 +1350,7 @@ mod tests {
             out.resize(out.len() + padded - bytes.len(), 0);
         }
 
-        fn message(object: u32, opcode: u16, payload: &[u8]) -> Vec<u8> {
+        pub(crate) fn message(object: u32, opcode: u16, payload: &[u8]) -> Vec<u8> {
             let size = (8 + payload.len()) as u32;
             let mut out = Vec::with_capacity(size as usize);
             out.extend_from_slice(&object.to_ne_bytes());
@@ -1300,7 +1359,12 @@ mod tests {
             out
         }
 
-        fn global_event(registry: u32, name: u32, interface: &str, version: u32) -> Vec<u8> {
+        pub(crate) fn global_event(
+            registry: u32,
+            name: u32,
+            interface: &str,
+            version: u32,
+        ) -> Vec<u8> {
             let mut payload = Vec::new();
             payload.extend_from_slice(&name.to_ne_bytes());
             push_string(&mut payload, interface);
@@ -1334,12 +1398,12 @@ mod tests {
             message(output, 4, &payload)
         }
 
-        fn word(bytes: &[u8], index: usize) -> u32 {
+        pub(crate) fn word(bytes: &[u8], index: usize) -> u32 {
             let start = index * 4;
             u32::from_ne_bytes(bytes[start..start + 4].try_into().unwrap())
         }
 
-        fn serve(
+        pub(crate) fn serve(
             mut stream: UnixStream,
             outputs: Vec<OutputSpec>,
             late_modes: Vec<(u32, i32, i32)>,

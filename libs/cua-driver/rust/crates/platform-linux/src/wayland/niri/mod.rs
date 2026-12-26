@@ -53,7 +53,7 @@ mod ipc;
 pub(super) mod keyboard;
 mod scene;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 
 pub(super) use self::adapter::Adapter;
 pub use self::ipc::is_session;

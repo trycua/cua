@@ -74,7 +74,7 @@ fn recv_line(stream: &UnixStream) -> Result<(String, Option<OwnedFd>)> {
     Ok((String::from_utf8(line)?, received))
 }
 
-fn recv_with_fd(socket: RawFd, buffer: &mut [u8]) -> Result<(usize, Option<OwnedFd>)> {
+pub(super) fn recv_with_fd(socket: RawFd, buffer: &mut [u8]) -> Result<(usize, Option<OwnedFd>)> {
     let mut iov = [IoSliceMut::new(buffer)];
     let mut control = [0u8; 64];
     let mut message: libc::msghdr = unsafe { std::mem::zeroed() };

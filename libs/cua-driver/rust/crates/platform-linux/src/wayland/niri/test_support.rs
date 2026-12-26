@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
 // Shapes recorded from niri 26.04 (8ed0da4) in a nested session.
-pub(super) fn floating(id: u64, workspace: u64, at: (f64, f64), size: (i32, i32)) -> Value {
+pub(crate) fn floating(id: u64, workspace: u64, at: (f64, f64), size: (i32, i32)) -> Value {
     json!({"id": id, "title": format!("Float {id}"), "app_id": "float.a", "pid": 100 + id,
         "workspace_id": workspace, "is_focused": false, "is_floating": true, "is_urgent": false,
         "layout": {"pos_in_scrolling_layout": null, "tile_size": [f64::from(size.0), f64::from(size.1)],
@@ -17,7 +17,7 @@ pub(super) fn floating(id: u64, workspace: u64, at: (f64, f64), size: (i32, i32)
         "focus_timestamp": {"secs": 804, "nanos": 995946831}})
 }
 
-pub(super) fn tiled(id: u64, workspace: u64, tile: (f64, f64)) -> Value {
+pub(crate) fn tiled(id: u64, workspace: u64, tile: (f64, f64)) -> Value {
     json!({"id": id, "title": "Tiled", "app_id": "tiled.b", "pid": 100 + id,
         "workspace_id": workspace, "is_focused": false, "is_floating": false, "is_urgent": false,
         "layout": {"pos_in_scrolling_layout": [1, 1], "tile_size": [tile.0, tile.1],
@@ -38,12 +38,12 @@ pub(super) fn tiled_at(id: u64, workspace: u64, at: (f64, f64), tile: (f64, f64)
         "focus_timestamp": {"secs": 805, "nanos": 828275861}})
 }
 
-pub(super) fn workspace(id: u64, output: &str, active: bool, active_window: Option<u64>) -> Value {
+pub(crate) fn workspace(id: u64, output: &str, active: bool, active_window: Option<u64>) -> Value {
     json!({"id": id, "idx": id, "name": null, "output": output, "is_urgent": false,
         "is_active": active, "is_focused": active, "active_window_id": active_window})
 }
 
-pub(super) fn output(
+pub(crate) fn output(
     name: &str,
     x: i32,
     y: i32,
@@ -100,28 +100,28 @@ pub(super) fn placement(scene: &Scene, id: u64) -> Result<Placed, Unplaced> {
 // ── Fake niri ───────────────────────────────────────────────────────────
 
 #[derive(Default)]
-pub(super) struct Fake {
-    pub(super) windows: Vec<Value>,
-    pub(super) workspaces: Vec<Value>,
-    pub(super) outputs: Vec<Value>,
-    pub(super) overview: bool,
+pub(crate) struct Fake {
+    pub(crate) windows: Vec<Value>,
+    pub(crate) workspaces: Vec<Value>,
+    pub(crate) outputs: Vec<Value>,
+    pub(crate) overview: bool,
     /// FocusWindow is answered `Handled` but changes nothing.
-    pub(super) ignore_focus: bool,
+    pub(crate) ignore_focus: bool,
     /// FocusWindow on these ids changes nothing (a window that closed).
-    pub(super) ignore_focus_on: Vec<u64>,
+    pub(crate) ignore_focus_on: Vec<u64>,
     /// FocusWindow on these ids switches their workspace, but keyboard
     /// focus stays elsewhere (a layer-shell surface took it).
-    pub(super) focus_taken_on: Vec<u64>,
+    pub(crate) focus_taken_on: Vec<u64>,
     /// After a FocusWorkspace, this many Workspaces replies still show
     /// the layout from before it (niri applies it asynchronously).
-    pub(super) workspace_lag: usize,
-    pub(super) stale: Option<(usize, Vec<Value>)>,
-    pub(super) requests: Vec<String>,
-    pub(super) connections: usize,
+    pub(crate) workspace_lag: usize,
+    pub(crate) stale: Option<(usize, Vec<Value>)>,
+    pub(crate) requests: Vec<String>,
+    pub(crate) connections: usize,
 }
 
 impl Fake {
-    pub(super) fn reply(&mut self, request: &str) -> Value {
+    pub(crate) fn reply(&mut self, request: &str) -> Value {
         self.requests.push(request.to_owned());
         let request: Value = serde_json::from_str(request).unwrap();
         match request.as_str() {

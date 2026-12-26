@@ -155,7 +155,9 @@ export WLR_RENDERER=pixman
 export WLR_RENDERER_ALLOW_SOFTWARE=1
 export WLR_LIBINPUT_NO_DEVICES=1
 export WLR_HEADLESS_OUTPUTS=1
-export CUA_DRIVER_RS_ENABLE_WAYLAND=1
+# Every session here is one the driver takes the native backend on by default,
+# so leave the switch unset: a lane that lost the default would fail.
+unset CUA_DRIVER_RS_ENABLE_WAYLAND
 if [[ "${SESSION_KIND}" == cua-compositor ]]; then
   export CUA_E2E_COMPOSITOR=cua-compositor-nested
   export CUA_E2E_INPUT_BACKENDS=atspi,cua-compositor-inject

@@ -39,6 +39,10 @@ pub const LINUX_CHECK_NAMES: &[&str] = &[
     NAME_WAYLAND_BACKEND,
 ];
 
+/// For a Wayland session on the X11 routes that has no X11 to reach.
+const NATIVE_BACKEND_OFF_HINT: &str = "Pure Wayland session with the native Wayland backend \
+     off: turn it on by setting CUA_DRIVER_RS_ENABLE_WAYLAND=1, or run the target under XWayland.";
+
 pub struct LinuxHealthProvider;
 
 #[async_trait]
@@ -159,8 +163,7 @@ async fn check_ax_capability() -> CheckEntry {
          Point XAUTHORITY at the Xwayland '-auth' cookie file, or restart the \
          cua-driver daemon — it auto-discovers the cookie from /proc at startup."
     } else if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
-        "Pure Wayland session: opt into the experimental Wayland backend by \
-         setting CUA_DRIVER_RS_ENABLE_WAYLAND=1, or run the target under XWayland."
+        NATIVE_BACKEND_OFF_HINT
     } else {
         "Set DISPLAY (X11) — under Wayland, run via XWayland or expose XDG_SESSION_TYPE=x11."
     };
@@ -255,8 +258,7 @@ async fn check_screen_capture_capability() -> CheckEntry {
         return entry;
     }
     let hint = if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
-        "Pure Wayland session: opt into the experimental Wayland backend by \
-         setting CUA_DRIVER_RS_ENABLE_WAYLAND=1, or run the target under XWayland."
+        NATIVE_BACKEND_OFF_HINT
     } else {
         "Set DISPLAY (X11). Pure Wayland sessions require an XWayland bridge for capture."
     };
@@ -385,8 +387,8 @@ fn kwin_capture_first(kwin: &KwinSwitch) -> Option<CheckEntry> {
 
 /// `wayland_backend` doctor entry — surfaces which wlroots manager globals
 /// the running compositor advertises. Skipped on non-Wayland sessions and
-/// when the experimental Wayland backend isn't opted into, so X11 users see
-/// a neutral skip rather than a confusing failure.
+/// while the native Wayland backend is off, so X11 users see a neutral skip
+/// rather than a confusing failure.
 async fn check_wayland_backend() -> CheckEntry {
     if crate::desktop::desktop() == crate::desktop::Desktop::X11 {
         return CheckEntry::skip(
@@ -394,15 +396,8 @@ async fn check_wayland_backend() -> CheckEntry {
             "No WAYLAND_DISPLAY in the environment — not a Wayland session.",
         );
     }
-    if !wayland_opt_in_enabled() {
-        return CheckEntry::skip(
-            NAME_WAYLAND_BACKEND.to_owned(),
-            format!(
-                "Wayland session detected, but the experimental backend is opt-in. \
-                 Set {}=1 to enable native Wayland and re-run doctor.",
-                wayland_env_name()
-            ),
-        );
+    if !is_wayland_session() {
+        return native_backend_off_entry(crate::desktop::wayland_choice());
     }
     let snap = match tokio::task::spawn_blocking(probe_wayland_managers).await {
         Ok(Ok(snap)) => snap,
@@ -444,6 +439,24 @@ async fn check_wayland_backend() -> CheckEntry {
         entry.message = format!("{} {note}", entry.message);
     }
     entry
+}
+
+/// The skip for a Wayland session on the X11 routes, naming why: the env var
+/// says so, or the compositor is not one the backend is on by default for.
+fn native_backend_off_entry(choice: Option<bool>) -> CheckEntry {
+    use crate::desktop::ENABLE_WAYLAND_ENV;
+    let reason = if choice == Some(false) {
+        format!("{ENABLE_WAYLAND_ENV} turns the native backend off")
+    } else {
+        "the native backend is not on by default for this compositor".to_owned()
+    };
+    CheckEntry::skip(
+        NAME_WAYLAND_BACKEND.to_owned(),
+        format!(
+            "Wayland session detected, but {reason}. Set {ENABLE_WAYLAND_ENV}=1 to turn it \
+             on and re-run doctor."
+        ),
+    )
 }
 
 /// What doctor learned about the RemoteDesktop portal.
@@ -676,8 +689,7 @@ pub(crate) fn probe_a11y_bus() -> bool {
     false
 }
 
-/// True when the Wayland backend is opted in and a Wayland session is
-/// active. Wrapper around `wayland::is_wayland()` so non-Linux builds of
+/// True when this session takes the native Wayland backend. Wrapper around `wayland::is_wayland()` so non-Linux builds of
 /// this file compile (the `wayland` module is gated on `target_os = linux`).
 #[cfg(target_os = "linux")]
 fn is_wayland_session() -> bool {
@@ -687,26 +699,6 @@ fn is_wayland_session() -> bool {
 #[cfg(not(target_os = "linux"))]
 fn is_wayland_session() -> bool {
     false
-}
-
-#[cfg(target_os = "linux")]
-fn wayland_opt_in_enabled() -> bool {
-    crate::desktop::wayland_opted_in()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn wayland_opt_in_enabled() -> bool {
-    false
-}
-
-#[cfg(target_os = "linux")]
-fn wayland_env_name() -> &'static str {
-    crate::wayland::ENABLE_WAYLAND_ENV
-}
-
-#[cfg(not(target_os = "linux"))]
-fn wayland_env_name() -> &'static str {
-    "CUA_DRIVER_RS_ENABLE_WAYLAND"
 }
 
 #[cfg(target_os = "linux")]
@@ -894,6 +886,26 @@ mod tests {
 
     const TURN_ON_AGAIN: &str = "KWin 6.7 and older refuse this executable and capture \
          falls back; run `cua-driver kwin-capture on` again.";
+
+    #[test]
+    fn a_session_on_the_x11_routes_says_why_the_native_backend_is_off() {
+        for (choice, reason) in [
+            (
+                Some(false),
+                "CUA_DRIVER_RS_ENABLE_WAYLAND turns the native backend off",
+            ),
+            (None, "not on by default for this compositor"),
+        ] {
+            let entry = native_backend_off_entry(choice);
+            assert_eq!(entry.status, CheckStatus::Skip);
+            assert!(
+                entry.message.contains(reason)
+                    && entry.message.contains("CUA_DRIVER_RS_ENABLE_WAYLAND=1"),
+                "{choice:?}: {}",
+                entry.message
+            );
+        }
+    }
 
     #[test]
     fn an_unreadable_x11_root_is_named_instead_of_reported_as_plain_functional() {

@@ -192,12 +192,15 @@ pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<Windo
 
 fn check_missing_wayland_display() -> Option<String> {
     use crate::wayland_display::{
-        classify_display_env, missing_display_message, IpcCompositor, IpcSocketState,
-        MissingDisplayContext, WaylandDisplayState,
+        classify_display_env, expects_native_wayland, missing_display_message, IpcCompositor,
+        IpcSocketState, MissingDisplayContext, WaylandDisplayState,
     };
     use std::path::Path;
 
-    if !crate::desktop::wayland_opted_in() {
+    let non_empty = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let wayland_choice = crate::desktop::wayland_choice();
+    let display_set = non_empty("DISPLAY").is_some();
+    if !expects_native_wayland(wayland_choice, display_set) {
         return None;
     }
     let wayland_display = std::env::var_os("WAYLAND_DISPLAY");
@@ -218,7 +221,6 @@ fn check_missing_wayland_display() -> Option<String> {
     {
         return None;
     }
-    let non_empty = |name| std::env::var_os(name).filter(|value| !value.is_empty());
     let probe_env_socket =
         |name| non_empty(name).map(|value| compositor_peer::probe_ipc_socket(Path::new(&value)));
     let hyprland_state = non_empty("HYPRLAND_INSTANCE_SIGNATURE").map(|_| {
@@ -230,11 +232,11 @@ fn check_missing_wayland_display() -> Option<String> {
     let session_desktop = std::env::var("XDG_SESSION_DESKTOP").ok();
     let desktop_session = std::env::var("DESKTOP_SESSION").ok();
     let ctx = MissingDisplayContext {
-        wayland_opted_in: true,
+        wayland_choice,
         wayland_display: display_state,
         wayland_socket_set: std::env::var_os("WAYLAND_SOCKET").is_some(),
         injected: false,
-        display_set: non_empty("DISPLAY").is_some(),
+        display_set,
         session_type: session_type.as_deref(),
         desktop_vars: [
             current_desktop.as_deref(),

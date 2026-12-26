@@ -3,7 +3,7 @@
 
 //! Native-Wayland backend.
 //!
-//! Used when the experimental backend is enabled under a Wayland compositor.
+//! Used when the native backend is on under a Wayland compositor.
 //! Enumerates toplevels via `zwlr_foreign_toplevel_manager_v1` or the generic
 //! staging `ext_foreign_toplevel_list_v1`, captures per-output screenshots via
 //! `zwlr_screencopy_manager_v1` + `wl_shm` (native — `grim` remains a
@@ -109,16 +109,15 @@ pub use windows::{
 /// Whether the GNOME/KDE RemoteDesktop + libei input backend is compiled in.
 pub const PORTAL_INPUT_ENABLED: bool = cfg!(feature = "portal-input");
 
-/// True when this is an opted-in Wayland desktop session
+/// True when this session takes the native Wayland backend
 /// ([`crate::desktop::Desktop::Wayland`]).
 ///
 /// The Wayland backend covers toplevel enumeration, per-output capture
 /// (native screencopy + a `grim` fallback), and virtual-pointer /
-/// virtual-keyboard input via the wlroots protocols. Per-window image
-/// capture still depends on the staging `ext-image-copy-capture-v1`
-/// protocol, so the backend stays OFF by default and a pure-Wayland
-/// session is reported as unsupported unless the user explicitly sets
-/// `CUA_DRIVER_RS_ENABLE_WAYLAND=1`.
+/// virtual-keyboard input via the wlroots protocols, with an adapter for each
+/// compositor it is verified on: Hyprland, GNOME, KDE, Sway, niri and the Cua
+/// compositors. It is on by default there and off on any other compositor;
+/// `CUA_DRIVER_RS_ENABLE_WAYLAND` overrides that either way.
 ///
 /// GNOME and KDE export `DISPLAY` for XWayland even when the target and the
 /// desktop are native Wayland, so `DISPLAY` never disables Wayland. Input
@@ -134,7 +133,7 @@ pub fn is_wayland() -> bool {
 /// Reason string when X11 input injection cannot possibly work, so callers
 /// **fail loudly** instead of falling through to an X11 path that no-ops yet
 /// reports success. Triggers only on a *pure* Wayland session — `WAYLAND_DISPLAY`
-/// set, no X11 `DISPLAY` — with the native-Wayland backend NOT opted in (so
+/// set, no X11 `DISPLAY` — with the native-Wayland backend off (so
 /// [`is_wayland`] is false and the X11 path would be chosen). XWayland sessions
 /// (where `DISPLAY` is set) and X11 sessions return `None` and proceed normally.
 /// See #1921.
@@ -146,9 +145,8 @@ pub fn wayland_input_unavailable_reason() -> Option<String> {
     {
         Some(format!(
             "input cannot be delivered: pure Wayland session (no X11 DISPLAY) and \
-             the native-Wayland input backend is not enabled. Set {}=1 to enable \
-             the Wayland backend (wlroots compositors: sway, labwc, hyprland), or \
-             run the target under XWayland so an X11 DISPLAY is available.",
+             the native Wayland backend is off. Set {}=1 to turn it on, or run the \
+             target under XWayland so an X11 DISPLAY is available.",
             ENABLE_WAYLAND_ENV
         ))
     } else {

@@ -226,13 +226,12 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
                 typed.text()
             );
         } else if std::env::var_os("CUA_INJECT_SOCKET").is_some() {
-            // cua-compositor types only into a window the driver brought to
-            // the front, and this session brought none, so it refuses.
+            // cua-compositor types into the client that holds its keyboard
+            // focus, and the empty desktop has none, so it refuses.
             assert!(
                 typed.is_error()
                     && typed.text().starts_with(
-                        "foreground_unavailable: cua-compositor has no verified foreground \
-                         target; call bring_to_front before desktop keyboard input"
+                        "foreground_unavailable: cua-compositor has no focused client"
                     ),
                 "type_text on the empty cua-compositor desktop did not refuse exactly: {}",
                 typed.text()

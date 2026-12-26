@@ -154,7 +154,8 @@ pub(crate) enum IpcSocketState {
 /// `WAYLAND_DISPLAY` instead of silently falling back to X11/XWayland.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MissingDisplayContext<'a> {
-    pub wayland_opted_in: bool,
+    /// [`crate::desktop::wayland_choice`].
+    pub wayland_choice: Option<bool>,
     pub wayland_display: WaylandDisplayState,
     pub wayland_socket_set: bool,
     pub injected: bool,
@@ -164,6 +165,14 @@ pub(crate) struct MissingDisplayContext<'a> {
     /// Probed state for each compositor whose IPC socket env var is set,
     /// ordered by precedence (`[Niri, Hyprland, Sway, Umbriel]`).
     pub ipc_sockets: [(IpcCompositor, Option<IpcSocketState>); 4],
+}
+
+/// Whether a session without a usable `WAYLAND_DISPLAY` was meant to take the
+/// native backend: the env var says so, or it is silent and there is no X11
+/// display to work with. An X11 session therefore never looks for a
+/// compositor it was not told about.
+pub(crate) fn expects_native_wayland(choice: Option<bool>, display_set: bool) -> bool {
+    choice.unwrap_or(!display_set)
 }
 
 fn declared_compositor(desktop_vars: &[Option<&str>]) -> Option<IpcCompositor> {
@@ -186,14 +195,16 @@ fn declared_compositor(desktop_vars: &[Option<&str>]) -> Option<IpcCompositor> {
         .find_map(|&(needle, compositor)| has_token(needle).then_some(compositor))
 }
 
-/// Return an actionable error naming `WAYLAND_DISPLAY` when native Wayland is
-/// opted in and `WAYLAND_DISPLAY` is unset or empty inside a Wayland session,
+/// Return an actionable error naming `WAYLAND_DISPLAY` when the session
+/// [`expects_native_wayland`] and `WAYLAND_DISPLAY` is unset or empty inside a Wayland session,
 /// so `list_windows` does not silently return an empty XWayland list or a
 /// misleading X11 error. Returns `None` for normal X11 sessions, stale dead
-/// IPC signatures alongside `DISPLAY`, injected sessions, non-opted-in
-/// sessions, and non-empty `WAYLAND_DISPLAY`.
+/// IPC signatures alongside `DISPLAY`, injected sessions, sessions that opted
+/// out, and non-empty `WAYLAND_DISPLAY`.
 pub(crate) fn missing_display_message(ctx: &MissingDisplayContext<'_>) -> Option<String> {
-    if !ctx.wayland_opted_in || ctx.injected || ctx.wayland_display == WaylandDisplayState::Present
+    if !expects_native_wayland(ctx.wayland_choice, ctx.display_set)
+        || ctx.injected
+        || ctx.wayland_display == WaylandDisplayState::Present
     {
         return None;
     }
@@ -302,7 +313,7 @@ mod tests {
 
     fn base_context() -> MissingDisplayContext<'static> {
         MissingDisplayContext {
-            wayland_opted_in: true,
+            wayland_choice: Some(true),
             wayland_display: WaylandDisplayState::Unset,
             wayland_socket_set: false,
             injected: false,
@@ -541,16 +552,32 @@ mod tests {
     }
 
     #[test]
-    fn missing_display_message_skips_x11_stale_signatures_and_non_opted_in_sessions() {
+    fn missing_display_message_skips_x11_stale_signatures_and_opted_out_sessions() {
         assert_eq!(missing_display_message(&base_context()), None);
 
-        let mut not_opted_in = with_socket(
-            base_context(),
-            IpcCompositor::Hyprland,
-            IpcSocketState::Live,
-        );
-        not_opted_in.wayland_opted_in = false;
-        assert_eq!(missing_display_message(&not_opted_in), None);
+        // The env var decides either way. Left unset, a DISPLAY keeps the
+        // session on X11, and without one the compositor is the only route.
+        for (choice, display_set, reported) in [
+            (Some(false), false, false),
+            (Some(false), true, false),
+            (None, true, false),
+            (None, false, true),
+            (Some(true), false, true),
+            (Some(true), true, true),
+        ] {
+            let mut live = with_socket(
+                base_context(),
+                IpcCompositor::Hyprland,
+                IpcSocketState::Live,
+            );
+            live.wayland_choice = choice;
+            live.display_set = display_set;
+            assert_eq!(
+                missing_display_message(&live).is_some(),
+                reported,
+                "{choice:?} display_set={display_set}"
+            );
+        }
 
         let mut injected = with_socket(
             base_context(),

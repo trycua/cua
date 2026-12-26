@@ -28,9 +28,23 @@ Unsupported routes return a structured refusal.
 ## Linux window systems
 
 "Wayland" is not one API: each compositor exposes different discovery,
-capture, activation, and input. Native Wayland is opt-in with
-`CUA_DRIVER_RS_ENABLE_WAYLAND=1`; without it, Wayland sessions use XWayland
-routes where the app has a real X11 window.
+capture, activation, and input. The native Wayland backend is on by default on
+Hyprland and Omarchy, GNOME, KDE Plasma, Sway, niri, and the Cua compositors
+(`cua-compositor`, Umbriel). On any other compositor, Wayland sessions use
+XWayland routes, which reach only apps with a real X11 window.
+
+`CUA_DRIVER_RS_ENABLE_WAYLAND` overrides the default. Set it in the
+environment that starts the driver, then restart the driver:
+
+| Value | Effect in a Wayland session |
+| --- | --- |
+| unset | Native Wayland on the compositors above, XWayland routes elsewhere. |
+| `0` | XWayland routes on every compositor. |
+| `1` | Native Wayland on every compositor, including unproven ones. |
+
+An X11 session never uses the Wayland backend, whatever the value. A login that
+says it is X11 (`XDG_SESSION_TYPE=x11`) but carries a leftover
+`WAYLAND_DISPLAY` stays on X11 unless the value is `1`.
 
 | Environment | State | Proven | Main limits |
 | --- | --- | --- | --- |

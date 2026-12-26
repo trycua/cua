@@ -2684,7 +2684,8 @@ pub fn run_mcp_config(client: Option<&str>, no_skills: bool) {
             let command = serde_json::to_string(&binary).expect("a string serializes");
             println!(
                 r#"// add to "mcp.servers" in opencode.json (OpenCode V2):
-// On Wayland, add "environment": {{"CUA_DRIVER_RS_ENABLE_WAYLAND": "1"}} to opt into native Wayland.
+// Native Wayland is on by default on Hyprland, GNOME, KDE, Sway and niri. To change that, add
+// "environment": {{"CUA_DRIVER_RS_ENABLE_WAYLAND": "0"}} to turn it off, or "1" on another compositor.
 {{
   "$schema": "https://opencode.ai/config.json",
   "mcp": {{

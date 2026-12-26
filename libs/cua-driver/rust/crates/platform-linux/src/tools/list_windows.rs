@@ -188,6 +188,13 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .to_owned();
+            if crate::desktop::wayland_choice() == Some(false) {
+                assert!(
+                    text.contains("X11 window enumeration unavailable"),
+                    "{text}"
+                );
+                return;
+            }
             assert!(
                 text.contains("Hyprland window enumeration unavailable")
                     && text.contains("WAYLAND_DISPLAY"),
@@ -195,9 +202,12 @@ mod tests {
             );
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-        child
+        // By default and opted in, the missing variable is named; opted out,
+        // the X11 route answers for itself.
+        for choice in ["", "1", "0"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
             .args([
                 "--exact",
                 "tools::list_windows::tests::reports_wayland_display_error_when_hyprland_has_no_wayland_display",
@@ -205,17 +215,18 @@ mod tests {
             .env_clear()
             .env("HOME", dir.path())
             .env("XDG_RUNTIME_DIR", dir.path())
-            .env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")
+            .env("CUA_DRIVER_RS_ENABLE_WAYLAND", choice)
             .env("HYPRLAND_INSTANCE_SIGNATURE", "test_sig")
             .env(CHILD, "1");
-        if let Some(ld_library_path) = std::env::var_os("LD_LIBRARY_PATH") {
-            child.env("LD_LIBRARY_PATH", ld_library_path);
+            if let Some(ld_library_path) = std::env::var_os("LD_LIBRARY_PATH") {
+                child.env("LD_LIBRARY_PATH", ld_library_path);
+            }
+            let result = child.output().unwrap();
+            assert!(result.status.success(), "{choice:?}: {result:?}");
+            assert!(
+                String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{result:?}"
+            );
         }
-        let result = child.output().unwrap();
-        assert!(result.status.success(), "{result:?}");
-        assert!(
-            String::from_utf8_lossy(&result.stdout).contains("1 passed"),
-            "{result:?}"
-        );
     }
 }

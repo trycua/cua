@@ -19,11 +19,7 @@ pub(in crate::wayland) struct Adapter;
 
 /// `run` in a niri session.
 fn here<T>(run: impl FnOnce() -> Result<T>) -> Outcome<T> {
-    if is_session() {
-        run().into()
-    } else {
-        Outcome::NotApplicable
-    }
+    Outcome::when(is_session(), run)
 }
 
 fn bounds(window: &super::Window) -> Option<Bounds> {

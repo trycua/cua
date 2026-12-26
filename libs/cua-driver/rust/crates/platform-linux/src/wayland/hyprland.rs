@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::compositor_peer::{
-    peer_pid, wayland_connection_with_timeout, wayland_socket_with_timeout,
+    connect_unix, declares_desktop, peer_pid, wayland_connection_with_timeout,
+    wayland_socket_with_timeout,
 };
 
 const IPC_SOCKET: &str = ".socket.sock";
@@ -192,18 +193,6 @@ pub struct Window {
     pub focus_order: i64,
 }
 
-fn is_hyprland_desktop() -> bool {
-    desktop_names_hyprland(std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref())
-}
-
-fn desktop_names_hyprland(desktops: Option<&str>) -> bool {
-    desktops.is_some_and(|desktops| {
-        desktops
-            .split(':')
-            .any(|desktop| desktop.trim().eq_ignore_ascii_case("hyprland"))
-    })
-}
-
 /// Whether this session is Hyprland. Attests once that the Hyprland IPC socket
 /// and `WAYLAND_DISPLAY` are served by the same compositor process so a stale
 /// or inherited `HYPRLAND_INSTANCE_SIGNATURE` does not hijack or hard-error a
@@ -218,7 +207,7 @@ pub fn is_session() -> bool {
     }
     let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_TIMEOUT);
     let ipc = connect_instance(deadline, None).map(|instance| instance.ipc);
-    Hyprland.detect(ipc, is_hyprland_desktop(), deadline)
+    Hyprland.detect(ipc, declares_desktop("hyprland"), deadline)
 }
 
 pub(super) fn ipc_path() -> Result<PathBuf> {
@@ -278,16 +267,9 @@ fn instance_dirs(runtime: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn connect_unix_with_timeout(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
-    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-    let addr = socket2::SockAddr::unix(path)?;
-    socket.connect_timeout(&addr, timeout)?;
-    Ok(socket.into())
-}
-
 /// The process serving `WAYLAND_DISPLAY`.
 fn wayland_peer_pid(deadline: Instant) -> Result<libc::pid_t> {
-    let wayland = wayland_socket_with_timeout(query_time_remaining(deadline)?)?;
+    let wayland = wayland_socket_with_timeout(Hyprland.remaining(deadline)?)?;
     peer_pid(wayland.as_raw_fd())
 }
 
@@ -308,8 +290,8 @@ fn scan_instances(
 ) -> Result<Option<Instance>> {
     if let Some(wayland_peer) = wayland_peer.or_else(|| wayland_peer_pid(deadline).ok()) {
         for dir in instance_dirs(runtime) {
-            let timeout = query_time_remaining(deadline)?;
-            let Ok(ipc) = connect_unix_with_timeout(&dir.join(IPC_SOCKET), timeout) else {
+            let timeout = Hyprland.remaining(deadline)?;
+            let Ok(ipc) = connect_unix(&dir.join(IPC_SOCKET), timeout) else {
                 continue;
             };
             if peer_pid(ipc.as_raw_fd()).is_ok_and(|peer| peer == wayland_peer) {
@@ -317,7 +299,7 @@ fn scan_instances(
             }
         }
     }
-    query_time_remaining(deadline)?;
+    Hyprland.remaining(deadline)?;
     Ok(None)
 }
 
@@ -336,7 +318,7 @@ fn connect_instance(deadline: Instant, wayland_peer: Option<libc::pid_t>) -> Res
     } else {
         let dir = configured_instance_dir()?;
         let path = dir.join(IPC_SOCKET);
-        match connect_unix_with_timeout(&path, query_time_remaining(deadline)?) {
+        match connect_unix(&path, Hyprland.remaining(deadline)?) {
             Ok(ipc) => return Ok(Instance { dir, ipc }),
             Err(error) => {
                 let gone = matches!(
@@ -416,7 +398,7 @@ fn query<T: serde::de::DeserializeOwned>(command: &str) -> Result<T> {
             // desktop. Validate and open WAYLAND_DISPLAY first so a missing,
             // empty, invalid, or unreachable WAYLAND_DISPLAY is reported
             // directly instead of being masked by a missing IPC socket.
-            let wayland = wayland_connection_with_timeout(query_time_remaining(deadline)?)?;
+            let wayland = wayland_connection_with_timeout(Hyprland.remaining(deadline)?)?;
             let peer = peer_pid(wayland.backend().poll_fd().as_raw_fd())?;
             let ipc = attested_ipc_connection(deadline, peer)?;
             if expected_peer.is_some_and(|expected| expected != peer) {
@@ -430,15 +412,7 @@ fn query<T: serde::de::DeserializeOwned>(command: &str) -> Result<T> {
 
 /// What is left of `cap` once capped by the action's deadline.
 fn action_capped(cap: Duration) -> Result<Duration> {
-    query_time_remaining(cua_driver_core::desktop_state::foreground::operation_deadline(cap))
-}
-
-fn query_time_remaining(deadline: Instant) -> Result<Duration> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(io::Error::new(io::ErrorKind::TimedOut, "Hyprland IPC query timed out").into());
-    }
-    Ok(remaining)
+    Hyprland.remaining(cua_driver_core::desktop_state::foreground::operation_deadline(cap))
 }
 
 fn is_query_timeout(error: &anyhow::Error) -> bool {
@@ -467,12 +441,13 @@ fn query_with<T: serde::de::DeserializeOwned>(
         "j/monitors" | "j/clients" | "j/activewindow" | "j/cursorpos" | "j/locked"
     );
     for attempt in 1..=QUERY_MAX_ATTEMPTS {
-        query_time_remaining(deadline)?;
+        Hyprland.remaining(deadline)?;
         let attempt_deadline = deadline.min(Instant::now() + per_attempt);
         // Connection and peer-attestation errors are permanent. Only read-only
         // request/reply timeouts below are eligible for a new query.
         let mut ipc = connect(attempt_deadline)?;
-        let reply = query_time_remaining(attempt_deadline)
+        let reply = Hyprland
+            .remaining(attempt_deadline)
             .and_then(|remaining| read_reply(&mut ipc, command.as_bytes(), remaining));
         match reply {
             Ok(bytes) => {
@@ -508,7 +483,7 @@ fn read_reply(stream: &mut UnixStream, command: &[u8], timeout: Duration) -> Res
     let mut reply = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        let remaining = query_time_remaining(deadline)?;
+        let remaining = Hyprland.remaining(deadline)?;
         stream.set_read_timeout(Some(remaining))?;
         let count = stream
             .read(&mut chunk)
@@ -732,21 +707,8 @@ pub(super) fn composite_desktop_capture() -> Option<Result<CapturedImage>> {
 
 /// The desktop frame and whether capturing it needs per-output composition
 /// (more than one monitor in the layout), read from one compositor snapshot.
-pub struct DesktopCapturePlan {
-    pub frame: DesktopFrame,
-    pub composite: bool,
-}
-
-pub fn desktop_capture_plan() -> Result<DesktopCapturePlan> {
-    desktop_capture_plan_from_monitors(query("j/monitors")?)
-}
-
-fn desktop_capture_plan_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<DesktopCapturePlan> {
-    let composite = monitors.len() > 1;
-    Ok(DesktopCapturePlan {
-        frame: desktop_frame_from_monitors(&monitors)?,
-        composite,
-    })
+fn desktop_capture_plan(monitors: &[DisplayMonitor]) -> Result<(DesktopFrame, bool)> {
+    Ok((desktop_frame_from_monitors(monitors)?, monitors.len() > 1))
 }
 
 pub(super) fn capture_output(name: &str) -> Result<image::RgbaImage> {
@@ -1448,7 +1410,7 @@ mod tests {
         }
         assert!(!is_query_timeout(&anyhow::anyhow!("identity unproven")));
         assert!(is_query_timeout(
-            &query_time_remaining(Instant::now()).unwrap_err()
+            &Hyprland.remaining(Instant::now()).unwrap_err()
         ));
     }
 
@@ -1794,16 +1756,15 @@ mod tests {
 
     #[test]
     fn capture_plan_composes_every_layout_with_more_than_one_monitor() {
-        let plan = desktop_capture_plan_from_monitors(vec![monitor_at("A", 0, 0)]).unwrap();
-        assert!(!plan.composite);
+        let (_, composite) = desktop_capture_plan(&[monitor_at("A", 0, 0)]).unwrap();
+        assert!(!composite);
         // A second monitor, even in standby, means the generic capture (which
         // copies one output) cannot be trusted to be the frame.
         let mut standby = monitor_at("B", 1920, 0);
         standby.dpms_status = false;
-        let plan =
-            desktop_capture_plan_from_monitors(vec![monitor_at("A", 0, 0), standby]).unwrap();
-        assert!(plan.composite);
-        assert_eq!((plan.frame.width, plan.frame.outputs.len()), (1920, 1));
+        let (frame, composite) = desktop_capture_plan(&[monitor_at("A", 0, 0), standby]).unwrap();
+        assert!(composite);
+        assert_eq!((frame.width, frame.outputs.len()), (1920, 1));
     }
 
     #[test]
@@ -2330,7 +2291,8 @@ mod tests {
             (Some("hyprland"), true),
             (Some("wlroots: Hyprland "), true),
         ] {
-            assert_eq!(desktop_names_hyprland(value), expected, "{value:?}");
+            let named = value.is_some_and(|value| crate::desktop::lists_desktop(value, "hyprland"));
+            assert_eq!(named, expected, "{value:?}");
         }
     }
 

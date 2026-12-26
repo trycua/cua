@@ -35,6 +35,12 @@ impl Window {
     }
 }
 
+/// The `(pid, id)` of the focused window, `None` when none has focus.
+pub(super) fn focused(windows: &[Window]) -> Option<(u32, u64)> {
+    let window = windows.iter().find(|window| window.focused)?;
+    Some((window.pid, window.id))
+}
+
 pub fn snapshot() -> Option<Vec<Window>> {
     umbriel_ipc::list_windows().or_else(sway_ipc::list_windows)
 }

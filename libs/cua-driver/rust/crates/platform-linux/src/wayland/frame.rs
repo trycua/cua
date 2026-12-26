@@ -3,6 +3,7 @@
 
 //! Logical output geometry shared by desktop capture, window rebasing and input.
 
+use super::geometry::Rect;
 use crate::routes::Backend;
 use anyhow::{bail, Context, Result};
 
@@ -32,6 +33,17 @@ pub struct FrameOutput {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+}
+
+impl FrameOutput {
+    pub(super) fn rect(&self) -> Rect {
+        Rect {
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+        }
+    }
 }
 
 /// The desktop action frame: the bounding box of every powered output
@@ -66,13 +78,7 @@ impl DesktopFrame {
     /// in standby, where the compositor would move the pointer to some other
     /// output edge instead of the point the caller saw.
     pub fn output_contains_layout(&self, x: i32, y: i32) -> bool {
-        self.outputs.iter().any(|o| {
-            let (x, y) = (i64::from(x), i64::from(y));
-            x >= i64::from(o.x)
-                && y >= i64::from(o.y)
-                && x < i64::from(o.x) + i64::from(o.width)
-                && y < i64::from(o.y) + i64::from(o.height)
-        })
+        self.outputs.iter().any(|o| o.rect().contains(x, y))
     }
 
     /// Move window geometry from layout coordinates into this frame, so it
@@ -96,8 +102,8 @@ impl Backend {
         for output in &outputs {
             x = x.min(output.x);
             y = y.min(output.y);
-            right = right.max(i64::from(output.x) + i64::from(output.width));
-            bottom = bottom.max(i64::from(output.y) + i64::from(output.height));
+            right = right.max(output.rect().right());
+            bottom = bottom.max(output.rect().bottom());
             scale = scale.max(output.scale);
         }
         let width = u32::try_from(right - i64::from(x))?;

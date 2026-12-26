@@ -106,6 +106,13 @@ fn hyprland_serves_display() -> bool {
     }
 }
 
+/// Whether `desktops`, a colon-separated `XDG_CURRENT_DESKTOP`, lists `name`.
+pub(crate) fn lists_desktop(desktops: &str, name: &str) -> bool {
+    desktops
+        .split(':')
+        .any(|desktop| desktop.trim().eq_ignore_ascii_case(name))
+}
+
 /// `hyprland_serves_display` is asked only when a desktop name is the one sign
 /// of Hyprland.
 fn classify(
@@ -121,13 +128,7 @@ fn classify(
     // (for example a service started before the compositor) still names
     // itself in the desktop variables. Without reachable IPC (for example in a
     // sandbox) the name alone would only cost it the generic Wayland routes.
-    let names_hyprland = |name| {
-        text(name).is_some_and(|value| {
-            value
-                .split(':')
-                .any(|part| part.trim().eq_ignore_ascii_case("hyprland"))
-        })
-    };
+    let names_hyprland = |name| text(name).is_some_and(|value| lists_desktop(&value, "hyprland"));
     let compositor = if text("CUA_INJECT_SOCKET").is_some_and(|socket| !socket.is_empty()) {
         Compositor::Injected
     } else if set("HYPRLAND_INSTANCE_SIGNATURE") {

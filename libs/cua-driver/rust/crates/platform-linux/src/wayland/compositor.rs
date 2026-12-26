@@ -21,7 +21,7 @@ use crate::routes::{
 };
 use crate::x11::WindowInfo;
 use anyhow::{Context, Result};
-use cua_driver_core::desktop_state::foreground::identity;
+use cua_driver_core::desktop_state::foreground::{identity, operation_deadline};
 use cua_driver_core::desktop_state::Window;
 use cua_driver_core::image_utils::CapturedImage;
 use std::time::{Duration, Instant};
@@ -369,6 +369,12 @@ pub(super) fn run_scoped<T>(
 
 /// How long a lookup of the focused process may take.
 pub(super) const FOCUSED_PID_CAP: Duration = Duration::from_millis(500);
+
+/// The focused process on an adapter that reads focus as a `(pid, id)`.
+pub(super) fn focused_pid(read: impl FnOnce(Instant) -> Result<Option<(u32, u64)>>) -> Option<u32> {
+    let deadline = operation_deadline(FOCUSED_PID_CAP);
+    read(deadline).ok().flatten().map(|(pid, _)| pid)
+}
 
 /// How long a compositor may take to apply and report a focus change.
 pub(super) const FOCUS_CONFIRM_CAP: Duration = Duration::from_millis(500);

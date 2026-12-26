@@ -15,6 +15,12 @@ use std::time::{Duration, Instant};
 pub(super) use crate::proc_fs::peer_pid;
 use crate::wayland_display::{resolve_socket_path, IpcCompositor, IpcSocketState};
 
+/// Whether `XDG_CURRENT_DESKTOP` names `desktop`.
+pub(super) fn declares_desktop(desktop: &str) -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP")
+        .is_ok_and(|desktops| crate::desktop::lists_desktop(&desktops, desktop))
+}
+
 pub(super) fn connect_unix(path: &Path, timeout: Duration) -> std::io::Result<UnixStream> {
     if timeout.is_zero() {
         return Err(std::io::ErrorKind::TimedOut.into());

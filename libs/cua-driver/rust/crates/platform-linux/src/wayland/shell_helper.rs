@@ -75,16 +75,13 @@ pub fn available() -> bool {
 /// keeps a daemon started without `XDG_CURRENT_DESKTOP` from treating GNOME
 /// as a compositor with no Shell at all.
 pub fn gnome_shell_session() -> bool {
-    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktops| {
-        desktops
-            .split(':')
-            .any(|desktop| desktop.eq_ignore_ascii_case("gnome"))
-    }) || SessionShellProbe {
-        deadline: operation_deadline(CALL_CAP),
-        recheck_after_version_timeout: false,
-    }
-    .name_owner(COMPOSITOR_DEST)
-    .is_some()
+    super::compositor_peer::declares_desktop("gnome")
+        || SessionShellProbe {
+            deadline: operation_deadline(CALL_CAP),
+            recheck_after_version_timeout: false,
+        }
+        .name_owner(COMPOSITOR_DEST)
+        .is_some()
 }
 
 /// Whether the helper plays pose tracks ([`POSE_CURSOR_API_VERSION`]).
@@ -764,31 +761,25 @@ fn parse_shell_windows(raw: &str, filter_pid: Option<u32>) -> Option<Vec<ShellWi
     )
 }
 
+/// Send one cursor command. Best effort: a helper that is gone or refuses
+/// leaves only the drawn cursor behind.
+fn cursor(method: &str, args: &[String]) -> bool {
+    gdbus_call(method, args, operation_deadline(CALL_CAP)).is_some()
+}
+
 /// Glide the agent cursor to screen `(x, y)`.
 pub fn move_cursor(x: i32, y: i32) {
-    let _ = gdbus_call(
-        "MoveCursor",
-        &[x.to_string(), y.to_string()],
-        operation_deadline(CALL_CAP),
-    );
+    cursor("MoveCursor", &[x.to_string(), y.to_string()]);
 }
 
 /// Snap + pulse the agent cursor at screen `(x, y)` (a click indicator).
 pub fn click_pulse(x: i32, y: i32) {
-    let _ = gdbus_call(
-        "ClickPulse",
-        &[x.to_string(), y.to_string()],
-        operation_deadline(CALL_CAP),
-    );
+    cursor("ClickPulse", &[x.to_string(), y.to_string()]);
 }
 
 /// Set the stable session-specific fill color for the compositor cursor.
 pub fn set_cursor_color(fill_color: &str) {
-    let _ = gdbus_call(
-        "SetCursorColor",
-        &[fill_color.to_owned()],
-        operation_deadline(CALL_CAP),
-    );
+    cursor("SetCursorColor", &[fill_color.to_owned()]);
 }
 
 /// Update the compositor-owned cursor's semantic action state.
@@ -796,50 +787,33 @@ pub fn set_cursor_color(fill_color: &str) {
 /// Callers gate this method on helper v8 so an older helper cannot silently
 /// render the retired cursor artwork.
 pub fn set_cursor_state(action: &str, delivery: &str, target: &str, active: bool) {
-    let _ = gdbus_call(
+    let active = active.to_string();
+    cursor(
         "SetCursorState",
-        &[
-            action.to_owned(),
-            delivery.to_owned(),
-            target.to_owned(),
-            active.to_string(),
-        ],
-        operation_deadline(CALL_CAP),
+        &[action, delivery, target, &active].map(str::to_owned),
     );
 }
 
 /// Set the resting float and halo the compositor cursor paints
 /// ([`cursor_overlay::pose_stream::PoseLook::to_json`]). Helper API 11.
 pub fn set_cursor_look(look_json: &str) {
-    let _ = gdbus_call(
-        "SetCursorLook",
-        &[look_json.to_owned()],
-        operation_deadline(CALL_CAP),
-    );
+    cursor("SetCursorLook", &[look_json.to_owned()]);
 }
 
 /// Play a planned move on the compositor cursor
 /// ([`cursor_overlay::pose_stream::PoseTrack::to_json`]). Helper API 11.
 pub fn play_cursor_path(track_json: &str) {
-    let _ = gdbus_call(
-        "PlayCursorPath",
-        &[track_json.to_owned()],
-        operation_deadline(CALL_CAP),
-    );
+    cursor("PlayCursorPath", &[track_json.to_owned()]);
 }
 
 /// Set the renderer-visible public session label for the compositor cursor.
 pub fn set_session_label(label: &str) {
-    let _ = gdbus_call(
-        "SetSessionLabel",
-        &[label.to_owned()],
-        operation_deadline(CALL_CAP),
-    );
+    cursor("SetSessionLabel", &[label.to_owned()]);
 }
 
 /// Hide the agent cursor. Returns whether the verified helper accepted the call.
 pub fn hide_cursor() -> bool {
-    gdbus_call("HideCursor", &[], operation_deadline(CALL_CAP)).is_some()
+    cursor("HideCursor", &[])
 }
 
 #[cfg(test)]

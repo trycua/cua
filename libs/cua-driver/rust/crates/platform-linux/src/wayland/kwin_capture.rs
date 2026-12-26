@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::capture::WindowMinimized;
-use super::compositor_peer::session;
+use super::compositor_peer::{declares_desktop, session};
 use super::connection::{client_state, Client, Global, Globals};
 use super::identity::{windows as ids, PopupRecord, Source};
 use cua_driver_core::image_utils::RgbaFrame;
@@ -196,12 +196,7 @@ pub(crate) fn mark_session_recognized() {
 /// Whether this session is confirmed to be KWin (either previously enumerated
 /// via KWin or `XDG_CURRENT_DESKTOP` explicitly names `KDE`).
 pub(crate) fn is_confirmed_session() -> bool {
-    session().kwin
-        || std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
-            desktop
-                .split(':')
-                .any(|name| name.trim().eq_ignore_ascii_case("kde"))
-        })
+    session().kwin || declares_desktop("kde")
 }
 
 /// Whether this session could be KWin, so other compositors skip its probes.
@@ -213,10 +208,7 @@ pub(crate) fn may_be_session() -> bool {
 
 fn desktop_may_be_kde(desktop: Option<&str>) -> bool {
     desktop.is_none_or(|desktop| {
-        desktop.trim().is_empty()
-            || desktop
-                .split(':')
-                .any(|name| name.trim().eq_ignore_ascii_case("kde"))
+        desktop.trim().is_empty() || crate::desktop::lists_desktop(desktop, "kde")
     })
 }
 

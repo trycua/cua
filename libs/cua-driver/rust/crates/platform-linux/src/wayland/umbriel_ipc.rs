@@ -11,10 +11,9 @@
 //! PID matches `WAYLAND_DISPLAY`, and finishes by its deadline.
 
 use super::capture::{exact_toplevel, screencopy_output};
-use super::compositor::{
-    tree_transaction, Body, Focused, Listing, WaylandCompositor, FOCUSED_PID_CAP,
-};
+use super::compositor::{focused_pid, tree_transaction, Body, Focused, Listing, WaylandCompositor};
 use super::frame::{DesktopFrame, DesktopSnapshot, FrameOutput};
+use super::geometry::Rect;
 use super::identity::windows as ids;
 use super::windows::{apply_pid_filter, window_info};
 use crate::input::Request;
@@ -40,7 +39,7 @@ const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 /// stays safely below JS `Number.MAX_SAFE_INTEGER` (2^53 - 1).
 const WINDOW_ID_HEX_DIGITS: usize = 13;
 
-use super::window_tree::{Surface, Window};
+use super::window_tree::{self, Surface, Window};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 struct OutputPos {
@@ -175,17 +174,14 @@ fn request(payload: &[u8], deadline: Instant) -> Result<Value> {
     request_on_stream(&mut stream, payload, deadline)
 }
 
-fn rects_intersect(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
-    let (ax, ay, aw, ah) = a;
-    let (bx, by, bw, bh) = b;
-    if aw <= 0 || ah <= 0 || bw <= 0 || bh <= 0 {
-        return false;
+/// A reported rectangle, whose size is negative when the server has none.
+fn layout_rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
+    Rect {
+        x,
+        y,
+        width: width.max(0) as u32,
+        height: height.max(0) as u32,
     }
-    let ax2 = i64::from(ax) + i64::from(aw);
-    let ay2 = i64::from(ay) + i64::from(ah);
-    let bx2 = i64::from(bx) + i64::from(bw);
-    let by2 = i64::from(by) + i64::from(bh);
-    i64::from(ax) < bx2 && ax2 > i64::from(bx) && i64::from(ay) < by2 && ay2 > i64::from(by)
 }
 
 fn parse_windows_with_outputs(
@@ -194,21 +190,14 @@ fn parse_windows_with_outputs(
 ) -> Result<Vec<Window>> {
     let raw_windows: Vec<RawWindow> =
         serde_json::from_value(windows_val).context("invalid Umbriel windows payload")?;
-    let output_rects: HashMap<String, (i32, i32, i32, i32)> = outputs_val
+    let output_rects: HashMap<String, Rect> = outputs_val
         .and_then(|v| serde_json::from_value::<Vec<RawOutput>>(v).ok())
         .unwrap_or_default()
         .into_iter()
         .filter(|o| o.enabled && o.logical_size.width > 0 && o.logical_size.height > 0)
         .map(|o| {
-            (
-                o.name,
-                (
-                    o.position.x,
-                    o.position.y,
-                    o.logical_size.width,
-                    o.logical_size.height,
-                ),
-            )
+            let (at, size) = (o.position, o.logical_size);
+            (o.name, layout_rect(at.x, at.y, size.width, size.height))
         })
         .collect();
 
@@ -224,11 +213,10 @@ fn parse_windows_with_outputs(
         let Some(id) = parse_window_id(&raw.id) else {
             continue;
         };
+        let rect = layout_rect(raw.x, raw.y, raw.w, raw.h);
         let in_output = output_rects
             .get(&raw.output)
-            .is_none_or(|&(ox, oy, ow, oh)| {
-                rects_intersect((raw.x, raw.y, raw.w, raw.h), (ox, oy, ow, oh))
-            });
+            .is_none_or(|output| rect.intersects(output));
         let visible = raw.visible
             && !raw.minimized
             && !raw.tab_hidden
@@ -242,10 +230,10 @@ fn parse_windows_with_outputs(
             pid,
             title: raw.title,
             app_id: raw.app_id,
-            x: raw.x,
-            y: raw.y,
-            width: raw.w.max(0) as u32,
-            height: raw.h.max(0) as u32,
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
             focused: raw.active,
             visible,
             fullscreen: raw.fullscreen,
@@ -371,10 +359,7 @@ pub fn list_windows() -> Option<Vec<Window>> {
 
 /// The globally active Umbriel window's `(pid, id)` by `deadline`.
 pub fn focused(deadline: Instant) -> Result<Option<(u32, u64)>> {
-    Ok(query_windows(deadline)?
-        .into_iter()
-        .find(|window| window.focused)
-        .map(|window| (window.pid, window.id)))
+    Ok(window_tree::focused(&query_windows(deadline)?))
 }
 
 /// Focus exact Umbriel window `id` of `pid` and read the focus back by `deadline`.
@@ -445,30 +430,22 @@ impl WaylandCompositor for Adapter {
     }
 
     fn window_pid(&self, id: u64) -> Outcome<Option<u32>> {
-        if !is_session() {
-            return Outcome::NotApplicable;
-        }
-        Outcome::Done(super::window_tree::by_id(id).map(|window| window.pid))
+        Outcome::when(is_session(), || {
+            Ok(window_tree::by_id(id).map(|window| window.pid))
+        })
     }
 
     fn focused_pid(&self) -> Outcome<Option<u32>> {
-        if !is_session() {
-            return Outcome::NotApplicable;
-        }
-        let focused = focused(operation_deadline(FOCUSED_PID_CAP));
-        Outcome::Done(focused.ok().flatten().map(|(pid, _)| pid))
+        Outcome::when(is_session(), || Ok(focused_pid(focused)))
     }
 
     fn window_in_use(&self, pid: u32) -> Outcome<Option<u64>> {
         let windows = list_windows().unwrap_or_default();
-        Outcome::Done(super::window_tree::by_pid(&windows, pid).map(|window| window.id))
+        Outcome::Done(window_tree::by_pid(&windows, pid).map(|window| window.id))
     }
 
     fn activate(&self, _req: Request<'_>, id: u64, pid: Option<u32>) -> Outcome<()> {
-        if !is_session() {
-            return Outcome::NotApplicable;
-        }
-        activate(id, pid).into()
+        Outcome::when(is_session(), || activate(id, pid))
     }
 
     fn with_focus(

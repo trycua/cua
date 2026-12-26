@@ -19,7 +19,6 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use core_graphics::event::{CGEvent, CGEventFlags, CGEventType, CGMouseButton};
-use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -212,7 +211,7 @@ impl ReleasePoster for HidReleasePoster {
             HeldMouseButton::Right => (CGEventType::RightMouseUp, CGMouseButton::Right),
             HeldMouseButton::Middle => (CGEventType::OtherMouseUp, CGMouseButton::Center),
         };
-        let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+        let Ok(source) = super::source::agent_event_source() else {
             return false;
         };
         let point = CGPoint::new(point.0, point.1);
@@ -224,7 +223,7 @@ impl ReleasePoster for HidReleasePoster {
     }
 
     fn modifier_up(&self, key_code: u16) -> bool {
-        let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+        let Ok(source) = super::source::agent_event_source() else {
             return false;
         };
         let Ok(event) = CGEvent::new_keyboard_event(source, key_code, false) else {
@@ -240,7 +239,6 @@ fn post_release(event: &CGEvent) -> bool {
     if cfg!(test) {
         return false;
     }
-    super::source::stamp_agent_event(event);
     event.post(core_graphics::event::CGEventTapLocation::HID);
     true
 }

@@ -140,7 +140,7 @@ pub struct TappedEvent {
 /// type that is not input. `own_pid` is this process.
 pub fn classify(event: TappedEvent, own_pid: i64, timestamp_ms: u64) -> Option<PhysicalInputEvent> {
     if event.source_user_data == AGENT_EVENT_SOURCE_USER_DATA {
-        // The driver's own event: tagged by `input::source` when it posts.
+        // The driver's own event: tagged by `input::source` when it is made.
         return None;
     }
     // Hardware events carry no source process. One that names this process
@@ -391,8 +391,6 @@ fn start() -> Result<&'static str, NotArmed> {
         .ok()
         .flatten()
         .ok_or(NotArmed::TapNotCreated)?;
-    // Tag first: no untagged event of ours may reach an armed controller.
-    super::source::enable_tagging();
     cua_driver_core::preemption::arm(controller);
     Ok(location)
 }

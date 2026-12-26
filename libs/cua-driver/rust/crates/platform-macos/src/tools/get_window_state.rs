@@ -696,6 +696,9 @@ enum ObservedAxState {
     NotWalked,
     /// The AX walk stopped because the app stopped answering accessibility.
     AppUnresponsive,
+    /// The AX walk failed with `kAXErrorAPIDisabled` (process-wide or macOS
+    /// 27.3+ per-app Accessibility denial).
+    AccessibilityDenied(cua_driver_core::background_input::AccessibilityDeniedScope),
     /// The AX walk found no `AXWindow` or `AXSheet` matching `window_id`.
     Unresolved,
     /// The AX walk matched `window_id` to an `AXWindow` or `AXSheet`.
@@ -705,6 +708,7 @@ enum ObservedAxState {
 fn observed_ax_state(
     tree_result: Option<&crate::ax::tree::TreeWalkResult>,
     window_scope: Option<&crate::ax::WindowScope>,
+    denied_scope: impl FnOnce() -> cua_driver_core::background_input::AccessibilityDeniedScope,
 ) -> ObservedAxState {
     let Some(tree) = tree_result else {
         return ObservedAxState::NotWalked;
@@ -714,6 +718,12 @@ fn observed_ax_state(
     }
     match window_scope {
         Some(crate::ax::WindowScope::Matched) => ObservedAxState::Matched,
+        Some(crate::ax::WindowScope::AxUnresolved {
+            ax_windows_error: Some(error),
+            ..
+        }) if *error == crate::ax::bindings::kAXErrorAPIDisabled => {
+            ObservedAxState::AccessibilityDenied(denied_scope())
+        }
         Some(crate::ax::WindowScope::AxUnresolved { .. }) => ObservedAxState::Unresolved,
         _ => ObservedAxState::NotWalked,
     }
@@ -753,6 +763,20 @@ fn short_circuit_background_facts(
         // WindowServer scan is unnecessary here.
         locked_on_screen_siblings: None,
         app_unresponsive,
+        accessibility_denied: None,
+    }
+}
+
+fn accessibility_denied_background_facts(
+    scope: cua_driver_core::background_input::AccessibilityDeniedScope,
+) -> cua_driver_core::background_input::BackgroundTargetFacts {
+    cua_driver_core::background_input::BackgroundTargetFacts {
+        accessibility_denied: Some(scope),
+        ..short_circuit_background_facts(
+            cua_driver_core::background_input::WindowServerOwnership::SamePid,
+            false,
+            false,
+        )
     }
 }
 
@@ -814,6 +838,9 @@ fn classify_observed_background_facts(
                     true,
                 ));
             }
+            ObservedAxState::AccessibilityDenied(scope) => {
+                return FastBackgroundFacts::Ready(accessibility_denied_background_facts(scope));
+            }
             ObservedAxState::Unresolved => {
                 return FastBackgroundFacts::Ready(short_circuit_background_facts(
                     WindowServerOwnership::SamePid,
@@ -863,11 +890,20 @@ enum ListedWindow<W> {
 
 type MappedWindowUnion<W> = (Vec<(u32, W)>, bool);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WindowUnionRead<W> {
+    Loaded(MappedWindowUnion<W>),
+    ApiDisabled,
+}
+
 trait BackgroundFactsSource {
     type Window;
 
     fn is_screen_locked(&mut self) -> BoundedRead<bool>;
     fn has_app(&mut self) -> BoundedRead<bool>;
+    fn accessibility_denied_scope(
+        &self,
+    ) -> cua_driver_core::background_input::AccessibilityDeniedScope;
     fn read_app_hidden(&mut self) -> BoundedRead<Option<bool>>;
     fn read_window_minimized(&mut self, window: &Self::Window) -> BoundedRead<Option<bool>>;
     fn find_listed_window(&mut self, window_id: u32) -> BoundedRead<ListedWindow<Self::Window>>;
@@ -875,7 +911,7 @@ trait BackgroundFactsSource {
         &mut self,
         window_id: u32,
         allow_off_space_probe: bool,
-    ) -> BoundedRead<MappedWindowUnion<Self::Window>>;
+    ) -> BoundedRead<WindowUnionRead<Self::Window>>;
     fn window_has_attached_sheet(
         &mut self,
         window: &Self::Window,
@@ -913,6 +949,7 @@ fn matched_background_facts(
         screen_locked: false,
         locked_on_screen_siblings: None,
         app_unresponsive: false,
+        accessibility_denied: None,
     }
 }
 
@@ -991,6 +1028,9 @@ fn resolve_background_facts_with<S: BackgroundFactsSource>(
                 true,
             ));
         }
+        ObservedAxState::AccessibilityDenied(scope) => {
+            return BoundedRead::Resolved(accessibility_denied_background_facts(scope));
+        }
         ObservedAxState::Unresolved => {
             return BoundedRead::Resolved(short_circuit_background_facts(
                 WindowServerOwnership::SamePid,
@@ -1022,10 +1062,8 @@ fn resolve_background_facts_with<S: BackgroundFactsSource>(
                 return read_visibility_and_finish(source, &target);
             }
             BoundedRead::Resolved(ListedWindow::ApiDisabled) => {
-                return BoundedRead::Resolved(short_circuit_background_facts(
-                    WindowServerOwnership::SamePid,
-                    false,
-                    false,
+                return BoundedRead::Resolved(accessibility_denied_background_facts(
+                    source.accessibility_denied_scope(),
                 ));
             }
             BoundedRead::Resolved(ListedWindow::NotFound) => {}
@@ -1035,7 +1073,12 @@ fn resolve_background_facts_with<S: BackgroundFactsSource>(
 
     let (mapped, all_windows_read) =
         match source.load_window_union(request.window_id, request.allow_off_space_probe) {
-            BoundedRead::Resolved(result) => result,
+            BoundedRead::Resolved(WindowUnionRead::Loaded(result)) => result,
+            BoundedRead::Resolved(WindowUnionRead::ApiDisabled) => {
+                return BoundedRead::Resolved(accessibility_denied_background_facts(
+                    source.accessibility_denied_scope(),
+                ));
+            }
             BoundedRead::TimedOut => return BoundedRead::TimedOut,
         };
     let target_index = match locate_target_or_sheet_owner(source, &mapped, request.window_id) {
@@ -1200,6 +1243,12 @@ impl BackgroundFactsSource for LiveBackgroundFactsSource {
         BoundedRead::Resolved(self.app.is_some())
     }
 
+    fn accessibility_denied_scope(
+        &self,
+    ) -> cua_driver_core::background_input::AccessibilityDeniedScope {
+        crate::permissions::accessibility_scope().to_denied_scope()
+    }
+
     fn read_app_hidden(&mut self) -> BoundedRead<Option<bool>> {
         let Some(ref app) = self.app else {
             return BoundedRead::Resolved(None);
@@ -1264,21 +1313,26 @@ impl BackgroundFactsSource for LiveBackgroundFactsSource {
         &mut self,
         window_id: u32,
         allow_off_space_probe: bool,
-    ) -> BoundedRead<MappedWindowUnion<Self::Window>> {
+    ) -> BoundedRead<WindowUnionRead<Self::Window>> {
         if !self.ensure_chromium_if_needed() {
             return BoundedRead::TimedOut;
         }
         let Some(ref app) = self.app else {
-            return BoundedRead::Resolved((Vec::new(), false));
+            return BoundedRead::Resolved(WindowUnionRead::Loaded((Vec::new(), false)));
         };
         if !cap_ax_timeout(app, self.deadline) {
             return BoundedRead::TimedOut;
         }
-        // Pass `None` so `copy_ax_window_union` skips `window_space_view_by_id`
-        // and `SpaceQuery`; off-Space remote-token probing uses the already
-        // observed preflight Space flag and live description instead.
-        let (windows, complete) =
-            unsafe { crate::ax::bindings::copy_ax_window_union(**app, self.pid, None) };
+        // Pass `None` so `copy_ax_window_union_checked` skips
+        // `window_space_view_by_id` and `SpaceQuery`; off-Space remote-token
+        // probing uses the already observed preflight Space flag and live
+        // description instead.
+        let union =
+            unsafe { crate::ax::bindings::copy_ax_window_union_checked(**app, self.pid, None) };
+        if union.api_disabled {
+            return BoundedRead::Resolved(WindowUnionRead::ApiDisabled);
+        }
+        let (windows, complete) = (union.windows, union.complete);
         if remaining_until(self.deadline).is_none() {
             return BoundedRead::TimedOut;
         }
@@ -1316,7 +1370,7 @@ impl BackgroundFactsSource for LiveBackgroundFactsSource {
                 return BoundedRead::TimedOut;
             }
         }
-        BoundedRead::Resolved((mapped, complete))
+        BoundedRead::Resolved(WindowUnionRead::Loaded((mapped, complete)))
     }
 
     fn window_has_attached_sheet(
@@ -2072,6 +2126,7 @@ impl super::backend::Native {
             degradation,
             observed_screen_locked == Some(BoundedRead::Resolved(true)),
         );
+        let mut observed_denied_scope = None;
         match degradation {
             Degradation::None => {}
             Degradation::ScreenLocked => {
@@ -2114,6 +2169,17 @@ impl super::backend::Native {
                                can reach it: background and foreground input both fail \
                                until it recovers. Re-snapshot in a moment; the screenshot \
                                in this response is still the requested window."
+                });
+            }
+            Degradation::AccessibilityDenied => {
+                let scope = crate::permissions::accessibility_scope().to_denied_scope();
+                observed_denied_scope = Some(scope);
+                structured["degraded"] = serde_json::json!(true);
+                structured["degraded_reason"] =
+                    serde_json::json!(accessibility_denied_degraded_reason(window_id, pid, scope));
+                structured["escalation"] = serde_json::json!({
+                    "recommended": "grant_accessibility",
+                    "reason": accessibility_denied_escalation(scope),
                 });
             }
             Degradation::AxAppLaunching => {
@@ -2190,7 +2256,10 @@ impl super::backend::Native {
             let keyboard_action = super::window_keyboard_action(
                 cua_driver_core::background_input::BackgroundAction::GenericKey,
             );
-            let ax_state = observed_ax_state(tree_result.as_ref(), window_scope.as_ref());
+            let ax_state = observed_ax_state(tree_result.as_ref(), window_scope.as_ref(), || {
+                observed_denied_scope
+                    .unwrap_or_else(|| crate::permissions::accessibility_scope().to_denied_scope())
+            });
             let facts = match classify_observed_background_facts(
                 pid,
                 &live_lookup,
@@ -2494,6 +2563,11 @@ enum Degradation {
     /// blocked), before or during the walk. Outranks the window-scope rungs:
     /// an unresolved window is then a symptom, not the cause (#9253).
     AppUnresponsive,
+    /// Accessibility explicitly refused requests for this app with
+    /// `kAXErrorAPIDisabled` (for example an unselected or unapproved
+    /// Ask-First app under macOS 27.3+ per-app Accessibility trust, or missing
+    /// process-wide Accessibility trust).
+    AccessibilityDenied,
     /// The session's screen is locked (screen saver, display sleep or a
     /// lock). macOS then reports no AXWindows for any app, so an empty or
     /// unresolved tree has this cause rather than the app's own state.
@@ -2536,6 +2610,9 @@ fn degradation_for(
         if app_lookup_timed_out {
             return Degradation::AxAppLaunching;
         }
+        if *ax_windows_error == Some(crate::ax::bindings::kAXErrorAPIDisabled) {
+            return Degradation::AccessibilityDenied;
+        }
         return Degradation::AxWindowUnresolved {
             ax_window_count: *ax_window_count,
             ax_windows_error: *ax_windows_error,
@@ -2545,6 +2622,46 @@ fn degradation_for(
         return Degradation::AxTreeEmpty;
     }
     Degradation::None
+}
+
+fn accessibility_denied_degraded_reason(
+    window_id: u32,
+    pid: i32,
+    scope: cua_driver_core::background_input::AccessibilityDeniedScope,
+) -> String {
+    format!(
+        "accessibility_denied: window_id {window_id} exists and is owned by pid {pid}, but \
+         reading that pid's AXWindows failed with AXError {} (kAXErrorAPIDisabled). {}. The \
+         tree is returned EMPTY because macOS refused accessibility access for this app.",
+        crate::ax::bindings::kAXErrorAPIDisabled,
+        cua_driver_core::background_input::accessibility_denied_explanation(scope),
+    )
+}
+
+fn accessibility_denied_escalation(
+    scope: cua_driver_core::background_input::AccessibilityDeniedScope,
+) -> String {
+    use cua_driver_core::background_input::AccessibilityDeniedScope;
+    let action = match scope {
+        AccessibilityDeniedScope::PerApp => {
+            "Ask the user to allow this app (Always Allow, not Ask First) or switch Accessibility \
+             to All Applications under System Settings -> Privacy & Security -> System & App \
+             Protection Override, then re-check check_permissions."
+        }
+        AccessibilityDeniedScope::None => {
+            "Ask the user to grant Accessibility under System Settings -> Privacy & Security -> \
+             Accessibility (or System & App Protection Override), then re-check check_permissions."
+        }
+        AccessibilityDeniedScope::AllApps => {
+            "Re-check check_permissions and ask the user to verify the host's Accessibility grant \
+             in System Settings before retrying."
+        }
+    };
+    format!(
+        "observation-only: the screenshot in this response IS the requested window, but \
+         background input is refused and foreground escalation will not grant accessibility \
+         access. {action}"
+    )
 }
 
 fn ax_window_unresolved_reason(
@@ -2859,6 +2976,82 @@ mod window_scope_contract_tests {
             explain_locked_screen(Degradation::AppUnresponsive, true),
             Degradation::ScreenLocked
         );
+    }
+
+    #[test]
+    fn api_disabled_degrades_as_accessibility_denied_across_scopes() {
+        use cua_driver_core::background_input::AccessibilityDeniedScope;
+
+        let api_disabled = WindowScope::AxUnresolved {
+            ax_window_count: 0,
+            ax_windows_error: Some(crate::ax::bindings::kAXErrorAPIDisabled),
+        };
+        assert_eq!(
+            degradation_for(true, 0, Some(&api_disabled), None),
+            Degradation::AccessibilityDenied
+        );
+        // Locked screen and unresponsive app still outrank accessibility_denied.
+        assert_eq!(
+            explain_locked_screen(Degradation::AccessibilityDenied, true),
+            Degradation::ScreenLocked
+        );
+        assert_eq!(
+            explain_locked_screen(Degradation::AccessibilityDenied, false),
+            Degradation::AccessibilityDenied
+        );
+        assert_eq!(
+            degradation_for(
+                true,
+                0,
+                Some(&api_disabled),
+                Some(WalkStop::AppUnresponsive)
+            ),
+            Degradation::AppUnresponsive
+        );
+
+        let cases = [
+            (
+                AccessibilityDeniedScope::PerApp,
+                "not selected or set to Ask First",
+                "Always Allow, not Ask First",
+            ),
+            (
+                AccessibilityDeniedScope::None,
+                "Accessibility is not granted for this process",
+                "grant Accessibility",
+            ),
+            (
+                AccessibilityDeniedScope::AllApps,
+                "appears granted for all applications",
+                "Re-check check_permissions",
+            ),
+        ];
+        for (scope, reason_phrase, escalation_phrase) in cases {
+            let reason = accessibility_denied_degraded_reason(28536, 72398, scope);
+            assert!(
+                reason.starts_with("accessibility_denied: window_id 28536"),
+                "{scope:?}: {reason}"
+            );
+            assert!(reason.contains("AXError -25211 (kAXErrorAPIDisabled)"));
+            assert!(reason.contains(reason_phrase), "{scope:?}: {reason}");
+            assert!(
+                !reason.contains("belong to other surfaces"),
+                "must not blame other surfaces on kAXErrorAPIDisabled: {reason}"
+            );
+            let escalation = accessibility_denied_escalation(scope);
+            assert!(
+                escalation.contains(escalation_phrase),
+                "{scope:?}: {escalation}"
+            );
+            assert!(
+                !escalation.contains("delivery_mode:\"foreground\""),
+                "must not advise foreground escalation: {escalation}"
+            );
+            assert!(
+                !escalation.contains("Re-snapshot after the app settles"),
+                "must not advise waiting for the app to settle: {escalation}"
+            );
+        }
     }
 
     /// The capture-only fold-in: get_window_state advertises the new
@@ -4931,6 +5124,7 @@ mod post_capture_facts_tests {
             screen_locked,
             locked_on_screen_siblings: screen_locked.then_some(3),
             app_unresponsive,
+            accessibility_denied: None,
         }
     }
 
@@ -4959,6 +5153,8 @@ mod post_capture_facts_tests {
         app_hidden: Option<BoundedRead<Option<bool>>>,
         listed: Option<BoundedRead<ListedWindow<u32>>>,
         union: Option<BoundedRead<MappedWindowUnion<u32>>>,
+        union_api_disabled: bool,
+        denied_scope: Option<cua_driver_core::background_input::AccessibilityDeniedScope>,
         minimized: HashMap<u32, BoundedRead<Option<bool>>>,
         sheets: HashMap<u32, BoundedRead<Vec<u32>>>,
         focused_is_target: Option<BoundedRead<bool>>,
@@ -5004,6 +5200,13 @@ mod post_capture_facts_tests {
             self.has_app.expect("unexpected has_app call")
         }
 
+        fn accessibility_denied_scope(
+            &self,
+        ) -> cua_driver_core::background_input::AccessibilityDeniedScope {
+            self.denied_scope
+                .unwrap_or(cua_driver_core::background_input::AccessibilityDeniedScope::PerApp)
+        }
+
         fn read_app_hidden(&mut self) -> BoundedRead<Option<bool>> {
             self.app_hidden_calls += 1;
             self.app_hidden.expect("unexpected read_app_hidden call")
@@ -5026,12 +5229,22 @@ mod post_capture_facts_tests {
             &mut self,
             _window_id: u32,
             allow_off_space_probe: bool,
-        ) -> BoundedRead<MappedWindowUnion<u32>> {
+        ) -> BoundedRead<WindowUnionRead<u32>> {
             self.union_calls += 1;
             self.last_allow_off_space_probe = Some(allow_off_space_probe);
-            self.union
+            if self.union_api_disabled {
+                return BoundedRead::Resolved(WindowUnionRead::ApiDisabled);
+            }
+            match self
+                .union
                 .clone()
                 .expect("unexpected load_window_union call")
+            {
+                BoundedRead::Resolved(result) => {
+                    BoundedRead::Resolved(WindowUnionRead::Loaded(result))
+                }
+                BoundedRead::TimedOut => BoundedRead::TimedOut,
+            }
         }
 
         fn window_has_attached_sheet(
@@ -5456,29 +5669,55 @@ mod post_capture_facts_tests {
             ax_window_count: 1,
             ax_windows_error: None,
         };
-        assert_eq!(observed_ax_state(None, None), ObservedAxState::NotWalked);
+        let api_disabled = WindowScope::AxUnresolved {
+            ax_window_count: 0,
+            ax_windows_error: Some(crate::ax::bindings::kAXErrorAPIDisabled),
+        };
+        let no_probe = || -> cua_driver_core::background_input::AccessibilityDeniedScope {
+            panic!("accessibility_scope must not be probed when AXError is not APIDisabled")
+        };
+        assert_eq!(
+            observed_ax_state(None, None, no_probe),
+            ObservedAxState::NotWalked
+        );
         assert_eq!(
             observed_ax_state(
                 Some(&make_tree(Some(WalkStop::AppUnresponsive))),
-                Some(&WindowScope::Matched)
+                Some(&WindowScope::Matched),
+                no_probe
             ),
             ObservedAxState::AppUnresponsive
         );
         assert_eq!(
-            observed_ax_state(Some(&make_tree(None)), Some(&unresolved)),
+            observed_ax_state(Some(&make_tree(None)), Some(&unresolved), no_probe),
             ObservedAxState::Unresolved
         );
         assert_eq!(
             observed_ax_state(
                 Some(&make_tree(Some(WalkStop::AppLookupTimeout))),
-                Some(&unresolved)
+                Some(&unresolved),
+                no_probe
             ),
             ObservedAxState::Unresolved
         );
         assert_eq!(
-            observed_ax_state(Some(&make_tree(None)), Some(&WindowScope::Matched)),
+            observed_ax_state(
+                Some(&make_tree(None)),
+                Some(&WindowScope::Matched),
+                no_probe
+            ),
             ObservedAxState::Matched
         );
+        for scope in [
+            cua_driver_core::background_input::AccessibilityDeniedScope::PerApp,
+            cua_driver_core::background_input::AccessibilityDeniedScope::None,
+            cua_driver_core::background_input::AccessibilityDeniedScope::AllApps,
+        ] {
+            assert_eq!(
+                observed_ax_state(Some(&make_tree(None)), Some(&api_disabled), || scope),
+                ObservedAxState::AccessibilityDenied(scope)
+            );
+        }
     }
 
     #[test]
@@ -5768,22 +6007,65 @@ mod post_capture_facts_tests {
         assert!(facts.screen_locked);
         assert_eq!(facts.locked_on_screen_siblings, None);
 
-        // API disabled skips union scan and reports ax_unresolved.
-        let mut source = FakeSource::new();
-        source.listed = Some(BoundedRead::Resolved(ListedWindow::ApiDisabled));
-        source.union = None;
-        let request = base_request(
-            BackgroundAction::ExactWindowKeys,
-            ObservedAxState::NotWalked,
-            None,
-        );
-        let BoundedRead::Resolved(facts) = resolve_background_facts_with(&mut source, request)
-        else {
-            panic!("expected resolved facts");
-        };
-        assert_eq!(source.listed_calls, 1);
-        assert_eq!(source.union_calls, 0);
-        assert!(!facts.ax_window_present);
+        // API disabled skips union scan and reports accessibility_denied for each scope.
+        for scope in [
+            cua_driver_core::background_input::AccessibilityDeniedScope::PerApp,
+            cua_driver_core::background_input::AccessibilityDeniedScope::None,
+            cua_driver_core::background_input::AccessibilityDeniedScope::AllApps,
+        ] {
+            let mut source = FakeSource::new();
+            source.listed = Some(BoundedRead::Resolved(ListedWindow::ApiDisabled));
+            source.union = None;
+            source.denied_scope = Some(scope);
+            let request = base_request(
+                BackgroundAction::ExactWindowKeys,
+                ObservedAxState::NotWalked,
+                None,
+            );
+            let BoundedRead::Resolved(facts) = resolve_background_facts_with(&mut source, request)
+            else {
+                panic!("expected resolved facts");
+            };
+            assert_eq!(source.listed_calls, 1);
+            assert_eq!(source.union_calls, 0);
+            assert!(!facts.ax_window_present);
+            assert_eq!(facts.accessibility_denied, Some(scope));
+            let report = report_for(&facts, BackgroundAction::ExactWindowKeys, true);
+            assert_eq!(report["exact_window"]["status"], "accessibility_denied");
+            for route in report["routes"].as_array().unwrap() {
+                assert_eq!(route["reason"], "accessibility_denied", "{route}");
+            }
+
+            // GenericKey path (`load_window_union` returning ApiDisabled) also
+            // reports accessibility_denied.
+            let mut union_source = FakeSource::new();
+            union_source.union_api_disabled = true;
+            union_source.denied_scope = Some(scope);
+            let union_request = base_request(
+                BackgroundAction::GenericKey,
+                ObservedAxState::NotWalked,
+                None,
+            );
+            let BoundedRead::Resolved(union_facts) =
+                resolve_background_facts_with(&mut union_source, union_request)
+            else {
+                panic!("expected resolved union facts");
+            };
+            assert_eq!(union_source.union_calls, 1);
+            assert_eq!(union_facts.accessibility_denied, Some(scope));
+
+            // ObservedAxState::AccessibilityDenied short-circuits without any AX probe.
+            let same = BoundedRead::Resolved(Some(desc(WID, PID, 0, true)));
+            let FastBackgroundFacts::Ready(fast_facts) = classify_observed_background_facts(
+                PID,
+                &same,
+                Some(BoundedRead::Resolved(false)),
+                ObservedAxState::AccessibilityDenied(scope),
+            ) else {
+                panic!("accessibility_denied must short-circuit");
+            };
+            assert_eq!(fast_facts.accessibility_denied, Some(scope));
+        }
     }
 
     #[test]

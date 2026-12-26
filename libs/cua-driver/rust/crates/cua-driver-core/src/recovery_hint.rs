@@ -491,6 +491,17 @@ static RULES: &[Rule] = &[
         },
     },
     Rule {
+        codes: &["accessibility_denied"],
+        build: |_| {
+            RecoveryHint::new(
+                "Accessibility was refused for this app (kAXErrorAPIDisabled). Do not retry or \
+                 front the window: check accessibility_scope via check_permissions and ask the \
+                 user to allow this app (Always Allow) or All Applications.",
+            )
+            .call(Ctx::check_permissions())
+        },
+    },
+    Rule {
         codes: &["permission_required"],
         build: |_| {
             RecoveryHint::new(

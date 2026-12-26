@@ -187,6 +187,7 @@ mod tests {
             screen_locked: false,
             locked_on_screen_siblings: None,
             app_unresponsive: false,
+            accessibility_denied: None,
         }
     }
 
@@ -341,11 +342,37 @@ mod tests {
                 screen_locked: true,
                 ..good()
             },
+            BackgroundTargetFacts {
+                ax_window_present: false,
+                accessibility_denied: Some(
+                    crate::background_input::AccessibilityDeniedScope::PerApp,
+                ),
+                ..good()
+            },
+            BackgroundTargetFacts {
+                ax_window_present: false,
+                accessibility_denied: Some(crate::background_input::AccessibilityDeniedScope::None),
+                ..good()
+            },
+            BackgroundTargetFacts {
+                ax_window_present: false,
+                accessibility_denied: Some(
+                    crate::background_input::AccessibilityDeniedScope::AllApps,
+                ),
+                ..good()
+            },
         ] {
             let mut script = Script::new(vec![facts], 5);
             let (decision, report) = run(&mut script, BackgroundAction::GenericKey);
             assert!(!decision.is_execute());
             assert_eq!(report.gathers, 1, "{}", code(&decision));
+            if let BackgroundInputDecision::Refuse(refusal) = decision {
+                assert!(
+                    !refusal.reason.contains("re-checked"),
+                    "must not claim retries when none ran: {}",
+                    refusal.reason
+                );
+            }
         }
     }
 

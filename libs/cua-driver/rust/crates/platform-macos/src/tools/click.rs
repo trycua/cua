@@ -4745,6 +4745,7 @@ mod tests {
             screen_locked: false,
             locked_on_screen_siblings: None,
             app_unresponsive: false,
+            accessibility_denied: None,
         };
         let BackgroundInputDecision::Refuse(refusal) = decide_background_input(
             ExactWindowTarget {

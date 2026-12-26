@@ -2053,6 +2053,7 @@ mod open_menu_refusal_tests {
             screen_locked,
             locked_on_screen_siblings: None,
             app_unresponsive: false,
+            accessibility_denied: None,
         }
     }
 

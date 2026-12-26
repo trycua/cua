@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://cua.ai/schemas/visual-perception-demo-evidence-v3.json",
+  "$id": "https://cua.ai/schemas/visual-perception-demo-evidence-v4.json",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "platform", "raw_evidence_sha256", "fixture", "runtime", "observation", "environment", "result", "recording", "artifacts"],
@@ -24,7 +24,7 @@
     }
   },
   "properties": {
-    "schema": {"const": "cua-visual-perception-demo-evidence/v3"},
+    "schema": {"const": "cua-visual-perception-demo-evidence/v4"},
     "platform": {"enum": ["windows", "linux-x11", "macos"]},
     "raw_evidence_sha256": {"$ref": "#/$defs/sha256"},
     "fixture": {
@@ -62,11 +62,11 @@
         },
         "perception": {
           "type": "object", "additionalProperties": false,
-          "required": ["extension_id", "extension_version", "trust", "publisher_id", "publisher_key_id", "catalog_version", "signature_algorithm", "signed_extension_archive_sha256", "signing_key_sha256", "signed_catalog_sha256", "protocol_version", "worker_sha256", "self_test", "models", "onnx_runtime", "parser_model_id"],
+          "required": ["extension_id", "extension_version", "publisher_id", "publisher_key_id", "signature_algorithm", "signed_extension_archive_sha256", "signing_key_sha256", "signed_catalog_sha256", "protocol_version", "worker_sha256", "self_test", "models", "onnx_runtime", "parser_model_id"],
           "properties": {
             "extension_id": {"const": "cua-perception"}, "extension_version": {"$ref": "#/$defs/safeId"},
-            "trust": {"const": "review-only-publisher-verified"}, "publisher_id": {"$ref": "#/$defs/safeId"}, "publisher_key_id": {"$ref": "#/$defs/safeId"},
-            "catalog_version": {"type": "integer", "minimum": 1}, "signature_algorithm": {"const": "ed25519"},
+            "publisher_id": {"$ref": "#/$defs/safeId"}, "publisher_key_id": {"$ref": "#/$defs/safeId"},
+            "signature_algorithm": {"const": "ed25519"},
             "signed_extension_archive_sha256": {"$ref": "#/$defs/sha256"}, "signing_key_sha256": {"$ref": "#/$defs/sha256"}, "signed_catalog_sha256": {"$ref": "#/$defs/sha256"},
             "protocol_version": {"type": "integer", "minimum": 1}, "worker_sha256": {"$ref": "#/$defs/sha256"},
             "self_test": {

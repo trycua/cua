@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Exercise a Cua Perception release artifact through an installed Cua Driver.
+"""Exercise a Cua Perception release artifact through a Cua Driver.
 
 The release gate runs this script on each target runner with the Driver that
 the canonical installer resolves. It proves the user path end to end:
 
-1. the extension is absent and ``perception parse`` refuses with ``not_installed``;
-2. ``extension inspect`` verifies the artifact without mutating state;
-3. ``extension install`` activates it and ``extension status --self-test`` is healthy;
-4. ``perception parse`` runs the installed worker on a real PNG; and
-5. ``extension remove`` restores the absent state.
+1. no bundle is installed and ``perception parse`` refuses with ``not_installed``;
+2. ``perception install --local`` installs the exact archive bytes;
+3. ``perception parse`` runs the installed worker on a real PNG; and
+4. ``perception remove`` restores the absent state.
 
-A signed catalog must verify as production publisher evidence. The
-developer-only ``--unsigned-archive`` mode exists for pull request dry runs of
-the unsigned candidate and can never report publisher-verified trust.
+``--catalog`` checks the archive its signed catalog names. The workflow verifies
+that signature against the trust root before it runs this script, and the Driver
+verifies it again when a user installs the published release. Pull request dry
+runs pass the ``--unsigned-archive`` they built instead.
 """
 
 from __future__ import annotations
@@ -23,15 +23,11 @@ import json
 import os
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from typing import Any, Sequence
 
 EXTENSION_ID = "cua-perception"
-PRODUCTION_TRUST = "publisher-verified"
-PRODUCTION_EVIDENCE = "production-publisher-verified"
-PRODUCTION_PUBLISHER = "cua"
-DEVELOPER_TRUST = "developer-unsigned-local"
-DEVELOPER_EVIDENCE = "developer-local-not-publisher-evidence"
 VISUAL_REGIONS_SCHEMA = "cua.visual_regions_v1"
 
 
@@ -91,80 +87,47 @@ class Driver:
         return value
 
 
-def source_arguments(catalog: Path | None, archive: Path | None) -> list[str]:
-    if catalog is not None:
-        return ["--catalog", str(catalog)]
-    assert archive is not None
-    return ["--archive", str(archive), "--allow-unsigned-local"]
+def check_manifest(archive: Path, *, version: str, target: str, source_sha: str) -> None:
+    with tarfile.open(archive, "r:gz") as package:
+        manifest = json.load(package.extractfile("extension.json"))
+    require(manifest.get("id") == EXTENSION_ID, "the archive is not a Cua Perception bundle")
+    require(manifest.get("version") == version, f"archive version {manifest.get('version')!r} != {version}")
+    require(manifest.get("target") == target, f"archive target {manifest.get('target')!r} != {target}")
+    require(
+        manifest.get("corresponding_source_revision") == source_sha,
+        "archive corresponding-source revision differs from the release commit",
+    )
+    files = {item["path"] for item in manifest["files"]}
+    require(bool(manifest.get("models")), "the archive lists no models")
+    require(bool(manifest.get("components")), "the archive lists no licensed components")
+    for name, item in [
+        *((f"model {model['path']} license", model["license_file"]) for model in manifest["models"]),
+        *((f"component {part['name']} notice", part["notice_file"]) for part in manifest["components"]),
+        ("corresponding source", manifest["corresponding_source_file"]),
+    ]:
+        require(item["path"] in files, f"the archive has no {name}")
 
 
 def check_absent(driver: Driver, image: Path, capture: Path) -> None:
-    status = driver.json(["extension", "status", EXTENSION_ID, "--json"])
-    require(status.get("id") == EXTENSION_ID, "status reported a different extension")
-    require(status.get("installed") is False, "extension is already installed in the isolated home")
+    status = driver.json(["perception", "status", "--json"])
+    require(status.get("installed") is False, "a bundle is already installed in the isolated home")
     refusal = driver.json(
         ["perception", "parse", "--image", str(image), "--capture", str(capture), "--json"],
         expect_success=False,
     )
-    require(refusal.get("ok") is False, "parse without the extension did not fail closed")
+    require(refusal.get("ok") is False, "parse without a bundle did not fail closed")
     require(
         refusal.get("error", {}).get("code") == "not_installed",
-        f"parse without the extension returned {refusal.get('error')!r}, not not_installed",
+        f"parse without a bundle returned {refusal.get('error')!r}, not not_installed",
     )
 
 
-def check_inspect(
-    preview: dict[str, Any], *, signed: bool, version: str, target: str, source_sha: str,
-    payload: dict[str, Any] | None,
-) -> None:
-    require(preview.get("id") == EXTENSION_ID, "inspect reported a different extension")
-    require(preview.get("version") == version, f"inspect version {preview.get('version')!r} != {version}")
-    require(preview.get("target") == target, f"inspect target {preview.get('target')!r} != {target}")
-    require(preview.get("installed") is False, "inspect reported an installed extension")
-    require(preview.get("mutation_performed") is False, "inspect mutated extension state")
-    require(preview.get("ran") is False, "inspect ran the extension")
-    require(
-        preview.get("corresponding_source_revision") == source_sha,
-        "inspect corresponding-source revision differs from the release commit",
-    )
-    require(bool(preview.get("models")), "inspect listed no models")
-    require(bool(preview.get("license_notices")), "inspect listed no license notices")
-    require(bool(preview.get("corresponding_source")), "inspect listed no corresponding source")
-    if signed:
-        assert payload is not None
-        require(preview.get("trust") == PRODUCTION_TRUST, f"inspect trust is {preview.get('trust')!r}")
-        require(
-            preview.get("evidence_class") == PRODUCTION_EVIDENCE,
-            f"inspect evidence class is {preview.get('evidence_class')!r}",
-        )
-        require(preview.get("publisher_signature_verified") is True, "publisher signature not verified")
-        require(preview.get("publisher_id") == PRODUCTION_PUBLISHER, "inspect publisher is not cua")
-        require(preview.get("publisher_key_id") == payload["key_id"], "inspect key differs from catalog")
-        require(
-            preview.get("catalog_version") == payload["catalog_version"],
-            "inspect catalog version differs from the signed payload",
-        )
-        require(
-            preview.get("archive_sha256") == payload["archive_sha256"],
-            "inspect archive digest differs from the signed payload",
-        )
-    else:
-        require(preview.get("trust") == DEVELOPER_TRUST, f"unsigned inspect trust is {preview.get('trust')!r}")
-        require(
-            preview.get("evidence_class") == DEVELOPER_EVIDENCE,
-            "unsigned inspect claimed publisher evidence",
-        )
-
-
-def check_status(status: dict[str, Any], *, signed: bool, version: str) -> None:
-    require(status.get("id") == EXTENSION_ID, "status reported a different extension")
-    require(status.get("installed") is True, "extension is not installed after install")
-    require(status.get("healthy") is True, f"installed extension is unhealthy: {status.get('detail')!r}")
-    require(status.get("active_version") == version, f"active version {status.get('active_version')!r} != {version}")
-    expected_trust = PRODUCTION_TRUST if signed else DEVELOPER_TRUST
-    expected_evidence = PRODUCTION_EVIDENCE if signed else DEVELOPER_EVIDENCE
-    require(status.get("trust") == expected_trust, f"installed trust is {status.get('trust')!r}")
-    require(status.get("evidence_class") == expected_evidence, "installed evidence class differs")
+def check_status(status: dict[str, Any], *, version: str, target: str, archive_sha256: str) -> None:
+    require(status.get("installed") is True, "no bundle is installed after install")
+    require(status.get("version") == version, f"installed version {status.get('version')!r} != {version}")
+    require(status.get("target") == target, f"installed target {status.get('target')!r} != {target}")
+    require(status.get("source") == "local", f"installed source is {status.get('source')!r}")
+    require(status.get("archive_sha256") == archive_sha256, "the Driver installed different archive bytes")
 
 
 def check_parse(result: dict[str, Any], *, version: str, image_sha256: str) -> None:
@@ -192,9 +155,9 @@ def check_parse(result: dict[str, Any], *, version: str, image_sha256: str) -> N
 
 
 def run_check(arguments: argparse.Namespace) -> dict[str, Any]:
-    signed = arguments.catalog is not None
-    payload = None
-    if signed:
+    archive = arguments.unsigned_archive
+    payload: dict[str, Any] = {}
+    if arguments.catalog is not None:
         payload = json.loads(arguments.catalog.read_text(encoding="utf-8"))["payload"]
         require(payload["version"] == arguments.version, "catalog version differs from the release")
         require(payload["target"] == arguments.target, "catalog target differs from the runner target")
@@ -204,7 +167,14 @@ def run_check(arguments: argparse.Namespace) -> dict[str, Any]:
         )
         archive = arguments.catalog.parent / payload["archive"]
         require(archive.is_file(), f"catalog archive is missing beside the catalog: {payload['archive']}")
-        require(file_sha256(archive) == payload["archive_sha256"], "catalog archive digest differs")
+    archive_sha256 = file_sha256(archive)
+    require(
+        payload.get("archive_sha256", archive_sha256) == archive_sha256,
+        "catalog archive digest differs",
+    )
+    check_manifest(
+        archive, version=arguments.version, target=arguments.target, source_sha=arguments.source_sha,
+    )
     require(not arguments.home.exists(), f"isolated Driver home already exists: {arguments.home}")
     arguments.home.mkdir(parents=True)
     capture = arguments.home.parent / f"{arguments.home.name}-capture.json"
@@ -213,46 +183,33 @@ def run_check(arguments: argparse.Namespace) -> dict[str, Any]:
         encoding="utf-8",
     )
     driver = Driver(arguments.driver, arguments.home)
-    source = source_arguments(arguments.catalog, arguments.unsigned_archive)
     image_sha256 = file_sha256(arguments.image)
 
     version_output = driver.run(["--version"]).stdout.strip()
     check_absent(driver, arguments.image, capture)
-    preview = driver.json(["extension", "inspect", EXTENSION_ID, *source, "--json"])
-    check_inspect(
-        preview, signed=signed, version=arguments.version, target=arguments.target,
-        source_sha=arguments.source_sha, payload=payload,
+    driver.run(["perception", "install", "--local", str(archive)])
+    status = driver.json(["perception", "status", "--json"])
+    check_status(
+        status, version=arguments.version, target=arguments.target, archive_sha256=archive_sha256,
     )
-    driver.run(["extension", "install", EXTENSION_ID, *source])
-    status = driver.json(["extension", "status", EXTENSION_ID, "--self-test", "--json"])
-    check_status(status, signed=signed, version=arguments.version)
     parse = driver.json([
         "perception", "parse", "--image", str(arguments.image), "--capture", str(capture), "--json",
     ])
     check_parse(parse, version=arguments.version, image_sha256=image_sha256)
-    driver.run(["extension", "remove", EXTENSION_ID])
-    removed = driver.json(["extension", "status", EXTENSION_ID, "--json"])
-    require(removed.get("installed") is False, "extension is still installed after remove")
+    driver.run(["perception", "remove"])
+    removed = driver.json(["perception", "status", "--json"])
+    require(removed.get("installed") is False, "the bundle is still installed after remove")
 
     return {
         "driver_version": version_output,
         "extension_version": arguments.version,
         "target": arguments.target,
         "source_sha": arguments.source_sha,
-        "trust": status["trust"],
-        "evidence_class": status["evidence_class"],
-        "catalog_version": preview.get("catalog_version"),
-        "archive_sha256": preview.get("archive_sha256"),
+        "catalog_version": payload.get("catalog_version"),
+        "archive_sha256": archive_sha256,
         "parse_region_count": len(parse["regions"]),
         "parse_timing": parse.get("timing"),
-        "checks": [
-            "absent-not-installed",
-            "inspect-without-mutation",
-            "install",
-            "status-self-test-healthy",
-            "real-parse",
-            "remove",
-        ],
+        "checks": ["absent-not-installed", "install", "real-parse", "remove"],
     }
 
 
@@ -263,7 +220,7 @@ def parse_arguments(argv: Sequence[str]) -> argparse.Namespace:
     source.add_argument("--catalog", type=Path, help="signed catalog beside its archive")
     source.add_argument(
         "--unsigned-archive", type=Path,
-        help="developer-only unsigned archive for pull request dry runs",
+        help="unsigned archive a pull request dry run built",
     )
     parser.add_argument("--version", required=True)
     parser.add_argument("--target", required=True)

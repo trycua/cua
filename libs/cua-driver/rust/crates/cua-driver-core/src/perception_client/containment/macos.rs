@@ -24,33 +24,28 @@
 //! end of file and the sentinel kills the whole process group.
 //!
 //! Darwin also has no usable hard address-space limit: `RLIMIT_AS` is an alias
-//! for `RLIMIT_RSS`, which XNU does not enforce. Rather than advertise an
-//! unenforced ceiling, the supervisor samples the worker's resident footprint
-//! and kills the tree when it exceeds the bound. [`super::capabilities`]
-//! reports that as [`super::MemoryLimitEnforcement::SupervisorSampling`].
+//! for `RLIMIT_RSS`, which XNU does not enforce. The supervisor samples the
+//! worker's resident footprint instead and kills the tree when it exceeds the
+//! bound, so an allocation burst between two samples is not prevented.
 
 use std::io::Write as _;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use cua_driver_contract::VisualParseError;
 
-use super::unix::{
-    apply_resource_limits, base_command, close_inherited_descriptors, ProcessGroupGuard,
-};
+use super::filesystem::{FilesystemBoundary, ResolvedLaunch};
+use super::unix::{apply_resource_limits, close_inherited_descriptors, ProcessGroupGuard};
 use super::{
-    containment_error, os_detail, spawn_error, unsupported_error, ContainedChild,
-    ContainmentLimits, FilesystemBoundary,
+    base_command, containment_error, os_detail, spawn_error, unsupported_error, ContainedChild,
+    ContainmentLimits,
 };
-
-pub(super) type Process = super::unix::Process;
-pub(super) type WorkerStdin = tokio::process::ChildStdin;
-pub(super) type WorkerStdout = tokio::process::ChildStdout;
 
 const SHELL: &str = "/bin/sh";
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
@@ -126,8 +121,8 @@ impl Guard {
         self.group.note_reaped();
     }
 
-    pub(super) fn memory_ceiling_exceeded(&self) -> bool {
-        self.group.memory_ceiling_exceeded()
+    pub(super) fn resource_limited(&self, status: &ExitStatus) -> bool {
+        self.group.resource_limited(status)
     }
 }
 
@@ -137,11 +132,10 @@ impl Drop for Guard {
     }
 }
 
-pub(super) async fn spawn(
+pub(super) fn spawn(
     executable: &Path,
     args: &[String],
     working_directory: &Path,
-    boundary: &FilesystemBoundary,
     limits: &ContainmentLimits,
 ) -> Result<ContainedChild, VisualParseError> {
     for required in [SHELL, SANDBOX_EXEC] {
@@ -151,15 +145,13 @@ pub(super) async fn spawn(
             ));
         }
     }
-    // `/bin/sh` is what is actually spawned, so a missing worker would
-    // otherwise surface as a crashed worker instead of a failed launch.
-    if !executable.is_file() {
-        return Err(spawn_error(std::io::Error::from_raw_os_error(libc::ENOENT)));
-    }
-    let profile_path = write_profile(working_directory, boundary)?;
+    // `/bin/sh` is what is actually spawned. Resolving the worker first makes a
+    // missing one a failed launch instead of a crashed worker.
+    let launch = ResolvedLaunch::new(executable, args, working_directory, limits)?;
+    let profile_path = write_profile(&launch.working_directory, &launch.boundary)?;
     let (sentinel_read, sentinel_write) = sentinel_pipe()?;
 
-    let mut command = base_command(Path::new(SHELL), working_directory);
+    let mut command = base_command(Path::new(SHELL), &launch.working_directory);
     command
         .arg("-c")
         .arg(PARENT_DEATH_SENTINEL)
@@ -167,10 +159,9 @@ pub(super) async fn spawn(
         .arg(SANDBOX_EXEC)
         .arg("-f")
         .arg(&profile_path)
-        .arg(executable)
-        .args(args);
-    command.current_dir(working_directory);
-    command.process_group(0);
+        .arg(&launch.executable)
+        .args(&launch.args)
+        .process_group(0);
 
     let sentinel_source = sentinel_read.as_raw_fd();
     if sentinel_source < SENTINEL_DESCRIPTOR {
@@ -179,8 +170,7 @@ pub(super) async fn spawn(
             None,
         ));
     }
-    let max_cpu_seconds = limits.max_cpu_seconds();
-    let max_open_files = limits.max_open_files;
+    let max_cpu_seconds = limits.max_cpu_time.as_secs();
     // Runs between fork and exec using only raw syscalls. The limits and the
     // descriptor table survive the exec into `/bin/sh`, its exec of
     // `sandbox-exec`, and that program's exec of the worker itself.
@@ -192,14 +182,12 @@ pub(super) async fn spawn(
                 return Err(std::io::Error::last_os_error());
             }
             close_inherited_descriptors(Some(SENTINEL_DESCRIPTOR))?;
-            apply_resource_limits(None, max_cpu_seconds, max_open_files)
+            apply_resource_limits(None, max_cpu_seconds)
         });
     }
 
-    let mut child = command.spawn().map_err(spawn_error)?;
+    let child = command.spawn().map_err(spawn_error)?;
     drop(sentinel_read);
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take();
     let pid = child.id();
     // The sentinel subshell stays a live member of the group, so the group id
     // cannot be recycled and remains safe to signal even after the leader has
@@ -227,9 +215,7 @@ pub(super) async fn spawn(
             _sentinel: sentinel_write,
             memory_watch,
         },
-        process: Process::new(child),
-        stdin,
-        stdout,
+        child,
     })
 }
 
@@ -258,7 +244,7 @@ fn sentinel_pipe() -> Result<(OwnedFd, OwnedFd), VisualParseError> {
 
 /// Sample the worker's resident footprint and kill the tree once it exceeds the
 /// ceiling. Darwin offers no kernel primitive a parent can install on a child
-/// for this, so the boundary is reported as sampled rather than enforced.
+/// for this.
 fn watch_memory(
     pid: libc::c_int,
     ceiling: u64,

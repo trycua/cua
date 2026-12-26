@@ -35,14 +35,14 @@ case "$SUITE" in
   shared|native|capture|all|verify) ;;
   s1-perception)
     # Model-backed perception decision row. It is not part of `all`: it needs
-    # the published cua-perception catalog and the pinned Cua-S1-4B weights,
-    # which only .github/workflows/ci-cua-s1-weights.yml provisions.
+    # the pinned Cua-S1-4B weights, which only
+    # .github/workflows/ci-cua-s1-weights.yml provisions.
     if [[ -n "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" ]]; then
       echo "the s1-perception lane runs on X11 only" >&2
       exit 2
     fi
-    for required in CUA_E2E_PERCEPTION_CATALOG CUA_E2E_PERCEPTION_VERSION \
-        CUA_E2E_S1_PYTHON S1_BASE_MODEL_PATH S1_ADAPTER_PATH; do
+    for required in CUA_E2E_PERCEPTION_VERSION CUA_E2E_S1_PYTHON \
+        S1_BASE_MODEL_PATH S1_ADAPTER_PATH; do
       if [[ -z "${!required:-}" ]]; then
         echo "${required} is required for the s1-perception lane" >&2
         exit 2

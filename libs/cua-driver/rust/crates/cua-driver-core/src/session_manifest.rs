@@ -2003,8 +2003,8 @@ allow:
         // Every operation routed through the file adapter must have a row
         // here. A new path-taking operation fails this test until its
         // attested resource is shown to be fenced by files.deny.
-        let resource_for = |operation: &str, path: &str| -> Option<serde_json::Value> {
-            Some(match operation {
+        let resource_for = |operation: &str, path: &str| -> serde_json::Value {
+            match operation {
                 "get_desktop_state[with_file_output]" | "get_window_state[with_file_output]" => {
                     serde_json::json!({
                         "kind": "screenshot_output",
@@ -2024,19 +2024,15 @@ allow:
                     "content_kind": "file_url",
                     "canonical_source_path": path,
                 }),
-                // These attest no local path.
-                "install_extension" => return None,
                 other => panic!("file operation '{other}' has no files.deny coverage row; add one"),
-            })
+            }
         };
         let operations = crate::authorization::FILE_TRANSFER_OPERATIONS
             .iter()
             .copied()
             .chain(["clipboard_write"]);
         for operation in operations {
-            let Some(allowed) = resource_for(operation, &inside("ok.bin")) else {
-                continue;
-            };
+            let allowed = resource_for(operation, &inside("ok.bin"));
             loaded
                 .authorize_protected_resource("file_transfer_and_output", &allowed)
                 .unwrap_or_else(|error| panic!("{operation} outside the deny: {error}"));
@@ -2046,7 +2042,7 @@ allow:
                     loaded
                         .authorize_protected_resource(
                             "file_transfer_and_output",
-                            &resource_for(operation, &path).unwrap(),
+                            &resource_for(operation, &path),
                         )
                         .unwrap_or_else(|error| panic!("stop_recording {path}: {error}"));
                     continue;
@@ -2054,7 +2050,7 @@ allow:
                 let error = loaded
                     .authorize_protected_resource(
                         "file_transfer_and_output",
-                        &resource_for(operation, &path).unwrap(),
+                        &resource_for(operation, &path),
                     )
                     .unwrap_err();
                 assert!(
@@ -2071,7 +2067,7 @@ allow:
             let error = loaded
                 .authorize_protected_resource(
                     "file_transfer_and_output",
-                    &resource_for(operation, &canonical_root).unwrap(),
+                    &resource_for(operation, &canonical_root),
                 )
                 .unwrap_err();
             assert!(

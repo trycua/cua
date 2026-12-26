@@ -228,8 +228,8 @@ no network access.
 Releases are published as `cua-perception-v<version>` GitHub releases for macOS
 arm64, Linux x64, and Windows x64. Each target has a signed catalog, the
 archive, an SBOM, provenance, a runtime contract, and an install check, plus
-one `SHA256SUMS`. Cua Driver verifies the signed catalog before it installs
-anything, and a verified install reports `publisher-verified`.
+one `SHA256SUMS`. Cua Driver verifies the signed catalog and the archive's
+SHA-256 before it unpacks a download.
 
 <Callout type="warning" title="License precautions">
   The extension is not MIT licensed. Its OmniParser icon detector is AGPL-3.0-only, and Cua does
@@ -245,9 +245,8 @@ anything, and a verified install reports `publisher-verified`.
 ### Install and speed
 
 Capture, parsing, Cua Driver startup, and update checks never install the
-extension. You inspect a catalog first, then install, check, update, or remove
-the extension with `cua-driver extension` commands. A running Driver picks up
-an install or removal without a restart.
+extension. You install, check, or remove it with `cua-driver perception`
+commands. A running Driver picks up an install or removal without a restart.
 
 Parsing runs on the CPU. Measured per screenshot on the canonical harnesses:
 about 2 to 2.5 seconds on macOS, 3.5 to 4 seconds on Linux, and 8 to 9 seconds

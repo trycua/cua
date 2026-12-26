@@ -2,13 +2,10 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use std::io::{Cursor, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::Result as AnyhowResult;
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::ambient_authority;
-use cap_std::fs::{Dir, OpenOptions};
 use image::{ImageDecoder, Limits};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -102,6 +99,12 @@ impl From<VisualParseError> for CliError {
 }
 
 pub fn run(args: &[String]) {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("install" | "status" | "remove")
+    ) {
+        return crate::perception_install::run(args);
+    }
     if let Err(error) = run_inner(args) {
         let exit_code = if error.code == "invalid_arguments" {
             64
@@ -192,10 +195,10 @@ fn run_inner(args: &[String]) -> Result<(), CliError> {
         captured_at: metadata.captured_at,
     };
 
-    let client = crate::extension_manager::perception_client_for_cli().map_err(|cause| {
+    let client = crate::perception_install::client_for_cli().map_err(|cause| {
         CliError::from(local_visual_error(
             VisualParseErrorCode::ArtifactInvalid,
-            cause.to_string(),
+            format!("{cause:#}"),
         ))
     })?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -244,7 +247,7 @@ fn run_inner(args: &[String]) -> Result<(), CliError> {
 fn parse_args(args: &[String]) -> Result<(PathBuf, PathBuf), CliError> {
     if args.first().map(String::as_str) != Some("parse") {
         let usage =
-            "usage: cua-driver perception parse --image <png> --capture <capture.json> --json";
+            "usage: cua-driver perception parse --image <png> --capture <capture.json> --json | install | status | remove";
         let message = match args.first() {
             Some(command) => format!("unknown perception command {command:?}; {usage}"),
             None => usage.to_owned(),
@@ -316,28 +319,30 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, PathBuf), CliError> {
 }
 
 fn read_bounded_file(path: &Path, maximum: u64, label: &str) -> Result<Vec<u8>, CliError> {
-    let (directory, name) = open_parent_nofollow(path).map_err(|error| {
-        CliError::with_detail(
-            "input_open_failed",
-            format!("cannot open {label}"),
-            format!("{}: {error:#}", path.display()),
-        )
-    })?;
-    let mut options = OpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Open the path itself, not what a link in its place points to, and do not
+    // wait for a FIFO's writer.
     #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    #[cfg(windows)]
     {
-        use cap_std::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        std::os::windows::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        );
     }
-    let cap_file = directory.open_with(name, &options).map_err(|error| {
+    let mut file = options.open(path).map_err(|error| {
         CliError::with_detail(
             "input_open_failed",
             format!("cannot open {label}"),
             format!("{}: {error}", path.display()),
         )
     })?;
-    let mut file = cap_file.into_std();
     let metadata = file.metadata().map_err(|error| {
         CliError::with_detail(
             "input_open_failed",
@@ -345,18 +350,7 @@ fn read_bounded_file(path: &Path, maximum: u64, label: &str) -> Result<Vec<u8>, 
             format!("{}: {error}", path.display()),
         )
     })?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(CliError::new(
-                "input_not_regular_file",
-                format!("{label} must not be a symlink or reparse point"),
-            ));
-        }
-    }
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+    if !metadata.is_file() {
         return Err(CliError::new(
             "input_not_regular_file",
             format!("{label} is not a regular file"),
@@ -386,61 +380,6 @@ fn read_bounded_file(path: &Path, maximum: u64, label: &str) -> Result<Vec<u8>, 
         ));
     }
     Ok(bytes)
-}
-
-fn open_parent_nofollow(path: &Path) -> AnyhowResult<(Dir, std::ffi::OsString)> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("path has no parent"))?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("path has no final component"))?
-        .to_owned();
-    let (mut directory, names) = directory_path_anchor(parent)?;
-    for component in names {
-        directory = directory.open_dir_nofollow(component)?;
-    }
-    Ok((directory, name))
-}
-
-fn directory_path_anchor(path: &Path) -> AnyhowResult<(Dir, Vec<std::ffi::OsString>)> {
-    #[cfg(target_os = "macos")]
-    let normalized;
-    #[cfg(target_os = "macos")]
-    let path = if let Ok(suffix) = path.strip_prefix("/var") {
-        normalized = Path::new("/private/var").join(suffix);
-        normalized.as_path()
-    } else if let Ok(suffix) = path.strip_prefix("/tmp") {
-        normalized = Path::new("/private/tmp").join(suffix);
-        normalized.as_path()
-    } else if let Ok(suffix) = path.strip_prefix("/etc") {
-        normalized = Path::new("/private/etc").join(suffix);
-        normalized.as_path()
-    } else {
-        path
-    };
-    let mut components = path.components().peekable();
-    let mut anchor = PathBuf::new();
-    if let Some(Component::Prefix(prefix)) = components.peek().copied() {
-        anchor.push(prefix.as_os_str());
-        components.next();
-    }
-    if matches!(components.peek(), Some(Component::RootDir)) {
-        anchor.push(std::path::MAIN_SEPARATOR_STR);
-        components.next();
-    } else if anchor.as_os_str().is_empty() {
-        anchor.push(".");
-    }
-    let mut names = Vec::new();
-    for component in components {
-        match component {
-            Component::CurDir => {}
-            Component::Normal(name) => names.push(name.to_owned()),
-            Component::ParentDir => anyhow::bail!("path must not contain parent traversal"),
-            Component::Prefix(_) | Component::RootDir => anyhow::bail!("path has an invalid root"),
-        }
-    }
-    Ok((Dir::open_ambient_dir(anchor, ambient_authority())?, names))
 }
 
 fn validate_png(bytes: &[u8]) -> AnyhowResult<(u32, u32)> {
@@ -569,7 +508,7 @@ fn days_in_month(year: u32, month: u32) -> u32 {
 fn local_visual_error(code: VisualParseErrorCode, detail: String) -> VisualParseError {
     VisualParseError {
         code,
-        message: "the installed cua-perception extension is invalid".to_owned(),
+        message: "the installed cua-perception bundle is invalid".to_owned(),
         retryable: false,
         detail: Some(detail),
     }

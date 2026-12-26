@@ -149,8 +149,8 @@ export const CLI_GROUPS: CliGroup[] = [
   {
     slug: 'skills-and-recording',
     title: 'Skills and recording',
-    summary: 'The agent skill pack, signed extensions, perception and trajectory recording',
-    commands: ['skills', 'extension', 'perception', 'recording'],
+    summary: 'The agent skill pack, perception and trajectory recording',
+    commands: ['skills', 'perception', 'recording'],
   },
 ];
 
@@ -246,8 +246,8 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   {
     slug: 'maintenance',
     title: 'Configuration and maintenance tools',
-    summary: 'Configuration, permissions, health, updates, extensions and on-demand guides',
-    tools: ['get_config', 'set_config', 'check_permissions', 'health_report', 'check_for_update', 'install_extension', 'get_guide'],
+    summary: 'Configuration, permissions, health, updates and on-demand guides',
+    tools: ['get_config', 'set_config', 'check_permissions', 'health_report', 'check_for_update', 'get_guide'],
   },
 ];
 

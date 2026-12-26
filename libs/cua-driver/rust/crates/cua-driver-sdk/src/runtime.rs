@@ -429,7 +429,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn embedded_list_tools_json_does_not_block_async_worker() {
         use cua_driver_core::perception_client::{
-            PerceptionClient, PerceptionClientHandle, PerceptionClientResolver, ResolutionDeferred,
+            PerceptionClient, PerceptionClientHandle, PerceptionClientResolver,
         };
         use std::sync::mpsc;
 
@@ -447,7 +447,7 @@ mod tests {
                 "blocking".to_owned()
             }
 
-            fn resolve(&self) -> Result<PerceptionClient, ResolutionDeferred> {
+            fn resolve(&self) -> PerceptionClient {
                 if let Some(gate) = GATE.lock().unwrap().clone() {
                     let _ = gate.entered.send(());
                     let _ = gate
@@ -456,7 +456,7 @@ mod tests {
                         .unwrap()
                         .recv_timeout(Duration::from_secs(10));
                 }
-                Ok(PerceptionClient::unavailable())
+                PerceptionClient::unavailable()
             }
         }
 

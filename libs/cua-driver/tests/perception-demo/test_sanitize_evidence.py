@@ -41,18 +41,10 @@ class EvidenceSanitizerTests(unittest.TestCase):
         raw_evidence = self.root / "raw-manifest.json"
         recording = self.root / "recording.mp4"
         extension_status.write_text(json.dumps({
-            "id": "cua-perception",
-            "display_name": "Cua Perception",
-            "description": "fixture",
-            "protocol_version": 1,
             "installed": True,
-            "active_version": "0.1.0",
-            "healthy": True,
-            "trust": "review-only-publisher-verified",
-            "publisher_id": "cua-review-only",
-            "publisher_key_id": "review-only-build-override",
-            "catalog_version": 7,
-            "detail": "healthy",
+            "version": "0.1.0",
+            "source": "local",
+            "archive_sha256": "b" * 64,
         }))
         parser_result.write_text(json.dumps({
             "schema": "cua.visual_regions_v1",
@@ -78,13 +70,13 @@ class EvidenceSanitizerTests(unittest.TestCase):
             "supplied_model_size": model.stat().st_size,
             "public_key_base64": base64.b64encode(public_key).decode(),
             "public_key_sha256": sanitizer.hashlib.sha256(public_key).hexdigest(),
-            "key_id": "review-only-build-override",
+            "key_id": "review-only-ephemeral",
             "publisher_id": "cua-review-only",
             "signature_algorithm": "ed25519",
             "catalog_sha256": "d" * 64,
             "archive_sha256": "b" * 64,
             "review_driver_relative_path": "review-cua-driver",
-            "review_driver_build_profile": "debug-review-trust-root",
+            "review_driver_build_profile": "debug",
             "review_driver_sha256": sanitizer.sha256_file(driver_binary),
             "code_signing": {
                 "status": "not-applicable",
@@ -128,7 +120,7 @@ class EvidenceSanitizerTests(unittest.TestCase):
             "label": "Archive", "confidence": 0.95, "interactive": False,
         }
         raw_evidence.write_text(json.dumps({
-            "schema": "cua-visual-perception-demo-raw/v2",
+            "schema": "cua-visual-perception-demo-raw/v3",
             "source_sha": "a" * 40,
             "jev_source_sha": "e" * 40,
             "platform": "linux-x11",
@@ -197,12 +189,10 @@ class EvidenceSanitizerTests(unittest.TestCase):
         inputs = self.inputs()
         manifest = sanitizer.build_manifest(**inputs)
         perception = manifest["runtime"]["perception"]
-        self.assertEqual(manifest["schema"], "cua-visual-perception-demo-evidence/v3")
+        self.assertEqual(manifest["schema"], "cua-visual-perception-demo-evidence/v4")
         self.assertEqual(manifest["raw_evidence_sha256"], sanitizer.sha256_file(inputs["raw_evidence"]))
-        self.assertEqual(perception["trust"], "review-only-publisher-verified")
         self.assertEqual(perception["signature_algorithm"], "ed25519")
-        self.assertEqual(perception["publisher_key_id"], "review-only-build-override")
-        self.assertEqual(perception["catalog_version"], 7)
+        self.assertEqual(perception["publisher_key_id"], "review-only-ephemeral")
         self.assertEqual(perception["signed_extension_archive_sha256"], "b" * 64)
         public_key = bytes(range(32))
         self.assertEqual(perception["signing_key_sha256"], sanitizer.hashlib.sha256(public_key).hexdigest())
@@ -212,7 +202,7 @@ class EvidenceSanitizerTests(unittest.TestCase):
         self.assertEqual(manifest["runtime"]["driver"]["binary_sha256"],
                          sanitizer.sha256_file(inputs["driver_binary"]))
         self.assertEqual(manifest["runtime"]["driver"]["build"], {
-            "profile": "debug-review-trust-root", "target": "x86_64-unknown-linux-gnu",
+            "profile": "debug", "target": "x86_64-unknown-linux-gnu",
             "sealed_artifact_manifest_sha256": "7" * 64,
             "sealed_extension_manifest_sha256": "8" * 64,
         })
@@ -356,20 +346,18 @@ class EvidenceSanitizerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "observation context"):
             sanitizer.build_manifest(**inputs)
 
-    def test_rejects_unverified_or_unhealthy_installed_state(self):
-        inputs = self.inputs()
-        status = json.loads(inputs["extension_status"].read_text())
-        status["trust"] = "developer-unsigned-local"
-        inputs["extension_status"].write_text(json.dumps(status))
-        with self.assertRaisesRegex(ValueError, "review-only publisher-verified"):
-            sanitizer.build_manifest(**inputs)
-
-        inputs = self.inputs()
-        status = json.loads(inputs["extension_status"].read_text())
-        status["healthy"] = False
-        inputs["extension_status"].write_text(json.dumps(status))
-        with self.assertRaisesRegex(ValueError, "review-only publisher-verified"):
-            sanitizer.build_manifest(**inputs)
+    def test_rejects_an_absent_or_different_installed_bundle(self):
+        for field, value, message in (
+            ("installed", False, "installed perception bundle"),
+            ("archive_sha256", "c" * 64, "signed candidate archive"),
+            ("version", "0.2.0", "sealed extension version"),
+        ):
+            inputs = self.inputs()
+            status = json.loads(inputs["extension_status"].read_text())
+            status[field] = value
+            inputs["extension_status"].write_text(json.dumps(status))
+            with self.assertRaisesRegex(ValueError, message):
+                sanitizer.build_manifest(**inputs)
 
     def test_rejects_malformed_chooser_result(self):
         inputs = self.inputs()
@@ -569,8 +557,6 @@ class EvidenceSanitizerTests(unittest.TestCase):
         self.assertFalse(schema["additionalProperties"])
         self.assertFalse(perception["additionalProperties"])
         self.assertEqual(perception["properties"]["signature_algorithm"]["const"], "ed25519")
-        self.assertEqual(perception["properties"]["trust"]["const"], "review-only-publisher-verified")
-        self.assertIn("catalog_version", perception["required"])
         self.assertIn("signed_extension_archive_sha256", perception["required"])
         self.assertIn("signed_catalog_sha256", perception["required"])
         self.assertIn("driver", schema["properties"]["runtime"]["required"])

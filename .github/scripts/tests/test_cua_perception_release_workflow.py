@@ -102,9 +102,12 @@ def test_inputs_cover_every_target_and_publish_only_on_tag_runs() -> None:
     steps = {step["name"]: step for step in job["steps"] if "name" in step}
     upload = steps["Preserve exact candidate packaging input"]
     assert upload["if"] == "needs.resolve.outputs.publish == 'true'"
-    dry_run = steps["Developer-only install check of the unsigned package"]
+    dry_run = steps["Install, parse, and remove the unsigned package"]
     assert dry_run["if"] == "needs.resolve.outputs.publish != 'true'"
     assert "--unsigned-archive" in dry_run["run"] and "--catalog" not in dry_run["run"]
+    # The published Driver may predate the change under review.
+    assert "target/debug/$DRIVER" in dry_run["run"]
+    assert "scripts/install" not in run_text(job)
     assert "bind-source" in run_text(job) and "perception_release.py validate" in run_text(job)
     assert "--require-hashes" in run_text(job)
 
@@ -162,10 +165,11 @@ def test_release_requires_every_gate_and_the_verified_tag_commit() -> None:
     assert "--clobber" in script
     # Published releases are immutable: a re-run only accepts identical assets.
     assert "diff -u expected.txt published.txt" in script
-    # The archive keeps its signed name so the Driver resolves it beside the catalog.
+    # The Driver downloads the archive and catalog by these names.
     assert 'cp "$DIR/$ARCHIVE" "release-upload/$ARCHIVE"' in script
     assert '"release-upload/$BASE.catalog.json"' in script
-    assert '.trust == "publisher-verified"' in script
+    assert ".archive_sha256 == $archive" in script
+    assert "cua-driver perception install $VERSION" in script
     downloads = [
         step["with"]["pattern"]
         for step in job["steps"]

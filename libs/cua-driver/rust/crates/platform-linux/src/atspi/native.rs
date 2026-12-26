@@ -6329,7 +6329,8 @@ async fn write_into_editable_acc(
         .proxies()
         .await
         .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
-    let Some(len) = editable_insert_length_for(text, toolkit_of(acc)).await else {
+    let toolkit = editable_write_toolkit(acc).await?;
+    let Some(len) = editable_insert_length(toolkit.as_deref(), text) else {
         dlog!("toolkit unknown, no safe InsertText length for non-ASCII text");
         return Ok(false);
     };
@@ -6362,6 +6363,17 @@ async fn write_into_editable_acc(
     }
 
     write_through_editable_proxies(req, &proxies, text, len).await
+}
+
+/// The toolkit behind `acc`, read within [`before_write_reserve`], once an
+/// `EditableText` write to it is known to be safe: never to a single-line
+/// field of a Qt application ([`QtLineEditSetsText`]).
+async fn editable_write_toolkit(acc: &AccessibleProxy<'_>) -> Result<Option<String>> {
+    let toolkit = before_write_reserve(toolkit_of(acc)).await.flatten();
+    if toolkit.as_deref().is_some_and(is_qt) && !is_multi_line(acc).await {
+        return Err(QtLineEditSetsText.into());
+    }
+    Ok(toolkit)
 }
 
 async fn write_through_editable_proxies(
@@ -6411,20 +6423,6 @@ async fn write_editable_text(
     .await
 }
 
-/// `length` for writing `text`, from the toolkit `lookup` names (polled only
-/// for non-ASCII text). `None` when no length is safe: send nothing rather than
-/// a guess.
-async fn editable_insert_length_for(
-    text: &str,
-    lookup: impl std::future::Future<Output = Option<String>>,
-) -> Option<i32> {
-    if text.is_ascii() {
-        return editable_insert_length(None, text);
-    }
-    let toolkit = before_write_reserve(lookup).await.flatten();
-    editable_insert_length(toolkit.as_deref(), text)
-}
-
 /// Run `lookup` only while it leaves [`EDITABLE_WRITE_RESERVE`] of the budget
 /// for the write; `None` once it would eat into it. A write that went out but
 /// answered after the deadline would be retried as synthetic input and typed
@@ -6462,11 +6460,25 @@ async fn walk_before_write<T>(walk: impl std::future::Future<Output = T>) -> T {
 fn editable_insert_length(toolkit: Option<&str>, text: &str) -> Option<i32> {
     let length = match toolkit {
         _ if text.is_ascii() => text.len(),
-        Some(name) if name.trim().eq_ignore_ascii_case("qt") => text.encode_utf16().count(),
+        Some(name) if is_qt(name) => text.encode_utf16().count(),
         Some(_) => text.len(),
         None => return None,
     };
     i32::try_from(length).ok()
+}
+
+fn is_qt(toolkit: &str) -> bool {
+    toolkit.trim().eq_ignore_ascii_case("qt")
+}
+
+/// Whether `acc` reports `MULTI_LINE`, read within [`before_write_reserve`] so
+/// a slow answer never leaves the write without time to answer. No answer
+/// counts as single-line, which sends nothing to a Qt field.
+async fn is_multi_line(acc: &AccessibleProxy<'_>) -> bool {
+    matches!(
+        before_write_reserve(call(acc.get_state())).await.flatten(),
+        Some(Ok(states)) if states.contains(State::MultiLine)
+    )
 }
 
 /// The toolkit behind an element, from its application's root object.
@@ -7560,6 +7572,21 @@ impl std::fmt::Display for InputMayHaveLanded {
     }
 }
 impl std::error::Error for InputMayHaveLanded {}
+
+/// Qt applies an `EditableText` write to a single-line field (a line edit,
+/// spin box or date edit) as `QLineEdit::setText`, which skips the field's
+/// validator and input mask and is not a user edit. Nothing was sent.
+#[derive(Debug)]
+pub struct QtLineEditSetsText;
+impl std::fmt::Display for QtLineEditSetsText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Qt applies an accessibility write to a single-line field as setText, which skips \
+             the field's validator and input mask",
+        )
+    }
+}
+impl std::error::Error for QtLineEditSetsText {}
 
 /// Toolkits can queue work after accepting an accessibility action.
 /// Observe a paint of this window or an owned structural change. Neither
@@ -9080,7 +9107,8 @@ pub(crate) fn type_into_editable_ref_target(
 /// Write `text` into the focused widget known from the focus-event log, if it
 /// is editable. `Ok(Some(written))` = accepted by the toolkit, `Ok(None)` = no
 /// usable focus record, not editable, or write rejected. A write that may have
-/// landed is an error, so the caller does not write another field.
+/// landed, or that Qt would apply past the field's validator, is an error, so
+/// the caller does not write another field.
 async fn write_into_focused_editable(
     req: crate::input::Request<'_>,
     conn: &AccessibilityConnection,
@@ -9132,7 +9160,9 @@ async fn write_into_focused_editable(
             before,
         })),
         Ok(false) => Ok(None),
-        Err(error) if error.is::<InputMayHaveLanded>() => Err(error),
+        Err(error) if error.is::<InputMayHaveLanded>() || error.is::<QtLineEditSetsText>() => {
+            Err(error)
+        }
         Err(error) => {
             dlog!("focused editable write failed: {error:#}");
             Ok(None)
@@ -10724,6 +10754,7 @@ async fn set_value_on(
         .await
         .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
     if let Ok(et) = proxies.editable_text().await {
+        let toolkit = editable_write_toolkit(acc).await?;
         // Replace whole contents (parity with the Windows/macOS set_value,
         // which overwrite rather than insert at the caret).
         if et.set_text_contents(value).await.unwrap_or(false) {
@@ -10736,7 +10767,7 @@ async fn set_value_on(
             Ok(tp) => tp.caret_offset().await.unwrap_or(0),
             Err(_) => 0,
         };
-        match editable_insert_length_for(value, toolkit_of(acc)).await {
+        match editable_insert_length(toolkit.as_deref(), value) {
             Some(len) if et.insert_text(off, value, len).await.unwrap_or(false) => {
                 commit_spin_edit(role, &proxies).await;
                 return Ok(());
@@ -16042,7 +16073,7 @@ mod pick_editable_tests {
 #[cfg(test)]
 mod editable_insert_length_tests {
     use super::{
-        deadline_passed, editable_insert_length, editable_insert_length_for, walk_before_write,
+        before_write_reserve, deadline_passed, editable_insert_length, walk_before_write,
         EDITABLE_WRITE_RESERVE, INPUT_QUERY_BUDGET, OP_DEADLINE,
     };
     use std::time::Duration;
@@ -16053,13 +16084,23 @@ mod editable_insert_length_tests {
         Some(toolkit.to_owned())
     }
 
+    /// The `length` an `EditableText` write sends for `text`: the toolkit read
+    /// within the reserve, then its unit.
+    async fn length_for(
+        text: &str,
+        lookup: impl std::future::Future<Output = Option<String>>,
+    ) -> Option<i32> {
+        let toolkit = before_write_reserve(lookup).await.flatten();
+        editable_insert_length(toolkit.as_deref(), text)
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_delayed_lookup_sends_no_length_and_leaves_the_write_its_reserve() {
         let deadline = Instant::now() + Duration::from_millis(400);
         OP_DEADLINE
             .scope(deadline, async {
                 let lookup = answers_after(Duration::from_secs(1), "GTK");
-                assert_eq!(editable_insert_length_for("ñ🙂ab", lookup).await, None);
+                assert_eq!(length_for("ñ🙂ab", lookup).await, None);
                 assert_eq!(deadline - Instant::now(), EDITABLE_WRITE_RESERVE);
             })
             .await;
@@ -16078,7 +16119,7 @@ mod editable_insert_length_tests {
                 .await;
                 assert!(!deadline_passed());
                 let lookup = answers_after(Duration::from_millis(100), "Qt");
-                assert_eq!(editable_insert_length_for("ñ🙂ab", lookup).await, Some(5));
+                assert_eq!(length_for("ñ🙂ab", lookup).await, Some(5));
                 assert!(deadline - Instant::now() >= EDITABLE_WRITE_RESERVE);
             })
             .await;
@@ -16090,7 +16131,7 @@ mod editable_insert_length_tests {
         OP_DEADLINE
             .scope(deadline, async {
                 let lookup = answers_after(Duration::ZERO, "GTK");
-                assert_eq!(editable_insert_length_for("ñ🙂ab", lookup).await, None);
+                assert_eq!(length_for("ñ🙂ab", lookup).await, None);
                 assert_eq!(Instant::now() + EDITABLE_WRITE_RESERVE, deadline);
             })
             .await;
@@ -16101,21 +16142,21 @@ mod editable_insert_length_tests {
         OP_DEADLINE
             .scope(Instant::now() + Duration::from_secs(1), async {
                 let failed = async { None };
-                assert_eq!(editable_insert_length_for("ñ🙂ab", failed).await, None);
+                assert_eq!(length_for("ñ🙂ab", failed).await, None);
             })
             .await;
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_prompt_lookup_names_the_unit_and_ascii_needs_none() {
+    async fn a_prompt_lookup_names_the_unit_and_ascii_needs_no_toolkit() {
         OP_DEADLINE
             .scope(Instant::now() + Duration::from_secs(1), async {
                 let gtk = answers_after(Duration::from_millis(10), "GTK");
-                assert_eq!(editable_insert_length_for("ñ🙂ab", gtk).await, Some(8));
+                assert_eq!(length_for("ñ🙂ab", gtk).await, Some(8));
                 let qt = answers_after(Duration::from_millis(10), "Qt");
-                assert_eq!(editable_insert_length_for("ñ🙂ab", qt).await, Some(5));
-                let never = std::future::pending();
-                assert_eq!(editable_insert_length_for("abc", never).await, Some(3));
+                assert_eq!(length_for("ñ🙂ab", qt).await, Some(5));
+                let failed = async { None };
+                assert_eq!(length_for("abc", failed).await, Some(3));
             })
             .await;
     }

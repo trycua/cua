@@ -784,9 +784,10 @@ impl Operation {
                 "element_token": schema::element_token_schema(),
                 "value": {"type": "string", "description": (match platform {
                     Linux => "New value. Written through AT-SPI EditableText/Value when the element exposes \
-                        them; otherwise (GTK2 spin scales, VCL spin buttons) the field is clicked with the \
-                        session's real pointer, its text selected and replaced through the virtual keyboard and \
-                        committed with Tab, then read back.",
+                        them; otherwise (GTK2 spin scales, VCL spin buttons, and Qt line edits and spin \
+                        boxes, whose accessibility write would skip their validator) the field is clicked with \
+                        the session's real pointer, its text selected and replaced through the virtual keyboard \
+                        and committed with Tab, then read back.",
                     Windows => "New value. UIA will coerce to the element's native type.",
                     Macos => "New value, coerced to the element's type.",
                 })},

@@ -101,7 +101,12 @@ impl super::backend::Native {
                     guard.as_ref(),
                 );
             }
-            Err(error) if crate::atspi::native::is_no_value_route(&error) => error,
+            Err(error)
+                if crate::atspi::native::is_no_value_route(&error)
+                    || error.is::<crate::atspi::native::QtLineEditSetsText>() =>
+            {
+                error
+            }
             Err(error) if crate::atspi::native::is_no_such_option(&error) => {
                 return no_such_option_result(idx, &error)
             }

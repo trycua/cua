@@ -67,11 +67,13 @@ fn take(pid: i32, window_id: Option<u32>, now: Instant) -> Option<Press> {
 
 /// Wait until the text field that the last background click hit has the focus,
 /// before keys for the same window (`None`: any window of the app) are sent.
-/// Returns at once when there was no such click.
+/// Keys after any other click only keep [`SETTLE`], which the window gate does
+/// not give to keys sent without a window.
 pub(crate) fn await_field(pid: i32, window_id: Option<u32>) {
     if fixed_waits() {
         return;
     }
+    FAST_CLICK.settle();
     let Some(press) = take(pid, window_id, Instant::now()) else {
         return;
     };
@@ -243,6 +245,14 @@ mod tests {
         assert!(read_wait(-73, now + DISTANCE).is_zero());
         note_fast_click(-74, DISTANCE);
         assert!(!read_wait(-73, now).is_zero(), "a later click elsewhere");
+    }
+
+    #[test]
+    fn keys_without_a_window_settle_after_a_right_click() {
+        let clicked = Instant::now();
+        note_fast_click(-76, SETTLE);
+        await_field(-76, None);
+        assert!(clicked.elapsed() >= SETTLE);
     }
 
     #[test]

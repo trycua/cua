@@ -165,24 +165,88 @@ jobs:
         with:
           path: marker
           key: ${{ steps.tree.outputs.key }}
-      - name: Plan
-        id: plan
+      - name: Check whether the marker artifact is live
+        id: marker_live
+        if: steps.marker.outputs.cache-hit == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TREE: ${{ steps.tree.outputs.tree }}
-          HIT: ${{ steps.marker.outputs.cache-hit }}
-          NIGHTLY_VERSION: ${{ inputs.channel == 'nightly' && inputs.version || '' }}
         run: |
           set -euo pipefail
-          version="${NIGHTLY_VERSION:-$(tr -d '[:space:]' < apps/cua-spaces-macos/VERSION)}"
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]] || { echo "::error::bad version: $version"; exit 1; }
           skip=false; reuse_run=""
-          if [ "$HIT" = true ] && [ -f marker/build ]; then
+          if [ -f marker/build ]; then
             read -r old_sha old_run < marker/build
             # The marker is only as good as the artifact it points at.
             live="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$old_run/artifacts" \
               --jq ".artifacts[] | select(.name == \"spaces-build-$old_sha\" and .expired == false) | .id" || true)"
             if [ -n "$live" ]; then skip=true; reuse_run="$old_run"; fi
+          fi
+          {
+            echo "skip=$skip"
+            echo "reuse_run=$reuse_run"
+          } >> "$GITHUB_OUTPUT"
+      # On push, only the SwiftUI Rust slices are built (shadow is false).
+      # Pre-check both slice cache keys on ubuntu-latest so non-slice edits
+      # (for example Electron, SwiftUI, docs, or language packages) do not
+      # queue two macOS runners only to hit the cache. Key format and path
+      # order must match .github/actions/spaces-rust-slice/action.yml because
+      # actions/cache hashes path order into its cache version.
+      - name: Compute SwiftUI Rust slice cache keys
+        id: slice_keys
+        if: github.event_name == 'push' && steps.marker_live.outputs.skip != 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          inputs_hash="$(python3 .github/scripts/spaces_rust_slice_inputs.py key)"
+          [[ "$inputs_hash" =~ ^[0-9a-f]{64}$ ]] || { echo "unexpected slice inputs hash: $inputs_hash" >&2; exit 1; }
+          repo="${CUA_RELEASE_REPOSITORY//\//-}"
+          {
+            echo "arm64=swiftui-rust-v3-aarch64-apple-darwin-rust1.97.1-${repo}-${inputs_hash}"
+            echo "x86_64=swiftui-rust-v3-x86_64-apple-darwin-rust1.97.1-${repo}-${inputs_hash}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Check cached SwiftUI Rust slice (arm64)
+        id: slice_arm64
+        if: github.event_name == 'push' && steps.marker_live.outputs.skip != 'true' && steps.slice_keys.outputs.arm64 != ''
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            libs/cua/target/aarch64-apple-darwin/release/libcua_spaces_ffi.dylib
+            libs/cua/target/aarch64-apple-darwin/release/cua-spaces-cli
+          key: ${{ steps.slice_keys.outputs.arm64 }}
+          lookup-only: true
+      - name: Check cached SwiftUI Rust slice (x86_64)
+        id: slice_x86_64
+        if: github.event_name == 'push' && steps.marker_live.outputs.skip != 'true' && steps.slice_keys.outputs.x86_64 != ''
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            libs/cua/target/x86_64-apple-darwin/release/libcua_spaces_ffi.dylib
+            libs/cua/target/x86_64-apple-darwin/release/cua-spaces-cli
+          key: ${{ steps.slice_keys.outputs.x86_64 }}
+          lookup-only: true
+      - name: Plan
+        id: plan
+        env:
+          TREE: ${{ steps.tree.outputs.tree }}
+          MARKER_SKIP: ${{ steps.marker_live.outputs.skip }}
+          MARKER_REUSE_RUN: ${{ steps.marker_live.outputs.reuse_run }}
+          SLICE_ARM64_HIT: ${{ steps.slice_arm64.outputs.cache-hit }}
+          SLICE_X86_64_HIT: ${{ steps.slice_x86_64.outputs.cache-hit }}
+          NIGHTLY_VERSION: ${{ inputs.channel == 'nightly' && inputs.version || '' }}
+        run: |
+          set -euo pipefail
+          version="${NIGHTLY_VERSION:-$(tr -d '[:space:]' < apps/cua-spaces-macos/VERSION)}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]] || { echo "::error::bad version: $version"; exit 1; }
+          skip=false; reuse_run=""; skip_reason=""
+          if [ "${MARKER_SKIP:-}" = true ]; then
+            skip=true
+            reuse_run="${MARKER_REUSE_RUN:-}"
+            skip_reason="a live build of this tree exists (run $reuse_run); nothing to do."
+          elif [ "${GITHUB_EVENT_NAME:-}" = push ] && [ "${SLICE_ARM64_HIT:-}" = true ] && [ "${SLICE_X86_64_HIT:-}" = true ]; then
+            skip=true
+            skip_reason="Both SwiftUI Rust slices already cached for this input tree"
+            echo "$skip_reason"
           fi
           # 30 days when this commit bumps a VERSION file, else 7.
           retention=7
@@ -200,7 +264,7 @@ jobs:
             echo "- Version $version, build number $GITHUB_RUN_NUMBER, source $GITHUB_SHA"
             echo "- Input tree hash \`$TREE\`"
             if [ "$skip" = true ]; then
-              echo "- **Skipped:** a live build of this tree exists (run $reuse_run); nothing to do."
+              echo "- **Skipped:** $skip_reason"
             else
               echo "- Building. Retention $retention days."
             fi

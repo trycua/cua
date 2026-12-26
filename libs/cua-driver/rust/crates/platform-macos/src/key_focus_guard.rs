@@ -73,7 +73,7 @@ impl KeyFocusNative for WindowServer {
     /// `NSWorkspace` learns of an activation once the process's run loop
     /// handled the notice, which can take about a second in the daemon.
     fn frontmost(&self) -> Option<i32> {
-        crate::apps::frontmost_pid()
+        crate::apps::frontmost_pid_fresh()
     }
 
     fn front_process(&self) -> Option<i32> {

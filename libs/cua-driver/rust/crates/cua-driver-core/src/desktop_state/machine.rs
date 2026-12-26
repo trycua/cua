@@ -123,10 +123,7 @@ impl State {
                 view.focus_epoch = epoch;
             }
             Event::Open(_) | Event::Modal(_) | Event::WindowList => view.windows_epoch = epoch,
-            Event::Menu(window, true) => {
-                view.menu = Some(window);
-                view.windows_epoch = epoch;
-            }
+            Event::Menu(window, true) => view.menu = Some(window),
             Event::Menu(window, false) => {
                 view.menu = view.menu.filter(|m| !m.matches_notice(window))
             }
@@ -1013,9 +1010,7 @@ mod tests {
         let state = DesktopState::default();
         let held = Window { id: 8, pid: 2 };
         state.publish(Event::Focus(held));
-        let before_menu = state.snapshot();
         state.publish(Event::Menu(held, true));
-        assert!(state.snapshot().windows_epoch > before_menu.windows_epoch);
         state.publish(Event::Paint(held.id));
         let before = state.snapshot();
         state.publish(Event::Close(Window { id: 7, pid: 0 }));

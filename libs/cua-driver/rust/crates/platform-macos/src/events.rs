@@ -88,16 +88,6 @@ fn clear_active_observer(observer_addr: usize) {
     }
 }
 
-/// The pid currently targeted by the active `AXObserver`, if any.
-pub(crate) fn watched_pid() -> Option<i32> {
-    let guard = ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner());
-    guard.and_then(|active| i32::try_from(active.pid).ok())
-}
-
-fn is_popup_invalidation_notification(name: &str) -> bool {
-    matches!(name, "AXWindowCreated" | "AXMenuOpened" | "AXSheetCreated")
-}
-
 struct OwnedObserver(CFTypeRef);
 
 // SAFETY: CoreFoundation reference-counts `AXObserver` objects atomically.
@@ -390,11 +380,6 @@ unsafe extern "C" fn changed(
         };
         let element = unsafe { Ax::retain(element) };
         let name = unsafe { CFString::wrap_under_get_rule(name) }.to_string();
-        if is_popup_invalidation_notification(&name) {
-            // Lock-free atomic bump so even passive popups or queued/overflowed
-            // notifications invalidate cached popup-absence immediately.
-            crate::window_change_detector::invalidate_known_popups();
-        }
         let event = RawAxEvent {
             generation: active.generation,
             pid: active.pid,
@@ -410,9 +395,6 @@ unsafe extern "C" fn changed(
 fn handle_raw_event(raw: RawAxEvent) {
     if !is_current_generation(raw.generation) {
         return;
-    }
-    if is_popup_invalidation_notification(&raw.name) {
-        crate::window_change_detector::invalidate_known_popups();
     }
     let pid = raw.pid;
     let element = raw.element;
@@ -914,16 +896,5 @@ mod tests {
         assert_eq!(reporter.record(7, t0 + Duration::from_secs(1)), None);
         assert_eq!(reporter.record(3, t0 + Duration::from_secs(2)), None);
         assert_eq!(reporter.record(2, t0 + OVERFLOW_WARN_INTERVAL), Some(12));
-    }
-
-    #[test]
-    fn popup_invalidation_covers_window_menu_and_sheet_creation() {
-        for name in ["AXWindowCreated", "AXMenuOpened", "AXSheetCreated"] {
-            assert!(is_popup_invalidation_notification(name), "{name}");
-            assert!(NOTIFICATIONS.contains(&name), "{name}");
-        }
-        for name in ["AXMoved", "AXResized", "AXFocusedWindowChanged"] {
-            assert!(!is_popup_invalidation_notification(name), "{name}");
-        }
     }
 }

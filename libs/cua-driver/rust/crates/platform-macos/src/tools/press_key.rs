@@ -332,6 +332,7 @@ impl super::backend::Native {
                 crate::input::keyboard::press_key_global(prompt, &key_for_input, &modifier_refs)
             })
             .await;
+            crate::apps::invalidate_frontmost_pid_cache();
             return match result {
                 Ok(Ok(())) => cua_driver_core::os_backend::desktop_input_result(
                     format!("Pressed '{key}' on the desktop."),
@@ -467,11 +468,13 @@ impl super::backend::Native {
                 .await
                 {
                     super::menu_equivalent::BackgroundMenuDispatch::Handled(result) => {
+                        crate::apps::invalidate_frontmost_pid_cache();
                         return result;
                     }
                     super::menu_equivalent::BackgroundMenuDispatch::FallThrough(scope) => {
                         if scope.is_some() {
                             action_snapshot.invalidate_after_mutation();
+                            crate::apps::invalidate_frontmost_pid_cache();
                         }
                         key_scope = scope;
                     }
@@ -741,7 +744,9 @@ impl super::backend::Native {
         )
         .await;
 
+        crate::apps::invalidate_frontmost_pid_cache();
         let changes = snapshot.detect_async().await;
+        crate::apps::invalidate_frontmost_pid_cache();
 
         let delivery_outcome = match result {
             Ok(result) => map_delivery_outcome(result),

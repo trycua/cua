@@ -457,17 +457,9 @@ impl OnScreenWindows {
             .get_or_insert_with(|| std::sync::Arc::from(capture().into_boxed_slice()))
     }
 
-    /// Return the captured slice, querying WindowServer once if empty, and
-    /// updating the event-guarded popup-absence cache when the scan completes
-    /// without a concurrent window or popup transition.
+    /// Return the captured slice, querying WindowServer once if empty.
     pub(crate) fn get_or_capture(&mut self) -> &[WindowDescription] {
-        if self.0.is_none() {
-            let stamp = crate::window_change_detector::begin_popup_scan();
-            let list = on_screen_descriptions();
-            crate::window_change_detector::finish_popup_scan(stamp, &list);
-            self.0 = Some(std::sync::Arc::from(list.into_boxed_slice()));
-        }
-        self.0.as_deref().unwrap_or(&[])
+        self.get_or_capture_with(on_screen_descriptions)
     }
 
     /// Discard any captured snapshot before a sleeping or mutating step.
@@ -630,21 +622,14 @@ fn surface_over_in(
         .cloned()
 }
 
-/// Whether `window` is a visible, non-transparent popup or auxiliary surface
-/// (off layer 0 or untitled) that can occlude another window of its own app in
-/// [`same_app_surface_over_in`].
-pub(crate) fn is_own_popup_candidate(window: &WindowDescription) -> bool {
-    window.is_on_screen
-        && window.alpha > 0.0
-        && (window.layer != 0 || window.title.trim().is_empty())
-        && window.bounds.width >= 2.0
-        && window.bounds.height >= 2.0
-}
-
 fn popup_candidate_at(window: &WindowDescription, pid: i32, x: f64, y: f64) -> bool {
     let b = &window.bounds;
     window.pid == pid
-        && is_own_popup_candidate(window)
+        && window.is_on_screen
+        && window.alpha > 0.0
+        && (window.layer != 0 || window.title.trim().is_empty())
+        && b.width >= 2.0
+        && b.height >= 2.0
         && x >= b.x
         && x < b.x + b.width
         && y >= b.y

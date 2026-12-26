@@ -304,7 +304,7 @@ fn select_frontmost_pid(
 fn live_frontmost_pid(pid: i32, window_id: u32) -> Option<i32> {
     select_frontmost_pid(
         crate::input::skylight::front_process_matches(pid, window_id),
-        crate::apps::frontmost_pid,
+        crate::apps::frontmost_pid_fresh,
         pid,
     )
 }
@@ -543,7 +543,7 @@ fn make_menu_window_key(
     window_id: u32,
     admission: &PressAdmission,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, BackgroundPressError> {
-    if live_frontmost_app().or_else(crate::apps::frontmost_pid) == Some(pid) {
+    if live_frontmost_app().or_else(crate::apps::frontmost_pid_fresh) == Some(pid) {
         return Ok(None);
     }
     match live_menu_window_status(pid, window_id) {
@@ -1053,7 +1053,7 @@ unsafe fn opens_menu(item: AXUIElementRef) -> bool {
 /// records to it, unless it has come to the front meanwhile: the record would
 /// then defocus the user's own front app.
 fn defocus_if_still_background(pid: i32, window_id: u32) {
-    if live_frontmost_app().or_else(crate::apps::frontmost_pid) != Some(pid) {
+    if live_frontmost_app().or_else(crate::apps::frontmost_pid_fresh) != Some(pid) {
         crate::input::skylight::post_app_defocus_record(pid, window_id);
     }
 }
@@ -1472,7 +1472,7 @@ pub(super) async fn menu(menu: cua_driver_core::os_backend::Menu) -> ToolResult 
     if !direct {
         let (app_in_front, route) = cua_driver_core::desktop_state::spawn_blocking(move || {
             let app_in_front =
-                live_frontmost_app().or_else(crate::apps::frontmost_pid) == Some(pid);
+                live_frontmost_app().or_else(crate::apps::frontmost_pid_fresh) == Some(pid);
             let route = menu_route(
                 app_in_front,
                 crate::windows::window_on_current_space_by_id(window_id),
@@ -1487,7 +1487,7 @@ pub(super) async fn menu(menu: cua_driver_core::os_backend::Menu) -> ToolResult 
     }
     let outcome = cua_driver_core::desktop_state::spawn_blocking(move || {
         let prior_frontmost = cua_driver_core::desktop_state::DesktopMode::prior(|| {
-            live_frontmost_app().or_else(crate::apps::frontmost_pid)
+            live_frontmost_app().or_else(crate::apps::frontmost_pid_fresh)
         });
         let prior_frontmost_window = prior_frontmost.and_then(|prior| {
             crate::ax::bindings::focused_window_id_of_pid(prior).map(|window| window.own)

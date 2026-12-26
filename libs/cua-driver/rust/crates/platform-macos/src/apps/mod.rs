@@ -1056,12 +1056,15 @@ fn read_app_plist(plist_path: &std::path::Path) -> Option<AppInfo> {
 }
 
 /// Safety TTL for the cached frontmost process pid while `NSWorkspace`
-/// activation, deactivation, and session-switch observers are registered.
+/// activation, deactivation, hide, terminate, and session-switch observers are
+/// registered.
 const FRONTMOST_PID_CACHE_TTL: Duration = Duration::from_secs(10);
 
 const FRONTMOST_PID_INVALIDATION_NOTIFICATIONS: &[&str] = &[
     "NSWorkspaceDidActivateApplicationNotification",
     "NSWorkspaceDidDeactivateApplicationNotification",
+    "NSWorkspaceDidHideApplicationNotification",
+    "NSWorkspaceDidTerminateApplicationNotification",
     "NSWorkspaceSessionDidBecomeActiveNotification",
     "NSWorkspaceSessionDidResignActiveNotification",
 ];
@@ -1123,8 +1126,9 @@ fn lock_frontmost_pid_cache(
 }
 
 /// Immediately invalidate the cached frontmost process pid (called on
-/// `NSWorkspace` activation/deactivation/session notifications, AX activation
-/// events, and driver-initiated focus or activation changes).
+/// `NSWorkspace` activation/deactivation/hide/terminate/session notifications,
+/// AX activation events, driver-initiated focus or activation changes, and
+/// mutating input dispatch).
 pub(crate) fn invalidate_frontmost_pid_cache() {
     lock_frontmost_pid_cache(frontmost_pid_cache()).invalidate();
 }
@@ -1213,8 +1217,8 @@ where
 /// Backed by `_SLPSGetFrontProcess` rather than
 /// `NSWorkspace.frontmostApplication` (which updates only on the main run loop,
 /// #5045), served through a generation-guarded, event-invalidated cache (10 s
-/// safety TTL) while `NSWorkspace` activation, deactivation, and session
-/// observers are registered on a private serial `NSOperationQueue`. Callers
+/// safety TTL) while `NSWorkspace` activation, deactivation, hide, terminate,
+/// and session observers are registered on a private serial `NSOperationQueue`. Callers
 /// polling or restoring focus immediately after an activation call
 /// [`frontmost_pid_fresh`].
 pub fn frontmost_pid() -> Option<i32> {
@@ -2083,6 +2087,8 @@ mod tests {
         for name in [
             "NSWorkspaceDidActivateApplicationNotification",
             "NSWorkspaceDidDeactivateApplicationNotification",
+            "NSWorkspaceDidHideApplicationNotification",
+            "NSWorkspaceDidTerminateApplicationNotification",
             "NSWorkspaceSessionDidBecomeActiveNotification",
             "NSWorkspaceSessionDidResignActiveNotification",
         ] {

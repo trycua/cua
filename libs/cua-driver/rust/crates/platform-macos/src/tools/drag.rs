@@ -81,6 +81,7 @@ impl super::backend::Native {
                 drag_foreground(prompt, 0, drag, observe(cursor_for_drag))
             })
             .await;
+            apps::invalidate_frontmost_pid_cache();
             crate::cursor::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::SetPressed(false),
@@ -326,11 +327,13 @@ impl super::backend::Native {
                 .update_position(&cursor_key, to_sx, to_sy);
         }
 
+        apps::invalidate_frontmost_pid_cache();
         if let Some(focus) = focus {
             focus.restore().await;
         }
 
         let changes = snapshot.detect_async().await;
+        apps::invalidate_frontmost_pid_cache();
 
         crate::cursor::overlay::send_command(
             cursor_key.clone(),

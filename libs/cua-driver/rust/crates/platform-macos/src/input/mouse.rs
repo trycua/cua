@@ -150,6 +150,16 @@ fn dispatch_mouse_event(route: PostRoute, pid: i32, event: &CGEvent) {
     }
 }
 
+/// Invalidate the cached frontmost pid when a mutating pointer gesture returns
+/// (including early exits after partial event posting).
+struct InvalidateFrontmostOnDrop;
+
+impl Drop for InvalidateFrontmostOnDrop {
+    fn drop(&mut self) {
+        crate::apps::invalidate_frontmost_pid_cache();
+    }
+}
+
 /// Move the hardware cursor to `point`, and re-couple it to the mouse-delta
 /// stream so a synthesized click hit-tests there, not at the old point.
 fn warp_cursor(point: CGPoint) -> Result<(), core_graphics::base::CGError> {
@@ -220,6 +230,7 @@ pub fn click_desktop(
             sleep,
         );
     }
+    let _invalidate_frontmost = InvalidateFrontmostOnDrop;
     let result = with_global_modifier_keys(modifiers, |flags| {
         // The warp posts no mouse event, so a view that arms a control on
         // pointer movement (Blender's buttons, other hover-gated custom views)
@@ -403,41 +414,10 @@ pub fn prepare_background_pixel_click(pid: i32, wid: u32) -> bool {
     prepare_background_pixel_click_with(pid, wid, None, false)
 }
 
-/// Like [`prepare_background_pixel_click`], reusing `known_front` (from a
-/// request-scoped `ActionWindowSnapshot`) and `target_owner_verified` (whether
-/// this request already verified `wid` belongs to `pid`) to avoid repeating
-/// `front_process_pid` / `key_focus_pid` / `front_process_matches` IPCs.
-#[derive(Clone, Copy)]
-struct BackgroundPixelFocusContext {
-    known_front: Option<Option<i32>>,
-    target_owner_verified: bool,
-    desktop_connected: bool,
-    desktop_watched_pid: Option<i32>,
-    desktop_menu_open: bool,
-    desktop_focus_pid: Option<u32>,
-    no_known_own_popup: bool,
-}
-
-/// Whether `prepare_background_pixel_click_inner` may treat `known_front` as
-/// the current WindowServer key-focus holder without issuing
-/// `SLPSGetKeyFocusProcess`. Fails closed whenever the target is not known
-/// frontmost, `DesktopState` is disconnected or watching a different pid, a
-/// menu is open, desktop focus names another pid, or the event-guarded popup
-/// cache cannot prove zero open popup/panel windows for `pid` other than `wid`.
-fn may_skip_key_focus_probe(pid: i32, context: BackgroundPixelFocusContext) -> bool {
-    context.known_front == Some(Some(pid))
-        && context.desktop_connected
-        && context.desktop_watched_pid == Some(pid)
-        && !context.desktop_menu_open
-        && context
-            .desktop_focus_pid
-            .is_none_or(|focus| focus == 0 || focus as i32 == pid)
-        && context.no_known_own_popup
-}
-
 fn prepare_background_pixel_click_inner(
     (pid, wid): (i32, u32),
-    context: BackgroundPixelFocusContext,
+    known_front: Option<Option<i32>>,
+    target_owner_verified: bool,
     key_focus_pid: impl FnOnce() -> Option<i32>,
     front_process_matches: impl FnOnce() -> Option<bool>,
     focused_window_id: impl FnOnce() -> Option<u32>,
@@ -445,16 +425,14 @@ fn prepare_background_pixel_click_inner(
 ) -> bool {
     // When the caller already observed that another process (or no process) is
     // frontmost, the target cannot already hold both WindowServer and AX focus.
-    let front_could_match = match context.known_front {
+    let front_could_match = match known_front {
         Some(Some(front)) => front == pid,
         Some(None) => false,
         None => true,
     };
-    let key_focus_matches =
-        || may_skip_key_focus_probe(pid, context) || key_focus_pid() == Some(pid);
     let already_focused = front_could_match
-        && key_focus_matches()
-        && ((context.known_front == Some(Some(pid)) && context.target_owner_verified)
+        && key_focus_pid() == Some(pid)
+        && ((known_front == Some(Some(pid)) && target_owner_verified)
             || front_process_matches() == Some(true))
         && focused_window_id() == Some(wid);
     if already_focused {
@@ -463,31 +441,23 @@ fn prepare_background_pixel_click_inner(
     activate()
 }
 
+/// Like [`prepare_background_pixel_click`], reusing `known_front` (from a
+/// request-scoped `ActionWindowSnapshot`) and `target_owner_verified` (whether
+/// this request already verified `wid` belongs to `pid`) to avoid repeating
+/// `front_process_pid` / `front_process_matches` IPCs (and `key_focus_pid`
+/// when another process is already known to be frontmost). Whenever the target
+/// could be frontmost, `key_focus_pid()` is still queried live so non-activating
+/// panels or split key focus are never missed.
 pub(crate) fn prepare_background_pixel_click_with(
     pid: i32,
     wid: u32,
     known_front: Option<Option<i32>>,
     target_owner_verified: bool,
 ) -> bool {
-    let snap = cua_driver_core::desktop_state::desktop().snapshot();
-    let watched_pid = crate::events::watched_pid();
-    let no_known_own_popup = known_front == Some(Some(pid))
-        && snap.connected
-        && watched_pid == Some(pid)
-        && snap.menu.is_none()
-        && crate::window_change_detector::known_no_own_popup(pid, wid);
-    let context = BackgroundPixelFocusContext {
-        known_front,
-        target_owner_verified,
-        desktop_connected: snap.connected,
-        desktop_watched_pid: watched_pid,
-        desktop_menu_open: snap.menu.is_some(),
-        desktop_focus_pid: snap.focus.map(|w| w.pid),
-        no_known_own_popup,
-    };
     prepare_background_pixel_click_inner(
         (pid, wid),
-        context,
+        known_front,
+        target_owner_verified,
         super::skylight::key_focus_pid,
         || super::skylight::front_process_matches(pid, wid),
         || crate::ax::bindings::focused_window_id_of_pid(pid).map(|w| w.own),
@@ -857,6 +827,7 @@ pub fn click_pid(
         flags: CGEventFlags::CGEventFlagNull,
         id: gesture_id(),
     };
+    let _invalidate_frontmost = InvalidateFrontmostOnDrop;
     for (index, step) in steps.iter().enumerate() {
         if Some(index) == target && !still_target() {
             return Ok(false);
@@ -1006,6 +977,7 @@ pub fn drag_background(
         .iter()
         .rfind(|step| step.kind == PointerKind::Dragged)
         .expect("a drag has at least one step");
+    let _invalidate_frontmost = InvalidateFrontmostOnDrop;
     let mut session: Option<bool> = None;
     for step in plan {
         if session.is_some() && step.kind == PointerKind::Dragged {
@@ -1072,6 +1044,7 @@ pub fn drag_foreground(
     crate::security_prompt::refuse_points(prompt, &[from, to])?;
     let step_delay = Duration::from_millis(drag.duration_ms / drag.steps.max(1) as u64);
 
+    let _invalidate_frontmost = InvalidateFrontmostOnDrop;
     with_global_modifier_keys(drag.modifiers, |flags| {
         let dispatch = Dispatch::current();
         play_drag(
@@ -2443,33 +2416,69 @@ mod tests {
     }
 
     #[test]
-    fn prepare_background_pixel_click_skips_key_focus_only_when_front_and_clean() {
-        let steady = BackgroundPixelFocusContext {
-            known_front: Some(Some(42)),
-            target_owner_verified: true,
-            desktop_connected: true,
-            desktop_watched_pid: Some(42),
-            desktop_menu_open: false,
-            desktop_focus_pid: Some(42),
-            no_known_own_popup: true,
-        };
-
-        // Fast path: skips key_focus_pid, front_process_matches, and activate.
+    fn prepare_background_pixel_click_always_probes_live_key_focus_when_front_matches() {
+        // Matching known frontmost + verified owner skips front_process_matches,
+        // but still queries live key_focus_pid.
+        let mut key_probes = 0usize;
         assert!(!prepare_background_pixel_click_inner(
             (42, 10),
-            steady,
-            || panic!("must skip key_focus_pid on clean frontmost fast path"),
+            Some(Some(42)),
+            true,
+            || {
+                key_probes += 1;
+                Some(42)
+            },
             || panic!("must skip front_process_matches when owner is verified"),
             || Some(10),
             || panic!("must not activate when already focused"),
         ));
+        assert_eq!(key_probes, 1);
 
-        // Same fast path still activates when another window of pid is AX-focused.
+        // Even when known_front == Some(Some(pid)) and DesktopState is connected
+        // and clean, a disagreeing (or missing) live key_focus_pid must trigger
+        // activate() (e.g. a non-activating panel holds key focus).
+        for (known_front, live_key_focus) in [
+            (Some(Some(42)), Some(777)),
+            (Some(Some(42)), None),
+            (None, Some(777)),
+        ] {
+            let mut key_probes = 0usize;
+            let mut front_probes = 0usize;
+            let mut act_calls = 0usize;
+            assert!(prepare_background_pixel_click_inner(
+                (42, 10),
+                known_front,
+                true,
+                || {
+                    key_probes += 1;
+                    live_key_focus
+                },
+                || {
+                    front_probes += 1;
+                    Some(true)
+                },
+                || Some(10),
+                || {
+                    act_calls += 1;
+                    true
+                },
+            ));
+            assert_eq!(key_probes, 1);
+            assert_eq!(front_probes, 0);
+            assert_eq!(act_calls, 1);
+        }
+
+        // Still activates when another window of pid is AX-focused.
+        let mut key_probes = 0usize;
         let mut activated = 0usize;
         assert!(prepare_background_pixel_click_inner(
             (42, 10),
-            steady,
-            || panic!("must skip key_focus_pid on clean frontmost fast path"),
+            Some(Some(42)),
+            true,
+            || {
+                key_probes += 1;
+                Some(42)
+            },
             || panic!("must skip front_process_matches when owner is verified"),
             || Some(11),
             || {
@@ -2477,85 +2486,48 @@ mod tests {
                 true
             },
         ));
+        assert_eq!(key_probes, 1);
         assert_eq!(activated, 1);
 
-        // Each fail-closed condition must query live key_focus_pid.
-        let fallback_cases = [
-            BackgroundPixelFocusContext {
-                desktop_connected: false,
-                ..steady
-            },
-            BackgroundPixelFocusContext {
-                desktop_watched_pid: Some(99),
-                ..steady
-            },
-            BackgroundPixelFocusContext {
-                desktop_watched_pid: None,
-                ..steady
-            },
-            BackgroundPixelFocusContext {
-                desktop_menu_open: true,
-                ..steady
-            },
-            BackgroundPixelFocusContext {
-                desktop_focus_pid: Some(99),
-                ..steady
-            },
-            BackgroundPixelFocusContext {
-                no_known_own_popup: false,
-                ..steady
-            },
-            BackgroundPixelFocusContext {
-                known_front: None,
-                ..steady
-            },
-        ];
-        for (idx, ctx) in fallback_cases.into_iter().enumerate() {
+        // Unverified owner or unknown front still probes front_process_matches.
+        for (known_front, verified) in [(Some(Some(42)), false), (None, true)] {
             let mut key_probes = 0usize;
             let mut front_probes = 0usize;
-            let mut act_calls = 0usize;
-            // Live key_focus_pid disagrees (e.g. non-activating panel holds key focus).
-            assert!(
-                prepare_background_pixel_click_inner(
-                    (42, 10),
-                    ctx,
-                    || {
-                        key_probes += 1;
-                        Some(777)
-                    },
-                    || {
-                        front_probes += 1;
-                        Some(true)
-                    },
-                    || Some(10),
-                    || {
-                        act_calls += 1;
-                        true
-                    },
-                ),
-                "case {idx} must activate when live key_focus_pid disagrees"
-            );
-            assert_eq!(key_probes, 1, "case {idx} must probe live key_focus_pid");
-            assert_eq!(front_probes, 0, "case {idx} must short-circuit on mismatch");
-            assert_eq!(act_calls, 1, "case {idx} must activate");
+            assert!(!prepare_background_pixel_click_inner(
+                (42, 10),
+                known_front,
+                verified,
+                || {
+                    key_probes += 1;
+                    Some(42)
+                },
+                || {
+                    front_probes += 1;
+                    Some(true)
+                },
+                || Some(10),
+                || panic!("must not activate when all checks match"),
+            ));
+            assert_eq!(key_probes, 1);
+            assert_eq!(front_probes, 1);
         }
 
-        // Known different frontmost pid skips key_focus_pid and activates directly.
-        let mut other_activates = 0usize;
-        assert!(prepare_background_pixel_click_inner(
-            (42, 10),
-            BackgroundPixelFocusContext {
-                known_front: Some(Some(99)),
-                ..steady
-            },
-            || panic!("must skip key_focus_pid when another pid is frontmost"),
-            || panic!("must skip front_process_matches when another pid is frontmost"),
-            || panic!("must skip focused_window_id when another pid is frontmost"),
-            || {
-                other_activates += 1;
-                true
-            },
-        ));
-        assert_eq!(other_activates, 1);
+        // Known different (or absent) frontmost pid skips key_focus_pid and activates directly.
+        for other_front in [Some(Some(99)), Some(None)] {
+            let mut other_activates = 0usize;
+            assert!(prepare_background_pixel_click_inner(
+                (42, 10),
+                other_front,
+                true,
+                || panic!("must skip key_focus_pid when another pid is frontmost"),
+                || panic!("must skip front_process_matches when another pid is frontmost"),
+                || panic!("must skip focused_window_id when another pid is frontmost"),
+                || {
+                    other_activates += 1;
+                    true
+                },
+            ));
+            assert_eq!(other_activates, 1);
+        }
     }
 }

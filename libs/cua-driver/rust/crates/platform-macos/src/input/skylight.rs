@@ -751,9 +751,8 @@ impl ManagedDisplaySpaces {
     }
 }
 
-/// Safety TTL for cached managed-display Space metadata in case a process does
-/// not receive `NSWorkspaceActiveSpaceDidChangeNotification` or a Space is
-/// added without switching to it.
+/// Safety TTL for cached managed-display Space metadata while workspace Space,
+/// session-activation, and display-reconfiguration observers are installed.
 const MANAGED_SPACE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
@@ -766,6 +765,7 @@ struct CachedManagedSpaces {
 struct ManagedSpaceCache {
     generation: u64,
     entry: Option<CachedManagedSpaces>,
+    observer_installed: bool,
 }
 
 impl ManagedSpaceCache {
@@ -773,12 +773,20 @@ impl ManagedSpaceCache {
         Self {
             generation: 0,
             entry: None,
+            observer_installed: false,
         }
     }
 
     fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.entry = None;
+    }
+
+    fn mark_observer_installed(&mut self) {
+        if !self.observer_installed {
+            self.observer_installed = true;
+            self.invalidate();
+        }
     }
 }
 
@@ -802,6 +810,23 @@ pub(crate) fn invalidate_space_cache() {
     lock_managed_space_cache(managed_space_cache()).invalidate();
 }
 
+fn install_active_space_observers_with(
+    cache: &Mutex<ManagedSpaceCache>,
+    install_workspace_observers: impl FnOnce(),
+    register_display_callback: impl FnOnce() -> bool,
+) -> bool {
+    install_workspace_observers();
+    if register_display_callback() {
+        // Mark installed only after both workspace and display-reconfiguration
+        // observers are registered so no Space or display transition is missed
+        // between installation and the first cached read.
+        lock_managed_space_cache(cache).mark_observer_installed();
+        true
+    } else {
+        false
+    }
+}
+
 fn ensure_active_space_observer() {
     if !crate::session::has_graphic_access() {
         return;
@@ -809,24 +834,44 @@ fn ensure_active_space_observer() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
         use objc2_app_kit::{NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification};
-        use objc2_foundation::{NSNotification, NSOperationQueue};
+        use objc2_foundation::{NSNotification, NSOperationQueue, NSString};
         use std::ptr::NonNull;
 
-        let queue = unsafe { NSOperationQueue::new() };
-        unsafe { queue.setMaxConcurrentOperationCount(1) };
-        let block = block2::RcBlock::new(|_note: NonNull<NSNotification>| {
-            invalidate_space_cache();
-        });
-        std::mem::forget(unsafe {
-            NSWorkspace::sharedWorkspace()
-                .notificationCenter()
-                .addObserverForName_object_queue_usingBlock(
-                    Some(NSWorkspaceActiveSpaceDidChangeNotification),
-                    None,
-                    Some(&queue),
-                    &block,
-                )
-        });
+        install_active_space_observers_with(
+            managed_space_cache(),
+            || {
+                let queue = unsafe { NSOperationQueue::new() };
+                unsafe { queue.setMaxConcurrentOperationCount(1) };
+                let workspace_center =
+                    unsafe { NSWorkspace::sharedWorkspace().notificationCenter() };
+                let active_space_block = block2::RcBlock::new(|_note: NonNull<NSNotification>| {
+                    invalidate_space_cache();
+                });
+                std::mem::forget(unsafe {
+                    workspace_center.addObserverForName_object_queue_usingBlock(
+                        Some(NSWorkspaceActiveSpaceDidChangeNotification),
+                        None,
+                        Some(&queue),
+                        &active_space_block,
+                    )
+                });
+                let session_active =
+                    NSString::from_str("NSWorkspaceSessionDidBecomeActiveNotification");
+                let session_active_block =
+                    block2::RcBlock::new(|_note: NonNull<NSNotification>| {
+                        invalidate_space_cache();
+                    });
+                std::mem::forget(unsafe {
+                    workspace_center.addObserverForName_object_queue_usingBlock(
+                        Some(&session_active),
+                        None,
+                        Some(&queue),
+                        &session_active_block,
+                    )
+                });
+            },
+            crate::capture::ensure_display_reconfiguration_callback,
+        );
     });
 }
 
@@ -840,26 +885,28 @@ where
     N: Fn() -> Instant,
     F: FnOnce() -> (Option<u64>, ManagedDisplaySpaces),
 {
-    let generation = {
+    let (generation, should_store) = {
         let guard = lock_managed_space_cache(cache);
-        let current = now();
-        if let Some(entry) = guard.entry.as_ref() {
-            let age = current
-                .checked_duration_since(entry.fetched_at)
-                .unwrap_or(Duration::ZERO);
-            if age < ttl {
-                return (entry.current_space_id, Arc::clone(&entry.managed));
+        if guard.observer_installed {
+            let current = now();
+            if let Some(entry) = guard.entry.as_ref() {
+                let age = current
+                    .checked_duration_since(entry.fetched_at)
+                    .unwrap_or(Duration::ZERO);
+                if age < ttl {
+                    return (entry.current_space_id, Arc::clone(&entry.managed));
+                }
             }
         }
-        guard.generation
+        (guard.generation, guard.observer_installed)
     };
     let (current_space_id, managed) = fetch();
-    let cacheable = !managed.display_current_space.is_empty();
+    let cacheable = should_store && !managed.display_current_space.is_empty();
     let managed = Arc::new(managed);
     if cacheable {
         let fetched_at = now();
         let mut guard = lock_managed_space_cache(cache);
-        if guard.generation == generation {
+        if guard.generation == generation && guard.observer_installed {
             guard.entry = Some(CachedManagedSpaces {
                 fetched_at,
                 current_space_id,
@@ -2043,6 +2090,7 @@ fn with_activation_using_owner(
         let key_wid = current_key.filter(|w| w.is(wid)).map_or(wid, |w| w.own);
         let front = || {
             let status = unsafe { set(&psn, key_wid, 0x400) };
+            crate::apps::invalidate_frontmost_pid_cache();
             make_exact_window_key(pid, key_wid);
             crate::ax::bindings::raise_exact_window_of_pid(pid, key_wid);
             status == 0
@@ -2763,8 +2811,9 @@ mod key_prime_tests {
     #[test]
     fn managed_space_cache_hits_invalidates_expires_and_tracks_single_space() {
         use super::{
-            managed_spaces_snapshot_with, ManagedDisplaySpaces, ManagedSpaceCache,
-            MANAGED_SPACE_CACHE_TTL,
+            install_active_space_observers_with, lock_managed_space_cache, managed_space_cache,
+            managed_spaces_snapshot_with, CachedManagedSpaces, ManagedDisplaySpaces,
+            ManagedSpaceCache, MANAGED_SPACE_CACHE_TTL,
         };
         use std::collections::HashMap;
         use std::sync::Mutex;
@@ -2799,6 +2848,45 @@ mod key_prime_tests {
         let ttl = MANAGED_SPACE_CACHE_TTL;
         assert_eq!(ttl, Duration::from_secs(60));
 
+        // Before observer installation, reads always fetch live and do not cache.
+        for _ in 0..2 {
+            let (sid, _) = managed_spaces_snapshot_with(
+                &cache,
+                ttl,
+                || clock.get(),
+                || {
+                    fetches.set(fetches.get() + 1);
+                    (Some(1), single.clone())
+                },
+            );
+            assert_eq!(sid, Some(1));
+        }
+        assert_eq!(fetches.get(), 2);
+        assert!(lock_managed_space_cache(&cache).entry.is_none());
+
+        // Failed display-reconfiguration registration keeps caching disabled.
+        assert!(!install_active_space_observers_with(
+            &cache,
+            || {},
+            || false
+        ));
+        let _ = managed_spaces_snapshot_with(
+            &cache,
+            ttl,
+            || clock.get(),
+            || {
+                fetches.set(fetches.get() + 1);
+                (Some(1), single.clone())
+            },
+        );
+        assert_eq!(fetches.get(), 3);
+        assert!(!lock_managed_space_cache(&cache).observer_installed);
+        assert!(lock_managed_space_cache(&cache).entry.is_none());
+
+        // Once workspace and display-reconfiguration observers succeed, caching is active.
+        assert!(install_active_space_observers_with(&cache, || {}, || true));
+        assert!(lock_managed_space_cache(&cache).observer_installed);
+
         // Empty (failed) parses are not cached.
         let _ = managed_spaces_snapshot_with(
             &cache,
@@ -2820,7 +2908,7 @@ mod key_prime_tests {
         );
         assert_eq!(sid, Some(1));
         assert!(m.all_displays_single_space);
-        assert_eq!(fetches.get(), 2);
+        assert_eq!(fetches.get(), 5);
 
         // Hit within TTL (including past the former 5 s boundary).
         for elapsed in [4, 10, 59] {
@@ -2856,7 +2944,7 @@ mod key_prime_tests {
             },
         );
         assert_eq!(sid3, Some(2));
-        assert_eq!(fetches.get(), 4);
+        assert_eq!(fetches.get(), 7);
 
         // TTL expiry refreshes.
         clock.set(clock.get() + ttl);
@@ -2870,7 +2958,22 @@ mod key_prime_tests {
             },
         );
         assert_eq!(sid4, Some(1));
-        assert_eq!(fetches.get(), 5);
+        assert_eq!(fetches.get(), 8);
+
+        // Display-reconfiguration callback invalidates the global managed-space cache.
+        let before_generation = {
+            let mut global = lock_managed_space_cache(managed_space_cache());
+            global.entry = Some(CachedManagedSpaces {
+                fetched_at: t0,
+                current_space_id: Some(1),
+                managed: std::sync::Arc::new(single),
+            });
+            global.generation
+        };
+        crate::capture::trigger_display_reconfiguration_for_test();
+        let global = lock_managed_space_cache(managed_space_cache());
+        assert_ne!(global.generation, before_generation);
+        assert!(global.entry.is_none());
     }
 
     #[test]

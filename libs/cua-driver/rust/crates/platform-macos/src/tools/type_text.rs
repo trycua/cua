@@ -1200,7 +1200,7 @@ fn cgevent_type_verified(
             let front_matches =
                 window.and_then(|wid| crate::input::skylight::front_process_matches(pid, wid));
             let front_pid = if front_matches.is_none() {
-                apps::frontmost_pid()
+                apps::frontmost_pid_fresh()
             } else {
                 None
             };

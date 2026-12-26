@@ -95,12 +95,11 @@ def validate_source_manifest(manifest: dict, recording: Path) -> tuple[str, str]
     digest = sha256_file(recording)
     size = recording.stat().st_size
     if (
-        manifest.get("schema") != "cua-visual-perception-demo-evidence/v3"
+        manifest.get("schema") != "cua-visual-perception-demo-evidence/v4"
         or manifest.get("platform") not in {"windows", "linux-x11", "macos"}
         or manifest.get("fixture", {}).get("id") != "visual-only-canvas/v1"
         or manifest.get("result", {}).get("status") != "passed"
         or manifest.get("result", {}).get("stale_capture_refused") is not True
-        or perception.get("trust") != "review-only-publisher-verified"
         or perception.get("signature_algorithm") != "ed25519"
         or chooser.get("mode") != "live"
         or chooser.get("provider") != "typesafe"

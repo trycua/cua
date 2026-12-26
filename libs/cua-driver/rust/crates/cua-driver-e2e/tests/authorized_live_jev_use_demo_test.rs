@@ -1034,34 +1034,20 @@ mod e2e {
         gate
     }
 
-    fn installed_extension_status(gate: &Gate) -> Value {
+    fn installed_bundle_status(gate: &Gate) -> Value {
         let output = Command::new(driver_binary())
-            .args([
-                "extension",
-                "status",
-                "cua-perception",
-                "--self-test",
-                "--json",
-            ])
+            .args(["perception", "status", "--json"])
             .env("CUA_DRIVER_RS_HOME", &gate.extension_home)
             .output()
-            .expect("measure installed extension state through Driver");
+            .expect("measure the installed bundle through Driver");
         assert!(
             output.status.success(),
-            "Driver rejected installed extension state"
+            "Driver rejected the installed bundle"
         );
         let status: Value =
-            serde_json::from_slice(&output.stdout).expect("Driver extension status must be JSON");
-        assert_eq!(status["id"], "cua-perception");
+            serde_json::from_slice(&output.stdout).expect("Driver bundle status must be JSON");
         assert_eq!(status["installed"], true);
-        assert_eq!(status["healthy"], true);
-        assert_eq!(status["trust"], "review-only-publisher-verified");
-        assert!(status["active_version"].as_str().is_some_and(safe_id));
-        assert!(status["publisher_id"].as_str().is_some_and(safe_id));
-        assert!(status["publisher_key_id"].as_str().is_some_and(safe_id));
-        assert!(status["catalog_version"]
-            .as_u64()
-            .is_some_and(|value| value > 0));
+        assert!(status["version"].as_str().is_some_and(safe_id));
         status
     }
 
@@ -1367,7 +1353,7 @@ mod e2e {
             String::from_utf8(measured.stdout).unwrap().trim(),
             gate.source_sha
         );
-        let extension_status = installed_extension_status(&gate);
+        let bundle_status = installed_bundle_status(&gate);
         let candidate_measurements: Value = serde_json::from_slice(
             &fs::read(&gate.candidate_measurements).expect("read candidate measurements"),
         )
@@ -1376,11 +1362,17 @@ mod e2e {
         assert_eq!(candidate_measurements["source_sha"], gate.source_sha);
         assert_eq!(
             candidate_measurements["review_driver_build_profile"],
-            "debug-review-trust-root"
+            "debug"
         );
         assert_eq!(candidate_measurements["signature_algorithm"], "ed25519");
         let signed_extension_archive_sha256 =
             measured_sha256(&candidate_measurements, "archive_sha256");
+        // The review workflow verified the archive's signed catalog. The Driver
+        // must have installed those exact bytes.
+        assert_eq!(
+            bundle_status["archive_sha256"],
+            signed_extension_archive_sha256
+        );
         let signing_key_sha256 = measured_sha256(&candidate_measurements, "public_key_sha256");
         let signed_catalog_sha256 = measured_sha256(&candidate_measurements, "catalog_sha256");
         let driver_binary_sha256 = measured_sha256(&candidate_measurements, "review_driver_sha256");
@@ -1669,7 +1661,7 @@ mod e2e {
             ChoiceConfig::Live { .. } => ("live", "typesafe"),
         };
         let raw = json!({
-            "schema": "cua-visual-perception-demo-raw/v2",
+            "schema": "cua-visual-perception-demo-raw/v3",
             "source_sha": gate.source_sha,
             "jev_source_sha": gate.jev_source_sha,
             "platform": platform,
@@ -1682,7 +1674,7 @@ mod e2e {
                 "delivery_mode": scope.delivery_mode()
             },
             "fixture_oracle": oracle,
-            "extension_status": extension_status,
+            "extension_status": bundle_status,
             "parser": parser,
             "chooser": {"mode": mode, "request": request, "response": choice_response},
             "host_validated_regions": regions,
@@ -1711,7 +1703,7 @@ mod e2e {
         .expect("write private timeline evidence");
 
         let manifest = json!({
-            "schema": "cua-visual-perception-demo-evidence/v3",
+            "schema": "cua-visual-perception-demo-evidence/v4",
             "platform": platform,
             "raw_evidence_sha256": raw_sha256,
             "fixture": {"id": "visual-only-canvas/v1", "oracle": {
@@ -1733,11 +1725,9 @@ mod e2e {
                 },
                 "perception": {
                     "extension_id": "cua-perception",
-                    "extension_version": extension_status["active_version"],
-                    "trust": "review-only-publisher-verified",
-                    "publisher_id": extension_status["publisher_id"],
-                    "publisher_key_id": extension_status["publisher_key_id"],
-                    "catalog_version": extension_status["catalog_version"],
+                    "extension_version": bundle_status["version"],
+                    "publisher_id": candidate_measurements["publisher_id"],
+                    "publisher_key_id": candidate_measurements["key_id"],
                     "signature_algorithm": "ed25519",
                     "signed_extension_archive_sha256": signed_extension_archive_sha256,
                     "signing_key_sha256": signing_key_sha256,
@@ -1967,13 +1957,13 @@ mod e2e {
     }
 
     #[test]
-    #[ignore = "requires an installed review-only publisher-verified perception extension and desktop session"]
+    #[ignore = "requires an installed review-only cua-perception bundle and desktop session"]
     fn authorized_visual_only_window_demo() {
         run_authorized_visual_only_demo(DemoScope::Window);
     }
 
     #[test]
-    #[ignore = "requires an installed review-only publisher-verified perception extension and desktop session"]
+    #[ignore = "requires an installed review-only cua-perception bundle and desktop session"]
     fn authorized_visual_only_primary_desktop_demo() {
         run_authorized_visual_only_demo(DemoScope::PrimaryDesktop);
     }

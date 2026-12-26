@@ -3,14 +3,10 @@
 
 //! Containment pieces shared by the Unix platforms.
 
-use std::path::Path;
-use std::process::Stdio;
+use std::os::unix::process::ExitStatusExt as _;
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-
-use tokio::process::Command;
-
-use super::RawExit;
 
 /// `getrlimit`/`setrlimit` take `__rlimit_resource_t` on glibc and `c_int`
 /// everywhere else this crate builds.
@@ -24,26 +20,8 @@ type RlimitResource = libc::c_int;
 /// report a CPU exhaustion as `resource_limit_exceeded` instead of a crash.
 const CPU_LIMIT_GRACE_SECONDS: u64 = 5;
 
-/// Stdio and environment shape shared by every Unix platform: no inherited
-/// environment, piped stdin so the worker observes parent EOF, piped stdout for
-/// the framed protocol, discarded stderr, and a kill on handle drop.
-///
-/// `TMPDIR` points at the private working directory because writes are confined
-/// to it; a runtime that spills an allocation arena into the system temporary
-/// directory would otherwise fail.
-pub(super) fn base_command(program: &Path, working_directory: &Path) -> Command {
-    let mut command = Command::new(program);
-    command
-        .env_clear()
-        .env("TMPDIR", working_directory)
-        .env("TMP", working_directory)
-        .env("TEMP", working_directory)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    command
-}
+/// Prevents descriptor exhaustion.
+const MAX_OPEN_FILES: u64 = 256;
 
 /// Apply the CPU-time and file-descriptor ceilings, plus an address-space
 /// ceiling on the targets whose kernel enforces one.
@@ -58,7 +36,6 @@ pub(super) fn base_command(program: &Path, working_directory: &Path) -> Command 
 pub(super) fn apply_resource_limits(
     max_address_space_bytes: Option<u64>,
     max_cpu_seconds: u64,
-    max_open_files: u32,
 ) -> std::io::Result<()> {
     if let Some(bytes) = max_address_space_bytes {
         #[cfg(target_os = "linux")]
@@ -71,11 +48,7 @@ pub(super) fn apply_resource_limits(
         max_cpu_seconds,
         max_cpu_seconds.saturating_add(CPU_LIMIT_GRACE_SECONDS),
     )?;
-    set_limit(
-        libc::RLIMIT_NOFILE,
-        u64::from(max_open_files),
-        u64::from(max_open_files),
-    )
+    set_limit(libc::RLIMIT_NOFILE, MAX_OPEN_FILES, MAX_OPEN_FILES)
 }
 
 fn set_limit(resource: RlimitResource, soft: u64, hard: u64) -> std::io::Result<()> {
@@ -178,8 +151,11 @@ impl ProcessGroupGuard {
         self.reaped = true;
     }
 
-    pub(super) fn memory_ceiling_exceeded(&self) -> bool {
-        self.memory_ceiling_exceeded.load(Ordering::Acquire)
+    /// `SIGXCPU` is only ever raised by the soft CPU ceiling installed above;
+    /// the hard ceiling that follows it is a plain `SIGKILL`.
+    pub(super) fn resource_limited(&self, status: &ExitStatus) -> bool {
+        status.signal() == Some(libc::SIGXCPU)
+            || self.memory_ceiling_exceeded.load(Ordering::Acquire)
     }
 }
 
@@ -197,30 +173,5 @@ impl Drop for ProcessGroupGuard {
                 }
             }
         }
-    }
-}
-
-/// The Unix worker process. The child owns the protocol pipes directly, so the
-/// supervisor only has to reap it and classify how it ended.
-pub(super) struct Process {
-    child: tokio::process::Child,
-}
-
-impl Process {
-    pub(super) fn new(child: tokio::process::Child) -> Self {
-        Self { child }
-    }
-
-    pub(super) async fn wait(&mut self) -> std::io::Result<RawExit> {
-        use std::os::unix::process::ExitStatusExt as _;
-
-        let status = self.child.wait().await?;
-        Ok(RawExit {
-            success: status.success(),
-            // `SIGXCPU` is only ever raised by the soft CPU ceiling installed
-            // above; the hard ceiling that follows it is a plain `SIGKILL`.
-            resource_limited: status.signal() == Some(libc::SIGXCPU),
-            description: status.to_string(),
-        })
     }
 }

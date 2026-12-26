@@ -191,9 +191,44 @@ fn open_private(options: &mut std::fs::OpenOptions, path: &Path) -> std::io::Res
     #[cfg(unix)]
     file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     #[cfg(windows)]
-    crate::extension_manager::windows_secure_handle(&file)
-        .map_err(|error| std::io::Error::other(format!("{error:#}")))?;
+    restrict_to_owner(path).map_err(|error| std::io::Error::other(format!("{error:#}")))?;
     Ok(file)
+}
+
+/// The Windows counterpart of mode 0600: only this user, SYSTEM and
+/// Administrators, and nothing inherited from the directory.
+#[cfg(windows)]
+fn restrict_to_owner(path: &Path) -> anyhow::Result<()> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{
+        SetFileSecurityW, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR,
+    };
+    let sid = cua_driver_core::ipc::lanes::process_user_sid(None)?;
+    let sddl = HSTRING::from(format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FA;;;BA)"));
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: both strings outlive their calls. The descriptor is allocated by
+    // the conversion and freed once, after its last use.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            &sddl,
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )?;
+        let applied = SetFileSecurityW(
+            &HSTRING::from(path),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            descriptor,
+        )
+        .ok();
+        LocalFree(Some(HLOCAL(descriptor.0)));
+        Ok(applied?)
+    }
 }
 
 /// The append-only log of every click and typed variable, written before

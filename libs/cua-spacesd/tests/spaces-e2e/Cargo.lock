@@ -2308,7 +2308,6 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "cua-driver-contract",
- "fs2",
  "futures-util",
  "icu_normalizer",
  "image",

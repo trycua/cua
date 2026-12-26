@@ -40,12 +40,12 @@ class DerivedReelEvidenceTests(unittest.TestCase):
         recording.write_bytes((source_id + "-recording").encode())
         digest = reel.sha256_file(recording)
         manifest = {
-            "schema": "cua-visual-perception-demo-evidence/v3",
+            "schema": "cua-visual-perception-demo-evidence/v4",
             "platform": platform,
             "fixture": {"id": "visual-only-canvas/v1"},
             "runtime": {
                 "driver": {"source_sha": source_sha},
-                "perception": {"trust": "review-only-publisher-verified", "signature_algorithm": "ed25519"},
+                "perception": {"signature_algorithm": "ed25519"},
                 "chooser": {"mode": "live", "provider": "typesafe", "model_id": "jev-model", "source_sha": "b" * 40},
             },
             "result": {"status": "passed", "stale_capture_refused": True},

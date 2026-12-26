@@ -32,12 +32,12 @@ mod driver_service_http;
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod duplicate_copies;
 mod env_vars;
-mod extension_manager;
 mod grant;
 mod live;
 mod mcp_envelope;
 mod mcp_http;
 mod perception_cli;
+mod perception_install;
 mod platform_main;
 mod private_worker;
 mod proxy;
@@ -224,7 +224,6 @@ fn run_cursor_theme_command(args: &[String]) -> ! {
 
 fn register_host_tools(registry: &mut cua_driver_core::tool::ToolRegistry) {
     check_update_tool::register_into(registry);
-    extension_manager::register_host_tools(registry);
 }
 
 /// Construct the canonical SDK-owned runtime for the CLI or daemon host.
@@ -498,9 +497,7 @@ fn main() -> std::process::ExitCode {
     if let Some(code) = Platform::early_exit() {
         return exit_code(code);
     }
-    cua_driver_sdk::configure_perception_client_resolver(
-        extension_manager::perception_client_resolver(),
-    );
+    perception_install::register_client_resolver();
     init_logging();
     let code = dispatch();
     cli::complete(code);
@@ -741,9 +738,6 @@ fn dispatch() -> i32 {
         }
         cli::Command::Skills { subcommand, flags } => {
             skills::run(&subcommand, &flags);
-        }
-        cli::Command::Extension { args } => {
-            extension_manager::run(&args);
         }
         cli::Command::Perception { args } => {
             perception_cli::run(&args);

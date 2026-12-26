@@ -127,8 +127,8 @@ complete ledgers. The workflow emits a deterministic archive, SPDX SBOM, signed
 catalog, redacted provenance, and checksums as retained CI artifacts; only the
 release workflow publishes them.
 
-Candidate catalogs use the same Ed25519 envelope consumed by Cua Driver's
-extension manager: `{ "payload": <compact catalog payload>,
+Candidate catalogs use the same Ed25519 envelope that
+`cua-driver perception install` verifies: `{ "payload": <compact catalog payload>,
 "signature_algorithm": "ed25519", "signature": <base64> }`. The active public
 key and rotation window are recorded in `cua-perception/trust-root.json`; the
 matching private key is never generated,

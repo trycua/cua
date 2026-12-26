@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.35.9](https://github.com/trycua/cua/compare/cua-sdk-v0.35.8...cua-sdk-v0.35.9) (2026-12-26)
+
+
+### Bug Fixes
+
+* **agents:** suppress replayed history when resuming ACP sessions ([#10491](https://github.com/trycua/cua/issues/10491)) ([25f3ccf](https://github.com/trycua/cua/commit/25f3ccf3a662397e530745a4e422c6eda9149597))
+
 ## [0.35.8](https://github.com/trycua/cua/compare/cua-sdk-v0.35.7...cua-sdk-v0.35.8) (2026-12-26)
 
 

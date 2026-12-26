@@ -971,8 +971,9 @@ fn browser_consent_required(c: &Ctx) -> RecoveryHint {
         Some("launch_grant_required" | "existing_profile_not_authorized")
     ) {
         let message = if reason == Some("launch_grant_required") {
-            "Existing-profile attachment needs --grant existing-profile. Restart the driver with \
-             that grant, launch an isolated browser, or read the page with get_window_state."
+            "Existing-profile attachment needs --grant existing-profile. Run `cua-driver grant \
+             existing-profile` without restarting, restart with that grant, use an isolated \
+             browser, or call get_window_state."
         } else {
             "Existing-profile attachment is not authorized for this window. Launch an isolated \
              browser or read the page with get_window_state instead."

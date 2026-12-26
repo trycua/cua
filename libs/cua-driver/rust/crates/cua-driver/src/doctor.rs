@@ -1047,6 +1047,7 @@ enum BrowserGrantState {
     Granted {
         permission_mode: Option<String>,
         launch_grants: Vec<String>,
+        active_grants: Vec<cua_driver_core::authorization::GrantStatus>,
     },
     NotGranted {
         permission_mode: Option<String>,
@@ -1113,13 +1114,31 @@ fn read_browser_grant_state(socket_path: &str) -> BrowserGrantState {
         .get("permission_mode")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned);
-    let Some(grants) = cua_driver_core::authorization::launch_grants_from_status(&status) else {
+    let launch_grants = cua_driver_core::authorization::launch_grants_from_status(&status);
+    if let Some(active_grants) = cua_driver_core::authorization::active_grants_from_status(&status)
+    {
+        if active_grants
+            .iter()
+            .any(|entry| entry.grant == "existing_profile")
+        {
+            return BrowserGrantState::Granted {
+                permission_mode,
+                launch_grants: launch_grants
+                    .map(|grants| grants.into_iter().collect())
+                    .unwrap_or_default(),
+                active_grants,
+            };
+        }
+        return BrowserGrantState::NotGranted { permission_mode };
+    }
+    let Some(grants) = launch_grants else {
         return BrowserGrantState::DaemonGrantsOmitted;
     };
     if grants.contains("existing_profile") {
         BrowserGrantState::Granted {
             permission_mode,
             launch_grants: grants.into_iter().collect(),
+            active_grants: Vec::new(),
         }
     } else {
         BrowserGrantState::NotGranted { permission_mode }
@@ -1171,14 +1190,33 @@ fn probe_browser_grant(state: &BrowserGrantState) -> Probe {
         BrowserGrantState::Granted {
             permission_mode,
             launch_grants,
+            active_grants,
         } => {
             let mode = permission_mode.as_deref().unwrap_or("standard");
-            let mut probe = Probe::ok(label, format!("enabled on running daemon (mode: {mode})"));
+            let summary = if active_grants.is_empty() {
+                format!("enabled on running daemon (mode: {mode})")
+            } else {
+                let details: Vec<String> = active_grants
+                    .iter()
+                    .filter(|entry| entry.grant == "existing_profile")
+                    .map(crate::grant::format_grant_status_entry)
+                    .collect();
+                if details.is_empty() {
+                    format!("enabled on running daemon (mode: {mode})")
+                } else {
+                    format!(
+                        "enabled on running daemon ({}; mode: {mode})",
+                        details.join("; ")
+                    )
+                }
+            };
+            let mut probe = Probe::ok(label, summary);
             probe.data = Some(serde_json::json!({
                 "daemon_running": true,
                 "existing_profile_grant": true,
                 "permission_mode": permission_mode,
                 "launch_grants": launch_grants,
+                "active_grants": active_grants,
             }));
             probe
         }
@@ -1201,8 +1239,10 @@ fn probe_browser_grant(state: &BrowserGrantState) -> Probe {
                 _ => (
                     "not granted (isolated browsers still work)".to_owned(),
                     Some(
-                        "To attach to your running browser's profile, run `cua-driver stop` and \
-                         restart the driver with `--grant existing-profile`."
+                        "To attach to your running browser's profile without restarting, run \
+                         `cua-driver grant existing-profile` (add `--browser <name>` to scope it \
+                         or `--ttl <dur>` to expire it), or run `cua-driver stop` and restart \
+                         the driver with `--grant existing-profile`."
                             .to_owned(),
                     ),
                 ),
@@ -1216,17 +1256,19 @@ fn probe_browser_grant(state: &BrowserGrantState) -> Probe {
                 "existing_profile_grant": false,
                 "permission_mode": permission_mode,
                 "launch_grants": [],
+                "active_grants": [],
             }));
             probe
         }
         BrowserGrantState::DaemonNotRunning => {
             let mut probe = Probe::ok(
                 label,
-                "daemon not running (grant is configured at daemon/MCP startup)",
+                "daemon not running (grant at startup or with `cua-driver grant existing-profile` once running)",
             )
             .with_detail(
-                "Pass `--grant existing-profile` to `cua-driver mcp` or `cua-driver serve` to \
-                 attach to an existing browser profile; isolated browsers need no grant.",
+                "Pass `--grant existing-profile` to `cua-driver mcp` or `cua-driver serve` at \
+                 startup, or run `cua-driver grant existing-profile` once the daemon is running \
+                 to attach to an existing browser profile; isolated browsers need no grant.",
             );
             probe.data = Some(serde_json::json!({
                 "daemon_running": false,
@@ -1945,6 +1987,7 @@ mod tests {
             grant: BrowserGrantState::Granted {
                 permission_mode: Some("standard".into()),
                 launch_grants: vec!["existing_profile".into()],
+                active_grants: Vec::new(),
             },
             checked_binaries: vec![PathBuf::from("/usr/bin/chromium")],
             detected_binaries: vec![PathBuf::from("/usr/bin/chromium")],

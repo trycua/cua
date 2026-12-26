@@ -24,7 +24,11 @@ description: "Serve MCP and call tools from the shell; run the daemon; grant per
 | [`cua-driver status`](#cua-driver-status) | Report whether a Cua Driver daemon is running. |
 | [`cua-driver sessions`](#cua-driver-sessions) | List content-free lifecycle summaries for sessions owned by the daemon runtime. |
 | [`cua-driver sessions list`](#cua-driver-sessions-list) | List live sessions. |
-| [`cua-driver revoke`](#cua-driver-revoke) | Revoke one or all live authorization/session scopes. |
+| [`cua-driver grant`](#cua-driver-grant) | Manage live, in-memory runtime grants on a running daemon without restarting. |
+| [`cua-driver grant existing-profile`](#cua-driver-grant-existing-profile) | Grant attachment to existing logged-in Chromium browser profiles without restarting the daemon. |
+| [`cua-driver grant status`](#cua-driver-grant-status) | Show active startup and live grants on the running daemon. |
+| [`cua-driver grant revoke`](#cua-driver-grant-revoke) | Immediately revoke an active grant (and close grant-backed browser connections). |
+| [`cua-driver revoke`](#cua-driver-revoke) | Revoke one session, one active grant, or every live authorization scope. |
 | [`cua-driver autostart`](#cua-driver-autostart) | Manage platform-native daemon autostart. |
 | [`cua-driver autostart enable`](#cua-driver-autostart-enable) | Register the autostart entry. |
 | [`cua-driver autostart disable`](#cua-driver-autostart-disable) | Remove the autostart entry. |
@@ -414,11 +418,112 @@ cua-driver sessions list
 cua-driver sessions list
 ```
 
+## `cua-driver grant`
+
+Manage live, in-memory runtime grants on a running daemon without restarting.
+
+Grants are kept only in daemon memory (never written to disk) and apply only in standard permission mode. Granting requires an interactive terminal and daemon-enforced human confirmation (macOS LocalAuthentication or a single-use terminal code). Revocation is deny-only and works without a terminal.
+
+```text output
+cua-driver grant [OPTIONS] [COMMAND]
+```
+
+Without a subcommand, runs `cua-driver grant status`.
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-grant--socket"></span>`--socket` | string |  | Override the daemon socket or named-pipe path. |
+| <span id="cua-driver-grant--json"></span>`--json` | boolean | `false` | Emit machine-readable JSON output. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-grant"
+# Show active startup and live grants on the running daemon
+cua-driver grant
+```
+
+### `cua-driver grant existing-profile`
+
+Grant attachment to existing logged-in Chromium browser profiles without restarting the daemon.
+
+Requires an interactive terminal (stdin and stderr must be a TTY) and daemon-enforced confirmation. Optional capability manifests still narrow what an agent can access.
+
+```text output
+cua-driver grant existing-profile [OPTIONS]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-grant-existing-profile--browser"></span>`--browser` | string |  | Chromium browser to grant (chrome, chromium, edge, brave, arc, helium, vivaldi, opera, dia, or all). Repeat for several. Repeatable. |
+| <span id="cua-driver-grant-existing-profile--ttl"></span>`--ttl` | string |  | Optional expiry duration between 1s and 24h (for example 30m or 2h). Omit to keep until daemon exit or revoke. |
+| <span id="cua-driver-grant-existing-profile--socket"></span>`--socket` | string |  | Override the daemon socket or named-pipe path. |
+| <span id="cua-driver-grant-existing-profile--json"></span>`--json` | boolean | `false` | Emit machine-readable JSON output. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-grant-existing-profile"
+# Interactively grant existing-profile attachment for Chrome for 30 minutes
+cua-driver grant existing-profile --browser chrome --ttl 30m
+
+# Interactively grant existing-profile attachment for all Chromium browsers until exit or revoke
+cua-driver grant existing-profile
+```
+
+### `cua-driver grant status`
+
+Show active startup and live grants on the running daemon. The default subcommand.
+
+```text output
+cua-driver grant status [OPTIONS]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-grant-status--socket"></span>`--socket` | string |  | Override the daemon socket or named-pipe path. |
+| <span id="cua-driver-grant-status--json"></span>`--json` | boolean | `false` | Emit machine-readable JSON output. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-grant-status"
+# Show active startup and live grants as JSON
+cua-driver grant status --json
+```
+
+### `cua-driver grant revoke`
+
+Immediately revoke an active grant (and close grant-backed browser connections).
+
+Deny-only, unprompted, and works without a terminal. To revoke one browser when an 'all' grant is active, revoke the whole grant first and re-grant specific browsers.
+
+```text output
+cua-driver grant revoke [OPTIONS] <grant>
+```
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `<grant>` | string | required | Grant name to revoke (for example existing-profile). |
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-grant-revoke--browser"></span>`--browser` | string |  | Revoke only this Chromium browser from a scoped grant. Repeat for several. Repeatable. |
+| <span id="cua-driver-grant-revoke--socket"></span>`--socket` | string |  | Override the daemon socket or named-pipe path. |
+| <span id="cua-driver-grant-revoke--json"></span>`--json` | boolean | `false` | Emit machine-readable JSON output. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-grant-revoke"
+# Immediately revoke the active existing-profile grant
+cua-driver grant revoke existing-profile
+
+# Revoke Chrome from a scoped existing-profile grant
+cua-driver grant revoke existing-profile --browser chrome
+```
+
 ## `cua-driver revoke`
 
-Revoke one or all live authorization/session scopes.
+Revoke one session, one active grant, or every live authorization scope.
 
-Revocation is deny-only and never accepts an approval token.
+Revocation is deny-only, works without a terminal, and never accepts an approval token. Pass exactly one of --session, --grant, or --all.
 
 ```text output
 cua-driver revoke [OPTIONS]
@@ -427,8 +532,11 @@ cua-driver revoke [OPTIONS]
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="cua-driver-revoke--session"></span>`--session` | string |  | Exact session id to stop and revoke. |
+| <span id="cua-driver-revoke--grant"></span>`--grant` | string |  | Active grant name to revoke (for example existing-profile). |
+| <span id="cua-driver-revoke--browser"></span>`--browser` | string |  | With --grant, revoke only this Chromium browser from a scoped grant. Repeat for several. Repeatable. |
 | <span id="cua-driver-revoke--socket"></span>`--socket` | string |  | Override the daemon socket or named-pipe path. |
-| <span id="cua-driver-revoke--all"></span>`--all` | boolean | `false` | Stop and revoke every live session. |
+| <span id="cua-driver-revoke--all"></span>`--all` | boolean | `false` | Stop and revoke every live session and active grant. |
+| <span id="cua-driver-revoke--json"></span>`--json` | boolean | `false` | Emit machine-readable JSON output. |
 
 **Examples**
 
@@ -436,7 +544,10 @@ cua-driver revoke [OPTIONS]
 # Stop and revoke one session
 cua-driver revoke --session 3f9c2a
 
-# Stop and revoke every live session
+# Immediately revoke the active existing-profile grant
+cua-driver revoke --grant existing-profile
+
+# Stop and revoke every live session and active grant
 cua-driver revoke --all
 ```
 
@@ -1370,4 +1481,4 @@ cua-driver channel set nightly
 | `0` | Success. |
 | `1` | Failure: the daemon is not running or is incompatible, a tool call returned an error, or the operation failed. `call` and direct tool invocations exit with the daemon's result code (1 on a tool error); `update --apply` passes through the installer's status. |
 | `2` | Invalid input: tool arguments that are not valid JSON, an unknown `mcp-config` client, or an `update --apply` refused on a local development install. |
-| `64` | Usage error: an unknown or missing subcommand or argument, or conflicting flags (for example `revoke` without exactly one of `--session` or `--all`, or an authorization flag passed to `mcp`). |
+| `64` | Usage error: an unknown or missing subcommand or argument, or conflicting flags (for example `revoke` without exactly one of `--session`, `--grant`, or `--all`, or an authorization flag passed to `mcp`). |

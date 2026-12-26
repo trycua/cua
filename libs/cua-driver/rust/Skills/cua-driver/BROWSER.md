@@ -6,7 +6,7 @@ Use this guide for page content in Chromium-family browsers and Electron when pa
 
 Check `browser.cdp` in `apps({})` for the intended app's front window:
 
-- `grant_required` or `unavailable`: select the PID with `apps({"select":PID})` and use `computer`. Standard mode needs a host startup grant (`--grant existing-profile`) for an existing profile; bounded mode needs a matching approved manifest.
+- `grant_required` or `unavailable`: select the PID with `apps({"select":PID})` and use `computer`. Standard mode needs a runtime grant for an existing profile: either run `cua-driver grant existing-profile` interactively (no restart, optionally scoped with `--browser` and `--ttl`) or start the driver with `--grant existing-profile`. Bounded mode needs a matching approved manifest.
 - `endpoint_required` or `attached`: call `browser({})` to read the selected or frontmost supported browser. If remote debugging is off, only the user can turn it on at `chrome://inspect/#remote-debugging`; use `computer` until then. `browser` never launches an isolated browser.
 
 Pass exactly one selector (`{"pid":844}` or exact `{"app":"Google Chrome"}`) to select and act in one call; use `pid` when several processes share a name. That process also becomes the selection for `computer`. With host permission, the driver can focus the window for the DevTools prompt; if window order is ambiguous, bring the intended window forward with permission.
@@ -54,10 +54,17 @@ get_browser_state '{"pid":4242,"window_id":991,"session":"run-1"}'
 Attaching to the user's running browser reaches live pages, cookies, and storage. Use it only on a trusted machine when an isolated browser cannot do the task. `get_browser_state` never launches a browser, attaches to a profile, or changes settings.
 
 1. **Enable remote debugging (user):** open `chrome://inspect/#remote-debugging` (`edge://`, `brave://`, or `helium://` for those browsers; Chromium 144+) and turn it on, or launch the browser with `--remote-debugging-port`. The driver never flips this setting or edits browser preferences.
-2. **Grant runtime access (host):** in standard mode, start the driver with `--grant existing-profile` (if a daemon is already running with that grant, re-passing it succeeds; otherwise run `cua-driver stop` and restart it), or embed a `DriverAuthorizationHost`. In bounded mode, supply a manifest with `resources.browser.profiles: [{kind: existing_profile}]` or an `existing_profiles` window entry.
+2. **Grant runtime access (host):** in standard mode, either run `cua-driver grant existing-profile` from a local terminal while the daemon is already running (requires human confirmation via macOS LocalAuthentication or a single-use terminal code; optionally scope to specific browsers with `--browser <name>` or set an expiry with `--ttl <dur>` such as `30m`), start the driver with `--grant existing-profile` (if a daemon is already running with that grant, re-passing it succeeds; otherwise run `cua-driver stop` and restart it), or embed a `DriverAuthorizationHost`. Live grants stay in daemon memory only, still obey any capability manifest, and can be inspected with `cua-driver grant status` or revoked immediately without a restart (`cua-driver revoke --grant existing-profile` or `cua-driver grant revoke existing-profile`). In bounded mode, supply a manifest with `resources.browser.profiles: [{kind: existing_profile}]` or an `existing_profiles` window entry.
 
 ```bash
+# Grant without restarting (interactive confirmation required):
+cua-driver grant existing-profile --browser chrome --ttl 30m
+
+# Or grant at startup:
 cua-driver mcp --grant existing-profile
+
+# Revoke immediately (closes grant-backed connections; no prompt required):
+cua-driver revoke --grant existing-profile --browser chrome
 ```
 
 Then attach once and bind the exact native window (matched by bounds, title, and active visible tab):
@@ -107,7 +114,7 @@ Check both `isError` and `status` (a structured refusal returns `status: "refuse
 | --- | --- |
 | `browser_requires_setup`, `remote_debugging_off` | No endpoint is open. Ask the user for step 1 (`chrome://inspect/#remote-debugging`), launch `isolated_new`, or use native fallback. |
 | `browser_requires_setup`, `browser_profile_unreadable` | OS denied reading the profile folder. On macOS, grant Full Disk Access to the driver, or launch `isolated_new`. |
-| `browser_consent_required`, `launch_grant_required` | Runtime lacks step 2 (`--grant existing-profile`). Restart with the grant, launch `isolated_new`, or use native fallback. |
+| `browser_consent_required`, `launch_grant_required` | Runtime lacks step 2 (`--grant existing-profile` or a grant covering this browser). Ask the user to run `cua-driver grant existing-profile` (no restart) or restart with `--grant existing-profile`, launch `isolated_new`, or use native fallback. |
 | `browser_consent_required`, `browser_consent_unanswered` | Browser prompt timed out unanswered. Ask the user to allow it, then retry. |
 | `browser_consent_revoked` | User chose **Cancel**. Stop. |
 | `background_unavailable`, `prompt_needs_foreground` (macOS) | Prompt would foreground the browser over the user's app. Use native fallback, or pass `delivery_mode: "foreground"` if authorized. |

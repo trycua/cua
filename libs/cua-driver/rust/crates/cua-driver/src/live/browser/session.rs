@@ -12,10 +12,10 @@ use crate::live::apps::{usable, App};
 use crate::live::{call, invoke, os, structured, target::Target, Driver, Live};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use cua_driver_core::authorization::{
-    authorize_tool_call_with_context, launch_grant_enabled, PermissionMode,
+    authorize_tool_call_with_context, grant_covers_product, has_any_active_grant, PermissionMode,
 };
 use cua_driver_core::browser::{
-    probe_active_port, ActivePortStatus, BrowserClassification, BrowserProcessRole,
+    probe_active_port, ActivePortStatus, BrowserClassification, BrowserProcessRole, BrowserProduct,
 };
 use cua_driver_core::session_authorization::{configured_registry, EffectiveAuthorizationContext};
 use cua_driver_core::session_manifest::ManifestDecision;
@@ -249,12 +249,13 @@ fn advice(refusal: &Value) -> Option<String> {
         }
         "launch_grant_required" if detail["launch_grant"] == "existing-profile" => {
             let setup = match detail["settings_page"].as_str() {
-                Some(page) => format!(" and the user must turn remote debugging on at {page}"),
+                Some(page) => format!(" and turn remote debugging on at {page}"),
                 None => String::new(),
             };
             return Some(format!(
                 "Use apps to select this browser and control it with computer. To allow profile \
-                 attachment, the host must restart the driver with --grant existing-profile{setup}."
+                 attachment without restarting, ask the user to run `cua-driver grant \
+                 existing-profile` (or restart the driver with --grant existing-profile){setup}."
             ));
         }
         "existing_profile_not_authorized" => {
@@ -305,7 +306,8 @@ fn supported(class: &BrowserClassification) -> bool {
 pub(in crate::live) struct Access {
     context: Arc<EffectiveAuthorizationContext>,
     prepare: bool,
-    grant: bool,
+    #[cfg(test)]
+    grant_override: Option<bool>,
 }
 
 impl Access {
@@ -314,17 +316,28 @@ impl Access {
         Some(Self {
             context: context.ok()?,
             prepare,
-            grant: launch_grant_enabled("existing_profile"),
+            #[cfg(test)]
+            grant_override: None,
         })
     }
 
-    fn needs_grant(&self) -> bool {
-        self.context.mode() == PermissionMode::Standard && !self.grant
+    fn needs_grant(&self, product: Option<BrowserProduct>) -> bool {
+        if self.context.mode() != PermissionMode::Standard {
+            return false;
+        }
+        #[cfg(test)]
+        if let Some(granted) = self.grant_override {
+            return !granted;
+        }
+        match product {
+            Some(product) => !grant_covers_product("existing_profile", Some(product)),
+            None => !has_any_active_grant("existing_profile"),
+        }
     }
 
     pub(in crate::live) fn instructions(&self) -> &'static str {
-        if self.prepare && self.needs_grant() {
-            "Select a PID with apps, then use computer. For browser.cdp=grant_required, the host must start the driver with --grant existing-profile to enable browser attachment, or pass profile:\"isolated\" to browser to launch a fresh isolated browser."
+        if self.prepare && self.needs_grant(None) {
+            "Select a PID with apps, then use computer. For browser.cdp=grant_required, run `cua-driver grant existing-profile` (no restart) or start the driver with --grant existing-profile to enable browser attachment, or pass profile:\"isolated\" to browser to launch a fresh isolated browser."
         } else {
             "Check apps first. Use browser for browser.cdp=attached or endpoint_required, or pass profile:\"isolated\" for a fresh isolated browser. If browser reports that remote debugging is off, select a PID with apps, then use computer."
         }
@@ -359,7 +372,7 @@ impl Access {
         }
         if !self.prepare || !self.allows("browser_prepare", &profile_args(args, foreground)) {
             "unavailable"
-        } else if self.needs_grant() {
+        } else if self.needs_grant(Some(class.product_kind)) {
             "grant_required"
         } else {
             "endpoint_required"
@@ -885,13 +898,14 @@ mod tests {
     #[test]
     fn hints_distinguish_profile_grants_from_endpoints() {
         let mut access = Access::configured(true).unwrap();
+        access.grant_override = Some(false);
         let status = |access: &Access, identity: &str| {
             access.status(&class(identity), json!({"pid":42,"window_id":7}), false)
         };
         assert_eq!(status(&access, "/opt/google/chrome"), "grant_required");
         assert!(access.can_launch_isolated());
         assert_eq!(status(&access, "/opt/electron"), "endpoint_required");
-        access.grant = true;
+        access.grant_override = Some(true);
         assert_eq!(status(&access, "/opt/google/chrome"), "endpoint_required");
         assert_eq!(status(&access, "/usr/bin/firefox"), "unavailable");
         assert_eq!(
@@ -934,7 +948,7 @@ resources:
                 .compatibility_context(mode, Some(manifest.clone()))
                 .unwrap(),
             prepare: true,
-            grant: mode == Standard,
+            grant_override: Some(mode == Standard),
         })
     }
 
@@ -1011,5 +1025,84 @@ resources:
         assert!(!needs_prompt_focus(&refused("something_else")));
         let off = refused("remote_debugging_off").to_string();
         assert!(off.contains("at edge://inspect/"));
+    }
+
+    #[tokio::test]
+    async fn live_grants_update_access_visibility_dynamically_and_respect_manifests() {
+        use cua_driver_core::authorization::{
+            grant_live_authorization, revoke_all_grants, revoke_grant, GrantScope,
+        };
+        use std::collections::BTreeSet;
+
+        struct ClearGrants;
+        impl Drop for ClearGrants {
+            fn drop(&mut self) {
+                let _ = revoke_all_grants();
+            }
+        }
+
+        let _runtime_guard = crate::test_runtime_lock().lock().await;
+        let _clear = ClearGrants;
+        let _ = revoke_all_grants();
+
+        let file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+        std::fs::write(
+            file.path(),
+            r#"
+version: 3
+expires_after: 1h
+idle_timeout: 5m
+allow:
+  tools: [get_browser_state, browser_prepare, browser_cdp]
+resources:
+  browser:
+    existing_profiles: [{pid: 42, window_id: 7}]
+"#,
+        )
+        .unwrap();
+        let manifest = Arc::new(load_manifest(file.path()).unwrap());
+        let ceiling = SessionModeCeiling::for_trusted_sessions(
+            [PermissionMode::Standard],
+            true,
+            Duration::from_secs(3600),
+            Duration::from_secs(300),
+        )
+        .unwrap();
+        let registry = SessionAuthorizationRegistry::with_ceiling(ceiling);
+        let access = Access {
+            context: registry
+                .compatibility_context(PermissionMode::Standard, Some(manifest))
+                .unwrap(),
+            prepare: true,
+            grant_override: None,
+        };
+
+        let check = |identity: &str, window_id: u64| {
+            access.status(
+                &class(identity),
+                json!({"pid": 42, "window_id": window_id}),
+                false,
+            )
+        };
+        assert_eq!(check("/opt/google/chrome/chrome", 7), "grant_required");
+        assert_eq!(check("Brave Browser", 7), "grant_required");
+        assert!(access.instructions().contains("grant_required"));
+
+        // Scoped grant unlocks only Chrome; window 8 stays unavailable due to manifest.
+        grant_live_authorization(
+            "existing-profile",
+            GrantScope::Products(BTreeSet::from([BrowserProduct::GoogleChrome])),
+            None,
+        )
+        .unwrap();
+        assert_eq!(check("/opt/google/chrome/chrome", 7), "endpoint_required");
+        assert_eq!(check("Brave Browser", 7), "grant_required");
+        assert_eq!(check("/opt/google/chrome/chrome", 8), "unavailable");
+        assert!(!access.instructions().contains("browser.cdp=grant_required"));
+
+        // Revoking immediately returns Chrome to grant_required on the same Access instance.
+        revoke_grant("existing-profile", None).unwrap();
+        assert_eq!(check("/opt/google/chrome/chrome", 7), "grant_required");
+        assert!(access.instructions().contains("grant_required"));
     }
 }

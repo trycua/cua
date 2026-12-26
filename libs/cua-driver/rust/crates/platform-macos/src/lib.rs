@@ -40,6 +40,8 @@ pub mod fast_path_guard;
 #[cfg(target_os = "macos")]
 pub mod focus_steal;
 #[cfg(target_os = "macos")]
+pub mod grant_prompt;
+#[cfg(target_os = "macos")]
 pub mod hid_activity;
 #[cfg(target_os = "macos")]
 pub mod input;

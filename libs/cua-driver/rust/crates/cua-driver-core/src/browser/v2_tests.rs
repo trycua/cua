@@ -1929,3 +1929,618 @@ async fn manifest_allows_trusted_internal_view_on_approved_origin_but_blocks_cal
     );
     assert_eq!(f.calls("Runtime.evaluate"), 1);
 }
+
+#[tokio::test]
+async fn scoped_grant_allows_only_matching_browser_and_revoke_evicts_immediately() {
+    use crate::authorization::{GrantScope, TestGrantRegistry};
+    use std::collections::BTreeSet;
+
+    let grants = TestGrantRegistry::new();
+    let chrome = fixture(CHROME, |_, _| {}).await;
+    let edge = fixture("Microsoft Edge com.microsoft.edgemac", |_, _| {}).await;
+
+    let chrome_engine = BrowserEngine::new_with_grants(chrome.os.clone(), None, grants.clone());
+    let edge_engine = BrowserEngine::new_with_grants(edge.os.clone(), None, grants.clone());
+
+    let chrome_set = BTreeSet::from([BrowserProduct::GoogleChrome]);
+    grants
+        .grant_live(
+            "existing-profile",
+            GrantScope::Products(chrome_set.clone()),
+            None,
+        )
+        .unwrap();
+
+    // Edge is refused by both browser_prepare and get_browser_state (not_attached).
+    let edge_run = session("edge");
+    let edge_refused = data(
+        &BrowserTool::new(Kind::Prepare, edge_engine.clone())
+            .invoke(json!({
+                "pid": PID,
+                "window_id": 7,
+                "session": edge_run,
+                "strategy": {"kind": "existing_profile"}
+            }))
+            .await,
+    );
+    assert_eq!(
+        edge_refused["refusal"]["detail"]["reason"], "launch_grant_required",
+        "{edge_refused}"
+    );
+    assert!(
+        edge_refused["refusal"]["message"]
+            .as_str()
+            .is_some_and(
+                |m| m.contains("cua-driver grant existing-profile --browser edge")
+                    && m.contains("--grant existing-profile")
+            ),
+        "{edge_refused}"
+    );
+    let edge_not_attached = data(
+        &BrowserTool::new(Kind::State, edge_engine)
+            .invoke(json!({"pid": PID, "window_id": 7, "session": edge_run}))
+            .await,
+    );
+    assert_eq!(
+        edge_not_attached["refusal"]["detail"]["reason"], "launch_grant_required",
+        "{edge_not_attached}"
+    );
+    assert!(edge_not_attached["refusal"]["detail"]
+        .get("next_call")
+        .is_none());
+    assert_eq!(edge.server.accepted_connections(), 0);
+
+    // Chrome attaches and binds cleanly.
+    let chrome_run = session("chrome");
+    let prepared = data(
+        &BrowserTool::new(Kind::Prepare, chrome_engine.clone())
+            .invoke(json!({
+                "pid": PID,
+                "window_id": 7,
+                "session": chrome_run,
+                "strategy": {"kind": "existing_profile"}
+            }))
+            .await,
+    );
+    assert_eq!(prepared["status"], "ok", "{prepared}");
+    let state = data(
+        &BrowserTool::new(Kind::State, chrome_engine.clone())
+            .invoke(json!({"pid": PID, "window_id": 7, "session": chrome_run}))
+            .await,
+    );
+    assert_eq!(state["status"], "ok", "{state}");
+    let target_id = state["target_id"].as_str().unwrap().to_owned();
+    let tab_id = state["tabs"][0]["tab_id"].as_str().unwrap().to_owned();
+    assert_eq!(chrome.server.active_connections(), 1);
+
+    // A separate DriverOwned isolated browser on the same engine stays alive on revoke.
+    let iso_run = session("iso");
+    let iso = data(
+        &BrowserTool::new(Kind::Prepare, chrome_engine.clone())
+            .invoke(json!({
+                "session": iso_run,
+                "allow_launch": true,
+                "profile": {"mode": "isolated_new"}
+            }))
+            .await,
+    );
+    assert_eq!(iso["action"], "launched_isolated_browser", "{iso}");
+    let iso_pid = iso["prepared_pid"].as_i64().unwrap();
+    let iso_state = data(
+        &BrowserTool::new(Kind::State, chrome_engine.clone())
+            .invoke(json!({"pid": iso_pid, "window_id": 7, "session": iso_run}))
+            .await,
+    );
+    assert_eq!(iso_state["status"], "ok", "{iso_state}");
+    assert_eq!(chrome.os.running.load(Ordering::SeqCst), 1);
+
+    // Revoking a different browser (brave) leaves Chrome attached.
+    let brave_set = BTreeSet::from([BrowserProduct::Brave]);
+    assert_eq!(
+        grants.revoke("existing-profile", Some(&brave_set)).unwrap(),
+        0
+    );
+    let ok_cdp = data(
+        &BrowserTool::new(Kind::Cdp, chrome_engine.clone())
+            .invoke(json!({
+                "session": chrome_run,
+                "target_id": target_id,
+                "tab_id": tab_id,
+                "method": "Runtime.evaluate",
+                "params": {"expression": "1+1", "returnByValue": true}
+            }))
+            .await,
+    );
+    assert_eq!(ok_cdp["status"], "ok", "{ok_cdp}");
+
+    // Revoking Chrome immediately evicts the existing-profile session & closes its WS.
+    assert_eq!(
+        grants
+            .revoke("existing-profile", Some(&chrome_set))
+            .unwrap(),
+        1
+    );
+    let stale = data(
+        &BrowserTool::new(Kind::Cdp, chrome_engine.clone())
+            .invoke(json!({
+                "session": chrome_run,
+                "target_id": target_id,
+                "tab_id": tab_id,
+                "method": "Runtime.evaluate",
+                "params": {"expression": "1+1", "returnByValue": true}
+            }))
+            .await,
+    );
+    assert_eq!(stale["refusal"]["code"], "browser_binding_stale", "{stale}");
+    let rebind = data(
+        &BrowserTool::new(Kind::State, chrome_engine.clone())
+            .invoke(json!({"pid": PID, "window_id": 7, "session": chrome_run}))
+            .await,
+    );
+    assert_eq!(
+        rebind["refusal"]["detail"]["reason"],
+        "launch_grant_required"
+    );
+
+    // Note: the isolated browser reused the mock URL (shared connection), so end it now
+    // after verifying it stayed alive through the revoke.
+    assert_eq!(chrome.os.running.load(Ordering::SeqCst), 1);
+    let iso_cdp = data(
+        &BrowserTool::new(Kind::Cdp, chrome_engine.clone())
+            .invoke(json!({
+                "session": iso_run,
+                "target_id": iso_state["target_id"],
+                "tab_id": iso_state["tabs"][0]["tab_id"],
+                "method": "Runtime.evaluate",
+                "params": {"expression": "2+2", "returnByValue": true}
+            }))
+            .await,
+    );
+    assert_eq!(iso_cdp["status"], "ok", "{iso_cdp}");
+    crate::session::fire_session_end(&iso_run);
+    for _ in 0..40 {
+        if chrome.server.active_connections() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(chrome.server.active_connections(), 0);
+}
+
+#[tokio::test]
+async fn revoke_closes_grant_websocket_without_touching_approval_host_or_ttl_expires_lazily() {
+    use crate::authorization::{GrantScope, TestGrantRegistry};
+
+    let grants = TestGrantRegistry::new();
+    let f = fixture(CHROME, |_, _| {}).await;
+    let host_engine =
+        BrowserEngine::new_with_grants(f.os.clone(), Some(f.host.clone()), grants.clone());
+
+    // 1. Attach via ApprovalHost while no grant is active.
+    let host_run = session("host");
+    let host_prep = data(
+        &BrowserTool::new(Kind::Prepare, host_engine.clone())
+            .invoke(json!({
+                "pid": PID,
+                "window_id": 7,
+                "session": host_run,
+                "strategy": {"kind": "existing_profile"}
+            }))
+            .await,
+    );
+    assert_eq!(host_prep["status"], "ok", "{host_prep}");
+    let host_state = data(
+        &BrowserTool::new(Kind::State, host_engine.clone())
+            .invoke(json!({"pid": PID, "window_id": 7, "session": host_run}))
+            .await,
+    );
+    let host_target = host_state["target_id"].as_str().unwrap().to_owned();
+    let host_tab = host_state["tabs"][0]["tab_id"].as_str().unwrap().to_owned();
+    assert!(f.host.asked.load(Ordering::SeqCst));
+
+    // 2. Grant live `all` on a separate grant-only engine (distinct mock server so WS count is isolated).
+    let g = fixture(CHROME, |_, _| {}).await;
+    let grant_engine = BrowserEngine::new_with_grants(g.os.clone(), None, grants.clone());
+    grants
+        .grant_live("existing-profile", GrantScope::All, None)
+        .unwrap();
+    let grant_run = session("grant");
+    assert_eq!(
+        data(
+            &BrowserTool::new(Kind::Prepare, grant_engine.clone())
+                .invoke(json!({
+                    "pid": PID,
+                    "window_id": 7,
+                    "session": grant_run,
+                    "strategy": {"kind": "existing_profile"}
+                }))
+                .await,
+        )["status"],
+        "ok"
+    );
+    assert_eq!(g.server.active_connections(), 1);
+
+    // 3. Revoke `all`: grant-backed WS closes immediately, ApprovalHost target still works.
+    assert_eq!(grants.revoke("existing-profile", None).unwrap(), 1);
+    for _ in 0..40 {
+        if g.server.active_connections() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        g.server.active_connections(),
+        0,
+        "revoking grant must close its WebSocket immediately"
+    );
+    let host_cdp = data(
+        &BrowserTool::new(Kind::Cdp, host_engine)
+            .invoke(json!({
+                "session": host_run,
+                "target_id": host_target,
+                "tab_id": host_tab,
+                "method": "Runtime.evaluate",
+                "params": {"expression": "1", "returnByValue": true}
+            }))
+            .await,
+    );
+    assert_eq!(
+        host_cdp["status"], "ok",
+        "ApprovalHost route must survive grant revoke: {host_cdp}"
+    );
+
+    // 4. Short-lived grant expires lazily on window() and connected() without calling revoke.
+    let exp_run = session("exp");
+    let expiry = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    grants.insert_with_expiry("existing_profile", GrantScope::All, Some(expiry));
+    assert_eq!(
+        data(
+            &BrowserTool::new(Kind::Prepare, grant_engine.clone())
+                .invoke(json!({
+                    "pid": PID,
+                    "window_id": 7,
+                    "session": exp_run,
+                    "strategy": {"kind": "existing_profile"}
+                }))
+                .await,
+        )["status"],
+        "ok"
+    );
+    let exp_state = data(
+        &BrowserTool::new(Kind::State, grant_engine.clone())
+            .invoke(json!({"pid": PID, "window_id": 7, "session": exp_run}))
+            .await,
+    );
+    assert_eq!(exp_state["status"], "ok", "{exp_state}");
+    tokio::time::sleep_until(tokio::time::Instant::from_std(
+        expiry + std::time::Duration::from_millis(30),
+    ))
+    .await;
+    let expired_cdp = data(
+        &BrowserTool::new(Kind::Cdp, grant_engine.clone())
+            .invoke(json!({
+                "session": exp_run,
+                "target_id": exp_state["target_id"],
+                "tab_id": exp_state["tabs"][0]["tab_id"],
+                "method": "Runtime.evaluate",
+                "params": {"expression": "1", "returnByValue": true}
+            }))
+            .await,
+    );
+    assert_eq!(
+        expired_cdp["refusal"]["code"], "browser_binding_stale",
+        "{expired_cdp}"
+    );
+    let expired_prepare = data(
+        &BrowserTool::new(Kind::Prepare, grant_engine)
+            .invoke(json!({
+                "pid": PID,
+                "window_id": 7,
+                "session": exp_run,
+                "strategy": {"kind": "existing_profile"}
+            }))
+            .await,
+    );
+    assert_eq!(
+        expired_prepare["refusal"]["detail"]["reason"], "launch_grant_required",
+        "{expired_prepare}"
+    );
+    for _ in 0..40 {
+        if g.server.active_connections() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(g.server.active_connections(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_existing_post_connect_revocation_rejects_route_and_closes_socket() {
+    use super::cdp::CdpConnection;
+    use super::session::{
+        BrowserRefusalCode, Caller, EndpointAccessClass, ExistingProfileAuthSource,
+    };
+    use crate::authorization::{GrantScope, TestGrantRegistry};
+    use futures_util::StreamExt;
+    use std::sync::Barrier;
+
+    // 1. Direct try_add guard rejects a revoked grant and drops/closes the WebSocket.
+    let grants = TestGrantRegistry::new();
+    let f = fixture(CHROME, |_, _| {}).await;
+    let engine = BrowserEngine::new_with_grants(f.os.clone(), None, grants.clone());
+    let run = session("toctou-direct");
+    let caller = Caller {
+        session: run.clone(),
+        transport: None,
+    };
+    grants
+        .grant_live("existing-profile", GrantScope::All, None)
+        .unwrap();
+    let conn = Arc::new(CdpConnection::connect(&f.server.ws_url()).await.unwrap());
+    for _ in 0..40 {
+        if f.server.active_connections() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(f.server.active_connections(), 1);
+    assert_eq!(grants.revoke("existing-profile", None).unwrap(), 1);
+    let err = engine
+        .try_add(
+            &caller,
+            PID,
+            EndpointAccessClass::ExistingProfileApproved,
+            Some(BrowserProduct::GoogleChrome),
+            ExistingProfileAuthSource::LaunchGrant,
+            f.server.ws_url(),
+            conn,
+        )
+        .expect_err("revoked grant must be rejected when inserting session");
+    assert_eq!(err.code, BrowserRefusalCode::BrowserConsentRevoked);
+    for _ in 0..40 {
+        if f.server.active_connections() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        f.server.active_connections(),
+        0,
+        "rejected connection must be dropped and closed"
+    );
+    let not_attached = data(
+        &BrowserTool::new(Kind::State, engine.clone())
+            .invoke(json!({"pid": PID, "window_id": 7, "session": run}))
+            .await,
+    );
+    assert_eq!(
+        not_attached["refusal"]["detail"]["reason"],
+        "launch_grant_required"
+    );
+
+    // 2. Concurrent try_add vs revoke never deadlocks and never leaves a surviving session.
+    for round in 0..25 {
+        grants
+            .grant_live("existing-profile", GrantScope::All, None)
+            .unwrap();
+        let conn = Arc::new(CdpConnection::connect(&f.server.ws_url()).await.unwrap());
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = barrier.clone();
+        let b2 = barrier.clone();
+        let e1 = engine.clone();
+        let g2 = grants.clone();
+        let url = f.server.ws_url();
+        let round_session = format!("toctou-race-{round}");
+        let round_caller = Caller {
+            session: round_session.clone(),
+            transport: None,
+        };
+        let add_task = tokio::task::spawn_blocking(move || {
+            b1.wait();
+            e1.try_add(
+                &round_caller,
+                PID,
+                EndpointAccessClass::ExistingProfileApproved,
+                Some(BrowserProduct::GoogleChrome),
+                ExistingProfileAuthSource::LaunchGrant,
+                url,
+                conn,
+            )
+        });
+        let revoke_task = tokio::task::spawn_blocking(move || {
+            b2.wait();
+            g2.revoke("existing-profile", None).unwrap()
+        });
+        let (add_res, revoke_res) = tokio::join!(add_task, revoke_task);
+        assert_eq!(revoke_res.unwrap(), 1);
+        if let Err(refusal) = add_res.unwrap() {
+            assert_eq!(refusal.code, BrowserRefusalCode::BrowserConsentRevoked);
+        }
+        let state = data(
+            &BrowserTool::new(Kind::State, engine.clone())
+                .invoke(json!({"pid": PID, "window_id": 7, "session": round_session}))
+                .await,
+        );
+        assert_eq!(
+            state["refusal"]["detail"]["reason"], "launch_grant_required",
+            "round {round} left a surviving session: {state}"
+        );
+    }
+    for _ in 0..40 {
+        if f.server.active_connections() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(f.server.active_connections(), 0);
+
+    // 3. End-to-end attach_existing: revoke during WebSocket handshake before connect returns.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_url = format!("ws://{addr}/devtools/browser/race");
+    let grants_handshake = TestGrantRegistry::new();
+    grants_handshake
+        .grant_live("existing-profile", GrantScope::All, None)
+        .unwrap();
+    let revoke_on_accept = grants_handshake.clone();
+    let closed = Arc::new(tokio::sync::Notify::new());
+    let closed_srv = closed.clone();
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        // Revoke after authorize_existing passed and while attach_existing is dialing.
+        assert_eq!(
+            revoke_on_accept.revoke("existing-profile", None).unwrap(),
+            1
+        );
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        while let Some(Ok(_)) = ws.next().await {}
+        closed_srv.notify_one();
+    });
+
+    let f_e2e = fixture(CHROME, |os, _| {
+        os.ports = vec![addr.port()];
+        os.url = ws_url.clone();
+        write_active_port(os.profile.path(), &ws_url);
+    })
+    .await;
+    let e2e_engine =
+        BrowserEngine::new_with_grants(f_e2e.os.clone(), None, grants_handshake.clone());
+    let e2e_run = session("toctou-e2e");
+    let prepared = data(
+        &BrowserTool::new(Kind::Prepare, e2e_engine.clone())
+            .invoke(json!({
+                "pid": PID,
+                "window_id": 7,
+                "session": e2e_run,
+                "strategy": {"kind": "existing_profile"}
+            }))
+            .await,
+    );
+    assert_eq!(
+        prepared["refusal"]["code"], "browser_consent_revoked",
+        "{prepared}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), closed.notified())
+        .await
+        .expect("rejected attach_existing connection must close cleanly");
+    server_task.await.unwrap();
+    let after = data(
+        &BrowserTool::new(Kind::State, e2e_engine)
+            .invoke(json!({"pid": PID, "window_id": 7, "session": e2e_run}))
+            .await,
+    );
+    assert_eq!(
+        after["refusal"]["detail"]["reason"],
+        "launch_grant_required"
+    );
+}
+
+#[tokio::test]
+async fn standard_mode_manifest_with_active_grant_refuses_out_of_manifest_window() {
+    use crate::authorization::{GrantScope, PermissionMode, TestGrantRegistry};
+    use crate::session_authorization::{SessionAuthorizationRegistry, SessionModeCeiling};
+    use std::time::Duration;
+
+    let f = fixture(CHROME, |os, _| {
+        os.windows.lock().unwrap().push(NativeWindow {
+            id: 8,
+            title: "Other - Browser".into(),
+            bounds: AT,
+        });
+    })
+    .await;
+    let grants = TestGrantRegistry::new();
+    grants
+        .grant_live("existing-profile", GrantScope::All, None)
+        .unwrap();
+    let engine = BrowserEngine::new_with_grants(f.os.clone(), None, grants);
+
+    let file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+    std::fs::write(
+        file.path(),
+        r#"
+version: 3
+expires_after: 1h
+idle_timeout: 5m
+resources:
+  desktop:
+    windows: [{pid: 41, window_id: 7}, {pid: 41, window_id: 8}]
+  browser:
+    existing_profiles: [{pid: 41, window_id: 7}]
+allow:
+  tools: [get_browser_state, browser_prepare]
+"#,
+    )
+    .unwrap();
+    let manifest = crate::session_manifest::load_manifest(file.path()).unwrap();
+    let (hour, idle) = (Duration::from_secs(3600), Duration::from_secs(300));
+    let ceiling =
+        SessionModeCeiling::for_trusted_sessions([PermissionMode::Standard], false, hour, idle)
+            .unwrap();
+    let context = SessionAuthorizationRegistry::with_ceiling(ceiling)
+        .compatibility_context(PermissionMode::Standard, Some(Arc::new(manifest)))
+        .unwrap();
+
+    let mut registry = crate::tool::ToolRegistry::new();
+    super::tools::register_browser_tools(&engine, &mut registry);
+    let run = session("std-manifest");
+
+    // Out-of-manifest window 8 must not receive detail.next_call: browser_prepare even
+    // when an active Standard-mode live grant covers existing_profile.
+    let refused_state = data(
+        &registry
+            .invoke_with_context(
+                "get_browser_state",
+                json!({"pid": PID, "window_id": 8, "session": run}),
+                context.clone(),
+            )
+            .await,
+    );
+    let detail = &refused_state["refusal"]["detail"];
+    assert_eq!(
+        refused_state["refusal"]["code"], "browser_consent_required",
+        "{refused_state}"
+    );
+    assert_eq!(
+        detail["reason"], "existing_profile_not_authorized",
+        "{refused_state}"
+    );
+    assert!(detail.get("next_call").is_none(), "{detail}");
+
+    let refused_prepare = data(
+        &registry
+            .invoke_with_context(
+                "browser_prepare",
+                json!({
+                    "pid": PID,
+                    "window_id": 8,
+                    "session": run,
+                    "strategy": {"kind": "existing_profile"}
+                }),
+                context.clone(),
+            )
+            .await,
+    );
+    assert_ne!(refused_prepare["status"], "ok", "{refused_prepare}");
+    assert_eq!(f.server.accepted_connections(), 0);
+
+    // In-manifest window 7 still gets detail.next_call because both manifest and grant allow it.
+    let allowed_state = data(
+        &registry
+            .invoke_with_context(
+                "get_browser_state",
+                json!({"pid": PID, "window_id": 7, "session": run}),
+                context,
+            )
+            .await,
+    );
+    assert_eq!(
+        allowed_state["refusal"]["detail"]["next_call"]["tool"], "browser_prepare",
+        "{allowed_state}"
+    );
+    assert_eq!(
+        allowed_state["refusal"]["detail"]["next_call"]["arguments"]["window_id"],
+        7
+    );
+    assert_eq!(f.server.accepted_connections(), 0);
+}

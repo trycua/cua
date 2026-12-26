@@ -963,7 +963,7 @@ pub fn click_pid(
             let pace = BackgroundPacing::for_responsive(pid);
             if pace == BackgroundPacing::Confirmed {
                 order::KEY_OR_WHEEL.settle();
-                unpaced = Some(order::SETTLE);
+                unpaced = Some(order::RIGHT_SETTLE);
             }
             (
                 background_route(),

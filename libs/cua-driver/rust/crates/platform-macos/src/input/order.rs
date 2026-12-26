@@ -157,6 +157,9 @@ pub(crate) const DISTANCE: Duration = Duration::from_millis(165);
 /// How long a background click used to wait after its last event.
 pub(crate) const SETTLE: Duration = Duration::from_millis(50);
 
+/// What the fixed waits of a right or middle click add up to (12 + 28 ms).
+pub(crate) const RIGHT_SETTLE: Duration = Duration::from_millis(40);
+
 /// An event, and until when reads, wheel events and keys keep their distance.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Post {
@@ -178,7 +181,9 @@ impl Post {
     }
 
     fn settle_left(self, now: Instant) -> Duration {
-        (self.at + SETTLE).saturating_duration_since(now)
+        self.until
+            .min(self.at + SETTLE)
+            .saturating_duration_since(now)
     }
 }
 
@@ -195,7 +200,7 @@ static FAST_CLICKS: Mutex<Vec<(i32, Post)>> = Mutex::new(Vec::new());
 
 /// Remember a click just posted to `pid` without its fixed waits. `distance`
 /// is what those waits gave the next action: [`DISTANCE`] for a left click or a
-/// drag, [`SETTLE`] for a right or middle click.
+/// drag, [`RIGHT_SETTLE`] for a right or middle click.
 pub(crate) fn note_fast_click(pid: i32, distance: Duration) {
     let now = Instant::now();
     FAST_CLICK.note_at(now, distance);
@@ -237,7 +242,8 @@ impl LastPost {
         self.sleep(Post::distance_left);
     }
 
-    /// Sleep for what is left of [`SETTLE`] since the last such event.
+    /// Sleep for what is left of [`SETTLE`] since the last such event, or of its
+    /// own distance if that is shorter.
     pub(crate) fn settle(&self) {
         self.sleep(Post::settle_left);
     }
@@ -299,9 +305,9 @@ mod tests {
     #[test]
     fn keys_without_a_window_settle_after_a_right_click() {
         let clicked = Instant::now();
-        note_fast_click(-76, SETTLE);
+        note_fast_click(-76, RIGHT_SETTLE);
         await_field(-76, None);
-        assert!(clicked.elapsed() >= SETTLE);
+        assert!(clicked.elapsed() >= RIGHT_SETTLE);
     }
 
     #[test]
@@ -323,8 +329,9 @@ mod tests {
         assert_eq!(left.distance_left(start + ms(100)), ms(65));
         assert_eq!(left.distance_left(start + ms(500)), ms(0));
         assert_eq!(left.settle_left(start), ms(50));
-        let right = Post::after(None, start, SETTLE);
-        assert_eq!(right.distance_left(start), ms(50));
+        let right = Post::after(None, start, RIGHT_SETTLE);
+        assert_eq!(right.distance_left(start), ms(40));
+        assert_eq!(right.settle_left(start), ms(40));
     }
 
     #[test]
@@ -333,17 +340,17 @@ mod tests {
         let ms = Duration::from_millis;
         let left = Post::after(None, start, DISTANCE);
         let soon = start + ms(60);
-        let right = Post::after(Some(left), soon, SETTLE);
+        let right = Post::after(Some(left), soon, RIGHT_SETTLE);
         assert_eq!(right.distance_left(soon), ms(105));
         assert_eq!(right.settle_left(soon), ms(50));
         let late = start + ms(150);
         assert_eq!(
-            Post::after(Some(left), late, SETTLE).distance_left(late),
-            ms(50)
+            Post::after(Some(left), late, RIGHT_SETTLE).distance_left(late),
+            ms(40)
         );
 
         note_fast_click(-75, DISTANCE);
-        note_fast_click(-75, SETTLE);
+        note_fast_click(-75, RIGHT_SETTLE);
         assert!(read_wait(-75, Instant::now()) > SETTLE);
     }
 }

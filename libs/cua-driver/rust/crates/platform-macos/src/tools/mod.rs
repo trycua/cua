@@ -592,8 +592,8 @@ fn decide_background_window(
     initial_window: Option<crate::windows::WindowDescription>,
 ) -> Result<BackgroundGateOutcome, BackgroundGateRefusal> {
     use cua_driver_core::background_input::{
-        decide_background_input_under_lock, BackgroundAction, BackgroundInputDecision,
-        ElementAncestry, ExactWindowTarget,
+        decide_background_input_under_lock, BackgroundInputDecision, ElementAncestry,
+        ExactWindowTarget,
     };
     crate::input::order::FAST_CLICK.settle();
     let target = ExactWindowTarget { pid, window_id };
@@ -624,23 +624,15 @@ fn decide_background_window(
     );
     let under_lock = locked_input && facts.screen_locked;
     match decision {
-        BackgroundInputDecision::Execute { .. } => {
-            if matches!(
-                action,
-                BackgroundAction::AxSemantic | BackgroundAction::WindowPointer
-            ) {
-                crate::input::order::supersede_click(Some(pid));
-            }
-            Ok(BackgroundGateOutcome {
-                under_lock,
-                retried: report.gathers > 1,
-                window: source.last_window.take(),
-                focused_window: source.last_focused_window.take(),
-                gate_epoch: source.last_epoch,
-                gate_windows_epoch: source.last_windows_epoch,
-                facts,
-            })
-        }
+        BackgroundInputDecision::Execute { .. } => Ok(BackgroundGateOutcome {
+            under_lock,
+            retried: report.gathers > 1,
+            window: source.last_window.take(),
+            focused_window: source.last_focused_window.take(),
+            gate_epoch: source.last_epoch,
+            gate_windows_epoch: source.last_windows_epoch,
+            facts,
+        }),
         BackgroundInputDecision::Refuse(refusal) => Err(BackgroundGateRefusal {
             target,
             refusal,

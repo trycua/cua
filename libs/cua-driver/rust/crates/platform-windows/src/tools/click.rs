@@ -1191,7 +1191,7 @@ impl super::backend::Native {
                     }));
                 }
                 let mut failed_calls = Vec::new();
-                // A posted click does not activate a background browser tab;
+                // A posted click may not activate a background browser tab;
                 // Select does. Other host items stay on the posted click:
                 // Select may only highlight an address-bar suggestion.
                 if let Some(tab) = admitted.clone().filter(RetainedElement::is_browser_tab) {
@@ -1257,7 +1257,10 @@ impl super::backend::Native {
             //     different patterns; keep PostMessage for now)
             //   - count > 1 (double-click semantics aren't an Invoke
             //     concept — PostMessage produces the actual WM_LBUTTONDBLCLK)
-            let use_uia_invoke = (btn == "left" || btn == "middle") && count == 1;
+            //   - `select` with a middle button, which stays a real click
+            let use_uia_invoke = (btn == "left" || btn == "middle")
+                && count == 1
+                && (action != "select" || plain_click);
             let result = spawn_blocking({
                 let admitted = admitted.clone();
                 move || -> anyhow::Result<BackgroundElementClick> {

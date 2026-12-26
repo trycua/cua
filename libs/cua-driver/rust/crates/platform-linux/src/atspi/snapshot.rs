@@ -228,7 +228,7 @@ mod tests {
             selected: None,
             focused: None,
             description: None,
-            document_uri: None,
+            url: None,
             actions: Vec::new(),
             element_key: 999,
             identity: Some(AtspiIdentity {

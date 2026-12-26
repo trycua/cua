@@ -1461,7 +1461,7 @@ mod get_window_state_actions_tests {
             selected: None,
             focused: None,
             description: None,
-            document_uri: None,
+            url: None,
             actions,
             element_key: 1,
             identity: None,
@@ -1480,6 +1480,16 @@ mod get_window_state_actions_tests {
         assert!(entry.get("checked").is_none());
         assert!(entry.get("expanded").is_none());
         assert!(entry.get("selected").is_none());
+        assert!(entry.get("url").is_none());
+    }
+
+    #[test]
+    fn element_entry_exports_a_link_url() {
+        let mut n = node(vec!["jump".to_owned()]);
+        n.role = "link".to_owned();
+        n.url = Some("https://example.com/docs".to_owned());
+        let entry = n.row(None).element(None).unwrap();
+        assert_eq!(entry["url"], "https://example.com/docs");
     }
 
     #[test]

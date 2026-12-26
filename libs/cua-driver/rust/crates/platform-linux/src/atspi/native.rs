@@ -24,6 +24,7 @@ use atspi::proxy::accessible::AccessibleProxy;
 use atspi::proxy::action::ActionProxy;
 use atspi::proxy::component::ComponentProxy;
 use atspi::proxy::document::DocumentProxy;
+use atspi::proxy::hyperlink::HyperlinkProxy;
 use atspi::proxy::proxy_ext::ProxyExt;
 use atspi::proxy::selection::SelectionProxy;
 use atspi::proxy::text::TextProxy;
@@ -1058,7 +1059,7 @@ struct Visited<'a> {
     /// tooltip there ("Play"/"Pause", "Look in"), GTK its tooltip text.
     description: String,
     value: Option<String>,
-    document_uri: Option<String>,
+    url: Option<String>,
     checked: Option<cua_driver_contract::CheckedState>,
     expanded: Option<bool>,
     enabled: Option<bool>,
@@ -3847,7 +3848,7 @@ struct NodeFacts<'a> {
     child_count: usize,
     actions: Vec<String>,
     value: Option<String>,
-    document_uri: Option<String>,
+    url: Option<String>,
     description: String,
 }
 
@@ -4029,22 +4030,23 @@ async fn read_node<'a>(
         let (start, end) = text_read_range(count, is_terminal_role(&role_lower));
         call(text.get_text(start, end)).await?.ok()
     };
-    let document_uri = async {
-        // Chromium puts the Document interface on nearly every node; only a
-        // document's own URI names the rendered page, so read it there alone.
-        if !ifaces.contains(Interface::Document)
-            || !matches!(role_lower.as_str(), "document web" | "document frame")
-        {
-            return None;
-        }
-        // Chromium maps AXTreeData.url to the standard ATK / AT-SPI Document
-        // "URI" attribute. It is the rendered destination, unlike localized
-        // names and titles.
-        let document = interface_of::<DocumentProxy<'_>>(&acc).await?;
-        call(document.get_attribute_value("URI"))
-            .await?
-            .ok()
-            .filter(|uri| !uri.trim().is_empty())
+    let url = async {
+        let url = match role_lower.as_str() {
+            "link" if ifaces.contains(Interface::Hyperlink) => {
+                let hyperlink = interface_of::<HyperlinkProxy<'_>>(&acc).await?;
+                call(hyperlink.get_uri(0)).await?
+            }
+            // Chromium puts the Document interface on nearly every node; only
+            // a document's own URI names the rendered page, so read it there
+            // alone. Chromium maps AXTreeData.url to the standard ATK / AT-SPI
+            // Document "URI" attribute.
+            "document web" | "document frame" if ifaces.contains(Interface::Document) => {
+                let document = interface_of::<DocumentProxy<'_>>(&acc).await?;
+                call(document.get_attribute_value("URI")).await?
+            }
+            _ => return None,
+        };
+        url.ok().filter(|url| !url.trim().is_empty())
     };
     // AT-SPI `Description` for controls (one `Get` per actionable node, never
     // for passive containers/labels): Qt reports tooltips there.
@@ -4058,14 +4060,8 @@ async fn read_node<'a>(
         }
         call(acc.description()).await?.ok()
     };
-    let (children, actions, value, text_content, document_uri, description) = tokio::join!(
-        children,
-        actions,
-        value,
-        text_content,
-        document_uri,
-        description
-    );
+    let (children, actions, value, text_content, url, description) =
+        tokio::join!(children, actions, value, text_content, url, description);
 
     // Text content becomes the value of an editable widget or terminal, and
     // the display name of an unnamed text widget (see `promote_text_content`).
@@ -4097,7 +4093,7 @@ async fn read_node<'a>(
         child_count,
         actions,
         value,
-        document_uri,
+        url,
         description,
     }))
 }
@@ -4141,16 +4137,41 @@ mod node_read_tests {
         let value = |value: zbus::zvariant::Value<'static>| (value,);
         match asked.as_str() {
             "GetInterfaces" => {
-                let interfaces = ["Accessible", "Component", "Action"]
-                    .map(|interface| format!("org.a11y.atspi.{interface}"));
-                conn.reply(&header, &interfaces.to_vec()).await
+                let mut interfaces = vec!["Accessible", "Component", "Action"];
+                if is("hyperlink") {
+                    interfaces.push("Hyperlink");
+                }
+                if is("document") {
+                    interfaces.push("Document");
+                }
+                let interfaces: Vec<_> = interfaces
+                    .iter()
+                    .map(|interface| format!("org.a11y.atspi.{interface}"))
+                    .collect();
+                conn.reply(&header, &interfaces).await
             }
             // WebKit's bridge names only its text nodes.
             "GetRoleName" if is("web") => {
                 conn.reply(&header, &if is("static") { "text" } else { "" })
                     .await
             }
-            "GetRoleName" => conn.reply(&header, &"push button").await,
+            "GetRoleName" => {
+                let role = if is("/link") {
+                    "link"
+                } else if is("/page") {
+                    "document web"
+                } else {
+                    "push button"
+                };
+                conn.reply(&header, &role).await
+            }
+            "GetURI" | "GetAttributeValue" if is("refuses") => {
+                conn.reply_error(&header, "org.freedesktop.DBus.Error.Failed", &"no")
+                    .await
+            }
+            "GetURI" if is("empty") => conn.reply(&header, &"").await,
+            "GetURI" => conn.reply(&header, &"https://example.com/docs").await,
+            "GetAttributeValue" => conn.reply(&header, &"https://example.com/").await,
             "GetRole" => {
                 let role = if is("static") {
                     atspi::Role::Static
@@ -4375,6 +4396,31 @@ mod node_read_tests {
         let (facts, asked) = app.read(WEB_PROCESS, "/web/static", WEBKIT);
         assert_eq!(facts.role, "text");
         assert!(asked.contains(&"GetRoleName".to_owned()));
+    }
+
+    #[test]
+    fn only_a_link_or_a_document_has_a_url() {
+        let Some(app) = app() else { return };
+        for (path, url) in [
+            ("/link/hyperlink", Some("https://example.com/docs")),
+            ("/page/document", Some("https://example.com/")),
+            ("/link/hyperlink/refuses", None),
+            ("/link/hyperlink/empty", None),
+        ] {
+            let (facts, _) = app.read(&app.name, path, ONE_BY_ONE);
+            assert_eq!(facts.url.as_deref(), url, "{path}");
+        }
+        // Neither the role nor the interface alone is worth a round trip.
+        for path in ["/link", "/button/hyperlink", "/button/document"] {
+            let (facts, asked) = app.read(&app.name, path, ONE_BY_ONE);
+            assert_eq!(facts.url, None, "{path}");
+            assert!(
+                !asked
+                    .iter()
+                    .any(|call| call == "GetURI" || call == "GetAttributeValue"),
+                "{path}: {asked:?}"
+            );
+        }
     }
 
     #[test]
@@ -4778,7 +4824,7 @@ async fn collect_visited_bounded_opts<'a>(
             child_count,
             actions,
             value,
-            document_uri,
+            url,
             description,
         } = match ahead.take(next.key).await {
             Some(NodeRead::Facts(facts)) => {
@@ -4953,7 +4999,7 @@ async fn collect_visited_bounded_opts<'a>(
             name,
             description,
             value,
-            document_uri,
+            url,
             checked,
             expanded,
             enabled,
@@ -5272,7 +5318,7 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
                 selected: v.selected,
                 focused: Some(v.focused),
                 description: (!description_parts.is_empty()).then(|| description_parts.join("; ")),
-                document_uri: v.document_uri.clone(),
+                url: v.url.clone(),
                 actions: v.actions.clone(),
                 element_key: idx as u64,
                 identity: v.identity.clone(),

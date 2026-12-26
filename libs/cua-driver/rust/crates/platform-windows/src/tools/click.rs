@@ -780,8 +780,26 @@ impl super::backend::Native {
         }
 
         let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(window_id);
-        if let Some(refusal) = super::impl_::refuse_if_disabled(pid, &admitted, "click").await {
-            return refusal;
+        let plain_click = modifiers.is_empty() && count == 1 && button == "left";
+        // Optional `action` arg picks among the actions exposed in the
+        // accessibility tree. `explicit_action_pattern` maps it for UIA
+        // elements. On an MSAA BUTTONDROPDOWN, `"expand"` clicks the
+        // right-edge (dropdown arrow half) instead of the center (press half).
+        let explicit = explicit_action_pattern(&action, plain_click);
+        // An opening dialog can finish animating after the snapshot. This
+        // button's enabled state and center are read together after the glide.
+        let button_target = admitted.as_ref().filter(|target| {
+            delivery.is_background()
+                && plain_click
+                && explicit.is_none()
+                && !target.read_while_minimized
+                && target.cached_control_type() == Some(UIA_ButtonControlTypeId)
+                && hwnd_opt.is_some_and(crate::input::is_chromium_target_window)
+        });
+        if button_target.is_none() {
+            if let Some(refusal) = super::impl_::refuse_if_disabled(pid, &admitted, "click").await {
+                return refusal;
+            }
         }
         let (x, y) = point.unzip();
         if !modifiers.is_empty() && delivery != DeliveryMode::Foreground {
@@ -798,13 +816,6 @@ impl super::backend::Native {
                 }
             }));
         }
-        // Optional `action` arg picks among the actions exposed in the
-        // accessibility tree. `explicit_action_pattern` maps it for UIA
-        // elements. On an MSAA BUTTONDROPDOWN, `"expand"` clicks the
-        // right-edge (dropdown arrow half) instead of the center (press half).
-
-        let plain_click = modifiers.is_empty() && count == 1 && button == "left";
-
         // Resolve HWND: explicit, or auto from pid.
         let hwnd = match hwnd_opt {
             Some(h) => h,
@@ -1025,6 +1036,33 @@ impl super::backend::Native {
             {
                 return refusal;
             }
+            // Use the live center for both the pulse and the post.
+            let (cx, cy) = if let Some(target) = button_target.cloned() {
+                let read = spawn_blocking(move || {
+                    crate::uia::windows_enum::enabled_center_bounded(pid, hwnd, &target)
+                })
+                .await
+                .unwrap_or(Err(()));
+                if let Some(refusal) = super::impl_::is_enabled_refusal(
+                    read.map(|(enabled, _)| enabled),
+                    true,
+                    pid,
+                    "click",
+                ) {
+                    return refusal;
+                }
+                let Some(live) = read.ok().and_then(|(_, center)| center) else {
+                    return super::impl_::element_not_visible(format!(
+                        "Button [{idx}] moved out of view or is unavailable. No click was sent. Refresh the window state."
+                    ));
+                };
+                if live != (cx, cy) {
+                    record_moved_aim(hwnd, live.0, live.1);
+                }
+                live
+            } else {
+                (cx, cy)
+            };
             // Step 3: click pulse + actual click.
             crate::overlay::send_command(
                 cursor_key.clone(),
@@ -1040,7 +1078,6 @@ impl super::backend::Native {
             // even when foreground delivery was allowed; this reliably opens
             // WPF/WinUI menus and tree nodes whose visual click target is
             // transient or scroll-adjusted.
-            let explicit = explicit_action_pattern(&action, plain_click);
             if let (Some((pattern, path)), Some(element)) = (explicit, admitted.clone()) {
                 let (name, _, outcome) =
                     match spawn_blocking(move || pattern.run(element, hwnd)).await {
@@ -1194,7 +1231,7 @@ impl super::backend::Native {
                 && count == 1
                 && crate::input::is_chromium_target_window(hwnd)
             {
-                // This route posts at the cached center without
+                // This route posts at the element center without
                 // `resolve_onscreen_point_with_scroll`, so check it here.
                 if admitted
                     .as_ref()
@@ -1247,10 +1284,30 @@ impl super::backend::Native {
                         return *background_click_refusal(refusal, &failed_calls, idx);
                     }
                 }
+                if button_target.is_some() {
+                    if let Some(refusal) =
+                        super::impl_::refuse_blocked_window(pid, hwnd, button_target, "click")
+                            .or_else(|| {
+                                super::impl_::refuse_covered_control(
+                                    hwnd,
+                                    idx,
+                                    button_target,
+                                    cx,
+                                    cy,
+                                )
+                            })
+                    {
+                        return refusal;
+                    }
+                }
                 let posted = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
+                        anyhow::ensure!(
+                            crate::win32::window_owner_pid(hwnd) == Some(pid),
+                            "Click target changed. No click was sent."
+                        );
                         crate::input::post_click_screen(hwnd, cx, cy, count, &btn)
                     }
                 })

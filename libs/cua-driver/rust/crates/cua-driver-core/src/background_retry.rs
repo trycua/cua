@@ -91,7 +91,7 @@ fn transient_cause(
     refusal: &BackgroundRefusal,
 ) -> Option<Transient> {
     match refusal.code {
-        refusal_codes::APP_UNRESPONSIVE => Some(Transient::Unresponsive),
+        refusal_codes::APP_UNRESPONSIVE if facts.app_unresponsive => Some(Transient::Unresponsive),
         refusal_codes::MINIMIZED_OR_HIDDEN
             if facts.target_minimized.is_none() || facts.app_hidden.is_none() =>
         {
@@ -450,5 +450,20 @@ mod tests {
             assert_eq!(report.waited, Duration::from_millis(cost_ms));
             assert_eq!(script.now, Duration::from_millis(cost_ms));
         }
+    }
+
+    #[test]
+    fn app_unresponsive_refusal_without_unresponsive_fact_does_not_retry() {
+        let mut script = Script::new(vec![good(), good()], 100);
+        let (_, decision, report) = decide_with_retry(&mut script, RetryPolicy::DEFAULT, |_| {
+            BackgroundInputDecision::Refuse(BackgroundRefusal {
+                code: refusal_codes::APP_UNRESPONSIVE,
+                reason: "cooperative deadline timeout".into(),
+                advice: None,
+            })
+        });
+        assert_eq!(code(&decision), refusal_codes::APP_UNRESPONSIVE);
+        assert_eq!(report.gathers, 1);
+        assert_eq!(script.now, Duration::from_millis(100));
     }
 }

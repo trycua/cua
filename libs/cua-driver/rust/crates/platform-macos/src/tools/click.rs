@@ -1168,9 +1168,11 @@ impl super::backend::Native {
         let mut prior_gate_ms = 0u64;
         let mut fallback_pre: Option<super::PreGatheredAx> = None;
         let mut prior_gate_err: Option<super::GateRunError> = None;
+        let mut gate_budget_anchor: Option<std::time::Instant> = None;
 
         if let Some((desc, obs_gen, token)) = candidate {
             let spec_started = std::time::Instant::now();
+            gate_budget_anchor = Some(spec_started);
             let spec_desc = desc.clone();
             let spec_run = super::run_gate_bounded(
                 pid,
@@ -1191,8 +1193,16 @@ impl super::backend::Native {
                     let Ok(Some((frame, source))) = frame_res else {
                         return SpeculativeRun::FrameNeedsFallback { frame_ms };
                     };
-                    let ax_started = std::time::Instant::now();
-                    let coop_deadline = ax_started + super::GATE_COOPERATIVE_BUDGET;
+                    if cancel.load(Ordering::Acquire) {
+                        return SpeculativeRun::Cancelled;
+                    }
+                    // Anchor `coop_deadline` to `spec_started` (the same anchor
+                    // as `GATE_HARD_DEADLINE`) so slow frame resolution cannot
+                    // erode the 500 ms cooperative grace window.
+                    let coop_deadline = speculative_coop_deadline(spec_started);
+                    if std::time::Instant::now() >= coop_deadline {
+                        return SpeculativeRun::FrameNeedsFallback { frame_ms };
+                    }
                     let outcome = crate::ax::exact_target::gather_ax_background_facts_within(
                         pid,
                         wid,
@@ -1216,7 +1226,7 @@ impl super::backend::Native {
                         output: Box::new(SpeculativeWorkerOutput {
                             frame,
                             source,
-                            ax_started,
+                            started: spec_started,
                             outcome,
                             after_connected: after.connected,
                             after_epoch: after.epoch,
@@ -1261,6 +1271,8 @@ impl super::backend::Native {
                         BackgroundAction::WindowPointer,
                         false,
                         Some(*pre),
+                        true,
+                        gate_budget_anchor,
                         &mut gate_telemetry,
                     )
                     .await;
@@ -1288,23 +1300,30 @@ impl super::backend::Native {
         // `on_screen_descriptions()`), overlapping with the target-app AX fact
         // gather only when `pid` is valid, the cache already records `pid` as
         // owning `wid`, and Path 1 did not already run/fail an AX gather.
-        let cached_owner_pid = if fallback_pre.is_some() || prior_gate_err.is_some() {
-            None
-        } else {
-            crate::windows::cached_window_description(wid).map(|w| w.pid)
-        };
+        let anchor_coop_exhausted = gate_budget_anchor
+            .is_some_and(|anchor| std::time::Instant::now() >= speculative_coop_deadline(anchor));
+        let cached_owner_pid =
+            if fallback_pre.is_some() || prior_gate_err.is_some() || anchor_coop_exhausted {
+                None
+            } else {
+                crate::windows::cached_window_description(wid).map(|w| w.pid)
+            };
         timings.aim_px_desc_source = Some("describe_window");
         let (aim_res, px_ms, ax_wait_ms) = run_with_optional_pregather(
             pid,
             cached_owner_pid,
-            || {
+            |cancel| {
                 tokio::spawn(async move {
-                    let started = std::time::Instant::now();
+                    let now = std::time::Instant::now();
+                    let started = gate_budget_anchor.map_or(now, |anchor| anchor.min(now));
                     let snap = desktop().snapshot();
                     let coop_deadline = started + super::GATE_COOPERATIVE_BUDGET;
-                    super::run_gate_bounded(
+                    let hard_budget =
+                        (started + super::GATE_HARD_DEADLINE).saturating_duration_since(now);
+                    super::run_gate_bounded_cancellable(
                         pid,
-                        super::GATE_HARD_DEADLINE,
+                        hard_budget,
+                        cancel,
                         move |cancel, phase, saw_unresponsive| {
                             let outcome =
                                 crate::ax::exact_target::gather_ax_background_facts_within(
@@ -1349,9 +1368,9 @@ impl super::backend::Native {
         )
         .await;
         timings.aim_px_frame = prior_px_ms.saturating_add(px_ms);
+        timings.aim_gate = prior_gate_ms;
         let ((screen, local), px_source, ax_res) = aim_res?;
         if let Some(err) = prior_gate_err {
-            timings.aim_gate = prior_gate_ms;
             timings.aim_gate_stop = Some(super::gate_run_error_stop(err));
             return Err(super::gate_run_error_to_refusal(pid, wid, err));
         }
@@ -1384,6 +1403,8 @@ impl super::backend::Native {
             BackgroundAction::WindowPointer,
             false,
             pregathered_ax,
+            false,
+            gate_budget_anchor,
             &mut gate_telemetry,
         )
         .await;
@@ -1694,10 +1715,12 @@ impl super::backend::Native {
             .await;
         timings.deliver = elapsed_ms(deliver_started);
 
+        crate::windows::invalidate_window_description_cache();
         apps::invalidate_frontmost_pid_cache();
         let restore_started = std::time::Instant::now();
         restore_focus(focus, key_focus).await;
         timings.focus_restore = elapsed_ms(restore_started);
+        crate::windows::invalidate_window_description_cache();
         let watch_started = std::time::Instant::now();
         let changes = watch.detect_async().await;
         timings.watch_detect = elapsed_ms(watch_started);
@@ -1982,6 +2005,7 @@ async fn press_under_point(
     )
     .await;
     // The attempt may have changed windows or focus.
+    crate::windows::invalidate_window_description_cache();
     snapshot.invalidate_after_mutation();
     let error = match pressed {
         Ok(Some(press)) => return Ok(hit_test_press_result(&press, focus_only, &changes)),
@@ -3410,19 +3434,37 @@ mod selection_fallback_tests {
     }
 }
 
-struct PendingAxGather<T>(Option<tokio::task::JoinHandle<T>>);
+struct PendingAxGather<T> {
+    handle: Option<tokio::task::JoinHandle<T>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl<T> PendingAxGather<T> {
+    fn spawn(
+        enabled: bool,
+        spawn_ax: impl FnOnce(
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> tokio::task::JoinHandle<T>,
+    ) -> Self {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = enabled.then(|| spawn_ax(std::sync::Arc::clone(&cancel)));
+        Self { handle, cancel }
+    }
+
     async fn take_result(&mut self) -> Option<T> {
-        let result = self.0.as_mut()?.await.ok();
-        self.0 = None;
+        let result = self.handle.as_mut()?.await.ok();
+        self.handle = None;
         result
     }
 }
 
 impl<T> Drop for PendingAxGather<T> {
     fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
+        if let Some(handle) = self.handle.take() {
+            // Flip the worker's cancel flag synchronously before aborting the
+            // Tokio task so a blocking worker starts draining immediately.
+            self.cancel
+                .store(true, std::sync::atomic::Ordering::Release);
             handle.abort();
         }
     }
@@ -3446,10 +3488,14 @@ fn usable_pregathered_ax(
         .then_some(pre)
 }
 
+fn speculative_coop_deadline(spec_started: std::time::Instant) -> std::time::Instant {
+    spec_started + super::GATE_COOPERATIVE_BUDGET
+}
+
 struct SpeculativeWorkerOutput {
     frame: super::px_frame::WindowPxFrame,
     source: super::px_frame::PxFrameSource,
-    ax_started: std::time::Instant,
+    started: std::time::Instant,
     outcome: crate::ax::exact_target::AxGatherOutcome,
     after_connected: bool,
     after_epoch: u64,
@@ -3501,6 +3547,8 @@ fn evaluate_speculative_run(
             let out = *output;
             let still_valid = out.outcome.ax.ax_window_present
                 && out.outcome.ax_target_exact
+                && out.outcome.ax.target_minimized == Some(false)
+                && out.outcome.ax.app_hidden == Some(false)
                 && !out.outcome.ax.app_unresponsive
                 && !out.outcome.ax.screen_locked
                 && !out.outcome.lock_probe_timed_out
@@ -3520,7 +3568,7 @@ fn evaluate_speculative_run(
                 connected: true,
                 epoch: before_epoch,
                 windows_epoch: before_windows_epoch,
-                started: out.ax_started,
+                started: out.started,
                 ipc_stop: out.outcome.ipc_stop,
                 lock_probe_timed_out: out.outcome.lock_probe_timed_out,
                 ax_ms: out.outcome.ax_ms,
@@ -3575,7 +3623,7 @@ fn apply_gate_telemetry(timings: &mut ClickTimings, telemetry: super::GateTeleme
 async fn run_with_optional_pregather<Ax, Px, Out, E>(
     pid: i32,
     cached_owner_pid: Option<i32>,
-    spawn_ax: impl FnOnce() -> tokio::task::JoinHandle<Ax>,
+    spawn_ax: impl FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> tokio::task::JoinHandle<Ax>,
     px_fut: impl std::future::Future<Output = Result<Px, E>>,
     admit: impl FnOnce(Px) -> Result<(Out, super::px_frame::PxFrameSource), E>,
 ) -> (
@@ -3587,7 +3635,7 @@ where
     Ax: Send + 'static,
 {
     let mut pending_ax =
-        PendingAxGather(should_prespawn_ax_gather(pid, cached_owner_pid).then(spawn_ax));
+        PendingAxGather::spawn(should_prespawn_ax_gather(pid, cached_owner_pid), spawn_ax);
     let px_started = std::time::Instant::now();
     let px_res = px_fut.await;
     let px_ms = elapsed_ms(px_started);
@@ -4958,7 +5006,7 @@ mod tests {
             let (res, _, ax_wait) = run_with_optional_pregather::<u32, (), (), &'static str>(
                 pid,
                 cached_owner,
-                move || {
+                move |_| {
                     spawned_flag.store(true, Ordering::SeqCst);
                     tokio::spawn(async { 7 })
                 },
@@ -5003,7 +5051,7 @@ mod tests {
             run_with_optional_pregather::<u32, (), (), &'static str>(
                 42,
                 Some(42),
-                move || {
+                move |_| {
                     tokio::task::spawn_blocking(move || {
                         let _ = started_tx.send(());
                         let _ = release_rx.recv();
@@ -5033,7 +5081,7 @@ mod tests {
             run_with_optional_pregather::<u32, (), (), &'static str>(
                 42,
                 Some(42),
-                move || {
+                move |_| {
                     tokio::spawn(async move {
                         let _ = hold_rx.await;
                         finished_flag.store(true, Ordering::SeqCst);
@@ -5058,7 +5106,7 @@ mod tests {
             run_with_optional_pregather::<u32, (), &'static str, &'static str>(
                 42,
                 Some(42),
-                move || {
+                move |_| {
                     tokio::spawn(async move {
                         let _ = hold_rx.await;
                         finished_flag.store(true, Ordering::SeqCst);
@@ -5083,7 +5131,7 @@ mod tests {
             let (res, _, _) = run_with_optional_pregather::<u32, (), (), &'static str>(
                 42,
                 Some(42),
-                || tokio::spawn(async { 99 }),
+                |_| tokio::spawn(async { 99 }),
                 async { Ok(()) },
                 |()| Ok(((), source)),
             )
@@ -5136,7 +5184,7 @@ mod tests {
             }
         }
 
-        let mut done = PendingAxGather(Some(tokio::spawn(async { 7u32 })));
+        let mut done = PendingAxGather::spawn(true, |_| tokio::spawn(async { 7u32 }));
         assert_eq!(done.take_result().await, Some(7));
         assert_eq!(done.take_result().await, None);
 
@@ -5145,12 +5193,14 @@ mod tests {
         let completed = Arc::new(AtomicBool::new(false));
         let completed_flag = Arc::clone(&completed);
 
-        let mut pending = PendingAxGather(Some(tokio::spawn(async move {
-            let _guard = MarkDropped(Some(dropped_tx));
-            let _ = started_tx.send(());
-            std::future::pending::<()>().await;
-            completed_flag.store(true, Ordering::SeqCst);
-        })));
+        let mut pending = PendingAxGather::spawn(true, |_| {
+            tokio::spawn(async move {
+                let _guard = MarkDropped(Some(dropped_tx));
+                let _ = started_tx.send(());
+                std::future::pending::<()>().await;
+                completed_flag.store(true, Ordering::SeqCst);
+            })
+        });
 
         started_rx.await.expect("spawned task must start");
         tokio::select! {
@@ -5186,7 +5236,7 @@ mod tests {
                 native_size: (1600, 1200),
             },
             source: PxFrameSource::Cached,
-            ax_started: std::time::Instant::now(),
+            started: std::time::Instant::now(),
             outcome: AxGatherOutcome {
                 ax: AxBackgroundFacts {
                     ax_window_present: true,
@@ -5256,6 +5306,22 @@ mod tests {
             ("obs_gen_change", Box::new(|o| o.after_obs_gen = Some(8))),
             ("token_change", Box::new(|o| o.after_token = (4, 9))),
             ("not_exact", Box::new(|o| o.outcome.ax_target_exact = false)),
+            (
+                "minimized_unknown",
+                Box::new(|o| o.outcome.ax.target_minimized = None),
+            ),
+            (
+                "minimized_true",
+                Box::new(|o| o.outcome.ax.target_minimized = Some(true)),
+            ),
+            (
+                "hidden_unknown",
+                Box::new(|o| o.outcome.ax.app_hidden = None),
+            ),
+            (
+                "hidden_true",
+                Box::new(|o| o.outcome.ax.app_hidden = Some(true)),
+            ),
             (
                 "absent",
                 Box::new(|o| o.outcome.ax.ax_window_present = false),
@@ -5503,7 +5569,7 @@ mod tests {
         let (res, px_ms, ax_wait_ms) = run_with_optional_pregather::<u32, (), (), &'static str>(
             42,
             Some(42),
-            move || {
+            move |_| {
                 tokio::spawn(async move {
                     let _ = ax_done_tx.send(());
                     55u32
@@ -5522,5 +5588,76 @@ mod tests {
         // AX finished before `px_fut`, so post-px wait is strictly zero (not the
         // overlapped AX runtime).
         assert!(ax_wait_ms < 20, "unexpected post-px wait {ax_wait_ms} ms");
+    }
+
+    #[tokio::test]
+    async fn captured_frame_aborts_pregather_and_immediate_gate_succeeds_without_slot_busy() {
+        use super::super::px_frame::PxFrameSource;
+        use super::super::{run_gate_bounded_cancellable_on, run_gate_bounded_on, GateFlights};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+
+        let spec_started = Instant::now();
+        assert_eq!(
+            speculative_coop_deadline(spec_started),
+            spec_started + super::super::GATE_COOPERATIVE_BUDGET
+        );
+
+        let flights = Arc::new(GateFlights::new());
+        let pid = 5242;
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let observed_cancel: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let observed_cancel_w = Arc::clone(&observed_cancel);
+        let worker_saw_cancel = Arc::new(AtomicBool::new(false));
+        let worker_saw_cancel_w = Arc::clone(&worker_saw_cancel);
+        let flights_pre = Arc::clone(&flights);
+
+        let (res, _, _) = run_with_optional_pregather(
+            pid,
+            Some(pid),
+            move |cancel| {
+                *observed_cancel_w.lock().unwrap() = Some(Arc::clone(&cancel));
+                tokio::spawn(async move {
+                    run_gate_bounded_cancellable_on(
+                        &flights_pre,
+                        pid,
+                        Duration::from_secs(30),
+                        cancel,
+                        move |c, _, _| {
+                            let _ = entered_tx.send(());
+                            let _ = release_rx.recv();
+                            worker_saw_cancel_w.store(c.load(Ordering::Acquire), Ordering::SeqCst);
+                        },
+                    )
+                    .await
+                })
+            },
+            async move {
+                entered_rx.await.expect("pregather acquired gate slot");
+                Ok::<_, &'static str>(())
+            },
+            |()| Ok(("captured", PxFrameSource::Captured)),
+        )
+        .await;
+        assert_eq!(res, Ok(("captured", PxFrameSource::Captured, None)));
+        // `PendingAxGather::drop` must have flipped the cancel flag synchronously
+        // before returning, without waiting for Tokio to poll the aborted task.
+        let shared_cancel = observed_cancel.lock().unwrap().clone().unwrap();
+        assert!(shared_cancel.load(Ordering::Acquire));
+
+        // Immediately running the real gate for the same PID while the cancelled
+        // pre-gather worker still holds the slot waits on `Notify` and succeeds
+        // cleanly once the worker exits (never `GateRunError::Busy` / `slot_busy`).
+        let flights_real = Arc::clone(&flights);
+        let real_gate = tokio::spawn(async move {
+            run_gate_bounded_on(&flights_real, pid, Duration::from_secs(2), |_, _, _| 123u32).await
+        });
+        tokio::task::yield_now().await;
+        let _ = release_tx.send(());
+        assert_eq!(real_gate.await.unwrap(), Ok(123));
+        assert!(worker_saw_cancel.load(Ordering::SeqCst));
     }
 }

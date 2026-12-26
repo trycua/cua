@@ -51,8 +51,8 @@ extern "C" {
     fn CGSessionCopyCurrentDictionary() -> core_foundation::dictionary::CFDictionaryRef;
 }
 
-use cua_driver_core::single_flight::SingleFlight;
-use std::sync::{Arc, LazyLock, Mutex, Once};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Once};
 use std::time::{Duration, Instant};
 
 /// Safety TTL for the cached unlocked (`false`) screen-lock flag while
@@ -167,16 +167,32 @@ where
     locked
 }
 
+fn screen_locked_fresh_recordable_with<N, C, F>(
+    cache: &Mutex<ScreenLockCache>,
+    now: N,
+    can_cache_unlocked: C,
+    probe: F,
+) -> bool
+where
+    N: Fn() -> Instant,
+    C: FnOnce() -> bool,
+    F: FnOnce() -> bool,
+{
+    let generation = lock_screen_lock_cache(cache).generation;
+    let started_at = now();
+    let locked = probe();
+    if locked || can_cache_unlocked() {
+        lock_screen_lock_cache(cache).record_probe(generation, locked, started_at);
+    }
+    locked
+}
+
 fn screen_locked_fresh_with<N, F>(cache: &Mutex<ScreenLockCache>, now: N, probe: F) -> bool
 where
     N: Fn() -> Instant,
     F: FnOnce() -> bool,
 {
-    let generation = lock_screen_lock_cache(cache).generation;
-    let locked = probe();
-    let fetched_at = now();
-    lock_screen_lock_cache(cache).record_probe(generation, locked, fetched_at);
-    locked
+    screen_locked_fresh_recordable_with(cache, now, || true, probe)
 }
 
 /// Subscribe once to lock, unlock, screen-saver, session-switch, and
@@ -337,17 +353,126 @@ pub fn screen_locked_fresh() -> bool {
     screen_locked_fresh_with(screen_lock_cache(), Instant::now, read_screen_locked_live)
 }
 
-static SCREEN_LOCK_GATE: LazyLock<Arc<SingleFlight>> =
-    LazyLock::new(|| Arc::new(SingleFlight::new(Duration::ZERO)));
+struct ScreenLockFlightState {
+    /// `None` while the worker is running, `Some(Some(locked))` on normal
+    /// return, and `Some(None)` if the worker panicked.
+    result: Option<Option<bool>>,
+    /// Active callers still awaiting this flight.
+    waiters: usize,
+    /// Set once the last active waiter times out so subsequent callers fail
+    /// fast until the abandoned worker exits.
+    stalled: bool,
+}
+
+struct ScreenLockFlight {
+    generation: u64,
+    state: Mutex<ScreenLockFlightState>,
+    done: Condvar,
+    expired: Arc<AtomicBool>,
+}
+
+/// Single-slot, generation-fenced, 0-TTL gate for bounded screen-lock probes.
+///
+/// Concurrent callers observing the same cache generation join a healthy
+/// in-flight probe (waiting up to their own `timeout`) instead of spawning a
+/// second thread or failing immediately. Once every waiter has timed out, the
+/// flight is marked `stalled` and `expired`: later callers fail fast until the
+/// worker finishes, and a late `false` result skips populating the cache.
+/// Lock order is strictly `current` -> `flight.state` (never reversed, and
+/// `ScreenLockCache` is never held when acquiring either lock).
+struct ScreenLockGate {
+    current: Mutex<Option<Arc<ScreenLockFlight>>>,
+}
+
+impl ScreenLockGate {
+    const fn new() -> Self {
+        Self {
+            current: Mutex::new(None),
+        }
+    }
+
+    fn join_or_start<F>(
+        self: &Arc<Self>,
+        generation: u64,
+        probe: F,
+    ) -> Option<Arc<ScreenLockFlight>>
+    where
+        F: FnOnce(Arc<AtomicBool>) -> bool + Send + 'static,
+    {
+        let mut slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flight) = slot.as_ref() {
+            let mut st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.stalled || flight.generation != generation {
+                return None;
+            }
+            st.waiters = st.waiters.saturating_add(1);
+            return Some(Arc::clone(flight));
+        }
+        let flight = Arc::new(ScreenLockFlight {
+            generation,
+            state: Mutex::new(ScreenLockFlightState {
+                result: None,
+                waiters: 1,
+                stalled: false,
+            }),
+            done: Condvar::new(),
+            expired: Arc::new(AtomicBool::new(false)),
+        });
+        let worker_gate = Arc::clone(self);
+        let worker_flight = Arc::clone(&flight);
+        let worker_expired = Arc::clone(&flight.expired);
+        std::thread::Builder::new()
+            .name("cua-screen-lock".into())
+            .spawn(move || {
+                let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    probe(worker_expired)
+                }))
+                .ok();
+                // Publish and clear under `current` -> `flight.state` so no
+                // caller can join a finished flight and nothing is retained.
+                let mut slot = worker_gate
+                    .current
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if slot
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &worker_flight))
+                {
+                    *slot = None;
+                }
+                let mut st = worker_flight
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.result = Some(answer);
+                worker_flight.done.notify_all();
+            })
+            .ok()?;
+        *slot = Some(Arc::clone(&flight));
+        Some(flight)
+    }
+
+    #[cfg(test)]
+    fn is_in_flight(&self) -> bool {
+        self.current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+}
+
+static SCREEN_LOCK_GATE: LazyLock<Arc<ScreenLockGate>> =
+    LazyLock::new(|| Arc::new(ScreenLockGate::new()));
 
 fn screen_locked_fresh_bounded_with<F>(
-    gate: &Arc<SingleFlight>,
+    gate: &Arc<ScreenLockGate>,
     has_graphic: bool,
+    generation: u64,
     timeout: Duration,
     probe: F,
 ) -> Option<bool>
 where
-    F: FnOnce(Arc<std::sync::atomic::AtomicBool>) -> bool + Send + 'static,
+    F: FnOnce(Arc<AtomicBool>) -> bool + Send + 'static,
 {
     if !has_graphic {
         return Some(false);
@@ -355,19 +480,46 @@ where
     if timeout.is_zero() {
         return None;
     }
-    gate.run("cua-screen-lock", timeout, probe).ok()
+    let flight = gate.join_or_start(generation, probe)?;
+    let st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut st, _) = flight
+        .done
+        .wait_timeout_while(st, timeout, |s| s.result.is_none())
+        .unwrap_or_else(|e| e.into_inner());
+    st.waiters = st.waiters.saturating_sub(1);
+    match st.result {
+        Some(answer) => answer,
+        None => {
+            if st.waiters == 0 {
+                st.stalled = true;
+                flight.expired.store(true, Ordering::Release);
+            }
+            None
+        }
+    }
 }
 
-/// Bounded version of [`screen_locked_fresh`] backed by a single-slot
-/// [`SingleFlight`] gate so a stalled `CGSessionCopyCurrentDictionary` IPC
+/// Bounded version of [`screen_locked_fresh`] backed by a single-slot,
+/// generation-fenced gate so a stalled `CGSessionCopyCurrentDictionary` IPC
 /// never blocks past `timeout` or spawns unbounded worker threads.
 ///
-/// Returns `Some(false)` immediately without graphic-session access, and `None`
-/// when `timeout` is zero, expires, panics, or an earlier probe is still in
-/// flight.
+/// Concurrent callers observing the same cache generation coalesce onto a
+/// healthy in-flight probe up to their own `timeout`. Returns `Some(false)`
+/// immediately without graphic-session access, and `None` when `timeout` is
+/// zero, expires, panics, an earlier probe is stalled, or a lock-state
+/// invalidation advanced the generation while an earlier probe was running.
 pub(crate) fn screen_locked_fresh_bounded(timeout: Duration) -> Option<bool> {
-    screen_locked_fresh_bounded_with(&SCREEN_LOCK_GATE, has_graphic_access(), timeout, |_| {
-        screen_locked_fresh_with(screen_lock_cache(), Instant::now, read_screen_locked_live)
+    if !has_graphic_access() {
+        return Some(false);
+    }
+    let generation = lock_screen_lock_cache(screen_lock_cache()).generation;
+    screen_locked_fresh_bounded_with(&SCREEN_LOCK_GATE, true, generation, timeout, |expired| {
+        screen_locked_fresh_recordable_with(
+            screen_lock_cache(),
+            Instant::now,
+            || !expired.load(Ordering::Acquire),
+            read_screen_locked_live,
+        )
     })
 }
 
@@ -664,52 +816,121 @@ mod tests {
     }
 
     #[test]
-    fn screen_locked_fresh_bounded_handles_headless_zero_timeout_busy_and_expiry() {
+    fn screen_locked_fresh_bounded_handles_headless_zero_timeout_coalescing_and_expiry() {
+        use std::cell::Cell;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::mpsc;
 
-        let gate = Arc::new(SingleFlight::new(Duration::ZERO));
+        let gate = Arc::new(ScreenLockGate::new());
         assert_eq!(
-            screen_locked_fresh_bounded_with(&gate, false, Duration::from_secs(1), |_| {
+            screen_locked_fresh_bounded_with(&gate, false, 1, Duration::from_secs(1), |_| {
                 panic!("headless must not invoke probe");
             }),
             Some(false)
         );
         assert_eq!(
-            screen_locked_fresh_bounded_with(&gate, true, Duration::ZERO, |_| {
+            screen_locked_fresh_bounded_with(&gate, true, 1, Duration::ZERO, |_| {
                 panic!("zero timeout must not invoke probe");
             }),
             None
         );
         assert_eq!(
-            screen_locked_fresh_bounded_with(&gate, true, Duration::from_secs(2), |_| true),
+            screen_locked_fresh_bounded_with(&gate, true, 1, Duration::from_secs(2), |_| true),
             Some(true)
         );
         assert_eq!(
-            screen_locked_fresh_bounded_with(&gate, true, Duration::from_secs(2), |_| false),
+            screen_locked_fresh_bounded_with(&gate, true, 1, Duration::from_secs(2), |_| false),
             Some(false)
         );
 
-        // Hold the single slot open with a channel-blocked worker and verify:
+        // Concurrent healthy callers on the same generation coalesce onto one probe;
+        // a caller on a newer generation fails closed without spawning a second probe;
+        // a short-timeout waiter leaving another waiter active does not stall it.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawns_w = Arc::clone(&spawns);
+        let saw_expired = Arc::new(AtomicBool::new(false));
+        let saw_expired_w = Arc::clone(&saw_expired);
+        let gate_a = Arc::clone(&gate);
+        let leader = std::thread::spawn(move || {
+            screen_locked_fresh_bounded_with(
+                &gate_a,
+                true,
+                7,
+                Duration::from_secs(2),
+                move |expired| {
+                    spawns_w.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    saw_expired_w.store(expired.load(Ordering::Acquire), Ordering::SeqCst);
+                    false
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Newer generation cannot join the pre-invalidation flight and fails closed.
+        let stale_gen =
+            screen_locked_fresh_bounded_with(&gate, true, 8, Duration::from_secs(1), |_| {
+                panic!("stale-generation refusal must not spawn a second probe");
+            });
+        assert_eq!(stale_gen, None);
+
+        // Short-timeout waiter exits cleanly without marking the flight stalled/expired.
+        let short =
+            screen_locked_fresh_bounded_with(&gate, true, 7, Duration::from_millis(5), |_| {
+                panic!("coalesced waiter must not spawn a second probe");
+            });
+        assert_eq!(short, None);
+
+        // Coalesced waiter on the same generation shares the probe and gets the result.
+        let gate_b = Arc::clone(&gate);
+        let joiner = std::thread::spawn(move || {
+            screen_locked_fresh_bounded_with(&gate_b, true, 7, Duration::from_secs(2), |_| {
+                panic!("coalesced waiter must not spawn a second probe");
+            })
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let count = gate
+                .current
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(0, |f| f.state.lock().unwrap().waiters);
+            if count == 2 {
+                break;
+            }
+            assert!(Instant::now() < wait_deadline, "joiner did not attach");
+            std::thread::yield_now();
+        }
+        let _ = release_tx.send(());
+        assert_eq!(leader.join().unwrap(), Some(false));
+        assert_eq!(joiner.join().unwrap(), Some(false));
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert!(!saw_expired.load(Ordering::SeqCst));
+
+        // Once the last waiter times out:
         // 1. Timeout returns None and expires the worker's timeout flag.
-        // 2. A concurrent second caller returns None immediately without spawning.
+        // 2. A concurrent second caller fails fast without waiting or spawning.
         // 3. Once the worker exits, the slot reopens cleanly.
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let timed_out_flag = Arc::new(AtomicBool::new(false));
         let timed_out_worker = Arc::clone(&timed_out_flag);
-        let spawns = Arc::new(AtomicUsize::new(0));
-        let spawns_worker = Arc::clone(&spawns);
         let gate_bg = Arc::clone(&gate);
+        let spawns_w = Arc::clone(&spawns);
 
         let handle = std::thread::spawn(move || {
             screen_locked_fresh_bounded_with(
                 &gate_bg,
                 true,
+                7,
                 Duration::from_millis(15),
                 move |expired| {
-                    spawns_worker.fetch_add(1, Ordering::SeqCst);
+                    spawns_w.fetch_add(1, Ordering::SeqCst);
                     let _ = entered_tx.send(());
                     let _ = release_rx.recv();
                     timed_out_worker.store(expired.load(Ordering::Acquire), Ordering::SeqCst);
@@ -720,12 +941,18 @@ mod tests {
         });
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(handle.join().unwrap(), None);
-        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
 
-        let second = screen_locked_fresh_bounded_with(&gate, true, Duration::from_secs(1), |_| {
-            panic!("busy slot must not spawn a second probe");
-        });
+        let fail_fast_started = Instant::now();
+        let second =
+            screen_locked_fresh_bounded_with(&gate, true, 7, Duration::from_secs(2), |_| {
+                panic!("stalled slot must not spawn a second probe");
+            });
         assert_eq!(second, None);
+        assert!(
+            fail_fast_started.elapsed() < Duration::from_millis(500),
+            "stalled slot must fail fast instead of waiting"
+        );
 
         let _ = release_tx.send(());
         done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -736,8 +963,44 @@ mod tests {
             std::thread::yield_now();
         }
         assert_eq!(
-            screen_locked_fresh_bounded_with(&gate, true, Duration::from_secs(2), |_| false),
+            screen_locked_fresh_bounded_with(&gate, true, 7, Duration::from_secs(2), |_| false),
             Some(false)
         );
+
+        // Cache write contract on expiry and start-time stamping:
+        let cache = Mutex::new(ScreenLockCache::new());
+        lock_screen_lock_cache(&cache).mark_observer_installed();
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+
+        // Expired `false` must NOT populate the cache.
+        assert!(!screen_locked_fresh_recordable_with(
+            &cache,
+            || clock.get(),
+            || false,
+            || false,
+        ));
+        assert!(lock_screen_lock_cache(&cache).entry.is_none());
+
+        // Non-expired `false` populates the cache using the pre-probe timestamp.
+        assert!(!screen_locked_fresh_recordable_with(
+            &cache,
+            || clock.get(),
+            || true,
+            || {
+                clock.set(t0 + Duration::from_secs(10));
+                false
+            },
+        ));
+        assert_eq!(lock_screen_lock_cache(&cache).entry, Some((false, t0)));
+
+        // Expired `true` still invalidates an existing cached `false` entry.
+        assert!(screen_locked_fresh_recordable_with(
+            &cache,
+            || clock.get(),
+            || false,
+            || true,
+        ));
+        assert!(lock_screen_lock_cache(&cache).entry.is_none());
     }
 }

@@ -2346,6 +2346,18 @@ fn should_retain_all_descriptions(options: u32, retain_all_descriptions: bool) -
     retain_all_descriptions && options == kCGWindowListExcludeDesktopElements
 }
 
+fn should_skip_redundant_shared_cache_write(
+    from_shared_on_screen: bool,
+    has_space_query: bool,
+    has_pid_filter: bool,
+    layers: LayerFilter,
+) -> bool {
+    from_shared_on_screen
+        && !has_space_query
+        && !has_pid_filter
+        && !matches!(layers, LayerFilter::AnyLayer)
+}
+
 fn accumulate_cache_candidate(
     description: &WindowDescription,
     admitted: bool,
@@ -2430,6 +2442,12 @@ fn enumerate_windows_inner(
             )
         };
 
+    let skip_redundant_cache_write = should_skip_redundant_shared_cache_write(
+        shared_on_screen.is_some(),
+        space_query.is_some(),
+        pid_filter.is_some(),
+        layers,
+    );
     let estimated_len = shared_on_screen.as_ref().map_or_else(
         || raw_owned.as_ref().map_or(0, |r| r.len() as usize),
         |s| s.len(),
@@ -2437,6 +2455,7 @@ fn enumerate_windows_inner(
     let mut results = Vec::new();
     let mut cache_on_screen = Vec::new();
     let mut cache_off_screen = Vec::new();
+    let mut cache_stamp_ids = Vec::new();
     let track_full_snapshot = pid_filter.is_none()
         && options & kCGWindowListOptionOnScreenOnly == 0
         && options & kCGWindowListExcludeDesktopElements != 0
@@ -2459,14 +2478,23 @@ fn enumerate_windows_inner(
         }
         let admitted = layers.admits(&description)
             && pid_filter.is_none_or(|wanted| wanted == description.pid);
-        accumulate_cache_candidate(
-            &description,
-            admitted,
-            full_snapshot_ids.as_mut(),
-            &mut cache_on_screen,
-            &mut cache_off_screen,
-            WINDOW_DESCRIPTION_CACHE_CAPACITY,
-        );
+        if skip_redundant_cache_write {
+            if admitted
+                && is_cacheable_description(&description)
+                && cache_stamp_ids.len() < WINDOW_DESCRIPTION_CACHE_CAPACITY
+            {
+                cache_stamp_ids.push(description.window_id);
+            }
+        } else {
+            accumulate_cache_candidate(
+                &description,
+                admitted,
+                full_snapshot_ids.as_mut(),
+                &mut cache_on_screen,
+                &mut cache_off_screen,
+                WINDOW_DESCRIPTION_CACHE_CAPACITY,
+            );
+        }
         if let Some(all) = &mut all_descriptions {
             if admitted {
                 all.push(description.clone());
@@ -2559,7 +2587,17 @@ fn enumerate_windows_inner(
     // slow post-enumeration queries do not consume the TTL before returning;
     // `cache_fence` still guards against any concurrent invalidation.
     let mut cache_stamp = None;
-    if !cache_on_screen.is_empty() || !cache_off_screen.is_empty() || full_snapshot_ids.is_some() {
+    if skip_redundant_cache_write {
+        if !cache_stamp_ids.is_empty() {
+            cache_stamp = Some(WindowCacheStamp {
+                fence: cache_fence,
+                window_ids: cache_stamp_ids,
+            });
+        }
+    } else if !cache_on_screen.is_empty()
+        || !cache_off_screen.is_empty()
+        || full_snapshot_ids.is_some()
+    {
         cache_on_screen.extend(cache_off_screen);
         let window_ids: Vec<u32> = cache_on_screen.iter().map(|d| d.window_id).collect();
         record_window_descriptions(cache_on_screen, cache_fence, full_snapshot_ids.as_ref());
@@ -6217,5 +6255,45 @@ mod tests {
         let before = on_screen_fence_key();
         invalidate_window_description_cache();
         assert_ne!(on_screen_fence_key(), before);
+    }
+
+    #[test]
+    fn shared_on_screen_skips_redundant_cache_write_only_when_already_covered() {
+        assert!(should_skip_redundant_shared_cache_write(
+            true,
+            false,
+            false,
+            LayerFilter::ZeroOnly,
+        ));
+        assert!(should_skip_redundant_shared_cache_write(
+            true,
+            false,
+            false,
+            LayerFilter::ZeroAndModalPanels,
+        ));
+        assert!(!should_skip_redundant_shared_cache_write(
+            false,
+            false,
+            false,
+            LayerFilter::ZeroOnly,
+        ));
+        assert!(!should_skip_redundant_shared_cache_write(
+            true,
+            true,
+            false,
+            LayerFilter::ZeroOnly,
+        ));
+        assert!(!should_skip_redundant_shared_cache_write(
+            true,
+            false,
+            true,
+            LayerFilter::ZeroOnly,
+        ));
+        assert!(!should_skip_redundant_shared_cache_write(
+            true,
+            false,
+            false,
+            LayerFilter::AnyLayer,
+        ));
     }
 }

@@ -286,13 +286,13 @@ impl<S: Read + Write> RfbClient<S> {
         (self.width, self.height)
     }
 
-    /// Request the whole screen and wait until every pixel has arrived. A
-    /// resize starts the screenshot over at the new size.
+    /// Request the whole screen and wait until the displays have been sent.
+    /// A resize starts the screenshot over at the new size.
     pub fn screenshot(&mut self) -> Result<Frame> {
         let deadline = Instant::now() + self.timeout;
         let mut canvas = Canvas::new(self.width, self.height);
         self.request_full_update()?;
-        while canvas.remaining > 0 {
+        while !canvas.complete() {
             if Instant::now() > deadline {
                 return Err(RfbError::Io("timed out waiting for the screenshot".into()));
             }
@@ -405,12 +405,22 @@ impl<S: Read + Write> RfbClient<S> {
 }
 
 /// A framebuffer being filled, and how many of its pixels are still missing.
+///
+/// Uncovered pixels are not always late pixels. Screen Sharing on a Mac with
+/// top-aligned displays of different heights advertises the bounding box but
+/// only sends rectangles for the displays; the strip below a shorter display
+/// is never transmitted. Every column therefore stores the run of pixels it
+/// has actually received, so a top-anchored run can end early while an
+/// interior hole still means the screenshot is incomplete.
 struct Canvas {
     width: usize,
     height: usize,
     rgba: Vec<u8>,
     covered: Vec<bool>,
     remaining: usize,
+    covered_per_column: Vec<usize>,
+    last_row_per_column: Vec<Option<usize>>,
+    started_columns: usize,
 }
 
 impl Canvas {
@@ -422,7 +432,34 @@ impl Canvas {
             rgba: vec![0; width * height * 4],
             covered: vec![false; width * height],
             remaining: width * height,
+            covered_per_column: vec![0; width],
+            last_row_per_column: vec![None; width],
+            started_columns: 0,
         }
+    }
+
+    /// True once every column has a contiguous run of pixels from the top and
+    /// at least one column reaches the bottom. Anything below a column's run
+    /// is treated as outside a display and stays transparent.
+    fn complete(&self) -> bool {
+        if self.remaining == 0 {
+            return true;
+        }
+        if self.started_columns != self.width {
+            return false;
+        }
+        if !self
+            .last_row_per_column
+            .iter()
+            .flatten()
+            .any(|&last| last + 1 == self.height)
+        {
+            return false;
+        }
+        self.covered_per_column
+            .iter()
+            .zip(&self.last_row_per_column)
+            .all(|(&count, &last)| last.is_some_and(|last| count == last + 1))
     }
 
     /// Copy a Raw rectangle of B, G, R, X pixels into the canvas.
@@ -441,12 +478,20 @@ impl Canvas {
         for line in y..y + h {
             stream.read_exact(&mut row)?;
             for (column, pixel) in row.chunks_exact(4).enumerate() {
-                let index = line * self.width + x + column;
+                let column_index = x + column;
+                let index = line * self.width + column_index;
                 self.rgba[index * 4..index * 4 + 4]
                     .copy_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
                 if !self.covered[index] {
                     self.covered[index] = true;
                     self.remaining -= 1;
+                    self.covered_per_column[column_index] += 1;
+                    if self.last_row_per_column[column_index].is_none() {
+                        self.started_columns += 1;
+                    }
+                    self.last_row_per_column[column_index] = Some(
+                        self.last_row_per_column[column_index].map_or(line, |last| last.max(line)),
+                    );
                 }
             }
         }
@@ -944,6 +989,142 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(error, RfbError::Refused("Authentication".into()));
+        server.join().unwrap();
+    }
+
+    /// A Raw rectangle header followed by `w * h` pixels in B, G, R, X order.
+    fn raw_rectangle(x: u16, y: u16, w: u16, h: u16, pixel: [u8; 4]) -> Vec<u8> {
+        let mut rectangle = Vec::new();
+        rectangle.extend_from_slice(&x.to_be_bytes());
+        rectangle.extend_from_slice(&y.to_be_bytes());
+        rectangle.extend_from_slice(&w.to_be_bytes());
+        rectangle.extend_from_slice(&h.to_be_bytes());
+        rectangle.extend_from_slice(&ENCODING_RAW.to_be_bytes());
+        rectangle.resize(rectangle.len() + usize::from(w) * usize::from(h) * 4, 0);
+        for index in (12..rectangle.len()).step_by(4) {
+            rectangle[index..index + 4].copy_from_slice(&pixel);
+        }
+        rectangle
+    }
+
+    fn framebuffer_update(rectangles: &[Vec<u8>]) -> Vec<u8> {
+        let mut update = vec![0, 0];
+        update.extend_from_slice(&(rectangles.len() as u16).to_be_bytes());
+        for rectangle in rectangles {
+            update.extend_from_slice(rectangle);
+        }
+        update
+    }
+
+    /// Two top-aligned displays of different heights leave an uncovered strip
+    /// at the bottom of the shorter one. The server never sends that strip.
+    #[test]
+    fn screenshot_completes_when_a_display_leaves_a_trailing_gap() {
+        let (address, server) = serve(|stream| {
+            stream.write_all(b"RFB 003.008\n").unwrap();
+            read_n(stream, 12);
+            stream.write_all(&[1, 1]).unwrap();
+            read_n(stream, 1);
+            stream.write_all(&0u32.to_be_bytes()).unwrap();
+            server_init(stream, 6, 4);
+            assert_eq!(read_n(stream, 10), [3, 0, 0, 0, 0, 0, 0, 6, 0, 4]);
+            stream
+                .write_all(&framebuffer_update(&[raw_rectangle(
+                    0,
+                    0,
+                    3,
+                    4,
+                    [0, 0, 255, 0],
+                )]))
+                .unwrap();
+            stream
+                .write_all(&framebuffer_update(&[raw_rectangle(
+                    3,
+                    0,
+                    3,
+                    2,
+                    [0, 255, 0, 0],
+                )]))
+                .unwrap();
+            // Keep the connection open while the client reads the two updates.
+            std::thread::sleep(Duration::from_secs(1));
+        });
+        let mut client = RfbClient::connect(
+            &address,
+            &credentials(None, None),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        let frame = client.screenshot().unwrap();
+        assert_eq!((frame.width, frame.height), (6, 4));
+        for y in 0..usize::from(frame.height) {
+            for x in 0..usize::from(frame.width) {
+                let offset = (y * 6 + x) * 4;
+                let expected: [u8; 4] = if x < 3 {
+                    [255, 0, 0, 255]
+                } else if y < 2 {
+                    [0, 255, 0, 255]
+                } else {
+                    [0, 0, 0, 0]
+                };
+                assert_eq!(&frame.rgba[offset..offset + 4], &expected, "({x}, {y})");
+            }
+        }
+        assert!(frame.to_png().unwrap().starts_with(b"\x89PNG"));
+        client.click(5, 1).unwrap();
+        assert_eq!(
+            client.click(6, 0).err().unwrap(),
+            RfbError::Protocol("(6, 0) is outside the 6x4 screen".into())
+        );
+        server.join().unwrap();
+    }
+
+    /// A hole between covered rows is not a display gap: the client must keep
+    /// waiting instead of returning a frame with an arbitrary transparent band.
+    #[test]
+    fn screenshot_still_waits_for_a_missing_interior_row() {
+        let (address, server) = serve(|stream| {
+            stream.write_all(b"RFB 003.008\n").unwrap();
+            read_n(stream, 12);
+            stream.write_all(&[1, 1]).unwrap();
+            read_n(stream, 1);
+            stream.write_all(&0u32.to_be_bytes()).unwrap();
+            server_init(stream, 6, 4);
+            read_n(stream, 10);
+            stream
+                .write_all(&framebuffer_update(&[raw_rectangle(
+                    0,
+                    0,
+                    6,
+                    2,
+                    [0, 0, 255, 0],
+                )]))
+                .unwrap();
+            stream
+                .write_all(&framebuffer_update(&[raw_rectangle(
+                    0,
+                    3,
+                    6,
+                    1,
+                    [0, 255, 0, 0],
+                )]))
+                .unwrap();
+            // Keep the connection open while the client reads the two updates.
+            std::thread::sleep(Duration::from_secs(1));
+        });
+        let mut client = RfbClient::connect(
+            &address,
+            &credentials(None, None),
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        let error = client.screenshot().err().unwrap();
+        assert!(
+            matches!(&error, RfbError::Io(message)
+                if message.contains("Resource temporarily unavailable")
+                    || message.contains("timed out")),
+            "unexpected error: {error:?}"
+        );
         server.join().unwrap();
     }
 

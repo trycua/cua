@@ -114,6 +114,9 @@ fn pid_window_target_candidates(pid: i64) -> Vec<WindowTargetCandidate> {
         enumeration.current_space_id.is_some(),
         enumeration.all_descriptions.as_deref(),
     );
+    if let Some(stamp) = &enumeration.cache_stamp {
+        stamp.refresh();
+    }
     window_target_candidates_for_pid(windows, pid)
 }
 

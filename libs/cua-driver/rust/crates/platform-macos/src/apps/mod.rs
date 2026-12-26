@@ -1073,6 +1073,17 @@ const FRONTMOST_PID_INVALIDATION_NOTIFICATIONS: &[&str] = &[
     "NSWorkspaceSessionDidResignActiveNotification",
 ];
 
+/// Subset of `FRONTMOST_PID_INVALIDATION_NOTIFICATIONS` that can alter window
+/// existence, visibility, or session ownership. Focus activate/deactivate alone
+/// never changes window PID ownership or bounds and therefore only clears
+/// `frontmost_pid_cache`.
+const WORKSPACE_WINDOW_INVALIDATION_NOTIFICATIONS: &[&str] = &[
+    "NSWorkspaceDidHideApplicationNotification",
+    "NSWorkspaceDidTerminateApplicationNotification",
+    "NSWorkspaceSessionDidBecomeActiveNotification",
+    "NSWorkspaceSessionDidResignActiveNotification",
+];
+
 struct FrontmostPidCache {
     /// Incremented on every notification, explicit invalidation, or live
     /// `None` probe so a concurrent `_SLPSGetFrontProcess` read started before
@@ -1135,21 +1146,27 @@ fn lock_frontmost_pid_cache(
 /// mutating input dispatch).
 pub(crate) fn invalidate_frontmost_pid_cache() {
     lock_frontmost_pid_cache(frontmost_pid_cache()).invalidate();
-    crate::windows::invalidate_window_description_cache();
+}
+
+pub(crate) fn handle_workspace_invalidation_notification(name: &str) {
+    invalidate_frontmost_pid_cache();
+    if WORKSPACE_WINDOW_INVALIDATION_NOTIFICATIONS.contains(&name) {
+        crate::windows::invalidate_window_description_cache();
+    }
 }
 
 /// Register the process-wide `NSWorkspace` activation, deactivation, hide,
 /// terminate, and session-switch observers once graphic access is available.
 ///
-/// Subsequent calls after registration completes return after a single atomic
-/// `Once::is_completed` check with no IPC.
-pub(crate) fn ensure_frontmost_pid_observer() {
+/// Returns `true` once the observers are installed. Subsequent calls return
+/// after a single atomic `Once::is_completed` check with no IPC.
+pub(crate) fn ensure_frontmost_pid_observer() -> bool {
     static INSTALL: Once = Once::new();
     if INSTALL.is_completed() {
-        return;
+        return true;
     }
     if !crate::session::has_graphic_access() {
-        return;
+        return false;
     }
     INSTALL.call_once(|| {
         use objc2_app_kit::NSWorkspace;
@@ -1161,8 +1178,8 @@ pub(crate) fn ensure_frontmost_pid_observer() {
         let workspace_center = unsafe { NSWorkspace::sharedWorkspace().notificationCenter() };
         for &name in FRONTMOST_PID_INVALIDATION_NOTIFICATIONS {
             let ns_name = NSString::from_str(name);
-            let block = block2::RcBlock::new(|_note: NonNull<NSNotification>| {
-                invalidate_frontmost_pid_cache();
+            let block = block2::RcBlock::new(move |_note: NonNull<NSNotification>| {
+                handle_workspace_invalidation_notification(name);
             });
             std::mem::forget(unsafe {
                 workspace_center.addObserverForName_object_queue_usingBlock(
@@ -1177,6 +1194,7 @@ pub(crate) fn ensure_frontmost_pid_observer() {
         // transition is missed between installation and the first cached read.
         lock_frontmost_pid_cache(frontmost_pid_cache()).mark_observer_installed();
     });
+    true
 }
 
 fn frontmost_pid_cached_with<N, F>(

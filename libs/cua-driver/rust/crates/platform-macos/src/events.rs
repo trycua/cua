@@ -27,9 +27,10 @@ use core_foundation::{
     },
     string::{CFString, CFStringRef},
 };
-use cua_driver_core::desktop_state::{desktop, Bounds, Event, Ready, Window};
+use cua_driver_core::desktop_state::{desktop, Bounds, Event, OpenWindowsForPid, Ready, Window};
 use std::{
     any::Any,
+    collections::HashSet,
     ffi::c_void,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -348,7 +349,13 @@ fn window_bounds(id: u64) -> Option<Bounds> {
 /// issuing any WindowServer IPC.
 pub(crate) fn adopt_observed_window(info: &crate::windows::WindowDescription) {
     if info.window_id != 0 {
-        desktop().adopt(info.window_id.into(), rounded_bounds(info));
+        // A pid WindowServer cannot name stays zero, never another process.
+        let pid = u32::try_from(info.pid).unwrap_or(0);
+        let window = Window {
+            pid,
+            id: info.window_id.into(),
+        };
+        desktop().adopt(window, rounded_bounds(info));
     }
 }
 
@@ -526,11 +533,33 @@ fn handle_raw_event(raw: RawAxEvent) {
             if is_non_window {
                 return;
             }
-            invalidate_cache_for_ax_notification("AXUIElementDestroyed", id, false);
-            if id != 0 && crate::windows::describe_window(id as u32).is_some() {
+            if id != 0 {
+                invalidate_cache_for_ax_notification("AXUIElementDestroyed", id, false);
+                let exists = u32::try_from(id)
+                    .ok()
+                    .and_then(crate::windows::describe_window)
+                    .is_some();
+                if exists {
+                    return;
+                }
+                Event::Close(window)
+            } else {
+                // A destroyed element can no longer report its role or window,
+                // so web content churn (a selection, a scroll, a drag) looks
+                // like this too. Publish only the windows of this process that
+                // WindowServer no longer has; a pid-wide close would void a
+                // validated target that is still open.
+                let outcome = resolve_id_less_destroy(
+                    desktop().open_windows_for_pid(pid),
+                    crate::windows::windows_present_in_window_server,
+                );
+                apply_id_less_destroy(pid, outcome, |closed| {
+                    if is_current_generation(raw.generation) {
+                        desktop().notice(Event::Close(closed), None);
+                    }
+                });
                 return;
             }
-            Event::Close(window)
         }
         "AXMenuOpened" => Event::Menu(window, true),
         "AXMenuClosed" => Event::Menu(window, false),
@@ -550,6 +579,70 @@ fn handle_raw_event(raw: RawAxEvent) {
     }
 }
 
+/// What a destroy notice that names no window means for its process.
+#[derive(Debug, PartialEq, Eq)]
+enum IdLessDestroy {
+    /// Every window it may refer to still exists: content churn.
+    Churn,
+    /// These windows are gone, ascending.
+    Vanished(Vec<u64>),
+    /// Which window went away cannot be told, so the whole process closes.
+    Unresolved,
+}
+
+/// Check every window `known` lists against WindowServer in one lookup.
+/// An id no `CGWindowID` can hold names no live window.
+fn resolve_id_less_destroy(
+    known: OpenWindowsForPid,
+    present: impl FnOnce(&[u32]) -> Option<HashSet<u32>>,
+) -> IdLessDestroy {
+    if known.ids.is_empty() {
+        return if known.unscoped_loan {
+            IdLessDestroy::Unresolved
+        } else {
+            IdLessDestroy::Churn
+        };
+    }
+    let asked: Vec<u32> = known
+        .ids
+        .iter()
+        .filter_map(|&id| u32::try_from(id).ok())
+        .collect();
+    let Some(present) = present(&asked) else {
+        return IdLessDestroy::Unresolved;
+    };
+    let vanished: Vec<u64> = known
+        .ids
+        .into_iter()
+        .filter(|&id| !u32::try_from(id).is_ok_and(|id| present.contains(&id)))
+        .collect();
+    if vanished.is_empty() {
+        IdLessDestroy::Churn
+    } else {
+        IdLessDestroy::Vanished(vanished)
+    }
+}
+
+/// Invalidate only the cached descriptions of windows that are gone, and
+/// hand each close to `publish`.
+fn apply_id_less_destroy(pid: u32, outcome: IdLessDestroy, publish: impl Fn(Window)) {
+    match outcome {
+        IdLessDestroy::Churn => {}
+        IdLessDestroy::Vanished(ids) => {
+            for id in ids {
+                if let Ok(window_id) = u32::try_from(id) {
+                    crate::windows::invalidate_window_description(window_id);
+                }
+                publish(Window { pid, id });
+            }
+        }
+        IdLessDestroy::Unresolved => {
+            crate::windows::invalidate_window_description_cache();
+            publish(Window { pid, id: 0 });
+        }
+    }
+}
+
 fn seed_and_adopt_from_cache(
     target_desktop: &cua_driver_core::desktop_state::DesktopState,
     target: Window,
@@ -559,13 +652,19 @@ fn seed_and_adopt_from_cache(
         crate::windows::cached_descriptions_for_pid(pid)
             .into_iter()
             .filter(|w| w.layer == 0 && w.is_on_screen)
-            .map(|w| (w.window_id.into(), Some(rounded(&w.bounds)))),
+            .map(|w| {
+                let window = Window {
+                    pid: target.pid,
+                    id: w.window_id.into(),
+                };
+                (window, Some(rounded(&w.bounds)))
+            }),
     );
     if target.id != 0 {
         let cached = crate::windows::cached_window_description(target.id as u32)
             .as_ref()
             .and_then(rounded_bounds);
-        target_desktop.adopt(target.id, cached);
+        target_desktop.adopt(target, cached);
     }
 }
 
@@ -588,7 +687,7 @@ fn watch_on_desktop(
         let cached = crate::windows::cached_window_description(target.id as u32)
             .as_ref()
             .and_then(rounded_bounds);
-        target_desktop.adopt(target.id, cached);
+        target_desktop.adopt(target, cached);
     }
 }
 
@@ -815,6 +914,184 @@ mod tests {
     use cua_driver_core::desktop_state::DesktopState;
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn candidates(ids: &[u64], unscoped_loan: bool) -> OpenWindowsForPid {
+        OpenWindowsForPid {
+            ids: ids.to_vec(),
+            unscoped_loan,
+        }
+    }
+
+    fn live(ids: &'static [u32]) -> impl FnOnce(&[u32]) -> Option<HashSet<u32>> {
+        move |asked| {
+            Some(
+                asked
+                    .iter()
+                    .copied()
+                    .filter(|id| ids.contains(id))
+                    .collect(),
+            )
+        }
+    }
+
+    /// Windows no open notice announced (a loan target on a cold
+    /// subscription, the focused window, a modal) are still checked, and a
+    /// loan on an unknown window of the process fails closed.
+    #[test]
+    fn id_less_destroy_checks_unannounced_windows_and_fails_closed_on_unscoped_loan() {
+        let pid = 4242;
+        let machine = DesktopState::default();
+        machine.seed([]);
+        machine.publish(Event::Focus(Window { pid, id: 302 }));
+        machine.notice(Event::Modal(Window { pid, id: 303 }), None);
+        let known = machine.open_windows_for_pid(pid);
+        assert_eq!(known.ids, [302, 303]);
+
+        assert_eq!(
+            resolve_id_less_destroy(known.clone(), live(&[302, 303])),
+            IdLessDestroy::Churn
+        );
+        assert_eq!(
+            resolve_id_less_destroy(known, live(&[303])),
+            IdLessDestroy::Vanished(vec![302])
+        );
+        let loan_target = candidates(&[301], false);
+        assert_eq!(
+            resolve_id_less_destroy(loan_target, live(&[])),
+            IdLessDestroy::Vanished(vec![301])
+        );
+        assert_eq!(
+            resolve_id_less_destroy(candidates(&[], true), |_| panic!("nothing to ask")),
+            IdLessDestroy::Unresolved
+        );
+        assert_eq!(
+            resolve_id_less_destroy(candidates(&[], false), |_| panic!("nothing to ask")),
+            IdLessDestroy::Churn
+        );
+        assert_eq!(
+            resolve_id_less_destroy(candidates(&[u64::MAX], false), live(&[])),
+            IdLessDestroy::Vanished(vec![u64::MAX])
+        );
+
+        let published = Mutex::new(Vec::new());
+        let publish = |w: Window| published.lock().unwrap().push(w);
+        let _guard = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        apply_id_less_destroy(pid, IdLessDestroy::Vanished(vec![302]), publish);
+        apply_id_less_destroy(pid, IdLessDestroy::Unresolved, publish);
+        assert_eq!(
+            *published.lock().unwrap(),
+            [Window { pid, id: 302 }, Window { pid, id: 0 }]
+        );
+    }
+
+    /// Another process's adopted window is neither looked up nor closed when
+    /// this process reports a destroy without a window.
+    #[test]
+    fn id_less_destroy_never_checks_another_process_window() {
+        let (a, b) = (100, 200);
+        let machine = DesktopState::default();
+        machine.seed([(Window { pid: a, id: 11 }, None)]);
+        machine.adopt(Window { pid: b, id: 22 }, None);
+        let asked = Mutex::new(Vec::new());
+        let outcome = resolve_id_less_destroy(machine.open_windows_for_pid(a), |ids| {
+            asked.lock().unwrap().extend_from_slice(ids);
+            Some(HashSet::new())
+        });
+        assert_eq!(*asked.lock().unwrap(), [11]);
+        assert_eq!(outcome, IdLessDestroy::Vanished(vec![11]));
+    }
+
+    /// Content churn leaves the window description cache alone, every
+    /// candidate is checked in one lookup, and a failed lookup fails closed.
+    #[test]
+    fn id_less_destroy_churn_keeps_cache_and_checks_all_windows_in_one_lookup() {
+        let _guard = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let calls = std::cell::Cell::new(0);
+        let tracked = candidates(&[5, 3, 9, 7, 1], false);
+        let outcome = resolve_id_less_destroy(tracked.clone(), |ids| {
+            calls.set(calls.get() + 1);
+            Some(ids.iter().copied().collect())
+        });
+        assert_eq!(outcome, IdLessDestroy::Churn);
+        assert_eq!(
+            calls.get(),
+            1,
+            "one lookup for {} windows",
+            tracked.ids.len()
+        );
+
+        let token = crate::windows::window_description_invalidation_token(5);
+        apply_id_less_destroy(4242, outcome, |_| panic!("churn closes nothing"));
+        assert_eq!(
+            crate::windows::window_description_invalidation_token(5),
+            token,
+            "churn must not invalidate the description cache"
+        );
+
+        calls.set(0);
+        let outcome = resolve_id_less_destroy(tracked, |_| {
+            calls.set(calls.get() + 1);
+            None
+        });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(outcome, IdLessDestroy::Unresolved);
+        let published = Mutex::new(Vec::new());
+        apply_id_less_destroy(4242, outcome, |w| published.lock().unwrap().push(w));
+        assert_eq!(*published.lock().unwrap(), [Window { pid: 4242, id: 0 }]);
+        assert_ne!(
+            crate::windows::window_description_invalidation_token(5),
+            token,
+            "a failed lookup invalidates the cache"
+        );
+    }
+
+    #[test]
+    fn windows_present_in_window_server_skips_the_lookup_for_no_ids() {
+        let before = crate::windows::thread_presence_lookups_for_test();
+        assert_eq!(
+            crate::windows::windows_present_in_window_server(&[0]),
+            Some(HashSet::new())
+        );
+        assert_eq!(crate::windows::thread_presence_lookups_for_test(), before);
+    }
+
+    /// A web view destroys DOM elements while it handles a double click,
+    /// scroll or drag. The notices name no window. Resolving them against
+    /// WindowServer keeps the validated foreground loan on a window that is
+    /// still open, and still voids it when the target really closes.
+    #[test]
+    fn id_less_destroy_keeps_open_target_valid_and_resolves_real_close() {
+        let target = Window { pid: 4242, id: 227 };
+        let machine = DesktopState::default();
+        machine.seed([(target, Some((0, 0, 900, 680)))]);
+        machine.publish(Event::Focus(target));
+        let before = machine.snapshot();
+        let publish = |w: Window| machine.notice(Event::Close(w), None);
+
+        let outcome =
+            resolve_id_less_destroy(machine.open_windows_for_pid(target.pid), live(&[227]));
+        assert_eq!(outcome, IdLessDestroy::Churn);
+        apply_id_less_destroy(target.pid, outcome, publish);
+        let after = machine.snapshot();
+        assert_eq!(
+            after.epoch, before.epoch,
+            "content churn is not a desktop change"
+        );
+        assert_eq!(after.focus, Some(target));
+        assert!(machine.is_open(target.id));
+
+        let outcome = resolve_id_less_destroy(machine.open_windows_for_pid(target.pid), live(&[]));
+        apply_id_less_destroy(target.pid, outcome, publish);
+        let closed = machine.snapshot();
+        assert_eq!(closed.epoch, before.epoch + 1);
+        assert_eq!(closed.focus, None);
+        assert!(!machine.is_open(target.id));
+        assert!(machine.open_windows_for_pid(target.pid).ids.is_empty());
+    }
 
     #[test]
     fn subscribe_returns_immediately_without_main_queue() {

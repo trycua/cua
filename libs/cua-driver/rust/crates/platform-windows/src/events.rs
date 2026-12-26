@@ -177,11 +177,13 @@ pub(crate) fn watch(_: Window) {
                     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
                 )
             });
-            desktop().seed(
-                crate::win32::list_windows(None)
-                    .into_iter()
-                    .map(|w| (w.hwnd, Some((w.x, w.y, w.width, w.height)))),
-            );
+            desktop().seed(crate::win32::list_windows(None).into_iter().map(|w| {
+                let window = Window {
+                    pid: w.pid,
+                    id: w.hwnd,
+                };
+                (window, Some((w.x, w.y, w.width, w.height)))
+            }));
             if hooks.iter().all(|hook| !hook.0.is_null()) && ready.up(true, || {}) {
                 let mut message = MSG::default();
                 while GetMessageW(&mut message, None, 0, 0).0 > 0 {

@@ -9,7 +9,7 @@
 use cua_driver_contract::WindowKind;
 use cua_driver_core::desktop_state::Window;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -140,6 +140,14 @@ pub(crate) static WINDOW_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
 thread_local! {
     static THREAD_FULL_WINDOW_LIST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static THREAD_DESCRIBE_WINDOW_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static THREAD_PRESENCE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// WindowServer lookups [`windows_present_in_window_server`] issued on this
+/// thread.
+#[cfg(test)]
+pub(crate) fn thread_presence_lookups_for_test() -> usize {
+    THREAD_PRESENCE_LOOKUPS.with(|c| c.get())
 }
 
 #[cfg(test)]
@@ -695,6 +703,62 @@ extern "C" {
     fn CGWindowListCreateDescriptionFromArray(
         windowArray: core_foundation::array::CFArrayRef,
     ) -> core_foundation::array::CFArrayRef;
+}
+
+/// Which of `ids` WindowServer still has, read in one lookup however many
+/// ids are asked about. `None` when the lookup itself fails.
+///
+/// A lookup by id answers for every live window: off screen, minimized, on
+/// another Space or covered alike. Only a destroyed window is missing. The
+/// cache is neither read nor written, so a window still present keeps its
+/// cached description.
+pub(crate) fn windows_present_in_window_server(ids: &[u32]) -> Option<HashSet<u32>> {
+    use core_foundation::{
+        array::{CFArray, CFArrayCreate, CFIndex},
+        base::{kCFAllocatorDefault, CFTypeRef, TCFType},
+    };
+    use std::os::raw::c_void;
+
+    let asked: HashSet<u32> = ids
+        .iter()
+        .copied()
+        .filter(|&id| id != kCGNullWindowID)
+        .collect();
+    if asked.is_empty() {
+        return Some(HashSet::new());
+    }
+    // A CGWindowID array holds the ids themselves, not CFNumbers.
+    let mut request: Vec<*const c_void> = asked
+        .iter()
+        .map(|&id| id as usize as *const c_void)
+        .collect();
+    let count = CFIndex::try_from(request.len()).ok()?;
+    let request = unsafe {
+        CFArrayCreate(
+            kCFAllocatorDefault,
+            request.as_mut_ptr(),
+            count,
+            std::ptr::null(),
+        )
+    };
+    if request.is_null() {
+        return None;
+    }
+    let request: CFArray<*const c_void> = unsafe { CFArray::wrap_under_create_rule(request) };
+    #[cfg(test)]
+    THREAD_PRESENCE_LOOKUPS.with(|c| c.set(c.get() + 1));
+    let raw_ref = unsafe { CGWindowListCreateDescriptionFromArray(request.as_concrete_TypeRef()) };
+    if raw_ref.is_null() {
+        return None;
+    }
+    let raw: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(raw_ref as _) };
+    let present = raw
+        .iter()
+        .filter_map(|item| parse_description(*item))
+        .map(|window| window.window_id)
+        .filter(|id| asked.contains(id))
+        .collect();
+    Some(present)
 }
 
 /// `window_id` as an enumeration with `kCGWindowListExcludeDesktopElements`

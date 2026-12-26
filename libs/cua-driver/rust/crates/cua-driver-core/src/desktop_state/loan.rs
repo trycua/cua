@@ -155,6 +155,33 @@ impl State {
 }
 
 impl Loan {
+    /// The window this loan guards.
+    pub(super) fn target(&self) -> Window {
+        self.target
+    }
+
+    /// A held loan on `target`, for tests outside this module.
+    #[cfg(test)]
+    pub(super) fn holding_for_test(target: Window) -> Self {
+        let now = Instant::now();
+        Self {
+            owner: Arc::default(),
+            call: None,
+            target,
+            prior: Window::default(),
+            mode: Mode::Borrowed,
+            phase: Phase::Holding,
+            busy: false,
+            releases: 0,
+            started: now,
+            last_input: now,
+            ended: now,
+            ticket: 0,
+            restore: None,
+            release: Release::Request,
+        }
+    }
+
     fn is_of(&self, owner: &Arc<Owner>) -> bool {
         Arc::ptr_eq(owner, &self.owner)
     }

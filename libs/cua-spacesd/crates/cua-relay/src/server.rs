@@ -1461,6 +1461,125 @@ fn refuse(
     refuse_as(headers, status, code, message, None)
 }
 
+/// The `code` of the JSON body an offline computer is refused with.
+pub const COMPUTER_OFFLINE: &str = "computer_offline";
+
+/// Whether a media-type essence (`type/subtype`, with parameters stripped) is
+/// JSON (`application/json`) or uses a `+json` structured syntax suffix.
+fn is_json_media_type(essence: &str) -> bool {
+    if essence.eq_ignore_ascii_case("application/json") {
+        return true;
+    }
+    let Some((type_part, subtype_part)) = essence.split_once('/') else {
+        return false;
+    };
+    if type_part.is_empty()
+        || subtype_part.contains('/')
+        || type_part.chars().any(char::is_whitespace)
+        || subtype_part.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    let suffix_len = "+json".len();
+    subtype_part.len() > suffix_len
+        && subtype_part
+            .get(subtype_part.len() - suffix_len..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case("+json"))
+}
+
+/// Whether a (non-gRPC) caller speaks JSON: it sends a JSON `Content-Type` or
+/// accepts a JSON media type with a positive quality value across its `Accept`
+/// headers (the Mobile PWA's `fetch` calls do). Wildcards such as `*/*`,
+/// `q=0` rejections, browsers navigating to a page, and `curl` keep the
+/// plain-text answer.
+fn speaks_json(headers: &HeaderMap) -> bool {
+    let sends_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(str::trim)
+        .is_some_and(is_json_media_type);
+    if sends_json {
+        return true;
+    }
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|range| {
+            let mut parts = range.split(';');
+            let essence = parts.next().map_or("", str::trim);
+            if !is_json_media_type(essence) {
+                return false;
+            }
+            !parts.any(|param| {
+                let Some((key, value)) = param.split_once('=') else {
+                    return false;
+                };
+                key.trim().eq_ignore_ascii_case("q")
+                    && !value
+                        .trim()
+                        .parse::<f32>()
+                        .is_ok_and(|q| q.is_finite() && q > 0.0)
+            })
+        })
+}
+
+/// Refuses a request for a computer that is not connected: HTTP 502 and the
+/// `offline` route marker and connection outcome (a sleeping Mac, not a
+/// relay fault).
+///
+/// - gRPC and gRPC-Web callers get `grpc-status: 14` (UNAVAILABLE), as for any
+///   [`refuse`].
+/// - JSON callers get `{"code": "computer_offline", "machineId", "error",
+///   "message"}`, so a client can say "your computer is offline" instead of
+///   showing an opaque gateway error.
+/// - Everyone else gets the plain-text message.
+///
+/// Every refusal is logged (the machine id, never a credential), so rejected
+/// client requests can be told from silence when triaging an incident.
+fn refuse_offline(headers: &HeaderMap, id: &str) -> Response {
+    let status = StatusCode::BAD_GATEWAY;
+    let message = format!("computer {id:?} is not connected");
+    let grpc = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("application/grpc"));
+    let json = !grpc && speaks_json(headers);
+    // `id` comes from the request path: `?` escapes anything unprintable.
+    tracing::warn!(
+        machine = ?id,
+        status = status.as_u16(),
+        protocol = if grpc { "grpc" } else if json { "json" } else { "http" },
+        "request refused: computer not connected"
+    );
+    let mut response = if json {
+        let body = serde_json::json!({
+            "code": COMPUTER_OFFLINE,
+            "machineId": id,
+            "error": message,
+            "message": message,
+        });
+        let mut response = (status, axum::Json(body)).into_response();
+        response
+            .extensions_mut()
+            .insert(crate::conn_metrics::RelayStatus(status));
+        response
+    } else {
+        refuse(headers, status, GrpcCode::Unavailable, message)
+    };
+    if !grpc {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+        .extensions_mut()
+        .insert(crate::conn_metrics::Offline);
+    response
+}
+
 /// The `ErrorInfo.metadata["kind"]` of a refused thread grant
 /// ([`thread_grant`]): clients tell it from any other refusal by it.
 pub const THREAD_GRANT_REFUSED: &str = "thread_grant_refused";
@@ -3401,16 +3520,7 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
         );
     }
     let Some(machine) = machine else {
-        let mut response = refuse(
-            request.headers(),
-            StatusCode::BAD_GATEWAY,
-            GrpcCode::Unavailable,
-            format!("computer {id:?} is not connected"),
-        );
-        response
-            .extensions_mut()
-            .insert(crate::conn_metrics::Offline);
-        return response;
+        return refuse_offline(request.headers(), &id);
     };
     if machine.active.fetch_add(1, Ordering::SeqCst) >= relay.config.max_streams_per_machine {
         machine.active.fetch_sub(1, Ordering::SeqCst);

@@ -341,6 +341,7 @@ fn tolerated(outcome: Result<Value>) -> Result<Option<Value>> {
                         | "browser_action_unavailable"
                         | "browser_binding_stale"
                         | "browser_tab_not_found"
+                        | "double_escape_abort"
                 )
             )
     };
@@ -386,9 +387,11 @@ mod tests {
             assert!(is_forbidden(&refusal), "{code}");
             assert!(tolerated(Err(refusal)).is_err(), "{code}");
         }
-        let dialog = session::refusal("browser_action_unavailable");
-        assert!(!is_forbidden(&dialog));
-        assert!(tolerated(Err(dialog)).is_err());
+        for code in ["browser_action_unavailable", "double_escape_abort"] {
+            let refusal = session::refusal(code);
+            assert!(!is_forbidden(&refusal), "{code}");
+            assert!(tolerated(Err(refusal)).is_err(), "{code}");
+        }
         for code in ["command_failed", "invalid_arguments", "top_level_await"] {
             let failure = session::refusal(code);
             assert!(!is_forbidden(&failure), "{code}");

@@ -35,7 +35,7 @@ use cua_driver_sdk::{CuaDriver, ImageContent, ToolResult};
 use journal::Journal;
 use program::{Turn, View};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 pub use lanes::LiveGrant as Grant;
@@ -100,16 +100,7 @@ async fn invoke(driver: &Driver, name: &str, mut args: Value) -> Result<ToolResu
     // SDK futures contain the platform dispatch tree. Keep it out of the
     // enclosing turn, watch and select futures on the daemon worker stack.
     // The actor still owns the call and drops it synchronously on Stop.
-    use cua_driver_core::desktop_state::DesktopMode;
-    let mode = if driver.foreground {
-        DesktopMode::Foreground
-    } else {
-        DesktopMode::Background
-    };
-    let mut dispatch = Dispatch::current();
-    if preemption::armed().is_some() && is_agent_call(&args) {
-        dispatch = dispatch.with_preemption_caller(driver.scope.clone());
-    }
+    let agent = is_agent_call(&args);
     let call = async {
         Ok(match &driver.transport {
             Some(transport) => {
@@ -120,6 +111,22 @@ async fn invoke(driver: &Driver, name: &str, mut args: Value) -> Result<ToolResu
             None => Box::pin(driver.sdk.call_tool(name.into(), args.to_string())).await?,
         })
     };
+    scoped(driver, agent, call).await
+}
+
+/// Run a call in the connection's delivery mode and, for human preemption, as
+/// the connection's one agent.
+async fn scoped<F: Future>(driver: &Driver, agent: bool, call: F) -> F::Output {
+    use cua_driver_core::desktop_state::DesktopMode;
+    let mode = if driver.foreground {
+        DesktopMode::Foreground
+    } else {
+        DesktopMode::Background
+    };
+    let mut dispatch = Dispatch::current();
+    if agent && preemption::armed().is_some() {
+        dispatch = dispatch.with_preemption_caller(driver.scope.clone());
+    }
     dispatch.scope(async { mode.scope(call).await }).await
 }
 
@@ -136,25 +143,18 @@ async fn call(driver: &Driver, name: &str, args: Value) -> Result<ToolResult> {
 /// `view.js` snapshot. All caller-supplied steps must use [`call`].
 async fn call_browser_view(driver: &Driver, mut args: Value) -> Result<ToolResult> {
     driver.target.verify()?;
-    use cua_driver_core::desktop_state::DesktopMode;
-    let mode = if driver.foreground {
-        DesktopMode::Foreground
-    } else {
-        DesktopMode::Background
+    let view = async {
+        let transport = driver
+            .transport
+            .as_deref()
+            .context("internal browser view requires a desktop transport session")?;
+        scope_label(&mut args, &driver.scope, transport);
+        crate::proxy::stamp_direct_session_identity(&mut args, transport);
+        Box::pin(driver.sdk.call_browser_view_from_trusted_adapter(args))
+            .await
+            .map_err(anyhow::Error::from)
     };
-    let result = mode
-        .scope(async {
-            let transport = driver
-                .transport
-                .as_deref()
-                .context("internal browser view requires a desktop transport session")?;
-            scope_label(&mut args, &driver.scope, transport);
-            crate::proxy::stamp_direct_session_identity(&mut args, transport);
-            Box::pin(driver.sdk.call_browser_view_from_trusted_adapter(args))
-                .await
-                .map_err(anyhow::Error::from)
-        })
-        .await;
+    let result = scoped(driver, true, view).await;
     driver.target.verify()?;
     result
 }

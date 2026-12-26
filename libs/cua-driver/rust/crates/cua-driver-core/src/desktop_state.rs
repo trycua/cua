@@ -70,6 +70,8 @@ pub struct Dispatch {
     pub(crate) mode: DesktopMode,
     cursor_requested: bool,
     owner: Option<Arc<Owner>>,
+    /// See [`stoppable`].
+    aborts_seen: Option<u64>,
     /// Who human preemption counts every call in this scope as.
     preemption_caller: Option<Arc<str>>,
     call: Option<DesktopLease>,
@@ -185,6 +187,20 @@ pub fn check_abort() -> anyhow::Result<()> {
     CURRENT
         .try_with(Dispatch::check_abort)
         .unwrap_or_else(|_| crate::preemption::admit_send_since(None))
+}
+
+/// Run `future` as one piece of work that a double Escape stops for good, also
+/// where it never holds an [`Owner`] of its own. Everything nested in it counts
+/// as part of it.
+pub async fn stoppable<F: Future>(future: F) -> F::Output {
+    if crate::preemption::armed().is_none() {
+        return future.await;
+    }
+    let mut context = Dispatch::current();
+    if context.began_at().is_none() {
+        context.aborts_seen = Some(crate::preemption::aborts_seen());
+    }
+    context.scope(future).await
 }
 
 /// Run `work` although the person stopped the agent: closing what the driver

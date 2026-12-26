@@ -752,7 +752,7 @@ fn focused_document_tool_result(
         )),
         FocusedDocumentTypeOutcome::Confirmed => Some(
             ToolResult::text(format!(
-                "Wrote and verified {text_len} character(s) in the focused Document; caret is at the document end."
+                "Wrote and verified {text_len} character(s) in the focused Document; caret is after the typed text."
             ))
             .with_structured(json!({
                 "path": "ax",

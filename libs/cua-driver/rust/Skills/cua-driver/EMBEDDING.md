@@ -310,11 +310,22 @@ While it is on, an action the driver refuses has sent nothing. The result's
 
 - **What a double Escape stops.** Every session. A gesture in progress stops at
   its next event, and the driver releases the keys and buttons it holds down. A
-  request that was running, including a `run_steps` batch or a script, sends
-  nothing more.
+  request that was running, including a `run_steps` batch, sends nothing more:
+  no input, accessibility action, window activation, browser command, script or
+  app launch. Giving focus back and closing a menu the driver opened still
+  happen.
+- **What it cannot take back.** A script, app launch or browser command that was
+  already handed over runs to its end.
+- **What it leaves alone.** An interactive input session passes on input that a
+  person sends, so it keeps running.
+- **Browsers and apps.** `browser_prepare`, `launch_app`, `kill_app` and the
+  `browser_cdp` commands that act on a page are refused only after a double
+  Escape. They do not wait for the person to stop using the machine.
 - **How a session continues.** It has to be refused with `double_escape_abort`
-  and then read the window with `get_window_state` or `get_desktop_state`. Each
-  session does this for itself.
+  and then read the window with `get_window_state` or `get_desktop_state`, or a
+  page with `browser_cdp` (`Accessibility.getFullAXTree` or
+  `Page.captureScreenshot`). After a page read, an action addressed by pixel
+  still needs a read of the window. Each session does this for itself.
 - **Secure input.** While an app has macOS secure input on, for example in a
   password field, macOS does not report key presses to the driver. A double
   Escape is not seen then.

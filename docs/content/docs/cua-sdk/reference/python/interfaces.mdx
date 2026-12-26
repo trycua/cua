@@ -417,6 +417,69 @@ async def download(remote_path: str, local_path: Union[str, Path]) -> None
 
 Pull a file from the sandbox down to the host.
 
+#### Files.write_files
+
+```python
+async def write_files(
+    entries: Union[Sequence[tuple[str, Union[str, bytes]]], Mapping[str, Union[str, bytes]]],
+    *,
+    create_parents: bool = True,
+) -> list[str]
+```
+
+Write multiple text or binary files in order.
+
+Accepts either a `{remote_path: content}` mapping or a sequence of
+`(remote_path, content)` pairs. When `create_parents` is True,
+unique non-root POSIX parent directories are created before writing.
+Returns the list of written remote paths in input order.
+
+#### Files.walk
+
+```python
+async def walk(path: str, *, max_depth: Optional[int] = None) -> list[FileEntry]
+```
+
+Recursively walk a sandbox directory and return entries in sorted order.
+
+`max_depth=0` returns only the immediate entries of `path` without
+descending into subdirectories. `max_depth=None` traverses all nested
+subdirectories. Tracks visited normalized paths to prevent cycles.
+
+#### Files.upload_dir
+
+```python
+async def upload_dir(
+    local_dir: Union[str, Path],
+    remote_dir: str,
+    *,
+    exclude: Optional[Sequence[str]] = None,
+) -> list[str]
+```
+
+Recursively upload a local directory tree into the sandbox.
+
+Directories and files matching any glob pattern in `exclude` (against
+basename or relative POSIX path) are skipped, pruning excluded subtrees
+before walking them. Returns the sorted list of uploaded remote paths.
+
+#### Files.download_dir
+
+```python
+async def download_dir(
+    remote_dir: str,
+    local_dir: Union[str, Path],
+    *,
+    exclude: Optional[Sequence[str]] = None,
+) -> list[Path]
+```
+
+Recursively download a sandbox directory tree to the host.
+
+Validates every remote entry path so entries containing `..`, absolute
+or drive-prefixed segments, or destinations resolving outside `local_dir`
+raise `ValueError`. Returns the sorted list of written local `Path`s.
+
 ### FileEntry
 
 ```python

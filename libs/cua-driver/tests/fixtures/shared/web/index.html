@@ -212,6 +212,13 @@
     counter = 0;
     $('lbl-counter').textContent = 'counter=0';
   });
+  // A right click puts Reset where Increment was, so a test can move a button
+  // after its snapshot and leave a decoy in the old place.
+  $('btn-reset').addEventListener('contextmenu', e => {
+    e.preventDefault();
+    e.target.style.order = '-1';
+    $('lbl-counter').textContent = 'counter=swapped';
+  });
 
   $('editor-save').addEventListener('click', () => {
     const value = $('editor-document').value;
@@ -380,6 +387,7 @@
         const entry = { text: (element.textContent || '').trim() };
         if ('value' in element) entry.value = element.value;
         if ('checked' in element) entry.checked = element.checked;
+        if (element.tagName === 'SELECT') entry.focused = element === document.activeElement;
         if (element.dataset.cuaId === 'scroll-tall') {
           // Scroll-event mirrors can lag the actual DOM offset.
           entry.scrollTop = element.scrollTop;

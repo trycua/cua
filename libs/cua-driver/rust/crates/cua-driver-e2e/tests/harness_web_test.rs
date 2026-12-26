@@ -25,9 +25,10 @@ use cua_driver_testkit::sentinel::run_with_background_oracles;
 use cua_driver_testkit::{
     ax, harness_app, spawn_in_job, Driver, FixtureJournal, McpDriver, ToolResponse,
 };
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, ShowWindow, SW_MINIMIZE, SW_SHOWNOACTIVATE,
+    GetAncestor, GetForegroundWindow, GetWindowRect, IsIconic, SetWindowPos, ShowWindow,
+    WindowFromPoint, GA_ROOT, SWP_NOACTIVATE, SWP_NOZORDER, SW_MINIMIZE, SW_SHOWNOACTIVATE,
 };
 
 // ── workspace paths ──────────────────────────────────────────────────────────
@@ -545,6 +546,290 @@ fn harness_electron_click_element() {
             );
             assert!(!click.is_error(), "element click failed: {}", click.text());
             wait_for_journal_text(journal, "lbl-counter", "counter=1");
+        },
+        |(), passed| Observation::delivered_with_fixture_state(passed),
+    );
+}
+
+/// A button that moved after its snapshot is clicked where it is now, not where
+/// the snapshot saw it.
+#[test]
+#[ignore]
+fn harness_electron_click_follows_moved_button() {
+    let case = native_background_case(
+        "electron",
+        "click_moved_button",
+        Targeting::Ax,
+        DriverRoute::PostMessage,
+    );
+    let target = RefCell::new(None);
+    run_web_case_with_preparation(
+        case,
+        "electron",
+        electron_exe(),
+        "CuaTestHarness Electron",
+        |pid, wid, driver, journal| {
+            let decoy = find_button(driver, pid, wid, "Reset");
+            // The latest read owns the live tokens, so read Increment last.
+            let increment = find_button(driver, pid, wid, "Increment");
+            right_click_foreground(
+                driver,
+                serde_json::json!({ "pid": pid, "window_id": wid, "x": decoy.x, "y": decoy.y }),
+            );
+            wait_for_journal_text(journal, "lbl-counter", "counter=swapped");
+            // Let the accessibility tree take the new layout before the
+            // sentinel covers the window and throttles its renderer.
+            std::thread::sleep(Duration::from_millis(500));
+            target.replace(Some(increment));
+        },
+        |pid, wid, driver, journal| {
+            let target = target.take().expect("no Increment button was prepared");
+            let click = driver.call(
+                "click",
+                serde_json::json!({
+                    "pid": pid, "window_id": wid, "element_token": target.token,
+                    "delivery_mode": "background"
+                }),
+            );
+            assert!(!click.is_error(), "moved click failed: {}", click.text());
+            wait_for_journal_text(journal, "lbl-counter", "counter=1");
+            // The old place does hold the decoy: a click there resets.
+            click_px(driver, pid, wid, &target, "background");
+            wait_for_journal_text(journal, "lbl-counter", "counter=0");
+        },
+        |(), passed| Observation::delivered_with_fixture_state(passed),
+    );
+}
+
+fn right_click_foreground(driver: &mut McpDriver, mut target: serde_json::Value) {
+    target["button"] = serde_json::json!("right");
+    target["delivery_mode"] = serde_json::json!("foreground");
+    let click = driver.call("click", target);
+    assert!(!click.is_error(), "right click failed: {}", click.text());
+}
+
+fn select_token(driver: &mut McpDriver, pid: i64, wid: u64) -> String {
+    let state = page_snapshot(driver, pid, wid);
+    let index = ax::element_index_by_id(state.tree_text(), "cbo-color")
+        .expect("select missing from the Electron snapshot");
+    state.element_token(index).to_owned()
+}
+
+fn press_background(
+    driver: &mut McpDriver,
+    pid: i64,
+    wid: u64,
+    token: &str,
+    key: &str,
+) -> ToolResponse {
+    driver.call(
+        "press_key",
+        serde_json::json!({
+            "pid": pid, "window_id": wid, "element_token": token,
+            "key": key, "delivery_mode": "background"
+        }),
+    )
+}
+
+#[test]
+#[ignore]
+fn harness_electron_arrow_steps_focused_select() {
+    let case = native_background_case(
+        "electron",
+        "select_step",
+        Targeting::Ax,
+        DriverRoute::PostMessage,
+    );
+    let token = RefCell::new(String::new());
+    run_web_case_with_preparation(
+        case,
+        "electron",
+        electron_exe(),
+        "CuaTestHarness Electron",
+        |pid, wid, driver, journal| {
+            let select = select_token(driver, pid, wid);
+            // A right click focuses the select without opening its list.
+            right_click_foreground(
+                driver,
+                serde_json::json!({ "pid": pid, "window_id": wid, "element_token": select }),
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while journal.snapshot()["cbo-color"]["focused"] != true {
+                assert!(
+                    Instant::now() < deadline,
+                    "select did not take focus: {}",
+                    journal.snapshot()
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            token.replace(select);
+        },
+        |pid, wid, driver, journal| {
+            for (key, value) in [("down", "blue"), ("up", "green")] {
+                let pressed = press_background(driver, pid, wid, &token.borrow(), key);
+                assert!(!pressed.is_error(), "{key} failed: {}", pressed.raw);
+                let state = wait_for_journal_value(journal, "cbo-color", value);
+                assert_eq!(state["lbl-combo-value"]["text"], format!("color={value}"));
+            }
+        },
+        |(), passed| Observation::delivered_with_fixture_state(passed),
+    );
+}
+
+#[test]
+#[ignore]
+fn harness_electron_arrow_refuses_unfocused_select() {
+    let case = native_background_case(
+        "electron",
+        "select_step_unfocused",
+        Targeting::Ax,
+        DriverRoute::PostMessage,
+    )
+    .expecting_refusal(vec![RefusalCode::BackgroundUnavailable]);
+    let token = RefCell::new(String::new());
+    run_web_case_with_preparation(
+        case,
+        "electron",
+        electron_exe(),
+        "CuaTestHarness Electron",
+        |pid, wid, driver, _| {
+            token.replace(select_token(driver, pid, wid));
+        },
+        |pid, wid, driver, journal| {
+            let mut messages = Vec::new();
+            for key in ["down", "up", "down"] {
+                let pressed = press_background(driver, pid, wid, &token.borrow(), key);
+                assert!(pressed.is_error(), "{key} was sent: {}", pressed.raw);
+                assert_eq!(pressed.structured()["code"], "background_unavailable");
+                messages.push(pressed.text().to_owned());
+            }
+            // The covered page publishes about once a second.
+            std::thread::sleep(Duration::from_millis(2500));
+            let state = journal.snapshot();
+            assert_eq!(state["cbo-color"]["value"], "green");
+            assert_eq!(state["cbo-color"]["focused"], false);
+            // The page's focused number field would have taken a stray arrow.
+            assert_eq!(state["number-input"]["value"], "42");
+            messages.join("\n")
+        },
+        |message, mut passed| {
+            passed.extend([OracleKind::FixtureState, OracleKind::Protocol]);
+            passed.sort();
+            passed.dedup();
+            Observation::refused(
+                RefusalCode::BackgroundUnavailable,
+                passed,
+                message,
+                Evidence::default(),
+            )
+        },
+    );
+}
+
+fn window_rect(hwnd: HWND) -> RECT {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.expect("read window bounds");
+    rect
+}
+
+fn place_window(hwnd: HWND, rect: RECT) {
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    let flags = SWP_NOACTIVATE | SWP_NOZORDER;
+    unsafe { SetWindowPos(hwnd, None, rect.left, rect.top, width, height, flags) }
+        .expect("place the sentinel");
+}
+
+fn root_at(x: i32, y: i32) -> HWND {
+    unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) }
+}
+
+/// A pixel scroll reaches a visible page behind another foreground window. The
+/// foreground sentinel uncovers most of the page for the scroll, then covers it
+/// again, so the usual oracles judge the whole action: a target raised by the
+/// scroll would stay above the sentinel and fail the z-order check.
+#[test]
+#[ignore]
+fn harness_electron_scroll_px_background_visible() {
+    let case = native_background_case(
+        "electron",
+        "scroll_visible",
+        Targeting::Px,
+        DriverRoute::PostMessage,
+    );
+    let point = Cell::new((0.0, 0.0));
+    run_web_case_with_preparation(
+        case,
+        "electron",
+        electron_exe(),
+        "CuaTestHarness Electron",
+        |pid, wid, driver, _| {
+            let state = page_snapshot(driver, pid, wid);
+            let index = ax::element_index_by_id(state.tree_text(), "scroll-tall")
+                .expect("scroll container missing from the Electron snapshot");
+            let frame = state.structured()["elements"]
+                .as_array()
+                .and_then(|elements| elements.iter().find(|e| e["element_index"] == index))
+                .map(|e| e["screenshot_frame"].clone())
+                .expect("scroll container has no row");
+            let center = |start: &str, size: &str| {
+                frame[start].as_f64().expect("frame origin")
+                    + frame[size].as_f64().expect("frame size") / 2.0
+            };
+            point.set((center("x", "w"), center("y", "h")));
+        },
+        |pid, wid, driver, journal| {
+            assert_eq!(journal.snapshot()["scroll-tall"]["scrollTop"], 0);
+            let page = HWND(wid as *mut _);
+            let sentinel = unsafe { GetForegroundWindow() };
+            assert_ne!(sentinel, page);
+            let covering = window_rect(sentinel);
+            let target = window_rect(page);
+            // Keep covering only the page's top right corner.
+            place_window(
+                sentinel,
+                RECT {
+                    left: target.right - 200,
+                    top: target.top,
+                    right: target.right + 60,
+                    bottom: target.top + 200,
+                },
+            );
+            // Chromium resumes a page shortly after it becomes visible.
+            std::thread::sleep(Duration::from_secs(1));
+            let middle = (
+                target.left.midpoint(target.right),
+                target.top.midpoint(target.bottom),
+            );
+            let corner = (target.right - 20, target.top + 100);
+            assert_eq!(root_at(middle.0, middle.1), page, "page is still covered");
+            assert_eq!(root_at(corner.0, corner.1), sentinel);
+
+            let (x, y) = point.get();
+            let scrolled = driver.call(
+                "scroll",
+                serde_json::json!({
+                    "pid": pid, "window_id": wid, "x": x, "y": y,
+                    "direction": "down", "by": "page", "amount": 2,
+                    "delivery_mode": "background"
+                }),
+            );
+            assert!(!scrolled.is_error(), "scroll failed: {}", scrolled.raw);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while journal.snapshot()["scroll-tall"]["scrollTop"]
+                .as_f64()
+                .unwrap_or(0.0)
+                <= 0.0
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "the page did not scroll: {}; response={}",
+                    journal.snapshot()["scroll-tall"],
+                    scrolled.raw
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(root_at(corner.0, corner.1), sentinel, "the page was raised");
+            place_window(sentinel, covering);
         },
         |(), passed| Observation::delivered_with_fixture_state(passed),
     );

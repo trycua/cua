@@ -70,6 +70,8 @@ pub struct Dispatch {
     pub(crate) mode: DesktopMode,
     cursor_requested: bool,
     owner: Option<Arc<Owner>>,
+    /// Who human preemption counts every call in this scope as.
+    preemption_caller: Option<Arc<str>>,
     call: Option<DesktopLease>,
     target: Window,
     pub(crate) step: Option<crate::pacing::StepPacing>,
@@ -93,6 +95,17 @@ impl Dispatch {
     /// registry can also take an idle lane without queuing behind a worker.
     pub fn try_lease(&self) -> Option<DesktopLease> {
         self.call.clone().or_else(DesktopLease::try_claim)
+    }
+
+    /// Count every call in this scope as one caller for human preemption,
+    /// whichever sessions it names: what one is told, all are told.
+    pub fn with_preemption_caller(mut self, caller: Arc<str>) -> Self {
+        self.preemption_caller = Some(caller);
+        self
+    }
+
+    pub(crate) fn preemption_caller(&self) -> Option<&str> {
+        self.preemption_caller.as_deref()
     }
 
     pub(crate) fn for_tool(mut self, name: &str, args: &serde_json::Value) -> Self {

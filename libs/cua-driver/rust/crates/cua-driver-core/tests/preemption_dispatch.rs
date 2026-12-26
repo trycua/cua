@@ -455,3 +455,31 @@ async fn a_double_escape_stops_a_click_burst_its_target_already_took_focus_from(
     assert_eq!(*presses.lock().unwrap(), [true, false]);
     preemption::disarm();
 }
+
+#[tokio::test]
+async fn an_action_that_waited_for_its_lane_yields_to_the_person() {
+    let _turn = TURN.lock().await;
+    let controller = arm_with_quiet_period(30_000);
+    let h = harness();
+    let (person, queued) = (controller.clone(), h.clone());
+    let waiting = Arc::new(Mutex::new(None));
+    let slot = waiting.clone();
+    set(&h.during_click, async move {
+        *slot.lock().unwrap() = Some(tokio::spawn(async move {
+            call(&queued, "click", window("queued")).await
+        }));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        person.record_physical_event(human(PhysicalEventKind::KeyOther));
+    });
+    let first = call(&h, "click", window("first")).await;
+    assert_ne!(first.is_error, Some(true), "{first:?}");
+    let waiting = waiting.lock().unwrap().take().unwrap();
+    let refused = waiting.await.unwrap();
+    assert_eq!(code(&refused).as_deref(), Some("human_preempted"));
+    assert_eq!(
+        h.clicks.load(Ordering::SeqCst),
+        1,
+        "only the first was sent"
+    );
+    preemption::disarm();
+}

@@ -90,6 +90,7 @@ pub mod desktop_capture_scale;
 pub mod desktop_pointer;
 pub mod desktop_state;
 pub mod dispatch_identity;
+pub mod driver_surface;
 pub mod element_frame;
 pub mod element_query;
 pub mod element_token;

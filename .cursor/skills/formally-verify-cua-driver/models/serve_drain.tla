@@ -43,8 +43,8 @@ Drain == /\ pc = "draining" /\ pc' = "released"
             ELSE UNCHANGED <<conn, proxy>>
          /\ lock' = IF Platform = "windows" THEN "free" ELSE lock
          /\ UNCHANGED <<successor, overlap, leakedProxy>>
-\* sdk.shutdown: Closed, then the lifecycle write guard waits for admitted
-\* calls (cua-driver-sdk/src/runtime.rs:284-287).
+\* sdk.shutdown: Closed, then the in-flight write guard waits for admitted
+\* calls (DriverSurface::shutdown in cua-driver-core/src/driver_surface.rs).
 SdkDown == /\ pc = "released" /\ conn # "calling" /\ pc' = "sdkdown"
            /\ leakedProxy' = (proxy = "active")
            /\ UNCHANGED <<conn, proxy, lock, successor, overlap>>

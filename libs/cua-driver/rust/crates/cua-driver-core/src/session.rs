@@ -1812,17 +1812,13 @@ pub fn revive_session(session_id: &str) -> bool {
     table.episodes.remove(session_id).is_some()
 }
 
-/// End every session whose last activity is older than `ttl`, returning the ids
-/// ended. This is the idle-TTL sweep the daemon runs periodically: a
-/// caller-declared session is no longer tied to a connection's lifetime, so a
-/// run that finishes (or crashes) without calling `end_session` is reclaimed
-/// here instead of leaking its cursor / recording. Sessions touched within the
-/// TTL are left untouched.
-pub fn evict_idle(ttl: Duration) -> Vec<String> {
-    evict_idle_with_prefix(ttl, "")
-}
-
-/// Runtime-scoped form of [`evict_idle`]. The namespace prefix is minted by
+/// End every session in `prefix`'s namespace (`""` is the whole process) whose
+/// last activity is older than `ttl`, returning the ids ended. This is the
+/// idle-TTL sweep a [`DriverSurface`](crate::driver_surface::DriverSurface)
+/// runs periodically: a caller-declared session is no longer tied to a
+/// connection's lifetime, so a run that finishes (or crashes) without calling
+/// `end_session` is reclaimed here instead of leaking its cursor / recording.
+/// Sessions touched within the TTL are left untouched. The prefix is minted by
 /// the trusted runtime and never accepted from a tool argument.
 pub fn evict_idle_with_prefix(ttl: Duration, prefix: &str) -> Vec<String> {
     // The sweep also forgets released tombstones, so the last transports to

@@ -8,6 +8,7 @@ use std::time::Instant;
 use tracing::warn;
 
 use crate::authorization::authorize_tool_call;
+use crate::driver_surface::DriverSurface;
 use crate::mcp_result::{conforming_tool_result, tool_error_result};
 use crate::protocol::{initialize_result, InitializeMetadata, Request, Response, ResponseBody};
 use crate::tool::ToolRegistry;
@@ -61,6 +62,36 @@ impl ToolProvider for ToolRegistry {
     ) -> Result<serde_json::Value, String> {
         serde_json::to_value(self.invoke_from_trusted_adapter(name, arguments).await)
             .map_err(|error| format!("Serialize error: {error}"))
+    }
+}
+
+/// A shut-down surface offers no tools and answers no call.
+#[async_trait::async_trait]
+impl ToolProvider for DriverSurface {
+    async fn tools_list(&self) -> serde_json::Value {
+        if !self.is_running() {
+            return serde_json::json!({"tools": []});
+        }
+        self.registry().tools_list_live().await
+    }
+
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        std::borrow::Cow::Owned(self.registry().tools_list())
+    }
+
+    fn is_known_tool(&self, name: &str) -> bool {
+        DriverSurface::is_known_tool(self, name)
+    }
+
+    async fn invoke_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let result = DriverSurface::invoke_from_trusted_adapter(self, name, arguments)
+            .await
+            .ok_or("the Cua Driver runtime has been shut down")?;
+        serde_json::to_value(result).map_err(|error| format!("Serialize error: {error}"))
     }
 }
 

@@ -303,14 +303,37 @@ impl Plan {
         let mut lines = vec![String::new()];
         let mut failed_step = None;
         let mut window = self.window;
+
+        // The rest of a plan was made for the desktop as it was when the batch
+        // began. Once the person touches it, no later step runs.
+        let preemption = crate::preemption::armed();
+        let dispatch = Dispatch::current();
+        let batch_start_revision = preemption
+            .as_ref()
+            .map_or(0, |preemption| preemption.interruption_revision());
+
         for (index, step) in self.steps.into_iter().enumerate() {
             if index > 0 && !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
             let label = format!("{}. {}", index + 1, step.tool);
             window = step.window.filter(|w| w.window_id.is_some()).or(window);
-            let (mut report, message) = if started.elapsed() >= Duration::from_millis(MAX_BATCH_MS)
-            {
+            let preempted = preemption.as_ref().and_then(|preemption| {
+                let step =
+                    preemption.check_batch_step(dispatch.preemption_caller(), batch_start_revision);
+                dispatch.check_request(preemption).and(step).err()
+            });
+            let (mut report, message) = if let Some(nack) = preempted {
+                let message = nack.message();
+                // The nack's own structured payload carries the code, the
+                // effect, and whether a retry is allowed. Add the phase and
+                // the message the other failure paths use.
+                let mut report = nack.structured();
+                report["ok"] = json!(false);
+                report["phase"] = json!("preempted");
+                report["message"] = json!(message);
+                (report, message)
+            } else if started.elapsed() >= Duration::from_millis(MAX_BATCH_MS) {
                 let message = format!(
                     "the batch used its {} s budget before this step",
                     MAX_BATCH_MS / 1000

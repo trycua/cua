@@ -13,10 +13,13 @@
 //! quit handler and is showing a "save before quitting?" dialog the
 //! agent can't interact with.
 
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::{desktop_state::check_abort, protocol::ToolResult};
 
 pub(super) async fn kill(pid: u32) -> ToolResult {
     let pid_i = pid as i32;
+    if let Err(stopped) = check_abort() {
+        return ToolResult::error(format!("kill_app: {stopped}"));
+    }
     // libc::kill is fast and synchronous; no need to spawn_blocking.
     // Returns 0 on success, -1 on error (errno).
     // SAFETY: SIGKILL (9) is the standard force-kill signal; libc::kill

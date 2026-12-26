@@ -20,7 +20,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use cua_driver_core::pacing::poll_until;
+use cua_driver_core::{desktop_state::outside_stop, pacing::poll_until};
 
 use crate::ax::bindings::{
     ancestry, ax_get_window_id, copy_action_names, copy_bool_attr, copy_children,
@@ -110,7 +110,7 @@ unsafe fn restore_default_ui(keep: Option<&Ax>) {
         return;
     }
     if let Some(previous) = slot.take() {
-        perform_action(*previous, SHOW_DEFAULT);
+        outside_stop(|| perform_action(*previous, SHOW_DEFAULT));
     }
 }
 

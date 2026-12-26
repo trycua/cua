@@ -10,6 +10,7 @@ mod session;
 mod tools;
 mod view;
 
+pub(crate) use cdp::{acts_on_page, shows_page};
 pub use cdp::{node_inspector_ws_url, CdpConnection};
 pub use platform::*;
 pub use session::{

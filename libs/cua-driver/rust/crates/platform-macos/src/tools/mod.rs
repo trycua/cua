@@ -10,7 +10,7 @@ mod bring_to_front;
 mod calc_cell;
 mod capture_binding;
 mod check_permissions;
-mod click;
+pub(crate) mod click;
 mod clipboard;
 mod cursor_tools;
 pub(crate) mod desktop_pointer_guard;
@@ -595,6 +595,7 @@ fn decide_background_window(
         decide_background_input_under_lock, BackgroundInputDecision, ElementAncestry,
         ExactWindowTarget,
     };
+    crate::input::order::FAST_CLICK.settle();
     let target = ExactWindowTarget { pid, window_id };
     let mut source = LiveFactSource::for_action(pid, window_id, element_ptr, action, locked_input)
         .with_initial_window(initial_window);
@@ -799,9 +800,13 @@ pub(crate) fn key_scope(
             if let Some(lease) = activation {
                 scope.hold_activation(lease);
             }
+            crate::input::order::await_field(pid, window_id);
             Ok(Some(scope))
         }
-        _ => Ok(None),
+        _ => {
+            crate::input::order::await_field(pid, window_id);
+            Ok(None)
+        }
     }
 }
 
@@ -814,9 +819,13 @@ pub(crate) async fn acquire_key_scope(
     foreground: bool,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
     let Some(wid) = window_id.filter(|_| !foreground) else {
+        let _ =
+            tokio::task::spawn_blocking(move || crate::input::order::await_field(pid, window_id))
+                .await;
         return Ok(None);
     };
-    match tokio::task::spawn_blocking(move || key_scope_or_refusal(pid, wid)).await {
+    match cua_driver_core::desktop_state::spawn_blocking(move || key_scope_or_refusal(pid, wid)).await
+    {
         Ok(scope) => scope,
         Err(error) => Err(cua_driver_core::protocol::ToolResult::error(format!(
             "Could not prepare the key window for pid {pid}: {error}"
@@ -1948,6 +1957,9 @@ pub(crate) fn register_all_with_overlay_reason(
     // hold a tool for the system's longer default.
     crate::ax::responsiveness::install_default_messaging_timeout();
     crate::session::install_screen_lock_observer();
+    // Off unless the operator asked for it and Input Monitoring is already
+    // granted; never prompts. Unarmed, dispatch is exactly as before.
+    let _ = crate::input::preemption::arm_if_requested();
     cua_driver_core::desktop_state::desktop().install(crate::events::watch);
     let state = Arc::new(ToolState::new_with_runtime_services(
         registry.capture_service(),

@@ -35,6 +35,7 @@
 
 use crate::focus::focus_state;
 use crate::focus::held_app::{ActivationLease, AppActivation, NotActivated};
+use cua_driver_core::desktop_state::check_abort;
 use std::time::Duration;
 
 /// `NSEventTypeAppKitDefined`.
@@ -76,7 +77,21 @@ pub fn hold_active(pid: i32, window_id: u32) -> Result<ActivationLease, String> 
                  (AXFrontmost stayed false), so no input was sent: its toolkit would have raised \
                  the app instead"
             ),
+            NotActivated::Stopped => {
+                "the person stopped the agent, so no input was sent".to_owned()
+            }
         })
+}
+
+/// Mark an event made from an `NSEvent`, which has no source of ours, as the
+/// driver's.
+#[cfg(target_os = "macos")]
+unsafe fn tag(event: *mut std::ffi::c_void) {
+    CGEventSetIntegerValueField(
+        event,
+        core_graphics::event::EventField::EVENT_SOURCE_USER_DATA,
+        crate::input::source::AGENT_EVENT_SOURCE_USER_DATA,
+    );
 }
 
 /// Post the AppKit activation or deactivation event to `pid` only.
@@ -102,6 +117,7 @@ fn post_appkit_event(pid: i32, window_id: u32, subtype: i16) {
             }
             let cg: *mut std::ffi::c_void = msg_send![event, CGEvent];
             if !cg.is_null() {
+                tag(cg);
                 CGEventPostToPid(pid, cg);
                 crate::apps::invalidate_frontmost_pid_cache();
             }
@@ -205,9 +221,29 @@ pub fn click(
     window_height: f64,
     count: usize,
 ) -> anyhow::Result<()> {
-    for event in click_plan(local, window_height, count) {
-        post_ns_mouse_event(pid, window_id, screen, event)?;
-        std::thread::sleep(EVENT_GAP);
+    play(
+        click_plan(local, window_height, count),
+        check_abort,
+        |event| {
+            post_ns_mouse_event(pid, window_id, screen, event)?;
+            std::thread::sleep(EVENT_GAP);
+            Ok(())
+        },
+    )
+}
+
+/// Post a click's events, asking `admit` before each one but a release: a
+/// button that went down comes up, whatever happened since.
+fn play(
+    plan: Vec<PlannedMouseEvent>,
+    admit: impl Fn() -> anyhow::Result<()>,
+    mut post: impl FnMut(PlannedMouseEvent) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    for event in plan {
+        if event.kind != MouseKind::LeftUp {
+            admit()?;
+        }
+        post(event)?;
     }
     Ok(())
 }
@@ -247,6 +283,7 @@ fn post_ns_mouse_event(
             crate::input::skylight::set_window_location(cg, event.local.0, event.local.1);
             CGEventSetIntegerValueField(cg, WINDOW_UNDER_POINTER, window_id as i64);
             CGEventSetIntegerValueField(cg, WINDOW_UNDER_POINTER_THAT_CAN_HANDLE, window_id as i64);
+            tag(cg);
             CGEventPostToPid(pid, cg);
             crate::apps::invalidate_frontmost_pid_cache();
             true
@@ -316,5 +353,25 @@ mod tests {
             ((12.0, 30.0), (12.0, 170.0))
         );
         assert_eq!((last.click_count, last.pressure), (0, 0.0));
+    }
+
+    #[test]
+    fn a_stopped_click_still_lets_go_of_the_button() {
+        let posted = std::cell::RefCell::new(Vec::new());
+        let result = play(
+            click_plan((1.0, 1.0), 10.0, 2),
+            || {
+                let down = posted.borrow().last() == Some(&MouseKind::LeftDown);
+                anyhow::ensure!(!down && posted.borrow().len() < 3, "stopped");
+                Ok(())
+            },
+            |event| {
+                posted.borrow_mut().push(event.kind);
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        use MouseKind::{LeftDown, LeftUp, Moved};
+        assert_eq!(*posted.borrow(), [Moved, LeftDown, LeftUp]);
     }
 }

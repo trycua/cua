@@ -23,6 +23,7 @@ use core_foundation::{
     number::CFNumber,
     string::{CFString as CFStr, CFStringGetCharacters, CFStringRef},
 };
+use cua_driver_core::desktop_state::check_abort;
 use std::os::raw::{c_int, c_void};
 
 // ── AXUIElement opaque type ──────────────────────────────────────────────────
@@ -887,18 +888,33 @@ pub unsafe fn element_destroyed(element: AXUIElementRef) -> bool {
     matches!(read_attr(element, "AXRole"), Err(kAXErrorInvalidUIElement))
 }
 
-/// Perform an AX action using a string attribute name.
+/// What an action or a write returns once the person stopped the agent. Callers
+/// already take it to mean that nothing reached the app.
+const STOPPED: AXError = kAXErrorAPIDisabled;
+
+/// Perform an AX action using a string attribute name, unless the person
+/// stopped the agent.
 ///
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
 pub unsafe fn perform_action(element: AXUIElementRef, action_name: &str) -> AXError {
+    if check_abort().is_err() {
+        return STOPPED;
+    }
     let action = CFStr::new(action_name);
     AXUIElementPerformAction(element, action.as_concrete_TypeRef())
 }
 
-/// Set an attribute to any CF value.
+/// Set an attribute to any CF value, unless the person stopped the agent.
 unsafe fn set_attr(element: AXUIElementRef, attr_name: &str, value: CFTypeRef) -> AXError {
+    if check_abort().is_err() {
+        return STOPPED;
+    }
+    write_attr(element, attr_name, value)
+}
+
+unsafe fn write_attr(element: AXUIElementRef, attr_name: &str, value: CFTypeRef) -> AXError {
     let attr = CFStr::new(attr_name);
     AXUIElementSetAttributeValue(element, attr.as_concrete_TypeRef(), value)
 }
@@ -1022,6 +1038,12 @@ pub(crate) unsafe fn set_bool_attr(
     set_attr(element, attr_name, CFBoolean::from(value).as_CFTypeRef())
 }
 
+/// Ask an app for its accessibility tree. This is part of reading a window,
+/// which a caller must be able to do again after a stop.
+unsafe fn opt_in(app: AXUIElementRef, attr_name: &str) -> AXError {
+    write_attr(app, attr_name, CFBoolean::true_value().as_CFTypeRef())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessibilityOptIn {
     ManualAccessibility,
@@ -1056,7 +1078,7 @@ pub unsafe fn enable_chromium_accessibility(
     is_chromium_family: impl FnOnce() -> bool,
 ) -> AccessibilityOptIn {
     choose_accessibility_opt_in(
-        |attr| set_bool_attr_true(app_element, attr),
+        |attr| opt_in(app_element, attr),
         is_chromium_family,
         |attr| copy_bool_attr(app_element, attr) == Some(true),
     )
@@ -1092,7 +1114,7 @@ pub(crate) unsafe fn enable_chromium_accessibility_within(
             };
             let _reset = deadline.map(|_| RawTimeoutReset::new(app_element));
             let started = std::time::Instant::now();
-            let err = set_bool_attr_true(app_element, attr);
+            let err = opt_in(app_element, attr);
             if err != kAXErrorSuccess {
                 if let Some(ipc_stop) = classify_ipc_error(
                     err,

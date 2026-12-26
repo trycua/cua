@@ -541,6 +541,12 @@ impl PreemptionController {
         }
     }
 
+    /// `caller` ended. One that starts later under the same name was told
+    /// nothing and saw nothing.
+    fn forget(&self, caller: &str) {
+        self.lock().sessions.remove(caller);
+    }
+
     pub fn snapshot_at(&self, now_ms: u64) -> PreemptionSnapshot {
         let state = self.lock();
         PreemptionSnapshot {
@@ -582,6 +588,13 @@ pub fn armed() -> Option<Arc<PreemptionController>> {
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
+}
+
+/// Drop what `caller` was told and has seen, because it ended.
+pub fn forget_caller(caller: &str) {
+    if let Some(controller) = armed() {
+        controller.forget(caller);
+    }
 }
 
 /// The latest double Escape, for work that starts now to be checked against;

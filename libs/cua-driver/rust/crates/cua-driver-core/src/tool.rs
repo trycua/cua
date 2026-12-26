@@ -1458,6 +1458,7 @@ impl ToolRegistry {
                 crate::agent_cursor::forget_input_origin(session_id);
                 crate::desktop_capture_scale::forget_session(session_id);
                 crate::coordinate_space::forget_session(session_id);
+                crate::preemption::forget_caller(session_id);
                 // An idle sweep only pauses a session: the same label can be
                 // started again and still owns what it launched. A later
                 // terminal end reruns this hook and drops it.
@@ -2153,33 +2154,6 @@ impl ToolRegistry {
 
         let mut public_args = args.clone();
 
-        // The person at the machine comes first. Armed only where an adapter
-        // can tell their input from the driver's own; otherwise this is `None`
-        // and dispatch is unchanged. Checked here so a refusal prompts for no
-        // consent and holds no lane, and again just before the tool runs.
-        let preemption = crate::preemption::armed();
-        let preemption_session = public_args
-            .get("session")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let yield_to_person = |args: &Value| {
-            let preemption = preemption
-                .as_ref()
-                .filter(|_| is_physical_desktop_action(name))?;
-            let action = preemption.check_action(args, preemption_session.as_deref());
-            let request = crate::desktop_state::Dispatch::current().check_request(preemption);
-            Some(request.and(action).err()?.to_tool_result())
-        };
-        if let Some(refusal) = yield_to_person(&public_args) {
-            return refusal;
-        }
-        // Read before the observation runs: input that arrives while it is
-        // being taken must not count as seen.
-        let observed_interruption = preemption
-            .as_ref()
-            .filter(|_| crate::preemption::is_observation_tool(name))
-            .map(|preemption| preemption.interruption_revision());
-
         // Public session labels remain part of the stable transport contract,
         // but mutable core/platform state must not be keyed by that
         // caller-chosen label alone. Translate it only after authorization so
@@ -2205,6 +2179,28 @@ impl ToolRegistry {
                     return result;
                 }
             }
+        }
+
+        // The person at the machine comes first. Armed only where an adapter
+        // can tell their input from the driver's own; otherwise this is `None`
+        // and dispatch is unchanged. Checked here so a refusal prompts for no
+        // consent and holds no lane, and again just before the tool runs.
+        let preemption = crate::preemption::armed();
+        let mut dispatch = crate::desktop_state::Dispatch::current().for_tool(name, &args);
+        if preemption.is_some() && dispatch.preemption_caller().is_none() {
+            // A nested call counts as the caller of the request it belongs to.
+            dispatch = dispatch.with_preemption_caller(identity.preemption_caller().into());
+        }
+        let yield_to_person = |args: &Value| {
+            let preemption = preemption
+                .as_ref()
+                .filter(|_| is_physical_desktop_action(name))?;
+            let action = preemption.check_action(args, dispatch.preemption_caller());
+            let request = dispatch.check_request(preemption);
+            Some(request.and(action).err()?.to_tool_result())
+        };
+        if let Some(refusal) = yield_to_person(&public_args) {
+            return refusal;
         }
 
         let active_adapters =
@@ -2478,7 +2474,6 @@ impl ToolRegistry {
             None
         };
         let start_ms = now_ms();
-        let dispatch = crate::desktop_state::Dispatch::current().for_tool(name, &args);
         let cursor_event = if dispatch.cursor_enabled() {
             crate::cursor_events::begin_tool(name, &args)
         } else {
@@ -2602,6 +2597,17 @@ impl ToolRegistry {
         // Asking for consent, waiting for a lane and capturing the turn all
         // take time in which the person may have used the machine.
         let lane_refusal = lane_refusal.or_else(|| yield_to_person(&public_args));
+        // Input that arrives while a read runs must not count as seen.
+        let observation = preemption
+            .as_ref()
+            .filter(|_| crate::preemption::is_observation_tool(name))
+            .map(|preemption| {
+                (
+                    preemption,
+                    dispatch.clone(),
+                    preemption.interruption_revision(),
+                )
+            });
         let click = pending_turn
             .as_ref()
             .and_then(crate::recording::PendingTurn::dispatch_click);
@@ -2630,9 +2636,9 @@ impl ToolRegistry {
             (Some(call), None) => call.scope(invoke).await,
             (None, None) => invoke.await,
         };
-        if let (Some(preemption), Some(revision)) = (preemption.as_ref(), observed_interruption) {
+        if let Some((preemption, dispatch, revision)) = observation {
             if result.is_error != Some(true) {
-                preemption.record_observation(preemption_session.as_deref(), revision);
+                preemption.record_observation(dispatch.preemption_caller(), revision);
             }
         }
         if result.is_error != Some(true) && !crate::authorization::desktop_metadata(name, &args) {

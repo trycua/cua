@@ -209,9 +209,6 @@ struct Plan {
     observe: Option<Map<String, Value>>,
     /// Retry a step refused for background delivery once in the foreground.
     foreground_fallback: bool,
-    /// The public session label every step runs in. Used to tell whether the
-    /// person's interruption happened in this batch's own session.
-    session: Option<String>,
 }
 
 impl Plan {
@@ -296,7 +293,6 @@ impl Plan {
             window,
             observe,
             foreground_fallback,
-            session: session.map(str::to_owned),
         })
     }
 
@@ -324,7 +320,7 @@ impl Plan {
             window = step.window.filter(|w| w.window_id.is_some()).or(window);
             let preempted = preemption.as_ref().and_then(|preemption| {
                 let step =
-                    preemption.check_batch_step(self.session.as_deref(), batch_start_revision);
+                    preemption.check_batch_step(dispatch.preemption_caller(), batch_start_revision);
                 dispatch.check_request(preemption).and(step).err()
             });
             let (mut report, message) = if let Some(nack) = preempted {

@@ -746,7 +746,6 @@ pub(super) fn post_keyboard_event(pid: i32, event: &CGEvent) {
     if !crate::input::skylight::post_to_pid(pid, event.as_ptr().cast()) {
         event.post_to_pid(pid);
     }
-    crate::apps::invalidate_frontmost_pid_cache();
 }
 
 /// Test seam for [`post_keyboard_event`]: while a [`pid_sink::Capture`] is
@@ -1046,6 +1045,21 @@ impl KeyLayout {
     }
 }
 
+/// The single non-whitespace, non-control character `key` names after
+/// canonicalization, or `None` for named, empty, whitespace, and control keys.
+///
+/// Only `Some(_)` keys consult the active keyboard layout; every other key
+/// resolves straight to its fixed US virtual key code without querying
+/// `NSRunningApplication` or Text Input Sources.
+fn layout_character(key: &str) -> Option<char> {
+    let name = canonical_key_name(key);
+    let mut chars = name.chars();
+    let (Some(character), None) = (chars.next(), chars.next()) else {
+        return None;
+    };
+    (!character.is_whitespace() && !character.is_control()).then_some(character)
+}
+
 /// The virtual key a chord presses for `key` with `modifiers` held.
 ///
 /// A single printable character is pressed by the key that types it with
@@ -1064,14 +1078,9 @@ fn chord_key_code(
     layout: Option<&KeyLayout>,
 ) -> anyhow::Result<u16> {
     let us = key_name_to_code(key);
-    let name = canonical_key_name(key);
-    let mut chars = name.chars();
-    let (Some(character), None, Some(layout)) = (chars.next(), chars.next(), layout) else {
+    let (Some(character), Some(layout)) = (layout_character(key), layout) else {
         return us;
     };
-    if character.is_whitespace() || character.is_control() {
-        return us;
-    }
     let held = |code: u16| {
         modifiers.iter().any(|modifier| {
             modifier_key_code_and_flag(modifier).is_some_and(|(key, _)| key == code)
@@ -1116,8 +1125,27 @@ fn target_key_code(
     key: &str,
     modifiers: &[&str],
 ) -> anyhow::Result<u16> {
-    let screen_sharing = pid.into().is_some_and(is_screen_sharing_pid);
-    chord_key_code(key, modifiers, target_layout(screen_sharing).as_deref())
+    target_key_code_with(
+        pid.into(),
+        key,
+        modifiers,
+        is_screen_sharing_pid,
+        target_layout,
+    )
+}
+
+fn target_key_code_with(
+    pid: Option<i32>,
+    key: &str,
+    modifiers: &[&str],
+    is_screen_sharing: impl FnOnce(i32) -> bool,
+    resolve_layout: impl FnOnce(bool) -> Option<Arc<KeyLayout>>,
+) -> anyhow::Result<u16> {
+    if layout_character(key).is_none() {
+        return key_name_to_code(key);
+    }
+    let screen_sharing = pid.is_some_and(is_screen_sharing);
+    chord_key_code(key, modifiers, resolve_layout(screen_sharing).as_deref())
 }
 
 /// The virtual key `key` with `modifiers` presses on the current keyboard
@@ -1798,6 +1826,128 @@ mod tests {
             chord_key_code("a", &["cmd"], target_layout(true).as_deref()).unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn named_and_non_printable_keys_skip_screen_sharing_and_layout_lookups() {
+        for (key, expected) in [
+            ("space", 49),
+            ("Space", 49),
+            ("return", 36),
+            ("enter", 36),
+            ("tab", 48),
+            ("escape", 53),
+            ("esc", 53),
+            ("up", 126),
+            ("ArrowUp", 126),
+            ("down", 125),
+            ("left", 123),
+            ("right", 124),
+            ("backspace", 51),
+            ("delete", 51),
+            ("page_down", 121),
+            ("f1", 122),
+            ("f5", 96),
+            ("f12", 111),
+        ] {
+            let actual = target_key_code_with(
+                Some(42),
+                key,
+                &[],
+                |_| panic!("is_screen_sharing_pid must not run for {key:?}"),
+                |_| panic!("target_layout must not run for {key:?}"),
+            );
+            assert_eq!(actual.unwrap(), expected, "{key:?}");
+        }
+
+        for key in [
+            "", " ", "\t", "\n", "\r", "\u{00a0}", "\x01", "\x1b", "\x7f", "asterisk",
+        ] {
+            let actual = target_key_code_with(
+                Some(42),
+                key,
+                &[],
+                |_| panic!("is_screen_sharing_pid must not run for {key:?}"),
+                |_| panic!("target_layout must not run for {key:?}"),
+            );
+            assert!(actual.is_err(), "{key:?} should return Unknown key name");
+        }
+    }
+
+    #[test]
+    fn printable_single_characters_still_resolve_layout() {
+        let french = Arc::new(layout(FRENCH));
+        for (key, modifiers, expected) in [
+            ("a", &["cmd"][..], 12),
+            ("A", &["cmd"][..], 12),
+            (" a ", &["cmd"][..], 12),
+            ("=", &["cmd"][..], 44),
+            ("-", &["cmd"][..], 24),
+            ("0", &[][..], 29),
+        ] {
+            let ss_calls = std::cell::Cell::new(0usize);
+            let layout_arg = std::cell::Cell::new(None);
+            let actual = target_key_code_with(
+                Some(42),
+                key,
+                modifiers,
+                |pid| {
+                    assert_eq!(pid, 42);
+                    ss_calls.set(ss_calls.get() + 1);
+                    false
+                },
+                |screen_sharing| {
+                    layout_arg.set(Some(screen_sharing));
+                    (!screen_sharing).then(|| Arc::clone(&french))
+                },
+            )
+            .unwrap();
+            assert_eq!(actual, expected, "{key:?}");
+            assert_eq!(ss_calls.get(), 1, "{key:?}");
+            assert_eq!(layout_arg.get(), Some(false), "{key:?}");
+        }
+
+        let german = Arc::new(layout(GERMAN));
+        assert_eq!(
+            target_key_code_with(Some(42), "ß", &[], |_| false, |_| Some(german)).unwrap(),
+            27
+        );
+
+        let hungarian = Arc::new(layout(HUNGARIAN));
+        assert_eq!(
+            target_key_code_with(Some(42), "0", &["cmd"], |_| false, |_| Some(hungarian)).unwrap(),
+            10
+        );
+
+        // Screen Sharing keeps the US position for printable chords.
+        let layout_arg = std::cell::Cell::new(None);
+        let us = target_key_code_with(
+            Some(99),
+            "a",
+            &["cmd"],
+            |pid| pid == 99,
+            |screen_sharing| {
+                layout_arg.set(Some(screen_sharing));
+                (!screen_sharing).then(|| Arc::clone(&french))
+            },
+        )
+        .unwrap();
+        assert_eq!(us, 0);
+        assert_eq!(layout_arg.get(), Some(true));
+
+        // Without a pid, screen-sharing is skipped while layout still resolves.
+        let local = target_key_code_with(
+            None,
+            "a",
+            &["cmd"],
+            |_| panic!("is_screen_sharing_pid must not run without a pid"),
+            |screen_sharing| {
+                assert!(!screen_sharing);
+                Some(Arc::clone(&french))
+            },
+        )
+        .unwrap();
+        assert_eq!(local, 12);
     }
 
     /// Reads the host's real layout through Carbon: per-user state, so not in

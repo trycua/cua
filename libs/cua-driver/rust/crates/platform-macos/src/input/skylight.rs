@@ -219,6 +219,13 @@ impl WindowKeyScope {
     }
 }
 
+/// Whether [`restore_target`] can possibly name a window other than `target`.
+/// When `false`, [`WindowKeyScope::drop`] returns before querying
+/// `app_window_order` (`CGWindowListCopyWindowInfo`).
+fn has_restore_candidate(target: u32, previous: Option<u32>, order_before: &[u32]) -> bool {
+    previous.is_some_and(|w| w != target) || order_before.iter().any(|&w| w != target)
+}
+
 /// The window key goes back to. Normally the previous key window. LibreOffice
 /// hides a document's modeless dialog (Find & Replace) while another of its
 /// documents is key, and re-shows it, raising its document, when that
@@ -263,10 +270,14 @@ impl WindowKeyScope {
     }
 }
 
-impl Drop for WindowKeyScope {
-    fn drop(&mut self) {
+impl WindowKeyScope {
+    fn restore_on_drop_with(
+        &self,
+        read_order: impl FnOnce() -> Vec<u32>,
+        restore: impl FnOnce(KeyPrime, u32),
+    ) {
         if self.primed == KeyPrime::AlreadyKey
-            || (self.previous.is_none() && self.order_before.is_empty())
+            || !has_restore_candidate(self.target, self.previous, &self.order_before)
         {
             return;
         }
@@ -274,19 +285,28 @@ impl Drop for WindowKeyScope {
             self.target,
             self.previous,
             &self.order_before,
-            &app_window_order(self.pid),
+            &read_order(),
         ) else {
             return;
         };
-        match self.primed {
-            KeyPrime::AlreadyKey => {}
-            KeyPrime::KeyRecords => {
-                post_window_key_records(self.pid, Some(self.target), previous);
-            }
-            KeyPrime::AxFocusedWindow => {
-                set_app_focused_window(self.pid, previous);
-            }
-        }
+        restore(self.primed, previous);
+    }
+}
+
+impl Drop for WindowKeyScope {
+    fn drop(&mut self) {
+        self.restore_on_drop_with(
+            || app_window_order(self.pid),
+            |primed, previous| match primed {
+                KeyPrime::AlreadyKey => {}
+                KeyPrime::KeyRecords => {
+                    post_window_key_records(self.pid, Some(self.target), previous);
+                }
+                KeyPrime::AxFocusedWindow => {
+                    set_app_focused_window(self.pid, previous);
+                }
+            },
+        );
     }
 }
 
@@ -2897,7 +2917,10 @@ mod tests {
 
 #[cfg(test)]
 mod key_prime_tests {
-    use super::{defocused, prime_exact_window_key, restore_target, KeyFocus, KeyPrime};
+    use super::{
+        defocused, has_restore_candidate, prime_exact_window_key, restore_target, KeyFocus,
+        KeyPrime, WindowKeyScope,
+    };
     use crate::ax::exact_target::AxWindowId;
     use std::cell::Cell;
 
@@ -3312,6 +3335,134 @@ mod key_prime_tests {
     fn nothing_to_restore_when_only_the_target_is_left() {
         assert_eq!(restore_target(7, Some(7), &[7], &[7]), None);
         assert_eq!(restore_target(7, None, &[], &[7]), None);
+    }
+
+    #[test]
+    fn drop_short_circuits_before_reading_window_order_without_other_candidates() {
+        for (previous, order_before) in [
+            (None, &[][..]),
+            (Some(7), &[][..]),
+            (None, &[7][..]),
+            (Some(7), &[7][..]),
+            (Some(7), &[7, 7][..]),
+        ] {
+            assert!(!has_restore_candidate(7, previous, order_before));
+            for primed in [KeyPrime::KeyRecords, KeyPrime::AxFocusedWindow] {
+                let scope = WindowKeyScope {
+                    pid: 1,
+                    target: 7,
+                    previous,
+                    order_before: order_before.to_vec(),
+                    primed,
+                    activation: None,
+                };
+                scope.restore_on_drop_with(
+                    || panic!("must not query app_window_order when only target is present"),
+                    |_, _| panic!("must not restore when only target is present"),
+                );
+            }
+        }
+
+        // `AlreadyKey` skips querying even when another window was previously front.
+        let already = WindowKeyScope {
+            pid: 1,
+            target: 7,
+            previous: Some(9),
+            order_before: vec![9, 7],
+            primed: KeyPrime::AlreadyKey,
+            activation: None,
+        };
+        already.restore_on_drop_with(
+            || panic!("must not query app_window_order when already key"),
+            |_, _| panic!("must not restore when already key"),
+        );
+    }
+
+    #[test]
+    fn drop_restores_when_another_window_was_front_or_ordered() {
+        struct Case<'a> {
+            label: &'a str,
+            previous: Option<u32>,
+            order_before: &'a [u32],
+            primed: KeyPrime,
+            on_screen_now: &'a [u32],
+            expected: Option<u32>,
+        }
+        let cases = [
+            Case {
+                label: "previous other window still on screen",
+                previous: Some(9),
+                order_before: &[7],
+                primed: KeyPrime::KeyRecords,
+                on_screen_now: &[7, 9],
+                expected: Some(9),
+            },
+            Case {
+                label: "previous hidden falls back to remaining ordered window",
+                previous: Some(9),
+                order_before: &[9, 5, 7],
+                primed: KeyPrime::AxFocusedWindow,
+                on_screen_now: &[7, 5],
+                expected: Some(5),
+            },
+            Case {
+                label: "previous matches target but another window was ordered",
+                previous: Some(7),
+                order_before: &[7, 5],
+                primed: KeyPrime::KeyRecords,
+                on_screen_now: &[7, 5],
+                expected: Some(5),
+            },
+            Case {
+                label: "previous is none but another window was ordered",
+                previous: None,
+                order_before: &[5],
+                primed: KeyPrime::KeyRecords,
+                on_screen_now: &[5, 7],
+                expected: Some(5),
+            },
+            Case {
+                label: "candidate existed before but is no longer on screen",
+                previous: Some(9),
+                order_before: &[9, 7],
+                primed: KeyPrime::KeyRecords,
+                on_screen_now: &[7],
+                expected: None,
+            },
+        ];
+        for Case {
+            label,
+            previous,
+            order_before,
+            primed,
+            on_screen_now,
+            expected,
+        } in cases
+        {
+            assert!(has_restore_candidate(7, previous, order_before), "{label}");
+            let scope = WindowKeyScope {
+                pid: 1,
+                target: 7,
+                previous,
+                order_before: order_before.to_vec(),
+                primed,
+                activation: None,
+            };
+            let queried = Cell::new(false);
+            let restored = Cell::new(None);
+            scope.restore_on_drop_with(
+                || {
+                    queried.set(true);
+                    on_screen_now.to_vec()
+                },
+                |kind, wid| restored.set(Some((kind, wid))),
+            );
+            // Disarm `Drop` before `scope` leaves the loop so the test stays
+            // independent of WindowServer.
+            scope.keep();
+            assert!(queried.get(), "{label}");
+            assert_eq!(restored.get(), expected.map(|wid| (primed, wid)), "{label}");
+        }
     }
 
     /// Only an app's own first-run windows are closed for the caller. A

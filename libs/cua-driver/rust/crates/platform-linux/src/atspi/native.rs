@@ -5509,19 +5509,20 @@ async fn poll_web_document<F>(
 where
     F: std::future::Future<Output = Option<bool>>,
 {
+    let settled_at = started + CHROMIUM_TREE_SETTLE;
     loop {
         match populated().await {
             Some(true) => return Ok(()),
             Some(false) => {}
             None => return Err(SettlePending::Chromium),
         }
-        let next = tokio::time::Instant::now() + CHROMIUM_TREE_POLL;
-        if next >= started + CHROMIUM_TREE_SETTLE {
+        if tokio::time::Instant::now() + CHROMIUM_TREE_POLL >= settled_at.min(until) {
             dlog!("woken Chromium tree published no web content in time; walking it as is");
-            return Ok(());
-        }
-        if next >= until {
-            return Err(SettlePending::Chromium);
+            return if until < settled_at {
+                Err(SettlePending::Chromium)
+            } else {
+                Ok(())
+            };
         }
         tokio::time::sleep(CHROMIUM_TREE_POLL).await;
     }
@@ -15155,8 +15156,9 @@ mod budget_tests {
     async fn a_page_gets_the_full_settle_across_walks_and_is_then_final() {
         use tokio::time::Instant;
         let started = Instant::now();
-        // One default 1 s walk waits half its budget and stays pending.
-        let cut_short = started + Duration::from_millis(450);
+        // A default 1 s walk waits just under half its budget and stays
+        // pending, even when its last probe is within one poll of the settle.
+        let cut_short = started + Duration::from_millis(490);
         assert!(matches!(
             poll_web_document(started, cut_short, || async { Some(false) }).await,
             Err(SettlePending::Chromium)

@@ -73,6 +73,8 @@ def test_extract_entities_enforces_page_bound_before_text_extraction(monkeypatch
 
 
 def test_extract_entities_refuses_a_symlink_swap_before_open(monkeypatch, tmp_path):
+    if not hasattr(os, "O_NOFOLLOW"):
+        pytest.skip("the pre-open symlink refusal needs O_NOFOLLOW")
     path = tmp_path / "record.pdf"
     path.write_bytes(b"%PDF-1.4\n")
     outside = tmp_path.parent / "outside.pdf"

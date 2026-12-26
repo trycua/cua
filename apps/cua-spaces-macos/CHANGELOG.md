@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.45.17](https://github.com/trycua/cua/compare/cua-spaces-v0.45.16...cua-spaces-v0.45.17) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cua-spaces:** clarify sign-in sharing in local and remote Spaces ([#10493](https://github.com/trycua/cua/issues/10493)) ([00af768](https://github.com/trycua/cua/commit/00af768bab17f7fa4df0850d68dfa97b9371e32a))
+* **cua-spaces:** restore file selection in teleport dialog ([#10492](https://github.com/trycua/cua/issues/10492)) ([c775201](https://github.com/trycua/cua/commit/c7752015eb05206c2c870f112e60fb3a83ca6ed7))
+
 ## [0.45.16](https://github.com/trycua/cua/compare/cua-spaces-v0.45.15...cua-spaces-v0.45.16) (2026-12-26)
 
 

@@ -7,6 +7,7 @@
 //! test binary and its tests take turns.
 
 use cua_driver_core::authorization::PermissionMode;
+use cua_driver_core::desktop_state::{desktop, Dispatch, Event, Window};
 use cua_driver_core::preemption::{
     self, monotonic_now_ms, PhysicalEventKind, PhysicalInputEvent, PreemptionConfig,
     PreemptionController, AGENT_EVENT_SOURCE_USER_DATA, MACOS_KEYCODE_ESCAPE,
@@ -72,18 +73,16 @@ struct Harness {
     clicks: Arc<AtomicUsize>,
     during_click: During,
     during_read: During,
-    during_script: During,
 }
 
 fn harness() -> Harness {
     let mut registry = ToolRegistry::new();
     registry.register_session_tools();
     let clicks = Arc::new(AtomicUsize::new(0));
-    let [during_click, during_read, during_script]: [During; 3] = Default::default();
+    let [during_click, during_read]: [During; 2] = Default::default();
     for (name, calls, during) in [
         ("click", clicks.clone(), &during_click),
         ("get_window_state", Arc::default(), &during_read),
-        ("run_script", Arc::default(), &during_script),
     ] {
         registry.register(Box::new(Stub {
             def: ToolDef {
@@ -116,7 +115,6 @@ fn harness() -> Harness {
         clicks,
         during_click,
         during_read,
-        during_script,
     }
 }
 
@@ -333,7 +331,7 @@ async fn a_double_escape_stops_the_batch_and_holds_until_the_session_reads_again
 
     // A native send still in flight is vetoed at its next event.
     assert!(controller.kill_switch_engaged());
-    assert!(preemption::admit_send().is_err());
+    assert!(Dispatch::current().admit().is_err());
 
     // Waiting does not lift it.
     quiet().await;
@@ -344,9 +342,116 @@ async fn a_double_escape_stops_the_batch_and_holds_until_the_session_reads_again
     // Told, then a fresh read: the session may act again.
     call(&h, "get_window_state", window("stop")).await;
     assert!(!controller.kill_switch_engaged());
-    assert!(preemption::admit_send().is_ok());
+    assert!(Dispatch::current().admit().is_ok());
     let sent = call(&h, "click", pixel("stop")).await;
     assert_ne!(sent.is_error, Some(true), "{sent:?}");
     assert_eq!(h.clicks.load(Ordering::SeqCst), 2);
+    preemption::disarm();
+}
+
+/// Be refused for the stop, then read the window: what clears it for a caller.
+async fn told_then_read(h: &Harness, args: Value) {
+    let refused = call(h, "click", args.clone()).await;
+    assert_eq!(code(&refused).as_deref(), Some("double_escape_abort"));
+    let read = call(h, "get_window_state", args).await;
+    assert_ne!(read.is_error, Some(true), "{read:?}");
+}
+
+#[tokio::test]
+async fn another_session_reading_does_not_resume_input_the_person_stopped() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+    let (person, other) = (controller.clone(), h.clone());
+    let sends = Arc::new(Mutex::new(Vec::new()));
+    let seen = sends.clone();
+    set(&h.during_click, async move {
+        let admit = || {
+            seen.lock()
+                .unwrap()
+                .push(Dispatch::current().admit().is_ok())
+        };
+        admit();
+        double_escape(&person);
+        admit();
+        quiet().await;
+        // A different request, from a different session.
+        tokio::spawn(async move { told_then_read(&other, window("other")).await })
+            .await
+            .unwrap();
+        assert!(!person.kill_switch_engaged());
+        admit();
+    });
+    call(&h, "click", window("dragging")).await;
+    assert_eq!(*sends.lock().unwrap(), [true, false, false]);
+
+    // The next request of a session that was cleared sends again.
+    let seen = sends.clone();
+    set(&h.during_click, async move {
+        seen.lock()
+            .unwrap()
+            .push(Dispatch::current().admit().is_ok());
+    });
+    call(&h, "click", window("other")).await;
+    assert_eq!(*sends.lock().unwrap(), [true, false, false, true]);
+    preemption::disarm();
+}
+
+#[tokio::test]
+async fn a_stopped_request_dispatches_no_further_action() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+    let (person, nested) = (controller.clone(), h.clone());
+    let codes = Arc::new(Mutex::new(Vec::new()));
+    let seen = codes.clone();
+    set(&h.during_click, async move {
+        double_escape(&person);
+        quiet().await;
+        // The same session is cleared through another request.
+        let session = nested.clone();
+        tokio::spawn(async move { told_then_read(&session, window("nesting")).await })
+            .await
+            .unwrap();
+        // Admitted, it would wait for the lane its own request holds.
+        let again = nested.registry.invoke("click", window("nesting"));
+        let refused = tokio::time::timeout(Duration::from_secs(5), again).await;
+        seen.lock()
+            .unwrap()
+            .push(refused.ok().as_ref().and_then(code));
+    });
+    call(&h, "click", window("nesting")).await;
+    assert_eq!(
+        *codes.lock().unwrap(),
+        [Some("double_escape_abort".to_owned())]
+    );
+    assert_eq!(h.clicks.load(Ordering::SeqCst), 1, "only the outer one");
+
+    let sent = call(&h, "click", window("nesting")).await;
+    assert_ne!(sent.is_error, Some(true), "{sent:?}");
+    preemption::disarm();
+}
+
+#[tokio::test]
+async fn a_double_escape_stops_a_click_burst_its_target_already_took_focus_from() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+    let person = controller.clone();
+    let presses = Arc::new(Mutex::new(Vec::new()));
+    let seen = presses.clone();
+    set(&h.during_click, async move {
+        // The first press made the target activate itself, which ends the
+        // loan but not the burst.
+        let dispatch = Dispatch::current();
+        desktop().publish(Event::Focus(Window { id: 7, pid: 42 }));
+        dispatch.interrupt("focus moved away from the guarded window");
+        let press = || dispatch.admit_press(1, 7, 5, || (true, 7)).is_ok();
+        let before = press();
+        double_escape(&person);
+        seen.lock().unwrap().extend([before, press()]);
+    });
+    call(&h, "click", window("burst")).await;
+    assert_eq!(*presses.lock().unwrap(), [true, false]);
     preemption::disarm();
 }

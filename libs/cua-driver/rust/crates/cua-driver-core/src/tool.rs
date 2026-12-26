@@ -2166,7 +2166,9 @@ impl ToolRegistry {
             .as_ref()
             .filter(|_| is_physical_desktop_action(name))
         {
-            if let Err(nack) = preemption.check_action(&public_args, preemption_session.as_deref()) {
+            let action = preemption.check_action(&public_args, preemption_session.as_deref());
+            let request = crate::desktop_state::Dispatch::current().check_request(preemption);
+            if let Err(nack) = request.and(action) {
                 return nack.to_tool_result();
             }
         }

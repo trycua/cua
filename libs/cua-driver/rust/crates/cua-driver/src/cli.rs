@@ -94,10 +94,18 @@ pub enum Command {
         socket: Option<String>,
         expected_pid: Option<u32>,
     },
+    Grant {
+        subcommand: GrantSubcommand,
+        socket: Option<String>,
+        json: bool,
+    },
     Revoke {
         socket: Option<String>,
         session: Option<String>,
         all: bool,
+        grant: Option<String>,
+        browsers: Vec<String>,
+        json: bool,
     },
     Status {
         socket: Option<String>,
@@ -231,6 +239,18 @@ pub enum Command {
     },
 }
 
+pub enum GrantSubcommand {
+    Status,
+    ExistingProfile {
+        browsers: Vec<String>,
+        ttl: Option<String>,
+    },
+    Revoke {
+        grant: String,
+        browsers: Vec<String>,
+    },
+}
+
 pub enum TelemetryCommand {
     InstallEvent,
     Enable,
@@ -253,6 +273,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--socket",
     "--permission-mode",
     "--grant",
+    "--browser",
+    "--ttl",
     "--capability-manifest",
     "--pid-file",
     "--expected-pid",
@@ -377,6 +399,7 @@ fn finite_command_name(verb: &str) -> Option<&'static str> {
         "connect" => "connect",
         "manifest" => "manifest",
         "stop" => "stop",
+        "grant" => "grant",
         "revoke" => "revoke",
         "status" => "status",
         "sessions" => "sessions",
@@ -729,10 +752,17 @@ pub fn parse_command() -> Command {
         println!("  --approve-capability-manifest   Required with --capability-manifest; the trusted launcher asserts");
         println!("                                  that the human reviewed this exact manifest at startup.");
         println!();
-        println!("authorization revocation:");
-        println!("  cua-driver revoke --session <id>  Stop and revoke one session's grants.");
-        println!("  cua-driver revoke --all           Stop and revoke every live session.");
-        println!("                                      Revocation is deny-only and never needs a token.");
+        println!("authorization grants & revocation (live, no restart required):");
+        println!("  cua-driver grant existing-profile [--browser <product|all>]... [--ttl <dur>]");
+        println!("                                      Interactively grant existing-profile attachment in");
+        println!("                                      standard mode (requires human confirmation on a TTY).");
+        println!("  cua-driver grant status [--json]    Show active startup and live grants.");
+        println!("  cua-driver grant revoke existing-profile [--browser <product>]...");
+        println!("                                      Revoke an active existing-profile grant immediately.");
+        println!("  cua-driver revoke --session <id>    Stop and revoke one session's grants.");
+        println!("  cua-driver revoke --grant <name>    Revoke one active grant (optionally --browser <name>).");
+        println!("  cua-driver revoke --all             Stop and revoke every live session and active grant.");
+        println!("                                      Revocation is deny-only and never needs confirmation.");
         println!();
         println!("mcp options:");
         println!("  Use apps and computer for desktop apps. When allowed, browser attaches");
@@ -934,16 +964,100 @@ pub fn parse_command() -> Command {
             socket,
             expected_pid: expected_stop_pid,
         },
+        Some("grant") => {
+            let json = args.iter().any(|a| a == "--json");
+            let browsers = flag_values(&args, "--browser");
+            let ttl_values = flag_values(&args, "--ttl");
+            if ttl_values.len() > 1 {
+                eprintln!("grant accepts at most one --ttl <duration>");
+                exit(64);
+            }
+            let ttl = ttl_values.into_iter().next();
+            let subcommand = match pos.next().unwrap_or("status") {
+                "status" => {
+                    if let Some(extra) = pos.next() {
+                        eprintln!("Unexpected argument '{extra}' for `grant status`");
+                        exit(64);
+                    }
+                    if !browsers.is_empty() || ttl.is_some() {
+                        eprintln!("`grant status` does not accept --browser or --ttl");
+                        exit(64);
+                    }
+                    GrantSubcommand::Status
+                }
+                "existing-profile" => {
+                    if let Some(extra) = pos.next() {
+                        eprintln!("Unexpected argument '{extra}' for `grant existing-profile`");
+                        exit(64);
+                    }
+                    GrantSubcommand::ExistingProfile { browsers, ttl }
+                }
+                "revoke" => {
+                    let Some(grant_name) = pos.next() else {
+                        eprintln!(
+                            "grant revoke requires a grant name (for example: existing-profile)"
+                        );
+                        exit(64);
+                    };
+                    if let Some(extra) = pos.next() {
+                        eprintln!("Unexpected argument '{extra}' for `grant revoke`");
+                        exit(64);
+                    }
+                    if ttl.is_some() {
+                        eprintln!("`grant revoke` does not accept --ttl");
+                        exit(64);
+                    }
+                    GrantSubcommand::Revoke {
+                        grant: grant_name.to_owned(),
+                        browsers,
+                    }
+                }
+                other => {
+                    eprintln!(
+                        "Unknown grant subcommand '{other}'. Valid: existing-profile, status, revoke"
+                    );
+                    exit(64);
+                }
+            };
+            Command::Grant {
+                subcommand,
+                socket,
+                json,
+            }
+        }
         Some("revoke") => {
+            if let Some(extra) = pos.next() {
+                eprintln!("Unexpected argument '{extra}' for `revoke`");
+                exit(64);
+            }
             let all = args.iter().any(|a| a == "--all");
-            if all == approval_session.is_some() {
-                eprintln!("revoke requires exactly one of --session <id> or --all");
+            let json = args.iter().any(|a| a == "--json");
+            let browsers = flag_values(&args, "--browser");
+            if grants.len() > 1 {
+                eprintln!("revoke accepts at most one --grant <name>");
+                exit(64);
+            }
+            let grant = grants.into_iter().next();
+            let selected = usize::from(all)
+                + usize::from(approval_session.is_some())
+                + usize::from(grant.is_some());
+            if selected != 1 {
+                eprintln!(
+                    "revoke requires exactly one of --session <id>, --grant <name>, or --all"
+                );
+                exit(64);
+            }
+            if !browsers.is_empty() && grant.is_none() {
+                eprintln!("revoke --browser can only be used together with --grant <name>");
                 exit(64);
             }
             Command::Revoke {
                 socket,
                 session: approval_session,
                 all,
+                grant,
+                browsers,
+                json,
             }
         }
         Some("status") => Command::Status {
@@ -2282,11 +2396,23 @@ pub fn build_manifest() -> serde_json::Value {
             { "name": "stop",
               "description": "Stop a running daemon by sending it a shutdown request.",
               "args": [ { "name": "--socket", "type": "string", "description": "Override the daemon socket path." } ] },
+            { "name": "grant",
+              "description": "Manage live, in-memory runtime grants on a running daemon without restarting.",
+              "args": [
+                  { "name": "subcommand", "type": "positional-string", "description": "existing-profile | status | revoke. Default: status." },
+                  { "name": "--browser", "type": "repeatable-string", "description": "Scope or revoke specific Chromium browsers (chrome, chromium, edge, brave, arc, helium, vivaldi, opera, dia, or all when granting)." },
+                  { "name": "--ttl", "type": "string", "description": "Optional expiry duration (1s to 24h, for example 30m or 2h) for existing-profile." },
+                  { "name": "--json", "type": "flag", "description": "Emit machine-readable JSON output." },
+                  { "name": "--socket", "type": "string", "description": "Override the daemon socket path." }
+              ] },
             { "name": "revoke",
-              "description": "Revoke one session or every live authorization scope without minting new authority.",
+              "description": "Revoke one session, one active grant, or every live authorization scope without minting new authority.",
               "args": [
                   { "name": "--session", "type": "string", "description": "Exact session id to stop and revoke." },
-                  { "name": "--all", "type": "flag", "description": "Stop and revoke every live session." },
+                  { "name": "--grant", "type": "string", "description": "Active grant name to revoke (for example existing-profile)." },
+                  { "name": "--browser", "type": "repeatable-string", "description": "With --grant, revoke only specific Chromium browser(s)." },
+                  { "name": "--all", "type": "flag", "description": "Stop and revoke every live session and active grant." },
+                  { "name": "--json", "type": "flag", "description": "Emit machine-readable JSON output." },
                   { "name": "--socket", "type": "string", "description": "Override the daemon socket path." }
               ] },
             { "name": "status",
@@ -4676,6 +4802,7 @@ const HELP_SUBCOMMANDS: &[&str] = &[
     "connect",
     "mcp-config",
     "test",
+    "grant",
 ];
 
 fn cli_docs_json() -> serde_json::Value {
@@ -4830,6 +4957,7 @@ const CLI_DEFAULT_SUBCOMMANDS: &[(&str, &str)] = &[
     ("extension", "list"),
     ("channel", "status"),
     ("kwin-capture", "status"),
+    ("grant", "status"),
 ];
 
 /// The CLI surface without examples; `attach_cli_examples` adds those.
@@ -4847,7 +4975,7 @@ fn cli_docs_literal() -> serde_json::Value {
             {"code": 0, "meaning": "Success."},
             {"code": 1, "meaning": "Failure: the daemon is not running or is incompatible, a tool call returned an error, or the operation failed. `call` and direct tool invocations exit with the daemon's result code (1 on a tool error); `update --apply` passes through the installer's status."},
             {"code": 2, "meaning": "Invalid input: tool arguments that are not valid JSON, an unknown `mcp-config` client, or an `update --apply` refused on a local development install."},
-            {"code": 64, "meaning": "Usage error: an unknown or missing subcommand or argument, or conflicting flags (for example `revoke` without exactly one of `--session` or `--all`, or an authorization flag passed to `mcp`)."}
+            {"code": 64, "meaning": "Usage error: an unknown or missing subcommand or argument, or conflicting flags (for example `revoke` without exactly one of `--session`, `--grant`, or `--all`, or an authorization flag passed to `mcp`)."}
         ],
         "commands": [
             {
@@ -4949,16 +5077,77 @@ fn cli_docs_literal() -> serde_json::Value {
                 "subcommands": no_subcommands
             },
             {
-                "name": "revoke",
-                "abstract": "Revoke one or all live authorization/session scopes.",
-                "discussion": "Revocation is deny-only and never accepts an approval token.",
+                "name": "grant",
+                "abstract": "Manage live, in-memory runtime grants on a running daemon without restarting.",
+                "discussion": "Grants are kept only in daemon memory (never written to disk) and apply only in standard permission mode. Granting requires an interactive terminal and daemon-enforced human confirmation (macOS LocalAuthentication or a single-use terminal code). Revocation is deny-only and works without a terminal.",
                 "arguments": no_args,
                 "options": [
-                    {"name":"session","short_name":null,"help":"Exact session id to stop and revoke.","type":"String","default_value":null,"is_optional":true},
                     {"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}
                 ],
                 "flags": [
-                    {"name":"all","short_name":null,"help":"Stop and revoke every live session.","default_value":false}
+                    {"name":"json","short_name":null,"help":"Emit machine-readable JSON output.","default_value":false}
+                ],
+                "subcommands": [
+                    {
+                        "name": "existing-profile",
+                        "abstract": "Grant attachment to existing logged-in Chromium browser profiles without restarting the daemon.",
+                        "discussion": "Requires an interactive terminal (stdin and stderr must be a TTY) and daemon-enforced confirmation. Optional capability manifests still narrow what an agent can access.",
+                        "arguments": [],
+                        "options": [
+                            {"name":"browser","short_name":null,"help":"Chromium browser to grant (chrome, chromium, edge, brave, arc, helium, vivaldi, opera, dia, or all). Repeat for several.","type":"String","default_value":null,"is_optional":true,"is_repeatable":true},
+                            {"name":"ttl","short_name":null,"help":"Optional expiry duration between 1s and 24h (for example 30m or 2h). Omit to keep until daemon exit or revoke.","type":"String","default_value":null,"is_optional":true},
+                            {"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}
+                        ],
+                        "flags": [
+                            {"name":"json","short_name":null,"help":"Emit machine-readable JSON output.","default_value":false}
+                        ],
+                        "subcommands": []
+                    },
+                    {
+                        "name": "status",
+                        "abstract": "Show active startup and live grants on the running daemon. The default subcommand.",
+                        "discussion": "",
+                        "arguments": [],
+                        "options": [
+                            {"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}
+                        ],
+                        "flags": [
+                            {"name":"json","short_name":null,"help":"Emit machine-readable JSON output.","default_value":false}
+                        ],
+                        "subcommands": []
+                    },
+                    {
+                        "name": "revoke",
+                        "abstract": "Immediately revoke an active grant (and close grant-backed browser connections).",
+                        "discussion": "Deny-only, unprompted, and works without a terminal. To revoke one browser when an 'all' grant is active, revoke the whole grant first and re-grant specific browsers.",
+                        "arguments": [
+                            {"name":"grant","help":"Grant name to revoke (for example existing-profile).","type":"String","is_optional":false}
+                        ],
+                        "options": [
+                            {"name":"browser","short_name":null,"help":"Revoke only this Chromium browser from a scoped grant. Repeat for several.","type":"String","default_value":null,"is_optional":true,"is_repeatable":true},
+                            {"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}
+                        ],
+                        "flags": [
+                            {"name":"json","short_name":null,"help":"Emit machine-readable JSON output.","default_value":false}
+                        ],
+                        "subcommands": []
+                    }
+                ]
+            },
+            {
+                "name": "revoke",
+                "abstract": "Revoke one session, one active grant, or every live authorization scope.",
+                "discussion": "Revocation is deny-only, works without a terminal, and never accepts an approval token. Pass exactly one of --session, --grant, or --all.",
+                "arguments": no_args,
+                "options": [
+                    {"name":"session","short_name":null,"help":"Exact session id to stop and revoke.","type":"String","default_value":null,"is_optional":true},
+                    {"name":"grant","short_name":null,"help":"Active grant name to revoke (for example existing-profile).","type":"String","default_value":null,"is_optional":true},
+                    {"name":"browser","short_name":null,"help":"With --grant, revoke only this Chromium browser from a scoped grant. Repeat for several.","type":"String","default_value":null,"is_optional":true,"is_repeatable":true},
+                    {"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}
+                ],
+                "flags": [
+                    {"name":"all","short_name":null,"help":"Stop and revoke every live session and active grant.","default_value":false},
+                    {"name":"json","short_name":null,"help":"Emit machine-readable JSON output.","default_value":false}
                 ],
                 "subcommands": no_subcommands
             },
@@ -5309,9 +5498,20 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ("cua-driver serve --no-overlay", "Run without the agent cursor overlay"),
     ]),
     ("stop", &[("cua-driver stop", "Ask the running daemon to exit")]),
+    ("grant", &[("cua-driver grant", "Show active startup and live grants on the running daemon")]),
+    ("grant existing-profile", &[
+        ("cua-driver grant existing-profile --browser chrome --ttl 30m", "Interactively grant existing-profile attachment for Chrome for 30 minutes"),
+        ("cua-driver grant existing-profile", "Interactively grant existing-profile attachment for all Chromium browsers until exit or revoke"),
+    ]),
+    ("grant status", &[("cua-driver grant status --json", "Show active startup and live grants as JSON")]),
+    ("grant revoke", &[
+        ("cua-driver grant revoke existing-profile", "Immediately revoke the active existing-profile grant"),
+        ("cua-driver grant revoke existing-profile --browser chrome", "Revoke Chrome from a scoped existing-profile grant"),
+    ]),
     ("revoke", &[
         ("cua-driver revoke --session 3f9c2a", "Stop and revoke one session"),
-        ("cua-driver revoke --all", "Stop and revoke every live session"),
+        ("cua-driver revoke --grant existing-profile", "Immediately revoke the active existing-profile grant"),
+        ("cua-driver revoke --all", "Stop and revoke every live session and active grant"),
     ]),
     ("status", &[("cua-driver status", "Check whether the daemon is running")]),
     ("sessions", &[("cua-driver sessions --json", "List live sessions as JSON")]),

@@ -3,7 +3,6 @@
 
 //! Real Linux tool implementations (compiled only on Linux).
 
-use cua_driver_core::desktop_state::foreground::FocusAfter;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolRegistry},
@@ -17,6 +16,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::atspi::Snapshots;
 pub(crate) use crate::input::action::spawn_blocking_bounded;
+use crate::input::foreground::FocusAfter;
 pub(crate) use crate::wayland::AimedPoint;
 use cursor_overlay::CursorRegistry;
 

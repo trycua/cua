@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! WindowServer and AppKit under the shared key-focus guard
-//! ([`cua_driver_core::desktop_state::KeyFocus`]), which decides what a theft,
-//! a raise or an activation means and what to do about it.
+//! WindowServer and AppKit under the key-focus guard
+//! ([`crate::focus::key_focus::KeyFocus`]), which decides what a theft, a raise
+//! or an activation means and what to do about it.
 //!
 //! When an app that is not active opens a menu (a popup button, a `<select>`,
 //! a context menu), AppKit's menu tracking calls
@@ -16,7 +16,6 @@
 //! lifts the parent window, and no client can reorder another app's windows:
 //! only that app's own `AXRaise`, or its activation, does.
 
-use cua_driver_core::desktop_state::{KeyFocus, KeyFocusNative, StackedWindow, WindowStack};
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -25,12 +24,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::focus::key_focus::{KeyFocus, KeyFocusNative, StackedWindow, WindowStack};
 use crate::input::skylight;
 use crate::windows::{OnScreenWindows, WindowDescription};
 
 pub const KEY_FOCUS: KeyFocus = KeyFocus::new(&WindowServer);
 
-/// A front-to-back window list as the shared guard reads it.
+/// A front-to-back window list as the guard reads it.
 pub(crate) fn stacked(windows: &[WindowDescription]) -> WindowStack {
     let shown = windows.iter().filter(|w| w.is_on_screen);
     let stacked = shown.map(|w| StackedWindow {
@@ -625,8 +625,8 @@ fn lock_tap_pool() -> std::sync::MutexGuard<'static, TapPool> {
 }
 
 /// Acquire a pooled tap and synchronize `KEY_FOCUS` listener registration while
-/// still holding `TapPool` (strictly acyclic lock order `TapPool -> DesktopState`,
-/// since `DesktopState` never locks `TapPool`). Any evicted or replaced retained
+/// still holding `TapPool` (strictly acyclic lock order `TapPool -> FocusState`,
+/// since `FocusState` never locks `TapPool`). Any evicted or replaced retained
 /// port is dropped after releasing `TapPool`.
 fn acquire_with_listener<P: TapPort>(
     pool: &Mutex<TapPool<P>>,

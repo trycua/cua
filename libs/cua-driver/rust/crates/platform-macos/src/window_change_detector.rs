@@ -21,9 +21,9 @@ use cua_driver_core::{
 };
 
 use crate::apps;
+use crate::focus::undo::SuppressionLease;
 use crate::key_focus_guard::KEY_FOCUS;
 use crate::windows::{self, OnScreenWindows, WindowDescription, WindowInfo};
-use cua_driver_core::desktop_state::SuppressionLease;
 
 /// One window that appeared between `snapshot()` and `detect()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -444,7 +444,7 @@ impl WindowChangeDetector {
             (Self::capture_from(HashSet::new(), None, false, None), None)
         } else {
             // A new action supersedes the previous action's suppression lease.
-            desktop().end_detached();
+            KEY_FOCUS.end_detached();
             (
                 Self::capture_from(HashSet::new(), prior_front, suppress_focus, allowed_pid),
                 Dispatch::current().previous_open(),
@@ -707,7 +707,7 @@ impl Snapshot {
             && !result.needs_restore()
             && Instant::now() < until
         {
-            state.detach(self.lease.take(), until);
+            KEY_FOCUS.detach(self.lease.take(), until);
         }
         result.earlier_new_windows = std::mem::take(&mut self.earlier);
         result
@@ -1245,7 +1245,7 @@ mod tests {
         for step in [StepPacing::Single, StepPacing::Batched] {
             scope(step, async {
                 let _serial = lock(&TAIL_TEST_LOCK);
-                desktop().end_detached();
+                KEY_FOCUS.end_detached();
                 let mut reads = 0;
                 let snap =
                     WindowChangeDetector::capture_from(HashSet::from([1]), Some(7), false, None);
@@ -1255,8 +1255,8 @@ mod tests {
                 });
                 assert_eq!(reads, 1, "a quiet report must not wait for a second read");
                 assert!(!changes.needs_restore());
-                assert!(desktop().has_detached());
-                desktop().end_detached();
+                assert!(KEY_FOCUS.has_detached());
+                KEY_FOCUS.end_detached();
             })
             .await;
         }
@@ -1273,14 +1273,14 @@ mod tests {
         let _serial = lock(&TAIL_TEST_LOCK);
         let changes = snap.detect();
         assert!(changes.deferred);
-        assert!(desktop().has_detached());
-        desktop().end_detached();
+        assert!(KEY_FOCUS.has_detached());
+        KEY_FOCUS.end_detached();
     }
 
     #[test]
     fn an_opted_in_wait_wakes_on_a_native_notification() {
         let _serial = lock(&TAIL_TEST_LOCK);
-        desktop().end_detached();
+        KEY_FOCUS.end_detached();
         let snap = WindowChangeDetector::capture_from(HashSet::from([1]), Some(7), false, None);
         let mut reads = 0;
         let budget = Duration::from_secs(2);
@@ -1300,7 +1300,7 @@ mod tests {
         });
         assert_eq!(changes.new_windows.len(), 1);
         assert!(started.elapsed() < budget);
-        assert!(!desktop().has_detached());
+        assert!(!KEY_FOCUS.has_detached());
     }
 
     /// `post_action_wait: "none"` (a zero report window) returns at once
@@ -1309,7 +1309,7 @@ mod tests {
     #[test]
     fn a_skipped_wait_returns_at_once_and_watches_detached() {
         let _serial = lock(&TAIL_TEST_LOCK);
-        desktop().end_detached();
+        KEY_FOCUS.end_detached();
         let opened = cua_driver_core::desktop_state::Event::Open(Window { pid: 7, id: 2 });
         let epoch = desktop().snapshot().epoch;
         let snap = WindowChangeDetector::capture_from(HashSet::from([1]), Some(7), false, None);
@@ -1325,13 +1325,13 @@ mod tests {
             "returned after {elapsed:?}"
         );
         assert_eq!(changes.result_suffix(), DEFERRED_NOTE);
-        assert!(desktop().has_detached());
+        assert!(KEY_FOCUS.has_detached());
         desktop().publish(opened);
         assert_eq!(
             desktop().change_since(epoch, Instant::now(), 7),
             Some(opened)
         );
-        desktop().end_detached();
+        KEY_FOCUS.end_detached();
     }
 
     /// The desktop lane is held through the action and its report window,
@@ -1342,7 +1342,7 @@ mod tests {
     fn the_desktop_lane_is_free_while_the_detached_watch_runs() {
         use cua_driver_core::tool::DesktopCall;
         let _serial = lock(&TAIL_TEST_LOCK);
-        desktop().end_detached();
+        KEY_FOCUS.end_detached();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
@@ -1366,13 +1366,13 @@ mod tests {
                 .await;
             drop(call);
             assert!(!changes.needs_restore());
-            assert!(desktop().has_detached(), "the remainder runs detached");
+            assert!(KEY_FOCUS.has_detached(), "the remainder runs detached");
             let next = tokio::time::timeout(Duration::from_secs(5), DesktopCall::acquire())
                 .await
                 .expect("the next desktop action waited for the detached watch")
                 .expect("desktop lane");
             assert!(
-                desktop().has_detached(),
+                KEY_FOCUS.has_detached(),
                 "the next action was admitted only after the detached watch ended"
             );
             assert!(
@@ -1382,14 +1382,14 @@ mod tests {
             );
             drop(next);
         });
-        desktop().end_detached();
+        KEY_FOCUS.end_detached();
     }
 
     /// A deadline inside the report window behaves as before: no tail.
     #[test]
     fn a_short_deadline_leaves_no_detached_tail() {
         let _serial = lock(&TAIL_TEST_LOCK);
-        desktop().end_detached();
+        KEY_FOCUS.end_detached();
         let snap = WindowChangeDetector::capture_from(HashSet::from([1]), Some(7), false, None);
         let changes = snap.report(
             timeout_from(Some("40")),
@@ -1397,7 +1397,7 @@ mod tests {
             || (vec![win(1, 7, "App", "Main")], Some(7)),
         );
         assert!(!changes.needs_restore());
-        assert!(!desktop().has_detached());
+        assert!(!KEY_FOCUS.has_detached());
     }
 
     /// A window that opens after the result returned is reported on the next
@@ -1405,7 +1405,7 @@ mod tests {
     #[test]
     fn a_late_window_is_reported_on_the_next_result() {
         let _serial = lock(&TAIL_TEST_LOCK);
-        desktop().end_detached();
+        KEY_FOCUS.end_detached();
         use cua_driver_core::desktop_state::Event;
         let first = WindowChangeDetector::capture_from(HashSet::from([1]), Some(7), false, None)
             .detect_bounded_with(timeout_from(Some("3000")), || {
@@ -1421,7 +1421,7 @@ mod tests {
         let visible = vec![win(1, 7, "App", "Main"), win(2, 7, "App", "Save")];
         let mut next = WindowChangeDetector::capture_from(HashSet::new(), Some(7), false, None);
         next.baseline(&visible, Some(window));
-        desktop().end_detached();
+        KEY_FOCUS.end_detached();
         let second = next.detect_bounded_with(timeout_from(Some("0")), || {
             panic!("a zero timeout must not observe the host")
         });
@@ -1444,14 +1444,14 @@ mod tests {
     #[test]
     fn end_detached_stops_the_detached_observation() {
         let _serial = lock(&TAIL_TEST_LOCK);
-        desktop().end_detached();
+        KEY_FOCUS.end_detached();
         let snap = WindowChangeDetector::capture_from(HashSet::from([1]), Some(7), false, None);
         let _ = snap.detect_bounded_with(timeout_from(Some("3000")), || {
             (vec![win(1, 7, "App", "Main")], Some(7))
         });
-        assert!(desktop().has_detached());
-        desktop().end_detached();
-        assert!(!desktop().has_detached());
+        assert!(KEY_FOCUS.has_detached());
+        KEY_FOCUS.end_detached();
+        assert!(!KEY_FOCUS.has_detached());
     }
 
     fn desc(
@@ -1560,7 +1560,7 @@ mod tests {
     #[test]
     fn post_click_detect_reads_fresh_snapshot_for_opened_closed_resized_and_moved() {
         let _serial = lock(&TAIL_TEST_LOCK);
-        desktop().end_detached();
+        KEY_FOCUS.end_detached();
         let daemon_pid = std::process::id() as i32;
 
         let make_seeded = || {
@@ -1597,7 +1597,7 @@ mod tests {
         assert_eq!(post_reads, 1, "post-click detect must take a fresh read");
         assert!(unchanged.new_windows.is_empty());
         assert!(!unchanged.foreground_changed);
-        desktop().end_detached();
+        KEY_FOCUS.end_detached();
 
         // Closing window 2 while opening replacement window 3 + changing frontmost.
         let mut post_reads = 0usize;
@@ -1614,7 +1614,7 @@ mod tests {
         assert_eq!(opened.new_windows[0].window_id, 3);
         assert_eq!(opened.new_windows[0].app_name, "Other");
         assert_eq!(opened.new_windows[0].title, "Dialog");
-        desktop().end_detached();
+        KEY_FOCUS.end_detached();
     }
 
     #[test]
@@ -1646,6 +1646,7 @@ mod tests {
     #[test]
     fn event_driven_sample_skips_full_scans_unless_structure_or_focus_changes() {
         use cua_driver_core::desktop_state::Event;
+        let _serial = lock(&TAIL_TEST_LOCK);
 
         assert!(should_use_event_driven_sample(
             false,
@@ -1838,6 +1839,7 @@ mod tests {
     #[test]
     fn event_driven_sample_without_baseline_scans_on_window_list_disconnected_and_zero_id_modal() {
         use cua_driver_core::desktop_state::Event;
+        let _serial = lock(&TAIL_TEST_LOCK);
 
         let daemon_pid = std::process::id() as i32;
         let state = DesktopState::default();
@@ -1966,6 +1968,7 @@ mod tests {
     #[test]
     fn try_detect_quiet_finishes_inline_only_when_epochs_and_connection_are_unchanged() {
         use cua_driver_core::desktop_state::Event;
+        let _serial = lock(&TAIL_TEST_LOCK);
 
         let state = DesktopState::default();
         state.publish(Event::Connected);

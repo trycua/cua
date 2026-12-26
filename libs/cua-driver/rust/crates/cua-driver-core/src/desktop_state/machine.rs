@@ -2,18 +2,18 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! The state of one physical desktop while the driver works behind the user,
-//! shared by all registries. Native notices, the focus loan, the rights to
-//! undo and the app held active sit behind one lock and one condition.
+//! shared by all registries. Native notices and the focus loan sit behind one
+//! lock and one condition. What only one OS has to guard, its own crate keeps.
 //!
 //! A notice is a reason to re-read the native fact, never proof of input
 //! delivery. No platform call, client callback or I/O runs under the lock.
 //! See cua-driver/models/desktop_state.tla for the admission/cleanup boundary.
 
-use super::{key_focus::Keys, loan::Loan, undo::Rights};
+use super::loan::Loan;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::thread::{self, JoinHandle, ThreadId};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
 
@@ -88,26 +88,16 @@ pub(super) struct State {
     pub(super) loan: Option<Loan>,
     /// The thread that expires and restores loans runs.
     pub(super) timer: bool,
-    pub(super) rights: Rights,
-    pub(super) keys: Keys,
-    pub(super) held_app: Option<super::foreground::HeldApp>,
-    /// The thread with the right to move the foreground.
-    pub(super) turn: Option<ThreadId>,
     filter: Filter,
     /// Starts the native feed for a target.
     feeder: Option<fn(Window)>,
     /// The source whose end is the desktop's. Zero is none.
     source: u64,
-    ids: u64,
+    /// The last id given to a source.
+    sources: u64,
 }
 
 impl State {
-    /// A new nonzero id. Sources and suppressions share the counter.
-    pub(super) fn next_id(&mut self) -> u64 {
-        self.ids += 1;
-        self.ids
-    }
-
     fn apply(&mut self, event: Event) {
         let view = &mut self.view;
         view.sequence += 1;
@@ -168,13 +158,7 @@ pub struct DesktopState {
     pub(super) wake: Notify,
     /// Taken before `state`, never after it, and held across the slow start
     /// or end of a native resource, so two of them cannot overlap.
-    native: Mutex<Native>,
-}
-
-#[derive(Default)]
-struct Native {
-    source: Option<Source>,
-    foreground_holds: usize,
+    native: Mutex<Option<Source>>,
 }
 
 static DESKTOP: OnceLock<DesktopState> = OnceLock::new();
@@ -212,12 +196,9 @@ impl DesktopState {
     pub(super) fn end_era(&self, leave: bool) {
         let step = if leave { 1 } else { 2 };
         let next = |era: u64| (era % 2 == 1).then_some(era + step);
-        let ended = self
+        let _ = self
             .era
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, next);
-        if ended.is_ok() {
-            self.end_detached();
-        }
     }
 
     /// The driver itself activates an app now, possibly outside the input
@@ -591,14 +572,15 @@ impl DesktopState {
             let mut state = self.lock();
             let running = state.source;
             let current = |s: &Source| s.id == running && s.scope == scope;
-            if native.source.as_ref().is_some_and(current) {
+            if native.as_ref().is_some_and(current) {
                 return state.view.connected;
             }
             // From here on, the end of the previous source is not the desktop's.
-            state.source = state.next_id();
+            state.sources += 1;
+            state.source = state.sources;
             (running, state.source)
         };
-        if let Some(previous) = native.source.take() {
+        if let Some(previous) = native.take() {
             if let Some(stop) = previous.stop.filter(|_| previous.id == running) {
                 stop();
             }
@@ -623,7 +605,7 @@ impl DesktopState {
             state.source = 0;
         }
         self.set_connected(&mut state, connected && lives);
-        native.source = thread.ok().map(|thread| Source {
+        *native = thread.ok().map(|thread| Source {
             id,
             scope,
             stop,
@@ -703,30 +685,6 @@ impl DesktopState {
         let at = muted.iter().rposition(|&menu| menu == (id, child));
         at.and_then(|at| muted.remove(at)).is_some()
     }
-
-    /// Overlapping background launches share the one native lock. `lock` takes
-    /// it (`true`), for the first of them, and releases it after the last.
-    pub fn hold_foreground(&'static self, lock: fn(bool) -> bool) -> Option<ForegroundHold> {
-        let mut native = unpoisoned(self.native.lock());
-        if native.foreground_holds == 0 && !lock(true) {
-            return None;
-        }
-        native.foreground_holds += 1;
-        Some(ForegroundHold(self, lock))
-    }
-}
-
-/// While any is alive, no other process can take the foreground.
-pub struct ForegroundHold(&'static DesktopState, fn(bool) -> bool);
-
-impl Drop for ForegroundHold {
-    fn drop(&mut self) {
-        let mut native = unpoisoned(self.0.native.lock());
-        native.foreground_holds -= 1;
-        if native.foreground_holds == 0 {
-            (self.1)(false);
-        }
-    }
 }
 
 #[derive(Default)]
@@ -795,6 +753,7 @@ impl Filter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop_state::UndoWatch;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::Arc;
 
@@ -884,17 +843,17 @@ mod tests {
 
     #[test]
     fn notices_do_not_enter_isolation_and_a_handoff_retires_watches_once() {
-        let desktop = DesktopState::default();
+        let desktop: &'static DesktopState = Box::leak(Box::default());
         desktop.publish(Event::Connected);
         assert!(!desktop.is_isolated());
         desktop.note_activation();
         assert_eq!(desktop.era(), 0);
 
-        desktop.detach(None, Instant::now() + Duration::from_secs(1));
-        assert!(desktop.has_detached());
+        let watch = UndoWatch::arm_on(|| desktop);
+        assert!(watch.is_armed());
         assert!(desktop.is_isolated());
         desktop.end_era(true);
-        assert!(!desktop.has_detached());
+        assert!(!watch.is_armed());
         assert!(!desktop.is_isolated());
         desktop.end_era(true);
         desktop.note_activation();
@@ -916,24 +875,6 @@ mod tests {
         }
         assert!(!target.can_restore(target, target));
         assert!(!target.can_restore(Window::default(), target));
-    }
-
-    #[test]
-    fn overlapping_launches_share_one_foreground_lock() {
-        use std::sync::atomic::AtomicI32;
-        static LOCKED: AtomicI32 = AtomicI32::new(0);
-        let machine: &'static DesktopState = Box::leak(Box::default());
-        let lock = |take: bool| {
-            LOCKED.fetch_add(if take { 1 } else { -1 }, Ordering::SeqCst);
-            true
-        };
-        assert!(machine.hold_foreground(|_| false).is_none(), "refused");
-        let first = machine.hold_foreground(lock).unwrap();
-        let second = machine.hold_foreground(lock).unwrap();
-        drop(first);
-        assert_eq!(LOCKED.load(Ordering::SeqCst), 1);
-        drop(second);
-        assert_eq!(LOCKED.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

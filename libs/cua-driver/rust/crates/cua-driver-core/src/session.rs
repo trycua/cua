@@ -208,6 +208,7 @@ type CursorOutcomeReader = Arc<dyn Fn(&str) -> CursorOutcomeObservation + Send +
 type RecordingStateReader = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 type ReviveHook = Arc<dyn Fn(&str) + Send + Sync>;
 type EndCallback = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+pub(crate) type GrantChangeHook = Arc<dyn Fn() + Send + Sync>;
 
 /// One named cleanup callback, run when a session ends.
 #[derive(Clone)]
@@ -222,6 +223,7 @@ enum SessionHook {
     RecordingState(RecordingStateReader),
     End(EndHook),
     Revive(ReviveHook),
+    GrantChange(GrantChangeHook),
 }
 
 /// Keeps one process-wide callback registered; dropping it removes the
@@ -332,6 +334,14 @@ pub fn register_scoped_session_revive_hook(
     hook: impl Fn(&str) + Send + Sync + 'static,
 ) -> HookRegistration {
     HookRegistration::add(SessionHook::Revive(Arc::new(hook)))
+}
+
+/// Register a runtime-owned callback invoked whenever the process's grant
+/// store changes. Dropping the returned guard removes the callback.
+pub(crate) fn register_grant_change_hook(
+    hook: impl Fn() + Send + Sync + 'static,
+) -> HookRegistration {
+    HookRegistration::add(SessionHook::GrantChange(Arc::new(hook)))
 }
 
 #[doc(hidden)]
@@ -515,6 +525,8 @@ pub(crate) struct SessionTable {
     pub(crate) delegated: Vec<Arc<EffectiveAuthorizationContext>>,
     /// The process registry, once a call or status read has needed it.
     pub(crate) registry: Option<ConfiguredRegistry>,
+    /// In-memory startup and live runtime grants (never persisted to disk).
+    pub(crate) grants: crate::authorization::GrantStore,
     hooks: Vec<(u64, SessionHook)>,
     observer: Option<Arc<dyn SessionObserver>>,
     /// Revive hooks are running; see [`settled_sessions`].
@@ -669,6 +681,13 @@ impl SessionTable {
     fn end_hooks(&self) -> Vec<EndHook> {
         self.hooks(|hook| match hook {
             SessionHook::End(hook) => Some(hook.clone()),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn grant_change_hooks(&self) -> Vec<GrantChangeHook> {
+        self.hooks(|hook| match hook {
+            SessionHook::GrantChange(hook) => Some(hook.clone()),
             _ => None,
         })
     }
@@ -1833,6 +1852,10 @@ pub fn release_process_state_for_shutdown() {
     let kept = SessionTable {
         observer: table.observer.clone(),
         last_id: table.last_id,
+        grants: crate::authorization::GrantStore {
+            startup_configured: table.grants.startup_configured,
+            entries: Vec::new(),
+        },
         ..SessionTable::default()
     };
     let released = std::mem::replace(&mut *table, kept);

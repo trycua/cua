@@ -174,6 +174,7 @@ fn resolve_with_info(
                 deadline,
                 off_space,
                 Some(info.clone()),
+                0,
             )
             .result
             .and_then(|raw| raw.dimensions())

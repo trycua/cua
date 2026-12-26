@@ -16,11 +16,7 @@ use cua_driver_core::pacing::poll_until;
 #[cfg(test)]
 use cua_driver_core::tool::Tool;
 use cua_driver_core::{
-    desktop_state::{
-        desktop,
-        foreground::{await_process, confirm_front, remains_front, Front, Outcome},
-        DesktopSnapshot, Window,
-    },
+    desktop_state::{desktop, DesktopSnapshot, Window},
     protocol::ToolResult,
     tool::DesktopLease,
 };
@@ -30,6 +26,7 @@ use serde_json::{json, Value};
 
 use super::process_exists;
 use crate::ax::bindings::raise_exact_window_of_pid;
+use crate::focus::front::{await_process, confirm_front, remains_front, Front, Outcome};
 use crate::windows::{
     is_description_indicator_shaped, overlap_area, WindowBounds, WindowDescription,
 };
@@ -586,7 +583,7 @@ impl super::backend::Native {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::desktop_state::foreground::FRONT_TIMEOUT;
+    use crate::focus::front::FRONT_TIMEOUT;
     use std::time::Instant;
 
     const NO_WAIT: Duration = Duration::ZERO;

@@ -146,7 +146,7 @@ fn dispatch_mouse_event(route: PostRoute, pid: i32, event: &CGEvent) {
         event.get_type(),
         CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown
     ) {
-        order::forget_click((route != PostRoute::Hid).then_some(pid));
+        order::supersede_click((route != PostRoute::Hid).then_some(pid));
     }
     if matches!(route, PostRoute::SkyLight | PostRoute::SkyLightAndPublic) {
         super::skylight::post_to_pid(pid, event.as_ptr().cast());

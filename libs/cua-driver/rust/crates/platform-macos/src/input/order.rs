@@ -37,6 +37,8 @@ struct Press {
     window_id: u32,
     point: (f64, f64),
     at: Instant,
+    /// A later click or action may have moved the focus.
+    superseded: bool,
 }
 
 /// The last click per process that no key has followed yet.
@@ -50,6 +52,7 @@ pub(crate) fn note_click(pid: i32, window_id: u32, point: (f64, f64)) {
         window_id,
         point,
         at,
+        superseded: false,
     };
     let mut presses = PRESSES.lock().unwrap_or_else(|e| e.into_inner());
     let presses = presses.get_or_insert_with(HashMap::new);
@@ -57,13 +60,15 @@ pub(crate) fn note_click(pid: i32, window_id: u32, point: (f64, f64)) {
     presses.insert(pid, press);
 }
 
-/// Forget the last left click in `pid`, or in every app: a later click or
-/// accessibility action can move the focus elsewhere, so keys no longer wait
-/// for the field of that click.
-pub(crate) fn forget_click(pid: Option<i32>) {
+/// Stop waiting for the field of the last left click in `pid`, or in every
+/// app: a later click or accessibility action can move the focus elsewhere.
+/// Keys still keep their distance from the click.
+pub(crate) fn supersede_click(pid: Option<i32>) {
     let mut presses = PRESSES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(presses) = presses.as_mut() {
-        presses.retain(|app, _| pid.is_some_and(|pid| *app != pid));
+    for (app, press) in presses.iter_mut().flatten() {
+        if pid.is_none_or(|pid| *app == pid) {
+            press.superseded = true;
+        }
     }
 }
 
@@ -74,8 +79,9 @@ enum Follows {
     Nothing,
     /// One in the window of the keys. It is waited for once.
     Click(Press),
-    /// One in another window of the app.
-    OtherWindow,
+    /// One whose field the keys do not go to: they go to another window, or
+    /// something came between. They keep their distance.
+    Elsewhere,
 }
 
 /// What keys for `window_id`, or for any window of `pid`, follow.
@@ -84,11 +90,11 @@ fn follows(pid: i32, window_id: Option<u32>, now: Instant) -> Follows {
     let presses = presses.get_or_insert_with(HashMap::new);
     match presses.get(&pid).copied() {
         Some(press) if now.duration_since(press.at) >= RECENT => Follows::Nothing,
-        Some(press) if window_id.is_none_or(|wid| press.window_id == wid) => {
+        Some(press) if !press.superseded && window_id.is_none_or(|wid| press.window_id == wid) => {
             presses.remove(&pid);
             Follows::Click(press)
         }
-        Some(_) => Follows::OtherWindow,
+        Some(_) => Follows::Elsewhere,
         None => Follows::Nothing,
     }
 }
@@ -103,7 +109,7 @@ pub(crate) fn await_field(pid: i32, window_id: Option<u32>) {
     FAST_CLICK.settle();
     let press = match follows(pid, window_id, Instant::now()) {
         Follows::Nothing => return,
-        Follows::OtherWindow => return FAST_CLICK.keep_distance(),
+        Follows::Elsewhere => return FAST_CLICK.keep_distance(),
         Follows::Click(press) => press,
     };
     // Ends on the focus, or when no text field is there to wait for.
@@ -256,7 +262,7 @@ mod tests {
         // Pids no process has, so parallel tests cannot meet.
         note_click(-71, 5, (1.0, 2.0));
         assert_eq!(follows(-72, Some(5), now()), Follows::Nothing);
-        assert_eq!(follows(-71, Some(6), now()), Follows::OtherWindow);
+        assert_eq!(follows(-71, Some(6), now()), Follows::Elsewhere);
         assert!(clicked(follows(-71, Some(5), now())), "still waited for");
         assert_eq!(follows(-71, Some(5), now()), Follows::Nothing);
         note_click(-71, 5, (1.0, 2.0));
@@ -269,10 +275,14 @@ mod tests {
     fn a_later_action_in_the_app_ends_the_wait_for_the_field() {
         note_click(-77, 5, (1.0, 2.0));
         note_click(-78, 5, (1.0, 2.0));
-        forget_click(Some(-77));
+        supersede_click(Some(-77));
         let now = Instant::now();
-        assert_eq!(follows(-77, Some(5), now), Follows::Nothing);
-        assert_ne!(follows(-78, Some(5), now), Follows::Nothing);
+        assert_eq!(
+            follows(-77, Some(5), now),
+            Follows::Elsewhere,
+            "keys still keep their distance"
+        );
+        assert!(matches!(follows(-78, Some(5), now), Follows::Click(_)));
     }
 
     #[test]

@@ -201,8 +201,9 @@ pub(crate) static FAST_CLICK: LastPost = LastPost(Mutex::new(None));
 static FAST_CLICKS: Mutex<Vec<(i32, Post)>> = Mutex::new(Vec::new());
 
 /// Remember a click just posted to `pid` without its fixed waits. `distance`
-/// is what those waits gave the next action: [`DISTANCE`] for a left click or a
-/// drag, and the move and hold (40 ms by default) for a right or middle click.
+/// is what those waits gave the next action: [`DISTANCE`] for a left click, the
+/// move and hold (40 ms by default) for a right or middle click, and [`SETTLE`]
+/// for handing the focus back after any gesture.
 pub(crate) fn note_fast_click(pid: i32, distance: Duration) {
     let now = Instant::now();
     FAST_CLICK.note_at(now, distance);

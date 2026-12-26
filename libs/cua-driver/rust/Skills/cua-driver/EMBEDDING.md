@@ -321,11 +321,12 @@ it:
   report the keyboard focus. This applies when the click had a `window_id`.
 - A wheel event, a display screenshot, and keys that go to the clicked app but
   not to a text field start no sooner than 165 ms after a left click, or 40 ms
-  after a right or middle click. Gaps the host set replace these 40 ms.
+  after a right or middle click. Gaps the host set
+  are part of the click and replace these 40 ms everywhere.
 - `get_window_state` keeps the same distance from a click in the same app.
   A click in another app does not delay it.
 - Any other action that sends input starts no sooner than 50 ms after a left
-  click, or 40 ms after a right or middle click.
+  click, or the same 40 ms after a right or middle click.
 - A left click or a drag starts no sooner than 165 ms after the last key or wheel
   event, a right or middle click no sooner than 50 ms.
 

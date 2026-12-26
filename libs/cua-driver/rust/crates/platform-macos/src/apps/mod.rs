@@ -224,8 +224,9 @@ fn list_running_apps_from_process_table() -> Vec<AppInfo> {
     // (`list_space_windows` over rcdp reported reality while `list_apps` did
     // not). Only owner pids are read here, so skip the per-window Space queries.
     let front = frontmost_pid().filter(|p| live.contains(p)).or_else(|| {
-        crate::windows::visible_windows_without_spaces()
-            .into_iter()
+        crate::windows::on_screen_descriptions_shared()
+            .iter()
+            .filter(|w| w.layer == 0)
             .map(|w| w.pid)
             .find(|p| live.contains(p))
     });

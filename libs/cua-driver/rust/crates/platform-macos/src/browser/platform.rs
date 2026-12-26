@@ -107,13 +107,18 @@ impl BrowserPlatform for MacOsBrowserPlatform {
     }
 
     async fn windows(&self, pid: i64) -> Option<Vec<NativeWindow>> {
-        let windows = tokio::task::spawn_blocking(crate::windows::all_windows_without_spaces)
-            .await
-            .unwrap_or_default();
+        let Ok(target_pid) = i32::try_from(pid) else {
+            return Some(Vec::new());
+        };
+        let windows = tokio::task::spawn_blocking(move || {
+            crate::windows::pid_layer0_windows_without_spaces(target_pid)
+        })
+        .await
+        .unwrap_or_default();
         let windows = windows
             .into_iter()
             // Untitled surfaces are popovers and shadows, not browser windows.
-            .filter(|window| i64::from(window.pid) == pid && !window.title.trim().is_empty())
+            .filter(|window| window.pid == target_pid && !window.title.trim().is_empty())
             .map(|window| NativeWindow {
                 id: window.window_id.into(),
                 title: window.title,
@@ -222,5 +227,17 @@ mod tests {
         let pid = i64::from(std::process::id());
         let first = MacOsBrowserPlatform.process_fingerprint(pid).await.unwrap();
         assert!(first.matches(&MacOsBrowserPlatform.process_fingerprint(pid).await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn out_of_range_pid_returns_empty_window_list() {
+        assert!(MacOsBrowserPlatform
+            .windows(i64::from(i32::MAX) + 1)
+            .await
+            .is_some_and(|windows| windows.is_empty()));
+        assert!(MacOsBrowserPlatform
+            .windows(i64::from(i32::MIN) - 1)
+            .await
+            .is_some_and(|windows| windows.is_empty()));
     }
 }

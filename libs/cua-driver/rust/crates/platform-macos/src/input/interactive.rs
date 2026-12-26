@@ -28,7 +28,7 @@ use std::{
 };
 
 use core_graphics::{
-    event::{CGEvent, CGEventFlags, EventField, ScrollEventUnit},
+    event::{CGEvent, CGEventFlags, CGEventTapLocation, EventField, ScrollEventUnit},
     event_source::CGEventSource,
     geometry::CGPoint,
 };
@@ -458,7 +458,7 @@ impl NativeInputState {
         unsafe { CGEventSetLocation(event.as_ptr().cast(), point.x, point.y) };
 
         if self.is_foreground() {
-            crate::input::source::post_hid(&event);
+            event.post(CGEventTapLocation::HID);
         } else {
             self.post_to_window(&event, window_local, 0, 0, 0);
         }
@@ -488,7 +488,7 @@ impl NativeInputState {
 
     fn post_keyboard(&self, event: &CGEvent) {
         if self.is_foreground() {
-            crate::input::source::post_hid(&event);
+            event.post(CGEventTapLocation::HID);
         } else {
             super::keyboard::post_keyboard_event(self.config.pid, event);
         }
@@ -502,7 +502,7 @@ impl NativeInputState {
         click: bool,
     ) {
         if self.is_foreground() {
-            crate::input::source::post_hid(&event);
+            event.post(CGEventTapLocation::HID);
         } else {
             let (click_state, subtype) = if click { (1, 3) } else { (0, 0) };
             self.post_to_window(

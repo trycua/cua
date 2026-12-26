@@ -34,7 +34,7 @@
 use std::ffi::c_void;
 
 use core_foundation::base::{CFRelease, CFTypeRef};
-use core_graphics::event::{CGEvent, CGEventType, CGMouseButton};
+use core_graphics::event::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton};
 use core_graphics::geometry::CGPoint;
 use cua_driver_core::pointer_shape::{
     edge_resize_shape, BackendNames, HitTest, PointerShapeBackend, ScreenRect,
@@ -251,7 +251,7 @@ impl PointerShapeBackend for MacPointerShapes {
         ) else {
             return false;
         };
-        crate::input::source::post_hid(&event);
+        event.post(CGEventTapLocation::HID);
         unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
         true
     }

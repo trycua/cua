@@ -408,7 +408,7 @@ fn post_hid_key(event: &CGEvent) {
     if hid_sink::record() {
         return;
     }
-    crate::input::source::post_hid(event);
+    event.post(core_graphics::event::CGEventTapLocation::HID);
     crate::apps::invalidate_frontmost_pid_cache();
 }
 

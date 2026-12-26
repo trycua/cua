@@ -37,10 +37,9 @@ use serde_json::{json, Value};
 
 use crate::protocol::ToolResult;
 
-/// The tag on every input event the driver posts while preemption is armed
-/// (`"CUA_AGNT"` in ASCII; macOS stores it in `kCGEventSourceUserData`). A
-/// listener ignores an event that carries it.
-pub const AGENT_EVENT_SOURCE_USER_DATA: i64 = 0x4355_415F_4147_4E54;
+/// The tag on every input event the driver posts (macOS stores it in
+/// `kCGEventSourceUserData`). A listener ignores an event that carries it.
+pub const AGENT_EVENT_SOURCE_USER_DATA: i64 = i64::from_be_bytes(*b"CUA_AGNT");
 
 /// The macOS virtual keycode of Escape (`kVK_Escape`).
 pub const MACOS_KEYCODE_ESCAPE: u16 = 53;

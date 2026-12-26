@@ -466,6 +466,10 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
                     }
                 }
             } else {
+                if resolved.pid.is_some() && !has_windows {
+                    text.push(' ');
+                    text.push_str(cua_driver_core::os_backend::LAUNCH_WITHOUT_WINDOW);
+                }
                 ToolResult::text(text).with_structured(structured)
             };
             let wait = launch_focus_wait(true, outcome.is_error == Some(true), has_windows);

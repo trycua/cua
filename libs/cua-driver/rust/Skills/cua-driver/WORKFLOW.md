@@ -43,7 +43,7 @@ By default the tree comes back **once**, as compact `tree_markdown` (`tree_forma
 
 - Use `query` to project matching rows plus ancestors without renumbering their indices. It is a case-insensitive substring; `a|b` matches rows containing either. A query that matches nothing says `0 of N elements match query "…"`: change the words rather than repeating it.
 - A read walks at most 250 nodes by default, or the saved `get_window_state.max_elements` (`cua-driver config get get_window_state.max_elements`). When it stops there the response says `Tree truncated at max_elements=…` (`truncated:true`, `truncation_hint`). Pass a larger `max_elements`, or narrow with `query` / `max_depth`. Truncation does not prove absence.
-- If the tree stops with `truncation_reason:"timeout"`, pass `timeout_ms` or save a budget with `cua-driver config set get_window_state.timeout_ms 5000` (100 to 120000 ms). The saved budget applies even to the first read, `run_steps` observations and `run_script` calls to `getState`. A per-call value wins. Set 0 to restore 1000 ms (2000 for the first Linux read, 4000 for Chromium/Electron).
+- If the tree stops with `truncation_reason:"timeout"`, pass `timeout_ms` or save a budget with `cua-driver config set get_window_state.timeout_ms 5000` (100 to 120000 ms). The saved budget applies even to the first read and `run_steps` observations. A per-call value wins. Set 0 to restore 1000 ms (2000 for the first Linux read, 4000 for Chromium/Electron).
 - After the first read, pass `since:"latest"` (or `since:<snapshot_id>`) to get only what changed. `latest` is this window's most recent read with the same `query`, `max_elements` and `max_depth`. You get: `+` added, `~` changed, `-` removed rows (removed ids are the old snapshot's), or `no change since …; focused element is …` (focus is reported on macOS only). The response carries a new `snapshot_id`: use it in tokens (`<new id>:N`). Rows not listed keep their `[N]` unless a `reindexed:` line says otherwise. An unknown, expired, other-window, or differently-scoped `since` returns a full read, and `since_status` says why. A diff reads the rendered tree rows only; it does not prove the screenshot is unchanged.
 - `_note`, `background_input`, and (Linux) `frame_note` are omitted unless `verbose:true`; a degraded snapshot keeps `background_input`.
 - `include_screenshot:false` returns the tree only. On macOS the window keeps the pixel frame of its last screenshot while its size is unchanged, so `x,y` read off that screenshot still work; elsewhere, and after a resize, take a new screenshot before a pixel action.
@@ -109,20 +109,6 @@ cua-driver run_steps '{"session":"run-1","pid":844,"window_id":10725,"steps":[
 - `observe` is optional and reads once, after the last executed step (also after a failure). Pass `true` or `get_window_state` arguments; `pid`/`window_id` come from the last step that names both. Defaults: `since:"latest"` (only what changed since your last read of that window with the same view; a full read if there is none), `include_screenshot:false`, `max_elements:250`. Pass `include_screenshot:true` to see the window, or `since:null` for a full read. Omit `observe` to read nothing.
 - Read `steps[].ok` and `failed_step`. Steps before a failure did run and are not rolled back; steps after it did not. Observe before repairing, as for a single `unverifiable` action. When a step fails because another window of the app holds focus (a dialog opened mid-batch), the end read is of that window, even without `observe`; when a pixel step names a window with no screenshot yet, the end read includes its screenshot. A step refused because its app ignores background input (Electron, LibreOffice) says how to re-send it; set `foreground_fallback:true` on `run_steps` to retry such steps once in the foreground (the window is activated and the pointer may move).
 
-## Script a flow
-
-Use `run_script` when the flow needs logic between actions: a loop over rows, a branch on what the app shows, a retry, or a value read in one window and typed into another. The script is JavaScript, the body of an async function; it runs in ONE call and only its `return` value, console output and a per-call log come back. Use `run_steps` for a fixed list of steps you have already decided, and plain calls when the next step needs your judgement.
-
-```bash
-cua-driver run_script '{"session":"run-1","script":"const app = await cua.getApp(\"Calculator\"); for (const key of [\"7\", \"multiply\", \"6\", \"equals\"]) await app.click({role: \"button\", name: key}); const [display] = await app.query({role: \"statictext\"}); return display.value;"}'
-```
-
-- The only API is `cua`: `getApp`, `launch`, `listApps`, `listWindows`, `sleep`, and on an app `getState`, `query`, `waitFor`, `verify` and the actions (`click`, `typeText`, `pressKey`, `setValue`, `scroll`, `drag`, ...). A target is `{role, name, nth?}` (found fresh, waits up to 3 s), an `element_token`, or `[x, y]` window pixels. `describe run_script` lists the full API.
-- A failed driver call throws; catch it to recover. An uncaught error names the script line, the call and the reason.
-- Every driver call passes the same session, permission, capability-manifest and approval checks as a direct call, so a script grants nothing the same direct calls lack. It cannot call `run_steps`, `run_script`, `set_config` or tools outside its allowlist.
-- Sandbox: QuickJS with no filesystem, network, process, timers or environment. Limits: `timeout_ms` wall time (default 30000, max 120000), `max_calls` driver calls (default 100, max 500), a 32 MiB heap, a bounded stack, and a 64 KiB script. The script stops when the request is cancelled.
-- `run_script` is on by default. Whoever runs the driver can turn it off with `CUA_DRIVER_DISABLE_RUN_SCRIPT=1` or `"disable_run_script": true` in `~/.cua-driver/config.json` (the older `CUA_DRIVER_EXPERIMENTAL_SCRIPT=0` and `"experimental_script": false` also work). `set_config` cannot change it. When it is off, it is not in `tools/list`.
-
 ## Pixel coordinates
 
 Ground window actions on the PNG from that exact `get_window_state`; ground desktop actions on `get_desktop_state`. Origins are top-left, increasing downward. The driver handles its own window capture scaling; do not add window offsets to window-local input.
@@ -168,23 +154,25 @@ Action facts are not task outcomes:
 | `refused`            | The route deliberately did not deliver                                                                |
 | `route`              | Public actuator class: `accessibility`, `synthetic_events`, `global_input`, `system_api`, or `trusted_input` |
 | `escalation`         | Suggested next route/reason, never authorization or an automatic retry                                |
-| `hint`               | One sentence on what to do next; see [Refusals and hints](#refusals-and-hints)                        |
-| `next_call`          | `{tool, arguments}` safe to run as is; see [Refusals and hints](#refusals-and-hints)                  |
+| `hint`               | Optional: one sentence on what to do next; see [Refusals and hints](#refusals-and-hints)              |
+| `next_call`          | Optional: `{tool, arguments}` safe to run as is; see [Refusals and hints](#refusals-and-hints)        |
 
 Successful action escalation uses `target` (`pixel`, `foreground`, or `page`) and `reason` (`route_unavailable`, `delivery_failed`, `effect_unconfirmed`, `suspected_noop`, or `permission_required`). Error diagnostics may have a different shape; inspect their code and current schema. Missing action facts are not confirmation.
 
 ### Refusals and hints
 
-A refusal, an `unverifiable` action and a `suspected_noop` carry two fields that say what to try next, on every tool:
+A refusal says what was refused and what to do next in its own text. Read it before you give up or reach for pixels. Some results also carry:
 
-- `hint`: one short sentence. Read it before you give up or reach for pixels.
-- `next_call`: `{tool, arguments}`, a call that is safe to run as is. It is a read (`get_window_state`, `list_windows`, `check_permissions`) or a call that keeps the user's window where it is. Make it, then decide.
+- `hint`: one short sentence on what to do next.
+- `next_call`: `{tool, arguments}`, a call that is safe to run as is. Make it, then decide.
 
-A foreground retry is never a `next_call`. When the `hint` names `delivery_mode:"foreground"`, it comes with a condition: only if the user allows the window to come forward. Without that, the step is blocked: say so and why; do not force it.
+Both are optional: when they are absent, the text is the whole answer.
 
-The fields sit next to `code` on an error result, next to `refusal` on a browser refusal, and on the `ActionResult` itself. In `run_steps` a failed step's report carries them; in `run_script` the hint is appended to the failed call's error message. A tool that already set its own `hint` or `next_call` keeps it. `next_call` is advice, not an automatic retry: never replay a partial or unknown action without a fresh read.
+When a refusal names `delivery_mode:"foreground"`, use it only if the user allows the window to come forward. Without that, the step is blocked: say so and why; do not force it. A refused permission or approval is the same: do not work around it.
 
-After two single action calls in a row in one session (not counting reads), the result of the second also carries a `hint` with a ready `run_steps` call for that window (add `observe:{}` instead of a separate read), and again after every second one. It is advice with no `next_call`, and it is never sent for a step that already runs inside `run_steps` or `run_script`. Every model turn costs seconds, so chain actions whenever you already know the next few steps.
+In `run_steps` a failed step's report carries its `hint` and `next_call`. `next_call` is advice, not an automatic retry: never replay a partial or unknown action without a fresh read.
+
+Every model turn costs seconds, so chain actions with `run_steps` whenever you already know the next few steps, with `observe:{}` instead of a separate read.
 
 When the postcondition is visibly satisfied, stop acting. For media, selection alone is not playback: check the title, playing/pause indicator, and elapsed progress after preroll/buffering. For closure, verify the requested window disappeared. State only what the evidence proves.
 

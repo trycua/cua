@@ -277,10 +277,16 @@ pub fn invoke_menu_path(hwnd: u64, path: &[String]) -> Result<(), String> {
         let target_index = match matches.as_slice() {
             [index] => *index,
             [] => {
-                return Err(format!("menu path segment {depth} was not found"));
+                return Err(format!(
+                    "menu path segment {depth} was not found; read the window with get_window_state for \
+                     the exact menu titles"
+                ));
             }
             _ => {
-                return Err(format!("menu path segment {depth} is ambiguous"));
+                return Err(format!(
+                    "menu path segment {depth} is ambiguous; read the window with get_window_state for \
+                     the exact menu titles"
+                ));
             }
         };
         let target = &nodes[target_index];

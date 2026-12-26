@@ -44,7 +44,7 @@ uniffi = "=0.31.0"
 postcard = { version = "1", features = ["alloc"] }
 sha2 = "0.10"
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic"] }
-serde_yaml = "0.9"
+serde_yaml_ng = "0.10"
 libloading = "0.8"
 zstd = "0.13"
 zeroize = { version = "1", features = ["derive"] }

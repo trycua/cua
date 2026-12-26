@@ -133,11 +133,8 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "batching",
-        summary: "run_steps and run_script: several actions in one call",
-        parts: &[
-            any("WORKFLOW.md", "Batch known actions"),
-            any("WORKFLOW.md", "Script a flow"),
-        ],
+        summary: "run_steps: several actions in one call",
+        parts: &[any("WORKFLOW.md", "Batch known actions")],
     },
     Topic {
         name: "menus",
@@ -302,7 +299,7 @@ pub fn description_hint(tool: &str) -> Option<&'static str> {
             "Setup and recovery: `get_guide({topic:\"browser\"})`."
         }
         "check_permissions" => "How to get them granted: `get_guide({topic:\"permissions\"})`.",
-        "run_steps" | "run_script" => "Batching rules: `get_guide({topic:\"batching\"})`.",
+        "run_steps" => "Batching rules: `get_guide({topic:\"batching\"})`.",
         "invoke_menu" => "Menu paths and refusals: `get_guide({topic:\"menus\"})`.",
         "click" | "type_text" | "press_key" => {
             "Several known actions: one `run_steps` (`get_guide({topic:\"batching\"})`)."
@@ -620,7 +617,6 @@ mod tests {
             "browser_cdp",
             "check_permissions",
             "run_steps",
-            "run_script",
             "invoke_menu",
             "click",
             "type_text",

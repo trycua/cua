@@ -416,16 +416,11 @@ mod tests {
 
     #[test]
     fn the_reply_deadline_outlasts_every_tool_budget() {
-        #[cfg_attr(not(feature = "script"), allow(unused_mut))]
-        let mut budgets_ms = vec![crate::tool_schema::TIMEOUT_MS_MAX];
-        #[cfg(feature = "script")]
-        budgets_ms.push(crate::script_tool::MAX_TIMEOUT_MS);
-        for budget_ms in budgets_ms {
-            assert!(
-                REPLY_DEADLINE >= Duration::from_millis(budget_ms) + DAEMON_OVERHEAD_ALLOWANCE,
-                "a tool may use {budget_ms} ms and the client gives up after {REPLY_DEADLINE:?}"
-            );
-        }
+        let budget_ms = crate::tool_schema::TIMEOUT_MS_MAX;
+        assert!(
+            REPLY_DEADLINE >= Duration::from_millis(budget_ms) + DAEMON_OVERHEAD_ALLOWANCE,
+            "a tool may use {budget_ms} ms and the client gives up after {REPLY_DEADLINE:?}"
+        );
     }
 
     #[test]

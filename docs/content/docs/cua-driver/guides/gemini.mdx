@@ -139,7 +139,7 @@ MODEL = os.environ.get("GEMINI_MODEL", "gemini-4-argon")
 # launch_app and invoke_menu are left out because both can bring an app to the front.
 TOOLS = {"list_apps", "list_windows", "get_window_state", "click", "type_text",
          "set_value", "press_key", "scroll", "verify_state",
-         "run_steps", "run_script"}
+         "run_steps"}
 
 SYSTEM_INSTRUCTION = """\
 You operate macOS apps through Cua Driver tools while the user keeps working on

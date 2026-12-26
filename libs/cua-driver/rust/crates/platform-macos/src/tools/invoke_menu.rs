@@ -1462,7 +1462,10 @@ pub(super) async fn menu(menu: cua_driver_core::os_backend::Menu) -> ToolResult 
         Err(_) => return refusal("invoke_menu: window_id is out of range".into()),
     };
     if crate::windows::describe_window(window_id).is_none_or(|w| w.pid != pid) {
-        return refusal("invoke_menu: window_id does not belong to pid".into());
+        return refusal(
+            "invoke_menu: window_id does not belong to pid; call list_windows for a current pair"
+                .into(),
+        );
     }
 
     // A background target: invoke the item without activating the app or

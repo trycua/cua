@@ -441,9 +441,15 @@ impl BrowserTool {
         let cdp = &window.cdp;
         let page = cdp.page(&tab.target).await.map_err(|error| {
             if cdp.is_closed() {
-                return refuse(Code::BrowserBindingStale, "the browser closed");
+                return refuse(
+                    Code::BrowserBindingStale,
+                    "the browser closed; call list_windows for a current browser window",
+                );
             }
-            let message = format!("tab {} is no longer open: {error}", tab.tab_id);
+            let message = format!(
+                "tab {} is no longer open: {error}. Call get_browser_state for current tabs",
+                tab.tab_id
+            );
             refuse(Code::BrowserTabNotFound, message)
         })?;
         let _turn = page.turn.lock().await;

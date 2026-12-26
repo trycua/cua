@@ -278,7 +278,6 @@ mod tests {
     };
     use cua_driver_core::action_record::ActionExecutionRecord;
     use cua_driver_core::protocol::Content;
-    use cua_driver_core::recovery_hint::{annotate, Seed};
 
     use super::*;
 
@@ -351,7 +350,7 @@ mod tests {
 
     #[test]
     fn mismatch_reports_suspected_noop_and_never_claims_typed_in_primary_text() {
-        let mut result = type_text_verdict_result(
+        let result = type_text_verdict_result(
             base_ctx(None, 12, "via AT-SPI"),
             ReadbackVerdict::Mismatch {
                 seen: String::new(),
@@ -371,7 +370,7 @@ mod tests {
         assert_eq!(structured["evidence"][0]["kind"], "value_readback");
         assert_eq!(structured["escalation"]["recommended"], "foreground");
 
-        // Verify the closed public ActionResult projection and recovery hint.
+        // Verify the closed public ActionResult projection.
         let args = json!({"pid": 123, "window_id": 456, "text": "hello world!"});
         let record = ActionExecutionRecord::from_legacy("type_text", &args, structured)
             .expect("suspected_noop should normalize to ActionExecutionRecord");
@@ -392,18 +391,8 @@ mod tests {
             ActionEvidenceKind::ValueReadback
         );
         let projected = serde_json::to_value(&public).unwrap();
-        cua_driver_contract::validate_success_output("type_text", projected.clone())
+        cua_driver_contract::validate_success_output("type_text", projected)
             .expect("matches type_text output schema");
-        result.structured_content = Some(projected);
-        annotate("type_text", &Seed::from_args(&args), &mut result);
-        let hint = result.structured_content.as_ref().unwrap()["hint"]
-            .as_str()
-            .expect("recovery hint attached");
-        assert!(!hint.contains("not read back"), "{hint}");
-        assert_eq!(
-            result.structured_content.as_ref().unwrap()["next_call"]["tool"],
-            "get_window_state"
-        );
     }
 
     #[test]
@@ -521,7 +510,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut mismatch = type_text_key_events_verdict_result(
+        let mismatch = type_text_key_events_verdict_result(
             3,
             " (via libei)",
             ReadbackVerdict::Mismatch {
@@ -543,13 +532,7 @@ mod tests {
         pub_res.validate_invariants().unwrap();
         assert_eq!(pub_res.effect, ActionEffect::SuspectedNoop);
         let projected = serde_json::to_value(&pub_res).unwrap();
-        cua_driver_contract::validate_success_output("type_text", projected.clone()).unwrap();
-        mismatch.structured_content = Some(projected);
-        annotate("type_text", &Seed::from_args(&args), &mut mismatch);
-        assert_eq!(
-            mismatch.structured_content.as_ref().unwrap()["next_call"]["tool"],
-            "get_window_state"
-        );
+        cua_driver_contract::validate_success_output("type_text", projected).unwrap();
 
         let unverifiable =
             type_text_key_events_verdict_result(3, " (via libei)", ReadbackVerdict::Unverifiable);

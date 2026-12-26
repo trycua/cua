@@ -533,7 +533,7 @@
     "cua-driver/reference/mcp-tools/agent-cursor": "cua-driver/reference/mcp-tools/pointer-cursor-and-browser#agent-cursor-tools",
     "cua-driver/reference/mcp-tools/page": "cua-driver/reference/mcp-tools/pointer-cursor-and-browser#browser-tools",
     "cua-driver/reference/mcp-tools/browser-input": "cua-driver/reference/mcp-tools/pointer-cursor-and-browser#browser-tools",
-    "cua-driver/reference/mcp-tools/batch": "cua-driver/reference/mcp-tools/batch-recording-and-settings#batch-and-script-tools",
+    "cua-driver/reference/mcp-tools/batch": "cua-driver/reference/mcp-tools/batch-recording-and-settings#batch-tools",
     "cua-driver/reference/mcp-tools/recording": "cua-driver/reference/mcp-tools/batch-recording-and-settings#recording-tools",
     "cua-driver/reference/mcp-tools/maintenance": "cua-driver/reference/mcp-tools/batch-recording-and-settings#configuration-and-maintenance-tools",
     "lume/reference/cli/vms": "lume/reference/cli#vms",

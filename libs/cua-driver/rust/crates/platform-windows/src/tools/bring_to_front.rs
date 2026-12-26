@@ -101,12 +101,15 @@ impl super::backend::Native {
                 } else if raised {
                     format!(
                         "bring_to_front: exact target hwnd 0x{hwnd:x} was raised in z-order, but \
-                         Windows kept foreground on hwnd 0x{now:x}; foreground activation failed."
+                         Windows kept foreground on hwnd 0x{now:x}; foreground activation failed. \
+                         Act by element_token in the background, or ask the user to bring it to \
+                         the front."
                     )
                 } else {
                     format!(
                         "bring_to_front could neither focus nor raise target 0x{hwnd:x} (current \
-                         foreground 0x{now:x})."
+                         foreground 0x{now:x}). Act by element_token in the background, or ask \
+                         the user to bring it to the front."
                     )
                 };
                 let structured = if focused {

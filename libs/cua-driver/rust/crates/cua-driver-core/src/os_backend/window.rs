@@ -152,7 +152,7 @@ impl ActivateWindow {
             }
             Some(pid) => {
                 return Err(ToolResult::error(format!(
-                    "bring_to_front: `pid` {pid} is out of range for a process identifier."
+                    "bring_to_front: `pid` {pid} is out of range for a process identifier. Use a pid from list_windows."
                 ))
                 .with_structured(json!({"code":"bring_to_front_pid_out_of_range","pid":pid})))
             }
@@ -164,7 +164,7 @@ impl ActivateWindow {
             if window_id
                 .is_none_or(|id| id == 0 || (platform == Platform::Macos && id > u32::MAX as u64))
             {
-                return Err(ToolResult::error("bring_to_front: window_id is out of range").with_structured(json!({
+                return Err(ToolResult::error("bring_to_front: window_id is out of range. Use a window_id from list_windows.").with_structured(json!({
                     "code":"bring_to_front_window_id_out_of_range","pid":pid,"window_id":value,"activated":false,"request_accepted":false
                 })));
             }

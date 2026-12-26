@@ -130,7 +130,10 @@ pub(super) async fn menu(menu: cua_driver_core::os_backend::Menu) -> ToolResult 
         .iter()
         .any(|window| window.xid == window_id && window.pid == Some(pid))
     {
-        return menu_refusal("invoke_menu: window_id does not belong to pid".into());
+        return menu_refusal(
+            "invoke_menu: window_id does not belong to pid; call list_windows for a current pair"
+                .into(),
+        );
     }
 
     use crate::atspi::native::{invoke_menu_path_in, MenuOpening};

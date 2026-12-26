@@ -8,7 +8,6 @@ fixture window (GTK3 on Linux, WinForms on Windows) and checks:
   * the act-by-element_token loop (snapshot, click a token, fresh snapshot),
   * `since` (a diff against an earlier snapshot, and `no change`),
   * run_steps (one batch with an end-of-batch observation),
-  * run_script (listed by default; a script loop clicks by token; no I/O),
   * set_value on a drop-down combo box and on an editable combo box,
   * set_value on a multiline native edit (Windows): the row lists set_value
     and the app's TextChanged handler sees the lines; on a 3-character text
@@ -436,9 +435,6 @@ def run_checks(smoke):
     # 7b. Lean-read ergonomics from the v035 bench: since:"latest", a bare row
     # number as element_token (one read only), run_steps observe:true.
     lean_read_ergonomics_check(smoke)
-
-    # 7c. run_script is on by default: listed, runs a loop, has no I/O.
-    run_script_check(smoke)
 
     # 8. The drop-down combo with delivery_mode foreground (last because a
     # broken route may leave a popup open), then a click by token must still
@@ -875,45 +871,6 @@ def lean_read_ergonomics_check(smoke):
         f"{row_args['element_token']!r} + window_id -> Count moved; a bare row lands after one "
         f"read and is refused as stale_bare_row after a re-read; observe:true -> "
         f"{observed.get('since_status')}",
-    )
-
-
-def run_script_check(smoke):
-    """run_script is listed by default, a script clicks Increment twice in a
-    loop, and the sandbox has no require, process or fetch."""
-    check = "run_script: listed by default, loop of clicks, sandboxed"
-    problems = []
-    listed = smoke.mcp.request("tools/list", {})
-    names = {t.get("name") for t in (listed.get("result") or {}).get("tools") or []}
-    if "run_script" not in names:
-        problems.append("tools/list lacks run_script")
-
-    state = smoke.read()
-    before = count_value(tree(state))
-    increment = find_row(tree(state), BUTTON, "Increment")
-    if before is None or increment is None:
-        problems.append("fixture Increment row or Count label not found")
-    else:
-        script = (
-            f"const app = await cua.getApp({{pid: {smoke.pid}, windowId: {smoke.window_id}}});\n"
-            f"for (let i = 0; i < 2; i++) await app.click({json.dumps(token(state, increment))});\n"
-            "return {sandbox: [typeof require, typeof process, typeof fetch].join(',')};"
-        )
-        ran = smoke.call("run_script", {"script": script, "timeout_ms": 30000})
-        value = (ran.structured or {}).get("value") or {}
-        if ran.is_error:
-            problems.append(f"run_script -> {ran.text[:600]!r}")
-        elif value.get("sandbox") != "undefined,undefined,undefined":
-            problems.append(f"sandbox exposes {value.get('sandbox')!r}")
-        after = smoke.wait_for_text(f"Count: {before + 2}")
-        if f"Count: {before + 2}" not in tree(after):
-            problems.append(f"Count went {before} -> {count_value(tree(after))}, expected {before + 2}")
-    smoke.record(
-        check,
-        "fail" if problems else "pass",
-        "; ".join(problems)
-        or f"listed; 2 clicks in a script loop moved Count {before} -> {before + 2}; "
-        "require/process/fetch undefined",
     )
 
 

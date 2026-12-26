@@ -127,12 +127,15 @@ impl AuthorizationPhase {
             Self::Active { .. } => None,
             Self::IdleExpired => Some((
                 "permission_denied",
-                "authorization context idle timeout exceeded",
+                "authorization context idle timeout exceeded; ask the user or the host to authorize a new session",
             )),
-            Self::Expired => Some(("permission_denied", "authorization context expired")),
+            Self::Expired => Some((
+                "permission_denied",
+                "authorization context expired; ask the user or the host to authorize a new session",
+            )),
             Self::Revoked => Some((
                 "authorization_revoked",
-                "this session authorization context has been revoked",
+                "this session authorization context has been revoked; do not work around it, ask the user before continuing",
             )),
         }
     }

@@ -845,7 +845,8 @@ impl super::backend::Native {
                 let Some(xid) = xid else {
                     return ToolResult::error(format!(
                         "click: element [{idx}] (pid {pid}) has no usable on-screen bounds \
-                         ({reason}) and pid {pid} has no window to activate; no input was sent."
+                         ({reason}) and pid {pid} has no window to activate; no input was sent. \
+                         Read the window again with get_window_state."
                     ))
                     .with_structured(json!({
                         "code": "element_bounds_unavailable",

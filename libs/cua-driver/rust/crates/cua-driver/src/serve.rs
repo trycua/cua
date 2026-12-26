@@ -4457,16 +4457,10 @@ mod gate_tests {
         let foreign_start = send("call", Some("start_session"), Some("ra-transport"), cli).await;
         assert_eq!(refusal(&foreign_start), foreign);
         let result = foreign_start.result.as_ref().unwrap();
-        let hint = result
-            .pointer("/structuredContent/hint")
-            .and_then(Value::as_str)
-            .unwrap();
-        assert!(hint.contains("Make the call from that connection, or use a new session label."));
-        assert!(result.pointer("/structuredContent/next_call").is_none());
         assert!(result["content"].as_array().unwrap().iter().any(|item| {
-            item["text"]
-                .as_str()
-                .is_some_and(|text| text.contains(hint))
+            item["text"].as_str().is_some_and(|text| {
+                text.contains("make this call from that connection, or use a new session label")
+            })
         }));
         let serialized = result.to_string();
         assert!(!serialized.contains(mcp));

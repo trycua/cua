@@ -355,7 +355,10 @@ fn needs_dialog_focus(owner: u64, state: Option<(u64, u64)>) -> bool {
 
 fn dialog_button_unavailable(reason: &str) -> ToolResult {
     cua_driver_core::delivery::background_unavailable_result(
-        format!("Could not prepare the background dialog button: {reason}. No click was sent."),
+        format!(
+            "Could not prepare the background dialog button: {reason}. No click was sent; read \
+             the window with get_window_state, then retry."
+        ),
         "background_unavailable",
         reason,
         json!({"event_kind": "mouse_click", "path": "ax"}),

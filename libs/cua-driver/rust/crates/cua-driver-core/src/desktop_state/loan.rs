@@ -587,7 +587,7 @@ impl Drop for Cancel {
     }
 }
 
-/// Bind direct actions, run_steps, QuickJS and a live plan to the same
+/// Bind direct actions, run_steps and a live plan to the same
 /// request. Nested tools and SDK operations never open a second owner.
 pub async fn request<F: Future>(future: F) -> Result<F::Output> {
     let mut context = Dispatch::current();

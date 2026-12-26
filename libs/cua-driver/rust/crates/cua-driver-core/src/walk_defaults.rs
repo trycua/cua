@@ -298,7 +298,7 @@ pub fn config_schema_properties(limits: WalkLimits) -> Map<String, Value> {
             "description": format!(
                 "Save the tree walk budget in milliseconds ({TIMEOUT_MS_MIN} to {TIMEOUT_MS_MAX}, or 0 to clear). \
                  Applies immediately to every get_window_state read that omits timeout_ms, including \
-                 the first read, run_steps observe and run_script getState. An explicit timeout_ms wins."
+                 the first read and run_steps observe. An explicit timeout_ms wins."
             ),
         }),
     );

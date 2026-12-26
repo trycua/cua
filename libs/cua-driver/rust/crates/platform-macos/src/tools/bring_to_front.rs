@@ -451,7 +451,8 @@ impl super::backend::Native {
         if let Some(window_id) = window_id {
             let Some(window) = crate::windows::describe_window(window_id) else {
                 return ToolResult::error(format!(
-                    "bring_to_front: window_id {window_id} is stale or unknown."
+                    "bring_to_front: window_id {window_id} is stale or unknown; call list_windows \
+                     for a current one."
                 ))
                 .with_structured(json!({
                     "code": "bring_to_front_window_not_found",
@@ -463,7 +464,8 @@ impl super::backend::Native {
             };
             if window.pid != pid {
                 return ToolResult::error(format!(
-                    "bring_to_front: window_id {window_id} is owned by pid {}, not pid {pid}.",
+                    "bring_to_front: window_id {window_id} is owned by pid {}, not pid {pid}; call \
+                     list_windows for a current pair.",
                     window.pid
                 ))
                 .with_structured(json!({

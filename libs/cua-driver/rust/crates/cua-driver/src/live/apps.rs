@@ -8,7 +8,7 @@
 
 use super::{browser, call, invoke, os, structured, transport::Desktop, Driver, Live};
 use anyhow::{ensure, Context, Result};
-use cua_driver_core::recovery_hint::launched_process_running;
+use cua_driver_core::os_backend::launched_process_running;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;

@@ -126,7 +126,7 @@ base64 = { workspace = true }
 # never touch the developer's real `~/.cua-driver/version_check.json`.
 tempfile = "3"
 # Parses the Cordis patch `mcp-config --client deepseek-harness` prints.
-serde_yaml = { workspace = true }
+serde_yaml_ng = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Private session and accessibility buses for the AT-SPI listener tests: the

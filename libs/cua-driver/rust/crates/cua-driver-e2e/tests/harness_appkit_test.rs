@@ -2582,9 +2582,7 @@ fn harness_appkit_disabled_control_is_published_and_its_press_refused() {
                         refused.raw
                     );
                     assert!(
-                        refused.text().contains("\nNext: ")
-                            && refused.structured()["hint"].is_string()
-                            && refused.structured()["next_call"]["tool"] == "get_window_state",
+                        refused.text().contains("Snapshot again"),
                         "{tool} refusal gave no next step: {}",
                         refused.raw
                     );

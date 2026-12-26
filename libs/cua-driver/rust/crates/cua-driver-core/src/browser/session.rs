@@ -129,7 +129,10 @@ impl From<BrowserRefusal> for ToolResult {
 }
 
 fn gone(pid: i64) -> BrowserRefusal {
-    let message = format!("process {pid} is no longer available");
+    let message = format!(
+        "process {pid} is no longer available; call list_windows for the browser's current pid \
+         and window_id"
+    );
     refuse(Code::BrowserBindingStale, message)
 }
 
@@ -515,7 +518,8 @@ impl BrowserEngine {
             drop(cdp);
             return Err(refuse(
                 Code::BrowserConsentRevoked,
-                "existing-profile grant was revoked or expired while attaching",
+                "existing-profile grant was revoked or expired while attaching; do not work around \
+                 it, ask the user before using this browser",
             ));
         }
         Ok(())
@@ -543,8 +547,10 @@ impl BrowserEngine {
         };
         drop(evicted);
         found.ok_or_else(|| {
-            let message =
-                format!("target {id} is not bound in this session, or its browser closed");
+            let message = format!(
+                "target {id} is not bound in this session, or its browser closed; bind the window \
+                 again with get_browser_state (pid and window_id) and use the new ids"
+            );
             refuse(Code::BrowserBindingStale, message)
         })
     }
@@ -555,7 +561,10 @@ impl BrowserEngine {
         match found.cloned() {
             Some(tab) => Ok((window, tab)),
             None => {
-                let message = format!("tab {tab} is not known for target {id}");
+                let message = format!(
+                    "tab {tab} is not known for target {id}; call get_browser_state for the \
+                     window's current tab_ids"
+                );
                 Err(refuse(Code::BrowserTabNotFound, message))
             }
         }
@@ -880,16 +889,19 @@ impl BrowserEngine {
             Err(error) => error,
         };
         Err(if cdp::declined(&error) {
-            let message = "the browser's remote-debugging prompt was declined";
+            let message = "the browser's remote-debugging prompt was declined; do not work around \
+                 it, tell the user and continue without the browser tools";
             refuse(Code::BrowserConsentRevoked, message)
         } else if error.is::<tokio::time::error::Elapsed>() {
             let message =
-                "nobody answered the browser's \"Allow remote debugging?\" prompt in time";
+                "nobody answered the browser's \"Allow remote debugging?\" prompt in time; ask \
+                 the user to click Allow, then retry once. Meanwhile read the page with \
+                 get_window_state";
             refuse(Code::BrowserConsentRequired, message)
                 .with_detail(json!({"reason":"browser_consent_unanswered"}))
         } else {
             let message =
-                format!("the browser's DevTools endpoint did not accept a connection: {error}");
+                format!("the browser's DevTools endpoint did not accept a connection: {error}. Read the page with get_window_state, or ask the user to check remote debugging");
             refuse(Code::BrowserRequiresSetup, message)
         })
     }
@@ -937,6 +949,7 @@ impl BrowserEngine {
             BrowserEngineFamily::Webkit => "Safari offers no DevTools endpoint to attach to",
             _ => "that process is not a Chromium browser or Electron app",
         };
+        let message = format!("{message}; act on it with get_window_state and element_token");
         let detail = json!({"engine_family":class.engine, "product":class.product_kind});
         Err(refuse(Code::BrowserRouteUnavailable, message).with_detail(detail))
     }
@@ -1066,7 +1079,10 @@ impl BrowserEngine {
         let alone = windows.len() == 1;
         let found = windows.into_iter().find(|window| window.id == id);
         found.map(|window| (window, alone)).ok_or_else(|| {
-            let message = format!("window {id} is not a window of pid {pid}");
+            let message = format!(
+                "window {id} is not a window of pid {pid}; use the browser's main window and pid \
+                 from list_windows"
+            );
             refuse(Code::BrowserWrongTargetRefused, message)
         })
     }
@@ -1098,7 +1114,10 @@ impl BrowserEngine {
         if let Some(id) = refresh {
             let window = self.window(&caller.session, id)?;
             if (window.pid, window.window_id) != (pid, window_id) {
-                let message = format!("target {id} is bound to another window");
+                let message = format!(
+                    "target {id} is bound to another window; call get_browser_state for this \
+                     window without a target_id"
+                );
                 return Err(refuse(Code::BrowserWrongTargetRefused, message));
             }
         }
@@ -1125,7 +1144,8 @@ impl BrowserEngine {
             drop(evicted);
             return Err(refuse(
                 Code::BrowserBindingStale,
-                "browser route closed or its grant was revoked while binding",
+                "browser route closed or its grant was revoked while binding; call \
+                 get_browser_state again",
             ));
         };
         let same = |w: &mut Arc<Window>| w.session == caller.session && w.window_id == window_id;
@@ -1189,7 +1209,8 @@ impl BrowserEngine {
         match reply.await {
             Ok(Value::String(url)) if !url.is_empty() => Ok(url),
             _ => {
-                let message = "the tab's current address could not be read";
+                let message = "the tab's current address could not be read, so it cannot be \
+                     checked against the allowed sites; call get_browser_state and retry";
                 Err(refuse(Code::BrowserOriginOutsideScope, message))
             }
         }
@@ -1203,7 +1224,10 @@ impl BrowserEngine {
         };
         let url = self.live_url(cdp, tab).await?;
         let allowed = manifest.authorize_browser_url(&url);
-        allowed.map_err(|error| refuse(Code::BrowserOriginOutsideScope, error))
+        allowed.map_err(|error| {
+            let message = format!("{error}; do not work around it, ask the user to allow the site");
+            refuse(Code::BrowserOriginOutsideScope, message)
+        })
     }
 }
 
@@ -1322,11 +1346,15 @@ fn only(mut windows: Vec<Vec<Listed>>) -> Refused<Vec<Listed>> {
     match windows.len() {
         1 => Ok(windows.remove(0)),
         0 => {
-            let message = "no page of this browser matches that window";
+            let message = "no page of this browser matches that window; use the browser's main \
+                 window from list_windows, or act on it with get_window_state";
             Err(refuse(Code::BrowserWrongTargetRefused, message))
         }
         count => {
-            let message = format!("{count} browser windows match that window's title");
+            let message = format!(
+                "{count} browser windows match that window's title; retry get_browser_state once \
+                 the page you mean is the only match, or ask the user"
+            );
             Err(refuse(Code::BrowserBindingAmbiguous, message))
         }
     }

@@ -117,9 +117,10 @@ pub fn background_unavailable_error(
     let detail = reason.detail();
     cua_driver_core::delivery::background_unavailable_result(
         format!(
-            "Background delivery is not available: {detail}. Retry this action with \
-             delivery_mode:\"foreground\"; Cua Driver will activate the target window, \
-             confirm it holds the input focus, and deliver real input to it."
+            "Background delivery is not available: {detail}. Act on the element by its \
+             element_token from get_window_state if it has one. Retry this action with \
+             delivery_mode:\"foreground\" otherwise; Cua Driver will activate the target \
+             window, confirm it holds the input focus, and deliver real input to it."
         ),
         reason.code(),
         "background input is unavailable on this surface; retry this \

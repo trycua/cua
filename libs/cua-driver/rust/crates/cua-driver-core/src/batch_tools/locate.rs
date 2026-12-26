@@ -511,12 +511,6 @@ impl<'a> Locator<'a> {
                 on_screen: true,
             });
         }
-        self.listed_window(spec).await
-    }
-
-    /// Like [`Self::window`], but always confirms the window through
-    /// `list_windows`, so the result carries its app name and title.
-    pub async fn listed_window(&self, spec: &WindowSpec) -> Result<Window, Miss> {
         let mut windows = self.listed_windows(spec).await?;
         Ok(windows.remove(0))
     }

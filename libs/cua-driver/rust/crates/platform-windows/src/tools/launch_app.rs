@@ -1096,8 +1096,15 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
     let mut summary = if running {
         format!("✅ Launched {display} (pid {pid}) in background.")
     } else {
-        format!("Launched {display}, but its process (pid {pid}) has already exited.")
+        format!(
+            "Launched {display}, but its process (pid {pid}) has already exited. {}",
+            cua_driver_core::os_backend::LAUNCH_EXITED
+        )
     };
+    if running && windows_json.is_empty() {
+        summary.push(' ');
+        summary.push_str(cua_driver_core::os_backend::LAUNCH_WITHOUT_WINDOW);
+    }
     if !windows_json.is_empty() {
         summary.push_str("\n\nWindows:");
         for w in &windows_json {

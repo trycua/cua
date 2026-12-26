@@ -390,7 +390,8 @@ fn deepseek_harness_gets_a_cordis_patch_that_starts_this_driver() {
     let sandbox = Sandbox::new();
     let output = sandbox.run(&["--client", "deepseek-harness", "--no-skills"]);
     assert!(output.status.success(), "{output:?}");
-    let patch: serde_yaml::Value = serde_yaml::from_str(&stdout(&output)).expect("stdout is YAML");
+    let patch: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&stdout(&output)).expect("stdout is YAML");
     let patches = patch.as_sequence().expect("a top-level list of patches");
     assert_eq!(patches.len(), 1, "{patch:?}");
     let rows = patches[0]["insert"].as_sequence().expect("an insert patch");
@@ -406,6 +407,6 @@ fn deepseek_harness_gets_a_cordis_patch_that_starts_this_driver() {
     assert_eq!(fs::canonicalize(command).unwrap(), driver);
     assert_eq!(
         config["args"],
-        serde_yaml::from_str::<serde_yaml::Value>("[mcp]").unwrap()
+        serde_yaml_ng::from_str::<serde_yaml_ng::Value>("[mcp]").unwrap()
     );
 }

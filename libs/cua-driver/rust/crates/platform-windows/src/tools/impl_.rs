@@ -542,7 +542,8 @@ pub(crate) fn exact_window_ownership_result(
     match owner_pid {
         Some(owner_pid) if owner_pid == pid => Ok(()),
         Some(owner_pid) => Err(ToolResult::error(format!(
-            "window_id {window_id} belongs to pid {owner_pid}, not pid {pid}."
+            "window_id {window_id} belongs to pid {owner_pid}, not pid {pid}; call list_windows for a \
+             current pid and window_id."
         ))
         .with_structured(json!({
             "code": "window_target_mismatch",
@@ -552,7 +553,8 @@ pub(crate) fn exact_window_ownership_result(
             "owner_pid": owner_pid,
         }))),
         None => Err(ToolResult::error(format!(
-            "window_id {window_id} is closed, stale, or invalid."
+            "window_id {window_id} is closed, stale, or invalid; call list_windows for a current pid \
+             and window_id."
         ))
         .with_structured(json!({
             "code": "window_target_not_found",

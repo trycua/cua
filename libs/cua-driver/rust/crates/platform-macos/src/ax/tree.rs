@@ -512,8 +512,9 @@ pub(crate) fn walk_tree_reaching(
         // is past launch so sequential AX IPCs cannot stack past `timeout_ms`.
         // Launch-wait and a one-time Chromium web-content enablement wait each
         // grant a fresh `timeout_ms` for reading and walking, capped so total
-        // elapsed time stays within `2 * timeout_ms` plus at most one clamped
-        // IPC slice.
+        // elapsed time stays within `2 * timeout_ms` (plus `WEB_CONTENT_WAIT`
+        // when the Chromium enablement waits for the page tree) plus at most
+        // one clamped IPC slice.
         let mut setup_deadline = time_limit.map(|limit| Instant::now() + limit);
         let mut launch_wait = LaunchWait::new(time_limit);
         let launch_wait_started = Instant::now();
@@ -586,9 +587,17 @@ pub(crate) fn walk_tree_reaching(
             // `copy_top_level`. When the optional web-content wait ran
             // (including when it hit its deadline), refresh `setup_deadline`
             // once so `copy_top_level`, window scoping, and the tree walk still
-            // get a full clamped `timeout_ms` budget.
-            let enablement =
-                super::enablement::ensure_chromium_ax_enabled_within(pid, *app, setup_deadline);
+            // get a full clamped `timeout_ms` budget. The opt-in and the
+            // non-blocking check stay within `setup_deadline`; only the
+            // page-tree wait keeps its full `WEB_CONTENT_WAIT` window, since
+            // bounding it by a short `timeout_ms` left cold browsers with
+            // browser chrome only.
+            let enablement = super::enablement::ensure_chromium_ax_enabled_within(
+                pid,
+                *app,
+                setup_deadline,
+                super::enablement::WebContentWaitBudget::FullWindow,
+            );
             match deadline_after_enablement(
                 enablement,
                 setup_deadline,

@@ -1636,6 +1636,7 @@ impl LiveBackgroundFactsSource {
                 self.pid,
                 **app,
                 Some(self.deadline),
+                crate::ax::enablement::WebContentWaitBudget::CallerDeadline,
             )
         };
         self.chromium_ax_ensured = true;
@@ -1938,8 +1939,11 @@ impl super::backend::Native {
         let preflight_budget =
             preflight_timeout_budget(should_capture, want_tree, timeout_ms, capture_timeout_ms);
         // A launching app is waited on for up to `timeout_ms` before the walk's
-        // own `timeout_ms` starts (see `ax::launch`).
-        let backstop = std::time::Duration::from_millis(timeout_ms) * 2 + AX_WALK_BACKSTOP_GRACE;
+        // own `timeout_ms` starts (see `ax::launch`), and a freshly opted-in
+        // Chromium process gets `WEB_CONTENT_WAIT` to build its page tree.
+        let backstop = std::time::Duration::from_millis(timeout_ms) * 2
+            + crate::ax::enablement::WEB_CONTENT_WAIT
+            + AX_WALK_BACKSTOP_GRACE;
         let spawn_walk = |walk_owner: crate::windows::WindowOwner| {
             let q = view.key.query.clone();
             // A search, a driver-internal check and a full read look at every

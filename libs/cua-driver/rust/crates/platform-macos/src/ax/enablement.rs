@@ -35,7 +35,12 @@ use super::responsiveness::{
 
 const CHROMIUM_SETTLE_MAX_SECONDS: f64 = 0.5;
 const CHROMIUM_SETTLE_POLL_SECONDS: f64 = 0.05;
-const MATERIALIZE_TIMEOUT_SECONDS: f64 = 4.0;
+const MATERIALIZE_TIMEOUT_SECONDS: f64 = WEB_CONTENT_WAIT.as_secs_f64();
+/// How long a blocking read waits for a freshly opted-in Chromium process to
+/// build its page tree. The wait keeps this window even when the caller's own
+/// walk budget is shorter: a 1 s `get_window_state` cut it to 1 s, which a cold
+/// browser cannot meet, so the first read held browser chrome only.
+pub(crate) const WEB_CONTENT_WAIT: Duration = Duration::from_millis(4_000);
 const MATERIALIZE_POLL_SECONDS: f64 = 0.1;
 const MATERIALIZE_MAX_ATTEMPTS: u32 = 3;
 const MATERIALIZE_RETRY_BACKOFF_SECONDS: f64 = 30.0;
@@ -67,6 +72,12 @@ enum Wait {
     TimedOut {
         attempts: u32,
         attempted_at: Instant,
+    },
+    /// The opt-in was accepted, but the caller's deadline ended the wait for
+    /// the page tree before [`WEB_CONTENT_WAIT`] ran. That is not a timeout
+    /// of the app: the next read waits again at once.
+    Interrupted {
+        prior_timeouts: u32,
     },
     Refused {
         prior_timeouts: u32,
@@ -143,6 +154,7 @@ fn next_attempt(
     }
     let (timeouts, attempted_at, backoff_seconds) = match cached.wait {
         Wait::Complete | Wait::NotNeeded => return Attempt::Skip,
+        Wait::Interrupted { prior_timeouts } => return Attempt::Run { prior_timeouts },
         Wait::TimedOut {
             attempts,
             attempted_at,
@@ -183,11 +195,43 @@ fn check_outcome(
     }
 }
 
+/// How one blocking wait for the page tree ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeWait {
+    Materialized,
+    /// The whole [`WEB_CONTENT_WAIT`] window ran without page content.
+    Exhausted,
+    /// The caller's deadline ended the wait before that window ran.
+    CutShort,
+}
+
+/// How long the blocking page-tree wait may run once the opt-in is accepted.
+/// The non-blocking check and the opt-in itself always stay within the
+/// caller's deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WebContentWaitBudget {
+    /// A blocking tree read: the wait runs until the caller's deadline, but
+    /// never shorter than [`WEB_CONTENT_WAIT`] from the moment it starts. The
+    /// caller grants a fresh walk budget afterwards.
+    FullWindow,
+    /// A bounded probe that cannot overrun its deadline: the wait ends at the
+    /// caller's deadline. A wait cut short this way is `Wait::Interrupted`,
+    /// so the next tree read waits again.
+    CallerDeadline,
+}
+
+/// The deadline for the blocking page-tree wait: the caller's `deadline`, but
+/// never sooner than [`WEB_CONTENT_WAIT`] after `now`. Each AX call in the wait
+/// is still clamped to it, so a hung app stays bounded.
+fn web_content_wait_deadline(deadline: Option<Instant>, now: Instant) -> Option<Instant> {
+    deadline.map(|deadline| deadline.max(now + WEB_CONTENT_WAIT))
+}
+
 fn wait_outcome(
     opt_in: AccessibilityOptIn,
     prior_timeouts: u32,
     attempted_at: Instant,
-    await_tree: impl FnOnce(bool) -> bool,
+    await_tree: impl FnOnce(bool) -> TreeWait,
 ) -> Option<Wait> {
     match opt_in {
         AccessibilityOptIn::NotAccepted => None,
@@ -204,13 +248,13 @@ fn wait_outcome(
         | AccessibilityOptIn::Deferred => {
             // Writing a deferred opt-in again restarts the app's countdown.
             let reassert = opt_in != AccessibilityOptIn::Deferred;
-            Some(if await_tree(reassert) {
-                Wait::Complete
-            } else {
-                Wait::TimedOut {
+            Some(match await_tree(reassert) {
+                TreeWait::Materialized => Wait::Complete,
+                TreeWait::Exhausted => Wait::TimedOut {
                     attempts: prior_timeouts + 1,
                     attempted_at,
-                }
+                },
+                TreeWait::CutShort => Wait::Interrupted { prior_timeouts },
             })
         }
     }
@@ -463,7 +507,8 @@ fn await_web_content_until(
 ///
 /// `app_element` must be a valid application `AXUIElementRef` for `pid`.
 pub unsafe fn ensure_chromium_ax_enabled(pid: i32, app_element: AXUIElementRef) {
-    let _ = ensure_chromium_ax_enabled_within(pid, app_element, None);
+    let _ =
+        ensure_chromium_ax_enabled_within(pid, app_element, None, WebContentWaitBudget::FullWindow);
 }
 
 /// Outcome of [`ensure_chromium_ax_enabled_within`].
@@ -479,10 +524,12 @@ pub(crate) enum ChromiumEnablement {
     /// so the wait does not starve them.
     Waited,
     /// Ran the Chromium web-content wait and hit the wait deadline (or
-    /// materialization cap) before page content appeared. `Wait::TimedOut` is
-    /// recorded when the process lifetime is readable so later reads probe
-    /// again without blocking; callers should grant a fresh budget to read
-    /// native window controls.
+    /// materialization cap) before page content appeared. When the process
+    /// lifetime is readable, `Wait::TimedOut` is recorded after a full
+    /// [`WEB_CONTENT_WAIT`] (later reads probe again without blocking) and
+    /// `Wait::Interrupted` after a caller deadline cut the wait short (the next
+    /// read waits again); callers should grant a fresh budget to read native
+    /// window controls.
     WebContentTimedOut,
     /// Stopped fail-closed on an AX IPC failure (such as an unresponsive
     /// application, a timed-out opt-in, or a timed-out non-blocking check).
@@ -505,10 +552,11 @@ fn run_chromium_enablement(
     cached: Option<ProcessEnablement>,
     stamp: Option<ProcessStartStamp>,
     deadline: Option<Instant>,
+    budget: WebContentWaitBudget,
     mut now: impl FnMut() -> Instant,
     is_chromium: impl FnOnce() -> bool,
-    mut enable: impl FnMut() -> (AccessibilityOptIn, Option<AxIpcStop>),
-    mut probe: impl FnMut() -> (WebContent, Option<AxIpcStop>),
+    mut enable: impl FnMut(Option<Instant>) -> (AccessibilityOptIn, Option<AxIpcStop>),
+    mut probe: impl FnMut(Option<Instant>) -> (WebContent, Option<AxIpcStop>),
     mut settle: impl FnMut(f64),
 ) -> (Option<Wait>, ChromiumEnablement) {
     let attempted_at = now();
@@ -530,12 +578,12 @@ fn run_chromium_enablement(
             else {
                 return (None, ChromiumEnablement::Immediate);
             };
-            let (content, probe_stop) = probe();
+            let (content, probe_stop) = probe(deadline);
             if let Some(stop) = probe_stop {
                 return (None, ChromiumEnablement::Stopped(stop));
             }
             let reasserted_at = if reassert && content == WebContent::Absent {
-                let (_, stop) = enable();
+                let (_, stop) = enable(deadline);
                 if let Some(stop) = stop {
                     return (None, ChromiumEnablement::Stopped(stop));
                 }
@@ -547,21 +595,29 @@ fn run_chromium_enablement(
             return (Some(wait), ChromiumEnablement::Immediate);
         }
     };
-    let (opt_in, initial_stop) = resolve_chromium_opt_in(is_chromium, &mut enable);
+    let (opt_in, initial_stop) = resolve_chromium_opt_in(is_chromium, || enable(deadline));
     if let Some(stop) = initial_stop {
         return (None, ChromiumEnablement::Stopped(stop));
     }
     let ipc_stop = std::cell::Cell::new(None);
     let outcome = wait_outcome(opt_in, prior_timeouts, attempted_at, |reassert| {
+        // Only the wait itself may outlast the caller's deadline. Its window
+        // and its classification share one start instant, so a full window
+        // that ran out is never mistaken for one the caller cut short.
+        let wait_started = now();
+        let wait_deadline = match budget {
+            WebContentWaitBudget::FullWindow => web_content_wait_deadline(deadline, wait_started),
+            WebContentWaitBudget::CallerDeadline => deadline,
+        };
         let materialized = std::cell::Cell::new(false);
         let _ = await_web_content_until(
-            deadline,
+            wait_deadline,
             &mut now,
             || {
                 if ipc_stop.get().is_some() {
                     return WebContent::Absent;
                 }
-                let (content, stop) = probe();
+                let (content, stop) = probe(wait_deadline);
                 if stop.is_some() {
                     ipc_stop.set(stop);
                     return WebContent::Absent;
@@ -573,7 +629,7 @@ fn run_chromium_enablement(
             },
             || {
                 if reassert && ipc_stop.get().is_none() {
-                    let (_, stop) = enable();
+                    let (_, stop) = enable(wait_deadline);
                     if stop.is_some() {
                         ipc_stop.set(stop);
                     }
@@ -585,7 +641,13 @@ fn run_chromium_enablement(
                 }
             },
         );
-        materialized.get() && ipc_stop.get() != Some(AxIpcStop::AppUnresponsive)
+        if materialized.get() && ipc_stop.get() != Some(AxIpcStop::AppUnresponsive) {
+            TreeWait::Materialized
+        } else if wait_deadline.is_some_and(|d| d < wait_started + WEB_CONTENT_WAIT) {
+            TreeWait::CutShort
+        } else {
+            TreeWait::Exhausted
+        }
     });
     if ipc_stop.get() == Some(AxIpcStop::AppUnresponsive) {
         return (
@@ -600,13 +662,16 @@ fn run_chromium_enablement(
     // native controls on cold Chromium windows.
     let result = match outcome {
         Some(Wait::Complete) => ChromiumEnablement::Waited,
-        Some(Wait::TimedOut { .. }) => ChromiumEnablement::WebContentTimedOut,
+        Some(Wait::TimedOut { .. } | Wait::Interrupted { .. }) => {
+            ChromiumEnablement::WebContentTimedOut
+        }
         Some(Wait::NotNeeded | Wait::Refused { .. }) | None => ChromiumEnablement::Immediate,
     };
     (outcome, result)
 }
 
-/// [`ensure_chromium_ax_enabled`] bounded by `deadline`. Checks
+/// [`ensure_chromium_ax_enabled`] bounded by `deadline`; `budget` says whether
+/// the blocking page-tree wait may run its full [`WEB_CONTENT_WAIT`]. Checks
 /// [`is_chromium_family`] before sending any `AXManualAccessibility` IPC and
 /// returns a [`ChromiumEnablement`] distinguishing immediate returns,
 /// completed or timed-out web-content waits, and fail-closed [`AxIpcStop`]
@@ -619,6 +684,7 @@ pub(crate) unsafe fn ensure_chromium_ax_enabled_within(
     pid: i32,
     app_element: AXUIElementRef,
     deadline: Option<Instant>,
+    budget: WebContentWaitBudget,
 ) -> ChromiumEnablement {
     let stamp = process_start_stamp(pid);
     let cached = ENABLEMENT_STATE
@@ -629,10 +695,11 @@ pub(crate) unsafe fn ensure_chromium_ax_enabled_within(
         cached,
         stamp,
         deadline,
+        budget,
         Instant::now,
         || is_chromium_family(pid),
-        || enable_chromium_accessibility_within(app_element, deadline, || true),
-        || probe_web_content_within(app_element, deadline),
+        |deadline| enable_chromium_accessibility_within(app_element, deadline, || true),
+        |deadline| probe_web_content_within(app_element, deadline),
         pump_for,
     );
     if let (Some(stamp), Some(wait)) = (stamp, next_wait) {
@@ -659,7 +726,8 @@ fn pending(cached: Option<&ProcessEnablement>, observed: Option<ProcessStartStam
     matches!(
         (cached, observed),
         (Some(cached), Some(observed))
-            if cached.stamp == observed && matches!(cached.wait, Wait::TimedOut { .. })
+            if cached.stamp == observed
+                && matches!(cached.wait, Wait::TimedOut { .. } | Wait::Interrupted { .. })
     )
 }
 
@@ -1022,24 +1090,29 @@ mod tests {
                     reassert, may_reassert,
                     "{opt_in:?}: writing a deferred opt-in again restarts Chrome's countdown"
                 );
-                true
+                TreeWait::Materialized
             });
             assert_eq!(ready, Some(Wait::Complete));
             assert_eq!(polls.get(), 1, "{opt_in:?} must wait for the web tree");
             assert_eq!(
-                wait_outcome(opt_in, 1, now, |_| false),
+                wait_outcome(opt_in, 1, now, |_| TreeWait::Exhausted),
                 Some(Wait::TimedOut {
                     attempts: 2,
                     attempted_at: now
                 }),
                 "{opt_in:?}: a tree that never appears is a timeout, not Complete"
             );
+            assert_eq!(
+                wait_outcome(opt_in, 1, now, |_| TreeWait::CutShort),
+                Some(Wait::Interrupted { prior_timeouts: 1 }),
+                "{opt_in:?}: a wait the caller cut short is not a timeout of the app"
+            );
         }
         let polls = Cell::new(0u32);
         assert_eq!(
             wait_outcome(AccessibilityOptIn::NotNeeded, 0, now, |_| {
                 polls.set(polls.get() + 1);
-                false
+                TreeWait::Exhausted
             }),
             Some(Wait::NotNeeded),
             "a native app needs no enablement"
@@ -1047,7 +1120,7 @@ mod tests {
         assert_eq!(
             wait_outcome(AccessibilityOptIn::NotAccepted, 0, now, |_| {
                 polls.set(polls.get() + 1);
-                false
+                TreeWait::Exhausted
             }),
             None
         );
@@ -1062,7 +1135,7 @@ mod tests {
         let polls = Cell::new(0u32);
         let wait = wait_outcome(AccessibilityOptIn::Refused, 1, now, |_| {
             polls.set(polls.get() + 1);
-            false
+            TreeWait::Exhausted
         });
         assert_eq!(polls.get(), 0, "a refusal must not pay the wait");
 
@@ -1087,7 +1160,9 @@ mod tests {
         let now = Instant::now();
         let stamp = (100, 10);
 
-        let wait = wait_outcome(AccessibilityOptIn::ManualAccessibility, 0, now, |_| true);
+        let wait = wait_outcome(AccessibilityOptIn::ManualAccessibility, 0, now, |_| {
+            TreeWait::Materialized
+        });
         assert_eq!(wait, Some(Wait::Complete));
 
         let cached = ProcessEnablement {
@@ -1107,7 +1182,9 @@ mod tests {
         let stamp = (100, 10);
         let backoff = Duration::from_secs_f64(MATERIALIZE_RETRY_BACKOFF_SECONDS);
 
-        let wait = wait_outcome(AccessibilityOptIn::ManualAccessibility, 0, now, |_| false);
+        let wait = wait_outcome(AccessibilityOptIn::ManualAccessibility, 0, now, |_| {
+            TreeWait::Exhausted
+        });
         assert_eq!(
             wait,
             Some(Wait::TimedOut {
@@ -1387,10 +1464,10 @@ mod tests {
     #[test]
     fn web_content_wait_exhausting_deadline_records_timeout_and_requests_fresh_walk_budget() {
         let stamp = (100, 10);
-        let budget = Duration::from_secs(1);
+        let budget = WEB_CONTENT_WAIT;
 
-        // Case 1: polling sleeps across the entire 1000 ms deadline without
-        // finding web content. Records Wait::TimedOut and returns
+        // Case 1: polling sleeps across the entire WEB_CONTENT_WAIT deadline
+        // without finding web content. Records Wait::TimedOut and returns
         // WebContentTimedOut so the walker refreshes the budget for native
         // controls, and the follow-up read takes the non-blocking Check path.
         let t0 = Instant::now();
@@ -1402,14 +1479,15 @@ mod tests {
             None,
             Some(stamp),
             deadline,
+            WebContentWaitBudget::FullWindow,
             || clock.get(),
             || true,
-            || {
+            |_| {
                 enables.set(enables.get() + 1);
                 clock.set(clock.get() + Duration::from_millis(5));
                 (AccessibilityOptIn::ManualAccessibility, None)
             },
-            || (WebContent::Absent, None),
+            |_| (WebContent::Absent, None),
             |secs| {
                 settles.set(settles.get() + 1);
                 clock.set(clock.get() + Duration::from_secs_f64(secs));
@@ -1422,7 +1500,7 @@ mod tests {
         assert_eq!(next_wait, Some(expected_wait));
         assert_eq!(outcome, ChromiumEnablement::WebContentTimedOut);
         assert_eq!(outcome.ipc_stop(), None);
-        assert_eq!(enables.get(), 1);
+        assert_eq!(enables.get(), 2, "the opt-in, then one re-assert midway");
         assert!(settles.get() >= 1);
         assert!(clock.get() >= t0 + budget);
 
@@ -1435,10 +1513,11 @@ mod tests {
             cached,
             Some(stamp),
             Some(clock.get() + budget),
+            WebContentWaitBudget::FullWindow,
             || clock.get(),
             || panic!("cached TimedOut entry must not re-check is_chromium"),
-            || panic!("Check before backoff must not reassert opt-in"),
-            || {
+            |_| panic!("Check before backoff must not reassert opt-in"),
+            |_| {
                 check_probes.set(check_probes.get() + 1);
                 (WebContent::Absent, None)
             },
@@ -1458,10 +1537,11 @@ mod tests {
             None,
             Some(stamp),
             Some(t1 + budget),
+            WebContentWaitBudget::FullWindow,
             || clock.get(),
             || true,
-            || (AccessibilityOptIn::ManualAccessibility, None),
-            || {
+            |_| (AccessibilityOptIn::ManualAccessibility, None),
+            |_| {
                 probes.set(probes.get() + 1);
                 clock.set(t1 + budget + Duration::from_millis(5));
                 (WebContent::Absent, Some(AxIpcStop::Timeout))
@@ -1488,10 +1568,11 @@ mod tests {
             None,
             Some(stamp),
             Some(t2 + budget),
+            WebContentWaitBudget::FullWindow,
             || clock.get(),
             || true,
-            || (AccessibilityOptIn::ManualAccessibility, None),
-            || {
+            |_| (AccessibilityOptIn::ManualAccessibility, None),
+            |_| {
                 let n = probes.get();
                 probes.set(n + 1);
                 if n == 0 {
@@ -1518,10 +1599,11 @@ mod tests {
                 complete,
                 Some(stamp),
                 Some(t2 + budget),
+                WebContentWaitBudget::FullWindow,
                 || t2,
                 || panic!("cache hit must not check is_chromium"),
-                || panic!("cache hit must not call enable"),
-                || panic!("cache hit must not probe"),
+                |_| panic!("cache hit must not call enable"),
+                |_| panic!("cache hit must not probe"),
                 |_| panic!("cache hit must not settle"),
             ),
             (None, ChromiumEnablement::Immediate)
@@ -1535,14 +1617,273 @@ mod tests {
                 None,
                 Some(stamp),
                 Some(t2 + budget),
+                WebContentWaitBudget::FullWindow,
                 || t2,
                 || is_chromium,
-                || (opt_in, None),
-                || panic!("{opt_in:?} must not probe"),
+                |_| (opt_in, None),
+                |_| panic!("{opt_in:?} must not probe"),
                 |_| panic!("{opt_in:?} must not settle"),
             );
             assert_eq!(outcome, ChromiumEnablement::Immediate, "{opt_in:?}");
         }
+    }
+
+    #[test]
+    fn a_short_caller_budget_does_not_shorten_the_page_tree_wait() {
+        let t0 = Instant::now();
+        assert_eq!(web_content_wait_deadline(None, t0), None);
+        assert_eq!(
+            web_content_wait_deadline(Some(t0 + Duration::from_secs(1)), t0),
+            Some(t0 + WEB_CONTENT_WAIT),
+            "a 1 s walk budget still gives the page tree the whole wait"
+        );
+        let long = t0 + WEB_CONTENT_WAIT + Duration::from_secs(5);
+        assert_eq!(web_content_wait_deadline(Some(long), t0), Some(long));
+
+        // A cold browser that builds its page tree 2.5 s after the opt-in is
+        // found by a read whose own budget is the 1 s default.
+        let stamp = (100, 10);
+        let clock = Cell::new(t0);
+        let appears_at = t0 + Duration::from_millis(2_500);
+        let (next_wait, outcome) = run_chromium_enablement(
+            None,
+            Some(stamp),
+            Some(t0 + Duration::from_secs(1)),
+            WebContentWaitBudget::FullWindow,
+            || clock.get(),
+            || true,
+            |_| (AccessibilityOptIn::ManualAccessibility, None),
+            |_| {
+                if clock.get() >= appears_at {
+                    (WebContent::Present { nodes: 40 }, None)
+                } else {
+                    (WebContent::Absent, None)
+                }
+            },
+            |secs| clock.set(clock.get() + Duration::from_secs_f64(secs)),
+        );
+        assert_eq!(next_wait, Some(Wait::Complete));
+        assert_eq!(outcome, ChromiumEnablement::Waited);
+    }
+
+    #[test]
+    fn a_wait_cut_short_by_the_caller_waits_again_on_the_next_read() {
+        // The background-facts probe has a 500 ms deadline it must not overrun.
+        let stamp = (100, 10);
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let (next_wait, outcome) = run_chromium_enablement(
+            None,
+            Some(stamp),
+            Some(t0 + Duration::from_millis(500)),
+            WebContentWaitBudget::CallerDeadline,
+            || clock.get(),
+            || true,
+            |_| (AccessibilityOptIn::ManualAccessibility, None),
+            |_| (WebContent::Absent, None),
+            |secs| clock.set(clock.get() + Duration::from_secs_f64(secs)),
+        );
+        let interrupted = Wait::Interrupted { prior_timeouts: 0 };
+        assert_eq!(next_wait, Some(interrupted));
+        assert_eq!(outcome, ChromiumEnablement::WebContentTimedOut);
+        assert!(
+            clock.get() <= t0 + Duration::from_millis(500),
+            "a caller-bounded wait ends at the caller's deadline"
+        );
+        let cached = ProcessEnablement {
+            stamp,
+            wait: interrupted,
+        };
+        assert!(
+            pending(Some(&cached), Some(stamp)),
+            "page content is still pending"
+        );
+        assert!(
+            opted_in(Some(&cached), Some(stamp)),
+            "the opt-in was accepted"
+        );
+        assert_eq!(
+            next_attempt(Some(&cached), Some(stamp), clock.get()),
+            Attempt::Run { prior_timeouts: 0 },
+            "the next read waits again at once, with no backoff"
+        );
+
+        // The next blocking read gets the whole window and finds the tree.
+        let t1 = clock.get();
+        let appears_at = t1 + Duration::from_secs(2);
+        let (next_wait, outcome) = run_chromium_enablement(
+            Some(cached),
+            Some(stamp),
+            Some(t1 + Duration::from_secs(1)),
+            WebContentWaitBudget::FullWindow,
+            || clock.get(),
+            || true,
+            |_| (AccessibilityOptIn::ManualAccessibility, None),
+            |_| {
+                if clock.get() >= appears_at {
+                    (WebContent::Present { nodes: 40 }, None)
+                } else {
+                    (WebContent::Absent, None)
+                }
+            },
+            |secs| clock.set(clock.get() + Duration::from_secs_f64(secs)),
+        );
+        assert_eq!(next_wait, Some(Wait::Complete));
+        assert_eq!(outcome, ChromiumEnablement::Waited);
+    }
+
+    #[test]
+    fn a_full_window_that_runs_out_is_a_timeout_even_when_the_clock_moved_before_it() {
+        // The opt-in and the steps before it take time, so the wait starts
+        // after `attempted_at`. A whole window that runs out must still be
+        // Wait::TimedOut, never Wait::Interrupted, or every read would block
+        // for WEB_CONTENT_WAIT again.
+        let stamp = (100, 10);
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let caller_deadline = Some(t0 + Duration::from_millis(1_000));
+        let probe_deadlines = RefCell::new(Vec::new());
+        let (next_wait, outcome) = run_chromium_enablement(
+            None,
+            Some(stamp),
+            caller_deadline,
+            WebContentWaitBudget::FullWindow,
+            || clock.get(),
+            || {
+                clock.set(clock.get() + Duration::from_nanos(1));
+                true
+            },
+            |_| {
+                clock.set(clock.get() + Duration::from_millis(3));
+                (AccessibilityOptIn::ManualAccessibility, None)
+            },
+            |deadline| {
+                probe_deadlines.borrow_mut().push(deadline);
+                (WebContent::Absent, None)
+            },
+            |secs| clock.set(clock.get() + Duration::from_secs_f64(secs)),
+        );
+        let timed_out = Wait::TimedOut {
+            attempts: 1,
+            attempted_at: t0,
+        };
+        assert_eq!(next_wait, Some(timed_out));
+        assert_eq!(outcome, ChromiumEnablement::WebContentTimedOut);
+        let wait_started = t0 + Duration::from_nanos(1) + Duration::from_millis(3);
+        assert!(clock.get() >= wait_started + WEB_CONTENT_WAIT);
+        assert!(
+            probe_deadlines
+                .borrow()
+                .iter()
+                .all(|d| *d == Some(wait_started + WEB_CONTENT_WAIT)),
+            "every probe in the wait uses the window measured from its start"
+        );
+
+        // The next read only checks, without waiting, until the backoff ends.
+        let cached = ProcessEnablement {
+            stamp,
+            wait: timed_out,
+        };
+        assert_eq!(
+            next_attempt(Some(&cached), Some(stamp), clock.get()),
+            Attempt::Check { reassert: false }
+        );
+        let t1 = clock.get();
+        let (check_wait, check_outcome) = run_chromium_enablement(
+            Some(cached),
+            Some(stamp),
+            Some(t1 + Duration::from_millis(1_000)),
+            WebContentWaitBudget::FullWindow,
+            || clock.get(),
+            || panic!("Check must not call is_chromium"),
+            |_| panic!("Check before backoff must not reassert"),
+            |_| (WebContent::Absent, None),
+            |_| panic!("Check must not wait"),
+        );
+        assert_eq!(check_wait, Some(timed_out));
+        assert_eq!(check_outcome, ChromiumEnablement::Immediate);
+        assert_eq!(clock.get(), t1, "the follow-up read does not stall");
+    }
+
+    #[test]
+    fn the_check_and_the_opt_in_stay_within_a_short_caller_deadline() {
+        let stamp = (100, 10);
+        let t0 = Instant::now();
+
+        // A first read with a 200 ms budget: the opt-in gets the caller's
+        // deadline; only the wait after it gets the full window.
+        let clock = Cell::new(t0);
+        let short = Some(t0 + Duration::from_millis(200));
+        let enable_deadlines = RefCell::new(Vec::new());
+        let probe_deadlines = RefCell::new(Vec::new());
+        let _ = run_chromium_enablement(
+            None,
+            Some(stamp),
+            short,
+            WebContentWaitBudget::FullWindow,
+            || clock.get(),
+            || true,
+            |deadline| {
+                enable_deadlines.borrow_mut().push(deadline);
+                clock.set(clock.get() + Duration::from_millis(50));
+                (AccessibilityOptIn::ManualAccessibility, None)
+            },
+            |deadline| {
+                probe_deadlines.borrow_mut().push(deadline);
+                (WebContent::Absent, None)
+            },
+            |secs| clock.set(clock.get() + Duration::from_secs_f64(secs)),
+        );
+        let wait_deadline = Some(t0 + Duration::from_millis(50) + WEB_CONTENT_WAIT);
+        let enables = enable_deadlines.borrow();
+        assert_eq!(
+            enables.first(),
+            Some(&short),
+            "the opt-in uses the caller deadline"
+        );
+        assert!(
+            enables[1..].iter().all(|d| *d == wait_deadline),
+            "re-asserts inside the wait use the wait deadline"
+        );
+        assert!(probe_deadlines.borrow().iter().all(|d| *d == wait_deadline));
+
+        // A cached timeout: the non-blocking check and its re-assert after the
+        // backoff use the caller's 1000 ms deadline, not a stretched one.
+        let cached = Some(ProcessEnablement {
+            stamp,
+            wait: Wait::TimedOut {
+                attempts: MATERIALIZE_MAX_ATTEMPTS,
+                attempted_at: t0,
+            },
+        });
+        let due = t0 + Duration::from_secs_f64(MATERIALIZE_RETRY_BACKOFF_SECONDS);
+        assert_eq!(
+            next_attempt(cached.as_ref(), Some(stamp), due),
+            Attempt::Check { reassert: true }
+        );
+        let caller = Some(due + Duration::from_millis(1_000));
+        let enable_deadlines = RefCell::new(Vec::new());
+        let probe_deadlines = RefCell::new(Vec::new());
+        let (_, outcome) = run_chromium_enablement(
+            cached,
+            Some(stamp),
+            caller,
+            WebContentWaitBudget::FullWindow,
+            || due,
+            || panic!("Check must not call is_chromium"),
+            |deadline| {
+                enable_deadlines.borrow_mut().push(deadline);
+                (AccessibilityOptIn::ManualAccessibility, None)
+            },
+            |deadline| {
+                probe_deadlines.borrow_mut().push(deadline);
+                (WebContent::Absent, None)
+            },
+            |_| panic!("Check must not wait"),
+        );
+        assert_eq!(outcome, ChromiumEnablement::Immediate);
+        assert_eq!(*probe_deadlines.borrow(), vec![caller]);
+        assert_eq!(*enable_deadlines.borrow(), vec![caller]);
     }
 
     #[test]
@@ -1559,10 +1900,11 @@ mod tests {
                     None,
                     Some(stamp),
                     Some(t0 + budget),
+                    WebContentWaitBudget::FullWindow,
                     || t0,
                     || true,
-                    || (AccessibilityOptIn::NotAccepted, Some(stop)),
-                    || panic!("initial {stop:?} must not probe"),
+                    |_| (AccessibilityOptIn::NotAccepted, Some(stop)),
+                    |_| panic!("initial {stop:?} must not probe"),
                     |_| panic!("initial {stop:?} must not settle"),
                 ),
                 (None, ChromiumEnablement::Stopped(stop)),
@@ -1578,10 +1920,11 @@ mod tests {
                 None,
                 Some(stamp),
                 Some(t0 + budget),
+                WebContentWaitBudget::FullWindow,
                 || t0,
                 || true,
-                || (AccessibilityOptIn::ManualAccessibility, None),
-                || {
+                |_| (AccessibilityOptIn::ManualAccessibility, None),
+                |_| {
                     probes.set(probes.get() + 1);
                     (WebContent::Absent, Some(AxIpcStop::AppUnresponsive))
                 },
@@ -1602,9 +1945,10 @@ mod tests {
                 None,
                 Some(stamp),
                 Some(t0 + budget),
+                WebContentWaitBudget::FullWindow,
                 || t0,
                 || true,
-                || {
+                |_| {
                     let n = enables.get();
                     enables.set(n + 1);
                     if n == 0 {
@@ -1616,7 +1960,7 @@ mod tests {
                         )
                     }
                 },
-                || (WebContent::Present { nodes: 8 }, None),
+                |_| (WebContent::Present { nodes: 8 }, None),
                 |_| panic!("AppUnresponsive reassert must not sleep"),
             ),
             (
@@ -1641,10 +1985,11 @@ mod tests {
                     cached,
                     Some(stamp),
                     Some(t0 + budget),
+                    WebContentWaitBudget::FullWindow,
                     || t0,
                     || panic!("Check must not call is_chromium"),
-                    || panic!("Check probe stop must not call enable"),
-                    || (WebContent::Absent, Some(stop)),
+                    |_| panic!("Check probe stop must not call enable"),
+                    |_| (WebContent::Absent, Some(stop)),
                     |_| panic!("Check must not sleep"),
                 ),
                 (None, ChromiumEnablement::Stopped(stop)),
@@ -1655,10 +2000,11 @@ mod tests {
                     cached,
                     Some(stamp),
                     Some(due + budget),
+                    WebContentWaitBudget::FullWindow,
                     || due,
                     || panic!("Check must not call is_chromium"),
-                    || (AccessibilityOptIn::NotAccepted, Some(stop)),
-                    || (WebContent::Absent, None),
+                    |_| (AccessibilityOptIn::NotAccepted, Some(stop)),
+                    |_| (WebContent::Absent, None),
                     |_| panic!("Check must not sleep"),
                 ),
                 (None, ChromiumEnablement::Stopped(stop)),

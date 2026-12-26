@@ -30,9 +30,10 @@
 //! Scope: left-button taps (single/double/triple). Right/middle have no clean
 //! touch mapping; callers fall back to their existing routing for those.
 
+use crate::focus::{ForegroundHold, FOREGROUND_HOLDS};
 use anyhow::{bail, Result};
 use core::ffi::c_void;
-use cua_driver_core::desktop_state::{desktop, Dispatch, ForegroundHold};
+use cua_driver_core::desktop_state::{desktop, Dispatch};
 use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::Duration;
@@ -69,7 +70,7 @@ const FOREGROUND_ANSWER_MS: u32 = 250;
 /// Prevent other processes from taking the foreground during a background
 /// launch. Windows clears this lock itself on genuine user input.
 pub(crate) fn hold_foreground() -> Option<ForegroundHold> {
-    desktop().hold_foreground(|lock| {
+    FOREGROUND_HOLDS.hold(|lock| {
         let done = unsafe { LockSetForegroundWindow(if lock { LSFW_LOCK } else { LSFW_UNLOCK }) };
         tracing::debug!(target: "launch_app.focus_lock", lock, ?done, "background launch");
         done.is_ok()

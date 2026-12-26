@@ -21,6 +21,7 @@ pub use action::Request;
 pub mod delivery;
 pub mod focus_guard;
 pub mod foreground;
+pub(crate) mod handback;
 mod hover;
 /// Low-latency ordered input batches for one target (embedders).
 pub mod interactive;
@@ -34,9 +35,9 @@ pub(crate) use xtest_drag::send_gtk3_drag;
 /// auto/background/foreground semantics (embedders).
 pub mod targeted;
 
-pub use cua_driver_core::desktop_state::FocusGuardReport;
 pub use focus_guard::FocusSnapshot;
 pub use foreground::{ForegroundOptions, ForegroundReport};
+pub use handback::FocusGuardReport;
 pub use hover::{
     clamp_dwell as clamp_hover_dwell, send_real_pointer_hover, send_virtual_pointer_hover,
     HoverObservation, HoverPopup, VirtualPointerHover, MPX_HOVER_PATH, REAL_HOVER_PATH,

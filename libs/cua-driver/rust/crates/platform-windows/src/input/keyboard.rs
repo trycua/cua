@@ -38,11 +38,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GA_PARENT, GUITHREADINFO, GWL_STYLE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
+use crate::foreground_error::{restores_previous, ForegroundNotRestored, TypingTurn};
 use crate::win32::edit::{is_edit_class, ES_READONLY};
 use crate::win32::{foreground_matches_target_or_owned_window, windows::ForegroundTarget};
-use cua_driver_core::desktop_state::foreground::{
-    restores_previous, ForegroundNotRestored, TypingTurn,
-};
 use cua_driver_core::pacing;
 use cua_driver_core::unfocused_text::UnfocusedTextProbe;
 

@@ -277,7 +277,7 @@ async fn protect_launch(
     pid: i32,
     prior: i32,
     watch: cua_driver_core::desktop_state::UndoWatch,
-    wildcard: Option<cua_driver_core::desktop_state::SuppressionLease>,
+    wildcard: Option<crate::focus::undo::SuppressionLease>,
     slow: bool,
 ) -> bool {
     use std::time::Duration;

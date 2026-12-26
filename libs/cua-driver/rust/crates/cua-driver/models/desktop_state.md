@@ -48,8 +48,9 @@ stateDiagram-v2
 ```
 
 The shared event stream can serve read-only subscribers in either state.
-Only the background machine owns the focus loan, activation generation,
-suppression leases and order watchers. The request’s cancellation signal
+Only the background machine owns the focus loan and activation generation.
+On macOS `platform-macos/src/focus.rs` owns the suppression leases and order
+watchers, each bound to that generation. The request’s cancellation signal
 and the physical input lane apply in both states. In
 `cua-driver-core/src/desktop_state/machine.rs` one clock, `era`, is both the
 mode and the activation generation: it is odd while the desktop is isolated,

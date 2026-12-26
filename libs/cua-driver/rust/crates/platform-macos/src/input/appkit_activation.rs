@@ -33,10 +33,8 @@
 //! actions of a burst and posts the deactivation when the burst goes quiet,
 //! so the app is never left believing it is active.
 
-use cua_driver_core::desktop_state::{
-    desktop,
-    foreground::{ActivationLease, AppActivation, NotActivated},
-};
+use crate::focus::focus_state;
+use crate::focus::held_app::{ActivationLease, AppActivation, NotActivated};
 use std::time::Duration;
 
 /// `NSEventTypeAppKitDefined`.
@@ -66,7 +64,7 @@ impl AppActivation for AppKit {
 /// activation. When it cannot be confirmed no input may be sent, because GDK
 /// would activate itself and raise the app.
 pub fn hold_active(pid: i32, window_id: u32) -> Result<ActivationLease, String> {
-    desktop()
+    focus_state()
         .hold_active(&AppKit, pid, window_id)
         .map_err(|error| match error {
             NotActivated::Busy => format!(

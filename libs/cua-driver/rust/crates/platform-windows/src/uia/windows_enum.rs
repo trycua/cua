@@ -1054,6 +1054,9 @@ where
     .map_err(|_| ())
 }
 
+/// Live `IsEnabled` and center; `None` where the read failed.
+pub(crate) type EnabledCenter = (Option<bool>, Option<(i32, i32)>);
+
 /// Whether the retained element is enabled, and its live center when that lies
 /// inside `hwnd`, in one bounded call. Whether the element is off screen is not
 /// read: a covered window still takes posted clicks. A failed read never yields
@@ -1062,7 +1065,7 @@ pub(crate) fn enabled_center_bounded(
     pid: u32,
     hwnd: u64,
     target: &RetainedElement,
-) -> Result<(Option<bool>, Option<(i32, i32)>), ()> {
+) -> Result<EnabledCenter, ()> {
     read_element_bounded(
         pid,
         target,

@@ -576,3 +576,32 @@ async fn a_read_already_running_when_the_caller_is_told_does_not_clear_the_stop(
     assert_ne!(sent.is_error, Some(true), "{sent:?}");
     preemption::disarm();
 }
+
+#[tokio::test]
+async fn sessions_that_are_one_caller_are_told_and_cleared_together() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+    double_escape(&controller);
+    quiet().await;
+    let agent = || Dispatch::current().with_preemption_caller("agent".into());
+    let refused = agent().scope(call(&h, "click", window("lookup"))).await;
+    assert_eq!(code(&refused).as_deref(), Some("double_escape_abort"));
+    // A viewer's read, outside the shared caller, answers nothing for it.
+    call(&h, "get_window_state", window("preview")).await;
+    assert!(controller.kill_switch_engaged());
+    let read = call(&h, "get_window_state", window("actor"));
+    assert_ne!(agent().scope(read).await.is_error, Some(true));
+    let sent = agent().scope(call(&h, "click", window("lookup"))).await;
+    assert_ne!(sent.is_error, Some(true), "{sent:?}");
+
+    // The same session outside the shared caller was told nothing.
+    let refused = call(&h, "click", window("actor")).await;
+    assert_eq!(code(&refused).as_deref(), Some("double_escape_abort"));
+
+    // Nor was a later caller that takes the name of one that ended.
+    preemption::forget_caller("agent");
+    let refused = agent().scope(call(&h, "click", window("lookup"))).await;
+    assert_eq!(code(&refused).as_deref(), Some("double_escape_abort"));
+    preemption::disarm();
+}

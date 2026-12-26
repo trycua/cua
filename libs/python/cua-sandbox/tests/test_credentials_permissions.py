@@ -19,7 +19,6 @@ import os
 import stat
 
 import pytest
-
 from cua_sandbox import _auth, _config, sandbox_state
 from cua_sandbox.runtime import native
 

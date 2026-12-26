@@ -19,6 +19,7 @@ use super::batch::{
     copy_rows_within, copy_string_attrs, copy_string_attrs_within, NodeAttr, NodeAttributes,
 };
 use super::bindings::*;
+use super::enablement::ChromiumEnablement;
 use super::launch::{is_still_launching, LaunchStep, LaunchWait};
 use super::menu_reads::{children_read_for, is_native_menu_subtree_root, may_read_children};
 pub(crate) use super::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS;
@@ -509,13 +510,15 @@ pub(crate) fn walk_tree_reaching(
 
         // Bound setup and the walk to a single wall-clock budget once the app
         // is past launch so sequential AX IPCs cannot stack past `timeout_ms`.
-        // Launch-wait keeps its own `LaunchWait(timeout_ms)` ceiling, so total
+        // Launch-wait and a one-time Chromium web-content enablement wait each
+        // grant a fresh `timeout_ms` for reading and walking, capped so total
         // elapsed time stays within `2 * timeout_ms` plus at most one clamped
         // IPC slice.
-        let setup_deadline = time_limit.map(|limit| Instant::now() + limit);
+        let mut setup_deadline = time_limit.map(|limit| Instant::now() + limit);
         let mut launch_wait = LaunchWait::new(time_limit);
         let launch_wait_started = Instant::now();
         let mut waited_for_launch = false;
+        let mut waited_for_enablement = false;
         let waited_ms = |waited: bool| {
             if waited {
                 launch_wait_started.elapsed().as_millis() as u64
@@ -578,13 +581,23 @@ pub(crate) fn walk_tree_reaching(
             // web-content AX tree OFF and only build it once an assistive client
             // asks for it (#1616). `ensure_chromium_ax_enabled_within` checks
             // `is_chromium_family` before sending `AXManualAccessibility`, so
-            // native and WebKit apps pay zero AX IPCs. On a timeout or
-            // unresponsive Chromium app, short-circuit instead of cascading
-            // into `copy_top_level`.
-            if let Some(stop) =
-                super::enablement::ensure_chromium_ax_enabled_within(pid, *app, setup_deadline)
-            {
-                match finish_setup_stop(
+            // native and WebKit apps pay zero AX IPCs. On a fail-closed
+            // `AxIpcStop`, short-circuit instead of cascading into
+            // `copy_top_level`. When the optional web-content wait ran
+            // (including when it hit its deadline), refresh `setup_deadline`
+            // once so `copy_top_level`, window scoping, and the tree walk still
+            // get a full clamped `timeout_ms` budget.
+            let enablement =
+                super::enablement::ensure_chromium_ax_enabled_within(pid, *app, setup_deadline);
+            match deadline_after_enablement(
+                enablement,
+                setup_deadline,
+                time_limit,
+                &mut waited_for_enablement,
+                Instant::now(),
+            ) {
+                Ok(next_deadline) => setup_deadline = next_deadline,
+                Err(stop) => match finish_setup_stop(
                     pid,
                     window_id,
                     stop,
@@ -610,7 +623,7 @@ pub(crate) fn walk_tree_reaching(
                             waited_ms(waited_for_launch),
                         );
                     }
-                }
+                },
             }
 
             let top_read = copy_top_level(*app, pid, window_id, setup_deadline);
@@ -730,13 +743,17 @@ pub(crate) fn walk_tree_reaching(
         };
         launch_wait_ms = waited_ms(waited_for_launch);
         // If we actually waited for a launching app, grant the walk its own
-        // `timeout_ms` (total stays within `2 * timeout_ms`). Otherwise setup
-        // and the walk share the single `setup_deadline`.
-        let walk_deadline = if waited_for_launch {
-            time_limit.map(|limit| Instant::now() + limit)
-        } else {
-            setup_deadline
-        };
+        // `timeout_ms` (capped at `2 * timeout_ms` overall when Chromium
+        // enablement also refreshed `setup_deadline`). Otherwise the walk
+        // shares `setup_deadline` (already refreshed once if enablement waited).
+        let walk_deadline = walk_deadline_for(
+            setup_deadline,
+            time_limit,
+            launch_wait_started,
+            waited_for_launch,
+            waited_for_enablement,
+            Instant::now(),
+        );
 
         // A hidden or covered Chromium window holds back the page changes of
         // the last action until it is asked something; ask first so the walk
@@ -808,6 +825,59 @@ pub(crate) fn walk_tree_reaching(
         ax_enumeration,
         launch_wait_ms,
     }
+}
+
+/// Advance the setup deadline after
+/// [`super::enablement::ensure_chromium_ax_enabled_within`] finishes.
+///
+/// When enablement actually waited for Chromium's optional web-content tree
+/// (including when that wait hit its deadline), grant a fresh `time_limit`
+/// once so `copy_top_level`, window scoping, and the tree walk still have a
+/// full clamped budget to read native controls (matching `waited_for_launch`).
+/// Immediate returns keep sharing `setup_deadline`; fail-closed stops return
+/// `Err(stop)`.
+fn deadline_after_enablement(
+    outcome: ChromiumEnablement,
+    setup_deadline: Option<Instant>,
+    time_limit: Option<std::time::Duration>,
+    waited_for_enablement: &mut bool,
+    now: Instant,
+) -> Result<Option<Instant>, AxIpcStop> {
+    match outcome {
+        ChromiumEnablement::Stopped(stop) => Err(stop),
+        ChromiumEnablement::Immediate => Ok(setup_deadline),
+        ChromiumEnablement::Waited | ChromiumEnablement::WebContentTimedOut => {
+            if !*waited_for_enablement {
+                *waited_for_enablement = true;
+                Ok(time_limit.map(|limit| now + limit))
+            } else {
+                Ok(setup_deadline)
+            }
+        }
+    }
+}
+
+/// Compute the tree-walk deadline once setup resolves the top-level roots.
+fn walk_deadline_for(
+    setup_deadline: Option<Instant>,
+    time_limit: Option<std::time::Duration>,
+    started: Instant,
+    waited_for_launch: bool,
+    waited_for_enablement: bool,
+    now: Instant,
+) -> Option<Instant> {
+    if !waited_for_launch {
+        return setup_deadline;
+    }
+    let limit = time_limit?;
+    let fresh = now + limit;
+    if !waited_for_enablement {
+        return Some(fresh);
+    }
+    let capped = started
+        .checked_add(limit.saturating_mul(2))
+        .map_or(fresh, |cap| fresh.min(cap));
+    Some(setup_deadline.map_or(capped, |sd| capped.max(sd)))
 }
 
 /// The application's top-level AX children: `AXChildren` ∪ `AXWindows`.
@@ -2721,5 +2791,208 @@ mod tests {
         assert!(!fresh_tree.complete);
         assert_eq!(fresh_tree.budget.outcome().nodes_visited, 0);
         assert_eq!(fresh_tree.budget.outcome().stop, Some(WalkStop::Timeout));
+    }
+
+    #[test]
+    fn chromium_enablement_wait_grants_fresh_budget_to_top_level_and_walk() {
+        use std::time::Duration;
+
+        let limit = Duration::from_secs(1);
+        let time_limit = Some(limit);
+
+        for outcome in [
+            ChromiumEnablement::WebContentTimedOut,
+            ChromiumEnablement::Waited,
+        ] {
+            let t0 = Instant::now();
+            let initial_deadline = Some(t0 + limit);
+            let after_wait = t0 + limit;
+
+            // Without refreshing the deadline, `copy_top_level` would time out
+            // immediately with 0 nodes once the web-content wait spent 1000 ms.
+            let starved: Result<(), AxIpcStop> = run_deadline_step(
+                initial_deadline,
+                after_wait,
+                AX_MESSAGING_TIMEOUT_SECONDS,
+                |_| panic!("expired initial deadline must refuse AX IPC"),
+            );
+            assert_eq!(starved, Err(AxIpcStop::Timeout));
+
+            let mut waited_for_enablement = false;
+            let refreshed = deadline_after_enablement(
+                outcome,
+                initial_deadline,
+                time_limit,
+                &mut waited_for_enablement,
+                after_wait,
+            )
+            .expect("enablement wait must not fail closed");
+            assert!(waited_for_enablement);
+            assert_eq!(refreshed, Some(after_wait + limit));
+
+            // `copy_top_level`, window scoping, and the walk all receive the
+            // refreshed 1000 ms budget, still clamped to `limit`.
+            let top_applied =
+                run_deadline_step(refreshed, after_wait, AX_MESSAGING_TIMEOUT_SECONDS, Ok)
+                    .expect("copy_top_level must receive fresh clamped budget");
+            assert!((top_applied - 1.0).abs() < 1e-4, "got {top_applied}");
+
+            let scoped = collect_top_level_candidates(
+                &["browser-window"],
+                refreshed,
+                || after_wait,
+                |item, applied| {
+                    assert!((applied - 1.0).abs() < 1e-4, "got {applied}");
+                    Ok(*item)
+                },
+            )
+            .expect("window scoping must succeed under refreshed deadline");
+            assert_eq!(scoped, vec!["browser-window"]);
+
+            let walk_deadline = walk_deadline_for(
+                refreshed,
+                time_limit,
+                t0,
+                false,
+                waited_for_enablement,
+                after_wait,
+            );
+            assert_eq!(walk_deadline, refreshed);
+
+            let mut budget = WalkBudget::new(1_000, 50);
+            let mut tree: Walk<'_, &str> = Walk::new(&mut budget, 10);
+            assert!(enter_walk_node(&mut tree, 0, 0, walk_deadline, after_wait));
+            let visited = run_node_phases(
+                walk_deadline,
+                || after_wait,
+                |applied| {
+                    assert!((applied - 1.0).abs() < 1e-4, "got {applied}");
+                    Ok("AXTextField")
+                },
+                |_| Ok("omnibox"),
+                |_, row| {
+                    tree.push(row, 0, Some(0), Some("- [0] AXTextField".into()));
+                    Ok(false)
+                },
+                |_| Ok(Vec::<&str>::new()),
+            );
+            assert_eq!(visited, Ok(None));
+            assert_eq!(tree.nodes, vec!["omnibox"]);
+            assert_eq!(tree.budget.outcome().stop, None);
+            assert_eq!(tree.budget.outcome().nodes_visited, 1);
+
+            // A second waited outcome in the same walk never extends the
+            // deadline a second time.
+            let later = after_wait + Duration::from_millis(400);
+            assert_eq!(
+                deadline_after_enablement(
+                    outcome,
+                    refreshed,
+                    time_limit,
+                    &mut waited_for_enablement,
+                    later,
+                ),
+                Ok(refreshed),
+                "enablement budget refresh must apply at most once"
+            );
+        }
+
+        // Immediate enablement keeps the original setup deadline untouched.
+        let t0 = Instant::now();
+        let initial_deadline = Some(t0 + limit);
+        let mut waited_for_enablement = false;
+        assert_eq!(
+            deadline_after_enablement(
+                ChromiumEnablement::Immediate,
+                initial_deadline,
+                time_limit,
+                &mut waited_for_enablement,
+                t0 + limit,
+            ),
+            Ok(initial_deadline)
+        );
+        assert!(!waited_for_enablement);
+
+        // Node-only walks (`time_limit = None`) stay unbounded by wall clock.
+        assert_eq!(
+            deadline_after_enablement(
+                ChromiumEnablement::WebContentTimedOut,
+                None,
+                None,
+                &mut waited_for_enablement,
+                t0,
+            ),
+            Ok(None)
+        );
+
+        // When both launch-wait and enablement wait ran, total wall-clock
+        // budget stays capped at `2 * timeout_ms` instead of stacking to 3x,
+        // while a brief enablement wait still lets the walk get its full
+        // `timeout_ms` after launch-wait completes.
+        let total_cap = t0 + limit * 2;
+        let brief_refreshed = Some(t0 + Duration::from_millis(50) + limit);
+        let after_launch = t0 + Duration::from_millis(900);
+        assert_eq!(
+            walk_deadline_for(brief_refreshed, time_limit, t0, true, true, after_launch),
+            Some(after_launch + limit)
+        );
+        let late_refreshed = Some(t0 + limit * 2);
+        let after_slow_top_level = t0 + Duration::from_millis(1_800);
+        assert_eq!(
+            walk_deadline_for(
+                late_refreshed,
+                time_limit,
+                t0,
+                true,
+                true,
+                after_slow_top_level
+            ),
+            Some(total_cap)
+        );
+    }
+
+    #[test]
+    fn chromium_enablement_ipc_stop_fails_closed_without_refreshing_deadline() {
+        use cua_driver_core::walk_budget::WalkStop;
+        use std::time::Duration;
+
+        let limit = Duration::from_secs(1);
+        for (stop, expected_walk_stop) in [
+            (AxIpcStop::AppUnresponsive, WalkStop::AppUnresponsive),
+            (AxIpcStop::Timeout, WalkStop::Timeout),
+        ] {
+            let t0 = Instant::now();
+            let setup_deadline = Some(t0 + limit);
+            let mut waited_for_enablement = false;
+            let err = deadline_after_enablement(
+                ChromiumEnablement::Stopped(stop),
+                setup_deadline,
+                Some(limit),
+                &mut waited_for_enablement,
+                t0 + limit,
+            )
+            .expect_err("real AxIpcStop must propagate fail-closed");
+            assert_eq!(err, stop);
+            assert!(!waited_for_enablement);
+
+            let mut launch_wait = LaunchWait::new(Some(limit));
+            let mut waited_for_launch = false;
+            let mut budget = WalkBudget::new(1_000, 50);
+            // Pid 0 is never a launching app (see `ax::launch::tests`).
+            let pause = finish_setup_stop(
+                0,
+                Some(1),
+                err,
+                t0,
+                setup_deadline,
+                &mut launch_wait,
+                &mut waited_for_launch,
+                &mut budget,
+            );
+            assert_eq!(pause, None);
+            assert!(!waited_for_launch);
+            assert_eq!(budget.outcome().stop, Some(expected_walk_stop));
+            assert_eq!(budget.outcome().nodes_visited, 0);
+        }
     }
 }

@@ -1599,7 +1599,7 @@ impl LiveBackgroundFactsSource {
         if !cap_ax_timeout(app, self.deadline) {
             return false;
         }
-        let stop = unsafe {
+        let outcome = unsafe {
             crate::ax::enablement::ensure_chromium_ax_enabled_within(
                 self.pid,
                 **app,
@@ -1607,7 +1607,7 @@ impl LiveBackgroundFactsSource {
             )
         };
         self.chromium_ax_ensured = true;
-        stop.is_none() && remaining_until(self.deadline).is_some()
+        outcome.ipc_stop().is_none() && remaining_until(self.deadline).is_some()
     }
 }
 

@@ -466,31 +466,58 @@ pub unsafe fn ensure_chromium_ax_enabled(pid: i32, app_element: AXUIElementRef) 
     let _ = ensure_chromium_ax_enabled_within(pid, app_element, None);
 }
 
-/// [`ensure_chromium_ax_enabled`] bounded by `deadline`. Checks
-/// [`is_chromium_family`] before sending any `AXManualAccessibility` IPC and
-/// returns any [`AxIpcStop`] immediately so callers do not cascade into
-/// subsequent AX calls after a timeout or unresponsive application.
-///
-/// # Safety
-///
-/// `app_element` must be a valid application `AXUIElementRef` for `pid`.
-pub(crate) unsafe fn ensure_chromium_ax_enabled_within(
-    pid: i32,
-    app_element: AXUIElementRef,
+/// Outcome of [`ensure_chromium_ax_enabled_within`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum ChromiumEnablement {
+    /// Returned without running the blocking web-content wait (cache hit,
+    /// non-Chromium app, refused or unaccepted opt-in, or non-blocking `Check`
+    /// probe). Callers keep sharing their existing setup deadline.
+    Immediate,
+    /// Ran the Chromium web-content wait and the page tree materialized.
+    /// Callers should grant a fresh budget to subsequent tree setup and walk
+    /// so the wait does not starve them.
+    Waited,
+    /// Ran the Chromium web-content wait and hit the wait deadline (or
+    /// materialization cap) before page content appeared. `Wait::TimedOut` is
+    /// recorded when the process lifetime is readable so later reads probe
+    /// again without blocking; callers should grant a fresh budget to read
+    /// native window controls.
+    WebContentTimedOut,
+    /// Stopped fail-closed on an AX IPC failure (such as an unresponsive
+    /// application, a timed-out opt-in, or a timed-out non-blocking check).
+    /// Callers must not cascade into further AX reads on the same attempt.
+    Stopped(AxIpcStop),
+}
+
+impl ChromiumEnablement {
+    /// The fail-closed [`AxIpcStop`], if enablement stopped early.
+    pub(crate) fn ipc_stop(self) -> Option<AxIpcStop> {
+        match self {
+            Self::Stopped(stop) => Some(stop),
+            Self::Immediate | Self::Waited | Self::WebContentTimedOut => None,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_chromium_enablement(
+    cached: Option<ProcessEnablement>,
+    stamp: Option<ProcessStartStamp>,
     deadline: Option<Instant>,
-) -> Option<AxIpcStop> {
-    let stamp = process_start_stamp(pid);
-    let cached = ENABLEMENT_STATE
-        .lock()
-        .ok()
-        .and_then(|state| state.get(&pid).copied());
-    let attempted_at = Instant::now();
+    mut now: impl FnMut() -> Instant,
+    is_chromium: impl FnOnce() -> bool,
+    mut enable: impl FnMut() -> (AccessibilityOptIn, Option<AxIpcStop>),
+    mut probe: impl FnMut() -> (WebContent, Option<AxIpcStop>),
+    mut settle: impl FnMut(f64),
+) -> (Option<Wait>, ChromiumEnablement) {
+    let attempted_at = now();
     let prior_timeouts = match next_attempt(cached.as_ref(), stamp, attempted_at) {
-        Attempt::Skip => return None,
+        Attempt::Skip => return (None, ChromiumEnablement::Immediate),
         Attempt::Run { prior_timeouts } => prior_timeouts,
         Attempt::Check { reassert } => {
             let (
-                Some(stamp),
+                Some(_stamp),
                 Some(ProcessEnablement {
                     wait:
                         Wait::TimedOut {
@@ -501,47 +528,40 @@ pub(crate) unsafe fn ensure_chromium_ax_enabled_within(
                 }),
             ) = (stamp, cached)
             else {
-                return None;
+                return (None, ChromiumEnablement::Immediate);
             };
-            let (content, probe_stop) = probe_web_content_within(app_element, deadline);
-            if probe_stop.is_some() {
-                return probe_stop;
+            let (content, probe_stop) = probe();
+            if let Some(stop) = probe_stop {
+                return (None, ChromiumEnablement::Stopped(stop));
             }
             let reasserted_at = if reassert && content == WebContent::Absent {
-                let (_, stop) =
-                    enable_chromium_accessibility_within(app_element, deadline, || true);
-                if stop.is_some() {
-                    return stop;
+                let (_, stop) = enable();
+                if let Some(stop) = stop {
+                    return (None, ChromiumEnablement::Stopped(stop));
                 }
                 Some(attempted_at)
             } else {
                 None
             };
             let wait = check_outcome(content, attempts, reasserted_at, cached_at);
-            if let Ok(mut state) = ENABLEMENT_STATE.lock() {
-                state.insert(pid, ProcessEnablement { stamp, wait });
-            }
-            return None;
+            return (Some(wait), ChromiumEnablement::Immediate);
         }
     };
-    let (opt_in, initial_stop) = resolve_chromium_opt_in(
-        || is_chromium_family(pid),
-        || enable_chromium_accessibility_within(app_element, deadline, || true),
-    );
-    if initial_stop.is_some() {
-        return initial_stop;
+    let (opt_in, initial_stop) = resolve_chromium_opt_in(is_chromium, &mut enable);
+    if let Some(stop) = initial_stop {
+        return (None, ChromiumEnablement::Stopped(stop));
     }
     let ipc_stop = std::cell::Cell::new(None);
     let outcome = wait_outcome(opt_in, prior_timeouts, attempted_at, |reassert| {
         let materialized = std::cell::Cell::new(false);
         let _ = await_web_content_until(
             deadline,
-            Instant::now,
+            &mut now,
             || {
                 if ipc_stop.get().is_some() {
                     return WebContent::Absent;
                 }
-                let (content, stop) = probe_web_content_within(app_element, deadline);
+                let (content, stop) = probe();
                 if stop.is_some() {
                     ipc_stop.set(stop);
                     return WebContent::Absent;
@@ -553,8 +573,7 @@ pub(crate) unsafe fn ensure_chromium_ax_enabled_within(
             },
             || {
                 if reassert && ipc_stop.get().is_none() {
-                    let (_, stop) =
-                        enable_chromium_accessibility_within(app_element, deadline, || true);
+                    let (_, stop) = enable();
                     if stop.is_some() {
                         ipc_stop.set(stop);
                     }
@@ -562,22 +581,66 @@ pub(crate) unsafe fn ensure_chromium_ax_enabled_within(
             },
             |secs| {
                 if ipc_stop.get().is_none() {
-                    pump_for(secs);
+                    settle(secs);
                 }
             },
         );
         materialized.get() && ipc_stop.get() != Some(AxIpcStop::AppUnresponsive)
     });
-    let ipc_stop = ipc_stop.get();
-    if ipc_stop == Some(AxIpcStop::AppUnresponsive) {
-        return ipc_stop;
+    if ipc_stop.get() == Some(AxIpcStop::AppUnresponsive) {
+        return (
+            None,
+            ChromiumEnablement::Stopped(AxIpcStop::AppUnresponsive),
+        );
     }
-    if let (Some(stamp), Some(wait)) = (stamp, outcome) {
+    // `AxIpcStop::Timeout` during the optional web-content wait means the wait
+    // deadline expired (or a short clamped tail slice < 0.5 s timed out) rather
+    // than proving the app is unresponsive. Record the `Wait` outcome and let
+    // the caller proceed with a fresh, clamped walk budget instead of starving
+    // native controls on cold Chromium windows.
+    let result = match outcome {
+        Some(Wait::Complete) => ChromiumEnablement::Waited,
+        Some(Wait::TimedOut { .. }) => ChromiumEnablement::WebContentTimedOut,
+        Some(Wait::NotNeeded | Wait::Refused { .. }) | None => ChromiumEnablement::Immediate,
+    };
+    (outcome, result)
+}
+
+/// [`ensure_chromium_ax_enabled`] bounded by `deadline`. Checks
+/// [`is_chromium_family`] before sending any `AXManualAccessibility` IPC and
+/// returns a [`ChromiumEnablement`] distinguishing immediate returns,
+/// completed or timed-out web-content waits, and fail-closed [`AxIpcStop`]
+/// failures.
+///
+/// # Safety
+///
+/// `app_element` must be a valid application `AXUIElementRef` for `pid`.
+pub(crate) unsafe fn ensure_chromium_ax_enabled_within(
+    pid: i32,
+    app_element: AXUIElementRef,
+    deadline: Option<Instant>,
+) -> ChromiumEnablement {
+    let stamp = process_start_stamp(pid);
+    let cached = ENABLEMENT_STATE
+        .lock()
+        .ok()
+        .and_then(|state| state.get(&pid).copied());
+    let (next_wait, outcome) = run_chromium_enablement(
+        cached,
+        stamp,
+        deadline,
+        Instant::now,
+        || is_chromium_family(pid),
+        || enable_chromium_accessibility_within(app_element, deadline, || true),
+        || probe_web_content_within(app_element, deadline),
+        pump_for,
+    );
+    if let (Some(stamp), Some(wait)) = (stamp, next_wait) {
         if let Ok(mut state) = ENABLEMENT_STATE.lock() {
             state.insert(pid, ProcessEnablement { stamp, wait });
         }
     }
-    ipc_stop
+    outcome
 }
 
 /// Whether the cached entry is an accepted opt-in of the process lifetime observed now.
@@ -1319,5 +1382,288 @@ mod tests {
             |_| panic!("expired deadline must not sleep"),
         );
         assert!(!materialized);
+    }
+
+    #[test]
+    fn web_content_wait_exhausting_deadline_records_timeout_and_requests_fresh_walk_budget() {
+        let stamp = (100, 10);
+        let budget = Duration::from_secs(1);
+
+        // Case 1: polling sleeps across the entire 1000 ms deadline without
+        // finding web content. Records Wait::TimedOut and returns
+        // WebContentTimedOut so the walker refreshes the budget for native
+        // controls, and the follow-up read takes the non-blocking Check path.
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let deadline = Some(t0 + budget);
+        let enables = Cell::new(0u32);
+        let settles = Cell::new(0u32);
+        let (next_wait, outcome) = run_chromium_enablement(
+            None,
+            Some(stamp),
+            deadline,
+            || clock.get(),
+            || true,
+            || {
+                enables.set(enables.get() + 1);
+                clock.set(clock.get() + Duration::from_millis(5));
+                (AccessibilityOptIn::ManualAccessibility, None)
+            },
+            || (WebContent::Absent, None),
+            |secs| {
+                settles.set(settles.get() + 1);
+                clock.set(clock.get() + Duration::from_secs_f64(secs));
+            },
+        );
+        let expected_wait = Wait::TimedOut {
+            attempts: 1,
+            attempted_at: t0,
+        };
+        assert_eq!(next_wait, Some(expected_wait));
+        assert_eq!(outcome, ChromiumEnablement::WebContentTimedOut);
+        assert_eq!(outcome.ipc_stop(), None);
+        assert_eq!(enables.get(), 1);
+        assert!(settles.get() >= 1);
+        assert!(clock.get() >= t0 + budget);
+
+        let cached = Some(ProcessEnablement {
+            stamp,
+            wait: expected_wait,
+        });
+        let check_probes = Cell::new(0u32);
+        let (check_wait, check_outcome) = run_chromium_enablement(
+            cached,
+            Some(stamp),
+            Some(clock.get() + budget),
+            || clock.get(),
+            || panic!("cached TimedOut entry must not re-check is_chromium"),
+            || panic!("Check before backoff must not reassert opt-in"),
+            || {
+                check_probes.set(check_probes.get() + 1);
+                (WebContent::Absent, None)
+            },
+            |_| panic!("Check path must not sleep"),
+        );
+        assert_eq!(check_probes.get(), 1);
+        assert_eq!(check_wait, Some(expected_wait));
+        assert_eq!(check_outcome, ChromiumEnablement::Immediate);
+
+        // Case 2: deadline expires mid-probe (AxIpcStop::Timeout). Still
+        // records Wait::TimedOut and returns WebContentTimedOut without
+        // issuing extra probes or sleeps.
+        let t1 = Instant::now();
+        let clock = Cell::new(t1);
+        let probes = Cell::new(0u32);
+        let (next_wait, outcome) = run_chromium_enablement(
+            None,
+            Some(stamp),
+            Some(t1 + budget),
+            || clock.get(),
+            || true,
+            || (AccessibilityOptIn::ManualAccessibility, None),
+            || {
+                probes.set(probes.get() + 1);
+                clock.set(t1 + budget + Duration::from_millis(5));
+                (WebContent::Absent, Some(AxIpcStop::Timeout))
+            },
+            |_| panic!("must not sleep after probe hit the wait deadline"),
+        );
+        assert_eq!(probes.get(), 1);
+        assert_eq!(
+            next_wait,
+            Some(Wait::TimedOut {
+                attempts: 1,
+                attempted_at: t1,
+            })
+        );
+        assert_eq!(outcome, ChromiumEnablement::WebContentTimedOut);
+
+        // Case 3: web content materializes, then the trailing settle probe
+        // crosses the deadline with AxIpcStop::Timeout. Records Wait::Complete
+        // and reports Waited so the walker still gets a fresh budget.
+        let t2 = Instant::now();
+        let clock = Cell::new(t2);
+        let probes = Cell::new(0u32);
+        let (next_wait, outcome) = run_chromium_enablement(
+            None,
+            Some(stamp),
+            Some(t2 + budget),
+            || clock.get(),
+            || true,
+            || (AccessibilityOptIn::ManualAccessibility, None),
+            || {
+                let n = probes.get();
+                probes.set(n + 1);
+                if n == 0 {
+                    clock.set(t2 + Duration::from_millis(900));
+                    (WebContent::Present { nodes: 12 }, None)
+                } else {
+                    clock.set(t2 + budget + Duration::from_millis(2));
+                    (WebContent::Absent, Some(AxIpcStop::Timeout))
+                }
+            },
+            |secs| clock.set(clock.get() + Duration::from_secs_f64(secs)),
+        );
+        assert_eq!(next_wait, Some(Wait::Complete));
+        assert_eq!(outcome, ChromiumEnablement::Waited);
+
+        // Case 4: cached, non-Chromium, refused, and unaccepted paths return
+        // Immediate so callers keep sharing their existing setup deadline.
+        let complete = Some(ProcessEnablement {
+            stamp,
+            wait: Wait::Complete,
+        });
+        assert_eq!(
+            run_chromium_enablement(
+                complete,
+                Some(stamp),
+                Some(t2 + budget),
+                || t2,
+                || panic!("cache hit must not check is_chromium"),
+                || panic!("cache hit must not call enable"),
+                || panic!("cache hit must not probe"),
+                |_| panic!("cache hit must not settle"),
+            ),
+            (None, ChromiumEnablement::Immediate)
+        );
+        for (is_chromium, opt_in) in [
+            (false, AccessibilityOptIn::NotNeeded),
+            (true, AccessibilityOptIn::Refused),
+            (true, AccessibilityOptIn::NotAccepted),
+        ] {
+            let (_, outcome) = run_chromium_enablement(
+                None,
+                Some(stamp),
+                Some(t2 + budget),
+                || t2,
+                || is_chromium,
+                || (opt_in, None),
+                || panic!("{opt_in:?} must not probe"),
+                |_| panic!("{opt_in:?} must not settle"),
+            );
+            assert_eq!(outcome, ChromiumEnablement::Immediate, "{opt_in:?}");
+        }
+    }
+
+    #[test]
+    fn real_ax_ipc_stop_fails_closed_without_caching_wait() {
+        let stamp = (100, 10);
+        let budget = Duration::from_secs(1);
+        let t0 = Instant::now();
+
+        // Initial opt-in failure (either AppUnresponsive or Timeout) stops
+        // immediately without probing, sleeping, or caching a wait state.
+        for stop in [AxIpcStop::AppUnresponsive, AxIpcStop::Timeout] {
+            assert_eq!(
+                run_chromium_enablement(
+                    None,
+                    Some(stamp),
+                    Some(t0 + budget),
+                    || t0,
+                    || true,
+                    || (AccessibilityOptIn::NotAccepted, Some(stop)),
+                    || panic!("initial {stop:?} must not probe"),
+                    |_| panic!("initial {stop:?} must not settle"),
+                ),
+                (None, ChromiumEnablement::Stopped(stop)),
+                "initial {stop:?}"
+            );
+        }
+
+        // AppUnresponsive during web-content probe stops fail-closed with no
+        // further probes, no sleeps, and no cached Wait.
+        let probes = Cell::new(0u32);
+        assert_eq!(
+            run_chromium_enablement(
+                None,
+                Some(stamp),
+                Some(t0 + budget),
+                || t0,
+                || true,
+                || (AccessibilityOptIn::ManualAccessibility, None),
+                || {
+                    probes.set(probes.get() + 1);
+                    (WebContent::Absent, Some(AxIpcStop::AppUnresponsive))
+                },
+                |_| panic!("AppUnresponsive probe must not sleep"),
+            ),
+            (
+                None,
+                ChromiumEnablement::Stopped(AxIpcStop::AppUnresponsive)
+            )
+        );
+        assert_eq!(probes.get(), 1);
+
+        // AppUnresponsive during post-materialization reassert stops fail-closed
+        // without caching Wait::Complete.
+        let enables = Cell::new(0u32);
+        assert_eq!(
+            run_chromium_enablement(
+                None,
+                Some(stamp),
+                Some(t0 + budget),
+                || t0,
+                || true,
+                || {
+                    let n = enables.get();
+                    enables.set(n + 1);
+                    if n == 0 {
+                        (AccessibilityOptIn::ManualAccessibility, None)
+                    } else {
+                        (
+                            AccessibilityOptIn::NotAccepted,
+                            Some(AxIpcStop::AppUnresponsive),
+                        )
+                    }
+                },
+                || (WebContent::Present { nodes: 8 }, None),
+                |_| panic!("AppUnresponsive reassert must not sleep"),
+            ),
+            (
+                None,
+                ChromiumEnablement::Stopped(AxIpcStop::AppUnresponsive)
+            )
+        );
+
+        // Non-blocking Check (both probe and reassert) stops fail-closed on
+        // either AxIpcStop without modifying the cached entry.
+        let cached = Some(ProcessEnablement {
+            stamp,
+            wait: Wait::TimedOut {
+                attempts: MATERIALIZE_MAX_ATTEMPTS,
+                attempted_at: t0,
+            },
+        });
+        let due = t0 + Duration::from_secs_f64(MATERIALIZE_RETRY_BACKOFF_SECONDS);
+        for stop in [AxIpcStop::AppUnresponsive, AxIpcStop::Timeout] {
+            assert_eq!(
+                run_chromium_enablement(
+                    cached,
+                    Some(stamp),
+                    Some(t0 + budget),
+                    || t0,
+                    || panic!("Check must not call is_chromium"),
+                    || panic!("Check probe stop must not call enable"),
+                    || (WebContent::Absent, Some(stop)),
+                    |_| panic!("Check must not sleep"),
+                ),
+                (None, ChromiumEnablement::Stopped(stop)),
+                "Check probe {stop:?}"
+            );
+            assert_eq!(
+                run_chromium_enablement(
+                    cached,
+                    Some(stamp),
+                    Some(due + budget),
+                    || due,
+                    || panic!("Check must not call is_chromium"),
+                    || (AccessibilityOptIn::NotAccepted, Some(stop)),
+                    || (WebContent::Absent, None),
+                    |_| panic!("Check must not sleep"),
+                ),
+                (None, ChromiumEnablement::Stopped(stop)),
+                "Check reassert {stop:?}"
+            );
+        }
     }
 }

@@ -249,14 +249,6 @@ fn a_foreground_element_click_uses_the_sessions_virtual_pointer() {
     }
 
     assert_eq!(
-        click(Some(TARGET), ELEMENT, 1, 3).unwrap(),
-        "wayland_activate"
-    );
-    assert_eq!(
-        landed(&pointer_use(&display).expect("right click")),
-        ((350, 220), vec![(RIGHT, 1), (RIGHT, 0)])
-    );
-    assert_eq!(
         click(Some(TARGET), ELEMENT, 2, 1).unwrap(),
         "wayland_activate"
     );
@@ -264,11 +256,19 @@ fn a_foreground_element_click_uses_the_sessions_virtual_pointer() {
         landed(&pointer_use(&display).expect("double click")),
         ((350, 220), vec![(LEFT, 1), (LEFT, 0), (LEFT, 1), (LEFT, 0)])
     );
+    assert_eq!(
+        click(Some(TARGET), ELEMENT, 1, 3).unwrap(),
+        "wayland_activate"
+    );
+    assert_eq!(
+        landed(&pointer_use(&display).expect("right click")),
+        ((350, 220), vec![(RIGHT, 1), (RIGHT, 0)])
+    );
     if let Some(focused) = &focused {
         assert_eq!(
             *focused.lock().unwrap(),
-            [PRIOR, TARGET, PRIOR, TARGET, PRIOR],
-            "each click borrows the focus and gives it back"
+            [PRIOR, TARGET, PRIOR, TARGET],
+            "a left click gives the focus back; a right click keeps it for its menu"
         );
     }
 
@@ -287,7 +287,7 @@ fn a_foreground_element_click_uses_the_sessions_virtual_pointer() {
     }
     assert!(pointer_use(&display).is_none());
     if let Some(focused) = focused {
-        assert_eq!(focused.lock().unwrap().len(), 5);
+        assert_eq!(focused.lock().unwrap().len(), 4);
     }
 
     let refused = |delivery, modified| {

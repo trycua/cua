@@ -333,6 +333,16 @@ fn walk_settled(tree: &native::WalkedTree, is_last: bool) -> bool {
     !tree.rows.is_empty() && (!root_only(tree) || tree.truncation.is_some() || is_last)
 }
 
+fn bridge_retry_tracker(
+) -> &'static std::sync::Mutex<cua_driver_core::walk_budget::cold_start::ColdStartTracker> {
+    static TRACKER: std::sync::OnceLock<
+        std::sync::Mutex<cua_driver_core::walk_budget::cold_start::ColdStartTracker>,
+    > = std::sync::OnceLock::new();
+    TRACKER.get_or_init(|| {
+        std::sync::Mutex::new(cua_driver_core::walk_budget::cold_start::ColdStartTracker::new())
+    })
+}
+
 /// [`walk_tree_bounded`] with an explicit wall-clock budget for the WHOLE
 /// operation: the cold-registry retry loop, the tree walk and the bounds
 /// phase all share `timeout`. A walk that runs out of budget returns the
@@ -352,22 +362,35 @@ pub fn walk_tree_bounded_within(
     // enumerating the app's tree yet. Retry a few times with a short backoff
     // while the tree is suspiciously root-only, so the first get_window_state
     // after launch returns the real tree instead of an empty one. See #1927.
-    // Every retry runs against what is LEFT of the caller's budget.
-    const MAX_ATTEMPTS: usize = 4;
-    const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(150);
+    // Once a live `(pid, xid)` instance has either published children or
+    // completed one full cold-bridge retry window, subsequent reads run one
+    // pass instead of sleeping 450 ms on every call for root-only or
+    // non-AT-SPI X11 windows. Every retry runs against what is LEFT of the
+    // caller's budget.
+    use crate::atspi_bridge_retry::{
+        cold_bridge_max_attempts, should_mark_bridge_warm, COLD_BRIDGE_RETRY_BACKOFF,
+    };
     let started = std::time::Instant::now();
     let kwin = crate::wayland::kwin_capture::listed(xid);
     // A popup never matches a frame, so there is nothing to wait for.
     if crate::wayland::kwin_capture::popup_owner(xid).is_some() {
         return AtspiTreeResult::kwin_unavailable(started.elapsed());
     }
+    let instance_id = crate::proc_fs::process_instance_id(pid);
+    let bridge_warm = bridge_retry_tracker()
+        .lock()
+        .unwrap()
+        .is_warm(pid, xid, instance_id);
+    let max_attempts = cold_bridge_max_attempts(bridge_warm);
     let mut native_failure = None;
     let mut last_partial: Option<native::WalkedTree> = None;
-    for attempt in 0..MAX_ATTEMPTS {
+    let mut completed_attempts = 0usize;
+    for attempt in 0..max_attempts {
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             break;
         }
+        completed_attempts = attempt + 1;
         match native::walk_tree_bounded_with_timeout(
             pid,
             xid,
@@ -379,9 +402,23 @@ pub fn walk_tree_bounded_within(
             Ok(Some(walked)) => {
                 // Only retry a possible cold bridge. Keep partial results
                 // and honor the original budget even for a root-only walk.
-                let is_last = attempt == MAX_ATTEMPTS - 1
-                    || timeout.saturating_sub(started.elapsed()) <= RETRY_BACKOFF;
+                let is_last = attempt == max_attempts - 1
+                    || timeout.saturating_sub(started.elapsed()) <= COLD_BRIDGE_RETRY_BACKOFF;
                 if walk_settled(&walked, is_last) {
+                    if !bridge_warm
+                        && should_mark_bridge_warm(
+                            attempt,
+                            !root_only(&walked),
+                            walked.truncation.is_some(),
+                            native_failure.is_some(),
+                            false,
+                        )
+                    {
+                        bridge_retry_tracker()
+                            .lock()
+                            .unwrap()
+                            .mark_warm(pid, xid, instance_id);
+                    }
                     return AtspiTreeResult::from_walked(walked, query, max_elements);
                 }
                 if walked.truncation.is_some() {
@@ -396,9 +433,27 @@ pub fn walk_tree_bounded_within(
             Ok(None) => {}
             Err(error) => native_failure = Some(error.to_string()),
         }
-        if attempt < MAX_ATTEMPTS - 1 {
-            std::thread::sleep(RETRY_BACKOFF);
+        if attempt < max_attempts - 1 {
+            std::thread::sleep(COLD_BRIDGE_RETRY_BACKOFF);
         }
+    }
+    if !bridge_warm
+        && completed_attempts > 0
+        && should_mark_bridge_warm(
+            completed_attempts - 1,
+            false,
+            last_partial
+                .as_ref()
+                .is_some_and(|walked| walked.truncation.is_some())
+                || timeout.saturating_sub(started.elapsed()).is_zero(),
+            native_failure.is_some(),
+            kwin,
+        )
+    {
+        bridge_retry_tracker()
+            .lock()
+            .unwrap()
+            .mark_warm(pid, xid, instance_id);
     }
     if let Some(walked) = last_partial {
         if !walked.rows.is_empty() || walked.truncation.is_some() {

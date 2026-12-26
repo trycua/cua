@@ -456,7 +456,7 @@ fn click_focused(req: Request<'_>, at: AimedPoint, count: u32, button: u8) -> an
                     req,
                     target.pid,
                     target.id,
-                    crate::interaction::RestoreMode::RestorePrevious,
+                    crate::interaction::session_policy().click_of(button),
                     |req| libei_click(req, x, y, count, button),
                 );
             }
@@ -468,7 +468,8 @@ fn click_focused(req: Request<'_>, at: AimedPoint, count: u32, button: u8) -> an
 /// Click `at`, a window-local point, with the session's own Wayland pointer and
 /// name the route. No X11 event ever stands in. The nested compositor reaches
 /// the window's surface without focus; elsewhere the window takes the focus
-/// for the click, after `aim` has mapped the point to the output.
+/// for the click, after `aim` has mapped the point to the output, and keeps it
+/// after a right click, whose menu would close with it.
 pub(crate) fn click_window(
     req: Request<'_>,
     pid: u32,
@@ -487,7 +488,7 @@ pub(crate) fn click_window(
         req,
         pid,
         window_id,
-        crate::interaction::session_policy().click,
+        crate::interaction::session_policy().click_of(button),
         |req| click_focused(req, aimed, count, button),
     )?;
     Ok("wayland_activate")

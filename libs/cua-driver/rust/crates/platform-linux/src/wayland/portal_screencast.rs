@@ -27,19 +27,11 @@ use ashpd::desktop::screencast::{
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode};
 use ashpd::enumflags2::BitFlags;
-use libspa::buffer::{ChunkFlags, Data};
-use libspa::param::format::{FormatProperties, MediaSubtype, MediaType};
-use libspa::param::video::{VideoFormat, VideoInfoRaw};
-use libspa::param::{format_utils, ParamType};
-use libspa::pod::serialize::PodSerializer;
-use libspa::pod::Pod;
-use libspa::spa_interface_call_method;
-use libspa::sys as spa_sys;
-use libspa::utils::{Fraction, Rectangle, SpaTypes};
-use pipewire_sys as pw_sys;
 
 use super::libpipewire::{libpipewire, PipeWire};
+use super::pipewire_abi as pw_abi;
 use super::portal::RestoreToken;
+use super::spa_pod::{enum_format, RawVideo, VideoFormat, SPA_PARAM_FORMAT};
 
 /// How long to wait for the user to answer the portal's consent dialog when no
 /// valid restore token skips it.
@@ -158,9 +150,9 @@ pub enum RawFormat {
 impl RawFormat {
     pub fn from_video_format(format: VideoFormat) -> Option<Self> {
         match format {
-            VideoFormat::BGRx => Some(Self::Bgrx),
+            VideoFormat::BGRX => Some(Self::Bgrx),
             VideoFormat::BGRA => Some(Self::Bgra),
-            VideoFormat::RGBx => Some(Self::Rgbx),
+            VideoFormat::RGBX => Some(Self::Rgbx),
             VideoFormat::RGBA => Some(Self::Rgba),
             _ => None,
         }
@@ -191,7 +183,10 @@ impl<'a> Frame<'a> {
         pixels: &'a [u8],
     ) -> anyhow::Result<Self> {
         let format = RawFormat::from_video_format(format).ok_or_else(|| {
-            anyhow::anyhow!("portal ScreenCast negotiated unsupported pixel format {format:?}")
+            anyhow::anyhow!(
+                "portal ScreenCast negotiated unsupported pixel format {} (enum spa_video_format)",
+                format.0
+            )
         })?;
         if width == 0 || height == 0 {
             anyhow::bail!("portal ScreenCast produced an empty {width}x{height} frame");
@@ -294,12 +289,12 @@ enum StreamState {
 impl StreamState {
     /// # Safety
     /// `error` is null or points to a NUL-terminated string.
-    unsafe fn from_raw(state: pw_sys::pw_stream_state, error: *const c_char) -> Self {
+    unsafe fn from_raw(state: pw_abi::pw_stream_state, error: *const c_char) -> Self {
         match state {
-            pw_sys::pw_stream_state_PW_STREAM_STATE_UNCONNECTED => Self::Unconnected,
-            pw_sys::pw_stream_state_PW_STREAM_STATE_CONNECTING => Self::Connecting,
-            pw_sys::pw_stream_state_PW_STREAM_STATE_PAUSED => Self::Paused,
-            pw_sys::pw_stream_state_PW_STREAM_STATE_STREAMING => Self::Streaming,
+            pw_abi::PW_STREAM_STATE_UNCONNECTED => Self::Unconnected,
+            pw_abi::PW_STREAM_STATE_CONNECTING => Self::Connecting,
+            pw_abi::PW_STREAM_STATE_PAUSED => Self::Paused,
+            pw_abi::PW_STREAM_STATE_STREAMING => Self::Streaming,
             _ => Self::Error(lossy(error)),
         }
     }
@@ -320,12 +315,12 @@ unsafe fn lossy(text: *const c_char) -> String {
 /// `pw_main_loop_run`.
 struct Pump<S> {
     pw: &'static PipeWire,
-    mainloop: *mut pw_sys::pw_main_loop,
-    stream: *mut pw_sys::pw_stream,
+    mainloop: *mut pw_abi::pw_main_loop,
+    stream: *mut pw_abi::pw_stream,
     node_id: u32,
     options: StreamOptions,
     sink: S,
-    negotiated: VideoInfoRaw,
+    negotiated: RawVideo,
     started_at: Instant,
     saw_frame: bool,
     /// Most recent error the remote core reported against the connection
@@ -333,6 +328,18 @@ struct Pump<S> {
     /// dropping the message.
     core_error: Option<String>,
     outcome: Option<anyhow::Result<()>>,
+}
+
+/// The bytes from one row to the next. Producers may leave the stride unset;
+/// derive it then for the packed 32-bit formats offered to them.
+fn row_stride(stride: i32, size: u32, width: u32, height: u32) -> u32 {
+    if stride > 0 {
+        stride as u32
+    } else if size > 0 {
+        size / height
+    } else {
+        width.saturating_mul(BYTES_PER_PIXEL as u32)
+    }
 }
 
 /// Why a `pw_stream` state transition ends the capture, if it does.
@@ -381,70 +388,46 @@ impl<S: FrameSink> Pump<S> {
         }
     }
 
-    fn negotiate(&mut self, param: &Pod) {
-        let Ok((media_type, media_subtype)) = format_utils::parse_format(param) else {
-            return;
-        };
-        if media_type != MediaType::Video || media_subtype != MediaSubtype::Raw {
-            return;
-        }
-        let mut info = VideoInfoRaw::default();
-        if info.parse(param).is_ok() {
-            self.negotiated = info;
-        }
-    }
-
     /// # Safety
     /// `buffer` belongs to a `pw_buffer` just dequeued from this pump's stream.
-    unsafe fn deliver(&mut self, buffer: *mut spa_sys::spa_buffer) {
+    unsafe fn deliver(&mut self, buffer: *const pw_abi::spa_buffer) {
         if self.outcome.is_some() {
             return;
         }
-        let info = self.negotiated;
-        let size = info.size();
-        let (width, height) = (size.width, size.height);
+        let RawVideo {
+            format,
+            width,
+            height,
+        } = self.negotiated;
         if width == 0 || height == 0 {
             return;
         }
         if buffer.is_null() || (*buffer).n_datas == 0 || (*buffer).datas.is_null() {
             return;
         }
-        // `Data` is a transparent wrapper around `spa_data`.
-        let data = &mut *(*buffer).datas.cast::<Data>();
-        let chunk = data.chunk();
-        let (offset, chunk_size, chunk_stride, chunk_flags) = (
-            chunk.offset() as usize,
-            chunk.size(),
-            chunk.stride(),
-            chunk.flags(),
-        );
-        // A producer marks buffers it could not fill; they carry no
-        // frame and go straight back to it.
-        if chunk_flags.contains(ChunkFlags::CORRUPTED) {
+        let data = &*(*buffer).datas;
+        if data.chunk.is_null() {
             return;
         }
-        // Producers may leave stride unset; derive it for the packed
-        // 32-bit formats negotiated below.
-        let stride = if chunk_stride > 0 {
-            chunk_stride as u32
-        } else if chunk_size > 0 {
-            chunk_size / height
+        // The producer owns this memory too, so read it once.
+        let chunk = ptr::read_volatile(data.chunk);
+        // A producer marks buffers it could not fill; they carry no
+        // frame and go straight back to it.
+        if chunk.flags & pw_abi::SPA_CHUNK_FLAG_CORRUPTED != 0 {
+            return;
+        }
+        let frame = if data.data.is_null() {
+            Err(anyhow::anyhow!(
+                "portal ScreenCast delivered a buffer of type {} (enum spa_data_type) that is \
+                 not memory-mapped; only shared-memory frames are supported",
+                data.type_
+            ))
         } else {
-            width * 4
+            let bytes = std::slice::from_raw_parts(data.data.cast(), data.maxsize as usize);
+            let payload = bytes.get(chunk.offset as usize..).unwrap_or(&[]);
+            let stride = row_stride(chunk.stride, chunk.size, width, height);
+            Frame::new(width, height, stride, format, payload)
         };
-        let data_type = data.type_();
-        let frame = data
-            .data()
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "portal ScreenCast delivered a {data_type:?} buffer that is not \
-                     memory-mapped; only shared-memory frames are supported"
-                )
-            })
-            .and_then(|bytes| {
-                let payload = bytes.get(offset..).unwrap_or(&[]);
-                Frame::new(width, height, stride, info.format(), payload)
-            });
         let result = match frame {
             Ok(frame) => {
                 self.saw_frame = true;
@@ -500,7 +483,7 @@ unsafe extern "C" fn on_core_error<S>(
     res: c_int,
     message: *const c_char,
 ) {
-    if id == pw_sys::PW_ID_CORE {
+    if id == pw_abi::PW_ID_CORE {
         pump::<S>(data).borrow_mut().core_error = Some(format!("{} ({res})", lossy(message)));
     }
 }
@@ -518,8 +501,8 @@ unsafe extern "C" fn on_global_remove<S: FrameSink>(data: *mut c_void, id: u32) 
 
 unsafe extern "C" fn on_state_changed<S: FrameSink>(
     data: *mut c_void,
-    _old: pw_sys::pw_stream_state,
-    new: pw_sys::pw_stream_state,
+    _old: pw_abi::pw_stream_state,
+    new: pw_abi::pw_stream_state,
     error: *const c_char,
 ) {
     let new = StreamState::from_raw(new, error);
@@ -536,10 +519,13 @@ unsafe extern "C" fn on_state_changed<S: FrameSink>(
 unsafe extern "C" fn on_param_changed<S: FrameSink>(
     data: *mut c_void,
     id: u32,
-    param: *const spa_sys::spa_pod,
+    param: *const pw_abi::spa_pod,
 ) {
-    if !param.is_null() && id == ParamType::Format.as_raw() {
-        pump::<S>(data).borrow_mut().negotiate(Pod::from_raw(param));
+    if param.is_null() || id != SPA_PARAM_FORMAT {
+        return;
+    }
+    if let Some(negotiated) = RawVideo::from_raw(param) {
+        pump::<S>(data).borrow_mut().negotiated = negotiated;
     }
 }
 
@@ -586,16 +572,16 @@ impl<F: FnMut()> Drop for Release<F> {
 /// A listener registered with libpipewire. The hook and the events table it
 /// points at stay at a fixed address until the hook is unlinked on drop.
 struct Listener<E> {
-    hook: Box<spa_sys::spa_hook>,
+    hook: Box<pw_abi::spa_hook>,
     events: Box<E>,
 }
 
 impl<E> Listener<E> {
     /// # Safety
     /// `add` registers the hook and events table it is given.
-    unsafe fn add(events: E, add: impl FnOnce(*mut spa_sys::spa_hook, *const E)) -> Self {
+    unsafe fn add(events: E, add: impl FnOnce(*mut pw_abi::spa_hook, *const E)) -> Self {
         let mut listener = Self {
-            hook: Box::new(std::mem::zeroed()),
+            hook: Box::new(pw_abi::spa_hook::unlinked()),
             events: Box::new(events),
         };
         add(&mut *listener.hook, &*listener.events);
@@ -605,16 +591,16 @@ impl<E> Listener<E> {
 
 impl<E> Drop for Listener<E> {
     fn drop(&mut self) {
-        libspa::utils::hook::remove(*self.hook);
+        // SAFETY: whatever the hook was registered with is still alive.
+        unsafe { pw_abi::spa_hook_remove(&mut *self.hook) };
     }
 }
 
-fn timespec(duration: Duration) -> spa_sys::timespec {
-    // SAFETY: timespec is plain data; zeroing also clears any padding fields.
-    let mut timespec: spa_sys::timespec = unsafe { std::mem::zeroed() };
-    timespec.tv_sec = duration.as_secs() as _;
-    timespec.tv_nsec = duration.subsec_nanos() as _;
-    timespec
+fn timespec(duration: Duration) -> pw_abi::timespec {
+    pw_abi::timespec {
+        tv_sec: duration.as_secs() as _,
+        tv_nsec: duration.subsec_nanos() as _,
+    }
 }
 
 fn creation_failed(what: &str) -> anyhow::Error {
@@ -642,62 +628,12 @@ pub fn run_frame_stream<S: FrameSink>(
 
     // Compositors typically pick BGRx/BGRA on Linux desktops; the alternates
     // let negotiation succeed on more sources.
-    let obj = libspa::pod::object!(
-        SpaTypes::ObjectParamFormat,
-        ParamType::EnumFormat,
-        libspa::pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
-        libspa::pod::property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
-        libspa::pod::property!(
-            FormatProperties::VideoFormat,
-            Choice,
-            Enum,
-            Id,
-            VideoFormat::BGRx,
-            VideoFormat::BGRx,
-            VideoFormat::BGRA,
-            VideoFormat::RGBx,
-            VideoFormat::RGBA,
-        ),
-        libspa::pod::property!(
-            FormatProperties::VideoSize,
-            Choice,
-            Range,
-            Rectangle,
-            Rectangle {
-                width: 1920,
-                height: 1080
-            },
-            Rectangle {
-                width: 1,
-                height: 1
-            },
-            Rectangle {
-                width: 7680,
-                height: 4320
-            }
-        ),
-        libspa::pod::property!(
-            FormatProperties::VideoFramerate,
-            Choice,
-            Range,
-            Fraction,
-            Fraction { num: 30, denom: 1 },
-            Fraction { num: 0, denom: 1 },
-            Fraction {
-                num: 1000,
-                denom: 1
-            }
-        ),
-    );
-    let values: Vec<u8> = PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &libspa::pod::Value::Object(obj),
-    )
-    .map_err(|e| anyhow::anyhow!("EnumFormat pod serialization failed: {e}"))?
-    .0
-    .into_inner();
-    let enum_format = Pod::from_bytes(&values)
-        .ok_or_else(|| anyhow::anyhow!("EnumFormat pod parse-back failed"))?;
+    let formats = enum_format(&[
+        VideoFormat::BGRX,
+        VideoFormat::BGRA,
+        VideoFormat::RGBX,
+        VideoFormat::RGBA,
+    ]);
 
     let pump = Box::new(RefCell::new(Pump {
         pw,
@@ -740,59 +676,43 @@ pub fn run_frame_stream<S: FrameSink>(
             (pw.pw_core_disconnect)(core);
         });
 
-        let mut core_events: pw_sys::pw_core_events = std::mem::zeroed();
-        core_events.version = pw_sys::PW_VERSION_CORE_EVENTS;
-        core_events.error = Some(on_core_error::<S>);
+        let core_events = pw_abi::pw_core_events {
+            version: pw_abi::PW_VERSION_CORE_EVENTS,
+            error: Some(on_core_error::<S>),
+            ..Default::default()
+        };
         let _core_listener = Listener::add(core_events, |hook, events| {
-            spa_interface_call_method!(
-                core,
-                pw_sys::pw_core_methods,
-                add_listener,
-                hook,
-                events,
-                data
-            );
+            pw_abi::pw_core_add_listener(core, hook, events, data);
         });
 
         // A producer that stops casting removes its node, but libpipewire parks a
         // stream linked to it in `Paused` until the session manager gets round to
         // destroying it, which can take long enough to record a frozen tail.
         // Watching the registry ends the capture as soon as the source is gone.
-        let registry: *mut pw_sys::pw_registry = spa_interface_call_method!(
-            core,
-            pw_sys::pw_core_methods,
-            get_registry,
-            pw_sys::PW_VERSION_REGISTRY,
-            0
-        );
+        let registry = pw_abi::pw_core_get_registry(core, pw_abi::PW_VERSION_REGISTRY, 0);
         if registry.is_null() {
             return Err(creation_failed("get_registry"));
         }
         let _registry = Release(move || (pw.pw_proxy_destroy)(registry.cast()));
-        let mut registry_events: pw_sys::pw_registry_events = std::mem::zeroed();
-        registry_events.version = pw_sys::PW_VERSION_REGISTRY_EVENTS;
-        registry_events.global_remove = Some(on_global_remove::<S>);
+        let registry_events = pw_abi::pw_registry_events {
+            version: pw_abi::PW_VERSION_REGISTRY_EVENTS,
+            global_remove: Some(on_global_remove::<S>),
+            ..Default::default()
+        };
         let _registry_listener = Listener::add(registry_events, |hook, events| {
-            spa_interface_call_method!(
-                registry,
-                pw_sys::pw_registry_methods,
-                add_listener,
-                hook,
-                events,
-                data
-            );
+            pw_abi::pw_registry_add_listener(registry, hook, events, data);
         });
 
-        let item = |key: &'static [u8], value: &'static CStr| spa_sys::spa_dict_item {
-            key: key.as_ptr().cast(),
+        let item = |key: &'static CStr, value: &'static CStr| pw_abi::spa_dict_item {
+            key: key.as_ptr(),
             value: value.as_ptr(),
         };
         let items = [
-            item(pw_sys::PW_KEY_MEDIA_TYPE, c"Video"),
-            item(pw_sys::PW_KEY_MEDIA_CATEGORY, c"Capture"),
-            item(pw_sys::PW_KEY_MEDIA_ROLE, c"Screen"),
+            item(pw_abi::PW_KEY_MEDIA_TYPE, c"Video"),
+            item(pw_abi::PW_KEY_MEDIA_CATEGORY, c"Capture"),
+            item(pw_abi::PW_KEY_MEDIA_ROLE, c"Screen"),
         ];
-        let props = spa_sys::spa_dict {
+        let props = pw_abi::spa_dict {
             flags: 0,
             n_items: items.len() as u32,
             items: items.as_ptr(),
@@ -806,11 +726,13 @@ pub fn run_frame_stream<S: FrameSink>(
         let _stream = Release(move || (pw.pw_stream_destroy)(stream));
         pump.borrow_mut().stream = stream;
 
-        let mut stream_events: pw_sys::pw_stream_events = std::mem::zeroed();
-        stream_events.version = pw_sys::PW_VERSION_STREAM_EVENTS;
-        stream_events.state_changed = Some(on_state_changed::<S>);
-        stream_events.param_changed = Some(on_param_changed::<S>);
-        stream_events.process = Some(on_process::<S>);
+        let stream_events = pw_abi::pw_stream_events {
+            version: pw_abi::PW_VERSION_STREAM_EVENTS,
+            state_changed: Some(on_state_changed::<S>),
+            param_changed: Some(on_param_changed::<S>),
+            process: Some(on_process::<S>),
+            ..Default::default()
+        };
         let _stream_listener = Listener::add(stream_events, |hook, events| {
             (pw.pw_stream_add_listener)(stream, hook, events, data);
         });
@@ -818,14 +740,14 @@ pub fn run_frame_stream<S: FrameSink>(
         // `DONT_RECONNECT` binds the stream to the portal's node so the session
         // manager never relinks it to an unrelated video source once that node
         // is gone; the registry watch above reports the removal itself.
-        let mut params = [enum_format.as_raw_ptr().cast_const()];
+        let mut params = [formats.as_ptr()];
         let res = (pw.pw_stream_connect)(
             stream,
-            spa_sys::SPA_DIRECTION_INPUT,
+            pw_abi::SPA_DIRECTION_INPUT,
             node_id,
-            pw_sys::pw_stream_flags_PW_STREAM_FLAG_AUTOCONNECT
-                | pw_sys::pw_stream_flags_PW_STREAM_FLAG_MAP_BUFFERS
-                | pw_sys::pw_stream_flags_PW_STREAM_FLAG_DONT_RECONNECT,
+            pw_abi::PW_STREAM_FLAG_AUTOCONNECT
+                | pw_abi::PW_STREAM_FLAG_MAP_BUFFERS
+                | pw_abi::PW_STREAM_FLAG_DONT_RECONNECT,
             params.as_mut_ptr(),
             params.len() as u32,
         );
@@ -836,38 +758,16 @@ pub fn run_frame_stream<S: FrameSink>(
             );
         }
 
-        let utils: *mut spa_sys::spa_interface = ptr::addr_of_mut!((*(*loop_).utils).iface);
-        let ticker: *mut spa_sys::spa_source = spa_interface_call_method!(
-            utils,
-            spa_sys::spa_loop_utils_methods,
-            add_timer,
-            Some(on_tick::<S>),
-            data
-        );
+        let utils = (*loop_).utils;
+        let ticker = pw_abi::spa_loop_utils_add_timer(utils, on_tick::<S>, data);
         if ticker.is_null() {
             return Err(creation_failed("timer source"));
         }
-        let _ticker = Release(move || {
-            spa_interface_call_method!(
-                utils,
-                spa_sys::spa_loop_utils_methods,
-                destroy_source,
-                ticker
-            )
-        });
-        let (mut value, mut interval) = (
-            timespec(options.tick_interval),
-            timespec(options.tick_interval),
-        );
-        let res = spa_interface_call_method!(
-            utils,
-            spa_sys::spa_loop_utils_methods,
-            update_timer,
-            ticker,
-            &mut value,
-            &mut interval,
-            false
-        );
+        let _ticker = Release(move || pw_abi::spa_loop_utils_destroy_source(utils, ticker));
+        let mut value = timespec(options.tick_interval);
+        let mut interval = timespec(options.tick_interval);
+        let res =
+            pw_abi::spa_loop_utils_update_timer(utils, ticker, &mut value, &mut interval, false);
         if res < 0 {
             anyhow::bail!(
                 "pipewire timer source failed: {}",
@@ -894,7 +794,7 @@ mod tests {
     #[test]
     fn frame_rejects_rows_narrower_than_its_width() {
         let pixels = [0u8; 8];
-        let error = Frame::new(2, 1, 4, VideoFormat::BGRx, &pixels)
+        let error = Frame::new(2, 1, 4, VideoFormat::BGRX, &pixels)
             .err()
             .expect("stride 4 cannot hold two 4-byte pixels");
         assert!(error.to_string().contains("stride 4"), "{error}");
@@ -903,7 +803,7 @@ mod tests {
     #[test]
     fn frame_rejects_payloads_shorter_than_its_geometry() {
         let pixels = [0u8; 15];
-        let error = Frame::new(2, 2, 8, VideoFormat::BGRx, &pixels)
+        let error = Frame::new(2, 2, 8, VideoFormat::BGRX, &pixels)
             .err()
             .expect("15 bytes cannot hold 2 rows of 8");
         let message = error.to_string();
@@ -914,12 +814,13 @@ mod tests {
     #[test]
     fn frame_rejects_formats_outside_the_negotiated_set() {
         let pixels = [0u8; 4];
-        let error = Frame::new(1, 1, 4, VideoFormat::NV12, &pixels)
+        let nv12 = VideoFormat(23);
+        let error = Frame::new(1, 1, 4, nv12, &pixels)
             .err()
             .expect("NV12 is never offered to the producer");
-        assert!(error.to_string().contains("NV12"), "{error}");
-        assert!(Frame::new(0, 1, 4, VideoFormat::BGRx, &pixels).is_err());
-        assert!(Frame::new(1, 0, 4, VideoFormat::BGRx, &pixels).is_err());
+        assert!(error.to_string().contains("pixel format 23"), "{error}");
+        assert!(Frame::new(0, 1, 4, VideoFormat::BGRX, &pixels).is_err());
+        assert!(Frame::new(1, 0, 4, VideoFormat::BGRX, &pixels).is_err());
     }
 
     #[test]
@@ -934,6 +835,13 @@ mod tests {
             packed,
             [1, 2, 3, 4, 5, 6, 7, 8, 13, 14, 15, 16, 17, 18, 19, 20]
         );
+    }
+
+    #[test]
+    fn an_unset_stride_is_derived_from_the_chunk_or_the_width() {
+        assert_eq!(row_stride(8192, 1, 1920, 1080), 8192, "the producer's own");
+        assert_eq!(row_stride(0, 7680 * 1080, 1900, 1080), 7680, "padded rows");
+        assert_eq!(row_stride(0, 0, 1920, 1080), 7680, "packed rows");
     }
 
     #[test]
@@ -967,5 +875,182 @@ mod tests {
         ] {
             assert_eq!(stream_loss(&state, Some("stale core error")), None);
         }
+    }
+
+    /// A PipeWire daemon and session manager of the test's own, with one solid
+    /// colour video source standing in for the compositor's cast.
+    struct Cast {
+        runtime: tempfile::TempDir,
+        children: Vec<std::process::Child>,
+    }
+
+    impl Cast {
+        const NODE: &'static str = "cua-test-cast";
+        const SIZE: (u32, u32) = (322, 200);
+
+        fn start(format: &str) -> Self {
+            let mut cast = Self {
+                runtime: tempfile::tempdir().unwrap(),
+                children: Vec::new(),
+            };
+            cast.spawn("pipewire", &[]);
+            let socket = cast.runtime.path().join("pipewire-0");
+            wait_for("the PipeWire socket", || socket.exists().then_some(()));
+            cast.spawn("wireplumber", &[]);
+            let (width, height) = Self::SIZE;
+            cast.spawn(
+                "gst-launch-1.0",
+                &[
+                    "videotestsrc is-live=true pattern=solid-color foreground-color=0xff112233",
+                    &format!("! video/x-raw,format={format},width={width},height={height}"),
+                    "! pipewiresink mode=provide sync=false",
+                    &format!(
+                        "client-name={0} stream-properties=\"props,node.name={0}\"",
+                        Self::NODE
+                    ),
+                ],
+            );
+            cast
+        }
+
+        fn command(&self, program: &str) -> std::process::Command {
+            let mut command = std::process::Command::new(program);
+            command
+                .env("XDG_RUNTIME_DIR", self.runtime.path())
+                .env("PIPEWIRE_RUNTIME_DIR", self.runtime.path());
+            command
+        }
+
+        fn spawn(&mut self, program: &str, args: &[&str]) {
+            let args = args.iter().flat_map(|arg| arg.split(' '));
+            let child = self.command(program).args(args).spawn();
+            self.children
+                .push(child.unwrap_or_else(|error| panic!("{program}: {error}")));
+        }
+
+        fn node_id(&self) -> u32 {
+            wait_for("the cast's node", || {
+                let dump = self.command("pw-dump").output().unwrap().stdout;
+                let objects: serde_json::Value = serde_json::from_slice(&dump).ok()?;
+                let node = objects
+                    .as_array()?
+                    .iter()
+                    .find(|object| object["info"]["props"]["node.name"] == Self::NODE)?;
+                Some(node["id"].as_u64()? as u32)
+            })
+        }
+
+        fn remote(&self) -> OwnedFd {
+            let socket = self.runtime.path().join("pipewire-0");
+            std::os::unix::net::UnixStream::connect(socket)
+                .unwrap()
+                .into()
+        }
+
+        /// Kill the newest child, the video source.
+        fn end(&mut self) {
+            let mut source = self.children.pop().unwrap();
+            source.kill().unwrap();
+            source.wait().unwrap();
+        }
+    }
+
+    impl Drop for Cast {
+        fn drop(&mut self) {
+            while !self.children.is_empty() {
+                self.end();
+            }
+        }
+    }
+
+    fn wait_for<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(value) = ready() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "{what} never appeared");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Takes `wanted` frames, or runs `then` once it has them.
+    struct Frames<F> {
+        wanted: usize,
+        seen: Vec<(u32, u32, RawFormat, Vec<u8>)>,
+        ticks: usize,
+        then: F,
+    }
+
+    impl<F: FnMut() -> FrameFlow> FrameSink for Frames<F> {
+        fn frame(&mut self, frame: Frame<'_>) -> anyhow::Result<FrameFlow> {
+            let mut packed = Vec::new();
+            frame.pack_rows(&mut packed);
+            self.seen
+                .push((frame.width(), frame.height(), frame.format(), packed));
+            if self.seen.len() == self.wanted {
+                return Ok((self.then)());
+            }
+            Ok(FrameFlow::Continue)
+        }
+
+        fn tick(&mut self) -> anyhow::Result<FrameFlow> {
+            self.ticks += 1;
+            Ok(FrameFlow::Continue)
+        }
+    }
+
+    #[test]
+    #[ignore = "starts its own PipeWire (needs wireplumber and gst pipewiresink; run under dbus-run-session)"]
+    fn a_real_pipewire_delivers_each_offered_format() {
+        for (name, format, pixel) in [
+            ("BGRx", RawFormat::Bgrx, [0x33, 0x22, 0x11]),
+            ("BGRA", RawFormat::Bgra, [0x33, 0x22, 0x11]),
+            ("RGBx", RawFormat::Rgbx, [0x11, 0x22, 0x33]),
+            ("RGBA", RawFormat::Rgba, [0x11, 0x22, 0x33]),
+        ] {
+            let cast = Cast::start(name);
+            let sink = Frames {
+                wanted: 10,
+                seen: Vec::new(),
+                ticks: 0,
+                then: || FrameFlow::Stop,
+            };
+            let sink = run_frame_stream(
+                cast.remote(),
+                cast.node_id(),
+                StreamOptions::default(),
+                sink,
+            )
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(sink.seen.len(), 10, "{name}");
+            assert!(sink.ticks > 0, "{name}: the timer never fired");
+            for (width, height, seen, packed) in &sink.seen {
+                assert_eq!((*width, *height), Cast::SIZE, "{name}");
+                assert_eq!(*seen, format, "{name}");
+                assert_eq!(packed.len(), (width * height * 4) as usize, "{name}");
+                assert!(packed.chunks(4).all(|seen| seen[..3] == pixel), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "starts its own PipeWire (needs wireplumber and gst pipewiresink; run under dbus-run-session)"]
+    fn a_real_pipewire_source_that_goes_away_ends_the_capture() {
+        let mut cast = Cast::start("BGRx");
+        let (remote, node_id) = (cast.remote(), cast.node_id());
+        let sink = Frames {
+            wanted: 3,
+            seen: Vec::new(),
+            ticks: 0,
+            then: || {
+                cast.end();
+                FrameFlow::Continue
+            },
+        };
+        let error = run_frame_stream(remote, node_id, StreamOptions::default(), sink)
+            .err()
+            .expect("the capture outlived its source");
+        assert!(error.to_string().contains("removed the source"), "{error}");
     }
 }

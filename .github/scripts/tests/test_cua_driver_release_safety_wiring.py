@@ -312,7 +312,8 @@ def test_browser_shards_wait_for_both_shipping_drivers_and_matching_tests(cd: di
         if platform == "windows":
             assert job["steps"].index(step(job, "Verify Authenticode signatures")) < job["steps"].index(share)
         else:
-            assert "--features cua-driver/portal-input" in step(job, "Build (release)")["run"]
+            features = "--features cua-driver/portal-input,cua-driver/portal-capture "
+            assert features in step(job, "Build (release)")["run"]
 
 
 def test_installer_bake_needs_post_publication_verification(cd: dict) -> None:

@@ -54,6 +54,8 @@ pub(crate) mod libpipewire;
 pub(crate) mod logical_layout;
 pub mod niri;
 pub mod overlay;
+#[cfg(feature = "portal-capture")]
+mod pipewire_abi;
 mod pointer;
 pub(crate) mod portal;
 #[cfg(feature = "portal-capture")]
@@ -64,6 +66,8 @@ mod primary_seat;
 mod region_route;
 pub mod shell_helper;
 mod shm;
+#[cfg(feature = "portal-capture")]
+pub(crate) mod spa_pod;
 pub mod sway_ipc;
 mod text_keys;
 pub mod umbriel_ipc;
@@ -95,7 +99,7 @@ pub use layout::DesktopInputSpace;
 pub(crate) use layout::{desktop_layout, ipc_layout, screen_report};
 #[cfg(test)]
 pub(crate) use pointer::tests::vptr_output_mode_tests as fake_pointer;
-pub(crate) use pointer::{click_window, element_pointer_gap};
+pub(crate) use pointer::{click_window, element_pointer_gap, PointerButton};
 pub use pointer::{drag, last_synth_cursor_pos, scroll, scroll_at};
 pub(crate) use text_keys::NOTHING_TYPED;
 pub(crate) use windows::{

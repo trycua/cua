@@ -304,8 +304,8 @@ impl Spent {
     fn step(
         &mut self,
         order: &Order,
-        revert: impl FnOnce() -> bool,
-        restore: impl FnOnce() -> bool,
+        revert: impl FnOnce() -> (bool, Option<i32>),
+        restore: impl FnOnce(Option<i32>) -> bool,
     ) {
         let armed = || order.undo.is_armed();
         if !self.undo.is(&order.undo) {
@@ -314,10 +314,16 @@ impl Spent {
                 ..Self::default()
             };
         }
-        if self.reverts < MAX_RESTORES && armed() && revert() {
-            self.reverts += 1;
-        }
-        if self.raises < MAX_RESTORES && order.raises && armed() && restore() {
+        let observed_front = if self.reverts < MAX_RESTORES && armed() {
+            let (reverted, observed) = revert();
+            if reverted {
+                self.reverts += 1;
+            }
+            observed
+        } else {
+            None
+        };
+        if self.raises < MAX_RESTORES && order.raises && armed() && restore(observed_front) {
             self.raises += 1;
         }
     }
@@ -330,15 +336,29 @@ pub struct OrderWatch {
     raises: bool,
     undo: UndoWatch,
     ops: KeyFocus,
+    finished: bool,
 }
 
-impl Drop for OrderWatch {
-    fn drop(&mut self) {
+impl OrderWatch {
+    /// Complete the watch explicitly, reusing `observed_front` only when the
+    /// caller just read WindowServer's frontmost process with no intervening
+    /// focus mutation.
+    pub fn finish_with_observed_front(mut self, observed_front: Option<i32>) {
+        self.finish_inner(observed_front);
+    }
+
+    fn finish_inner(&mut self, observed_front: Option<i32>) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
         let Self { target, front, .. } = *self;
         if self.undo.is_armed() {
-            self.ops.revert(target, front, &self.undo);
+            let (_, current) =
+                self.ops
+                    .revert_observing_front(target, front, &self.undo, observed_front);
             if self.raises && self.undo.is_armed() {
-                self.ops.restore_raise(target, front);
+                self.ops.restore_raise_with_front(target, front, current);
             }
         }
         let now = Instant::now();
@@ -346,6 +366,12 @@ impl Drop for OrderWatch {
         if restart {
             self.ops.watch_order(target);
         }
+    }
+}
+
+impl Drop for OrderWatch {
+    fn drop(&mut self) {
+        self.finish_inner(None);
     }
 }
 
@@ -377,6 +403,7 @@ impl KeyFocus {
             raises,
             undo,
             ops: self,
+            finished: false,
         }
     }
 
@@ -393,8 +420,8 @@ impl KeyFocus {
                 };
                 spent.step(
                     &order,
-                    || self.revert(target, order.front, &order.undo),
-                    || self.restore_raise(target, order.front),
+                    || self.revert_observing_front(target, order.front, &order.undo, None),
+                    |front| self.restore_raise_with_front(target, order.front, front),
                 );
                 self.desktop()
                     .changed_after(epoch, Instant::now() + ORDER_POLL);
@@ -641,7 +668,7 @@ mod tests {
         let mut spent = Spent::default();
         let mut step = |rights: &mut Rights, now| {
             let order = rights.kept(42, now).expect("watched");
-            spent.step(&order, || count(&reverts), || count(&raises));
+            spent.step(&order, || (count(&reverts), None), |_| count(&raises));
             (reverts.get(), raises.get())
         };
         rights.begin(42, 7, true, armed(desktop), t0);
@@ -690,5 +717,109 @@ mod tests {
         assert!(rights.finish(99, 7, t0), "start one now");
         rights.unwatched(99);
         assert!(rights.orders.is_empty());
+    }
+
+    #[test]
+    fn order_watch_drop_queries_frontmost_only_once_when_revert_is_noop() {
+        let (fake, guard) = desk();
+        fake.desk().front = Some(USER);
+        fake.desk().stack = stack(&[win(TARGET, true, 3), win(USER, true, 5)]);
+        let watch = OrderWatch {
+            target: TARGET,
+            front: USER,
+            raises: true,
+            undo: armed(guard.desktop()),
+            ops: guard,
+            finished: false,
+        };
+        drop(watch);
+        let d = fake.desk();
+        assert_eq!(d.front_process_calls, 1);
+        assert_eq!(d.frontmost_calls, 0);
+        // Raise check still ran and restored USER above TARGET.
+        assert!(d.calls.iter().any(|c| c == &format!("raise {USER}")));
+    }
+
+    #[test]
+    fn order_watch_drop_re_reads_frontmost_after_revert_mutates() {
+        let (fake, guard) = desk();
+        // TARGET stole frontmost and raised itself above USER.
+        fake.desk().front = Some(TARGET);
+        fake.desk().stack = stack(&[win(TARGET, true, 3), win(USER, true, 5)]);
+        let watch = OrderWatch {
+            target: TARGET,
+            front: USER,
+            raises: true,
+            undo: armed(guard.desktop()),
+            ops: guard,
+            finished: false,
+        };
+        drop(watch);
+        let d = fake.desk();
+        // revert called front_process (1 to detect TARGET + 1 after return_key),
+        // and because it mutated focus, restore_raise re-read frontmost fresh.
+        assert_eq!(d.front_process_calls, 2);
+        assert_eq!(d.frontmost_calls, 1);
+        assert!(d.calls.iter().any(|c| c == &format!("return_key {USER}")));
+        assert!(d.calls.iter().any(|c| c == &format!("raise {USER}")));
+    }
+
+    #[test]
+    fn order_watch_finish_with_observed_front_reuses_front_and_is_idempotent() {
+        let (fake, guard) = desk();
+        fake.desk().front = Some(USER);
+        fake.desk().stack = stack(&[win(TARGET, true, 3), win(USER, true, 5)]);
+        let watch = OrderWatch {
+            target: TARGET,
+            front: USER,
+            raises: true,
+            undo: armed(guard.desktop()),
+            ops: guard,
+            finished: false,
+        };
+        // Explicit finish consumes watch and runs Drop as a no-op.
+        watch.finish_with_observed_front(Some(USER));
+        let d = fake.desk();
+        assert_eq!(d.front_process_calls, 0);
+        assert_eq!(d.frontmost_calls, 0);
+        assert_eq!(
+            d.calls
+                .iter()
+                .filter(|c| *c == &format!("raise {USER}"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn spent_step_threads_observed_front_into_restore_only_without_mutation() {
+        let desktop = machine();
+        let mut rights = Rights::default();
+        let t0 = Instant::now();
+        rights.begin(42, 7, true, armed(desktop), t0);
+        let order = rights.kept(42, t0).expect("watched");
+        let mut spent = Spent::default();
+
+        let seen = Cell::new(None);
+        spent.step(
+            &order,
+            || (false, Some(7)),
+            |front| {
+                seen.set(front);
+                false
+            },
+        );
+        assert_eq!(seen.get(), Some(7));
+
+        let seen_after_revert = Cell::new(Some(999));
+        spent.step(
+            &order,
+            || (true, None),
+            |front| {
+                seen_after_revert.set(front);
+                false
+            },
+        );
+        assert_eq!(seen_after_revert.get(), None);
     }
 }

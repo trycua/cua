@@ -652,6 +652,26 @@ impl DesktopState {
         self.lock().filter.adopt(id, bounds);
     }
 
+    /// Like [`Self::adopt`], computing `bounds` outside the lock only when no
+    /// bounds are recorded for `id` yet (since `Filter::adopt` preserves any
+    /// existing `seen.bounds`).
+    pub fn adopt_with(&self, id: u64, fetch_bounds: impl FnOnce() -> Option<Bounds>) {
+        if id == 0 {
+            return;
+        }
+        {
+            let mut state = self.lock();
+            if let Some(seen) = state.filter.windows.get_mut(&id) {
+                if seen.bounds.is_some() {
+                    (seen.open, seen.passive) = (true, false);
+                    return;
+                }
+            }
+        }
+        let bounds = fetch_bounds();
+        self.adopt(id, bounds);
+    }
+
     pub fn is_open(&self, id: u64) -> bool {
         let state = self.lock();
         state.filter.windows.get(&id).is_some_and(|w| w.open)
@@ -1057,6 +1077,74 @@ mod tests {
         machine.ignore_popup(505);
         machine.seed([]);
         assert!(news(Event::Close(window(505))));
+    }
+
+    #[test]
+    fn adopt_with_skips_fetch_when_bounds_already_known_and_clears_passive() {
+        let machine = DesktopState::default();
+        machine.seed([(10, RECT)]);
+        // Mark the already-bounded entry passive as can happen before adoption.
+        machine.lock().filter.windows.get_mut(&10).unwrap().passive = true;
+        machine.lock().filter.windows.get_mut(&10).unwrap().open = false;
+
+        let calls = AtomicUsize::new(0);
+        machine.adopt_with(10, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Some((99, 99, 99, 99))
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(machine.is_open(10));
+        {
+            let state = machine.lock();
+            let seen = &state.filter.windows[&10];
+            assert!(!seen.passive);
+            assert_eq!(seen.bounds, RECT);
+        }
+
+        // Clearing passive means a subsequent Close is admitted as news.
+        assert!(machine.lock().filter.admits(Event::Close(window(10)), None));
+    }
+
+    #[test]
+    fn adopt_with_fetches_when_missing_or_bounds_none_or_after_forget() {
+        let machine = DesktopState::default();
+        let calls = AtomicUsize::new(0);
+
+        // Absent id fetches bounds once.
+        machine.adopt_with(20, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            None
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(machine.is_open(20));
+
+        // Previously adopted with `None` bounds still fetches until populated.
+        machine.adopt_with(20, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            RECT
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(machine.lock().filter.windows[&20].bounds, RECT);
+
+        // Once bounds are present, subsequent adopt_with skips the fetch.
+        machine.adopt_with(20, || panic!("bounds already populated"));
+
+        // After forget, adopt_with fetches again.
+        machine.forget(20);
+        let moved = Some((1, 2, 300, 400));
+        machine.adopt_with(20, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            moved
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(machine.lock().filter.windows[&20].bounds, moved);
+    }
+
+    #[test]
+    fn adopt_with_ignores_zero_id_without_fetching() {
+        let machine = DesktopState::default();
+        machine.adopt_with(0, || panic!("zero window id must not invoke fetch_bounds"));
+        assert!(!machine.is_open(0));
     }
 
     #[test]

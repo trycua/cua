@@ -198,6 +198,7 @@ pub(super) fn background_menu_refusal_for_role_with_windows(
     role: &str,
     context: bool,
     windows: Option<&mut crate::windows::OnScreenWindows>,
+    waited: Option<&mut bool>,
 ) -> Option<ToolResult> {
     background_menu_refusal_inner(
         pid,
@@ -207,7 +208,7 @@ pub(super) fn background_menu_refusal_for_role_with_windows(
         role,
         context,
         windows,
-        None,
+        waited,
     )
 }
 

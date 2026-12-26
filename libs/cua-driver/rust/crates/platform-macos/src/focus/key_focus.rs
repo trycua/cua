@@ -356,7 +356,20 @@ impl KeyFocus {
     /// Put the user's window back above a target that raised its own while
     /// the user's app stayed in front.
     pub(super) fn restore_raise(self, target: i32, front: i32) -> bool {
-        if self.native.frontmost() != Some(front) || !self.raised(target, front) {
+        self.restore_raise_with_front(target, front, None)
+    }
+
+    /// Like [`Self::restore_raise`], reusing `known_front` when the caller
+    /// just observed WindowServer's frontmost process with no intervening
+    /// focus mutation.
+    pub(super) fn restore_raise_with_front(
+        self,
+        target: i32,
+        front: i32,
+        known_front: Option<i32>,
+    ) -> bool {
+        let current = known_front.or_else(|| self.native.frontmost());
+        if current != Some(front) || !self.raised(target, front) {
             return false;
         }
         let restored = self.native.raise(front) || self.native.activate(front, true);
@@ -376,14 +389,33 @@ impl KeyFocus {
     /// Undo a background target's self-activation: make the user's window
     /// frontmost and key again. `undo` says whether the activation is the
     /// target's own.
+    #[cfg(test)]
     pub(super) fn revert(self, target: i32, front: i32, undo: &UndoWatch) -> bool {
-        if target == front || self.native.front_process() != Some(target) {
-            return false;
+        self.revert_observing_front(target, front, undo, None).0
+    }
+
+    /// Like [`Self::revert`], returning `(reverted, observed_front)`.
+    /// `observed_front` is `Some(pid)` only when `revert` performed no focus
+    /// mutation and freshly observed `pid` (so a following raise check can skip
+    /// repeating the frontmost-process query).
+    pub(super) fn revert_observing_front(
+        self,
+        target: i32,
+        front: i32,
+        undo: &UndoWatch,
+        known_front: Option<i32>,
+    ) -> (bool, Option<i32>) {
+        if target == front {
+            return (false, known_front);
+        }
+        let current = known_front.or_else(|| self.native.front_process());
+        if current != Some(target) {
+            return (false, current);
         }
         // The driver activated an app since `undo` was armed, or the user may
         // have switched to the target themselves.
         if !undo.may_undo(|| self.native.user_switched()) {
-            return false;
+            return (false, current);
         }
         let started = Instant::now();
         // Front the exact window first: activating the app is only a request.
@@ -401,7 +433,7 @@ impl KeyFocus {
             elapsed_ms = started.elapsed().as_millis() as u64,
             "reverted a background target's self-activation"
         );
-        true
+        (true, None)
     }
 
     /// The shell reported that `pid` was activated. Runs on the observer's
@@ -515,7 +547,7 @@ impl KeyFocus {
             None => FocusGuard::default(),
         };
         let result = action().await;
-        guard.finish();
+        guard.finish_async().await;
         result
     }
 }
@@ -533,6 +565,17 @@ impl FocusGuard {
     pub fn finish(self) {
         if let Some(lease) = self.lease {
             lease.expire_after(ACTIVATION_TAIL);
+        }
+    }
+
+    /// Like [`Self::finish`], offloading `OrderWatch` cleanup to a blocking
+    /// worker so its WindowServer checks never stall an async executor thread.
+    pub async fn finish_async(mut self) {
+        if let Some(lease) = self.lease.take() {
+            lease.expire_after(ACTIVATION_TAIL);
+        }
+        if let Some(watch) = self._key_focus.take() {
+            let _ = spawn_blocking(move || drop(watch)).await;
         }
     }
 }
@@ -558,7 +601,8 @@ pub(super) mod tests {
         thefts: Vec<i32>,
         next_theft: i32,
         pub(in crate::focus) calls: Vec<String>,
-        frontmost_calls: usize,
+        pub(in crate::focus) frontmost_calls: usize,
+        pub(in crate::focus) front_process_calls: usize,
         key_holder_calls: usize,
     }
 
@@ -612,6 +656,7 @@ pub(super) mod tests {
                 next_theft: 40,
                 calls: Vec::new(),
                 frontmost_calls: 0,
+                front_process_calls: 0,
                 key_holder_calls: 0,
             }),
         }));
@@ -639,7 +684,9 @@ pub(super) mod tests {
             desk.front
         }
         fn front_process(&self) -> Option<i32> {
-            self.desk().front
+            let mut desk = self.desk();
+            desk.front_process_calls += 1;
+            desk.front
         }
         fn key_holder(&self) -> Option<i32> {
             let mut desk = self.desk();
@@ -989,5 +1036,21 @@ pub(super) mod tests {
             .scope(guard.suppressed(Some(TARGET), Some(USER), "test.direct", None, action))
             .await;
         assert_eq!(undone(), 2);
+    }
+
+    #[tokio::test]
+    async fn focus_guard_finish_async_completes_order_watch_and_expires_lease() {
+        let (fake, guard) = desk();
+        fake.desk().front = Some(USER);
+        fake.desk().stack = stack(&[win(TARGET, true, 3), win(USER, true, 5)]);
+        let focus_guard = guard.guard_with_front(
+            TARGET,
+            Some(USER),
+            Some(Some(USER)),
+            "test.finish_async",
+            Some(&stack(&[win(USER, true, 5), win(TARGET, true, 3)])),
+        );
+        focus_guard.finish_async().await;
+        assert!(fake.called(&format!("raise {USER}")) >= 1);
     }
 }

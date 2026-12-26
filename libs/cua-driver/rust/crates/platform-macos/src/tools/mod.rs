@@ -551,6 +551,14 @@ pub(crate) struct BackgroundGateOutcome {
     pub(crate) retried: bool,
     /// The target `WindowDescription` observed by the final gather attempt.
     pub(crate) window: Option<crate::windows::WindowDescription>,
+    /// The target app's `AXFocusedWindow` observed by the final gather attempt.
+    pub(crate) focused_window: Option<crate::ax::exact_target::AxWindowId>,
+    /// `DesktopState::epoch` recorded immediately before the final gather attempt.
+    pub(crate) gate_epoch: u64,
+    /// `DesktopState::windows_epoch` recorded immediately before the final gather attempt.
+    pub(crate) gate_windows_epoch: u64,
+    /// Final `BackgroundTargetFacts` gathered for the admitted decision.
+    pub(crate) facts: cua_driver_core::background_input::BackgroundTargetFacts,
 }
 
 fn decide_background_window_action_blocking(
@@ -615,6 +623,10 @@ fn decide_background_window_action_blocking_with_window(
             under_lock,
             retried: report.gathers > 1,
             window: source.last_window.take(),
+            focused_window: source.last_focused_window.take(),
+            gate_epoch: source.last_epoch,
+            gate_windows_epoch: source.last_windows_epoch,
+            facts,
         }),
         BackgroundInputDecision::Refuse(refusal) => {
             Err(background_refusal_result(pid, window_id, &refusal))
@@ -637,6 +649,9 @@ pub(crate) struct LiveFactSource {
     /// any subsequent retry reads fresh from WindowServer.
     initial_window: Option<crate::windows::WindowDescription>,
     last_window: Option<crate::windows::WindowDescription>,
+    last_focused_window: Option<crate::ax::exact_target::AxWindowId>,
+    last_epoch: u64,
+    last_windows_epoch: u64,
 }
 
 impl LiveFactSource {
@@ -650,6 +665,9 @@ impl LiveFactSource {
             started: std::time::Instant::now(),
             initial_window: None,
             last_window: None,
+            last_focused_window: None,
+            last_epoch: 0,
+            last_windows_epoch: 0,
         }
     }
 
@@ -682,15 +700,20 @@ impl LiveFactSource {
 
 impl cua_driver_core::background_retry::FactSource for LiveFactSource {
     fn gather(&mut self) -> cua_driver_core::background_input::BackgroundTargetFacts {
-        let (facts, window) = crate::ax::exact_target::gather_background_facts_with_window(
-            self.pid,
-            self.window_id,
-            self.element_ptr,
-            self.count_competing_keyboard,
-            self.count_locked_siblings,
-            self.initial_window.take(),
-        );
+        let snap = cua_driver_core::desktop_state::desktop().snapshot();
+        let (facts, window, focused_window) =
+            crate::ax::exact_target::gather_background_facts_with_window(
+                self.pid,
+                self.window_id,
+                self.element_ptr,
+                self.count_competing_keyboard,
+                self.count_locked_siblings,
+                self.initial_window.take(),
+            );
         self.last_window = window;
+        self.last_focused_window = focused_window;
+        self.last_epoch = snap.epoch;
+        self.last_windows_epoch = snap.windows_epoch;
         facts
     }
     fn elapsed(&mut self) -> std::time::Duration {
@@ -755,6 +778,14 @@ pub(crate) fn key_scope(
     pid: i32,
     window_id: Option<u32>,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, String> {
+    key_scope_with_focused(pid, window_id, None)
+}
+
+fn key_scope_with_focused(
+    pid: i32,
+    window_id: Option<u32>,
+    known_focused: Option<crate::ax::exact_target::AxWindowId>,
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, String> {
     match window_id {
         Some(wid) if crate::input::skylight::is_focus_without_raise_available() => {
             // GTK 3 on Quartz routes keys through the window of the event
@@ -765,11 +796,15 @@ pub(crate) fn key_scope(
                 == Some(crate::input::pointer_toolkit::PointerReadingToolkit::GdkQuartz))
             .then(|| crate::input::appkit_activation::hold_active(pid, wid))
             .transpose()?;
-            let mut scope = crate::input::skylight::enter_exact_window_key_for_toolkit(
-                pid as libc::pid_t,
-                wid,
-                toolkit,
-            )?;
+            // If `hold_active` activated the app, re-read AXFocusedWindow live.
+            let known_focused = known_focused.filter(|_| activation.is_none());
+            let mut scope =
+                crate::input::skylight::enter_exact_window_key_for_toolkit_with_focused(
+                    pid as libc::pid_t,
+                    wid,
+                    toolkit,
+                    known_focused,
+                )?;
             if let Some(lease) = activation {
                 scope.hold_activation(lease);
             }
@@ -787,10 +822,26 @@ pub(crate) async fn acquire_key_scope(
     window_id: Option<u32>,
     foreground: bool,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
+    acquire_key_scope_with_focused(pid, window_id, foreground, None).await
+}
+
+/// Like [`acquire_key_scope`], reusing `known_focused` (when the desktop
+/// observer is connected and `epoch` has not changed since the gate read it)
+/// for non-VCL, non-GdkQuartz apps when `known_focused` already matches `wid`.
+pub(crate) async fn acquire_key_scope_with_focused(
+    pid: i32,
+    window_id: Option<u32>,
+    foreground: bool,
+    known_focused: Option<crate::ax::exact_target::AxWindowId>,
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
     let Some(wid) = window_id.filter(|_| !foreground) else {
         return Ok(None);
     };
-    match tokio::task::spawn_blocking(move || key_scope_or_refusal(pid, wid)).await {
+    match tokio::task::spawn_blocking(move || {
+        key_scope_or_refusal_with_focused(pid, wid, known_focused)
+    })
+    .await
+    {
         Ok(scope) => scope,
         Err(error) => Err(cua_driver_core::protocol::ToolResult::error(format!(
             "Could not prepare the key window for pid {pid}: {error}"
@@ -804,7 +855,15 @@ pub(crate) fn key_scope_or_refusal(
     pid: i32,
     wid: u32,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
-    match key_scope(pid, Some(wid)) {
+    key_scope_or_refusal_with_focused(pid, wid, None)
+}
+
+fn key_scope_or_refusal_with_focused(
+    pid: i32,
+    wid: u32,
+    known_focused: Option<crate::ax::exact_target::AxWindowId>,
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
+    match key_scope_with_focused(pid, Some(wid), known_focused) {
         Ok(scope) => Ok(scope),
         Err(_) if crate::input::skylight::windowserver_connection_invalid() => {
             Err(windowserver_connection_refusal(pid, Some(wid)))

@@ -727,6 +727,7 @@ pub(crate) fn gather_background_facts_with_window(
 ) -> (
     BackgroundTargetFacts,
     Option<crate::windows::WindowDescription>,
+    Option<AxWindowId>,
 ) {
     super::responsiveness::install_default_messaging_timeout();
     let described = match initial_window.filter(|w| w.window_id == window_id) {
@@ -834,6 +835,7 @@ pub(crate) fn gather_background_facts_with_window(
             app_unresponsive,
         },
         described,
+        focused_window_id,
     )
 }
 

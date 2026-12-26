@@ -33,6 +33,42 @@ pub struct WindowUnderPoint {
     pub chromium: bool,
 }
 
+/// Like [`check`], returning `Ok(Some(windows))` with the captured window list
+/// when the guard ran and admitted every point, `Ok(None)` when the guard was
+/// skipped (`delivery.is_foreground()` or empty `points`) or its worker failed,
+/// or `Err(refusal)` when a point landed on a background app.
+pub async fn check_keeping_windows<W>(
+    tool: &'static str,
+    points: Vec<(f64, f64)>,
+    delivery: DeliveryMode,
+    frontmost: fn() -> Option<i32>,
+    windows: impl FnOnce() -> W + Send + 'static,
+    under: fn(&W, (f64, f64)) -> Option<WindowUnderPoint>,
+) -> Result<Option<W>, ToolResult>
+where
+    W: Send + 'static,
+{
+    if delivery.is_foreground() || points.is_empty() {
+        return Ok(None);
+    }
+    match tokio::task::spawn_blocking(move || {
+        let (frontmost, windows) = (frontmost(), windows());
+        let refused = points
+            .into_iter()
+            .find_map(|point| refusal(tool, point, &under(&windows, point)?, frontmost));
+        match refused {
+            Some(refusal) => Err(refusal),
+            None => Ok(windows),
+        }
+    })
+    .await
+    {
+        Ok(Ok(windows)) => Ok(Some(windows)),
+        Ok(Err(refusal)) => Err(refusal),
+        Err(_) => Ok(None),
+    }
+}
+
 /// Guard a desktop-target pointer action whose events land at `points`
 /// (screen points): the refusal for the first point over a background app, or
 /// `None` when every point may proceed. `windows` is read once for all of them.
@@ -246,6 +282,62 @@ mod tests {
                 None
             });
             assert!(refusal.await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn check_keeping_windows_returns_snapshot_none_or_refusal() {
+        const EDITOR_FRONT: fn() -> Option<i32> = || Some(4242);
+        let under =
+            |list: &Vec<WindowUnderPoint>, (x, _): (f64, f64)| (x < 100.0).then(|| list[0].clone());
+        let background = DeliveryMode::BackgroundPreferred;
+
+        // Admitted desktop point returns the captured window list.
+        let kept = check_keeping_windows(
+            "click",
+            vec![(10.0, 10.0)],
+            background,
+            EDITOR_FRONT,
+            || vec![editor()],
+            under,
+        )
+        .await
+        .expect("admitted")
+        .expect("snapshot retained");
+        assert_eq!(kept, vec![editor()]);
+
+        // Refused desktop point over another app returns Err(refusal).
+        let err = check_keeping_windows(
+            "click",
+            vec![(10.0, 10.0)],
+            background,
+            EDITOR_FRONT,
+            || vec![chrome()],
+            under,
+        )
+        .await
+        .expect_err("background app must be refused");
+        assert_eq!(
+            err.structured_content.unwrap()["code"],
+            "background_unavailable"
+        );
+
+        // Foreground delivery and empty points return Ok(None) without reading.
+        for (points, delivery) in [
+            (vec![], background),
+            (vec![(10.0, 10.0)], DeliveryMode::Foreground),
+        ] {
+            let skipped = check_keeping_windows(
+                "click",
+                points,
+                delivery,
+                EDITOR_FRONT,
+                || -> Vec<WindowUnderPoint> { panic!("must not capture when skipped") },
+                under,
+            )
+            .await
+            .expect("skipped");
+            assert!(skipped.is_none());
         }
     }
 }

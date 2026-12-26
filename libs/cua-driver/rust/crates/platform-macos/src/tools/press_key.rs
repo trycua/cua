@@ -240,7 +240,7 @@ pub(super) fn press_background_key(
     modifiers: &[&str],
 ) -> anyhow::Result<()> {
     let Some(route) = crate::windows::PanelRoute::find(pid, Some(wid), true) else {
-        return crate::input::keyboard::press_key(pid, key, modifiers);
+        return crate::input::keyboard::press_key_direct(pid, key, modifiers);
     };
     if !crate::input::keyboard::press_key_while(route.recipient, key, modifiers, || {
         route.holds(pid, Some(wid))
@@ -538,6 +538,7 @@ impl super::backend::Native {
                 if let Some(window) = outcome.window {
                     action_snapshot.seed_window_description(window);
                 }
+                action_snapshot.seed_focused_window(outcome.focused_window, outcome.gate_epoch);
                 outcome.under_lock
             }
             None => false,
@@ -548,10 +549,20 @@ impl super::backend::Native {
         // Under a lock it cannot be confirmed, and the caller accepted that.
         let _key_scope = match key_scope {
             Some(scope) => Some(scope),
-            None => match super::acquire_key_scope(pid, window_id, fg || under_lock).await {
-                Ok(scope) => scope,
-                Err(refusal) => return refusal,
-            },
+            None => {
+                let known_focused = action_snapshot.cached_focused_window();
+                match super::acquire_key_scope_with_focused(
+                    pid,
+                    window_id,
+                    fg || under_lock,
+                    known_focused,
+                )
+                .await
+                {
+                    Ok(scope) => scope,
+                    Err(refusal) => return refusal,
+                }
+            }
         };
         if action_snapshot.on_screen().as_deref().is_some()
             && _key_scope.as_ref().is_some_and(|scope| {
@@ -689,7 +700,7 @@ impl super::backend::Native {
                             });
                         }
                         return dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
-                            crate::input::skylight::with_foreground_hid_activation(
+                            crate::input::skylight::with_foreground_hid_activation_verified_owner(
                                 pid as libc::pid_t,
                                 wid,
                                 || {

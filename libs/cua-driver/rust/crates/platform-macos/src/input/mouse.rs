@@ -199,7 +199,37 @@ pub fn click_desktop(
     restore_cursor: bool,
     before_down: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    crate::security_prompt::refuse_point(prompt, x, y)?;
+    click_desktop_with_windows(
+        prompt,
+        (x, y),
+        button,
+        count,
+        modifiers,
+        restore_cursor,
+        before_down,
+        None,
+    )
+}
+
+/// Like [`click_desktop`], reusing `prechecked_windows` for prompt refusal when
+/// the caller just captured a fresh all-layer on-screen window list in the same
+/// call with no intervening sleep, warp, or event dispatch. Passing `None`
+/// captures a fresh snapshot via [`crate::security_prompt::refuse_point`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn click_desktop_with_windows(
+    prompt: PromptInput,
+    (x, y): (f64, f64),
+    button: PointerButton,
+    count: usize,
+    modifiers: &[&str],
+    restore_cursor: bool,
+    before_down: &dyn Fn() -> anyhow::Result<()>,
+    prechecked_windows: Option<&[crate::windows::WindowDescription]>,
+) -> anyhow::Result<()> {
+    match prechecked_windows {
+        Some(windows) => crate::security_prompt::refuse_point_in(windows, prompt, x, y)?,
+        None => crate::security_prompt::refuse_point(prompt, x, y)?,
+    }
     let point = CGPoint::new(x, y);
     let source = agent_event_source()?;
     let cursor = || CGEvent::new(source.clone()).map(|event| event.location());
@@ -411,7 +441,7 @@ extern "C" {
 /// Returns whether the private focus-without-raise recipe succeeded. Event
 /// posting remains best-effort when the private APIs are unavailable.
 pub fn prepare_background_pixel_click(pid: i32, wid: u32) -> bool {
-    prepare_background_pixel_click_with(pid, wid, None, false)
+    prepare_background_pixel_click_with_focus(pid, wid, None, false, None).0
 }
 
 fn prepare_background_pixel_click_inner(
@@ -442,39 +472,50 @@ fn prepare_background_pixel_click_inner(
 }
 
 /// Like [`prepare_background_pixel_click`], reusing `known_front` (from a
-/// request-scoped `ActionWindowSnapshot`) and `target_owner_verified` (whether
-/// this request already verified `wid` belongs to `pid`) to avoid repeating
-/// `front_process_pid` / `front_process_matches` IPCs (and `key_focus_pid`
-/// when another process is already known to be frontmost). Whenever the target
-/// could be frontmost, `key_focus_pid()` is still queried live so non-activating
+/// request-scoped `ActionWindowSnapshot`), `target_owner_verified` (whether
+/// this request already verified `wid` belongs to `pid`), and an optional
+/// `known_focused_window` (only when the desktop observer is connected and
+/// `epoch` has not changed since it was observed). Whenever the target could
+/// be frontmost, `key_focus_pid()` is still queried live so non-activating
 /// panels or split key focus are never missed.
-pub(crate) fn prepare_background_pixel_click_with(
+///
+/// Returns `(activated, target_psn)` so the caller can reuse `target_psn` when
+/// sending the matching defocus record during restore.
+pub(crate) fn prepare_background_pixel_click_with_focus(
     pid: i32,
     wid: u32,
     known_front: Option<Option<i32>>,
     target_owner_verified: bool,
-) -> bool {
-    prepare_background_pixel_click_inner(
+    known_focused_window: Option<u32>,
+) -> (bool, Option<super::skylight::WindowPsn>) {
+    let mut target_psn = None;
+    let activated = prepare_background_pixel_click_inner(
         (pid, wid),
         known_front,
         target_owner_verified,
         super::skylight::key_focus_pid,
         || super::skylight::front_process_matches(pid, wid),
-        || crate::ax::bindings::focused_window_id_of_pid(pid).map(|w| w.own),
+        || {
+            known_focused_window
+                .or_else(|| crate::ax::bindings::focused_window_id_of_pid(pid).map(|w| w.own))
+        },
         || {
             // Post only the focus record to the target. The defocus record to the
             // current front process made the user's key window resign key, and
             // re-activating that process afterwards did not make the window key
             // again, so the user's typing was dropped until they clicked it.
-            let activated = super::skylight::activate_without_raise(pid, wid);
+            let psn = super::skylight::activate_without_raise_with_psn(pid, wid);
+            let activated = psn.is_some();
             // Match Swift's settle interval so AppKit updates its active/key-window
             // routing before the mouseMoved + primer + target stream arrives.
             if activated {
+                target_psn = psn;
                 sleep(Duration::from_millis(50));
             }
             activated
         },
-    )
+    );
+    (activated, target_psn)
 }
 
 /// The window-routing fields of an event posted to a pid.

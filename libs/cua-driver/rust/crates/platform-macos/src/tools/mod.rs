@@ -3,6 +3,7 @@
 
 //! MCP tool implementations for macOS.
 
+mod action_common;
 mod agent_display;
 pub(crate) mod backend;
 mod bring_to_front;
@@ -25,6 +26,7 @@ mod list_windows;
 mod menu_equivalent;
 mod menu_raise;
 mod pixel_route;
+mod popup;
 mod press_key;
 pub(crate) mod px_frame;
 mod scroll;
@@ -561,32 +563,31 @@ pub(crate) struct BackgroundGateOutcome {
     pub(crate) facts: cua_driver_core::background_input::BackgroundTargetFacts,
 }
 
-fn decide_background_window_action_blocking(
-    pid: i32,
-    window_id: u32,
-    element_ptr: Option<usize>,
-    action: cua_driver_core::background_input::BackgroundAction,
-    locked_input: bool,
-) -> Result<bool, cua_driver_core::protocol::ToolResult> {
-    decide_background_window_action_blocking_with_window(
-        pid,
-        window_id,
-        element_ptr,
-        action,
-        locked_input,
-        None,
-    )
-    .map(|outcome| outcome.under_lock)
+/// A refused background gate, with the facts that decided it.
+pub(crate) struct BackgroundGateRefusal {
+    target: cua_driver_core::background_input::ExactWindowTarget,
+    pub(crate) refusal: cua_driver_core::background_input::BackgroundRefusal,
+    pub(crate) facts: cua_driver_core::background_input::BackgroundTargetFacts,
 }
 
-fn decide_background_window_action_blocking_with_window(
+impl From<BackgroundGateRefusal> for cua_driver_core::protocol::ToolResult {
+    fn from(refused: BackgroundGateRefusal) -> Self {
+        let target = refused.target;
+        background_refusal_result(target.pid, target.window_id, &refused.refusal)
+    }
+}
+
+/// Gathers fresh exact-target facts and asks the pure core for one background
+/// decision. `initial_window` is a description the caller just fetched, reused
+/// on the first gather attempt.
+fn decide_background_window(
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
     action: cua_driver_core::background_input::BackgroundAction,
     locked_input: bool,
     initial_window: Option<crate::windows::WindowDescription>,
-) -> Result<BackgroundGateOutcome, cua_driver_core::protocol::ToolResult> {
+) -> Result<BackgroundGateOutcome, BackgroundGateRefusal> {
     use cua_driver_core::background_input::{
         decide_background_input_under_lock, BackgroundInputDecision, ElementAncestry,
         ExactWindowTarget,
@@ -628,9 +629,11 @@ fn decide_background_window_action_blocking_with_window(
             gate_windows_epoch: source.last_windows_epoch,
             facts,
         }),
-        BackgroundInputDecision::Refuse(refusal) => {
-            Err(background_refusal_result(pid, window_id, &refusal))
-        }
+        BackgroundInputDecision::Refuse(refusal) => Err(BackgroundGateRefusal {
+            target,
+            refusal,
+            facts,
+        }),
     }
 }
 
@@ -1031,39 +1034,27 @@ pub(crate) async fn gate_background_window_action(
     element_ptr: Option<usize>,
     action: cua_driver_core::background_input::BackgroundAction,
 ) -> Result<(), cua_driver_core::protocol::ToolResult> {
-    gate_background_keys_with_window(pid, window_id, element_ptr, action, false, None)
-        .await
-        .map(|_| ())
+    gate_background_window(pid, window_id, element_ptr, action, false, None).await??;
+    Ok(())
 }
 
-/// Like [`gate_background_window_action`], reusing a previously fetched
-/// `WindowDescription` on the first gather attempt and returning the final
-/// observed outcome.
-pub(crate) async fn gate_background_window_action_with_window(
-    pid: i32,
-    window_id: u32,
-    element_ptr: Option<usize>,
-    action: cua_driver_core::background_input::BackgroundAction,
-    initial_window: Option<crate::windows::WindowDescription>,
-) -> Result<BackgroundGateOutcome, cua_driver_core::protocol::ToolResult> {
-    gate_background_keys_with_window(pid, window_id, element_ptr, action, false, initial_window)
-        .await
-}
-
-/// [`gate_background_window_action`] for pid-routed keys, reusing an optional
-/// initial `WindowDescription` on the first gather attempt.
-pub(crate) async fn gate_background_keys_with_window(
+/// [`decide_background_window`] off the async runtime, keeping the element
+/// alive. The outer error means the facts could not be gathered.
+pub(crate) async fn gate_background_window(
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
     action: cua_driver_core::background_input::BackgroundAction,
     locked_input: bool,
     initial_window: Option<crate::windows::WindowDescription>,
-) -> Result<BackgroundGateOutcome, cua_driver_core::protocol::ToolResult> {
+) -> Result<
+    Result<BackgroundGateOutcome, BackgroundGateRefusal>,
+    cua_driver_core::protocol::ToolResult,
+> {
     let element_guard =
         element_ptr.map(|ptr| unsafe { crate::ax::snapshot::RetainedElement::retain(ptr) });
     tokio::task::spawn_blocking(move || {
-        decide_background_window_action_blocking_with_window(
+        decide_background_window(
             pid,
             window_id,
             element_guard.as_ref().map(|guard| guard.as_ptr()),
@@ -1077,7 +1068,31 @@ pub(crate) async fn gate_background_keys_with_window(
         cua_driver_core::protocol::ToolResult::error(format!(
             "Could not gather exact-target facts for pid {pid} window {window_id}: {error}"
         ))
-    })?
+    })
+}
+
+/// Gates an action the caller already described through `snapshot`, and gives
+/// the snapshot the window facts the gate read. Returns whether the keys go
+/// out under a lock.
+pub(crate) async fn gate_from_snapshot(
+    snapshot: &mut crate::windows::ActionWindowSnapshot,
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    action: cua_driver_core::background_input::BackgroundAction,
+    locked_input: bool,
+) -> Result<bool, cua_driver_core::protocol::ToolResult> {
+    let window = snapshot.cached_window_description(window_id).cloned();
+    let gate = gate_background_window(pid, window_id, element_ptr, action, locked_input, window);
+    let outcome = gate.await??;
+    if outcome.retried {
+        snapshot.invalidate_after_mutation();
+    }
+    if let Some(window) = outcome.window {
+        snapshot.seed_window_description(window);
+    }
+    snapshot.seed_focused_window(outcome.focused_window, outcome.gate_epoch);
+    Ok(outcome.under_lock)
 }
 
 /// Under `locked_input`: the session is still locked and `window_id` is still

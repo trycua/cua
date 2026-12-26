@@ -376,8 +376,10 @@ fn preflight_revalidation_timeout_error(
     )
 }
 
-/// Decision for reconciling a cached preflight hit against a post-capture live
+/// Decision for reconciling preflight ownership against a post-capture live
 /// `WindowDescription` lookup (typically reused from `outcome.verified_window`).
+/// A confirmed foreign owner fails closed even when preflight ran live; missing
+/// and timed-out lookups remain gated on `preflight_from_cache`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CachedOwnershipCheck {
     Continue,
@@ -393,9 +395,6 @@ fn check_cached_ownership_with_live_lookup(
     capture_succeeded: bool,
     live_lookup: &BoundedRead<Option<crate::windows::WindowDescription>>,
 ) -> CachedOwnershipCheck {
-    if !preflight_from_cache {
-        return CachedOwnershipCheck::Continue;
-    }
     match live_lookup {
         BoundedRead::Resolved(Some(info)) if info.pid != pid => {
             CachedOwnershipCheck::InvalidateAndRefuse(crate::ax::WindowScope::OwnerPidMismatch {
@@ -403,6 +402,7 @@ fn check_cached_ownership_with_live_lookup(
                 owner_app_name: info.app_name.clone(),
             })
         }
+        _ if !preflight_from_cache => CachedOwnershipCheck::Continue,
         BoundedRead::Resolved(None) if !want_tree || !scope_matched => {
             CachedOwnershipCheck::InvalidateAndRefuse(crate::ax::WindowScope::NotFound)
         }
@@ -424,7 +424,11 @@ fn check_cached_ownership_with_live_lookup(
 fn should_revalidate_tree_only_ax_unresolved(
     walk_stop: Option<cua_driver_core::walk_budget::WalkStop>,
 ) -> bool {
-    walk_stop.is_none()
+    use cua_driver_core::walk_budget::WalkStop;
+    !matches!(
+        walk_stop,
+        Some(WalkStop::Timeout | WalkStop::AppLookupTimeout | WalkStop::AppUnresponsive)
+    )
 }
 
 /// Await a live preflight lookup concurrently with an optional speculative AX
@@ -2570,14 +2574,12 @@ impl super::backend::Native {
         if let Some(live_info) = live {
             if live_info.pid != pid {
                 crate::windows::invalidate_window_description(window_id);
-                if preflight_from_cache {
-                    let scope = crate::ax::WindowScope::OwnerPidMismatch {
-                        owner_pid: live_info.pid,
-                        owner_app_name: live_info.app_name.clone(),
-                    };
-                    if let Some(refusal) = window_scope_refusal(pid, window_id, &scope) {
-                        return refusal;
-                    }
+                let scope = crate::ax::WindowScope::OwnerPidMismatch {
+                    owner_pid: live_info.pid,
+                    owner_app_name: live_info.app_name.clone(),
+                };
+                if let Some(refusal) = window_scope_refusal(pid, window_id, &scope) {
+                    return refusal;
                 }
             } else {
                 crate::events::adopt_observed_window(live_info);
@@ -7036,8 +7038,11 @@ mod post_capture_facts_tests {
             CachedOwnershipCheck::RevalidationTimedOut
         );
 
-        // 6. Tree-only AxUnresolved revalidates only when AXWindows completed cleanly.
+        // 6. Tree-only AxUnresolved revalidates unless the walk stopped on timeout or unresponsiveness.
         assert!(should_revalidate_tree_only_ax_unresolved(None));
+        assert!(should_revalidate_tree_only_ax_unresolved(Some(
+            cua_driver_core::walk_budget::WalkStop::NodeBudget
+        )));
         assert!(!should_revalidate_tree_only_ax_unresolved(Some(
             cua_driver_core::walk_budget::WalkStop::Timeout
         )));
@@ -7047,6 +7052,90 @@ mod post_capture_facts_tests {
         assert!(!should_revalidate_tree_only_ax_unresolved(Some(
             cua_driver_core::walk_budget::WalkStop::AppUnresponsive
         )));
+    }
+
+    #[test]
+    fn post_capture_owner_pid_mismatch_fails_closed_when_preflight_was_live() {
+        let same_owner = crate::windows::WindowDescription {
+            window_id: WID,
+            pid: PID,
+            app_name: "Demo".into(),
+            title: "Main".into(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        let mut foreign = same_owner.clone();
+        foreign.pid = PID + 77;
+        foreign.app_name = "OtherApp".into();
+        let expected =
+            CachedOwnershipCheck::InvalidateAndRefuse(crate::ax::WindowScope::OwnerPidMismatch {
+                owner_pid: PID + 77,
+                owner_app_name: "OtherApp".into(),
+            });
+
+        // Confirmed PID mismatch (e.g. stale-preflight overlap or live-preflight ABA)
+        // must fail closed even when preflight_from_cache is false.
+        for (want_tree, scope_matched, capture_succeeded) in [
+            (true, false, true),
+            (true, true, true),
+            (false, false, true),
+            (true, false, false),
+        ] {
+            assert_eq!(
+                check_cached_ownership_with_live_lookup(
+                    PID,
+                    false,
+                    want_tree,
+                    scope_matched,
+                    capture_succeeded,
+                    &BoundedRead::Resolved(Some(foreign.clone())),
+                ),
+                expected
+            );
+        }
+
+        // Same owner, missing window, and timed-out lookup still pass through when
+        // preflight_from_cache is false.
+        assert_eq!(
+            check_cached_ownership_with_live_lookup(
+                PID,
+                false,
+                true,
+                false,
+                true,
+                &BoundedRead::Resolved(Some(same_owner)),
+            ),
+            CachedOwnershipCheck::Continue
+        );
+        assert_eq!(
+            check_cached_ownership_with_live_lookup(
+                PID,
+                false,
+                true,
+                false,
+                true,
+                &BoundedRead::Resolved(None),
+            ),
+            CachedOwnershipCheck::Continue
+        );
+        assert_eq!(
+            check_cached_ownership_with_live_lookup(
+                PID,
+                false,
+                true,
+                false,
+                true,
+                &BoundedRead::TimedOut,
+            ),
+            CachedOwnershipCheck::Continue
+        );
     }
 
     #[tokio::test]

@@ -83,6 +83,7 @@ pub(crate) struct WindowEnumeration {
 struct WindowCacheFence {
     all_generation: u64,
     window_event_seq: u64,
+    snapshot_seq: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +161,7 @@ struct CachedWindowDescription {
     description: WindowDescription,
     inserted_at: Instant,
     seq: u64,
+    snapshot_seq: u64,
 }
 
 struct WindowDescriptionCache {
@@ -172,6 +174,7 @@ struct WindowDescriptionCache {
     min_evicted_window_event_seq: u64,
     window_generations: HashMap<u32, u64>,
     next_seq: u64,
+    next_snapshot_seq: u64,
     entries: HashMap<u32, CachedWindowDescription>,
 }
 
@@ -191,6 +194,7 @@ impl WindowDescriptionCache {
             min_evicted_window_event_seq: 0,
             window_generations: HashMap::new(),
             next_seq: 0,
+            next_snapshot_seq: 0,
             entries: HashMap::new(),
         }
     }
@@ -219,10 +223,26 @@ impl WindowDescriptionCache {
         seq
     }
 
-    fn fence(&self) -> WindowCacheFence {
+    fn alloc_snapshot_seq(&mut self) -> u64 {
+        let Some(next) = self.next_snapshot_seq.checked_add(1) else {
+            self.all_generation = self.all_generation.wrapping_add(1);
+            self.window_event_seq = 0;
+            self.min_evicted_window_event_seq = 0;
+            self.window_generations.clear();
+            self.entries.clear();
+            self.next_snapshot_seq = 1;
+            return 1;
+        };
+        self.next_snapshot_seq = next;
+        next
+    }
+
+    fn fence(&mut self) -> WindowCacheFence {
+        let snapshot_seq = self.alloc_snapshot_seq();
         WindowCacheFence {
             all_generation: self.all_generation,
             window_event_seq: self.window_event_seq,
+            snapshot_seq,
         }
     }
 
@@ -253,14 +273,14 @@ impl WindowDescriptionCache {
         self.min_evicted_window_event_seq = self.window_event_seq;
     }
 
-    fn invalidate_window(&mut self, window_id: u32) {
+    fn bump_window_generation(&mut self, window_id: u32) -> bool {
         let Some(next) = self.window_event_seq.checked_add(1) else {
             self.all_generation = self.all_generation.wrapping_add(1);
             self.window_event_seq = 0;
             self.min_evicted_window_event_seq = 0;
             self.window_generations.clear();
             self.entries.clear();
-            return;
+            return false;
         };
         self.window_event_seq = next;
         if !self.window_generations.contains_key(&window_id)
@@ -275,7 +295,13 @@ impl WindowDescriptionCache {
             }
         }
         self.window_generations.insert(window_id, next);
-        self.entries.remove(&window_id);
+        true
+    }
+
+    fn invalidate_window(&mut self, window_id: u32) {
+        if self.bump_window_generation(window_id) {
+            self.entries.remove(&window_id);
+        }
     }
 
     fn is_fresh(&self, inserted_at: Instant, now: Instant) -> bool {
@@ -315,10 +341,16 @@ impl WindowDescriptionCache {
             return;
         }
         if !is_cacheable_description(&description) {
-            self.entries.remove(&description.window_id);
+            if self
+                .entries
+                .get(&description.window_id)
+                .is_none_or(|existing| existing.snapshot_seq <= expected_fence.snapshot_seq)
+            {
+                self.entries.remove(&description.window_id);
+            }
             return;
         }
-        self.insert_unchecked(description, now);
+        self.insert_unchecked(description, expected_fence.snapshot_seq, now);
     }
 
     fn insert_batch_at(
@@ -333,8 +365,9 @@ impl WindowDescriptionCache {
         }
         if let Some(seen) = full_snapshot_ids {
             let window_generations = &self.window_generations;
-            self.entries.retain(|id, _| {
+            self.entries.retain(|id, existing| {
                 seen.contains(id)
+                    || existing.snapshot_seq > expected_fence.snapshot_seq
                     || window_generations
                         .get(id)
                         .is_some_and(|&seq| seq > expected_fence.window_event_seq)
@@ -369,7 +402,9 @@ impl WindowDescriptionCache {
             selected.push(desc);
         }
         for desc in selected.into_iter().rev() {
-            self.insert_unchecked(desc, now);
+            if !self.insert_unchecked(desc, expected_fence.snapshot_seq, now) {
+                break;
+            }
         }
     }
 
@@ -391,22 +426,36 @@ impl WindowDescriptionCache {
                 continue;
             }
             if let Some(entry) = self.entries.get_mut(&window_id) {
-                if now > entry.inserted_at {
+                if entry.snapshot_seq <= expected_fence.snapshot_seq && now > entry.inserted_at {
                     entry.inserted_at = now;
                 }
             }
         }
     }
 
-    fn insert_unchecked(&mut self, description: WindowDescription, now: Instant) {
+    fn insert_unchecked(
+        &mut self,
+        description: WindowDescription,
+        snapshot_seq: u64,
+        now: Instant,
+    ) -> bool {
         let key = description.window_id;
-        if let Some(existing) = self.entries.get_mut(&key) {
-            existing.description = description;
-            existing.inserted_at = now;
-            let seq = self.next_seq;
-            self.next_seq = self.next_seq.wrapping_add(1);
-            existing.seq = seq;
-            return;
+        if let Some(existing) = self.entries.get(&key) {
+            if existing.snapshot_seq > snapshot_seq {
+                return true;
+            }
+            let pid_changed = existing.description.pid != description.pid;
+            if pid_changed && !self.bump_window_generation(key) {
+                return false;
+            }
+            let seq = self.alloc_seq();
+            if let Some(existing) = self.entries.get_mut(&key) {
+                existing.description = description;
+                existing.inserted_at = now;
+                existing.seq = seq;
+                existing.snapshot_seq = snapshot_seq;
+            }
+            return true;
         }
         while self.entries.len() >= self.capacity {
             self.evict_one(now);
@@ -418,8 +467,10 @@ impl WindowDescriptionCache {
                 description,
                 inserted_at: now,
                 seq,
+                snapshot_seq,
             },
         );
+        true
     }
 
     /// Look up `window_id`, returning `(description, is_fresh)`. Past-TTL,
@@ -514,6 +565,7 @@ fn ensure_window_description_observers() {
     }
     let display_ok = crate::capture::ensure_display_reconfiguration_callback();
     let workspace_ok = crate::apps::ensure_frontmost_pid_observer();
+    crate::input::skylight::ensure_active_space_observer();
     if display_ok && workspace_ok {
         lock_window_description_cache().mark_observers_installed();
         INSTALLED.store(true, std::sync::atomic::Ordering::Release);
@@ -1254,29 +1306,42 @@ fn descriptions(options: u32) -> Vec<WindowDescription> {
     if let Some(fence) = cache_fence {
         let track_full_snapshot = options == kCGWindowListExcludeDesktopElements
             && lock_window_description_cache().len_raw() > 0;
-        let mut full_snapshot_ids =
-            track_full_snapshot.then(|| std::collections::HashSet::with_capacity(parsed.len()));
-        let mut cache_on_screen = Vec::new();
-        let mut cache_off_screen = Vec::new();
-        for description in &parsed {
-            accumulate_cache_candidate(
-                description,
-                true,
-                full_snapshot_ids.as_mut(),
-                &mut cache_on_screen,
-                &mut cache_off_screen,
-                WINDOW_DESCRIPTION_CACHE_CAPACITY,
-            );
-        }
-        if !cache_on_screen.is_empty()
-            || !cache_off_screen.is_empty()
-            || full_snapshot_ids.is_some()
-        {
-            cache_on_screen.extend(cache_off_screen);
-            record_window_descriptions(cache_on_screen, fence, full_snapshot_ids.as_ref());
+        let (batch, full_snapshot_ids) = collect_description_cache_batch(
+            &parsed,
+            track_full_snapshot,
+            WINDOW_DESCRIPTION_CACHE_CAPACITY,
+        );
+        if !batch.is_empty() || full_snapshot_ids.is_some() {
+            record_window_descriptions(batch, fence, full_snapshot_ids.as_ref());
         }
     }
     parsed
+}
+
+fn collect_description_cache_batch(
+    parsed: &[WindowDescription],
+    track_full_snapshot: bool,
+    capacity: usize,
+) -> (
+    Vec<WindowDescription>,
+    Option<std::collections::HashSet<u32>>,
+) {
+    let mut full_snapshot_ids =
+        track_full_snapshot.then(|| std::collections::HashSet::with_capacity(parsed.len()));
+    let mut cache_on_screen = Vec::new();
+    let mut cache_off_screen = Vec::new();
+    for description in parsed {
+        accumulate_cache_candidate(
+            description,
+            LayerFilter::ZeroAndModalPanels.admits(description),
+            full_snapshot_ids.as_mut(),
+            &mut cache_on_screen,
+            &mut cache_off_screen,
+            capacity,
+        );
+    }
+    cache_on_screen.extend(cache_off_screen);
+    (cache_on_screen, full_snapshot_ids)
 }
 
 /// The first geometric popup candidate in a front-to-back on-screen window list.
@@ -4098,7 +4163,7 @@ mod tests {
         // Invalidation advances generation and blocks stale in-flight writes.
         let gen_before = cache.fence();
         cache.invalidate_all();
-        assert_ne!(cache.fence(), gen_before);
+        assert_ne!(cache.fence().all_generation, gen_before.all_generation);
         assert_eq!(cache.len(), 0);
         cache.insert_at(sample_cached_desc(5, 42, 0, true), gen_before, t0);
         assert_eq!(cache.len(), 0);
@@ -4518,5 +4583,202 @@ mod tests {
         let fresh_fence = cache.fence();
         cache.insert_at(sample_cached_desc(999_999, 42, 0, true), fresh_fence, t0);
         assert!(cache.get_at(999_999, t0).is_some());
+    }
+
+    #[test]
+    fn snapshot_seq_orders_concurrent_fences_and_bumps_token_on_pid_change() {
+        let t0 = Instant::now();
+        let mut cache = WindowDescriptionCache::new(WINDOW_DESCRIPTION_CACHE_TTL, 16);
+
+        // Seed an entry that should be pruned when absent from an in-flight snapshot.
+        let seed_fence = cache.fence();
+        cache.insert_at(sample_cached_desc(5, 10, 0, true), seed_fence, t0);
+        cache.insert_at(sample_cached_desc(10, 100, 0, true), seed_fence, t0);
+        cache.insert_at(sample_cached_desc(15, 50, 0, true), seed_fence, t0);
+
+        // Slow enumeration takes an earlier fence (no invalidate_window calls follow).
+        let slow_fence = cache.fence();
+
+        // Newer describe_window inserts update window 10 (new PID), update window 15
+        // (same PID, so window_generations is untouched), and add brand-new window 40.
+        let token_before_pid_change = cache.window_token(10);
+        let token_15_before = cache.window_token(15);
+        let newer_fence = cache.fence();
+        cache.insert_at(
+            sample_cached_desc(10, 200, 0, true),
+            newer_fence,
+            t0 + Duration::from_millis(5),
+        );
+        let token_after_pid_change = cache.window_token(10);
+        assert_ne!(
+            token_after_pid_change, token_before_pid_change,
+            "PID change on insert must bump per-window generation"
+        );
+        let mut fresh_15 = sample_cached_desc(15, 50, 0, true);
+        fresh_15.title = "Fresh15".into();
+        cache.insert_at(fresh_15, newer_fence, t0 + Duration::from_millis(5));
+        assert_eq!(cache.window_token(15), token_15_before);
+        cache.insert_at(
+            sample_cached_desc(40, 300, 0, true),
+            newer_fence,
+            t0 + Duration::from_millis(5),
+        );
+
+        // Same-PID newer insert does not bump the token, and stale batch cannot overwrite it.
+        let same_pid_fence = cache.fence();
+        let mut updated_40 = sample_cached_desc(40, 300, 0, true);
+        updated_40.title = "Newer".into();
+        let token_40_before = cache.window_token(40);
+        cache.insert_at(updated_40, same_pid_fence, t0 + Duration::from_millis(6));
+        assert_eq!(cache.window_token(40), token_40_before);
+
+        // Slow batch completes with stale window 10 (PID 100), stale window 15 (same PID,
+        // no generation bump), and new window 41; windows 5 and 40 are absent from `seen`.
+        let seen: std::collections::HashSet<u32> = [10, 15, 41].into_iter().collect();
+        let mut stale_10 = sample_cached_desc(10, 100, 0, true);
+        stale_10.title = "Stale".into();
+        let mut stale_15 = sample_cached_desc(15, 50, 0, true);
+        stale_15.title = "Stale15".into();
+        cache.insert_batch_at(
+            vec![stale_10, stale_15, sample_cached_desc(41, 400, 0, true)],
+            slow_fence,
+            t0 + Duration::from_millis(10),
+            Some(&seen),
+        );
+
+        let check_t = t0 + Duration::from_millis(20);
+        // (a) Slow batch did not overwrite window 10 or same-PID window 15 (no double-bump).
+        let got_10 = cache
+            .get_at(10, check_t)
+            .expect("window 10 must remain cached");
+        assert_eq!(got_10.pid, 200);
+        assert_eq!(cache.window_token(10), token_after_pid_change);
+        assert_eq!(
+            cache.get_at(15, check_t).expect("window 15 retained").title,
+            "Fresh15",
+            "slow batch must not overwrite a newer same-PID insert via snapshot_seq"
+        );
+        // (a2) Also verify stale insert_at with same PID cannot overwrite a newer same-PID title.
+        let mut stale_40 = sample_cached_desc(40, 300, 0, true);
+        stale_40.title = "Stale40".into();
+        cache.insert_at(stale_40, slow_fence, t0 + Duration::from_millis(11));
+        assert_eq!(
+            cache.get_at(40, check_t).expect("window 40 retained").title,
+            "Newer",
+            "slow earlier fence must not overwrite or prune a newer insert without invalidation"
+        );
+        // (b) Window 41 from slow batch was inserted; older absent window 5 was pruned.
+        assert!(cache.get_at(41, check_t).is_some());
+        assert!(cache.get_at(5, check_t).is_none());
+
+        // (c) Global helper: PID change bumps window_description_invalidation_token(wid).
+        let _serial = WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        invalidate_window_description_cache();
+        const WID: u32 = 0x7FFF_0202;
+        record_window_description_for_test(sample_cached_desc(WID, 111, 0, true));
+        let global_token_before = window_description_invalidation_token(WID);
+        record_window_description_for_test(sample_cached_desc(WID, 111, 0, true));
+        assert_eq!(
+            window_description_invalidation_token(WID),
+            global_token_before
+        );
+        record_window_description_for_test(sample_cached_desc(WID, 222, 0, true));
+        assert_ne!(
+            window_description_invalidation_token(WID),
+            global_token_before
+        );
+        assert_eq!(cached_window_description(WID).map(|d| d.pid), Some(222));
+    }
+
+    #[test]
+    fn descriptions_cache_batch_admits_zero_and_modal_without_overlay_thrashing() {
+        let t0 = Instant::now();
+        let mut cache = WindowDescriptionCache::new(
+            WINDOW_DESCRIPTION_CACHE_TTL,
+            WINDOW_DESCRIPTION_CACHE_CAPACITY,
+        );
+        let seed_fence = cache.fence();
+        // Seed 10 layer-0 app windows, 1 previously described high-layer window (900),
+        // and 1 window that will disappear before the next full snapshot (999).
+        let mut initial = Vec::new();
+        for id in 1..=10 {
+            initial.push(sample_cached_desc(id, 42, 0, true));
+        }
+        initial.push(sample_cached_desc(900, 42, 25, true));
+        initial.push(sample_cached_desc(999, 42, 0, true));
+        cache.insert_batch_at(initial, seed_fence, t0, None);
+
+        // Build a parsed window list dominated by 100 high-layer overlay windows ahead of
+        // the real layer-0 app windows and a visible modal panel.
+        let mut parsed = Vec::new();
+        for id in 1_000..1_100 {
+            parsed.push(sample_cached_desc(id, 7, 25, true));
+        }
+        parsed.push(sample_cached_desc(50, 42, MODAL_PANEL_LAYER, true));
+        parsed.push(sample_cached_desc(900, 42, 25, true));
+        for id in 1..=10 {
+            parsed.push(sample_cached_desc(id, 42, 0, true));
+        }
+
+        let (batch, full_snapshot_ids) =
+            collect_description_cache_batch(&parsed, true, WINDOW_DESCRIPTION_CACHE_CAPACITY);
+        let seen = full_snapshot_ids
+            .as_ref()
+            .expect("full snapshot tracking should populate seen IDs");
+        assert!(seen.contains(&900));
+        assert!(seen.contains(&1_000));
+        assert!(!seen.contains(&999));
+
+        let full_fence = cache.fence();
+        cache.insert_batch_at(
+            batch,
+            full_fence,
+            t0 + Duration::from_millis(10),
+            full_snapshot_ids.as_ref(),
+        );
+        let check_t = t0 + Duration::from_millis(20);
+        for id in 1..=10 {
+            assert!(
+                cache.get_at(id, check_t).is_some(),
+                "layer-0 window {id} must not be evicted by high-layer overlays"
+            );
+        }
+        assert!(cache.get_at(50, check_t).is_some(), "modal panel admitted");
+        assert!(
+            cache.get_at(900, check_t).is_some(),
+            "previously cached high-layer window retained via full_snapshot_ids"
+        );
+        assert!(
+            cache.get_at(999, check_t).is_none(),
+            "closed window absent from full snapshot must be pruned"
+        );
+        assert!(
+            cache.get_at(1_000, check_t).is_none(),
+            "unadmitted high-layer overlays must not enter the cache"
+        );
+
+        // Partial (on-screen-only) snapshot of 100 overlays also must not evict layer-0 windows.
+        let overlays_only: Vec<WindowDescription> = (2_000..2_100)
+            .map(|id| sample_cached_desc(id, 7, 101, true))
+            .collect();
+        let (partial_batch, partial_seen) = collect_description_cache_batch(
+            &overlays_only,
+            false,
+            WINDOW_DESCRIPTION_CACHE_CAPACITY,
+        );
+        assert!(partial_batch.is_empty());
+        assert!(partial_seen.is_none());
+        let partial_fence = cache.fence();
+        cache.insert_batch_at(
+            partial_batch,
+            partial_fence,
+            t0 + Duration::from_millis(30),
+            partial_seen.as_ref(),
+        );
+        for id in 1..=10 {
+            assert!(cache.get_at(id, t0 + Duration::from_millis(40)).is_some());
+        }
     }
 }

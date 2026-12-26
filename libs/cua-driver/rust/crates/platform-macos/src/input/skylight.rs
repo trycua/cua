@@ -881,7 +881,7 @@ fn install_active_space_observers_with(
     }
 }
 
-fn ensure_active_space_observer() {
+pub(crate) fn ensure_active_space_observer() {
     if !crate::session::has_graphic_access() {
         return;
     }

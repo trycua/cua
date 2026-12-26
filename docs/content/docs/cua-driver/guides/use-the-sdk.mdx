@@ -383,9 +383,12 @@ Python exposes the same objects:
   Refused actions send nothing and return `human_preempted` (wait
   `quiet_period_remaining_ms`, then retry),
   `reobserve_required_after_interruption` (read the window, then plan again) or
-  `double_escape_abort`. After a double Escape, running requests send nothing
-  more, and each session has to be refused once and then read the window before
-  it can act again. A double Escape is not seen while an app has macOS secure
+  `double_escape_abort`. Browser commands, app launches and app exits are refused
+  only after a double Escape. After one, running requests send nothing more, and
+  each session has to be refused once and then read the window or the browser
+  page before it can act again. A script, app launch or browser command that was
+  already handed over runs to its end, and an interactive input session, which
+  passes on a person's own input, keeps running. A double Escape is not seen while an app has macOS secure
   input on, for example in a password field. `EmbeddedCuaDriverHost` admits the
   variable.
 

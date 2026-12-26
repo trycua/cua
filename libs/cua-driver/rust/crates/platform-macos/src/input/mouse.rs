@@ -557,6 +557,8 @@ const ACTIVE_READ_TIMEOUT_SECONDS: f32 = 0.05;
 /// The app answers on its main thread, so `true` means it has finished
 /// handling its activation.
 fn app_reports_active(pid: i32) -> Option<bool> {
+    #[cfg(test)]
+    post_sink::record_state_read();
     let app = crate::ax::bindings::Ax::app_within(pid, ACTIVE_READ_TIMEOUT_SECONDS)?;
     // SAFETY: the element is live until this function returns.
     unsafe { crate::ax::bindings::copy_bool_attr(*app, "AXFrontmost") }
@@ -960,6 +962,7 @@ pub fn click_pid(
         (PointerButton::Right, _, PidClick::JavaAwt) => {
             (background_route(), ClickRecipe::mouse(false, 0), 1)
         }
+        (_, _, PidClick::Foreground) => (background_route(), ClickRecipe::mouse(false, 3), 1),
         // Posting a right click through both transports delivered it to an
         // AppKit view twice: down, down, up, up (#4679).
         _ => {
@@ -1515,6 +1518,8 @@ mod post_sink {
         pids: Vec<i32>,
         /// Hardware cursor warps, which a capture also swallows.
         warps: usize,
+        /// Times a target was asked whether it is active.
+        state_reads: usize,
         /// Modifier flags carried by each posted event, parallel to `posted`.
         modifiers: Vec<u64>,
         window_routing: Vec<[i64; 4]>,
@@ -1543,6 +1548,7 @@ mod post_sink {
                     posted: Vec::new(),
                     pids: Vec::new(),
                     warps: 0,
+                    state_reads: 0,
                     modifiers: Vec::new(),
                     window_routing: Vec::new(),
                     target_pids: Vec::new(),
@@ -1625,6 +1631,18 @@ mod post_sink {
         pub(super) fn warps(&self) -> usize {
             STATE.with(|state| state.borrow().as_ref().map_or(0, |state| state.warps))
         }
+
+        pub(super) fn state_reads(&self) -> usize {
+            STATE.with(|state| state.borrow().as_ref().unwrap().state_reads)
+        }
+    }
+
+    pub(super) fn record_state_read() {
+        STATE.with(|state| {
+            if let Some(state) = state.borrow_mut().as_mut() {
+                state.state_reads += 1;
+            }
+        });
     }
 
     pub(super) fn skylight_override() -> Option<bool> {
@@ -1788,6 +1806,20 @@ mod tests {
                 Posted::new("OtherMouseUp", PostRoute::SkyLight, 2),
             ]
         );
+    }
+
+    /// Only background clicks may drop their waits, so only they ask first.
+    #[test]
+    fn a_foreground_click_does_not_ask_for_the_state_of_its_target() {
+        use PointerButton::{Left, Middle, Right};
+        for button in [Left, Right, Middle] {
+            let capture = Capture::start(true);
+            click(in_window(), button, PidClick::Foreground);
+            assert_eq!(capture.state_reads(), 0, "{button:?}");
+            click(in_window(), button, PidClick::Background);
+            let reads = usize::from(!pacing::fixed_waits());
+            assert_eq!(capture.state_reads(), reads, "{button:?}");
+        }
     }
 
     #[test]

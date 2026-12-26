@@ -781,14 +781,17 @@ pub(crate) fn checked_element_local_coords(
     xid_hint: Option<u64>,
 ) -> anyhow::Result<(u64, f64, f64)> {
     let (xid, lx, ly) = resolve_element_local_coords(pid, token, xid_hint)?;
-    if crate::wayland::is_wayland() {
-        return Ok((xid, lx, ly));
-    }
-    use x11rb::protocol::xproto::ConnectionExt as _;
-    use x11rb::rust_connection::RustConnection;
-    let (conn, _) = RustConnection::connect(None)?;
-    let geom = conn.get_geometry(xid as u32)?.reply()?;
-    let (w, h) = (u32::from(geom.width), u32::from(geom.height));
+    let (w, h) = if crate::wayland::is_wayland() {
+        let (_, _, w, h) = crate::wayland::window_geometry(xid)
+            .ok_or_else(|| anyhow::anyhow!("No Wayland geometry for window {xid}"))?;
+        (w, h)
+    } else {
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        use x11rb::rust_connection::RustConnection;
+        let (conn, _) = RustConnection::connect(None)?;
+        let geom = conn.get_geometry(xid as u32)?.reply()?;
+        (u32::from(geom.width), u32::from(geom.height))
+    };
     if lx < 0.0 || ly < 0.0 || lx >= f64::from(w) || ly >= f64::from(h) {
         return Err(ElementBoundsUnusable {
             idx: token.index,

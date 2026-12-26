@@ -723,10 +723,8 @@ async fn fallback_chromium_left_front(gate: Gate, direction: &str, distance: f64
     background_reveal_scroll(gate, None, direction, distance).await
 }
 
-/// Background scroll for Electron/Chromium windows, which drop background
-/// wheel events: reveal the content just past the edge of the scroll
-/// container under `point` (the window's center when there is no target)
-/// through accessibility. Refuses as before when no container moves.
+/// Why a background reveal scrolled nothing: the denial, when accessibility
+/// was `denied` after the gate, else that this window cannot be scrolled.
 fn reveal_unavailable(
     gate: Gate,
     denied: Option<cua_driver_core::background_input::BackgroundRefusal>,
@@ -743,6 +741,10 @@ fn reveal_unavailable(
     )
 }
 
+/// Background scroll for Electron/Chromium windows, which drop background
+/// wheel events: reveal the content just past the edge of the scroll
+/// container under `point` (the window's center when there is no target)
+/// through accessibility. Refuses as before when no container moves.
 async fn background_reveal_scroll(
     gate: Gate,
     point: Option<(f64, f64)>,

@@ -332,6 +332,7 @@ pub fn press_key_global(prompt: PromptInput, key: &str, modifiers: &[&str]) -> a
 
     // The HID queue reaches the frontmost app, which may be Screen Sharing.
     let key_code = target_key_code(crate::apps::frontmost_pid(), key, modifiers)?;
+    let _held = hold_global_modifiers(modifiers);
     with_global_modifier_keys(modifiers, |flags| {
         post_global_key(key_code, true, flags)?;
         key_gap_sleep();
@@ -369,6 +370,7 @@ pub(super) fn with_global_modifier_keys<T>(
     gesture: impl FnOnce(CGEventFlags) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let keys = modifier_keys(modifiers);
+    let _held = hold_global_modifiers(modifiers);
     let mut flags = CGEventFlags::CGEventFlagNull;
     let mut held = 0;
     let pressed = keys.iter().try_for_each(|&(code, flag)| {
@@ -387,13 +389,26 @@ pub(super) fn with_global_modifier_keys<T>(
     result
 }
 
+/// Modifiers about to go down on the HID queue are down for the person too.
+/// Tracked until the chord ends, so the kill switch can release them at once.
+fn hold_global_modifiers(
+    modifiers: &[&str],
+) -> crate::input::held_inputs::HeldInputsGuard<'static> {
+    crate::input::held_inputs::global_held_inputs().hold_modifiers(
+        modifiers
+            .iter()
+            .filter_map(|modifier| modifier_key_code_and_flag(modifier))
+            .map(|(key_code, _)| key_code),
+    )
+}
+
 /// Hand one key event to the global HID queue.
 fn post_hid_key(event: &CGEvent) {
     #[cfg(test)]
     if hid_sink::record() {
         return;
     }
-    event.post(core_graphics::event::CGEventTapLocation::HID);
+    crate::input::source::post_hid(event);
     crate::apps::invalidate_frontmost_pid_cache();
 }
 

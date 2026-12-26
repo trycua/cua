@@ -2153,6 +2153,30 @@ impl ToolRegistry {
 
         let mut public_args = args.clone();
 
+        // The person at the machine comes first. Armed only where an adapter
+        // can tell their input from the driver's own; otherwise this is `None`
+        // and dispatch is unchanged. Checked before a lane or a recording turn
+        // is taken, so a refusal holds nothing.
+        let preemption = crate::preemption::armed();
+        let preemption_session = public_args
+            .get("session")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(preemption) = preemption
+            .as_ref()
+            .filter(|_| is_physical_desktop_action(name))
+        {
+            if let Err(nack) = preemption.check_action(&public_args, preemption_session.as_deref()) {
+                return nack.to_tool_result();
+            }
+        }
+        // Read before the observation runs: input that arrives while it is
+        // being taken must not count as seen.
+        let observed_interruption = preemption
+            .as_ref()
+            .filter(|_| crate::preemption::is_observation_tool(name))
+            .map(|preemption| preemption.interruption_revision());
+
         // Public session labels remain part of the stable transport contract,
         // but mutable core/platform state must not be keyed by that
         // caller-chosen label alone. Translate it only after authorization so
@@ -2600,6 +2624,11 @@ impl ToolRegistry {
             (Some(call), None) => call.scope(invoke).await,
             (None, None) => invoke.await,
         };
+        if let (Some(preemption), Some(revision)) = (preemption.as_ref(), observed_interruption) {
+            if result.is_error != Some(true) {
+                preemption.record_observation(preemption_session.as_deref(), revision);
+            }
+        }
         if result.is_error != Some(true) && !crate::authorization::desktop_metadata(name, &args) {
             if name == "get_desktop_state" {
                 crate::desktop_capture_scale::record_desktop_state(

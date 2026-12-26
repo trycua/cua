@@ -209,6 +209,9 @@ struct Plan {
     observe: Option<Map<String, Value>>,
     /// Retry a step refused for background delivery once in the foreground.
     foreground_fallback: bool,
+    /// The public session label every step runs in. Used to tell whether the
+    /// person's interruption happened in this batch's own session.
+    session: Option<String>,
 }
 
 impl Plan {
@@ -293,6 +296,7 @@ impl Plan {
             window,
             observe,
             foreground_fallback,
+            session: session.map(str::to_owned),
         })
     }
 
@@ -303,13 +307,36 @@ impl Plan {
         let mut lines = vec![String::new()];
         let mut failed_step = None;
         let mut window = self.window;
+
+        // The rest of a plan was made for the desktop as it was when the batch
+        // began. Once the person touches it, no later step runs.
+        let preemption = crate::preemption::armed();
+        let batch_start_revision = preemption
+            .as_ref()
+            .map_or(0, |preemption| preemption.interruption_revision());
+
         for (index, step) in self.steps.into_iter().enumerate() {
             if index > 0 && !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
             let label = format!("{}. {}", index + 1, step.tool);
             window = step.window.filter(|w| w.window_id.is_some()).or(window);
-            let (mut report, message) = if started.elapsed() >= Duration::from_millis(MAX_BATCH_MS)
+            let preempted = preemption.as_ref().and_then(|preemption| {
+                preemption
+                    .check_batch_step(self.session.as_deref(), batch_start_revision)
+                    .err()
+            });
+            let (mut report, message) = if let Some(nack) = preempted {
+                let message = nack.message();
+                // The nack's own structured payload carries the code, the
+                // effect, and whether a retry is allowed. Add the phase and
+                // the message the other failure paths use.
+                let mut report = nack.structured();
+                report["ok"] = json!(false);
+                report["phase"] = json!("preempted");
+                report["message"] = json!(message);
+                (report, message)
+            } else if started.elapsed() >= Duration::from_millis(MAX_BATCH_MS)
             {
                 let message = format!(
                     "the batch used its {} s budget before this step",

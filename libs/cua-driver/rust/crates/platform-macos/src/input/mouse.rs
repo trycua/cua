@@ -140,13 +140,16 @@ fn dispatch_mouse_event(route: PostRoute, pid: i32, event: &CGEvent) {
     if post_sink::record(route, pid, event) {
         return;
     }
+    // Tag before the event leaves: an armed listener must be able to tell
+    // the driver's own mouse events from the person's.
+    crate::input::source::tag_outgoing(event);
     if matches!(route, PostRoute::SkyLight | PostRoute::SkyLightAndPublic) {
         super::skylight::post_to_pid(pid, event.as_ptr().cast());
     }
     match route {
         PostRoute::SkyLight => {}
         PostRoute::PublicPid | PostRoute::SkyLightAndPublic => event.post_to_pid(pid),
-        PostRoute::Hid => event.post(core_graphics::event::CGEventTapLocation::HID),
+        PostRoute::Hid => crate::input::source::post_hid(event),
     }
 }
 

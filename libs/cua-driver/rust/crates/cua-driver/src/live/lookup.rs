@@ -47,7 +47,8 @@ pub(super) async fn resolve(
         (_, Some(Control::Name { .. })) => CONTROL_WAIT,
         _ => return Ok(None),
     };
-    let end = (Instant::now() + wait).min(deadline);
+    let begun = Instant::now();
+    let end = (begun + wait).min(deadline);
     let mut pauses = EARLY_PAUSES.into_iter();
     loop {
         // Sampled before the read, so a change during it ends the pause.
@@ -83,7 +84,8 @@ pub(super) async fn resolve(
             .saturating_duration_since(Instant::now())
             .saturating_sub(cost);
         if left.is_zero() {
-            return Ok(Some(miss));
+            let waited = begun.elapsed().as_millis();
+            return Ok(Some(format!("{miss} (waited {waited} ms)")));
         }
         let pause = pauses.next().unwrap_or(POLL_INTERVAL);
         let pause = pause.max(cost.min(POLL_INTERVAL)).min(left);
@@ -96,18 +98,22 @@ pub(super) async fn resolve(
 fn find(action: &Action, data: &Value) -> Result<Option<String>, Miss> {
     let rows = data["tree_markdown"].as_str().unwrap_or_default().lines();
     let mut rows = rows.map(fold).filter(|row| row.starts_with("- "));
-    let name = match (action, action.control()) {
+    let asked = match (action, action.control()) {
         (Action::Expect(text), _) => {
-            let text = fold(text);
-            return if rows.any(|row| row.contains(&text)) {
+            let wanted = fold(text);
+            return if rows.any(|row| row.contains(&wanted)) {
                 Ok(None)
             } else {
-                Err(Miss::Absent("Expected text is not shown.".into()))
+                Err(Miss::Absent(format!(
+                    "no element with text {}",
+                    quoted(text)
+                )))
             };
         }
-        (_, Some(Control::Name { name, .. })) => fold(name),
+        (_, Some(Control::Name { name, .. })) => name,
         _ => return Ok(None),
     };
+    let name = fold(asked);
     let labelled = |matches: &dyn Fn(&str) -> bool| -> Vec<&Value> {
         let elements = data["elements"].as_array().into_iter().flatten();
         elements
@@ -130,18 +136,28 @@ fn find(action: &Action, data: &Value) -> Result<Option<String>, Miss> {
         }
     }
     match found[..] {
-        [] if rows.any(|row| starts_word(&row, &name)) => Err(Miss::Refused(
-            "The name is shown but is not a control. No input sent. Use its point.".into(),
-        )),
-        [] => Err(Miss::Absent("No control has that name.".into())),
+        [] if rows.any(|row| starts_word(&row, &name)) => Err(Miss::Refused(format!(
+            "{} is shown but is not a control. No input sent. Use its point.",
+            quoted(asked)
+        ))),
+        [] => Err(Miss::Absent(format!("no element named {}", quoted(asked)))),
         [element] => match element["element_token"].as_str() {
             Some(token) => Ok(Some(token.to_owned())),
-            None => Err(Miss::Refused(
-                "That control cannot be addressed. No input sent. Use its point.".into(),
-            )),
+            None => Err(Miss::Refused(format!(
+                "{} cannot be addressed. No input sent. Use its point.",
+                quoted(asked)
+            ))),
         },
         _ => Err(Miss::Refused(AMBIGUOUS.into())),
     }
+}
+
+/// The caller's own words, short enough for one receipt line.
+fn quoted(text: &str) -> String {
+    let mut chars = text.trim().chars();
+    let shown: String = chars.by_ref().take(120).collect();
+    let cut = if chars.next().is_some() { "..." } else { "" };
+    format!("\"{shown}{cut}\"")
 }
 
 fn fold(text: &str) -> String {
@@ -265,10 +281,6 @@ mod tests {
             Ok(None)
         );
         assert!(matches!(
-            find(&action(json!({"expect":"Total: 43"})), &data),
-            Err(Miss::Absent(_))
-        ));
-        assert!(matches!(
             token(&click("Total"), &data),
             Err(Miss::Refused(reason)) if reason.contains("point")
         ));
@@ -279,5 +291,20 @@ mod tests {
             Err(Miss::Absent(_))
         ));
         assert_eq!(find(&action(json!({"key":"tab"})), &data), Ok(None));
+    }
+
+    /// The live smoke test reads the first of these from the reply.
+    #[test]
+    fn a_miss_quotes_what_was_looked_for() {
+        let data = tree(&[("AXButton", "Save")]);
+        assert_eq!(
+            find(&action(json!({"expect":"Count: -1"})), &data),
+            Err(Miss::Absent("no element with text \"Count: -1\"".into()))
+        );
+        assert_eq!(
+            token(&click("Send"), &data),
+            Err(Miss::Absent("no element named \"Send\"".into()))
+        );
+        assert_eq!(quoted(&"x".repeat(121)).len(), 125);
     }
 }

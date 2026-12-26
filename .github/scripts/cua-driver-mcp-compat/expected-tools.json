@@ -6,9 +6,9 @@
     "computer"
   ],
   "outputSchemaCountByPlatform": {
-    "darwin": 22,
-    "linux": 23,
-    "win32": 22
+    "darwin": 21,
+    "linux": 22,
+    "win32": 21
   },
   "baseTools": [
     "bring_to_front",

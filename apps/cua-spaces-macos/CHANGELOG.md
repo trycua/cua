@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.45.24](https://github.com/trycua/cua/compare/cua-spaces-v0.45.23...cua-spaces-v0.45.24) (2026-12-26)
+
+
+### Bug Fixes
+
+* **agents:** stop overwriting saved Hermes configuration ([#10566](https://github.com/trycua/cua/issues/10566)) ([2ba6c31](https://github.com/trycua/cua/commit/2ba6c31596599a2939dbc3c17992d4786b900ad3))
+
 ## [0.45.23](https://github.com/trycua/cua/compare/cua-spaces-v0.45.22...cua-spaces-v0.45.23) (2026-12-26)
 
 

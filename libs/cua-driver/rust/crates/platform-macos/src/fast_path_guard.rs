@@ -88,6 +88,12 @@ pub fn record_snapshot(
     );
 }
 
+/// Whether [`read_image`] will keep this read's pixels. Act-time crops are
+/// compared with them one to one, so that capture must be at native size.
+pub fn needs_native_image() -> bool {
+    fp::mode().checks()
+}
+
 /// The read-time window image (greyscale, in memory) and the window
 /// fingerprint for the pixel and window guards, for the caller to put in its
 /// guard store.

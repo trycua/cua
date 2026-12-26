@@ -9,9 +9,10 @@ use cua_driver_core::snapshot_store::{FrameUpdate, Rows, WindowGeometry};
 use crate::input::focus_guard::X as X11;
 
 use cua_driver_core::{
-    image_utils::CapturedImage, image_utils::ScreenshotEncoding, protocol::ToolResult,
-    window_target::describe_candidates, window_target::resolve_pid_window_target,
-    window_target::PidWindowTargetResolution, window_target::WindowTargetCandidate,
+    image_utils::capped_dimensions, image_utils::CapturedImage, image_utils::ScreenshotEncoding,
+    protocol::ToolResult, window_target::describe_candidates,
+    window_target::resolve_pid_window_target, window_target::PidWindowTargetResolution,
+    window_target::WindowTargetCandidate,
 };
 use serde_json::{json, Value};
 
@@ -61,6 +62,16 @@ fn listed_topmost_window(pid: u32) -> Option<u64> {
     }
     super::impl_::pid_fallback_window_resolver()(i64::from(pid))
         .filter(|window| crate::wayland::gate::required(*window))
+}
+
+/// The one long-edge cap (`0`: none) for a `w`x`h` window capture: `max_dim`,
+/// lowered when the image it yields would still hold more than `max_pixels`.
+/// The lower cap comes from the raw size, so the delivered image always fits.
+fn window_long_edge_cap(w: u32, h: u32, max_dim: u32, max_pixels: u64) -> u32 {
+    let (fit_w, fit_h) = capped_dimensions(w, h, max_dim);
+    megapixel_long_edge_cap(fit_w, fit_h, max_pixels)
+        .and_then(|_| megapixel_long_edge_cap(w, h, max_pixels))
+        .unwrap_or(max_dim)
 }
 
 /// The window a pid-only read means when the input resolver chose none.
@@ -126,7 +137,64 @@ mod pid_read_tests {
 
 #[cfg(test)]
 mod megapixel_cap_tests {
-    use super::{megapixel_long_edge_cap, WINDOW_SCREENSHOT_MAX_PIXELS};
+    use super::{
+        capped_dimensions, megapixel_long_edge_cap, window_long_edge_cap,
+        WINDOW_SCREENSHOT_MAX_PIXELS,
+    };
+
+    fn delivered(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+        let cap = window_long_edge_cap(w, h, max_dim, WINDOW_SCREENSHOT_MAX_PIXELS);
+        capped_dimensions(w, h, cap)
+    }
+
+    /// The single cap must deliver what capping to `max_dim` first and to the
+    /// pixel limit second delivered.
+    #[test]
+    fn one_cap_delivers_the_size_two_passes_did() {
+        for (w, h, expected) in [
+            (1366, 768, (1366, 768)),
+            (1920, 1080, (1429, 804)),
+            (1920, 1200, (1356, 848)),
+            (2560, 1440, (1429, 804)),
+            (2560, 1600, (1356, 848)),
+            (3840, 2160, (1429, 804)),
+        ] {
+            let (first_w, first_h) = capped_dimensions(w, h, 1568);
+            let edge = megapixel_long_edge_cap(first_w, first_h, WINDOW_SCREENSHOT_MAX_PIXELS);
+            let two_passes = capped_dimensions(first_w, first_h, edge.unwrap_or(0));
+            assert_eq!(two_passes, expected, "{w}x{h}");
+            assert_eq!(delivered(w, h, 1568), expected, "{w}x{h}");
+        }
+    }
+
+    /// A compositor preview already fits the caller's cap, so its PNG must
+    /// reach the caller byte for byte: live previews compare those bytes.
+    #[test]
+    fn a_preview_that_fits_is_delivered_without_encoding_it_again() {
+        use super::{CapturedImage, ScreenshotEncoding};
+        let rgba = vec![7; 640 * 360 * 4];
+        let png = cua_driver_core::image_utils::encode_rgba_to_png(&rgba, 640, 360).unwrap();
+        let cap = window_long_edge_cap(640, 360, 640, WINDOW_SCREENSHOT_MAX_PIXELS);
+        let delivered = CapturedImage::Png(png.clone()).encode(cap, ScreenshotEncoding::Png);
+        assert_eq!(delivered.unwrap(), (png, 640, 360));
+    }
+
+    #[test]
+    fn the_one_cap_never_exceeds_either_limit() {
+        for max_dim in [0, 1, 640, 1568, 4096] {
+            for w in (1..4200).step_by(97) {
+                for h in (1..4200).step_by(89) {
+                    let (out_w, out_h) = delivered(w, h, max_dim);
+                    let pixels = u64::from(out_w) * u64::from(out_h);
+                    assert!(
+                        pixels <= WINDOW_SCREENSHOT_MAX_PIXELS,
+                        "{w}x{h} -> {out_w}x{out_h}"
+                    );
+                    assert!(max_dim == 0 || out_w.max(out_h) <= max_dim, "{w}x{h}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_window_shot_above_the_api_threshold_is_capped_below_it() {
@@ -880,11 +948,11 @@ impl super::backend::Native {
                                 .window_rect
                                 .ok_or_else(|| anyhow::anyhow!("window geometry unavailable"))
                                 .and_then(|(x, y, w, h)| {
-                                    crate::capture::screenshot_root_region_png_with_overlay_report(
+                                    crate::capture::screenshot_root_region_image_with_overlay_report(
                                         x, y, w, h,
                                     )
                                 })
-                                .map(|(png, report)| (CapturedImage::Png(png), Some(report)))
+                                .map(|(image, report)| (image, Some(report)))
                         },
                         || {
                             crate::desktop::desktop()
@@ -899,25 +967,20 @@ impl super::backend::Native {
                 };
                 match captured {
                     Ok((raw, original_size, report)) => {
-                        let (orig_w, orig_h) = match original_size {
-                            Some(size) => size,
-                            None => raw.dimensions()?,
-                        };
-                        // X11 can resize pixels directly. Only the final PNG
-                        // is delivered and published as an action frame.
-                        let (png, w, h) = raw.encode(max_dim, ScreenshotEncoding::Png)?;
+                        // A compositor preview is already smaller than its window:
+                        // the caps apply to its pixels, the scale to the window.
+                        let (raw_w, raw_h) = raw.dimensions()?;
+                        let (orig_w, orig_h) = original_size.unwrap_or((raw_w, raw_h));
                         // An explicit per-call max_image_dimension (0 = native)
                         // is authoritative; the model-safe cap applies otherwise.
+                        // Settling one cap up front resizes and encodes once.
                         let cap = if explicit_max_image_dimension {
-                            None
+                            max_dim
                         } else {
-                            megapixel_long_edge_cap(w, h, WINDOW_SCREENSHOT_MAX_PIXELS)
+                            let max_pixels = WINDOW_SCREENSHOT_MAX_PIXELS;
+                            window_long_edge_cap(raw_w, raw_h, max_dim, max_pixels)
                         };
-                        let png = match cap {
-                            Some(edge) => crate::capture::resize_png_if_needed(&png, edge)?,
-                            None => png,
-                        };
-                        let (w, h) = crate::capture::png_dimensions_pub(&png)?;
+                        let (png, w, h) = raw.encode(cap, ScreenshotEncoding::Png)?;
                         // Publish before writing `screenshot_out_file` so a
                         // concurrent lock transition never writes a stale PNG
                         // to disk and keeps the AT-SPI tree intact.

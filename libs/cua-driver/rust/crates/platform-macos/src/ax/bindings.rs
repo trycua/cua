@@ -15,10 +15,13 @@
 
 use core_foundation::{
     array::{CFArray, CFArrayRef},
-    base::{CFEqual, CFHash, CFIndex, CFRelease, CFRetain, CFType, CFTypeID, CFTypeRef, TCFType},
+    base::{
+        CFEqual, CFHash, CFIndex, CFRange, CFRelease, CFRetain, CFType, CFTypeID, CFTypeRef,
+        TCFType,
+    },
     boolean::CFBoolean,
     number::CFNumber,
-    string::{CFString as CFStr, CFStringRef},
+    string::{CFString as CFStr, CFStringGetCharacters, CFStringRef},
 };
 use std::os::raw::{c_int, c_void};
 
@@ -338,10 +341,22 @@ pub unsafe fn copy_string_attr(element: AXUIElementRef, attr_name: &str) -> Opti
     string_of(&copy_attr(element, attr_name).ok()?)
 }
 
+/// A CFString's text, with U+FFFD for each unpaired surrogate. An app can cut an
+/// emoji in half, and `to_string` panics on the half that is left.
+pub(crate) fn lossy_string(string: &CFStr) -> String {
+    let length = string.char_len();
+    let mut utf16 = vec![0u16; length as usize];
+    let range = CFRange::init(0, length);
+    unsafe {
+        CFStringGetCharacters(string.as_concrete_TypeRef(), range, utf16.as_mut_ptr());
+    }
+    String::from_utf16_lossy(&utf16)
+}
+
 /// A CFString, empty included; anything else (a number, kCFNull, the AXError
 /// of a batched reply) is `None`, as with the conversions below.
 pub(crate) fn string_of(value: &CFType) -> Option<String> {
-    Some(value.downcast::<CFStr>()?.to_string())
+    Some(lossy_string(&value.downcast::<CFStr>()?))
 }
 
 /// A CFBoolean, or a CFNumber read as non-zero.
@@ -437,7 +452,7 @@ pub struct StringishAttrValue {
 
 pub(super) fn stringish_of(value: &CFType) -> Option<StringishAttrValue> {
     if let Some(string) = value.downcast::<CFStr>() {
-        let string = string.to_string();
+        let string = lossy_string(&string);
         return Some(StringishAttrValue {
             string_value: Some(string.clone()),
             state_value: string,
@@ -502,7 +517,7 @@ pub unsafe fn copy_action_names_checked(element: AXUIElementRef) -> Result<Vec<S
     let names = (!names.is_null()).then(|| CFArray::<CFStr>::wrap_under_create_rule(names));
     match names {
         Some(names) if err == kAXErrorSuccess => {
-            Ok(names.iter().map(|name| name.to_string()).collect())
+            Ok(names.iter().map(|name| lossy_string(&name)).collect())
         }
         _ if err == kAXErrorSuccess => Err(kAXErrorFailure),
         _ => Err(err),
@@ -1798,6 +1813,7 @@ mod tests {
     use super::*;
 
     use crate::windows::WindowSpaceView;
+    use core_foundation::string::CFStringCreateWithCharacters;
 
     /// A fake AX element: (AXRole, `_AXUIElementGetWindow`).
     type Fake = (&'static str, Option<u32>);
@@ -1821,6 +1837,29 @@ mod tests {
             },
         );
         (windows, probed)
+    }
+
+    #[test]
+    fn half_an_emoji_reads_as_a_replacement_character() {
+        for (utf16, expected) in [
+            (&[0x48, 0x69, 0xD83D][..], "Hi\u{FFFD}"),
+            (&[0xDE00, 0x48, 0x69][..], "\u{FFFD}Hi"),
+            (&[0x48, 0xD83D, 0xDE00][..], "H\u{1F600}"),
+            (&[][..], ""),
+        ] {
+            let value = unsafe {
+                CFStr::wrap_under_create_rule(CFStringCreateWithCharacters(
+                    std::ptr::null(),
+                    utf16.as_ptr(),
+                    utf16.len() as CFIndex,
+                ))
+            }
+            .into_CFType();
+            assert_eq!(string_of(&value).as_deref(), Some(expected));
+            let stringish = stringish_of(&value).unwrap();
+            assert_eq!(stringish.string_value.as_deref(), Some(expected));
+            assert_eq!(stringish.state_value, expected);
+        }
     }
 
     /// Every unlisted `AXWindow` the app exposes joins the set, not only the

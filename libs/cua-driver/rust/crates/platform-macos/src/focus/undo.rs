@@ -5,7 +5,9 @@
 //! app, and raises over the user's window. One action's [`UndoWatch`] covers
 //! all of it.
 
-use super::key_focus::{KeyFocus, WindowStack};
+use super::key_focus::KeyFocus;
+#[cfg(test)]
+use super::key_focus::WindowStack;
 use super::FocusState;
 use cua_driver_core::desktop_state::UndoWatch;
 use std::time::{Duration, Instant};
@@ -376,6 +378,7 @@ impl Drop for OrderWatch {
 }
 
 impl KeyFocus {
+    #[cfg(test)]
     pub(super) fn guard_order(
         self,
         target: i32,
@@ -383,13 +386,22 @@ impl KeyFocus {
         undo: UndoWatch,
         stack: Option<&WindowStack>,
     ) -> OrderWatch {
+        self.guard_order_with_raised(target, front, undo, || match stack {
+            Some(stack) => stack.raised(target, front),
+            None => self.raised(target, front),
+        })
+    }
+
+    pub(super) fn guard_order_with_raised(
+        self,
+        target: i32,
+        front: i32,
+        undo: UndoWatch,
+        is_raised: impl FnOnce() -> bool,
+    ) -> OrderWatch {
         let now = Instant::now();
         let restores = self.state().lock().rights.restores(target, front, now);
-        let raises = restores
-            || !match stack {
-                Some(stack) => stack.raised(target, front),
-                None => self.raised(target, front),
-            };
+        let raises = restores || !is_raised();
         let now = Instant::now();
         let mut state = self.state().lock();
         let (raises, start) = state.rights.begin(target, front, raises, undo.clone(), now);

@@ -10,7 +10,7 @@ use cua_driver_contract::WindowKind;
 use cua_driver_core::desktop_state::Window;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,6 +116,8 @@ const kCGWindowListExcludeDesktopElements: u32 = 16;
 const kCGWindowListOptionOnScreenOnly: u32 = 1;
 #[allow(non_upper_case_globals)]
 const kCGNullWindowID: u32 = 0;
+const ON_SCREEN_EXCL_DESKTOP: u32 =
+    kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements;
 
 /// Safety TTL for the short-lived process-local `WindowDescription` cache used
 /// by `preflight_window_owner` and `events::watch` seeding before both the
@@ -1008,8 +1010,7 @@ pub(crate) fn pid_on_screen_windows_any_layer(pid: i32) -> Vec<WindowInfo> {
 /// panel larger than 1×1 pt, matching `list_windows({"on_screen_only": true})`
 /// without querying Spaces or normalizing stacking order.
 pub(crate) fn pid_has_on_screen_window(pid: i32) -> bool {
-    let windows =
-        descriptions(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements);
+    let windows = on_screen_descriptions_shared();
     has_listed_on_screen_window(&windows, pid)
 }
 
@@ -1033,6 +1034,84 @@ fn has_listed_on_screen_window(windows: &[WindowDescription], pid: i32) -> bool 
 /// top (Chrome's omnibox dropdown, a context menu), and the click goes to the
 /// window underneath it instead (issue #4242). Such a surface is untitled or
 /// above the normal window layer.
+/// Outcome of [`same_app_surface_over_targeted`], which walks interactive
+/// windows at `(x, y)` via SkyLight hit-testing before resorting to a full
+/// `CGWindowListCopyWindowInfo` scan.
+#[derive(Debug, Clone)]
+pub(crate) enum TargetedPopupCheck {
+    Clear,
+    Covered(WindowDescription),
+    FallbackRequired,
+}
+
+const MAX_POPUP_HIT_DEPTH: usize = 16;
+
+/// Check whether an interactive same-app popup or menu sits above `target` at
+/// `(x, y)` using `SLSFindWindowAndOwner` and targeted `describe_window` only
+/// for intervening windows above `target`. Returns
+/// [`TargetedPopupCheck::FallbackRequired`] whenever hit-testing is
+/// unavailable, repeats an id, hits the depth cap, or fails to reach `target`,
+/// so callers fail closed to [`same_app_surface_over_in`] over a full scan.
+pub(crate) fn same_app_surface_over_targeted(
+    pid: i32,
+    target: u32,
+    x: f64,
+    y: f64,
+) -> TargetedPopupCheck {
+    same_app_surface_over_targeted_with(
+        pid,
+        target,
+        x,
+        y,
+        crate::session::has_graphic_access(),
+        |below| crate::input::skylight::window_at_point_below(x, y, below),
+        crate::cursor::overlay::is_overlay_window,
+        describe_window,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn same_app_surface_over_targeted_with(
+    pid: i32,
+    target: u32,
+    x: f64,
+    y: f64,
+    has_graphic_access: bool,
+    mut hit_below: impl FnMut(u32) -> Option<u32>,
+    is_overlay: impl Fn(u32) -> bool,
+    mut describe: impl FnMut(u32) -> Option<WindowDescription>,
+) -> TargetedPopupCheck {
+    if !has_graphic_access || !x.is_finite() || !y.is_finite() || target == kCGNullWindowID {
+        return TargetedPopupCheck::FallbackRequired;
+    }
+    let mut seen = [kCGNullWindowID; MAX_POPUP_HIT_DEPTH];
+    let mut below = kCGNullWindowID;
+    for depth in 0..MAX_POPUP_HIT_DEPTH {
+        let Some(hit) = hit_below(below).filter(|&id| id != kCGNullWindowID) else {
+            return TargetedPopupCheck::FallbackRequired;
+        };
+        if seen[..depth].contains(&hit) {
+            return TargetedPopupCheck::FallbackRequired;
+        }
+        seen[depth] = hit;
+        if hit == target {
+            return TargetedPopupCheck::Clear;
+        }
+        if is_overlay(hit) {
+            below = hit;
+            continue;
+        }
+        let Some(desc) = describe(hit) else {
+            return TargetedPopupCheck::FallbackRequired;
+        };
+        if popup_candidate_at(&desc, pid, x, y) {
+            return TargetedPopupCheck::Covered(desc);
+        }
+        below = hit;
+    }
+    TargetedPopupCheck::FallbackRequired
+}
+
 /// [`same_app_surface_over_in`] resolves the popup or menu of `pid` drawn over
 /// `target` at screen point `(x, y)` from an already-captured front-to-back
 /// on-screen window list.
@@ -1228,6 +1307,7 @@ pub(crate) struct OnScreenWindows {
 impl OnScreenWindows {
     /// Wrap an on-screen window list together with the `(windows_epoch, epoch)`
     /// snapshot observed immediately before it was captured.
+    #[cfg(test)]
     pub(crate) fn from_captured(windows: Vec<WindowDescription>, captured_at: (u64, u64)) -> Self {
         Self {
             windows: Some(std::sync::Arc::from(windows.into_boxed_slice())),
@@ -1255,8 +1335,7 @@ impl OnScreenWindows {
     pub(crate) fn get_or_capture(&mut self) -> &[WindowDescription] {
         if self.windows.is_none() {
             let snap = cua_driver_core::desktop_state::desktop().snapshot();
-            let captured = on_screen_descriptions();
-            self.windows = Some(std::sync::Arc::from(captured.into_boxed_slice()));
+            self.windows = Some(on_screen_descriptions_shared());
             self.captured_at = Some((snap.windows_epoch, snap.epoch));
         }
         self.windows.as_deref().unwrap_or(&[])
@@ -1540,9 +1619,156 @@ impl ActionWindowSnapshot {
     }
 }
 
+type OnScreenFlightSlot<K, T> = Mutex<Option<Arc<OnScreenFlight<K, T>>>>;
+
+struct OnScreenFlight<K, T> {
+    fence_key: K,
+    /// `None` while running, `Some(Some(val))` on success, `Some(None)` if the
+    /// leader panicked so waiters retry and elect a new leader.
+    result: Mutex<Option<Option<T>>>,
+    done: Condvar,
+}
+
+fn run_on_screen_single_flight<K, T>(
+    slot: &OnScreenFlightSlot<K, T>,
+    mut current_fence: impl FnMut() -> K,
+    mut fetch: impl FnMut() -> T,
+) -> T
+where
+    K: Copy + Eq,
+    T: Clone,
+{
+    struct PanicCleanup<'a, K, T> {
+        slot: &'a OnScreenFlightSlot<K, T>,
+        flight: Arc<OnScreenFlight<K, T>>,
+        completed: bool,
+    }
+    impl<K, T> Drop for PanicCleanup<'_, K, T> {
+        fn drop(&mut self) {
+            if self.completed {
+                return;
+            }
+            {
+                let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+                {
+                    *guard = None;
+                }
+            }
+            let mut res = self.flight.result.lock().unwrap_or_else(|e| e.into_inner());
+            if res.is_none() {
+                *res = Some(None);
+            }
+            self.flight.done.notify_all();
+        }
+    }
+
+    loop {
+        let fence_key = current_fence();
+        let (flight, is_leader) = {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.as_ref().filter(|f| f.fence_key == fence_key) {
+                (Arc::clone(existing), false)
+            } else {
+                let created = Arc::new(OnScreenFlight {
+                    fence_key,
+                    result: Mutex::new(None),
+                    done: Condvar::new(),
+                });
+                *guard = Some(Arc::clone(&created));
+                (created, true)
+            }
+        };
+        if is_leader {
+            let mut cleanup = PanicCleanup {
+                slot,
+                flight: Arc::clone(&flight),
+                completed: false,
+            };
+            let value = fetch();
+            {
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &flight)) {
+                    *guard = None;
+                }
+            }
+            {
+                let mut res = flight.result.lock().unwrap_or_else(|e| e.into_inner());
+                *res = Some(Some(value.clone()));
+            }
+            cleanup.completed = true;
+            flight.done.notify_all();
+            return value;
+        }
+        let mut res = flight.result.lock().unwrap_or_else(|e| e.into_inner());
+        while res.is_none() {
+            res = flight.done.wait(res).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(Some(value)) = res.as_ref() {
+            return value.clone();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct OnScreenSnapshot {
+    descriptions: Arc<[WindowDescription]>,
+    cache_fence: WindowCacheFence,
+    windows_epoch: u64,
+    connected: bool,
+    is_null: bool,
+}
+
+static ON_SCREEN_FLIGHT: OnScreenFlightSlot<(u64, u64, u64), OnScreenSnapshot> = Mutex::new(None);
+
+fn on_screen_fence_key() -> (u64, u64, u64) {
+    let (all_gen, win_seq) = {
+        let cache = lock_window_description_cache();
+        (cache.all_generation, cache.window_event_seq)
+    };
+    let windows_epoch = cua_driver_core::desktop_state::desktop()
+        .snapshot()
+        .windows_epoch;
+    (all_gen, win_seq, windows_epoch)
+}
+
+fn on_screen_descriptions_shared_inner() -> OnScreenSnapshot {
+    ensure_window_description_observers();
+    run_on_screen_single_flight(&ON_SCREEN_FLIGHT, on_screen_fence_key, || {
+        let snap = cua_driver_core::desktop_state::desktop().snapshot();
+        let cache_fence = window_description_cache_fence();
+        match descriptions_raw(ON_SCREEN_EXCL_DESKTOP, Some(cache_fence)) {
+            Some(parsed) => OnScreenSnapshot {
+                descriptions: Arc::from(parsed.into_boxed_slice()),
+                cache_fence,
+                windows_epoch: snap.windows_epoch,
+                connected: snap.connected,
+                is_null: false,
+            },
+            None => OnScreenSnapshot {
+                descriptions: Arc::from([]),
+                cache_fence,
+                windows_epoch: snap.windows_epoch,
+                connected: snap.connected,
+                is_null: true,
+            },
+        }
+    })
+}
+
+/// Every on-screen window, front to back, coalescing strictly concurrent
+/// callers that share the same `(all_generation, window_event_seq,
+/// windows_epoch)` fence (0-TTL: nothing is kept after the flight finishes, and
+/// any invalidation starts a fresh flight).
+pub(crate) fn on_screen_descriptions_shared() -> Arc<[WindowDescription]> {
+    on_screen_descriptions_shared_inner().descriptions
+}
+
 /// Every on-screen window, front to back, as WindowServer describes it.
 pub(crate) fn on_screen_descriptions() -> Vec<WindowDescription> {
-    descriptions(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements)
+    on_screen_descriptions_shared().to_vec()
 }
 
 /// Frontmost on-screen layer-0 window id of `pid` from a front-to-back
@@ -1559,19 +1785,26 @@ pub(crate) fn frontmost_visible_layer0_window_id(
 
 /// Every window `options` selects, as WindowServer describes it.
 fn descriptions(options: u32) -> Vec<WindowDescription> {
-    use core_foundation::{
-        array::CFArray,
-        base::{CFTypeRef, TCFType},
-    };
     let cache_fence = (options & kCGWindowListExcludeDesktopElements != 0).then(|| {
         ensure_window_description_observers();
         window_description_cache_fence()
     });
+    descriptions_raw(options, cache_fence).unwrap_or_default()
+}
+
+fn descriptions_raw(
+    options: u32,
+    cache_fence: Option<WindowCacheFence>,
+) -> Option<Vec<WindowDescription>> {
+    use core_foundation::{
+        array::CFArray,
+        base::{CFTypeRef, TCFType},
+    };
     #[cfg(test)]
     THREAD_FULL_WINDOW_LIST_CALLS.with(|c| c.set(c.get() + 1));
     let raw_ref = unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) };
     if raw_ref.is_null() {
-        return Vec::new();
+        return None;
     }
     let raw: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(raw_ref as _) };
     let parsed: Vec<WindowDescription> = raw
@@ -1590,7 +1823,7 @@ fn descriptions(options: u32) -> Vec<WindowDescription> {
             record_window_descriptions(batch, fence, full_snapshot_ids.as_ref());
         }
     }
-    parsed
+    Some(parsed)
 }
 
 fn collect_description_cache_batch(
@@ -2105,12 +2338,24 @@ fn enumerate_windows(
     enumerate_windows_inner(options, layers, pid_filter, spaces, true, false)
 }
 
-fn should_fetch_live_z_order(options: u32, live_z_order: bool) -> bool {
-    live_z_order && options & kCGWindowListOptionOnScreenOnly == 0
+fn should_fetch_live_z_order(options: u32, live_z_order: bool, on_screen_count: usize) -> bool {
+    live_z_order && options & kCGWindowListOptionOnScreenOnly == 0 && on_screen_count > 1
 }
 
 fn should_retain_all_descriptions(options: u32, retain_all_descriptions: bool) -> bool {
     retain_all_descriptions && options == kCGWindowListExcludeDesktopElements
+}
+
+fn should_skip_redundant_shared_cache_write(
+    from_shared_on_screen: bool,
+    has_space_query: bool,
+    has_pid_filter: bool,
+    layers: LayerFilter,
+) -> bool {
+    from_shared_on_screen
+        && !has_space_query
+        && !has_pid_filter
+        && !matches!(layers, LayerFilter::AnyLayer)
 }
 
 fn accumulate_cache_candidate(
@@ -2159,56 +2404,106 @@ fn enumerate_windows_inner(
         .as_ref()
         .and_then(|query| query.current_space_id());
 
-    ensure_window_description_observers();
-    let cache_fence = window_description_cache_fence();
-    #[cfg(test)]
-    THREAD_FULL_WINDOW_LIST_CALLS.with(|c| c.set(c.get() + 1));
-    let raw_ref = unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) };
-    if raw_ref.is_null() {
-        return WindowEnumeration {
-            windows: vec![],
-            current_space_id,
-            all_descriptions: None,
-            cache_stamp: None,
+    let (shared_on_screen, raw_owned, cache_fence, known_snap) =
+        if options == ON_SCREEN_EXCL_DESKTOP {
+            let shared = on_screen_descriptions_shared_inner();
+            if shared.is_null {
+                return WindowEnumeration {
+                    windows: vec![],
+                    current_space_id,
+                    all_descriptions: None,
+                    cache_stamp: None,
+                };
+            }
+            let fence = shared.cache_fence;
+            let known = (shared.connected, shared.windows_epoch);
+            (Some(shared.descriptions), None, fence, known)
+        } else {
+            ensure_window_description_observers();
+            let snap = cua_driver_core::desktop_state::desktop().snapshot();
+            let cache_fence = window_description_cache_fence();
+            #[cfg(test)]
+            THREAD_FULL_WINDOW_LIST_CALLS.with(|c| c.set(c.get() + 1));
+            let raw_ref = unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) };
+            if raw_ref.is_null() {
+                return WindowEnumeration {
+                    windows: vec![],
+                    current_space_id,
+                    all_descriptions: None,
+                    cache_stamp: None,
+                };
+            }
+            let raw: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(raw_ref as _) };
+            (
+                None,
+                Some(raw),
+                cache_fence,
+                (snap.connected, snap.windows_epoch),
+            )
         };
-    }
 
-    let raw: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(raw_ref as _) };
+    let skip_redundant_cache_write = should_skip_redundant_shared_cache_write(
+        shared_on_screen.is_some(),
+        space_query.is_some(),
+        pid_filter.is_some(),
+        layers,
+    );
+    let estimated_len = shared_on_screen.as_ref().map_or_else(
+        || raw_owned.as_ref().map_or(0, |r| r.len() as usize),
+        |s| s.len(),
+    );
     let mut results = Vec::new();
     let mut cache_on_screen = Vec::new();
     let mut cache_off_screen = Vec::new();
+    let mut cache_stamp_ids = Vec::new();
     let track_full_snapshot = pid_filter.is_none()
         && options & kCGWindowListOptionOnScreenOnly == 0
         && options & kCGWindowListExcludeDesktopElements != 0
         && lock_window_description_cache().len_raw() > 0;
     let mut full_snapshot_ids =
-        track_full_snapshot.then(|| std::collections::HashSet::with_capacity(raw.len() as usize));
+        track_full_snapshot.then(|| std::collections::HashSet::with_capacity(estimated_len));
     let mut all_descriptions = should_retain_all_descriptions(options, retain_all_descriptions)
-        .then(|| Vec::with_capacity(raw.len() as usize));
+        .then(|| Vec::with_capacity(estimated_len));
+    let mut known_layer0 =
+        (options & kCGWindowListExcludeDesktopElements != 0 && known_snap.0).then(HashSet::new);
 
-    for item in raw.iter() {
-        let Some(description) = parse_description(*item) else {
-            continue;
-        };
+    let mut visit = |description: WindowDescription| {
+        if let Some(known) = &mut known_layer0 {
+            if description.layer == 0
+                && description.is_on_screen
+                && !crate::cursor::overlay::is_overlay_window(description.window_id)
+            {
+                known.insert(description.window_id);
+            }
+        }
         let admitted = layers.admits(&description)
             && pid_filter.is_none_or(|wanted| wanted == description.pid);
-        accumulate_cache_candidate(
-            &description,
-            admitted,
-            full_snapshot_ids.as_mut(),
-            &mut cache_on_screen,
-            &mut cache_off_screen,
-            WINDOW_DESCRIPTION_CACHE_CAPACITY,
-        );
+        if skip_redundant_cache_write {
+            if admitted
+                && is_cacheable_description(&description)
+                && cache_stamp_ids.len() < WINDOW_DESCRIPTION_CACHE_CAPACITY
+            {
+                cache_stamp_ids.push(description.window_id);
+            }
+        } else {
+            accumulate_cache_candidate(
+                &description,
+                admitted,
+                full_snapshot_ids.as_mut(),
+                &mut cache_on_screen,
+                &mut cache_off_screen,
+                WINDOW_DESCRIPTION_CACHE_CAPACITY,
+            );
+        }
         if let Some(all) = &mut all_descriptions {
             if admitted {
                 all.push(description.clone());
             } else {
                 all.push(description);
-                continue;
+                return;
             }
         } else if !admitted {
-            continue;
+            return;
         }
         let WindowDescription {
             window_id,
@@ -2235,14 +2530,38 @@ fn enumerate_windows_inner(
             space_ids: None,
             kind: WindowKind::Normal,
         });
+    };
+
+    if let Some(shared) = shared_on_screen {
+        for description in shared.iter() {
+            visit(description.clone());
+        }
+    } else if let Some(raw) = raw_owned {
+        for item in raw.iter() {
+            if let Some(description) = parse_description(*item) {
+                visit(description);
+            }
+        }
+    }
+
+    if let Some(known) = known_layer0 {
+        crate::window_change_detector::record_known_windows_if_unchanged(known_snap.1, &known);
     }
 
     if live_z_order {
-        let live_front_to_back = if should_fetch_live_z_order(options, live_z_order) {
-            on_screen_window_ids(options)
-        } else {
-            results.iter().map(|w| w.window_id).collect()
-        };
+        let on_screen_count = results.iter().filter(|w| w.is_on_screen).count();
+        let live_front_to_back =
+            if should_fetch_live_z_order(options, live_z_order, on_screen_count) {
+                on_screen_window_ids(options)
+            } else if options & kCGWindowListOptionOnScreenOnly != 0 {
+                results.iter().map(|w| w.window_id).collect()
+            } else {
+                results
+                    .iter()
+                    .filter(|w| w.is_on_screen)
+                    .map(|w| w.window_id)
+                    .collect()
+            };
         apply_live_z_order(&mut results, &live_front_to_back);
         normalize_z_indices(&mut results);
     }
@@ -2268,7 +2587,17 @@ fn enumerate_windows_inner(
     // slow post-enumeration queries do not consume the TTL before returning;
     // `cache_fence` still guards against any concurrent invalidation.
     let mut cache_stamp = None;
-    if !cache_on_screen.is_empty() || !cache_off_screen.is_empty() || full_snapshot_ids.is_some() {
+    if skip_redundant_cache_write {
+        if !cache_stamp_ids.is_empty() {
+            cache_stamp = Some(WindowCacheStamp {
+                fence: cache_fence,
+                window_ids: cache_stamp_ids,
+            });
+        }
+    } else if !cache_on_screen.is_empty()
+        || !cache_off_screen.is_empty()
+        || full_snapshot_ids.is_some()
+    {
         cache_on_screen.extend(cache_off_screen);
         let window_ids: Vec<u32> = cache_on_screen.iter().map(|d| d.window_id).collect();
         record_window_descriptions(cache_on_screen, cache_fence, full_snapshot_ids.as_ref());
@@ -4467,18 +4796,80 @@ mod tests {
 
     #[test]
     fn should_fetch_live_z_order_only_for_ordered_all_window_queries() {
-        assert!(should_fetch_live_z_order(
+        assert!(!should_fetch_live_z_order(
             kCGWindowListExcludeDesktopElements,
-            true
+            true,
+            0
         ));
         assert!(!should_fetch_live_z_order(
             kCGWindowListExcludeDesktopElements,
-            false
+            true,
+            1
+        ));
+        assert!(should_fetch_live_z_order(
+            kCGWindowListExcludeDesktopElements,
+            true,
+            2
+        ));
+        assert!(!should_fetch_live_z_order(
+            kCGWindowListExcludeDesktopElements,
+            false,
+            5
         ));
         assert!(!should_fetch_live_z_order(
             kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
-            true
+            true,
+            5
         ));
+        let mut results = vec![
+            WindowInfo {
+                window_id: 1,
+                pid: 42,
+                app_name: "App".into(),
+                title: "Off".into(),
+                bounds: WindowBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 100.0,
+                    height: 100.0,
+                },
+                layer: 0,
+                z_index: None,
+                is_on_screen: false,
+                current_space_id: None,
+                on_current_space: None,
+                space_ids: None,
+                kind: WindowKind::Normal,
+            },
+            WindowInfo {
+                window_id: 2,
+                pid: 42,
+                app_name: "App".into(),
+                title: "On".into(),
+                bounds: WindowBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 100.0,
+                    height: 100.0,
+                },
+                layer: 0,
+                z_index: None,
+                is_on_screen: true,
+                current_space_id: None,
+                on_current_space: None,
+                space_ids: None,
+                kind: WindowKind::Normal,
+            },
+        ];
+        let on_screen_ids: Vec<u32> = results
+            .iter()
+            .filter(|w| w.is_on_screen)
+            .map(|w| w.window_id)
+            .collect();
+        apply_live_z_order(&mut results, &on_screen_ids);
+        normalize_z_indices(&mut results);
+        assert_eq!(results[0].z_index, None);
+        assert_eq!(results[1].z_index, Some(0));
     }
 
     #[test]
@@ -5539,5 +5930,370 @@ mod tests {
             })
         );
         assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn same_app_surface_over_targeted_handles_clear_popup_skip_and_fallbacks() {
+        let make = |id, pid, layer, title: &str| WindowDescription {
+            window_id: id,
+            pid,
+            app_name: "App".into(),
+            title: title.into(),
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+
+        // Immediate target hit -> Clear with zero describe calls.
+        assert!(matches!(
+            same_app_surface_over_targeted_with(
+                42,
+                10,
+                50.0,
+                50.0,
+                true,
+                |below| (below == 0).then_some(10),
+                |_| false,
+                |_| panic!("must not describe target on immediate hit"),
+            ),
+            TargetedPopupCheck::Clear
+        ));
+
+        // Same-app popup above target -> Covered(popup), stops before target.
+        let popup = make(20, 42, 101, "");
+        let mut described = Vec::new();
+        let res = same_app_surface_over_targeted_with(
+            42,
+            10,
+            50.0,
+            50.0,
+            true,
+            |below| match below {
+                0 => Some(20),
+                20 => panic!("must stop before target once popup is found"),
+                _ => None,
+            },
+            |_| false,
+            |id| {
+                described.push(id);
+                (id == 20).then(|| popup.clone())
+            },
+        );
+        assert!(matches!(res, TargetedPopupCheck::Covered(w) if w.window_id == 20));
+        assert_eq!(described, vec![20]);
+
+        // Overlay (skipped without describe), foreign window, and same-app titled
+        // layer-0 sibling above target -> Clear.
+        let mut described = Vec::new();
+        let res = same_app_surface_over_targeted_with(
+            42,
+            10,
+            50.0,
+            50.0,
+            true,
+            |below| match below {
+                0 => Some(90),
+                90 => Some(91),
+                91 => Some(92),
+                92 => Some(10),
+                _ => None,
+            },
+            |id| id == 90,
+            |id| {
+                described.push(id);
+                match id {
+                    91 => Some(make(91, 99, 101, "")),
+                    92 => Some(make(92, 42, 0, "Titled Sibling")),
+                    _ => None,
+                }
+            },
+        );
+        assert!(matches!(res, TargetedPopupCheck::Clear));
+        assert_eq!(described, vec![91, 92]);
+
+        // Headless, non-finite coords, zero target, None hit, duplicate id,
+        // None describe, and depth overflow all return FallbackRequired.
+        assert!(matches!(
+            same_app_surface_over_targeted_with(
+                42,
+                10,
+                50.0,
+                50.0,
+                false,
+                |_| panic!("headless must not call hit_below"),
+                |_| false,
+                |_| None,
+            ),
+            TargetedPopupCheck::FallbackRequired
+        ));
+        assert!(matches!(
+            same_app_surface_over_targeted_with(
+                42,
+                0,
+                50.0,
+                50.0,
+                true,
+                |_| Some(0),
+                |_| false,
+                |_| None
+            ),
+            TargetedPopupCheck::FallbackRequired
+        ));
+        assert!(matches!(
+            same_app_surface_over_targeted_with(
+                42,
+                10,
+                f64::NAN,
+                50.0,
+                true,
+                |_| Some(10),
+                |_| false,
+                |_| None
+            ),
+            TargetedPopupCheck::FallbackRequired
+        ));
+        assert!(matches!(
+            same_app_surface_over_targeted_with(
+                42,
+                10,
+                50.0,
+                50.0,
+                true,
+                |_| None,
+                |_| false,
+                |_| None
+            ),
+            TargetedPopupCheck::FallbackRequired
+        ));
+        assert!(matches!(
+            same_app_surface_over_targeted_with(
+                42,
+                10,
+                50.0,
+                50.0,
+                true,
+                |below| match below {
+                    0 => Some(50),
+                    50 => Some(50),
+                    _ => None,
+                },
+                |_| false,
+                |_| Some(make(50, 99, 0, "Foreign")),
+            ),
+            TargetedPopupCheck::FallbackRequired
+        ));
+        assert!(matches!(
+            same_app_surface_over_targeted_with(
+                42,
+                10,
+                50.0,
+                50.0,
+                true,
+                |below| (below == 0).then_some(50),
+                |_| false,
+                |_| None,
+            ),
+            TargetedPopupCheck::FallbackRequired
+        ));
+        assert!(matches!(
+            same_app_surface_over_targeted_with(
+                42,
+                999,
+                50.0,
+                50.0,
+                true,
+                |below| Some(below + 1),
+                |_| false,
+                |id| Some(make(id, 99, 0, "Foreign")),
+            ),
+            TargetedPopupCheck::FallbackRequired
+        ));
+    }
+
+    #[test]
+    fn on_screen_single_flight_coalesces_fences_invalidation_and_recovers_from_panic() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        type TestSlot = Arc<OnScreenFlightSlot<(u64, u64), Arc<[u32]>>>;
+        let slot: TestSlot = Arc::new(Mutex::new(None));
+        let fence = Arc::new(AtomicU64::new(1));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let spawn_caller = |slot: TestSlot,
+                            fence: Arc<AtomicU64>,
+                            calls: Arc<AtomicUsize>,
+                            entered_tx: Option<mpsc::Sender<()>>,
+                            release_rx: Arc<Mutex<mpsc::Receiver<()>>>,
+                            block: bool| {
+            std::thread::spawn(move || {
+                run_on_screen_single_flight(
+                    &slot,
+                    || (fence.load(Ordering::Acquire), 0),
+                    || {
+                        let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        if let Some(ref tx) = entered_tx {
+                            let _ = tx.send(());
+                        }
+                        if block {
+                            let _ = release_rx.lock().unwrap().recv();
+                        }
+                        Arc::from([n as u32])
+                    },
+                )
+            })
+        };
+
+        // Two callers at fence 1 share a single scan.
+        let t1 = spawn_caller(
+            Arc::clone(&slot),
+            Arc::clone(&fence),
+            Arc::clone(&calls),
+            Some(entered_tx),
+            Arc::clone(&release_rx),
+            true,
+        );
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let t2 = spawn_caller(
+            Arc::clone(&slot),
+            Arc::clone(&fence),
+            Arc::clone(&calls),
+            None,
+            Arc::clone(&release_rx),
+            false,
+        );
+        // Wait until t2 is parked waiting on the flight result, then verify a
+        // third caller arriving after an invalidation (fence bumped to 2) runs
+        // its own fresh scan without joining flight 1.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(slot.lock().unwrap().as_ref().unwrap()) < 4 {
+            assert!(Instant::now() < deadline, "waiter did not join flight 1");
+            std::thread::yield_now();
+        }
+        fence.store(2, Ordering::Release);
+        let r3 = spawn_caller(
+            Arc::clone(&slot),
+            Arc::clone(&fence),
+            Arc::clone(&calls),
+            None,
+            Arc::clone(&release_rx),
+            false,
+        )
+        .join()
+        .unwrap();
+        assert_eq!(&*r3, &[2]);
+
+        let _ = release_tx.send(());
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        assert_eq!(&*r1, &[1]);
+        assert_eq!(&*r2, &[1]);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 0-TTL: a caller arriving after completion starts a fresh scan.
+        let r4 = spawn_caller(
+            Arc::clone(&slot),
+            Arc::clone(&fence),
+            Arc::clone(&calls),
+            None,
+            Arc::clone(&release_rx),
+            false,
+        )
+        .join()
+        .unwrap();
+        assert_eq!(&*r4, &[3]);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Panicking leader clears the slot and wakes the waiter to run a fresh flight.
+        let (p_entered_tx, p_entered_rx) = mpsc::channel();
+        let (p_release_tx, p_release_rx) = mpsc::channel();
+        let slot_p = Arc::clone(&slot);
+        let leader = std::thread::spawn(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_on_screen_single_flight(
+                    &slot_p,
+                    || (9, 0),
+                    || -> Arc<[u32]> {
+                        let _ = p_entered_tx.send(());
+                        let _ = p_release_rx.recv();
+                        panic!("simulated scan panic");
+                    },
+                )
+            }))
+        });
+        p_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let slot_w = Arc::clone(&slot);
+        let waiter = std::thread::spawn(move || {
+            run_on_screen_single_flight(&slot_w, || (9, 0), || Arc::from([42u32]))
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(slot.lock().unwrap().as_ref().unwrap()) < 4 {
+            assert!(
+                Instant::now() < deadline,
+                "waiter did not join panicking flight"
+            );
+            std::thread::yield_now();
+        }
+        let _ = p_release_tx.send(());
+        assert!(leader.join().unwrap().is_err());
+        assert_eq!(&*waiter.join().unwrap(), &[42]);
+        assert!(slot.lock().unwrap().is_none());
+
+        // Live cache invalidation advances the on-screen single-flight fence key.
+        let _lock = WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = on_screen_fence_key();
+        invalidate_window_description_cache();
+        assert_ne!(on_screen_fence_key(), before);
+    }
+
+    #[test]
+    fn shared_on_screen_skips_redundant_cache_write_only_when_already_covered() {
+        assert!(should_skip_redundant_shared_cache_write(
+            true,
+            false,
+            false,
+            LayerFilter::ZeroOnly,
+        ));
+        assert!(should_skip_redundant_shared_cache_write(
+            true,
+            false,
+            false,
+            LayerFilter::ZeroAndModalPanels,
+        ));
+        assert!(!should_skip_redundant_shared_cache_write(
+            false,
+            false,
+            false,
+            LayerFilter::ZeroOnly,
+        ));
+        assert!(!should_skip_redundant_shared_cache_write(
+            true,
+            true,
+            false,
+            LayerFilter::ZeroOnly,
+        ));
+        assert!(!should_skip_redundant_shared_cache_write(
+            true,
+            false,
+            true,
+            LayerFilter::ZeroOnly,
+        ));
+        assert!(!should_skip_redundant_shared_cache_write(
+            true,
+            false,
+            false,
+            LayerFilter::AnyLayer,
+        ));
     }
 }

@@ -54,6 +54,17 @@ pub(crate) fn menu_would_raise(
     })
 }
 
+/// [`KeyFocus::protect_with_front_lazy`] backed by a request-scoped
+/// [`OnScreenWindows`] cache so downstream focus checks reuse the same capture
+/// only when `protect` actually needs to inspect stacking order.
+pub(crate) fn protect_with_front_windows(
+    pid: i32,
+    known_front: Option<Option<i32>>,
+    windows: &mut OnScreenWindows,
+) -> Option<crate::focus::undo::OrderWatch> {
+    KEY_FOCUS.protect_with_front_lazy(pid, known_front, || stacked(windows.get_or_capture()))
+}
+
 struct WindowServer;
 
 impl KeyFocusNative for WindowServer {

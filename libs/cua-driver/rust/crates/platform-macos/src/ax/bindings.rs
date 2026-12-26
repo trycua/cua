@@ -1663,6 +1663,21 @@ pub(crate) unsafe fn copy_ax_window_union_from_listed(
     listed: ListedAxWindows,
     requested: Option<u32>,
 ) -> AxWindowUnion {
+    copy_ax_window_union_from_listed_within(pid, listed, requested, None)
+}
+
+/// [`copy_ax_window_union_from_listed`] with its probe deadline clamped to
+/// `caller_deadline.min(now + REMOTE_TOKEN_PROBE_DEADLINE)`.
+///
+/// # Safety
+///
+/// Every element in `listed` must be a valid `AXUIElementRef` belonging to `pid`.
+pub(crate) unsafe fn copy_ax_window_union_from_listed_within(
+    pid: i32,
+    listed: ListedAxWindows,
+    requested: Option<u32>,
+    caller_deadline: Option<std::time::Instant>,
+) -> AxWindowUnion {
     let mut complete = true;
     let listed = match listed {
         Ok(windows) => windows,
@@ -1679,7 +1694,16 @@ pub(crate) unsafe fn copy_ax_window_union_from_listed(
             Vec::new()
         }
     };
-    let deadline = std::time::Instant::now() + REMOTE_TOKEN_PROBE_DEADLINE;
+    let now = std::time::Instant::now();
+    let cap = now + REMOTE_TOKEN_PROBE_DEADLINE;
+    let deadline = caller_deadline.map_or(cap, |d| d.min(cap));
+    if now >= deadline {
+        return AxWindowUnion {
+            windows: Vec::new(),
+            complete: false,
+            focused_window: None,
+        };
+    }
     let reader = AppReader::new(pid, deadline);
     let children = || match reader.as_ref().map(AppReader::children) {
         Some(Ok(children)) => children,
@@ -1705,7 +1729,14 @@ pub(crate) unsafe fn copy_ax_window_union_from_listed(
     let windows = union_ax_windows_with_ids(
         listed,
         exposed,
-        |window| ax_get_window_id(**window),
+        |window| {
+            let reader = reader.as_ref()?;
+            if !reader.within(**window) {
+                return None;
+            }
+            let _reset = super::responsiveness::RawTimeoutReset::new(**window);
+            ax_get_window_id(**window)
+        },
         exposed_window_id,
         requested,
         |window_id| {

@@ -170,8 +170,11 @@ impl<B: OsBackend> DesktopTool<B> {
                 os.click(input).await
             }
             Hover => {
-                os.hover(admit(input::Hover::parse(&args, B::PLATFORM)?, check).await?)
-                    .await
+                let hover = input::Hover::parse(&args, B::PLATFORM)?;
+                if let Some(window) = &hover.window {
+                    os.admit_pid(window.pid, hover.call.prompt)?;
+                }
+                os.hover(admit(hover, check).await?).await
             }
             Drag => {
                 os.drag(admit(input::Drag::parse(os, &args)?, check).await?)

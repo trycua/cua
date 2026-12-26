@@ -348,7 +348,7 @@ mod tests {
         let mut registry = cua_driver_core::tool::ToolRegistry::new();
         registry.register(Box::new(CursorTool {
             def: cua_driver_core::tool::ToolDef {
-                name: "click".into(),
+                name: "hover".into(),
                 description: "test cursor".into(),
                 input_schema: json!({"type": "object"}),
                 read_only: true,

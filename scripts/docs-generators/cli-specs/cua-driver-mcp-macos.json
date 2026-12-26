@@ -485,6 +485,14 @@
       "description": "Target process ID. Optional with element_token (it carries the pid).",
       "type": "integer"
      },
+     "post_action_wait": {
+      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
+      "enum": [
+       "default",
+       "none"
+      ],
+      "type": "string"
+     },
      "scope": {
       "description": "Default \"window\". \"desktop\": x,y with no pid/window_id are get_desktop_state screenshot pixels.",
       "enum": [
@@ -541,14 +549,6 @@
      "y": {
       "description": "Y in screenshot pixels from the image selected by target.",
       "type": "number"
-     },
-     "post_action_wait": {
-      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
-      "enum": [
-       "default",
-       "none"
-      ],
-      "type": "string"
      }
     },
     "required": [],
@@ -729,6 +729,14 @@
       "description": "Target process ID.",
       "type": "integer"
      },
+     "post_action_wait": {
+      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
+      "enum": [
+       "default",
+       "none"
+      ],
+      "type": "string"
+     },
      "scope": {
       "default": "window",
       "description": "Use desktop with no pid/window_id for get_desktop_state screenshot coordinates.",
@@ -792,14 +800,6 @@
      "window_id": {
       "description": "CGWindowID for the window the pixel coordinates were measured against. Optional only when pid owns exactly one eligible top-level window; otherwise the action refuses with ambiguous_window_target.",
       "type": "integer"
-     },
-     "post_action_wait": {
-      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
-      "enum": [
-       "default",
-       "none"
-      ],
-      "type": "string"
      }
     },
     "required": [
@@ -872,6 +872,14 @@
       "description": "Target process ID.",
       "type": "integer"
      },
+     "post_action_wait": {
+      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
+      "enum": [
+       "default",
+       "none"
+      ],
+      "type": "string"
+     },
      "scope": {
       "default": "window",
       "description": "\"desktop\" with no pid/window_id types into the frontmost app.",
@@ -933,14 +941,6 @@
      "y": {
       "description": "Screenshot-pixel Y (see x).",
       "type": "number"
-     },
-     "post_action_wait": {
-      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
-      "enum": [
-       "default",
-       "none"
-      ],
-      "type": "string"
      }
     },
     "required": [
@@ -1011,6 +1011,14 @@
       "description": "Target process ID.",
       "type": "integer"
      },
+     "post_action_wait": {
+      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
+      "enum": [
+       "default",
+       "none"
+      ],
+      "type": "string"
+     },
      "scope": {
       "default": "window",
       "description": "\"desktop\" with no pid/window_id sends to the frontmost app.",
@@ -1068,14 +1076,6 @@
      "y": {
       "description": "Screenshot-pixel Y (see x).",
       "type": "number"
-     },
-     "post_action_wait": {
-      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
-      "enum": [
-       "default",
-       "none"
-      ],
-      "type": "string"
      }
     },
     "required": [
@@ -1102,6 +1102,14 @@
       "description": "Target process ID. Optional with element_token (the token carries the pid).",
       "type": "integer"
      },
+     "post_action_wait": {
+      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
+      "enum": [
+       "default",
+       "none"
+      ],
+      "type": "string"
+     },
      "session": {
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
       "type": "string"
@@ -1118,14 +1126,6 @@
      "window_id": {
       "description": "Window ID. Omit with element_token.",
       "type": "integer"
-     },
-     "post_action_wait": {
-      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
-      "enum": [
-       "default",
-       "none"
-      ],
-      "type": "string"
      }
     },
     "required": [
@@ -1205,6 +1205,14 @@
       "description": "Target process ID. Required unless scope is \"desktop\" or element_token is supplied.",
       "type": "integer"
      },
+     "post_action_wait": {
+      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
+      "enum": [
+       "default",
+       "none"
+      ],
+      "type": "string"
+     },
      "scope": {
       "default": "window",
       "description": "\"desktop\" with x,y and no pid/window_id uses get_desktop_state coordinates; it always uses the real pointer, so it refuses an explicit delivery_mode \"background\" (omit delivery_mode or pass \"foreground\").",
@@ -1262,14 +1270,6 @@
      "y": {
       "description": "Window-local screenshot Y.",
       "type": "number"
-     },
-     "post_action_wait": {
-      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
-      "enum": [
-       "default",
-       "none"
-      ],
-      "type": "string"
      }
     },
     "required": [

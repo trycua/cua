@@ -48,11 +48,11 @@ A popup press waits up to 1 s for items and leaves the menu open. Prefer set_val
 | <span id="click--macos--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` |  | Default "background" (no fronting). "foreground" briefly fronts the window, acts, then restores the prior app; needs window_id and is required for modified clicks. Escalate in order: AX element_token, background pixel, foreground, checking state between rungs; a click has no read-back except list-row selection. |
 | <span id="click--macos--modifier"></span>`modifier` | `string[]` |  | Modifier keys: cmd, shift, option/alt, ctrl. |
 | <span id="click--macos--pid"></span>`pid` | `integer` |  | Target process ID. Optional with element_token (it carries the pid). |
+| <span id="click--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process. |
 | <span id="click--macos--scope"></span>`scope` | `"window" \| "desktop"` |  | Default "window". "desktop": x,y with no pid/window_id are get_desktop_state screenshot pixels. |
 | <span id="click--macos--window_id"></span>`window_id` | `integer` |  | Target window ID. Omit with element_token. |
 | <span id="click--macos--x"></span>`x` | `number` |  | X in screenshot pixels (get_window_state PNG, or get_desktop_state PNG for a desktop target). |
 | <span id="click--macos--y"></span>`y` | `number` |  | Y in screenshot pixels from the image selected by target. |
-| <span id="click--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process. |
 
 </Tab>
 <Tab value="Linux">
@@ -143,12 +143,12 @@ AX echoes cannot confirm web input. Inspect the screenshot for an unverifiable r
 | <span id="type_text--macos--element_token"></span>`element_token` | `string` |  | Element handle `<snapshot_id>:<row>` from get_window_state: row `[11]` of snapshot s0000002a is "s0000002a:11". |
 | <span id="type_text--macos--locked_input"></span>`locked_input` | `boolean` |  | Send the keys even while the screen is locked, when window_id is its app's only on-screen window and neither an element nor x,y is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses. |
 | <span id="type_text--macos--pid"></span>`pid` | `integer` |  | Target process ID. |
+| <span id="type_text--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process. |
 | <span id="type_text--macos--scope"></span>`scope` | `"window" \| "desktop"` | `"window"` | "desktop" with no pid/window_id types into the frontmost app. |
 | <span id="type_text--macos--text"></span>`text` | `string` | required | Text to insert. |
 | <span id="type_text--macos--window_id"></span>`window_id` | `integer` |  | Window ID. Omit with element_token. |
 | <span id="type_text--macos--x"></span>`x` | `number` |  | Screenshot-pixel X of the field (get_window_state PNG, as in click). With y and no element_token, pixel-clicks to focus, then types. |
 | <span id="type_text--macos--y"></span>`y` | `number` |  | Screenshot-pixel Y (see x). |
-| <span id="type_text--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process. |
 
 </Tab>
 <Tab value="Linux">
@@ -242,11 +242,11 @@ An element_token focuses that element first. target_focus_unconfirmed means no k
 | <span id="press_key--macos--locked_input"></span>`locked_input` | `boolean` |  | Send the keys even while the screen is locked, when window_id is its app's only on-screen window and neither an element nor x,y is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses. |
 | <span id="press_key--macos--modifiers"></span>`modifiers` | `string[]` |  | cmd, shift, option/alt, ctrl, fn. |
 | <span id="press_key--macos--pid"></span>`pid` | `integer` |  | Target process ID. |
+| <span id="press_key--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process. |
 | <span id="press_key--macos--scope"></span>`scope` | `"window" \| "desktop"` | `"window"` | "desktop" with no pid/window_id sends to the frontmost app. |
 | <span id="press_key--macos--window_id"></span>`window_id` | `integer` |  | Target window; required for foreground. Does not raise by itself. |
 | <span id="press_key--macos--x"></span>`x` | `number` |  | Screenshot-pixel X: pixel-click to focus, then send the key. With y, no element_token. |
 | <span id="press_key--macos--y"></span>`y` | `number` |  | Screenshot-pixel Y (see x). |
-| <span id="press_key--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process. |
 
 </Tab>
 <Tab value="Linux">
@@ -335,9 +335,9 @@ For a Finder file name cell pass the full name including extension. Renaming use
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
+| <span id="set_value--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process. |
 | <span id="set_value--macos--value"></span>`value` | `string` | required | New value, coerced to the element's type. |
 | <span id="set_value--macos--window_id"></span>`window_id` | `integer` |  | Window ID. Omit with element_token. |
-| <span id="set_value--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process. |
 
 </Tab>
 <Tab value="Linux">

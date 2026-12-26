@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.45.18](https://github.com/trycua/cua/compare/cua-spaces-v0.45.17...cua-spaces-v0.45.18) (2026-12-26)
+
+
+### Bug Fixes
+
+* **agents:** suppress replayed history when resuming ACP sessions ([#10491](https://github.com/trycua/cua/issues/10491)) ([25f3ccf](https://github.com/trycua/cua/commit/25f3ccf3a662397e530745a4e422c6eda9149597))
+
 ## [0.45.17](https://github.com/trycua/cua/compare/cua-spaces-v0.45.16...cua-spaces-v0.45.17) (2026-12-26)
 
 

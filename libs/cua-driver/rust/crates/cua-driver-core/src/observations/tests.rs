@@ -648,9 +648,49 @@ fn the_image_outlives_rows_that_could_not_be_tied_to_the_window() {
         FrameUpdate::Omitted { geometry },
     );
     assert_eq!((update.id, update.invalidated), (None, vec![id]));
+    assert!(update.recorded && !update.frame_captured);
     assert_eq!(scale(&cache, 20, "a"), Some(2.0));
     let token = serde_json::json!({ "element_token": token_for(id, 0) });
     assert!(cache.resolve(10, &token).is_err());
+}
+
+#[test]
+fn retiring_rows_with_captured_frame_reports_recorded_and_frame_captured() {
+    let cache = Observations::new();
+    let id = cache
+        .record_read(10, 20, Some("a"), rows(2), captured(2.0, SIZE))
+        .id
+        .unwrap();
+
+    let retired = cache.record_read(10, 20, Some("a"), Rows::Retire, captured(1.5, SIZE));
+    assert_eq!(retired.id, None);
+    assert!(!retired.refreshed);
+    assert!(retired.recorded);
+    assert!(retired.frame_captured);
+    assert_eq!(retired.invalidated, vec![id]);
+    assert_eq!(scale(&cache, 20, "a"), Some(1.5));
+    let token = serde_json::json!({ "element_token": token_for(id, 0), "_session_id": "a" });
+    assert!(cache.resolve(10, &token).is_err());
+
+    let failed = cache.record_read(
+        10,
+        20,
+        Some("a"),
+        Rows::Retire,
+        FrameUpdate::Failed {
+            code: "px_capture_unavailable".into(),
+            timed_out: false,
+        },
+    );
+    assert_eq!(failed.id, None);
+    assert!(failed.recorded);
+    assert!(!failed.frame_captured);
+
+    let kept = cache.record_read(10, 21, Some("a"), Rows::Keep, captured(1.0, SIZE));
+    assert_eq!(kept.id, None);
+    assert!(!kept.refreshed);
+    assert!(kept.recorded);
+    assert!(kept.frame_captured);
 }
 
 #[test]
@@ -1196,6 +1236,14 @@ fn capture_completing_after_session_end_is_not_published() {
         cache.publish_for_session(10, 20, Payload(vec![]), Some(&session), Some(7.35)),
         None
     );
+    for row_update in [rows(1), Rows::Keep, Rows::Retire] {
+        let update = cache.record_read(10, 20, Some(&session), row_update, captured(7.35, SIZE));
+        assert_eq!(update.id, None);
+        assert!(!update.refreshed);
+        assert!(!update.recorded);
+        assert!(!update.frame_captured);
+        assert!(update.invalidated.is_empty());
+    }
     assert_eq!(scale(&cache, 20, &session), None);
 }
 

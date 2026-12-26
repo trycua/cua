@@ -634,6 +634,38 @@ fn scoped_snapshot_rows(
     }
 }
 
+/// Publish a verified PNG screenshot to the capture registry when the read and
+/// its captured frame were recorded, even when `update.id` is `None` (such as
+/// `WindowScope::AxUnresolved`, which retires stale AX tokens, or a
+/// screenshot-only read without a prior tree). JPEG reads, observation-only
+/// reads, reads discarded for ended sessions, and reads without a newly
+/// captured frame mint no `capture_id`.
+fn publish_window_capture(
+    bindings: &super::capture_binding::MacCaptureBindings,
+    call: &cua_driver_core::call::Call,
+    target: (i32, u32),
+    update: &cua_driver_core::observations::SnapshotUpdate,
+    jpeg: bool,
+    screenshot: Option<&mut WindowCapture>,
+) -> Result<Option<String>, ToolResult> {
+    if !(update.recorded && update.frame_captured) {
+        return Ok(None);
+    }
+    let Some(shot) = screenshot.filter(|_| !jpeg) else {
+        return Ok(None);
+    };
+    bindings
+        .publish_window(
+            call,
+            target.0,
+            target.1,
+            std::mem::take(&mut shot.bytes),
+            shot.image.size,
+            shot.image.original,
+        )
+        .map(Some)
+}
+
 fn ax_walk_backstop_error_message(
     pid: i32,
     timeout_ms: u64,
@@ -2650,22 +2682,19 @@ impl super::backend::Native {
             frame_input,
         );
         let snapshot_id = update.id;
-        // The capture registry holds PNG captures only; a JPEG read mints none.
-        let capture_id = match (snapshot_id, screenshot.as_mut().filter(|_| !jpeg)) {
-            (Some(_), Some(shot)) => {
-                match self.state.capture_bindings.publish_window(
-                    &call,
-                    pid,
-                    window_id,
-                    std::mem::take(&mut shot.bytes),
-                    shot.image.size,
-                    shot.image.original,
-                ) {
-                    Ok(capture_id) => Some(capture_id),
-                    Err(error) => return error,
-                }
-            }
-            _ => None,
+        // The capture registry holds PNG captures only; gate on recorded
+        // capture state rather than `snapshot_id` so AxUnresolved and
+        // tree-less reads still publish `capture_id` while tokens stay retired.
+        let capture_id = match publish_window_capture(
+            &self.state.capture_bindings,
+            &call,
+            (pid, window_id),
+            &update,
+            jpeg,
+            screenshot.as_mut(),
+        ) {
+            Ok(capture_id) => capture_id,
+            Err(error) => return error,
         };
 
         let mut tree = Projection::new(
@@ -5345,6 +5374,7 @@ mod tests {
             update.id, None,
             "unresolved AX scope must not mint a new snapshot id"
         );
+        assert!(update.recorded && update.frame_captured);
         assert_eq!(update.invalidated, vec![prior_sid]);
 
         let token_err = state
@@ -5364,6 +5394,256 @@ mod tests {
             .screenshot_context(42, Some(7), Some("s1"))
             .expect("verified screenshot must remain recorded for pixel actions");
         assert_eq!(ctx.scale, 1.0);
+    }
+
+    fn test_window_capture(
+        size: (u32, u32),
+        original: (u32, u32),
+        encoding: cua_driver_core::image_utils::ScreenshotEncoding,
+    ) -> WindowCapture {
+        use cua_driver_core::image_utils::ScreenshotEncoding;
+        let rgba = image::RgbaImage::from_pixel(size.0, size.1, image::Rgba([1, 2, 3, 255]));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        match encoding {
+            ScreenshotEncoding::Png => {
+                image::DynamicImage::ImageRgba8(rgba)
+                    .write_to(&mut cursor, image::ImageFormat::Png)
+                    .expect("encode test PNG");
+            }
+            ScreenshotEncoding::Jpeg { .. } => {
+                image::DynamicImage::ImageRgba8(rgba)
+                    .to_rgb8()
+                    .write_to(&mut cursor, image::ImageFormat::Jpeg)
+                    .expect("encode test JPEG");
+            }
+        }
+        let bytes = cursor.into_inner();
+        let image = WindowImage::encode(&bytes, size, original, encoding, None)
+            .expect("wrap test WindowImage");
+        WindowCapture {
+            image,
+            bytes,
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            scale: 2.0,
+        }
+    }
+
+    #[test]
+    fn unresolved_ax_scope_publishes_capture_id_while_retiring_tokens() {
+        use crate::ax::snapshot::AxSnapshot;
+        use crate::ax::WindowScope;
+        use cua_driver_core::{
+            call::Call, element_token::token_for, image_utils::ScreenshotEncoding,
+            os_backend::WindowView,
+        };
+
+        let state = ToolState::new(false, false, None);
+        let session = format!("ax-unresolved-capture-{}", uuid::Uuid::new_v4());
+        let call = Call::parse(&json!({ "_session_id": session }));
+        let nodes = vec![node(Some(0), "AXButton", Some("OK"), 0, None, None, vec![])];
+        let (prior_sid, _) = state
+            .snapshots
+            .publish_for_session(
+                42,
+                7,
+                AxSnapshot::from_nodes(&nodes),
+                call.session(),
+                Some(1.0),
+            )
+            .expect("seed prior snapshot");
+
+        let scope = WindowScope::AxUnresolved {
+            ax_window_count: 1,
+            ax_windows_error: None,
+        };
+        let view = default_test_view();
+        let rows = scoped_snapshot_rows(Some(&scope), Some(AxSnapshot::from_nodes(&[])));
+        let update = view.snapshot(
+            &state.snapshots,
+            (42, 7),
+            call.session(),
+            rows,
+            frame_update(Some(2.0), GEOMETRY, None, false),
+        );
+        assert_eq!(update.id, None);
+        assert!(update.recorded);
+        assert!(update.frame_captured);
+        assert_eq!(update.invalidated, vec![prior_sid]);
+
+        // Prior AX element tokens remain retired.
+        let token_err = state
+            .snapshots
+            .resolve(
+                42,
+                &json!({ "element_token": token_for(prior_sid, 0), "_session_id": session }),
+            )
+            .expect_err("prior AX token must remain retired");
+        assert_eq!(
+            token_err.structured_content.expect("structured")["refusal"]["code"],
+            "stale_element_token"
+        );
+
+        // Verified PNG screenshot still publishes capture_id and is admissible.
+        let mut shot = test_window_capture((4, 3), (8, 6), ScreenshotEncoding::Png);
+        let capture_id = publish_window_capture(
+            &state.capture_bindings,
+            &call,
+            (42, 7),
+            &update,
+            false,
+            Some(&mut shot),
+        )
+        .expect("publish should succeed")
+        .expect("AxUnresolved verified PNG must mint capture_id");
+        assert!(!capture_id.is_empty());
+        assert_eq!(
+            state
+                .capture_bindings
+                .admit_window_click(&capture_id, &call, 42, 7, (8, 6), (1.0, 2.0))
+                .expect("published capture_id must admit clicks for the target window"),
+            (2.0, 4.0)
+        );
+
+        // JPEG reads still mint no capture_id.
+        let mut jpeg_shot =
+            test_window_capture((4, 3), (8, 6), ScreenshotEncoding::Jpeg { quality: 85 });
+        let jpeg_id = publish_window_capture(
+            &state.capture_bindings,
+            &call,
+            (42, 7),
+            &update,
+            true,
+            Some(&mut jpeg_shot),
+        )
+        .expect("JPEG path should succeed");
+        assert_eq!(jpeg_id, None);
+        assert!(!jpeg_shot.bytes.is_empty());
+
+        // Surface structured and header capture_id without minting snapshot_id.
+        let mut content = vec![Content::text("window_id=7 pid=42 size=4x3 elements=0\n\n")];
+        let mut structured = json!({
+            "window_id": 7,
+            "pid": 42,
+            "element_count": 0,
+            "tree_markdown": "",
+            "elements": [],
+        });
+        update.append(&mut content, &mut structured);
+        shot.image
+            .publish(&mut structured, &view, true, Some(capture_id.clone()));
+        let result = view.finish(&state.snapshots, (42, 7), content, structured, None, None);
+        let body = result.structured_content.expect("structured content");
+        assert_eq!(body["capture_id"], capture_id);
+        assert!(body.get("snapshot_id").is_none());
+        let header = match &result.content[0] {
+            Content::Text { text, .. } => text.as_str(),
+            other => panic!("expected text header, got {other:?}"),
+        };
+        assert!(
+            header.contains(&format!("capture_id={capture_id}")),
+            "{header}"
+        );
+
+        // Observation-only reads remain unrecorded and mint no capture_id.
+        let obs_view = WindowView {
+            observation_only: true,
+            ..default_test_view()
+        };
+        let obs_update = obs_view.snapshot(
+            &state.snapshots,
+            (42, 7),
+            call.session(),
+            scoped_snapshot_rows(Some(&scope), None),
+            frame_update(None, None, None, false),
+        );
+        assert!(!obs_update.recorded && !obs_update.frame_captured);
+        let mut obs_shot = test_window_capture((4, 3), (8, 6), ScreenshotEncoding::Png);
+        assert_eq!(
+            publish_window_capture(
+                &state.capture_bindings,
+                &call,
+                (42, 7),
+                &obs_update,
+                false,
+                Some(&mut obs_shot),
+            )
+            .expect("observation-only path should succeed"),
+            None
+        );
+    }
+
+    #[test]
+    fn ended_session_and_unrecorded_frame_omit_capture_id() {
+        use super::super::px_frame::PxFrameError;
+        use crate::ax::WindowScope;
+        use cua_driver_core::{call::Call, image_utils::ScreenshotEncoding};
+
+        let state = ToolState::new(false, false, None);
+        let ended_session = format!("ax-unresolved-ended-{}", uuid::Uuid::new_v4());
+        assert!(cua_driver_core::session::fire_session_end(&ended_session));
+        let ended_call = Call::parse(&json!({ "_session_id": ended_session }));
+        let scope = WindowScope::AxUnresolved {
+            ax_window_count: 0,
+            ax_windows_error: None,
+        };
+
+        let ended_update = default_test_view().snapshot(
+            &state.snapshots,
+            (42, 7),
+            ended_call.session(),
+            scoped_snapshot_rows(Some(&scope), None),
+            frame_update(Some(2.0), GEOMETRY, None, false),
+        );
+        assert_eq!(ended_update.id, None);
+        assert!(!ended_update.recorded);
+        assert!(!ended_update.frame_captured);
+        let mut shot = test_window_capture((4, 3), (8, 6), ScreenshotEncoding::Png);
+        let ended_capture_id = publish_window_capture(
+            &state.capture_bindings,
+            &ended_call,
+            (42, 7),
+            &ended_update,
+            false,
+            Some(&mut shot),
+        )
+        .expect("ended session should skip publication without error");
+        assert_eq!(ended_capture_id, None);
+        assert!(!shot.bytes.is_empty());
+
+        // A live session whose capture failed also mints no capture_id.
+        let live_session = format!("ax-unresolved-failed-{}", uuid::Uuid::new_v4());
+        let live_call = Call::parse(&json!({ "_session_id": live_session }));
+        let err = PxFrameError::CaptureUnavailable {
+            window_id: 7,
+            reason: "capture failed".into(),
+        };
+        let failed_update = default_test_view().snapshot(
+            &state.snapshots,
+            (42, 7),
+            live_call.session(),
+            scoped_snapshot_rows(Some(&scope), None),
+            frame_update(None, None, Some(&err), false),
+        );
+        assert_eq!(failed_update.id, None);
+        assert!(failed_update.recorded);
+        assert!(!failed_update.frame_captured);
+        assert_eq!(
+            publish_window_capture(
+                &state.capture_bindings,
+                &live_call,
+                (42, 7),
+                &failed_update,
+                false,
+                Some(&mut shot),
+            )
+            .expect("failed capture should skip publication without error"),
+            None
+        );
     }
 
     #[test]
@@ -5391,6 +5671,7 @@ mod tests {
         let update =
             default_test_view().snapshot(&state.snapshots, (42, 7), Some("s1"), rows, frame_input);
         assert_eq!(update.id, None);
+        assert!(update.recorded && !update.frame_captured);
 
         let refusal = state
             .snapshots

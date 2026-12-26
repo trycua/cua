@@ -325,7 +325,9 @@ While it is on, an action the driver refuses has sent nothing. The result's
   and then read the window with `get_window_state` or `get_desktop_state`, or a
   page with `browser_cdp` (`Accessibility.getFullAXTree` or
   `Page.captureScreenshot`). After a page read, an action addressed by pixel
-  still needs a read of the window. Each session does this for itself.
+  still needs a read of the window. Each session does this for itself, and so
+  does each connection that uses it. A `cua-driver call` without a `session` is
+  a new session every time, so it stays refused: name one to continue.
 - **Secure input.** While an app has macOS secure input on, for example in a
   password field, macOS does not report key presses to the driver. A double
   Escape is not seen then.

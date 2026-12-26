@@ -14,6 +14,8 @@
 
 use serde_json::Value;
 
+use crate::preemption::CALLER_SEPARATOR;
+
 /// The anonymous label every runtime shares. It is never namespaced, so an
 /// anonymous call keeps its legacy process-wide scope.
 const SHARED_LABEL: &str = "default";
@@ -153,13 +155,18 @@ impl DispatchIdentity {
 
     /// Who human preemption tells about a stop. Never the shared label, which
     /// other runtimes use too: an anonymous call counts as its transport, else
-    /// as this runtime's implicit direct session.
+    /// as this runtime's implicit direct session. Two connections that name one
+    /// session are two callers: what one was told, the other was not.
     pub(crate) fn preemption_caller(&self) -> String {
-        [self.lifecycle(), self.transport()]
-            .into_iter()
-            .flatten()
-            .find(|id| !id.is_empty() && *id != SHARED_LABEL)
-            .map_or_else(|| self.runtime.implicit_direct(), str::to_owned)
+        let named = |id: &&str| !id.is_empty() && *id != SHARED_LABEL;
+        let transport = self.transport().filter(named);
+        match (self.lifecycle().filter(named), transport) {
+            (Some(session), Some(transport)) if session != transport => {
+                format!("{session}{CALLER_SEPARATOR}{transport}")
+            }
+            (Some(id), _) | (None, Some(id)) => id.to_owned(),
+            (None, None) => self.runtime.implicit_direct(),
+        }
     }
 
     /// Project the identity into the arguments a platform tool receives:
@@ -332,10 +339,13 @@ mod tests {
                 );
             }
         }
+        let mine = |transport| caller(json!({"session": "mine"}), transport, true);
+        assert_eq!(mine(None), "__cua_runtime_r1:mine");
         assert_eq!(
-            caller(json!({"session": "mine"}), Some("http-1"), true),
-            "__cua_runtime_r1:mine"
+            mine(Some("http-1")),
+            "__cua_runtime_r1:mine\n__cua_runtime_r1:http-1"
         );
+        assert_ne!(mine(Some("http-1")), mine(Some("http-2")));
     }
 
     #[test]

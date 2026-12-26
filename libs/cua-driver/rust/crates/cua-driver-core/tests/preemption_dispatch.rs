@@ -627,6 +627,38 @@ async fn sessions_that_are_one_caller_are_told_and_cleared_together() {
 }
 
 #[tokio::test]
+async fn a_connection_is_told_itself_though_it_shares_a_session_name() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+    double_escape(&controller);
+    quiet().await;
+    let from = |connection: &'static str, tool: &'static str| {
+        let mut args = window("shared");
+        cua_driver_core::tool_args::apply_session_identity(&mut args, Some(connection));
+        let evidence =
+            cua_driver_core::tool::TrustedInvocationEvidence::extract_from_adapter_args(&mut args);
+        let context = h.context.clone();
+        h.registry
+            .invoke_with_context_and_evidence(tool, args, context, evidence)
+    };
+    let refused = from("first", "click").await;
+    assert_eq!(code(&refused).as_deref(), Some("double_escape_abort"));
+    // What the first connection was told, the second was not.
+    let read = from("second", "get_window_state").await;
+    assert_ne!(read.is_error, Some(true), "{read:?}");
+    let refused = from("second", "click").await;
+    assert_eq!(code(&refused).as_deref(), Some("double_escape_abort"));
+    assert_eq!(h.clicks.load(Ordering::SeqCst), 0);
+
+    let read = from("second", "get_window_state").await;
+    assert_ne!(read.is_error, Some(true), "{read:?}");
+    let sent = from("second", "click").await;
+    assert_ne!(sent.is_error, Some(true), "{sent:?}");
+    preemption::disarm();
+}
+
+#[tokio::test]
 async fn reading_only_desktop_metadata_is_not_seeing_the_window_again() {
     let _turn = TURN.lock().await;
     let controller = arm();

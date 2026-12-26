@@ -62,6 +62,9 @@ const MAX_TRACKED_SESSIONS: usize = 256;
 
 const SESSIONLESS: &str = "";
 
+/// Between the session and the connection in the name of a caller that has both.
+pub(crate) const CALLER_SEPARATOR: char = '\n';
+
 /// Milliseconds on the clock every preemption timestamp uses. Starts at 1.
 pub fn monotonic_now_ms() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -608,7 +611,11 @@ impl PreemptionController {
     /// `caller` ended. One that starts later under the same name was told
     /// nothing and saw nothing.
     fn forget(&self, caller: &str) {
-        self.lock().sessions.remove(caller);
+        self.lock().sessions.retain(|known, _| {
+            known
+                .strip_prefix(caller)
+                .is_none_or(|rest| !rest.is_empty() && !rest.starts_with(CALLER_SEPARATOR))
+        });
     }
 
     pub fn snapshot_at(&self, now_ms: u64) -> PreemptionSnapshot {
@@ -654,7 +661,8 @@ pub fn armed() -> Option<Arc<PreemptionController>> {
         .clone()
 }
 
-/// Drop what `caller` was told and has seen, because it ended.
+/// Drop what `caller` was told and has seen, because it ended. Naming a session
+/// drops it for every connection that used it.
 pub fn forget_caller(caller: &str) {
     if let Some(controller) = armed() {
         controller.forget(caller);
@@ -1049,6 +1057,18 @@ mod tests {
         assert_eq!(structured["interruption_kind"], "click");
         assert_eq!(structured["interruption_revision"], 1);
         assert_eq!(structured["quiet_period_remaining_ms"], 400);
+    }
+
+    #[test]
+    fn ending_a_session_forgets_it_for_every_connection_and_no_other_session() {
+        let controller = PreemptionController::default();
+        let callers = ["s", "s\nhttp-1", "s\nhttp-2", "s2", "s2\nhttp-1"];
+        for caller in callers {
+            controller.lock().mark_mut(Some(caller)).observed = 1;
+        }
+        controller.forget("s");
+        let left = |caller: &str| controller.lock().sessions.contains_key(caller);
+        assert_eq!(callers.map(left), [false, false, false, true, true]);
     }
 
     #[test]

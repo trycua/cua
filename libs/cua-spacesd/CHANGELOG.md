@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.24.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.0...cua-spacesd-v0.24.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cua-relay:** return structured computer_offline JSON on HTTP 502 and log rejections ([#10518](https://github.com/trycua/cua/issues/10518)) ([897e9be](https://github.com/trycua/cua/commit/897e9bedae1a77be69298498ee94fdb77825a27a))
+
 ## [0.24.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.4...cua-spacesd-v0.24.0) (2026-12-25)
 
 

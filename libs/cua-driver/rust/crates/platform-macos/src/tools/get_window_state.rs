@@ -1963,6 +1963,7 @@ impl super::backend::Native {
                     max_depth,
                     cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements),
                     every_row,
+                    crate::ax::tree::WalkPacing::Interactive,
                 );
                 let payload = crate::ax::snapshot::AxSnapshot::from_nodes(&tree.nodes);
                 (tree, payload)

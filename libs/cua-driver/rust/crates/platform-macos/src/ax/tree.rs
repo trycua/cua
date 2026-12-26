@@ -453,18 +453,23 @@ pub fn walk_tree_bounded(
     max_elements: usize,
     max_depth: usize,
 ) -> TreeWalkResult {
-    walk_tree_budgeted(
+    let window = window_id.map(|id| (id, crate::windows::resolve_window_owner(pid, id)));
+    walk_tree_reaching(
         pid,
-        window_id,
+        window,
         query,
         max_depth,
         WalkBudget::nodes_only(max_elements),
+        true,
+        WalkPacing::Interactive,
     )
 }
 
-/// [`walk_tree_bounded`] under a caller's [`WalkBudget`]: the walk also stops
-/// when the budget's `timeout_ms` runs out, returning the partial tree. Each
-/// AX call is bounded by the per-element messaging timeout, so the walk
+/// [`walk_tree_bounded`] under a caller's [`WalkBudget`], as a snapshot: the
+/// whole call, setup included, stops when the budget's `timeout_ms` runs out
+/// and returns the partial tree. It never waits for a cold Chromium page tree
+/// and never grants itself a second budget (see [`WalkPacing::Snapshot`]).
+/// Each AX call is bounded by the per-element messaging timeout, so the walk
 /// overruns the deadline by at most one attribute read.
 pub fn walk_tree_budgeted(
     pid: i32,
@@ -474,7 +479,59 @@ pub fn walk_tree_budgeted(
     budget: WalkBudget,
 ) -> TreeWalkResult {
     let window = window_id.map(|id| (id, crate::windows::resolve_window_owner(pid, id)));
-    walk_tree_reaching(pid, window, query, max_depth, budget, true)
+    walk_tree_reaching(
+        pid,
+        window,
+        query,
+        max_depth,
+        budget,
+        true,
+        WalkPacing::Snapshot,
+    )
+}
+
+/// Whether a timed walk may run past its own `timeout_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalkPacing {
+    /// An agent's read (`get_window_state`). A freshly opted-in Chromium
+    /// process gets its full [`super::enablement::WEB_CONTENT_WAIT`] to build
+    /// its page tree, and that wait or a launching app grants the walk a
+    /// fresh `timeout_ms`. The caller's backstop allows for both.
+    Interactive,
+    /// A snapshot under a hard deadline: the application state a trajectory
+    /// recorder captures around each turn, whose backstop is only
+    /// `timeout_ms` plus a short grace. Everything, setup included, ends at
+    /// `timeout_ms` after the walk starts. The Chromium opt-in is sent and
+    /// the page tree probed once without waiting, so a cold browser's next
+    /// interactive read still waits its full window for the page.
+    Snapshot,
+}
+
+impl WalkPacing {
+    fn web_content_wait(self) -> super::enablement::WebContentWaitBudget {
+        match self {
+            Self::Interactive => super::enablement::WebContentWaitBudget::FullWindow,
+            Self::Snapshot => super::enablement::WebContentWaitBudget::Snapshot,
+        }
+    }
+
+    /// The end no part of a walk starting with `setup_deadline` may pass:
+    /// that first deadline for a snapshot, none for an interactive read.
+    fn hard_deadline(self, setup_deadline: Option<Instant>) -> Option<Instant> {
+        match self {
+            Self::Interactive => None,
+            Self::Snapshot => setup_deadline,
+        }
+    }
+}
+
+/// `deadline`, but never later than `hard`.
+fn within_hard_deadline(deadline: Option<Instant>, hard: Option<Instant>) -> Option<Instant> {
+    match (deadline, hard) {
+        (Some(deadline), Some(hard)) => Some(deadline.min(hard)),
+        (deadline, None) => deadline,
+        (None, hard) => hard,
+    }
 }
 
 /// [`walk_tree_budgeted`] for a resolved window. `every_row` lists every row
@@ -488,6 +545,7 @@ pub(crate) fn walk_tree_reaching(
     max_depth: usize,
     mut budget: WalkBudget,
     every_row: bool,
+    pacing: WalkPacing,
 ) -> TreeWalkResult {
     let (window_id, mut first_owner) = window.unzip();
     super::responsiveness::install_default_messaging_timeout();
@@ -514,9 +572,11 @@ pub(crate) fn walk_tree_reaching(
         // grant a fresh `timeout_ms` for reading and walking, capped so total
         // elapsed time stays within `2 * timeout_ms` (plus `WEB_CONTENT_WAIT`
         // when the Chromium enablement waits for the page tree) plus at most
-        // one clamped IPC slice.
+        // one clamped IPC slice. A snapshot grants nothing past its first
+        // deadline: every refresh below is clamped to `hard_deadline`.
         let mut setup_deadline = time_limit.map(|limit| Instant::now() + limit);
-        let mut launch_wait = LaunchWait::new(time_limit);
+        let hard_deadline = pacing.hard_deadline(setup_deadline);
+        let mut launch_wait = LaunchWait::capped(time_limit, hard_deadline);
         let launch_wait_started = Instant::now();
         let mut waited_for_launch = false;
         let mut waited_for_enablement = false;
@@ -591,12 +651,12 @@ pub(crate) fn walk_tree_reaching(
             // non-blocking check stay within `setup_deadline`; only the
             // page-tree wait keeps its full `WEB_CONTENT_WAIT` window, since
             // bounding it by a short `timeout_ms` left cold browsers with
-            // browser chrome only.
+            // browser chrome only. A snapshot does not wait at all.
             let enablement = super::enablement::ensure_chromium_ax_enabled_within(
                 pid,
                 *app,
                 setup_deadline,
-                super::enablement::WebContentWaitBudget::FullWindow,
+                pacing.web_content_wait(),
             );
             match deadline_after_enablement(
                 enablement,
@@ -605,7 +665,9 @@ pub(crate) fn walk_tree_reaching(
                 &mut waited_for_enablement,
                 Instant::now(),
             ) {
-                Ok(next_deadline) => setup_deadline = next_deadline,
+                Ok(next_deadline) => {
+                    setup_deadline = within_hard_deadline(next_deadline, hard_deadline)
+                }
                 Err(stop) => match finish_setup_stop(
                     pid,
                     window_id,
@@ -755,13 +817,16 @@ pub(crate) fn walk_tree_reaching(
         // `timeout_ms` (capped at `2 * timeout_ms` overall when Chromium
         // enablement also refreshed `setup_deadline`). Otherwise the walk
         // shares `setup_deadline` (already refreshed once if enablement waited).
-        let walk_deadline = walk_deadline_for(
-            setup_deadline,
-            time_limit,
-            launch_wait_started,
-            waited_for_launch,
-            waited_for_enablement,
-            Instant::now(),
+        let walk_deadline = within_hard_deadline(
+            walk_deadline_for(
+                setup_deadline,
+                time_limit,
+                launch_wait_started,
+                waited_for_launch,
+                waited_for_enablement,
+                Instant::now(),
+            ),
+            hard_deadline,
         );
 
         // A hidden or covered Chromium window holds back the page changes of
@@ -2800,6 +2865,61 @@ mod tests {
         assert!(!fresh_tree.complete);
         assert_eq!(fresh_tree.budget.outcome().nodes_visited, 0);
         assert_eq!(fresh_tree.budget.outcome().stop, Some(WalkStop::Timeout));
+    }
+
+    #[test]
+    fn a_snapshot_walk_never_grants_itself_a_second_budget() {
+        // The recorder stops waiting for a state walk at timeout_ms plus a
+        // 1 s grace. An interactive read may take a fresh timeout_ms after
+        // the Chromium page-tree wait or a launch wait; a snapshot may not.
+        use std::time::Duration;
+
+        assert_eq!(
+            WalkPacing::Interactive.web_content_wait(),
+            super::super::enablement::WebContentWaitBudget::FullWindow,
+            "an agent's read keeps the full page-tree wait"
+        );
+        assert_eq!(
+            WalkPacing::Snapshot.web_content_wait(),
+            super::super::enablement::WebContentWaitBudget::Snapshot
+        );
+
+        let limit = Duration::from_secs(1);
+        let t0 = Instant::now();
+        let first = Some(t0 + limit);
+        let after_setup = t0 + Duration::from_millis(600);
+        for (pacing, expected_setup, expected_walk) in [
+            (
+                WalkPacing::Interactive,
+                Some(after_setup + limit),
+                Some(after_setup + limit),
+            ),
+            (WalkPacing::Snapshot, first, first),
+        ] {
+            let hard = pacing.hard_deadline(first);
+            let mut waited_for_enablement = false;
+            let refreshed = deadline_after_enablement(
+                ChromiumEnablement::WebContentTimedOut,
+                first,
+                Some(limit),
+                &mut waited_for_enablement,
+                after_setup,
+            )
+            .expect("an enablement wait does not fail closed");
+            let setup = within_hard_deadline(refreshed, hard);
+            assert_eq!(setup, expected_setup, "{pacing:?} setup deadline");
+            // A launch wait also ran: the interactive walk gets a fresh
+            // timeout_ms, the snapshot still ends at its first deadline.
+            let walk = within_hard_deadline(
+                walk_deadline_for(setup, Some(limit), t0, true, true, after_setup),
+                hard,
+            );
+            assert_eq!(walk, expected_walk, "{pacing:?} walk deadline");
+        }
+
+        assert_eq!(within_hard_deadline(None, None), None);
+        assert_eq!(within_hard_deadline(None, first), first);
+        assert_eq!(within_hard_deadline(first, None), first);
     }
 
     #[test]

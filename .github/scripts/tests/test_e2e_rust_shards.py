@@ -247,9 +247,9 @@ def test_linux_browser_bundle_runs_the_same_cases_without_cargo(tmp_path: Path, 
     executable(cargo, """
         echo "$*" >> "$CARGO_LOG"
         case "$1" in
-          build) [[ "$*" == *"cua-driver-testkit"* || "$*" == *"--features portal-input"* ]] ;;
+          build) [[ "$*" == *"cua-driver-testkit"* || "$*" == *"--features portal-input,portal-capture"* ]] ;;
           test)
-            [[ "$*" == *"--features portal-input"* ]]
+            [[ "$*" == *"--features portal-input,portal-capture"* ]]
             if [[ "$*" == *"--no-run"* ]]; then
               jq -cn --arg exe "$PWD/target/release/deps/standalone_browser_behavior_test-current" \\
                 '{reason:"compiler-artifact",target:{name:"standalone_browser_behavior_test"},executable:$exe}'
@@ -268,7 +268,7 @@ def test_linux_browser_bundle_runs_the_same_cases_without_cargo(tmp_path: Path, 
     archive = tmp_path / "standalone-browser-prebuilt.tar"
     subprocess.run([build, archive], env=dict(env, CUA_E2E_BROWSER_DRIVER_FROM_CD=str(int(from_cd))), check=True)
     commands = (tmp_path / "cargo.log").read_text()
-    assert ("-p cua-driver --features portal-input" in commands) is not from_cd
+    assert ("-p cua-driver --features portal-input,portal-capture" in commands) is not from_cd
     assert "cua-driver-testkit" in commands and "standalone_browser_behavior_test" in commands
     subprocess.run([runner], env=env, check=True)
     expected = (tmp_path / "local").read_text().splitlines()

@@ -76,8 +76,7 @@ wayland-protocols = { version = "0.32", features = ["client", "staging", "unstab
 # so an app embedding both must use it here too; zbus keeps running on
 # tokio when both of its backends are enabled.
 #
-# ashpd's RemoteDesktop feature is pure Rust. Only our ScreenCast frame reader
-# pulls pipewire-rs/libspa, whose headers are newer than Debian bullseye.
+# Its RemoteDesktop and ScreenCast features are pure Rust.
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "screenshot"] }
 # zbus is pulled transitively via ashpd + atspi but declared directly so
 # the portal-probe path in wayland::portal_screenshot can talk to the
@@ -87,18 +86,9 @@ zbus = { version = "5", default-features = false, features = ["tokio"] }
 # ashpd re-exports `url` transitively; declared explicitly so ashpd
 # version bumps cannot silently break the resolver.
 url = "2"
-# PipeWire types and constants for the ScreenCast video route, which dequeues
-# frames from the node id returned by `open_pipe_wire_remote`. libpipewire
-# itself is loaded at runtime (`wayland::libpipewire`), so builds need its
-# headers but the binary does not link it. Gated behind `portal-capture`.
-pipewire-sys = { version = "0.10", optional = true }
 # Looks up libxkbcommon 1.0's typing functions (`wayland::text_keys`) and
-# optional PipeWire at run time.
+# optional PipeWire (`wayland::libpipewire`) at run time.
 libloading = { workspace = true }
-# SPA pods, format parsing and buffer types (header-only, compiled in): builds
-# the SPA_PARAM_EnumFormat pod (raw BGRx/BGRA/RGBx/RGBA at announced
-# width/height) handed to `pw_stream_connect`. Same `portal-capture` gating.
-libspa = { version = "0.10", optional = true }
 # Pure-Rust libei/libeis bindings for the GNOME/KDE input path (handshake
 # → seat → device → pointer_absolute/button/scroll/keyboard/text). API is
 # documented as "incomplete and subject to change" — budget for churn on
@@ -136,7 +126,6 @@ linux-example = []
 # GNOME/KDE input is pure Rust plus libxkbcommon, which is available in the
 # Debian 11 release container. Ashpd's RemoteDesktop API exposes ScreenCast
 # stream metadata, so its lightweight screencast module is required here too.
-# The PipeWire frame reader remains isolated in portal-capture below.
 portal-input = [
     "ashpd/remote_desktop",
     "ashpd/screencast",
@@ -144,15 +133,12 @@ portal-input = [
     "dep:calloop",
     "dep:enumflags2",
 ]
-# PipeWire-backed ScreenCast capture (the full-desktop video route for
-# KDE/KWin and other compositors without wlr-screencopy) keeps its newer
-# system-header requirement and remains enabled by Nix/modern desktop builds.
-portal-capture = [
-    "ashpd/screencast",
-    "dep:pipewire-sys",
-    "dep:libspa",
-]
-# Backward-compatible full desktop feature used by the Nix package.
+# PipeWire-backed ScreenCast capture: the full-desktop video route for
+# KDE/KWin and other compositors without wlr-screencopy. Pure Rust: it needs no
+# PipeWire headers to build (`wayland::pipewire_abi`) and loads libpipewire
+# only when a recording starts.
+portal-capture = ["ashpd/screencast"]
+# Both, kept as a compatibility alias for downstream builds.
 portal-libei = ["portal-input", "portal-capture"]
 
 [dev-dependencies]

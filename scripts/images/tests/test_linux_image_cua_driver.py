@@ -500,7 +500,8 @@ class LinuxImageCuaDriverTests(unittest.TestCase):
         self.assertRegex(wf, r"(?m)^  driver:\s*$")
         self.assertIn("workspaces: libs/cua-driver/rust", wf)
         self.assertIn(
-            "cargo build --release --locked -p cua-driver --features cua-driver/portal-input",
+            "cargo build --release --locked -p cua-driver "
+            "--features cua-driver/portal-input,cua-driver/portal-capture",
             wf,
         )
         self.assertIn("CUA_DRIVER_GIT_SHA:", wf)

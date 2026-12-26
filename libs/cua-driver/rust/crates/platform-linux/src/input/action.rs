@@ -141,6 +141,9 @@ pub struct Request<'a> {
     pub(crate) target: Option<cua_driver_core::desktop_state::Window>,
     pub(crate) gate: Option<&'a dyn crate::wayland::gate::InputGate>,
     pub(crate) transaction: Option<&'a cua_driver_core::tool::DesktopLease>,
+    /// The next focus transaction leaves its target focused once the body
+    /// succeeded ([`crate::interaction::RestoreMode::KeepFocused`]).
+    pub(crate) keep_focus: bool,
 }
 
 impl<'a> Request<'a> {

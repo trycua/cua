@@ -1090,65 +1090,6 @@ fn center_in_window(hwnd: u64, element: &IUIAutomationElement) -> Option<(i32, i
     crate::input::point_in_window_bounds(hwnd, x, y).then_some((x, y))
 }
 
-/// The retained element's live center when it is a focused, collapsed Chromium
-/// `<select>` in `hwnd`, where a plain arrow changes the value and nothing else.
-/// No messages are posted from the UIA worker.
-pub(crate) fn focused_select_bounded(
-    pid: u32,
-    hwnd: u64,
-    target: &RetainedElement,
-) -> Result<Option<(i32, i32)>, ()> {
-    use windows::Win32::UI::Accessibility::{
-        ExpandCollapseState_Collapsed, IUIAutomationExpandCollapsePattern,
-        UIA_ComboBoxControlTypeId, UIA_ExpandCollapsePatternId, UIA_TextPatternId,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, IsWindowVisible, GA_ROOT};
-    read_element_bounded(
-        pid,
-        target,
-        "focused select read",
-        ELEMENT_READ_TIMEOUT,
-        move |retained| {
-            // SAFETY: read_element_bounded owns a reference on this COM thread.
-            let element = std::mem::ManuallyDrop::new(unsafe {
-                IUIAutomationElement::from_raw(retained.as_ptr() as *mut _)
-            });
-            let native = HWND(retained.nearest_native_window_handle()? as *mut _);
-            unsafe {
-                // While covered, Chromium may park its renderer window under a
-                // hidden root (see `fg_bypass`), so only another visible root
-                // proves that the control left this window.
-                let root = GetAncestor(native, GA_ROOT);
-                if root != HWND(hwnd as *mut _) && IsWindowVisible(root).as_bool() {
-                    return None;
-                }
-                let expand: IUIAutomationExpandCollapsePattern = element
-                    .GetCurrentPattern(UIA_ExpandCollapsePatternId)
-                    .ok()?
-                    .cast()
-                    .ok()?;
-                // An editable combo box has a text pattern. A null pattern with
-                // S_OK proves there is none; any other failure proves nothing.
-                match element.GetCurrentPattern(UIA_TextPatternId) {
-                    Err(error) if error.code() == windows::Win32::Foundation::S_OK => {}
-                    _ => return None,
-                }
-                if element.CurrentProcessId().ok()? != pid as i32
-                    || element.CurrentControlType().ok()? != UIA_ComboBoxControlTypeId
-                    || !element.CurrentIsEnabled().ok()?.as_bool()
-                    || element.CurrentIsPassword().ok()?.as_bool()
-                    || element.CurrentFrameworkId().ok()? != "Chrome"
-                    || expand.CurrentExpandCollapseState().ok()? != ExpandCollapseState_Collapsed
-                    || !element.CurrentHasKeyboardFocus().ok()?.as_bool()
-                {
-                    return None;
-                }
-            }
-            center_in_window(hwnd, &element)
-        },
-    )
-}
-
 fn control_center(rect: windows::Win32::Foundation::RECT) -> Option<(i32, i32)> {
     (rect.right > rect.left && rect.bottom > rect.top).then(|| {
         (

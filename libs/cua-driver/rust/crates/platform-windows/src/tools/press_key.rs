@@ -57,22 +57,6 @@ fn px_focus_drops_background_key(px_focus: bool, has_modifiers: bool) -> bool {
     px_focus && has_modifiers
 }
 
-fn is_select_step(key: &str, has_modifiers: bool, pixel: bool) -> bool {
-    !pixel && !has_modifiers && matches!(key, "up" | "down")
-}
-
-#[test]
-fn only_plain_vertical_arrows_can_step_a_focused_combo() {
-    for key in ["up", "down"] {
-        assert!(is_select_step(key, false, false));
-        assert!(!is_select_step(key, true, false));
-        assert!(!is_select_step(key, false, true));
-    }
-    for key in ["left", "right", "enter", "escape", "a"] {
-        assert!(!is_select_step(key, false, false));
-    }
-}
-
 /// Explicit foreground key delivery always uses `SendInput`, even after a pixel
 /// focus click and regardless of `DesktopMode`. `PostMessageW` does not update
 /// Win32 `GetKeyState`, so Electron and Tauri/WebView2 drop modifier state
@@ -292,95 +276,6 @@ impl super::backend::Native {
                 )
                 .await)
         {
-            // An unmodified arrow can step a collapsed HTML select without
-            // moving focus. Never try it on a window-wide or pixel target.
-            use windows::Win32::UI::Accessibility::UIA_ComboBoxControlTypeId;
-            if let Some(target) = admitted
-                .as_ref()
-                .filter(|target| {
-                    is_select_step(&key, has_modifiers, px_focus)
-                        && target.cached_control_type() == Some(UIA_ComboBoxControlTypeId)
-                        && crate::input::is_chromium_target_window(hwnd)
-                })
-                .cloned()
-            {
-                let _guard = match super::impl_::background_guard(Some(hwnd), true).await {
-                    Ok(guard) => guard,
-                    Err(refusal) => return refusal,
-                };
-                if let Some(refusal) =
-                    super::impl_::refuse_if_window_unanswered(hwnd, "press_key").await
-                {
-                    return refusal;
-                }
-                let sent = spawn_blocking(move || -> anyhow::Result<Option<(i32, i32)>> {
-                    let point =
-                        crate::uia::windows_enum::focused_select_bounded(pid, hwnd, &target)
-                            .map_err(|()| anyhow::anyhow!("the combo box did not respond"))?
-                            .ok_or_else(|| {
-                                anyhow::anyhow!("the target is not a focused, collapsed select")
-                            })?;
-                    use windows::Win32::Foundation::HWND;
-                    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-                    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
-                    let root = HWND(hwnd as *mut _);
-                    if crate::win32::window_owner_pid(hwnd) != Some(pid)
-                        || !crate::input::is_chromium_target_window(hwnd)
-                        || unsafe {
-                            !IsWindowEnabled(root).as_bool()
-                                || !IsWindowVisible(root).as_bool()
-                                || IsIconic(root).as_bool()
-                        }
-                        || super::impl_::refuse_blocked_window(pid, hwnd, None, "press_key")
-                            .is_some()
-                    {
-                        anyhow::bail!("the target window changed or takes no input");
-                    }
-                    // Checked after the target itself: uncovering the window
-                    // only helps a select that would take the key.
-                    if crate::input::delivery::chromium_window_is_occluded(hwnd) {
-                        return Ok(None);
-                    }
-                    cua_driver_core::desktop_state::Dispatch::current().admit()?;
-                    crate::input::keyboard::post_key_to_hwnd(hwnd, &key, &[])?;
-                    Ok(Some(point))
-                })
-                .await;
-                match sent {
-                    Ok(Ok(None)) => {
-                        return crate::input::delivery::background_occluded_chromium_error(
-                            hwnd,
-                            "press_key",
-                        )
-                    }
-                    Ok(Ok(Some((x, y)))) => {
-                        position_keyboard_cursor(
-                            &self.state,
-                            &call,
-                            hwnd,
-                            Some((x.into(), y.into())),
-                        )
-                        .await;
-                        return ToolResult::text("Posted one arrow to the focused combo box. Check the selection before continuing.")
-                            .with_structured(json!({"path":"post_message","effect":"unverifiable","delivery_mode":"background"}));
-                    }
-                    Ok(Err(error)) => {
-                        return crate::input::delivery::background_injection_error(
-                            hwnd, event_kind, &error,
-                        )
-                    }
-                    Err(error) => {
-                        return crate::input::delivery::background_injection_error(
-                            hwnd,
-                            event_kind,
-                            &crate::input::inject::StrokeInterrupted(format!(
-                                "the key outcome is unknown ({error}); check the selection first"
-                            ))
-                            .into(),
-                        )
-                    }
-                }
-            }
             // A menu command applies to the entire window. Never substitute
             // it for input aimed at a control or a guessed window of the PID.
             if has_modifiers

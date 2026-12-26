@@ -817,10 +817,7 @@ fn post_key_messages(target: HWND, key: &str, modifiers: &[&str]) -> Result<()> 
             up_msg,
             WPARAM(vk.0 as usize),
             repeat_lp(scan, is_extended(vk), true),
-        )
-        .map_err(|e| {
-            crate::input::inject::StrokeInterrupted(format!("key-up failed after key-down: {e}"))
-        })?;
+        )?;
         // Release modifiers (reverse order).
         for mvk in mod_vks.iter().rev() {
             let ms = MapVirtualKeyW(mvk.0 as u32, MAPVK_VK_TO_VSC);

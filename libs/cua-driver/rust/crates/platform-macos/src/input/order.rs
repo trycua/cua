@@ -42,7 +42,8 @@ struct Press {
 /// The last click per process that no key has followed yet.
 static PRESSES: Mutex<Option<HashMap<i32, Press>>> = Mutex::new(None);
 
-/// Remember a click just posted to `pid`.
+/// Remember the point of a left click just posted to `pid` without its fixed
+/// waits.
 pub(crate) fn note_click(pid: i32, window_id: u32, point: (f64, f64)) {
     let at = Instant::now();
     let press = Press {
@@ -56,26 +57,44 @@ pub(crate) fn note_click(pid: i32, window_id: u32, point: (f64, f64)) {
     presses.insert(pid, press);
 }
 
-/// The click that keys for `window_id`, or for any window of `pid`, follow;
-/// once.
-fn take(pid: i32, window_id: Option<u32>, now: Instant) -> Option<Press> {
+/// The click that keys sent to `pid` follow.
+#[derive(Debug, PartialEq)]
+enum Follows {
+    /// None, or one whose field was already waited for.
+    Nothing,
+    /// One in the window of the keys. It is waited for once.
+    Click(Press),
+    /// One in another window of the app.
+    OtherWindow,
+}
+
+/// What keys for `window_id`, or for any window of `pid`, follow.
+fn follows(pid: i32, window_id: Option<u32>, now: Instant) -> Follows {
     let mut presses = PRESSES.lock().unwrap_or_else(|e| e.into_inner());
-    presses.as_mut()?.remove(&pid).filter(|press| {
-        window_id.is_none_or(|wid| press.window_id == wid) && now.duration_since(press.at) < RECENT
-    })
+    let presses = presses.get_or_insert_with(HashMap::new);
+    match presses.get(&pid).copied() {
+        Some(press) if now.duration_since(press.at) >= RECENT => Follows::Nothing,
+        Some(press) if window_id.is_none_or(|wid| press.window_id == wid) => {
+            presses.remove(&pid);
+            Follows::Click(press)
+        }
+        Some(_) => Follows::OtherWindow,
+        None => Follows::Nothing,
+    }
 }
 
 /// Wait until the text field that the last background click hit has the focus,
 /// before keys for the same window (`None`: any window of the app) are sent.
-/// Keys after any other click only keep [`SETTLE`], which the window gate does
-/// not give to keys sent without a window.
+/// Keys that follow no such click only keep [`SETTLE`].
 pub(crate) fn await_field(pid: i32, window_id: Option<u32>) {
     if fixed_waits() {
         return;
     }
     FAST_CLICK.settle();
-    let Some(press) = take(pid, window_id, Instant::now()) else {
-        return;
+    let press = match follows(pid, window_id, Instant::now()) {
+        Follows::Nothing => return,
+        Follows::OtherWindow => return FAST_CLICK.keep_distance(),
+        Follows::Click(press) => press,
     };
     // Ends on the focus, or when no text field is there to wait for.
     let field = answer_within(FOCUS_WAIT, move || {
@@ -223,17 +242,17 @@ mod tests {
     #[test]
     fn a_click_is_waited_for_once_and_only_in_its_own_window() {
         let now = Instant::now;
+        let clicked = |follows| matches!(follows, Follows::Click(p) if p.point == (1.0, 2.0));
         // Pids no process has, so parallel tests cannot meet.
         note_click(-71, 5, (1.0, 2.0));
-        assert_eq!(take(-72, Some(5), now()), None);
-        assert_eq!(take(-71, Some(5), now()).map(|p| p.point), Some((1.0, 2.0)));
-        assert_eq!(take(-71, Some(5), now()), None);
+        assert_eq!(follows(-72, Some(5), now()), Follows::Nothing);
+        assert_eq!(follows(-71, Some(6), now()), Follows::OtherWindow);
+        assert!(clicked(follows(-71, Some(5), now())), "still waited for");
+        assert_eq!(follows(-71, Some(5), now()), Follows::Nothing);
         note_click(-71, 5, (1.0, 2.0));
-        assert_eq!(take(-71, Some(6), now()), None);
+        assert!(clicked(follows(-71, None, now())), "keys sent to the app");
         note_click(-71, 5, (1.0, 2.0));
-        assert!(take(-71, None, now()).is_some(), "keys sent to the app");
-        note_click(-71, 5, (1.0, 2.0));
-        assert_eq!(take(-71, Some(5), now() + RECENT), None);
+        assert_eq!(follows(-71, Some(5), now() + RECENT), Follows::Nothing);
     }
 
     #[test]

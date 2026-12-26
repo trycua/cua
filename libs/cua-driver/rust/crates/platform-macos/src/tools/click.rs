@@ -1330,14 +1330,11 @@ impl super::backend::Native {
             _ => "click",
         };
         let origin_label = origin.as_ref().map(|origin| origin.label.clone());
-        let pointer = button_named(&button).unwrap_or(PointerButton::Left);
-        // Keys that follow wait for the field this click focuses.
-        let noted = pointer == PointerButton::Left && route != PixelClickRoute::ForegroundHid;
         let post = PixelPost {
             pid,
             aim,
             route,
-            pointer,
+            pointer: button_named(&button).unwrap_or(PointerButton::Left),
             count,
             modifiers,
             prompt,
@@ -1382,9 +1379,6 @@ impl super::backend::Native {
         if (x, y) != aim.screen {
             let cursors = &self.state.cursor_registry;
             cursors.update_position(&cursor_key, x, y);
-        }
-        if let Some(wid) = window_id.filter(|_| noted) {
-            crate::input::order::note_click(pid, wid, (x, y));
         }
         let target = if route == PixelClickRoute::ForegroundHid {
             format!("at screen-point ({x:.0},{y:.0}) for pid {pid}")

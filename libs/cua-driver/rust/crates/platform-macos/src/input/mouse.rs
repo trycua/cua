@@ -140,6 +140,8 @@ fn dispatch_mouse_event(route: PostRoute, pid: i32, event: &CGEvent) {
     if post_sink::record(route, pid, event) {
         return;
     }
+    // A click is recorded after its last event, so its own events never wait.
+    order::FAST_CLICK.settle();
     if matches!(route, PostRoute::SkyLight | PostRoute::SkyLightAndPublic) {
         super::skylight::post_to_pid(pid, event.as_ptr().cast());
     }
@@ -360,6 +362,7 @@ pub fn scroll_wheel_desktop(
     ticks: usize,
 ) -> anyhow::Result<()> {
     crate::security_prompt::refuse_point(prompt, x, y)?;
+    order::FAST_CLICK.keep_distance();
     move_cursor_desktop(x, y)?;
     sleep(Duration::from_millis(40));
     for tick in 0..ticks.max(1) {
@@ -988,6 +991,10 @@ pub fn click_pid(
     }
     if let Some(distance) = unpaced {
         order::note_fast_click(pid, distance);
+        // Keys that follow wait for the field this click focuses.
+        if let Some(wid) = wid.filter(|_| button == PointerButton::Left) {
+            order::note_click(pid, wid, aim.screen);
+        }
     }
     Ok(true)
 }

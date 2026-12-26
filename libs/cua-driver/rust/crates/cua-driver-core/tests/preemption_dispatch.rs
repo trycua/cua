@@ -83,6 +83,7 @@ fn harness() -> Harness {
     for (name, calls, during) in [
         ("click", clicks.clone(), &during_click),
         ("get_window_state", Arc::default(), &during_read),
+        ("get_desktop_state", Arc::default(), &During::default()),
     ] {
         registry.register(Box::new(Stub {
             def: ToolDef {
@@ -94,11 +95,13 @@ fn harness() -> Harness {
                         "pid": {"type": "integer"},
                         "window_id": {"type": "integer"},
                         "session": {"type": "string"},
+                        "metadata_only": {"type": "string"},
+                        "max_image_dimension": {"type": "integer"},
                         "x": {"type": "number"},
                         "y": {"type": "number"},
                     },
                 }),
-                read_only: name == "get_window_state",
+                read_only: name != "click",
                 destructive: false,
                 idempotent: false,
                 open_world: false,
@@ -603,5 +606,49 @@ async fn sessions_that_are_one_caller_are_told_and_cleared_together() {
     preemption::forget_caller("agent");
     let refused = agent().scope(call(&h, "click", window("lookup"))).await;
     assert_eq!(code(&refused).as_deref(), Some("double_escape_abort"));
+    preemption::disarm();
+}
+
+#[tokio::test]
+async fn reading_only_desktop_metadata_is_not_seeing_the_window_again() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+    let metadata = || async {
+        for args in [
+            json!({"session": "metadata", "metadata_only": "pointer"}),
+            json!({"session": "metadata", "metadata_only": "display"}),
+            // The size of a screenshot nobody takes.
+            json!({"session": "metadata", "metadata_only": "pointer", "max_image_dimension": 64}),
+        ] {
+            let read = call(&h, "get_desktop_state", args).await;
+            assert_ne!(read.is_error, Some(true), "{read:?}");
+        }
+    };
+
+    controller.record_physical_event(human(PhysicalEventKind::PointerMove));
+    quiet().await;
+    metadata().await;
+    let refused = call(&h, "click", pixel("metadata")).await;
+    assert_eq!(
+        code(&refused).as_deref(),
+        Some("reobserve_required_after_interruption")
+    );
+
+    double_escape(&controller);
+    quiet().await;
+    for _ in 0..2 {
+        let refused = call(&h, "click", pixel("metadata")).await;
+        assert_eq!(code(&refused).as_deref(), Some("double_escape_abort"));
+        metadata().await;
+        assert!(controller.kill_switch_engaged());
+    }
+    assert_eq!(h.clicks.load(Ordering::SeqCst), 0);
+
+    // A read that shows the desktop does count.
+    let read = call(&h, "get_desktop_state", json!({"session": "metadata"})).await;
+    assert_ne!(read.is_error, Some(true), "{read:?}");
+    let sent = call(&h, "click", pixel("metadata")).await;
+    assert_ne!(sent.is_error, Some(true), "{sent:?}");
     preemption::disarm();
 }

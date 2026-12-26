@@ -228,9 +228,12 @@ pub fn is_coordinate_addressed(args: &Value) -> bool {
         .any(|(x, y)| number(x) && number(y))
 }
 
-/// A read that shows the caller the window as it is now.
-pub fn is_observation_tool(tool: &str) -> bool {
+/// A read that shows the caller the window as it is now. Display geometry or
+/// the pointer position alone shows nothing of it, whatever else is asked for:
+/// `metadata_only` returns before any capture.
+pub(crate) fn is_observation(tool: &str, args: &Value) -> bool {
     matches!(tool, "get_window_state" | "get_desktop_state")
+        && args.get("metadata_only").is_none_or(Value::is_null)
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -1016,7 +1019,8 @@ mod tests {
         assert!(!is_coordinate_addressed(&json!({"x": 1})));
         assert!(!is_coordinate_addressed(&json!({"x": "1", "y": "2"})));
         assert!(!is_coordinate_addressed(&json!({"element_token": "s:1"})));
-        assert!(is_observation_tool("get_window_state"));
-        assert!(!is_observation_tool("click"));
+        assert!(is_observation("get_window_state", &json!({})));
+        assert!(is_observation("get_desktop_state", &json!({})));
+        assert!(!is_observation("click", &json!({})));
     }
 }

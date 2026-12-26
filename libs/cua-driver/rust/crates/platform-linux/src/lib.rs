@@ -78,6 +78,11 @@ pub mod atspi;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod atspi_state;
 
+// Pure AT-SPI cold-bridge retry and woken Chromium settle budget policy;
+// un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod atspi_settle_retry;
+
 // Chromium/Electron identity matching; un-gated so its unit tests run on every
 // host.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

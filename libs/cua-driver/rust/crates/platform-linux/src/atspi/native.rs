@@ -5447,10 +5447,7 @@ fn is_indexable_capabilities(
 
 // ── Public (sync) entry points ───────────────────────────────────────────────
 
-/// Longest wait for a woken Chromium tree to publish its page. A tab without
-/// content (about:blank) never does, and costs this once per process.
-const CHROMIUM_TREE_SETTLE: Duration = Duration::from_millis(500);
-const CHROMIUM_TREE_POLL: Duration = Duration::from_millis(25);
+use crate::atspi_settle_retry::{chromium_settle_window, CHROMIUM_TREE_POLL, CHROMIUM_TREE_SETTLE};
 
 /// Why a Chromium settle attempt did not finish and should be retried on the
 /// next walk.
@@ -5481,7 +5478,7 @@ async fn settle_woken_chromium_tree(
     app: &AccessibleProxy<'_>,
     root: &RawObjectRef,
 ) -> std::result::Result<(), SettlePending> {
-    let window = CHROMIUM_TREE_SETTLE.min(remaining_budget() / 2);
+    let (window, full_window) = chromium_settle_window(remaining_budget(), CALL_TIMEOUT);
     let until = tokio::time::Instant::now() + window;
     OP_DEADLINE
         .scope(until, async {
@@ -5497,8 +5494,10 @@ async fn settle_woken_chromium_tree(
                     None => return Err(SettlePending::Chromium),
                 }
                 if tokio::time::Instant::now() + CHROMIUM_TREE_POLL >= until {
-                    dlog!("woken Chromium tree published no web content in time; walking it as is");
-                    return if window < CHROMIUM_TREE_SETTLE {
+                    dlog!(
+                        "woken Chromium tree published no web content in {window:?} (target {CHROMIUM_TREE_SETTLE:?}); walking it as is"
+                    );
+                    return if !full_window {
                         Err(SettlePending::Chromium)
                     } else {
                         Ok(())

@@ -556,8 +556,8 @@ subcommands:
   registers it (idempotent: replaces existing). `kick` runs it
   immediately without waiting for a fresh logon.
 - **`cua-driver recording start|stop|status`**: see `RECORDING.md`.
-  Windows video uses ffmpeg with `gdigrab`; trajectory evidence continues
-  without video when ffmpeg is unavailable.
+  Windows video needs ffmpeg; trajectory evidence continues without video when
+  ffmpeg is unavailable.
 
 Over SSH, never use bare `cua-driver mcp`: the direct runtime rejects Session 0. Start the daemon in the interactive user session and run `cua-driver mcp
 --socket \\.\pipe\cua-driver` from SSH.
@@ -870,7 +870,8 @@ registered to auto-start at logon AND whether it's currently running:
 
 ## Recording
 
-Windows recording uses ffmpeg with `gdigrab` and writes the same trajectory
-shape described in `RECORDING.md`. Install ffmpeg on `PATH` for MP4 capture.
+Windows recording encodes the whole virtual desktop, with the pointer, through
+ffmpeg and writes the same trajectory shape described in `RECORDING.md`. Install
+ffmpeg on `PATH` for MP4 capture.
 When it is unavailable, per-turn state and screenshots continue and
 `last_error` reports the missing dependency.

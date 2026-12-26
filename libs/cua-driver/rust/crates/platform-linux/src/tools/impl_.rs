@@ -4154,9 +4154,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
     let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
     let state = ToolState::new_with_capture_service(r.capture_service(), cursor_overlay_enabled);
     r.set_observations(state.snapshots.clone());
-    cua_driver_core::video::set_video_backend_factory(Box::new(
-        crate::recording_hooks::LinuxVideoBackendFactory,
-    ));
+    cua_driver_core::video::set_video_backend(crate::video::start);
     cursor_overlay::tools::bind_sessions(
         &mut r,
         state.cursor_registry.clone(),

@@ -1999,9 +1999,7 @@ pub(crate) fn register_all_with_overlay_reason(
         registry.retain_runtime_cleanup(move || bindings.retire_runtime());
     }
     cua_driver_core::observations::register_runtime_store(&state.snapshots);
-    cua_driver_core::video::set_video_backend_factory(Box::new(
-        crate::video_sckit::SckitVideoBackendFactory,
-    ));
+    cua_driver_core::video::set_video_backend(crate::video_sckit::start);
 
     let sessions = state.session_config.clone();
     let bindings = state.capture_bindings.clone();

@@ -11,6 +11,7 @@ on:
     paths:
       - "scripts/ci/linux/preflight-rust-e2e.sh"
       - "scripts/ci/windows/preflight-rust-e2e.ps1"
+      - "scripts/ci/windows/setup-ffmpeg.ps1"
       - "scripts/ci/windows/verify-user-session.ps1"
       - ".github/actions/cua-sandbox/**"
       - ".github/actions/build-cua-under-test/**"
@@ -24,6 +25,7 @@ on:
     paths:
       - "scripts/ci/linux/preflight-rust-e2e.sh"
       - "scripts/ci/windows/preflight-rust-e2e.ps1"
+      - "scripts/ci/windows/setup-ffmpeg.ps1"
       - "scripts/ci/windows/verify-user-session.ps1"
       - ".github/actions/cua-sandbox/**"
       - ".github/actions/build-cua-under-test/**"

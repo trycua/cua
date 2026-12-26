@@ -85,25 +85,20 @@ fn action_json_timestamp_is_the_documented_iso_8601_wall_clock_time() {
 #[cfg(target_os = "linux")]
 mod video_start {
     use super::*;
-    use cua_driver_core::video::{
-        set_video_backend_factory, VideoBackend, VideoBackendFactory, VideoMetadata,
-    };
+    use cua_driver_core::video::{set_video_backend, VideoBackend, VideoMetadata};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const STARTUP_MS: u64 = 300;
-    static FACTORY_ENTERED_MS: AtomicU64 = AtomicU64::new(0);
+    static START_ENTERED_MS: AtomicU64 = AtomicU64::new(0);
 
-    struct SlowStartFactory;
     struct FakeVideoBackend(PathBuf);
 
-    impl VideoBackendFactory for SlowStartFactory {
-        fn start(&self, output_path: &Path) -> anyhow::Result<Box<dyn VideoBackend>> {
-            FACTORY_ENTERED_MS.store(now_ms(), Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(STARTUP_MS));
+    fn start_slowly(output_path: &Path) -> anyhow::Result<Box<dyn VideoBackend>> {
+        START_ENTERED_MS.store(now_ms(), Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(STARTUP_MS));
 
-            Ok(Box::new(FakeVideoBackend(output_path.to_path_buf())))
-        }
+        Ok(Box::new(FakeVideoBackend(output_path.to_path_buf())))
     }
 
     impl VideoBackend for FakeVideoBackend {
@@ -120,7 +115,7 @@ mod video_start {
 
     #[test]
     fn turn_times_count_from_before_the_video_backend_starts() {
-        set_video_backend_factory(Box::new(SlowStartFactory));
+        set_video_backend(start_slowly);
         let directory = tempfile::tempdir().unwrap();
         let recording = recording_session();
 
@@ -128,7 +123,7 @@ mod video_start {
             // A call that arrives while the start is still in progress must
             // wait for it in `begin_turn`, not skip the recorder.
             let armed_during_start = scope.spawn(|| {
-                while FACTORY_ENTERED_MS.load(Ordering::SeqCst) == 0 {
+                while START_ENTERED_MS.load(Ordering::SeqCst) == 0 {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 recording.is_armed()
@@ -164,7 +159,7 @@ mod video_start {
         assert_eq!(session["video"]["present"], true);
         assert!(
             session["started_at_monotonic_ms"].as_u64().unwrap()
-                <= FACTORY_ENTERED_MS.load(Ordering::SeqCst)
+                <= START_ENTERED_MS.load(Ordering::SeqCst)
         );
     }
 }

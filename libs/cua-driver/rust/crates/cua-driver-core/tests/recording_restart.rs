@@ -8,19 +8,14 @@
 use std::path::{Path, PathBuf};
 
 use cua_driver_core::recording::{RecordingSession, StopBy};
-use cua_driver_core::video::{
-    set_video_backend_factory, VideoBackend, VideoBackendFactory, VideoMetadata,
-};
+use cua_driver_core::video::{set_video_backend, VideoBackend, VideoMetadata};
 use serde_json::Value;
 
-struct FakeFactory;
 /// Writes its file only when stopped, so a missing file means still running.
 struct FakeVideo(PathBuf);
 
-impl VideoBackendFactory for FakeFactory {
-    fn start(&self, output_path: &Path) -> anyhow::Result<Box<dyn VideoBackend>> {
-        Ok(Box::new(FakeVideo(output_path.to_path_buf())))
-    }
+fn start_fake_video(output_path: &Path) -> anyhow::Result<Box<dyn VideoBackend>> {
+    Ok(Box::new(FakeVideo(output_path.to_path_buf())))
 }
 
 impl VideoBackend for FakeVideo {
@@ -44,7 +39,7 @@ fn utf8(path: &Path) -> &str {
 
 #[test]
 fn restart_finalizes_the_previous_recording() {
-    set_video_backend_factory(Box::new(FakeFactory));
+    set_video_backend(start_fake_video);
     let root = tempfile::tempdir().unwrap();
     let (first, second) = (root.path().join("first"), root.path().join("second"));
     let session = RecordingSession::new();
@@ -69,7 +64,7 @@ fn restart_finalizes_the_previous_recording() {
 
 #[test]
 fn restart_into_an_unusable_directory_keeps_the_live_recording() {
-    set_video_backend_factory(Box::new(FakeFactory));
+    set_video_backend(start_fake_video);
     let root = tempfile::tempdir().unwrap();
     let live = root.path().join("live");
     let blocker = root.path().join("file");

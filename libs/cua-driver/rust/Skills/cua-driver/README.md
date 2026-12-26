@@ -89,8 +89,9 @@ tab selection and the API for each transport.
 ## Recording
 
 Session recording captures before/after state, screenshots, action metadata,
-and optional MP4 video. macOS uses ScreenCaptureKit. Windows uses ffmpeg with
-`gdigrab`. Linux uses compositor-specific capture or ffmpeg with `x11grab`.
+and optional MP4 video. macOS uses ScreenCaptureKit. Windows and Linux X11
+encode the driver's own display capture with ffmpeg. Native Wayland uses
+compositor-specific capture.
 Availability is reported honestly when a host dependency or portal grant is
 missing. See `RECORDING.md`.
 

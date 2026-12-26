@@ -1127,9 +1127,13 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         crate::overlay::revive_cursor,
     );
     cua_driver_core::observations::register_runtime_store(&state.snapshots);
-    cua_driver_core::video::set_video_backend_factory(Box::new(
-        cua_driver_core::video::ffmpeg::FfmpegVideoBackendFactory,
-    ));
+    cua_driver_core::video::set_video_backend(|output_path| {
+        cua_driver_core::video::ffmpeg::record(
+            output_path,
+            30,
+            crate::capture::screenshot_virtual_desktop,
+        )
+    });
 
     let pid_window_candidates: PidWindowGuardParts = (
         Arc::new(pid_window_target_candidates),

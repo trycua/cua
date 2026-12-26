@@ -943,6 +943,11 @@ impl BrowserEngine {
 
     /// The browser endpoint `pid` offers, among the ports it listens on
     /// itself. Refuses when the system hides the profile that would name one.
+    ///
+    /// A toggle-enabled browser serves no `/json/*` discovery API (its
+    /// `/json/version` returns 404), so this file-based proof is
+    /// load-bearing for the existing-profile route: do not simplify it
+    /// to HTTP discovery.
     async fn endpoint(&self, pid: i64, process: &BrowserProcess) -> Refused<Option<String>> {
         let ports = self.platform.listening_ports(pid).await;
         let profile = profile_directory(self.platform.as_ref(), process);

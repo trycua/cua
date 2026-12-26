@@ -74,10 +74,13 @@ pub(crate) struct ContainmentLimits {
     /// What a scripted test fixture needs beyond a shipped worker's sandbox.
     /// Production has no way to widen it.
     #[cfg(test)]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pub(crate) additional_writable_paths: Vec<PathBuf>,
     #[cfg(test)]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pub(crate) additional_readable_paths: Vec<PathBuf>,
     #[cfg(test)]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pub(crate) additional_executable_paths: Vec<PathBuf>,
 }
 

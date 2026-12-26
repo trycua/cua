@@ -1125,3 +1125,20 @@ fn a_busy_user_is_told_to_retry_not_to_go_foreground() {
     assert!(hint.hint.contains("Retry the same action"), "{}", hint.hint);
     assert!(!hint.hint.contains("foreground"), "{}", hint.hint);
 }
+
+#[test]
+fn accessibility_denied_points_to_check_permissions_and_not_foreground() {
+    let hint = hint_for(
+        "click",
+        &window_seed(),
+        true,
+        json!({"code": "accessibility_denied", "effect": "refused"}),
+    );
+    assert!(hint.hint.chars().count() <= MAX_HINT_CHARS, "{}", hint.hint);
+    assert!(hint.hint.contains("kAXErrorAPIDisabled"), "{}", hint.hint);
+    assert!(hint.hint.contains("Do not retry or front"), "{}", hint.hint);
+    assert!(!hint.hint.contains("foreground"), "{}", hint.hint);
+    let call = call_value(&hint);
+    assert_eq!(call["tool"], "check_permissions");
+    assert_eq!(call["arguments"]["prompt"], false);
+}

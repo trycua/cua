@@ -329,8 +329,7 @@ impl super::backend::Native {
         // actuator ran and the caller gets the exact reason.
         let result = match result {
             Ok(Ok(TypeTextDelivery::Refused(refusal))) => {
-                let wid = window_id.expect("background refusals require a window target");
-                return super::background_refusal_result(pid, wid, &refusal);
+                return super::background_refusal_result(pid, window_id, &refusal);
             }
             Ok(Ok(TypeTextDelivery::SynthesisRefused {
                 path,
@@ -1429,8 +1428,14 @@ fn type_text_blocking(
         && crate::terminal::takes_ax_value_input(&bundle_id_of(pid), text)
     {
         let view = unsafe { kitty_text_view(pid, element_ptr_and_idx, route.window_id) };
-        if let KittyDelivery::Ax(outcome) = kitty_delivery(view.as_ref(), text) {
-            return Ok(TypeTextDelivery::Typed(outcome));
+        match kitty_delivery(view.as_ref(), text) {
+            KittyDelivery::Ax(outcome) => return Ok(TypeTextDelivery::Typed(outcome)),
+            KittyDelivery::Denied => {
+                return Ok(TypeTextDelivery::Refused(
+                    crate::ax::exact_target::accessibility_denied_refusal(pid, route.window_id),
+                ))
+            }
+            KittyDelivery::Keys => {}
         }
     }
     // A window-addressed background insert first makes that window the app's
@@ -2047,6 +2052,9 @@ enum KittyDelivery {
     /// The `AXValue` write was sent, or may have been: never follow it with
     /// keys, which would type the text twice.
     Ax(TypeTextOutcome),
+    /// macOS denied accessibility for kitty, so the driver may not send it
+    /// input by another route either.
+    Denied,
     /// No text view, or AX refused the write before kitty could apply it.
     Keys,
 }
@@ -2061,6 +2069,9 @@ fn kitty_delivery(view: Option<&impl AxTextView>, text: &str) -> KittyDelivery {
     };
     let before = view.value();
     let err = view.set_value(text);
+    if err == crate::ax::bindings::kAXErrorAPIDisabled {
+        return KittyDelivery::Denied;
+    }
     if ax_value_write_refused(err) {
         return KittyDelivery::Keys;
     }
@@ -2085,14 +2096,12 @@ fn kitty_delivery(view: Option<&impl AxTextView>, text: &str) -> KittyDelivery {
 /// Whether AX refused an attribute write before the app could apply it.
 fn ax_value_write_refused(err: crate::ax::bindings::AXError) -> bool {
     use crate::ax::bindings::{
-        kAXErrorAPIDisabled, kAXErrorAttributeUnsupported, kAXErrorIllegalArgument,
-        kAXErrorInvalidUIElement,
+        kAXErrorAttributeUnsupported, kAXErrorIllegalArgument, kAXErrorInvalidUIElement,
     };
     [
         kAXErrorAttributeUnsupported,
         kAXErrorIllegalArgument,
         kAXErrorInvalidUIElement,
-        kAXErrorAPIDisabled,
     ]
     .contains(&err)
 }
@@ -2427,7 +2436,6 @@ mod tests {
             kAXErrorAttributeUnsupported,
             kAXErrorIllegalArgument,
             kAXErrorInvalidUIElement,
-            kAXErrorAPIDisabled,
         ] {
             let view = fake(err);
             assert!(matches!(
@@ -2435,6 +2443,10 @@ mod tests {
                 KittyDelivery::Keys
             ));
         }
+        assert!(matches!(
+            kitty_delivery(Some(&fake(kAXErrorAPIDisabled)), "git status"),
+            KittyDelivery::Denied
+        ));
         assert!(matches!(
             kitty_delivery(None::<&FakeView>, "git status"),
             KittyDelivery::Keys

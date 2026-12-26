@@ -723,6 +723,24 @@ async fn fallback_chromium_left_front(gate: Gate, direction: &str, distance: f64
     background_reveal_scroll(gate, None, direction, distance).await
 }
 
+/// Why a background reveal scrolled nothing: the denial, when accessibility
+/// was `denied` after the gate, else that this window cannot be scrolled.
+fn reveal_unavailable(
+    gate: Gate,
+    denied: Option<cua_driver_core::background_input::BackgroundRefusal>,
+) -> ToolResult {
+    if let Some(refusal) = denied {
+        return super::background_refusal_result(gate.pid, gate.window, &refusal);
+    }
+    cua_driver_core::delivery::background_unavailable_result_with_suggestion(
+        ELECTRON_BACKGROUND_SCROLL_UNAVAILABLE,
+        "background_unavailable",
+        "Electron/Chromium windows drop background wheel events and keystrokes on macOS",
+        serde_json::json!({ "effect": "refused" }),
+        ELECTRON_BACKGROUND_SCROLL_SUGGESTION,
+    )
+}
+
 /// Background scroll for Electron/Chromium windows, which drop background
 /// wheel events: reveal the content just past the edge of the scroll
 /// container under `point` (the window's center when there is no target)
@@ -733,15 +751,6 @@ async fn background_reveal_scroll(
     direction: &str,
     distance: f64,
 ) -> ToolResult {
-    let unavailable = || {
-        cua_driver_core::delivery::background_unavailable_result_with_suggestion(
-            ELECTRON_BACKGROUND_SCROLL_UNAVAILABLE,
-            "background_unavailable",
-            "Electron/Chromium windows drop background wheel events and keystrokes on macOS",
-            serde_json::json!({ "effect": "refused" }),
-            ELECTRON_BACKGROUND_SCROLL_SUGGESTION,
-        )
-    };
     let (pid, window_id) = (gate.pid, gate.window);
     let window = window_id.and_then(window_bounds_by_id);
     let Some(point) = point.or_else(|| {
@@ -749,7 +758,7 @@ async fn background_reveal_scroll(
             .as_ref()
             .map(|b| (b.x + b.width / 2.0, b.y + b.height / 2.0))
     }) else {
-        return unavailable();
+        return reveal_unavailable(gate, None);
     };
     if let Err(refusal) = gate.admit(BackgroundAction::AxSemantic).await {
         return refusal;
@@ -765,10 +774,14 @@ async fn background_reveal_scroll(
             &direction_owned,
             distance,
         )
+        .ok_or_else(|| {
+            use crate::ax::exact_target::{accessibility_denied_refusal, denies_accessibility};
+            denies_accessibility(pid).then(|| accessibility_denied_refusal(pid, window_id))
+        })
     })
     .await;
     match outcome {
-        Ok(Some(outcome)) if !outcome.confirmed => ToolResult::text(format!(
+        Ok(Ok(outcome)) if !outcome.confirmed => ToolResult::text(format!(
             "Sent a {direction} scroll in the background through accessibility (the {}'s content \
              changed), but could not confirm movement in that direction; read the window again.",
             outcome.container_role
@@ -778,7 +791,7 @@ async fn background_reveal_scroll(
             "verified": false,
             "effect": "unverifiable",
         })),
-        Ok(Some(outcome)) => ToolResult::text(format!(
+        Ok(Ok(outcome)) => ToolResult::text(format!(
             "✅ Scrolled {direction}{} in the background through accessibility (revealed the \
              content just past the {}'s edge; this Electron/Chromium window drops background \
              wheel events).",
@@ -792,7 +805,8 @@ async fn background_reveal_scroll(
             "verified": false,
             "effect": "unverifiable",
         })),
-        _ => unavailable(),
+        Ok(Err(denied)) => reveal_unavailable(gate, denied),
+        Err(_) => reveal_unavailable(gate, None),
     }
 }
 
@@ -859,6 +873,28 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn a_reveal_denied_accessibility_never_advises_foreground() {
+        use cua_driver_core::background_input::{
+            accessibility_denied_refusal, AccessibilityDeniedScope,
+        };
+        let gate = Gate {
+            pid: 42,
+            window: Some(700),
+            element: None,
+        };
+        let refusal = accessibility_denied_refusal(42, Some(700), AccessibilityDeniedScope::PerApp);
+        let denied = reveal_unavailable(gate, Some(refusal))
+            .structured_content
+            .unwrap();
+        assert_eq!(denied["code"], "accessibility_denied");
+        assert_eq!(denied["window_id"], 700);
+        assert!(denied.get("escalation").is_none(), "{denied}");
+
+        let unavailable = reveal_unavailable(gate, None).structured_content.unwrap();
+        assert_eq!(unavailable["code"], "background_unavailable");
+    }
+
+    #[test]
     fn keyboard_fallback_matches_the_window_scoped_keyboard_route() {
         use cua_driver_core::background_input::{
             decide_background_input, BackgroundAction, BackgroundInputDecision,
@@ -878,6 +914,7 @@ mod tests {
             screen_locked: false,
             locked_on_screen_siblings: None,
             app_unresponsive: false,
+            accessibility_denied: None,
         };
         let decision = decide_background_input(target, &facts, keyboard_fallback_action());
         if crate::input::skylight::is_focus_without_raise_available() {
@@ -922,6 +959,7 @@ mod tests {
             screen_locked: false,
             locked_on_screen_siblings: None,
             app_unresponsive: false,
+            accessibility_denied: None,
         };
         assert!(decide_background_input(
             target,

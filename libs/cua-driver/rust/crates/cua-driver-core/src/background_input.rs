@@ -56,6 +56,65 @@ pub enum ElementAncestry {
     Unproven,
 }
 
+/// Process-level Accessibility trust scope observed when a target refused
+/// accessibility requests with `kAXErrorAPIDisabled`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessibilityDeniedScope {
+    /// Process has per-application ("Choose Apps") trust, so the target app
+    /// is either not selected or set to "Ask First" (not yet approved).
+    PerApp,
+    /// Process has no Accessibility trust at all.
+    None,
+    /// Process appears trusted for all applications, yet AX still returned
+    /// `kAXErrorAPIDisabled` (for example after a mid-session revocation or
+    /// TCC mismatch).
+    AllApps,
+}
+
+/// Human-readable explanation for an `kAXErrorAPIDisabled` refusal given the
+/// process's Accessibility trust scope. Shared between `get_window_state`
+/// degradation notes and background-input refusals so both report the same
+/// cause and recovery guidance.
+pub fn accessibility_denied_explanation(scope: AccessibilityDeniedScope) -> &'static str {
+    match scope {
+        AccessibilityDeniedScope::PerApp => {
+            "Accessibility is granted for selected applications only (per-app), so this app \
+             is either not selected or set to Ask First (not yet approved) under System \
+             Settings -> Privacy & Security -> System & App Protection Override"
+        }
+        AccessibilityDeniedScope::None => {
+            "Accessibility is not granted for this process; grant Accessibility under System \
+             Settings -> Privacy & Security -> Accessibility (or System & App Protection \
+             Override)"
+        }
+        AccessibilityDeniedScope::AllApps => {
+            "Accessibility appears granted for all applications, yet macOS still refused \
+             this app with kAXErrorAPIDisabled (for example after a mid-session permission \
+             change or TCC mismatch); re-check check_permissions"
+        }
+    }
+}
+
+/// The refusal for an app that denied accessibility, whether the gate saw it
+/// or a request after the gate did. It advises no input route: fronting the
+/// window does not grant access.
+pub fn accessibility_denied_refusal(
+    pid: i32,
+    window_id: Option<u32>,
+    scope: AccessibilityDeniedScope,
+) -> BackgroundRefusal {
+    let window = window_id.map_or(String::new(), |id| format!(" window {id}"));
+    BackgroundRefusal {
+        code: refusal_codes::ACCESSIBILITY_DENIED,
+        reason: format!(
+            "pid {pid}{window} refused accessibility (kAXErrorAPIDisabled): {}; background \
+             input is refused and foreground escalation will not grant access",
+            accessibility_denied_explanation(scope)
+        ),
+        advice: None,
+    }
+}
+
 /// Fresh facts about one exact target, gathered by the platform shell.
 ///
 /// Unknown facts must stay unknown: gatherers must not guess a value merely to
@@ -101,6 +160,12 @@ pub struct BackgroundTargetFacts {
     /// the window (off-Space) or the element (outside the target window).
     /// `false` when the application answered or the platform cannot tell.
     pub app_unresponsive: bool,
+    /// Accessibility explicitly refused requests for this target with
+    /// `kAXErrorAPIDisabled` (for example an unselected or unapproved
+    /// Ask-First app under macOS 27.3+ per-app Accessibility trust, or missing
+    /// process-wide Accessibility trust). Outranks element and off-Space checks
+    /// and never advises foreground escalation.
+    pub accessibility_denied: Option<AccessibilityDeniedScope>,
 }
 
 /// The background action classes v1 distinguishes. Route order and trust are
@@ -149,6 +214,7 @@ pub mod refusal_codes {
     pub const ELEMENT_OUTSIDE_TARGET_WINDOW: &str = "element_outside_target_window";
     pub const SCREEN_LOCKED: &str = "screen_locked";
     pub const APP_UNRESPONSIVE: &str = "app_unresponsive";
+    pub const ACCESSIBILITY_DENIED: &str = "accessibility_denied";
 }
 
 /// Shown with every `screen_locked` refusal: what happened and how to keep it
@@ -284,6 +350,17 @@ pub fn decide_background_input(
         );
     }
 
+    // Accessibility refusal (kAXErrorAPIDisabled) is a TCC permission boundary,
+    // not an off-Space or unresolved window. Advising foreground input would
+    // fail or silently drop events, so name the cause and advise no input route.
+    if let Some(scope) = facts.accessibility_denied {
+        return BackgroundInputDecision::Refuse(accessibility_denied_refusal(
+            target.pid,
+            Some(target.window_id),
+            scope,
+        ));
+    }
+
     match facts.element {
         ElementAncestry::NotAddressed | ElementAncestry::ProvenDescendant => {}
         ElementAncestry::ProvenSemanticOnly if action == BackgroundAction::AxSemantic => {}
@@ -403,7 +480,8 @@ pub fn decide_background_input(
 /// under a lock (`locked_input`). While the session is locked, pid-routed keys
 /// to a window WindowServer attributes to the pid execute when that window is
 /// on screen, no other on-screen window of the pid could hold the keys, and no
-/// element is addressed. The lock hides the window from accessibility and no
+/// element is addressed, and macOS did not deny accessibility for the app.
+/// The lock hides the window from accessibility and no
 /// window can be made key, so the keys reach the app's key window as it was
 /// before the lock. Every other action, and any unlocked state, decides as
 /// [`decide_background_input`].
@@ -417,6 +495,13 @@ pub fn decide_background_input_under_lock(
         && facts.window_server == WindowServerOwnership::SamePid)
     {
         return decide_background_input(target, facts, action);
+    }
+    if let Some(scope) = facts.accessibility_denied {
+        return BackgroundInputDecision::Refuse(accessibility_denied_refusal(
+            target.pid,
+            Some(target.window_id),
+            scope,
+        ));
     }
     if facts.element != ElementAncestry::NotAddressed {
         return refuse(
@@ -467,6 +552,9 @@ fn exact_window_status(facts: &BackgroundTargetFacts) -> &'static str {
         WindowServerOwnership::ForeignPid { .. } => "owner_mismatch",
         WindowServerOwnership::SamePid if facts.screen_locked => "screen_locked",
         WindowServerOwnership::SamePid if facts.app_unresponsive => "app_unresponsive",
+        WindowServerOwnership::SamePid if facts.accessibility_denied.is_some() => {
+            "accessibility_denied"
+        }
         WindowServerOwnership::SamePid if facts.ax_window_present => "matched",
         WindowServerOwnership::SamePid => "ax_unresolved",
     }
@@ -543,6 +631,7 @@ mod tests {
             screen_locked: false,
             locked_on_screen_siblings: None,
             app_unresponsive: false,
+            accessibility_denied: None,
         }
     }
 
@@ -837,6 +926,7 @@ mod tests {
             screen_locked: false,
             locked_on_screen_siblings: None,
             app_unresponsive: false,
+            accessibility_denied: None,
         };
         assert_eq!(
             code_of(decide_background_input(
@@ -1126,6 +1216,124 @@ mod tests {
     }
 
     #[test]
+    fn accessibility_denied_refuses_every_route_without_foreground_advice() {
+        let cases = [
+            (
+                AccessibilityDeniedScope::PerApp,
+                "not selected or set to Ask First",
+            ),
+            (
+                AccessibilityDeniedScope::None,
+                "Accessibility is not granted for this process",
+            ),
+            (
+                AccessibilityDeniedScope::AllApps,
+                "appears granted for all applications",
+            ),
+        ];
+        for (scope, expected_phrase) in cases {
+            let denied = BackgroundTargetFacts {
+                ax_window_present: false,
+                target_minimized: None,
+                app_hidden: None,
+                element: ElementAncestry::Unproven,
+                accessibility_denied: Some(scope),
+                ..matched_facts()
+            };
+            for action in [
+                BackgroundAction::AxSemantic,
+                BackgroundAction::WindowPointer,
+                BackgroundAction::InsertText,
+                BackgroundAction::GenericKey,
+                BackgroundAction::ExactWindowKeys,
+            ] {
+                let decision = decide_background_input(TARGET, &denied, action);
+                let BackgroundInputDecision::Refuse(refusal) = decision else {
+                    panic!("{scope:?} {action:?} must be refused, got {decision:?}");
+                };
+                assert_eq!(
+                    refusal.code,
+                    refusal_codes::ACCESSIBILITY_DENIED,
+                    "{scope:?} {action:?}"
+                );
+                assert_eq!(
+                    refusal.advice, None,
+                    "accessibility denial must never recommend foreground"
+                );
+                assert!(
+                    refusal.reason.contains("kAXErrorAPIDisabled")
+                        && refusal.reason.contains(expected_phrase),
+                    "unexpected reason for {scope:?}: {}",
+                    refusal.reason
+                );
+            }
+            let unaddressed = BackgroundTargetFacts {
+                element: ElementAncestry::NotAddressed,
+                ..denied.clone()
+            };
+            assert_eq!(
+                code_of(decide_background_input(
+                    TARGET,
+                    &unaddressed,
+                    BackgroundAction::WindowPointer
+                )),
+                refusal_codes::ACCESSIBILITY_DENIED
+            );
+            let report = background_input_capability_report(
+                TARGET,
+                &denied,
+                BackgroundAction::ExactWindowKeys,
+                Some(true),
+            );
+            assert_eq!(report["exact_window"]["status"], "accessibility_denied");
+            for route in report["routes"].as_array().unwrap() {
+                assert_eq!(route["status"], "refused", "{route}");
+                assert_eq!(route["reason"], "accessibility_denied", "{route}");
+            }
+        }
+
+        // Higher-precedence facts still win over accessibility_denied.
+        let denied = BackgroundTargetFacts {
+            ax_window_present: false,
+            accessibility_denied: Some(AccessibilityDeniedScope::PerApp),
+            ..matched_facts()
+        };
+        assert_eq!(
+            code_of(decide_background_input(
+                TARGET,
+                &BackgroundTargetFacts {
+                    window_server: WindowServerOwnership::NotFound,
+                    ..denied.clone()
+                },
+                BackgroundAction::WindowPointer
+            )),
+            refusal_codes::WINDOW_NOT_FOUND
+        );
+        assert_eq!(
+            code_of(decide_background_input(
+                TARGET,
+                &BackgroundTargetFacts {
+                    screen_locked: true,
+                    ..denied.clone()
+                },
+                BackgroundAction::WindowPointer
+            )),
+            refusal_codes::SCREEN_LOCKED
+        );
+        assert_eq!(
+            code_of(decide_background_input(
+                TARGET,
+                &BackgroundTargetFacts {
+                    app_unresponsive: true,
+                    ..denied
+                },
+                BackgroundAction::WindowPointer
+            )),
+            refusal_codes::APP_UNRESPONSIVE
+        );
+    }
+
+    #[test]
     fn locked_input_lets_only_pid_keys_to_a_sole_on_screen_window_through_a_lock() {
         let locked = BackgroundTargetFacts {
             screen_locked: true,
@@ -1142,6 +1350,15 @@ mod tests {
         ] {
             assert!(
                 decide_background_input_under_lock(TARGET, &locked, action).is_execute(),
+                "{action:?}"
+            );
+            let denied = BackgroundTargetFacts {
+                accessibility_denied: Some(AccessibilityDeniedScope::PerApp),
+                ..locked.clone()
+            };
+            assert_eq!(
+                code_of(decide_background_input_under_lock(TARGET, &denied, action)),
+                refusal_codes::ACCESSIBILITY_DENIED,
                 "{action:?}"
             );
             let sibling = BackgroundTargetFacts {

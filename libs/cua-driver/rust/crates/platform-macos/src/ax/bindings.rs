@@ -1571,37 +1571,39 @@ pub unsafe fn copy_ax_windows_including_or_error(
     )
 }
 
-/// Every `AXWindow` of `pid`'s application: `AXWindows` ∪ `AXChildren` ∪
-/// `AXFocusedWindow` ∪ `AXMainWindow` ∪ the focused element's `AXWindow`,
-/// deduplicated by CGWindowID. When `requested` is given and none of those
-/// sources holds it, the remote-token probe looks for it if it is off-Space
-/// (see [`should_probe_off_space_window`]).
-///
-/// Unlike [`copy_ax_windows_including_or_error`], which adds only the requested
-/// window, this keeps every unlisted sibling too, so a caller that counts or
-/// searches windows sees the same top-level set the snapshot walks: an app
-/// may leave several on-screen windows out of `AXWindows` (LibreOffice
-/// reuses one document frame that way). A source other than `AXWindows`
-/// contributes only an element whose role is `AXWindow` and whose
-/// `_AXUIElementGetWindow` resolves. Those reads share one deadline, so an
-/// app that stops answering cannot hold the lookup past it. The flag is false
-/// when the set may be missing a window:
-/// `AXWindows` or `AXChildren` failed or timed out, or the deadline cut a
-/// read short. A caller counting siblings must treat that as unproven.
+/// Result of [`copy_ax_window_union_checked`], preserving whether `AXWindows`
+/// failed with `kAXErrorAPIDisabled` so callers can distinguish a TCC
+/// Accessibility refusal from an off-Space or unresolved window.
+pub(crate) struct AxWindowUnion {
+    pub(crate) windows: Vec<Ax>,
+    pub(crate) complete: bool,
+    pub(crate) api_disabled: bool,
+}
+
+/// Like [`copy_ax_window_union`], also surfacing `api_disabled` when
+/// `AXWindows` returns `kAXErrorAPIDisabled`.
 ///
 /// # Safety
 ///
 /// `app` must be the valid application element of `pid`.
-pub unsafe fn copy_ax_window_union(
+pub(crate) unsafe fn copy_ax_window_union_checked(
     app: AXUIElementRef,
     pid: i32,
     requested: Option<u32>,
-) -> (Vec<Ax>, bool) {
+) -> AxWindowUnion {
     let mut complete = true;
     let listed = match copy_ax_windows_or_error(app) {
         Ok(windows) => windows,
-        // Accessibility is off for this process: every other read fails too.
-        Err(error) if error == kAXErrorAPIDisabled => return (Vec::new(), false),
+        // Accessibility refused this app (either disabled process-wide or not
+        // allowed for this target under macOS 27.3+ per-app trust): every
+        // other AX read on this pid fails too.
+        Err(error) if error == kAXErrorAPIDisabled => {
+            return AxWindowUnion {
+                windows: Vec::new(),
+                complete: false,
+                api_disabled: true,
+            };
+        }
         Err(_) => {
             complete = false;
             Vec::new()
@@ -1645,7 +1647,41 @@ pub unsafe fn copy_ax_window_union(
         },
     );
     let complete = complete && reader.is_some_and(|reader| !reader.cut_short.get());
-    (windows, complete)
+    AxWindowUnion {
+        windows,
+        complete,
+        api_disabled: false,
+    }
+}
+
+/// Every `AXWindow` of `pid`'s application: `AXWindows` ∪ `AXChildren` ∪
+/// `AXFocusedWindow` ∪ `AXMainWindow` ∪ the focused element's `AXWindow`,
+/// deduplicated by CGWindowID. When `requested` is given and none of those
+/// sources holds it, the remote-token probe looks for it if it is off-Space
+/// (see [`should_probe_off_space_window`]).
+///
+/// Unlike [`copy_ax_windows_including_or_error`], which adds only the requested
+/// window, this keeps every unlisted sibling too, so a caller that counts or
+/// searches windows sees the same top-level set the snapshot walks: an app
+/// may leave several on-screen windows out of `AXWindows` (LibreOffice
+/// reuses one document frame that way). A source other than `AXWindows`
+/// contributes only an element whose role is `AXWindow` and whose
+/// `_AXUIElementGetWindow` resolves. Those reads share one deadline, so an
+/// app that stops answering cannot hold the lookup past it. The flag is false
+/// when the set may be missing a window:
+/// `AXWindows` or `AXChildren` failed or timed out, or the deadline cut a
+/// read short. A caller counting siblings must treat that as unproven.
+///
+/// # Safety
+///
+/// `app` must be the valid application element of `pid`.
+pub unsafe fn copy_ax_window_union(
+    app: AXUIElementRef,
+    pid: i32,
+    requested: Option<u32>,
+) -> (Vec<Ax>, bool) {
+    let union = copy_ax_window_union_checked(app, pid, requested);
+    (union.windows, union.complete)
 }
 
 /// Reads of one application's window references that share a deadline, through

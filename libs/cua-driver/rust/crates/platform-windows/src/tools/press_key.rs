@@ -313,7 +313,7 @@ impl super::backend::Native {
                 {
                     return refusal;
                 }
-                let sent = spawn_blocking(move || -> anyhow::Result<(i32, i32)> {
+                let sent = spawn_blocking(move || -> anyhow::Result<Option<(i32, i32)>> {
                     let point =
                         crate::uia::windows_enum::focused_select_bounded(pid, hwnd, &target)
                             .map_err(|()| anyhow::anyhow!("the combo box did not respond"))?
@@ -336,13 +336,24 @@ impl super::backend::Native {
                     {
                         anyhow::bail!("the target window changed or takes no input");
                     }
+                    // Checked after the target itself: uncovering the window
+                    // only helps a select that would take the key.
+                    if crate::input::delivery::chromium_window_is_occluded(hwnd) {
+                        return Ok(None);
+                    }
                     cua_driver_core::desktop_state::Dispatch::current().admit()?;
                     crate::input::keyboard::post_key_to_hwnd(hwnd, &key, &[])?;
-                    Ok(point)
+                    Ok(Some(point))
                 })
                 .await;
                 match sent {
-                    Ok(Ok((x, y))) => {
+                    Ok(Ok(None)) => {
+                        return crate::input::delivery::background_occluded_chromium_error(
+                            hwnd,
+                            "press_key",
+                        )
+                    }
+                    Ok(Ok(Some((x, y)))) => {
                         position_keyboard_cursor(
                             &self.state,
                             &call,

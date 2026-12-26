@@ -88,11 +88,11 @@ pub(super) const ATTESTED_POINTER_TIMEOUT: std::time::Duration = std::time::Dura
 
 /// The connection may still be usable after a timeout.
 #[derive(Debug)]
-pub(super) struct RoundTripTimedOut;
+pub(super) struct RoundTripTimedOut(&'static str);
 
 impl std::fmt::Display for RoundTripTimedOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("niri did not answer a Wayland round trip in time")
+        write!(f, "{} did not answer a Wayland round trip in time", self.0)
     }
 }
 
@@ -197,13 +197,26 @@ pub(super) fn bounded_roundtrip<D>(
 where
     D: Dispatch<WlCallback, Answered> + 'static,
 {
+    bounded_roundtrip_named(connection, queue, state, deadline, "niri")
+}
+
+pub(super) fn bounded_roundtrip_named<D>(
+    connection: &Connection,
+    queue: &mut wayland_client::EventQueue<D>,
+    state: &mut D,
+    deadline: std::time::Instant,
+    who: &'static str,
+) -> anyhow::Result<()>
+where
+    D: Dispatch<WlCallback, Answered> + 'static,
+{
     let deadline = deadline.min(std::time::Instant::now() + ATTESTED_ROUNDTRIP_TIMEOUT);
     let answered = Answered::default();
     connection.display().sync(&queue.handle(), answered.clone());
     if !poll_until(queue, state, deadline, |_| {
         answered.0.load(std::sync::atomic::Ordering::Acquire)
     })? {
-        return Err(RoundTripTimedOut.into());
+        return Err(RoundTripTimedOut(who).into());
     }
     Ok(())
 }

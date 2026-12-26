@@ -11,10 +11,7 @@ use cua_driver_contract::{SetAgentCursorInput, ToolInput};
 use serde_json::Value;
 
 pub enum CursorCommand {
-    Set {
-        input: Box<SetAgentCursorInput>,
-        motion: Value,
-    },
+    Set(Box<SetAgentCursorInput>),
     Get(String),
 }
 
@@ -27,11 +24,7 @@ impl CursorCommand {
         }
         let input: SetAgentCursorInput = parse_typed_projection("set_agent_cursor", &args)?;
         input.validate().map_err(ToolResult::error)?;
-        let motion = args.get_mut("motion").map(Value::take).unwrap_or_default();
-        Ok(Self::Set {
-            input: Box::new(input),
-            motion,
-        })
+        Ok(Self::Set(Box::new(input)))
     }
 
     pub fn get(args: &Value) -> Result<Self, ToolResult> {

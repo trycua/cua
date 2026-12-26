@@ -163,7 +163,6 @@ $ReleaseDownloadBase = if ($env:CUA_DRIVER_RS_DOWNLOAD_BASE_URL) {
 $TagPrefix  = "cua-driver-rs-v"
 $NightlyTagPrefix = "nightly-cua-driver-rs-v"
 $BinaryName = "cua-driver.exe"
-$ThemeBinaryName = "cua-cursor-theme.exe"
 
 # Baked-version constant — advanced by the Cua Driver CD workflow only after
 # the matching GitHub release and all staged assets are public. The sentinel
@@ -187,7 +186,6 @@ $Script:CuaDriverRsBakedVersion = "0.86.0" # published-installer-version
 # ~~~ WITHDRAWN_VERSIONS: mirrors the release-state list — do not edit alone ~~~
 $Script:CuaDriverRsWithdrawnVersions = @('0.28.3') # withdrawn-installer-versions
 # ~~~ END_WITHDRAWN_VERSIONS ~~~
-$CursorThemeRequiredFrom = [version]"0.12.7"
 
 # Release integrity. Stable releases from $ChecksumsRequiredFrom on publish a
 # checksum file: SHA256SUMS, or (0.31.0, from the older release workflow)
@@ -1797,15 +1795,6 @@ if (-not $skipDownload) {
         else {
             New-Item -ItemType Directory -Force -Path $versionedDir | Out-Null
             Copy-Item -LiteralPath (Join-Path $stageDir $BinaryName) -Destination (Join-Path $versionedDir $BinaryName) -Force
-            $themeStage = Join-Path $stageDir $ThemeBinaryName
-            if (-not (Test-Path -LiteralPath $themeStage)) {
-                if ([version]$version -ge $CursorThemeRequiredFrom) {
-                    throw "release archive is missing required $ThemeBinaryName"
-                }
-                Write-WarningStep "release $version predates $ThemeBinaryName; installing without custom cursor themes"
-            } else {
-                Copy-Item -LiteralPath $themeStage -Destination (Join-Path $versionedDir $ThemeBinaryName) -Force
-            }
             Write-Step "installed $versionedDir\$BinaryName (version $version, target $target)"
             # Optional sibling: the reserved uiAccess worker
             # (cua-driver-uia.exe). It started shipping with

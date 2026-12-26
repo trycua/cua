@@ -13,7 +13,7 @@
 //!   cua-driver <tool> [json-args]           → shorthand for call (snake_case names)
 //!   cua-driver perception parse ...         → parse a local PNG without action authority
 //!
-//! Cursor-overlay flags (--cursor-theme, --no-overlay, etc.) are consumed by
+//! Cursor-overlay flags (--no-overlay, --idle-hide-ms, etc.) are consumed by
 //! `CursorConfig::from_args()` and are ignored here.
 
 use cua_driver_core::image_defaults::{ImageDefaults, ImageFormat};
@@ -223,12 +223,6 @@ pub enum Command {
     Perception {
         args: Vec<String>,
     },
-    /// Trusted local cursor-theme authoring and installation workflow. The
-    /// actual parser/compiler is a separate short-lived executable so Lottie,
-    /// ZIP, and JSON are not linked into the privileged daemon.
-    CursorTheme {
-        args: Vec<String>,
-    },
 }
 
 pub enum GrantSubcommand {
@@ -255,10 +249,7 @@ pub enum TelemetryCommand {
 /// Flags whose next token is a value (not a subcommand).
 /// We skip both the flag and its value when scanning for the subcommand.
 const VALUE_FLAGS: &[&str] = &[
-    "--cursor-theme",
     "--cursor-reduced-motion",
-    "--glide-ms",
-    "--dwell-ms",
     "--idle-hide-ms",
     "--screenshot-out-file",
     "--client",
@@ -283,10 +274,6 @@ const VALUE_FLAGS: &[&str] = &[
     "--image-format",
     "--image-quality",
     "--capture",
-    // `cursor motion` options.
-    "--style",
-    "--timing",
-    "--effects",
     // `permissions vnc` options.
     "--server",
     "--label",
@@ -408,7 +395,6 @@ fn finite_command_name(verb: &str) -> Option<&'static str> {
         "kwin-capture" => "kwin_capture",
         "skills" => "skills",
         "perception" => "perception",
-        "cursor-theme" => "cursor_theme",
         "config" => "config",
         _ => "call",
     })
@@ -775,32 +761,15 @@ pub fn parse_command() -> Command {
         println!("  glide, so it can be easy to miss — do a pixel click or hover first");
         println!("  for a visibly gliding demo. These flags tune the overlay on `serve`/`mcp`:");
         println!("  --no-overlay            Disable the cursor overlay entirely for this daemon.");
-        println!("  --cursor-theme <id>     Select an installed theme (default: cua.default).");
         println!("  --cursor-reduced-motion <auto|on|off>");
-        println!("                          Follow the OS setting, force stills, or allow motion.");
+        println!(
+            "                          On moves the cursor without gliding; auto and off glide."
+        );
+        println!(
+            "  --idle-hide-ms <ms>     Fade an idle cursor after this long; 0 never fades it."
+        );
         println!("  Set these on `cua-driver serve`; MCP and one-shot CLI processes are clients");
         println!("  and do not own the daemon's overlay configuration or UI runloop.");
-        println!();
-        println!("cursor-theme options (trusted local workflow):");
-        println!("  cua-driver cursor-theme validate <source.lottie>");
-        println!("  cua-driver cursor-theme build <source.lottie> --output <theme.cua-theme>");
-        println!("  cua-driver cursor-theme inspect <theme.cua-theme> [--json]");
-        println!("  cua-driver cursor-theme preview <theme.cua-theme> --output <directory>");
-        println!("  cua-driver cursor-theme install <theme.cua-theme>");
-        println!("  cua-driver cursor-theme list [--json]");
-        println!("  cua-driver cursor-theme uninstall <theme-id>");
-        println!("                                  Theme installation is local-only and is never an agent tool.");
-        println!();
-        println!("cursor options (forwards to set_agent_cursor on the daemon):");
-        println!(
-            "  cua-driver cursor motion --session <label> [--style <name>] [--timing <timing>]"
-        );
-        println!("                           [--effects trail=on,glow=off,...] [--glide-ms <ms>]");
-        println!("    --style     signature_arc (default), spring_settle, magnetic, comet_swoop,");
-        println!("                adaptive, or classic (the previous Dubins glide).");
-        println!("    --timing    native (the style's own), fitts (distance and target size), or");
-        println!("                fixed (--glide-ms, 1430 ms when 0).");
-        println!("    --effects   trail, glow, magnet, ripple, squish set to on, off, or default.");
         println!();
         println!("manifest options:");
         println!("  cua-driver manifest             Emit a stable JSON description of this CLI's surface");
@@ -1243,35 +1212,6 @@ pub fn parse_command() -> Command {
                 args: args[index + 1..].to_vec(),
             }
         }
-        Some("cursor-theme") => {
-            let index = args
-                .iter()
-                .position(|value| value == "cursor-theme")
-                .expect("cursor-theme positional is present");
-            Command::CursorTheme {
-                args: args[index + 1..].to_vec(),
-            }
-        }
-        Some("cursor") => match pos.next() {
-            Some("motion") => match cursor_motion_args(&args) {
-                Ok(json_args) => Command::Call {
-                    tool: "set_agent_cursor".to_owned(),
-                    json_args: Some(json_args),
-                    screenshot_out_file,
-                    text: text_output,
-                    socket: socket.clone(),
-                },
-                Err(message) => {
-                    eprintln!("error: {message}");
-                    eprintln!("{CURSOR_MOTION_USAGE}");
-                    exit(64);
-                }
-            },
-            _ => {
-                eprintln!("{CURSOR_MOTION_USAGE}");
-                exit(64);
-            }
-        },
         Some(first) => {
             // Implicit call: unrecognised first positional → treat as tool name.
             // Same parse-error handling as the explicit `call` branch above. See #1637.
@@ -1309,76 +1249,8 @@ pub fn parse_command() -> Command {
     }
 }
 
-const CURSOR_MOTION_USAGE: &str = "Usage: cua-driver cursor motion --session <label> [--style <name>] [--timing native|fitts|fixed|relaxed|steady|calm|deliberate] [--effects trail=on,glow=off,...] [--glide-ms <ms>]";
-
-/// Build `set_agent_cursor` arguments from `cua-driver cursor motion`
-/// flags. Effects take `on`, `off` or `default` (the style's own choice).
-fn cursor_motion_args(args: &[String]) -> Result<serde_json::Value, String> {
-    let mut out = serde_json::Map::new();
-    let session = flag_value(args, "--session")
-        .filter(|value| !value.is_empty())
-        .ok_or("cursor motion needs --session <label>")?;
-    if let Some(style) = flag_value(args, "--style") {
-        let parsed: cua_driver_contract::CursorMotionStyle =
-            serde_json::from_value(style.clone().into()).map_err(|_| {
-                format!(
-                    "unknown style `{style}`; expected one of {}",
-                    cua_driver_contract::CursorMotionStyle::ALL
-                        .map(cua_driver_contract::CursorMotionStyle::as_str)
-                        .join(", ")
-                )
-            })?;
-        out.insert("style".into(), parsed.as_str().into());
-    }
-    if let Some(timing) = flag_value(args, "--timing") {
-        let parsed: cua_driver_contract::CursorMotionTiming =
-            serde_json::from_value(timing.clone().into()).map_err(|_| {
-                format!(
-                    "unknown timing `{timing}`; expected one of {}",
-                    cua_driver_contract::CursorMotionTiming::ALL
-                        .map(cua_driver_contract::CursorMotionTiming::as_str)
-                        .join(", ")
-                )
-            })?;
-        out.insert("timing".into(), parsed.as_str().into());
-    }
-    if let Some(effects) = flag_value(args, "--effects") {
-        let mut map = serde_json::Map::new();
-        for entry in effects.split(',').filter(|entry| !entry.trim().is_empty()) {
-            let (name, value) = entry
-                .split_once('=')
-                .ok_or_else(|| format!("effect `{entry}` must look like name=on|off|default"))?;
-            let name = name.trim();
-            if !matches!(name, "trail" | "glow" | "magnet" | "ripple" | "squish") {
-                return Err(format!(
-                    "unknown effect `{name}`; expected trail, glow, magnet, ripple or squish"
-                ));
-            }
-            let value = match value.trim() {
-                "on" | "true" => serde_json::Value::Bool(true),
-                "off" | "false" => serde_json::Value::Bool(false),
-                "default" => serde_json::Value::Null,
-                other => {
-                    return Err(format!(
-                        "effect `{name}` takes on, off or default, got `{other}`"
-                    ))
-                }
-            };
-            map.insert(name.to_owned(), value);
-        }
-        out.insert("effects".into(), map.into());
-    }
-    if let Some(ms) = flag_value(args, "--glide-ms") {
-        let ms: f64 = ms
-            .parse()
-            .map_err(|_| format!("--glide-ms takes a number of milliseconds, got `{ms}`"))?;
-        out.insert("glide_duration_ms".into(), ms.into());
-    }
-    Ok(serde_json::json!({"session":session,"motion":out}))
-}
-
 /// Commands that parse their own arguments and reject unknown options there.
-const SELF_PARSING_COMMANDS: &[&str] = &["perception", "cursor-theme"];
+const SELF_PARSING_COMMANDS: &[&str] = &["perception"];
 
 /// Options a command accepts that its `cli_docs_json` entry does not list.
 /// `(command, option, takes_value)`.
@@ -1389,8 +1261,6 @@ const UNLISTED_OPTIONS: &[(&str, &str, bool)] = &[
     ("mcp", "--live", false),
     // Direct MCP owns a runtime and reads these through `CursorConfig`.
     ("mcp", "--no-overlay", false),
-    ("mcp", "--glide-ms", true),
-    ("mcp", "--dwell-ms", true),
     ("mcp", "--idle-hide-ms", true),
 ];
 
@@ -2483,26 +2353,6 @@ pub fn build_manifest() -> serde_json::Value {
                   { "name": "subcommand", "type": "positional-string", "description": "enable | disable | status | reset-id | inspect" },
                   { "name": "event", "type": "positional-string", "description": "Fixed event name for inspect." },
                   { "name": "--json", "type": "flag", "description": "Emit machine-readable status or inspection output." }
-              ] },
-            { "name": "cursor-theme",
-              "description": "Validate, compile, inspect, preview, install, list or remove a local cursor theme (trusted local authoring).",
-              "args": [
-                  { "name": "subcommand", "type": "positional-string", "description": "validate | build | inspect | preview | install | list | uninstall" },
-                  { "name": "path", "type": "positional-string", "description": "Source .lottie archive, compiled .cua-theme artifact, or theme id (uninstall)." },
-                  { "name": "--output", "type": "string", "description": "Output path (build, preview)." },
-                  { "name": "--development", "type": "flag", "description": "Allow the reserved com.example development namespace (validate, build)." },
-                  { "name": "--json", "type": "flag", "description": "Emit machine-readable JSON (inspect, list)." }
-              ] },
-            { "name": "cursor",
-              "description": "Set a session cursor's motion style, timing and effects through set_agent_cursor.",
-              "args": [
-                  { "name": "subcommand", "type": "positional-string", "description": "motion" },
-                  { "name": "--session", "type": "string", "description": "Public label of the session that owns the cursor (required)." },
-                  { "name": "--style", "type": "string", "description": "signature_arc | spring_settle | magnetic | comet_swoop | adaptive | classic" },
-                  { "name": "--timing", "type": "string", "description": "native | fitts | fixed" },
-                  { "name": "--effects", "type": "string", "description": "Comma-separated name=on|off|default for trail, glow, magnet, ripple, squish." },
-                  { "name": "--glide-ms", "type": "string", "description": "Move duration in milliseconds for fixed timing." },
-                  { "name": "--socket", "type": "string", "description": "Override the daemon socket path." }
               ] },
             { "name": "autostart",
               "description": "Platform-native auto-start so `cua-driver serve` comes up on every logon.",
@@ -4745,8 +4595,6 @@ const HELP_SUBCOMMANDS: &[&str] = &[
     "kwin-capture",
     "perception",
     "channel",
-    "cursor-theme",
-    "cursor",
     "sessions",
     "connect",
     "mcp-config",
@@ -4934,8 +4782,7 @@ fn cli_docs_literal() -> serde_json::Value {
                 "options": [
                     {"name":"socket","short_name":null,"help":"Select an explicit daemon socket or named-pipe endpoint.","type":"String","default_value":null,"is_optional":true},
                     {"name":"host-bundle-id","short_name":null,"help":"Advisory host bundle id label echoed in check_permissions output (embedded mode).","type":"String","default_value":null,"is_optional":true},
-                    {"name":"cursor-theme","short_name":null,"help":"Select an installed cursor theme id.","type":"String","default_value":"cua.default","is_optional":true},
-                    {"name":"cursor-reduced-motion","short_name":null,"help":"Follow the OS setting, force still frames, or allow animation: auto, on, or off.","type":"String","default_value":"auto","is_optional":true},
+                    {"name":"cursor-reduced-motion","short_name":null,"help":"on moves the agent cursor without gliding; auto and off glide.","type":"String","default_value":"auto","is_optional":true},
                     {"name":"grant","short_name":null,"help":"Pre-authorize a residual standard-mode boundary for a newly launched runtime. Repeatable; supported value: existing-profile.","type":"String","default_value":null,"is_optional":true,"is_repeatable":true},
                     {"name":"image-format","short_name":null,"help":"Default screenshot format for computer and browser (png or jpeg). Overrides image.format for this connection.","type":"String","default_value":null,"is_optional":true},
                     {"name":"image-quality","short_name":null,"help":"Default JPEG quality (1 to 95). Overrides image.quality for this connection.","type":"Number","default_value":null,"is_optional":true},
@@ -4996,10 +4843,7 @@ fn cli_docs_literal() -> serde_json::Value {
                     {"name":"grant","short_name":null,"help":"Pre-authorize a residual standard-mode boundary. Repeatable; supported value: existing-profile.","type":"String","default_value":null,"is_optional":true,"is_repeatable":true},
                     {"name":"capability-manifest","short_name":null,"help":"Optional narrow-only tool/resource ceiling; required in bounded mode.","type":"Path","default_value":null,"is_optional":true},
                     {"name":"host-bundle-id","short_name":null,"help":"Advisory host bundle id label echoed in check_permissions output (embedded mode).","type":"String","default_value":null,"is_optional":true},
-                    {"name":"cursor-theme","short_name":null,"help":"Installed cursor theme id for the agent cursor overlay.","type":"String","default_value":"cua.default","is_optional":true},
-                    {"name":"cursor-reduced-motion","short_name":null,"help":"Agent cursor motion: auto follows the OS setting, on forces still frames, off allows animation.","type":"String","default_value":"auto","is_optional":true},
-                    {"name":"glide-ms","short_name":null,"help":"Override the agent cursor glide duration, in milliseconds.","type":"Number","default_value":null,"is_optional":true},
-                    {"name":"dwell-ms","short_name":null,"help":"Override how long the agent cursor dwells after a click, in milliseconds.","type":"Number","default_value":null,"is_optional":true},
+                    {"name":"cursor-reduced-motion","short_name":null,"help":"on moves the agent cursor without gliding; auto and off glide.","type":"String","default_value":"auto","is_optional":true},
                     {"name":"idle-hide-ms","short_name":null,"help":"Override how long an idle agent cursor stays visible, in milliseconds.","type":"Number","default_value":null,"is_optional":true}
                 ],
                 "flags": [
@@ -5219,7 +5063,7 @@ fn cli_docs_literal() -> serde_json::Value {
                 "subcommands": [
                     {"name":"show","abstract":"Print the full config.","discussion":"","arguments":[],"options":[],"flags":[],"subcommands":[]},
                     {"name":"get","abstract":"Print one config key.","discussion":"","arguments":[{"name":"key","help":"Config key to read.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
-                    {"name":"set","abstract":"Set one config key.","discussion":"New packed MCP sessions use image.format (png or jpeg) and image.quality (1 to 95) for screenshots. Use default to restore png or JPEG quality 85. Session flags override saved settings and explicit tool arguments take precedence. Cursor motion defaults are saved keys that apply to sessions started afterwards: cursor.motion.style (signature_arc, spring_settle, magnetic, comet_swoop, adaptive, classic), cursor.motion.timing (native, fitts, fixed) and cursor.motion.effects.<trail|glow|magnet|ripple|squish> (on, off, default). Use default for a key to clear it, or cursor.motion default to clear all. A start_session cursor_motion or a set_agent_cursor call overrides the saved default. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on, off or default and on by default; cursor.rotate is heading (default), lean, off or default. All apply to every cursor at once. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe. Use 0 or default to restore 1000 ms (2000 on the first Linux read, 4000 for Chromium/Electron). A value passed on the call always wins.","arguments":[{"name":"key","help":"Config key to write.","type":"String","is_optional":false},{"name":"value","help":"Value to store.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
+                    {"name":"set","abstract":"Set one config key.","discussion":"New packed MCP sessions use image.format (png or jpeg) and image.quality (1 to 95) for screenshots. Use default to restore png or JPEG quality 85. Session flags override saved settings and explicit tool arguments take precedence. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe. Use 0 or default to restore 1000 ms (2000 on the first Linux read, 4000 for Chromium/Electron). A value passed on the call always wins.","arguments":[{"name":"key","help":"Config key to write.","type":"String","is_optional":false},{"name":"value","help":"Value to store.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
                     {"name":"reset","abstract":"Reset config to defaults.","discussion":"","arguments":[],"options":[],"flags":[],"subcommands":[]}
                 ]
             },
@@ -5367,34 +5211,6 @@ fn cli_docs_literal() -> serde_json::Value {
                 "subcommands": no_subcommands
             },
             {
-                "name": "cursor-theme",
-                "abstract": "Validate, compile, inspect, preview, install, or remove a local cursor theme.",
-                "discussion": "This is a trusted local authoring workflow. Agent-facing tools may select an installed theme id, but cannot install source or compiled theme data.",
-                "arguments": no_args,
-                "options": no_options,
-                "flags": no_flags,
-                "subcommands": [
-                    {"name":"validate","abstract":"Validate a bounded dotLottie source archive.","discussion":"","arguments":[{"name":"source","help":"Path to the source .lottie archive.","type":"Path","is_optional":false}],"options":[],"flags":[{"name":"development","short_name":null,"help":"Allow the reserved com.example development namespace.","default_value":false}],"subcommands":[]},
-                    {"name":"build","abstract":"Compile a validated dotLottie archive into a bounded .cua-theme artifact.","discussion":"","arguments":[{"name":"source","help":"Path to the source .lottie archive.","type":"Path","is_optional":false}],"options":[{"name":"output","short_name":null,"help":"Output .cua-theme path.","type":"Path","default_value":null,"is_optional":false}],"flags":[{"name":"development","short_name":null,"help":"Allow the reserved com.example development namespace.","default_value":false}],"subcommands":[]},
-                    {"name":"inspect","abstract":"Inspect metadata in a compiled .cua-theme artifact.","discussion":"","arguments":[{"name":"theme","help":"Path to the compiled .cua-theme artifact.","type":"Path","is_optional":false}],"options":[],"flags":[{"name":"json","short_name":null,"help":"Emit machine-readable JSON.","default_value":false}],"subcommands":[]},
-                    {"name":"preview","abstract":"Render a compiled theme's representative still frames to a directory.","discussion":"","arguments":[{"name":"theme","help":"Path to the compiled .cua-theme artifact.","type":"Path","is_optional":false}],"options":[{"name":"output","short_name":null,"help":"Preview output directory.","type":"Path","default_value":null,"is_optional":false}],"flags":[],"subcommands":[]},
-                    {"name":"install","abstract":"Install a compiled theme into the current user's theme store.","discussion":"","arguments":[{"name":"theme","help":"Path to the compiled .cua-theme artifact.","type":"Path","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
-                    {"name":"list","abstract":"List the built-in and installed cursor themes.","discussion":"","arguments":[],"options":[],"flags":[{"name":"json","short_name":null,"help":"Emit machine-readable JSON.","default_value":false}],"subcommands":[]},
-                    {"name":"uninstall","abstract":"Remove a custom theme from the current user's theme store.","discussion":"The built-in cua.default theme cannot be removed.","arguments":[{"name":"theme-id","help":"Installed custom theme id.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]}
-                ]
-            },
-            {
-                "name": "cursor",
-                "abstract": "Configure a session's agent cursor from the command line.",
-                "discussion": "Forwards to the set_agent_cursor tool on the running daemon. Fields you leave out keep their current value.",
-                "arguments": no_args,
-                "options": no_options,
-                "flags": no_flags,
-                "subcommands": [
-                    {"name":"motion","abstract":"Set the cursor's motion style, timing and effects.","discussion":"Effects take on, off, or default (the style's own choice).","arguments":[],"options":[{"name":"session","short_name":null,"help":"Public label of the session that owns the cursor.","type":"String","default_value":null,"is_optional":false},{"name":"style","short_name":null,"help":"signature_arc, spring_settle, magnetic, comet_swoop, adaptive, or classic.","type":"String","default_value":null,"is_optional":true},{"name":"timing","short_name":null,"help":"native, fitts, or fixed.","type":"String","default_value":null,"is_optional":true},{"name":"effects","short_name":null,"help":"Comma-separated name=on|off|default for trail, glow, magnet, ripple, squish.","type":"String","default_value":null,"is_optional":true},{"name":"glide-ms","short_name":null,"help":"Move duration in milliseconds for fixed timing (1430 when 0).","type":"Number","default_value":null,"is_optional":true},{"name":"socket","short_name":null,"help":"Override the daemon socket path.","type":"Path","default_value":null,"is_optional":true}],"flags":[],"subcommands":[]}
-                ]
-            },
-            {
                 "name": "dump-docs",
                 "abstract": "Output machine-readable CLI and MCP documentation JSON.",
                 "discussion": "Used by the docs generator to keep reference pages in sync with the live binary.",
@@ -5482,10 +5298,7 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ("cua-driver config set image.format jpeg", "Default to JPEG screenshots in new packed MCP sessions"),
         ("cua-driver config set image.quality 75", "Set the default JPEG quality"),
         ("cua-driver config set max_image_dimension 1568", "Downscale screenshots to at most 1568 px"),
-        ("cua-driver config set cursor.motion.style magnetic", "Make magnetic the default cursor motion for new sessions"),
-        ("cua-driver config set cursor.motion.timing fitts", "Scale cursor move time with distance and target size"),
-        ("cua-driver config set cursor.motion.timing native", "Drop the 600 ms floor of the default steady timing"),
-        ("cua-driver config set cursor.motion.effects.trail true", "Turn the cursor trail on by default"),
+        ("cua-driver config set cursor.badges verbose", "Always show the session name under the agent cursor"),
         ("cua-driver config set get_window_state.max_elements 2000", "Walk up to 2000 nodes when a read omits max_elements"),
     ]),
     ("config reset", &[("cua-driver config reset", "Restore the defaults")]),
@@ -5543,20 +5356,6 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
     ("perception remove", &[("cua-driver perception remove", "Delete the installed bundle")]),
     ("perception parse", &[("cua-driver perception parse --image screen.png --capture capture.json --json", "Parse a PNG into visual regions")]),
     ("manifest", &[("cua-driver manifest --pretty", "Print the CLI surface as JSON")]),
-    ("cursor-theme", &[("cua-driver cursor-theme list", "List cursor themes")]),
-    ("cursor", &[("cua-driver cursor motion --session demo --style magnetic", "Use the magnetic cursor motion")]),
-    ("cursor motion", &[
-        ("cua-driver cursor motion --session demo --style comet_swoop", "Use the comet swoop cursor motion"),
-        ("cua-driver cursor motion --session demo --timing fixed --glide-ms 900", "Make every move take 900 ms"),
-        ("cua-driver cursor motion --session demo --effects trail=off,ripple=default", "Turn off the trail and reset the click ripple"),
-    ]),
-    ("cursor-theme validate", &[("cua-driver cursor-theme validate my-cursor.lottie", "Validate a source archive")]),
-    ("cursor-theme build", &[("cua-driver cursor-theme build my-cursor.lottie --output my-cursor.cua-theme", "Compile a theme")]),
-    ("cursor-theme inspect", &[("cua-driver cursor-theme inspect my-cursor.cua-theme --json", "Print a theme's metadata")]),
-    ("cursor-theme preview", &[("cua-driver cursor-theme preview my-cursor.cua-theme --output preview", "Render still frames")]),
-    ("cursor-theme install", &[("cua-driver cursor-theme install my-cursor.cua-theme", "Install a theme")]),
-    ("cursor-theme list", &[("cua-driver cursor-theme list --json", "List themes as JSON")]),
-    ("cursor-theme uninstall", &[("cua-driver cursor-theme uninstall com.example.my-cursor", "Remove an installed theme")]),
     ("dump-docs", &[("cua-driver dump-docs --type cli --pretty", "Print the CLI documentation JSON")]),
 ];
 
@@ -5721,7 +5520,7 @@ pub fn run_config_cmd(
                 Some(k) => k,
                 None => {
                     eprintln!("Usage: cua-driver config get <key>");
-                    eprintln!("Keys: max_image_dimension, image.format, image.quality, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms, cursor.motion.style, cursor.motion.timing, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
+                    eprintln!("Keys: max_image_dimension, image.format, image.quality, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms, cursor.badges");
                     exit(64);
                 }
             };
@@ -5744,7 +5543,7 @@ pub fn run_config_cmd(
                 );
             } else {
                 eprintln!("Unknown config key: {key}");
-                eprintln!("Available keys: max_image_dimension, image.format, image.quality, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms, agent_cursor.enabled, cursor.motion.style, cursor.motion.timing, cursor.motion.effects, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
+                eprintln!("Available keys: max_image_dimension, image.format, image.quality, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms, agent_cursor.enabled, cursor.badges");
                 exit(64);
             }
         }
@@ -5785,18 +5584,14 @@ pub fn run_config_cmd(
                 "max_image_dimension": 0
             });
             exit_on_tool_error(&call("set_config", defaults));
-            // Also clear the saved cursor motion defaults, badge mode,
-            // opt-in cursor extras, image and get_window_state walk defaults.
+            // Also clear the saved badge mode, image and get_window_state walk
+            // defaults.
             exit_on_tool_error(&call(
                 "set_config",
                 serde_json::json!({
                     "image.format": "default",
                     "image.quality": "default",
-                    "cursor.motion": "default",
                     "cursor.badges": "default",
-                    "cursor.float": "default",
-                    "cursor.halo": "default",
-                    "cursor.rotate": "default",
                     "get_window_state.max_elements": "default",
                     "get_window_state.max_depth": "default",
                     "get_window_state.timeout_ms": "default",
@@ -6183,71 +5978,6 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
-    }
-
-    #[test]
-    fn cursor_motion_builds_set_agent_cursor_args() {
-        let argv = args(&[
-            "cursor",
-            "motion",
-            "--session",
-            "demo",
-            "--style",
-            "dubins-glide",
-            "--timing",
-            "fixed",
-            "--effects",
-            "trail=on,ripple=default",
-            "--glide-ms",
-            "900",
-        ]);
-        assert_eq!(
-            cursor_motion_args(&argv).unwrap(),
-            serde_json::json!({
-                "session": "demo",
-                "motion": {
-                "style": "classic",
-                "timing": "fixed",
-                "effects": {"trail": true, "ripple": null},
-                "glide_duration_ms": 900.0
-                }
-            })
-        );
-        assert_eq!(finite_command(&argv), Some("call"));
-        let parsed: cua_driver_contract::SetAgentCursorInput =
-            serde_json::from_value(cursor_motion_args(&argv).unwrap()).unwrap();
-        assert_eq!(
-            parsed.motion.unwrap().style,
-            Some(cua_driver_contract::CursorMotionStyle::Classic)
-        );
-    }
-
-    #[test]
-    fn cursor_motion_rejects_bad_flags() {
-        for argv in [
-            &["cursor", "motion", "--style", "magnetic"][..],
-            &["cursor", "motion", "--session", "s", "--style", "zigzag"],
-            &["cursor", "motion", "--session", "s", "--timing", "slow"],
-            &[
-                "cursor",
-                "motion",
-                "--session",
-                "s",
-                "--effects",
-                "sparkle=on",
-            ],
-            &[
-                "cursor",
-                "motion",
-                "--session",
-                "s",
-                "--effects",
-                "trail=maybe",
-            ],
-            &["cursor", "motion", "--session", "s", "--glide-ms", "fast"],
-        ] {
-            assert!(cursor_motion_args(&args(argv)).is_err(), "{argv:?}");
-        }
     }
 
     #[test]
@@ -6733,7 +6463,7 @@ mod tests {
                 "--host-bundle-id",
                 "com.example",
             ],
-            &["mcp", "--direct", "--no-overlay", "--glide-ms", "200"],
+            &["mcp", "--direct", "--no-overlay", "--idle-hide-ms", "200"],
             &["--socket", "/s"],
             &["status", "--socket", "/s", "--pid-file", "/p"],
             &["--pid-file=/p", "status", "--socket=/s"],
@@ -6752,18 +6482,8 @@ mod tests {
                 "a.png",
             ],
             &["get_window_state", "{}", "--screenshot-out-file", "a.png"],
-            &[
-                "cursor",
-                "motion",
-                "--session",
-                "demo",
-                "--style",
-                "magnetic",
-                "--glide-ms",
-                "0",
-            ],
             &["config", "set", "max_image_dimension", "-1"],
-            &["mcp", "--direct", "--glide-ms", "-1"],
+            &["mcp", "--direct", "--idle-hide-ms", "-1"],
             &["status", "--socket=-odd"],
             &[
                 "skills",
@@ -6822,13 +6542,6 @@ mod tests {
                 "--capture",
                 "c.json",
                 "--json",
-            ],
-            &[
-                "cursor-theme",
-                "build",
-                "a.lottie",
-                "--output",
-                "t.cua-theme",
             ],
         ];
         for argv in accepted {

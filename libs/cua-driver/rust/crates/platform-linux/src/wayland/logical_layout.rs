@@ -10,24 +10,24 @@
 //! publish, so capture and input share one frame, whatever the layout's origin.
 
 use anyhow::Context as _;
-use wayland_client::{protocol::wl_output, Connection, Dispatch, QueueHandle};
+use wayland_client::{protocol::wl_output, Connection, Dispatch, Proxy as _, QueueHandle};
 use wayland_protocols::xdg::xdg_output::zv1::client::{
     zxdg_output_manager_v1::ZxdgOutputManagerV1,
     zxdg_output_v1::{self, ZxdgOutputV1},
 };
 
-use super::connection::{client_state, ignore_events, Client, Global, Globals};
+use super::connection::{client_state, Client, Global, Globals};
 use super::frame::{DesktopFrame, FrameOutput};
 use crate::routes::Backend;
 
 /// One output's logical rectangle plus its current mode, as announced.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct OutputRect {
+pub(super) struct OutputRect {
     name: String,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
+    pub(super) x: i32,
+    pub(super) y: i32,
+    pub(super) width: i32,
+    pub(super) height: i32,
     mode_width: i32,
     mode_height: i32,
     /// Turned by 90 or 270 degrees, flipped or not.
@@ -85,36 +85,85 @@ impl Announced {
     }
 }
 
-/// What the compositor reported: which globals it announced, and its outputs.
-#[derive(Debug, Default)]
-struct Report {
-    announced: Announced,
-    manager: Option<ZxdgOutputManagerV1>,
-    outputs: Vec<(wl_output::WlOutput, Option<ZxdgOutputV1>, OutputRect)>,
+/// An output a client bound, with its layout as announced so far.
+#[derive(Debug)]
+pub(super) struct Output {
+    /// The registry name, also the user data of both objects.
+    pub(super) id: u32,
+    pub(super) object: wl_output::WlOutput,
+    logical: Option<ZxdgOutputV1>,
+    pub(super) rect: OutputRect,
 }
 
-impl Globals for Report {
-    fn global(&mut self, global: Global<'_, Self>) {
-        self.announced.note(global.interface);
+/// Every output of one client, whose state delegates their events here.
+#[derive(Debug, Default)]
+pub(super) struct Outputs {
+    manager: Option<ZxdgOutputManagerV1>,
+    pub(super) all: Vec<Output>,
+}
+
+impl Outputs {
+    pub(super) fn global<S>(&mut self, global: &Global<'_, S>)
+    where
+        S: Dispatch<ZxdgOutputManagerV1, ()> + Dispatch<wl_output::WlOutput, u32> + 'static,
+    {
         global.bind_to(&mut self.manager, 3);
-        if let Some(output) = global.bind_with(4, self.outputs.len()) {
-            self.outputs.push((output, None, OutputRect::default()));
+        if let Some(object) = global.bind_with(4, global.name) {
+            self.all.push(Output {
+                id: global.name,
+                object,
+                logical: None,
+                rect: OutputRect::default(),
+            });
         }
+    }
+
+    pub(super) fn removed(&mut self, id: u32) {
+        self.all.retain(|output| {
+            if output.id == id {
+                output.logical.iter().for_each(ZxdgOutputV1::destroy);
+                if output.object.version() >= 3 {
+                    output.object.release();
+                }
+            }
+            output.id != id
+        });
+    }
+
+    /// Ask for the logical layout of every output not asked for yet. The next
+    /// round trip brings it. `None` when the compositor does not report one.
+    pub(super) fn ask_logical<S>(&mut self, qh: &QueueHandle<S>) -> Option<()>
+    where
+        S: Dispatch<ZxdgOutputV1, u32> + 'static,
+    {
+        let manager = self.manager.as_ref()?;
+        for output in &mut self.all {
+            output
+                .logical
+                .get_or_insert_with(|| manager.get_xdg_output(&output.object, qh, output.id));
+        }
+        Some(())
+    }
+
+    fn rect(&mut self, id: u32) -> Option<&mut OutputRect> {
+        let output = self.all.iter_mut().find(|output| output.id == id)?;
+        Some(&mut output.rect)
     }
 }
 
-client_state!(Report);
-
-impl Dispatch<wl_output::WlOutput, usize> for Report {
+impl<S> Dispatch<wl_output::WlOutput, u32, S> for Outputs
+where
+    S: Dispatch<wl_output::WlOutput, u32> + AsMut<Outputs>,
+{
     fn event(
-        state: &mut Self,
+        state: &mut S,
         _: &wl_output::WlOutput,
         event: wl_output::Event,
-        index: &usize,
+        id: &u32,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        _: &QueueHandle<S>,
     ) {
-        let Some((_, _, rect)) = state.outputs.get_mut(*index) else {
+        let Some(rect) = state.as_mut().rect(*id) else {
             return;
         };
         match event {
@@ -143,18 +192,19 @@ impl Dispatch<wl_output::WlOutput, usize> for Report {
     }
 }
 
-ignore_events!(Report: ZxdgOutputManagerV1);
-
-impl Dispatch<ZxdgOutputV1, usize> for Report {
+impl<S> Dispatch<ZxdgOutputV1, u32, S> for Outputs
+where
+    S: Dispatch<ZxdgOutputV1, u32> + AsMut<Outputs>,
+{
     fn event(
-        state: &mut Self,
+        state: &mut S,
         _: &ZxdgOutputV1,
         event: zxdg_output_v1::Event,
-        index: &usize,
+        id: &u32,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        _: &QueueHandle<S>,
     ) {
-        let Some((_, _, rect)) = state.outputs.get_mut(*index) else {
+        let Some(rect) = state.as_mut().rect(*id) else {
             return;
         };
         match event {
@@ -171,6 +221,43 @@ impl Dispatch<ZxdgOutputV1, usize> for Report {
         }
     }
 }
+
+/// Make a client's state track its [`Outputs`], which it holds in `$outputs`.
+macro_rules! track_outputs {
+    ($state:ty, $outputs:ident) => {
+        impl AsMut<$crate::wayland::logical_layout::Outputs> for $state {
+            fn as_mut(&mut self) -> &mut $crate::wayland::logical_layout::Outputs {
+                &mut self.$outputs
+            }
+        }
+        wayland_client::delegate_dispatch!($state: [
+            wayland_client::protocol::wl_output::WlOutput: u32
+        ] => $crate::wayland::logical_layout::Outputs);
+        wayland_client::delegate_dispatch!($state: [
+            wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::ZxdgOutputV1: u32
+        ] => $crate::wayland::logical_layout::Outputs);
+        $crate::wayland::connection::ignore_events!($state:
+            wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1);
+    };
+}
+pub(super) use track_outputs;
+
+/// What the compositor reported: which globals it announced, and its outputs.
+#[derive(Debug, Default)]
+struct Report {
+    announced: Announced,
+    outputs: Outputs,
+}
+
+impl Globals for Report {
+    fn global(&mut self, global: Global<'_, Self>) {
+        self.announced.note(global.interface);
+        self.outputs.global(&global);
+    }
+}
+
+client_state!(Report);
+track_outputs!(Report, outputs);
 
 /// Whether a global is one of KWin's output globals. Matched by prefix because
 /// the names change between releases: 6.8 replaced `kde_output_device_v2` with
@@ -217,7 +304,7 @@ fn frame_of(compositor: Compositor, outputs: &[OutputRect]) -> anyhow::Result<De
 
 /// Physical pixels per logical pixel. Compared by area, so a rotated output
 /// (whose mode is reported before the rotation) cannot skew the result.
-fn output_scale(output: &OutputRect) -> f64 {
+pub(super) fn output_scale(output: &OutputRect) -> f64 {
     let logical = f64::from(output.width) * f64::from(output.height);
     let physical = f64::from(output.mode_width) * f64::from(output.mode_height);
     if logical <= 0.0 || physical <= 0.0 {
@@ -389,20 +476,22 @@ fn query_on(connection: Connection) -> anyhow::Result<Option<(Compositor, Vec<Ou
         return Ok(None);
     };
     let name = compositor.name();
-    let manager = report
-        .manager
-        .clone()
+    report
+        .outputs
+        .ask_logical(&qh)
         .with_context(|| format!("{name} did not announce zxdg_output_manager_v1"))?;
-    for index in 0..report.outputs.len() {
-        let xdg = manager.get_xdg_output(&report.outputs[index].0, &qh, index);
-        report.outputs[index].1 = Some(xdg);
-    }
     client
         .roundtrip(None)
         .with_context(|| format!("{name}'s output layout could not be read"))?;
     Ok(Some((
         compositor,
-        client.state.outputs.into_iter().map(|o| o.2).collect(),
+        client
+            .state
+            .outputs
+            .all
+            .into_iter()
+            .map(|o| o.rect)
+            .collect(),
     )))
 }
 

@@ -65,12 +65,8 @@ nodes do not acquire an additional AX round trip.
 The canonical session-owned cursor slice is shared exactly by MCP and both
 generated SDKs:
 
-- `set_agent_cursor` to update `enabled`, `motion`, `theme` or `badge` on a session
+- `set_agent_cursor` to update `enabled` or `badge` on a session
 - `get_agent_cursor_state`
-
-Cursor artwork is selected by installed theme ID. Theme installation and
-dotLottie compilation are intentionally local CLI operations, not SDK or MCP
-tool calls.
 
 Session contracts are marked `canonical_runtime`: the same typed Rust input,
 output, and metadata declaration builds the live MCP tool. The preferred action

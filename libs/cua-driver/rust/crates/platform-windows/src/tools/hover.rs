@@ -9,6 +9,7 @@ use cua_driver_core::{
     action_record::{ActionExecutionRecord, ActionTransport},
     protocol::ToolResult,
 };
+use cursor_overlay::{OverlayCommand, OVERLAY};
 
 impl Native {
     pub(super) async fn move_pointer(
@@ -45,13 +46,8 @@ impl Native {
         // The trusted dispatch boundary always supplies a lifecycle key,
         // including for an unnamed implicit session.
         let cursor_key = resolve_cursor_key(&call);
-        if !cursor_key.is_empty() {
-            self.state
-                .cursor_registry
-                .remember_position(&cursor_key, x, y);
-        }
-        crate::overlay::send_command(cursor_key.clone(), cursor_overlay::OverlayCommand::Unpin);
-        crate::overlay::animate_cursor_to(cursor_key.clone(), x, y, None);
+        OVERLAY.send(&cursor_key, OverlayCommand::Unpin);
+        self.state.cursor_registry.aim(&cursor_key, x, y);
         let shown = if cursor_key.is_empty() {
             "default"
         } else {

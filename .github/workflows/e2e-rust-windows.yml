@@ -412,7 +412,7 @@ jobs:
           ref: ${{ needs.source.outputs.sha }}
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       # The regression probe builds in debug. Only install-local builds
-      # the release binary, UIA helper and cursor theme together.
+      # the release binary and UIA helper together.
       - uses: ./.github/actions/rust-cache
         if: matrix.smoke == 'regression'
         with:

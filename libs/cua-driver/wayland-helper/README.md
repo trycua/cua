@@ -45,26 +45,22 @@ It exposes `org.cua.WinRects` on the session bus:
 - `MoveCursor(x,y)` / `ClickPulse(x,y)` / `HideCursor()`: position and hide
   the agent cursor as a Clutter actor on the compositor stage.
 - `SetCursorState(action,delivery,target,active)`: render the same 12 semantic
-  action states as the cross-platform `cua.default` cursor theme. Delivery and
-  target context appears as host-owned chips in the session badge rather than
-  pointer-relative theme artwork. This contract requires helper v8.
+  action states as drivers before the single built-in cursor. Current drivers do
+  not call it. This contract requires helper v8.
 - `SetCursorColor(fill_color)`: apply the stable per-session fill selected by
   cua-driver. The helper validates the `#RRGGBB` value, updates the matching
   glow, and keeps a white pointer outline.
-- `PlayCursorPath(track_json)` (API 11): play one planned move as poses
+- `PlayCursorPath(track_json)` (API 11): play one glide as poses
   (`[t, x, y, float_dx, float_dy, rotation]` samples, the arrival time and
-  the float clock `[phase, hold, from]` at the last sample) from cua-driver's
-  shared motion planner, so the cursor follows the same path, float and
-  `cursor.rotate` turn as on every other desktop. The helper interpolates the
-  samples, then carries the float on at rest from that clock, so its phase
-  never restarts. It plans nothing itself. A single sample is a snap. A click
-  or an action cue at rest eases the float out and holds it at 0.
+  the float clock `[phase, hold, from]` at the last sample), so the cursor
+  follows the same path as on every other desktop. The helper interpolates the
+  samples and plans nothing itself. A single sample is a snap. Current drivers
+  send a zero float and rotation; older ones made the cursor sway and turn.
 - `SetCursorLook(look_json)` (API 11): the float (loop length, sway, bob,
-  lift, tilt and the rest envelope; `null` for `cursor.float off`) and the
-  `cursor.halo` glow (colour,
-  radius, peak opacity, gradient stops, body offset). Until a driver sends a
-  look, the helper keeps its older glow. Both methods validate every field
-  and ignore malformed input.
+  lift, tilt and the rest envelope) and the halo glow (colour, radius, peak
+  opacity, gradient stops, body offset). Current drivers send `null` for both,
+  so the cursor rests still. Until a driver sends a look, the helper keeps its
+  older glow. Both methods validate every field and ignore malformed input.
 - `CaptureWindow(id,pid) -> png_base64` (API 9): snapshot one window's own
   compositor actor (`paint_to_content`), not the stage, so a covering window
   never shows and the target is not activated. `pid` 0 skips the owner check.

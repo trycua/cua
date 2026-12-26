@@ -169,9 +169,9 @@ the PNG it returns. Every response reports the outcome in
 | --- | --- |
 | macOS 14 or later | ScreenCaptureKit display filter; the `screencapture` fallback reports `not_excluded`. |
 | Windows 10 2004 or later | `WDA_EXCLUDEFROMCAPTURE` for the length of the capture; older builds report `not_excluded`. |
-| Linux X11 | The overlay hides for the root grab (`method` ends in `+x11_save_under` without a compositor). |
-| KDE Plasma 6.6.1 or later | With [`kwin-capture`](#kde-and-kwin) on, KWin leaves the driver's own windows out (`kwin_hide_caller_windows`). |
-| Other Linux Wayland | The compositor draws the cursor into the output; captures report `not_excluded`. |
+| Linux X11 | The cursor hides for the capture (`overlay_hidden_for_capture`). If the window under it does not repaint in time, the capture reports `not_excluded`. |
+| Linux Wayland and GNOME | The cursor hides for the capture (`overlay_hidden_for_capture`). |
+| KDE Plasma 6.6.1 or later | The same. With [`kwin-capture`](#kde-and-kwin) on, KWin also leaves the driver's own windows out (`kwin_hide_caller_windows`), which covers a cursor that does not hide in time. |
 
 Open evidence gaps, with no dates promised: broader WPF and WinUI 3 gestures,
 WebView2 native input, a controlled `background_uipi_blocked` fixture, more

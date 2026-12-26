@@ -322,7 +322,6 @@ pub fn register_tools_with_cursor_and_provider(
     let cursor_overlay_enabled = cfg.enabled;
     if cursor_overlay_enabled {
         overlay::init(cfg);
-        overlay::run_on_thread();
     }
     tools::build_registry_with_provider_and_overlay(provider, cursor_overlay_enabled)
 }

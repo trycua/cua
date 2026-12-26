@@ -395,33 +395,8 @@ unsafe fn target_is_obscured(target: HWND) -> bool {
 }
 
 fn monitor_bounds() -> Vec<Bounds> {
-    use windows::core::BOOL;
-    use windows::Win32::Foundation::{LPARAM, RECT};
-    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
-
-    unsafe extern "system" fn collect(
-        _monitor: HMONITOR,
-        _hdc: HDC,
-        rect: *mut RECT,
-        data: LPARAM,
-    ) -> BOOL {
-        let bounds = &mut *(data.0 as *mut Vec<Bounds>);
-        if let Some(rect) = rect.as_ref() {
-            bounds.push((rect.left, rect.top, rect.right, rect.bottom));
-        }
-        BOOL(1)
-    }
-
-    let mut bounds = Vec::new();
-    unsafe {
-        let _ = EnumDisplayMonitors(
-            None,
-            None,
-            Some(collect),
-            LPARAM(&mut bounds as *mut Vec<Bounds> as isize),
-        );
-    }
-    bounds
+    let monitors = crate::dpi::monitors().into_iter();
+    monitors.map(|monitor| monitor.bounds).collect()
 }
 
 /// Whether every pixel of `target` lies on some monitor. The virtual screen's
@@ -666,12 +641,12 @@ unsafe fn screenshot_via_dxgi_duplication(
         return None;
     }
     let captured = capture_excluding_overlays(&crate::overlay::CaptureExcluder, |overlay| {
-        let overlay = overlay.map(|hwnd| HWND(*hwnd as *mut _));
-        if !duplication_shows_target(hwnd, frame, overlay) {
+        let excluded = overlay.is_some();
+        if !duplication_shows_target(hwnd, frame, excluded) {
             anyhow::bail!("the window is hidden, moved or covered");
         }
         let captured = crate::dxgi_duplication::capture_output_covered_by(window_rect)?;
-        if !duplication_shows_target(hwnd, frame, overlay) {
+        if !duplication_shows_target(hwnd, frame, excluded) {
             anyhow::bail!("the window was hidden, moved or covered during the capture");
         }
         Ok((captured, ResidualCheck::Clean))
@@ -743,12 +718,12 @@ fn crop_bgra(
 /// True when a display image of `frame` shows `target`: the target is an
 /// opaque top-level window that is visible, not minimized or cloaked, still
 /// has `frame` as its DWM frame, and no shown window above it in z-order
-/// overlaps `frame`. Only `overlay`, the
-/// Driver's cursor overlay while it is excluded from capture, is not counted.
+/// overlaps `frame`. The Driver's cursor overlay does not count while it is
+/// `overlay_excluded` from the capture.
 unsafe fn duplication_shows_target(
     target: HWND,
     frame: FrameGeometry,
-    overlay: Option<HWND>,
+    overlay_excluded: bool,
 ) -> bool {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -771,7 +746,8 @@ unsafe fn duplication_shows_target(
     let mut above = GetWindow(root, GW_HWNDPREV).ok();
     while let Some(window) = above.filter(|window| !window.is_invalid()) {
         above = GetWindow(window, GW_HWNDPREV).ok();
-        if Some(window) == overlay || !window_is_shown(window) {
+        let is_overlay = cursor_overlay::OVERLAY.owns_window(window.0 as u64);
+        if (overlay_excluded && is_overlay) || !window_is_shown(window) {
             continue;
         }
         let mut rect = RECT::default();

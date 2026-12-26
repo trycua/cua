@@ -13,8 +13,6 @@ members = [
     "crates/platform-windows",
     "crates/platform-linux",
     "crates/cursor-overlay",
-    "crates/cua-cursor-motion",
-    "crates/cursor-theme-cli",
     "crates/cua-perception",
 ]
 

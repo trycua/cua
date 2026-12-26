@@ -15,6 +15,7 @@ use crate::window_change_detector::{
     Changes, Snapshot as WindowChangeSnapshot, WindowChangeDetector,
 };
 use crate::windows::OnScreenWindows;
+use cursor_overlay::{OverlayCommand, OVERLAY};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct GuardedTimings {
@@ -202,10 +203,7 @@ impl BackgroundPixelFocus {
             known.pinned_window,
             cua_driver_core::desktop_state::Dispatch::draw_cursor(),
         ) {
-            crate::cursor::overlay::send_command(
-                cursor_key.to_owned(),
-                cursor_overlay::OverlayCommand::PinAbove(wid.into()),
-            );
+            OVERLAY.send(cursor_key, OverlayCommand::PinAbove(wid.into()));
         }
         Ok(focus)
     }

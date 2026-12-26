@@ -15,9 +15,9 @@ use crate::uia::snapshot::RetainedElement;
 #[cfg(test)]
 use super::impl_::ToolState;
 use super::impl_::{
-    app_unresponsive_refusal, bitmap_to_screen, element_target_rect, minimized_element_refusal,
-    overlay_glide_to, pin_overlay_above, prepare_pixel_click, resolve_cursor_key,
-    resolve_onscreen_point_with_scroll, screenshot_scale, winui3_background_gesture,
+    app_unresponsive_refusal, bitmap_to_screen, minimized_element_refusal, pin_overlay_above,
+    prepare_pixel_click, resolve_cursor_key, resolve_onscreen_point_with_scroll, screenshot_scale,
+    winui3_background_gesture,
 };
 
 fn structured_code(result: &ToolResult) -> Option<String> {
@@ -735,14 +735,12 @@ impl super::backend::Native {
             let hwnd_u = root.0 as u64;
 
             // Animate the agent cursor to the screen point, then click.
-            overlay_glide_to(&cursor_key, sx as f64, sy as f64, None);
-            crate::overlay::send_command(
-                cursor_key.clone(),
-                cursor_overlay::OverlayCommand::ClickPulse {
-                    x: sx as f64,
-                    y: sy as f64,
-                },
-            );
+            self.state
+                .cursor_registry
+                .aim(&cursor_key, sx as f64, sy as f64);
+            self.state
+                .cursor_registry
+                .click(&cursor_key, sx as f64, sy as f64);
 
             // Click the HWND that owned the pixel before the driver overlay
             // moved there. The desktop SendInput path keeps the UIPI check but
@@ -957,24 +955,17 @@ impl super::backend::Native {
                     }
                 }
                 pin_overlay_above(&cursor_key, hwnd);
-                overlay_glide_to(
-                    &cursor_key,
-                    tx as f64,
-                    ty as f64,
-                    element_target_rect(admitted.as_ref(), (0, 0)),
-                );
+                self.state
+                    .cursor_registry
+                    .aim(&cursor_key, tx as f64, ty as f64);
                 if let Some(refusal) =
                     super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "click")
                 {
                     return refusal;
                 }
-                crate::overlay::send_command(
-                    cursor_key.clone(),
-                    cursor_overlay::OverlayCommand::ClickPulse {
-                        x: tx as f64,
-                        y: ty as f64,
-                    },
-                );
+                self.state
+                    .cursor_registry
+                    .click(&cursor_key, tx as f64, ty as f64);
                 let btn_fg = button.clone();
                 let mods_owned = modifiers.clone();
                 let activate = delivery == DeliveryMode::Foreground;
@@ -1025,12 +1016,9 @@ impl super::backend::Native {
             // from an off-screen button.
             // Step 2: pin overlay to target window, then animate to screen coords.
             pin_overlay_above(&cursor_key, hwnd);
-            overlay_glide_to(
-                &cursor_key,
-                cx as f64,
-                cy as f64,
-                element_target_rect(admitted.as_ref(), (0, 0)),
-            );
+            self.state
+                .cursor_registry
+                .aim(&cursor_key, cx as f64, cy as f64);
             if let Some(refusal) =
                 super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "click")
             {
@@ -1064,13 +1052,9 @@ impl super::backend::Native {
                 (cx, cy)
             };
             // Step 3: click pulse + actual click.
-            crate::overlay::send_command(
-                cursor_key.clone(),
-                cursor_overlay::OverlayCommand::ClickPulse {
-                    x: cx as f64,
-                    y: cy as f64,
-                },
-            );
+            self.state
+                .cursor_registry
+                .click(&cursor_key, cx as f64, cy as f64);
             let btn = button.clone();
 
             // An explicit accessibility action is a semantic request, not a
@@ -1515,14 +1499,12 @@ impl super::backend::Native {
             };
             let (sx, sy) = (sx_i as f64, sy_i as f64);
             if let Some(refusal) =
-                prepare_pixel_click(pid, hwnd, &cursor_key, (sx_i, sy_i), "click").await
+                prepare_pixel_click(&self.state, pid, hwnd, &cursor_key, (sx_i, sy_i), "click")
+                    .await
             {
                 return refusal;
             }
-            crate::overlay::send_command(
-                cursor_key.clone(),
-                cursor_overlay::OverlayCommand::ClickPulse { x: sx, y: sy },
-            );
+            self.state.cursor_registry.click(&cursor_key, sx, sy);
             let btn = button.clone();
             // Vision-mode (x, y) dispatch is **layered**:
             //

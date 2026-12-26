@@ -7,7 +7,7 @@ use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
 };
-use cursor_overlay::OverlayCommand;
+use cursor_overlay::{OverlayCommand, OVERLAY};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -126,44 +126,20 @@ fn run(
     for (session, drag) in &drags {
         let (x, y) = drag.path[0];
         let (x, y) = (f64::from(x), f64::from(y));
-        state.cursor_registry.remember_position(session, x, y);
-        let send = |cmd| crate::overlay::send_command_for(session.clone(), cmd);
-        send(OverlayCommand::PinAbove(drag.target_window));
-        send(OverlayCommand::SnapTo {
-            x,
-            y,
-            heading_radians: None,
-        });
-        send(OverlayCommand::SetPressed(true));
+        OVERLAY.send(session, OverlayCommand::PinAbove(drag.target_window));
+        state.cursor_registry.follow(session, x, y);
+        OVERLAY.send(session, OverlayCommand::SetPressed(true));
     }
     let result = crate::input::focus_guard::guarded(req, None, || {
         crate::input::send_parallel_virtual_pointer_drags(req, &drags)
     });
     for (session, drag) in drags {
-        if result.is_ok() {
-            let n = drag.path.len();
-            let (end, prev) = (drag.path[n - 1], drag.path[n - 2]);
-            let (x, y) = (f64::from(end.0), f64::from(end.1));
-            state.cursor_registry.remember_position(&session, x, y);
-            crate::overlay::send_command_for(
-                session.clone(),
-                OverlayCommand::SnapTo {
-                    x,
-                    y,
-                    heading_radians: Some((y - f64::from(prev.1)).atan2(x - f64::from(prev.0))),
-                },
-            );
-        }
-        crate::overlay::send_command_for(session.clone(), OverlayCommand::SetPressed(false));
+        OVERLAY.send(&session, OverlayCommand::SetPressed(false));
         if result.is_ok() {
             let &(x, y) = drag.path.last().unwrap();
-            crate::overlay::send_command_for(
-                session,
-                OverlayCommand::ClickPulse {
-                    x: x.into(),
-                    y: y.into(),
-                },
-            );
+            let (x, y) = (f64::from(x), f64::from(y));
+            state.cursor_registry.follow(&session, x, y);
+            state.cursor_registry.click(&session, x, y);
         }
     }
     result.map(drop)

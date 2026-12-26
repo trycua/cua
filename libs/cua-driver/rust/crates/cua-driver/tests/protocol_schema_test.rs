@@ -279,24 +279,17 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
         lw["inputSchema"]["properties"]
     );
 
-    // set_agent_cursor has the Bezier motion knobs.
-    let sacm = tools
+    let cursor = tools
         .iter()
         .find(|t| t["name"] == "set_agent_cursor")
         .expect("set_agent_cursor not found in tools/list");
-    let sacm_props = &sacm["inputSchema"]["properties"]["motion"]["properties"];
-    for knob in &[
-        "arc_size",
-        "spring",
-        "glide_duration_ms",
-        "dwell_after_click_ms",
-        "idle_hide_ms",
-    ] {
-        assert!(
-            sacm_props[knob].is_object(),
-            "set_agent_cursor schema missing {knob}: {sacm_props:?}"
-        );
-    }
+    let settings: BTreeSet<&str> = cursor["inputSchema"]["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(settings, BTreeSet::from(["badge", "enabled", "session"]));
 }
 
 /// Capabilities that mean the tool drives native input or window state. A tool
@@ -387,7 +380,7 @@ fn removed_legacy_page_actions_are_refused_even_with_the_old_opt_in() {
     }
 }
 
-fn update_cursor_motion(mut driver: RawDriver) -> serde_json::Value {
+fn update_cursor(mut driver: RawDriver) -> serde_json::Value {
     driver.send(&serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -403,14 +396,9 @@ fn update_cursor_motion(mut driver: RawDriver) -> serde_json::Value {
         "params": {
             "name": "set_agent_cursor",
             "arguments": {
-                "session": "schema-motion",
-                "motion": {
-                    "arc_size": 0.4,
-                    "spring": 0.85,
-                    "glide_duration_ms": 500,
-                    "dwell_after_click_ms": 200,
-                    "idle_hide_ms": 5000
-                }
+                "session": "schema-cursor",
+                "enabled": false,
+                "badge": {"show_session_label": false}
             }
         }
     }));
@@ -418,8 +406,8 @@ fn update_cursor_motion(mut driver: RawDriver) -> serde_json::Value {
 }
 
 #[test]
-fn live_motion_requires_a_renderer() {
-    let response = update_cursor_motion(RawDriver::spawn().expect("spawn source-built driver"));
+fn live_cursor_settings_require_a_renderer() {
+    let response = update_cursor(RawDriver::spawn().expect("spawn source-built driver"));
     assert_eq!(response["result"]["isError"], true);
     let refusal = &response["result"]["structuredContent"]["refusal"];
     assert_eq!(refusal["code"], "facility_unavailable");
@@ -428,20 +416,19 @@ fn live_motion_requires_a_renderer() {
 
 #[test]
 #[ignore = "host desktop: requires a running overlay on an isolated display"]
-fn cursor_motion_knobs_are_applied() {
-    let response = update_cursor_motion(
+fn cursor_settings_are_applied() {
+    let response = update_cursor(
         RawDriver::spawn_with_overlay_and_env(&[]).expect("spawn driver with overlay"),
     );
     assert!(
         !response["result"]["isError"].as_bool().unwrap_or(false),
-        "cursor motion update failed: {response:?}"
+        "cursor update failed: {response:?}"
     );
     let structured = &response["result"]["structuredContent"];
-    assert_eq!(structured["session"].as_str(), Some("schema-motion"));
-    assert_eq!(structured["motion"]["arc_size"].as_f64(), Some(0.4));
+    assert_eq!(structured["session"].as_str(), Some("schema-cursor"));
+    assert_eq!(structured["enabled"].as_bool(), Some(false));
     assert_eq!(
-        structured["motion"]["glide_duration_ms"].as_f64(),
-        Some(500.0)
+        structured["badge"]["show_session_label"].as_bool(),
+        Some(false)
     );
-    assert_eq!(structured["motion"]["idle_hide_ms"].as_f64(), Some(5000.0));
 }

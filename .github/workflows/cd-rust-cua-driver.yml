@@ -400,7 +400,7 @@ jobs:
             rust-cua-driver-rs-linux-${{ matrix.arch }}-
       - name: Build (release)
         working-directory: libs/cua-driver/rust
-        run: cargo build --locked -p cua-driver -p cursor-theme-cli -p cua-driver-sdk --release --features cua-driver/portal-input,cua-driver/portal-capture --target ${{ matrix.target }}
+        run: cargo build --locked -p cua-driver -p cua-driver-sdk --release --features cua-driver/portal-input,cua-driver/portal-capture --target ${{ matrix.target }}
       - name: Build Electron-compatible Node runtime
         working-directory: libs/cua-driver
         run: |
@@ -428,7 +428,6 @@ jobs:
           STAGE="cua-driver-rs-${VERSION}-${LABEL}"
           mkdir -p "release/${STAGE}"
           cp "target/${TARGET}/release/cua-driver" "release/${STAGE}/"
-          cp "target/${TARGET}/release/cua-cursor-theme" "release/${STAGE}/"
           cp "target/${TARGET}/release/libcua_driver_sdk.so" "release/${STAGE}/"
           cp "target/${TARGET}/release/cua_driver_node_runtime.node" "release/${STAGE}/"
           cp include/cua_driver_abi.h "release/${STAGE}/"
@@ -439,11 +438,11 @@ jobs:
           # Bare runtime tarball: CLI plus the UniFFI library consumed by the
           # Python and Node imported-SDK packages.
           tar -czf "release/${STAGE}-binary.tar.gz" -C "release/${STAGE}" \
-            cua-driver cua-cursor-theme libcua_driver_sdk.so cua_driver_node_runtime.node cua_driver_abi.h wayland-helper
+            cua-driver libcua_driver_sdk.so cua_driver_node_runtime.node cua_driver_abi.h wayland-helper
           # Slim CLI tarball: standalone executables, Wayland helper, and
           # notices for install.sh (omits the SDK library, Node addon, and ABI header).
           tar -czf "release/${STAGE}-cli.tar.gz" -C "release/${STAGE}" \
-            cua-driver cua-cursor-theme wayland-helper LICENSE THIRD_PARTY_NOTICES.md
+            cua-driver wayland-helper LICENSE THIRD_PARTY_NOTICES.md
           ls -lh "release/${STAGE}.tar.gz" "release/${STAGE}-binary.tar.gz" "release/${STAGE}-cli.tar.gz"
       - uses: actions/upload-artifact@v4
         with:
@@ -527,7 +526,7 @@ jobs:
         # `cua-driver-uia.exe` is the Windows-only sibling daemon that runs
         # at UIAccess integrity so SendInput / UI Automation can cross UIPI
         # into UWP apps — see crates/cua-driver-uia/ and #1602.
-        run: cargo build --locked -p cua-driver -p cursor-theme-cli -p cua-driver-uia -p cua-driver-sdk --release --target ${{ matrix.target }}
+        run: cargo build --locked -p cua-driver -p cua-driver-uia -p cua-driver-sdk --release --target ${{ matrix.target }}
       - name: Build Electron-compatible Node runtime
         working-directory: libs/cua-driver
         shell: bash
@@ -577,7 +576,6 @@ jobs:
           certificate-profile-name: ${{ vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME }}
           files: |
             ${{ github.workspace }}\libs\cua-driver\rust\target\${{ matrix.target }}\release\cua-driver.exe
-            ${{ github.workspace }}\libs\cua-driver\rust\target\${{ matrix.target }}\release\cua-cursor-theme.exe
             ${{ github.workspace }}\libs\cua-driver\rust\target\${{ matrix.target }}\release\cua-driver-uia.exe
             ${{ github.workspace }}\libs\cua-driver\rust\target\${{ matrix.target }}\release\cua_driver_sdk.dll
             ${{ github.workspace }}\libs\cua-driver\rust\target\${{ matrix.target }}\release\cua_driver_node_runtime.node
@@ -593,7 +591,6 @@ jobs:
           $target = "${{ matrix.target }}"
           $files = @(
             "target/$target/release/cua-driver.exe",
-            "target/$target/release/cua-cursor-theme.exe",
             "target/$target/release/cua-driver-uia.exe",
             "target/$target/release/cua_driver_sdk.dll",
             "target/$target/release/cua_driver_node_runtime.node"
@@ -629,7 +626,6 @@ jobs:
           $stage   = "cua-driver-rs-${version}-${label}"
           New-Item -ItemType Directory -Force -Path "release/$stage" | Out-Null
           Copy-Item "target/$target/release/cua-driver.exe" "release/$stage/"
-          Copy-Item "target/$target/release/cua-cursor-theme.exe" "release/$stage/"
           Copy-Item "target/$target/release/cua-driver-uia.exe" "release/$stage/"
           Copy-Item "target/$target/release/cua_driver_sdk.dll" "release/$stage/"
           Copy-Item "target/$target/release/cua_driver_node_runtime.node" "release/$stage/"
@@ -644,13 +640,12 @@ jobs:
           # the installer's path lookup.
           Compress-Archive -Path "release/$stage" -DestinationPath "release/$stage.zip" -Force
           # Bare-binaries zip: all runtime binaries side-by-side (no wrapper dir).
-          Compress-Archive -Path "release/$stage/cua-driver.exe","release/$stage/cua-cursor-theme.exe","release/$stage/cua-driver-uia.exe","release/$stage/cua_driver_sdk.dll","release/$stage/cua_driver_node_runtime.node","release/$stage/cua_driver_abi.h" -DestinationPath "release/$stage-binary.zip" -Force
+          Compress-Archive -Path "release/$stage/cua-driver.exe","release/$stage/cua-driver-uia.exe","release/$stage/cua_driver_sdk.dll","release/$stage/cua_driver_node_runtime.node","release/$stage/cua_driver_abi.h" -DestinationPath "release/$stage-binary.zip" -Force
           # Slim CLI zip: signed executables and notices inside "$stage-cli"
           # for install.ps1 (omits the SDK DLL, Node addon, and C ABI header).
           $cliStage = "$stage-cli"
           New-Item -ItemType Directory -Force -Path "release/$cliStage" | Out-Null
           Copy-Item "release/$stage/cua-driver.exe" "release/$cliStage/"
-          Copy-Item "release/$stage/cua-cursor-theme.exe" "release/$cliStage/"
           Copy-Item "release/$stage/cua-driver-uia.exe" "release/$cliStage/"
           Copy-Item "release/$stage/LICENSE" "release/$cliStage/" -ErrorAction Stop
           Copy-Item "release/$stage/THIRD_PARTY_NOTICES.md" "release/$cliStage/" -ErrorAction Stop
@@ -790,7 +785,7 @@ jobs:
             rust-cua-driver-rs-darwin-${{ matrix.arch }}-
       - name: Build (release)
         working-directory: libs/cua-driver/rust
-        run: cargo build --locked -p cua-driver -p cursor-theme-cli -p cua-driver-sdk --release --target ${{ matrix.target }}
+        run: cargo build --locked -p cua-driver -p cua-driver-sdk --release --target ${{ matrix.target }}
       - name: Build Electron-compatible Node runtime
         working-directory: libs/cua-driver
         run: |
@@ -806,7 +801,6 @@ jobs:
           if-no-files-found: error
           path: |
             libs/cua-driver/rust/target/${{ matrix.target }}/release/cua-driver
-            libs/cua-driver/rust/target/${{ matrix.target }}/release/cua-cursor-theme
             libs/cua-driver/rust/target/${{ matrix.target }}/release/cua-launch-helper
             libs/cua-driver/rust/target/${{ matrix.target }}/release/libcua_driver_sdk.dylib
             libs/cua-driver/rust/target/${{ matrix.target }}/release/cua_driver_node_runtime.node
@@ -908,8 +902,6 @@ jobs:
         run: |
           ARM64="target/aarch64-apple-darwin/release/cua-driver"
           X86="target/x86_64-apple-darwin/release/cua-driver"
-          THEME_ARM64="target/aarch64-apple-darwin/release/cua-cursor-theme"
-          THEME_X86="target/x86_64-apple-darwin/release/cua-cursor-theme"
           HELPER_ARM64="target/aarch64-apple-darwin/release/cua-launch-helper"
           HELPER_X86="target/x86_64-apple-darwin/release/cua-launch-helper"
           SDK_ARM64="target/aarch64-apple-darwin/release/libcua_driver_sdk.dylib"
@@ -918,28 +910,24 @@ jobs:
           NODE_X86="target/x86_64-apple-darwin/release/cua_driver_node_runtime.node"
           # Artifact downloads lose execute bits. Restore them before lipo
           # copies the input modes to the universal binaries.
-          chmod +x "$ARM64" "$X86" "$THEME_ARM64" "$THEME_X86" "$HELPER_ARM64" "$HELPER_X86"
+          chmod +x "$ARM64" "$X86" "$HELPER_ARM64" "$HELPER_X86"
           mkdir -p release/universal release/arm64 release/x86_64
           cp "$ARM64" release/arm64/cua-driver
-          cp "$THEME_ARM64" release/arm64/cua-cursor-theme
           cp "$HELPER_ARM64" release/arm64/cua-launch-helper
           cp "$SDK_ARM64" release/arm64/libcua_driver_sdk.dylib
           cp "$NODE_ARM64" release/arm64/cua_driver_node_runtime.node
           cp "$X86" release/x86_64/cua-driver
-          cp "$THEME_X86" release/x86_64/cua-cursor-theme
           cp "$HELPER_X86" release/x86_64/cua-launch-helper
           cp "$SDK_X86" release/x86_64/libcua_driver_sdk.dylib
           cp "$NODE_X86" release/x86_64/cua_driver_node_runtime.node
-          chmod +x release/arm64/cua-driver release/arm64/cua-cursor-theme release/arm64/cua-launch-helper \
-            release/x86_64/cua-driver release/x86_64/cua-cursor-theme release/x86_64/cua-launch-helper
+          chmod +x release/arm64/cua-driver release/arm64/cua-launch-helper \
+            release/x86_64/cua-driver release/x86_64/cua-launch-helper
           lipo -create "$ARM64" "$X86" -output release/universal/cua-driver
-          lipo -create "$THEME_ARM64" "$THEME_X86" -output release/universal/cua-cursor-theme
           lipo -create "$HELPER_ARM64" "$HELPER_X86" -output release/universal/cua-launch-helper
           lipo -create "$SDK_ARM64" "$SDK_X86" -output release/universal/libcua_driver_sdk.dylib
           lipo -create "$NODE_ARM64" "$NODE_X86" -output release/universal/cua_driver_node_runtime.node
           for VARIANT in universal arm64 x86_64; do
             lipo -info "release/${VARIANT}/cua-driver"
-            lipo -info "release/${VARIANT}/cua-cursor-theme"
             lipo -info "release/${VARIANT}/cua-launch-helper"
             lipo -info "release/${VARIANT}/libcua_driver_sdk.dylib"
             lipo -info "release/${VARIANT}/cua_driver_node_runtime.node"
@@ -971,8 +959,6 @@ jobs:
               --entitlements scripts/CuaDriver.entitlements \
               --sign "$IDENTITY" "release/${VARIANT}/cua-driver"
             codesign --force --timestamp --options runtime \
-              --sign "$IDENTITY" "release/${VARIANT}/cua-cursor-theme"
-            codesign --force --timestamp --options runtime \
               --sign "$IDENTITY" "release/${VARIANT}/libcua_driver_sdk.dylib"
             # Node loads this addon; every archive ships it next to the SDK
             # dylib, so it carries the same identity (#4168).
@@ -992,7 +978,6 @@ jobs:
           assert actual.get("com.apple.security.automation.apple-events") is True
           assert actual.get("com.apple.security.device.screen-capture") is True
           PY
-            codesign --verify --strict --verbose=2 "release/${VARIANT}/cua-cursor-theme"
             codesign --verify --strict --verbose=2 "release/${VARIANT}/libcua_driver_sdk.dylib"
             codesign --verify --strict --verbose=2 "release/${VARIANT}/cua_driver_node_runtime.node"
           done
@@ -1020,10 +1005,9 @@ jobs:
             mkdir -p "$app_dir"
             cp -R scripts/CuaDriverBundle/Contents "$app_dir/Contents"
             cp "$src_dir/cua-driver" "$app_dir/Contents/MacOS/cua-driver"
-            cp "$src_dir/cua-cursor-theme" "$app_dir/Contents/MacOS/cua-cursor-theme"
             mkdir -p "$app_dir/Contents/Helpers"
             cp "$src_dir/cua-launch-helper" "$app_dir/Contents/Helpers/cua-launch-helper"
-            chmod +x "$app_dir/Contents/MacOS/cua-driver" "$app_dir/Contents/MacOS/cua-cursor-theme"
+            chmod +x "$app_dir/Contents/MacOS/cua-driver"
             chmod 0755 "$app_dir/Contents/Helpers/cua-launch-helper"
             # Stamp the release version into Info.plist so the bundle
             # version tracks the tag instead of whatever was last
@@ -1111,23 +1095,6 @@ jobs:
           assert actual.get("com.apple.security.automation.apple-events") is True
           assert actual.get("com.apple.security.device.screen-capture") is True
           PY
-            codesign -d --entitlements - --xml \
-              "$app_dir/Contents/MacOS/cua-cursor-theme" \
-              > "release/actual-packaged-cursor-entitlements-${variant}.plist"
-            python3 - "release/actual-packaged-cursor-entitlements-${variant}.plist" <<'PY'
-          import os
-          import plistlib
-          import sys
-
-          path = sys.argv[1]
-          if os.path.getsize(path) == 0:
-              actual = {}
-          else:
-              with open(path, "rb") as handle:
-                  actual = plistlib.load(handle)
-          assert "com.apple.application-identifier" not in actual
-          assert "keychain-access-groups" not in actual
-          PY
             codesign --verify --strict --verbose=2 "$app_dir"
 
             # notarytool wants a zip (or .dmg / .pkg). Build one per bundle.
@@ -1186,7 +1153,6 @@ jobs:
             # that download by arch still get the universal slice
             # (matches the Swift `cd-swift-cua-driver.yml` convention).
             cp release/universal/cua-driver "release/${STAGE}/"
-            cp release/universal/cua-cursor-theme "release/${STAGE}/"
             cp release/universal/libcua_driver_sdk.dylib "release/${STAGE}/"
             cp release/universal/cua_driver_node_runtime.node "release/${STAGE}/"
             cp include/cua_driver_abi.h "release/${STAGE}/"
@@ -1203,7 +1169,7 @@ jobs:
           # single-architecture slices for Python wheels and npm native packages.
           for VARIANT in universal arm64 x86_64; do
             tar -czf "release/cua-driver-rs-${VERSION}-darwin-${VARIANT}-binary.tar.gz" \
-              -C "release/${VARIANT}" cua-driver cua-cursor-theme libcua_driver_sdk.dylib cua_driver_node_runtime.node \
+              -C "release/${VARIANT}" cua-driver libcua_driver_sdk.dylib cua_driver_node_runtime.node \
               -C ../../include cua_driver_abi.h
           done
           # Slim single-architecture CLI tarballs for install.sh: ship only the

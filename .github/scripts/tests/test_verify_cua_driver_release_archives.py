@@ -106,7 +106,7 @@ def test_slim_cli_archives_reject_bundled_sdk_libraries(
         verify_release_archives(tmp_path, VERSION)
 
 
-def test_missing_cursor_theme_fails_with_archive_and_member(
+def test_missing_app_binary_fails_with_archive_and_member(
     tmp_path: Path,
 ) -> None:
     contracts = _write_valid_release(tmp_path)
@@ -114,7 +114,7 @@ def test_missing_cursor_theme_fails_with_archive_and_member(
         contract for contract in contracts if contract.filename.endswith("darwin-universal.tar.gz")
     )
     missing = (
-        f"cua-driver-rs-{VERSION}-darwin-universal/CuaDriver.app/Contents/MacOS/cua-cursor-theme"
+        f"cua-driver-rs-{VERSION}-darwin-universal/CuaDriver.app/Contents/MacOS/cua-driver"
     )
     broken = ArchiveContract(
         target.filename,

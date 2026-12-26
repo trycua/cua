@@ -985,9 +985,6 @@ else
     VERSION="${TAG#${TAG_PREFIX}}"
 fi
 
-# Releases through 0.12.6 predate semantic cursor themes.
-# Newer releases must contain both packaged copies.
-CURSOR_THEME_REQUIRED_FROM="0.12.7"
 version_is_at_least() {
     local version="$1" minimum="$2"
     local v_major v_minor v_patch m_major m_minor m_patch
@@ -1022,8 +1019,8 @@ print_downgrade_notice() {
 # Prefer the slim architecture-matched CLI archive (`*-<label>-cli.tar.gz`):
 #   macOS — single-arch signed/notarized `CuaDriver.app/` + notices (omits the
 #     SDK dylib, Node addon, duplicate bare CLI binary, and unused CPU arch).
-#   Linux — standalone `cua-driver`, `cua-cursor-theme`, `wayland-helper`, and
-#     notices (omits the SDK library, Node addon, and ABI header).
+#   Linux — standalone `cua-driver`, `wayland-helper`, and notices
+#     (omits the SDK library, Node addon, and ABI header).
 #
 # When the slim archive returns HTTP 404 (historical releases before slim
 # packaging, or mirrors carrying only legacy assets), fall back to the legacy
@@ -1290,24 +1287,21 @@ tar -xzf "$TMP_DIR/$TARBALL" -C "$TMP_DIR"
 #       ├── LICENSE
 #       └── THIRD_PARTY_NOTICES.md
 #   Linux slim CLI and legacy bare-runtime tarballs expand to archive root:
-#     cua-driver, cua-cursor-theme, and wayland-helper/ at the root.
+#     cua-driver and wayland-helper/ at the root.
 case "$LABEL" in
     darwin-*)
         if [[ "$TARBALL" == *-cli.tar.gz ]]; then
             STAGE="cua-driver-rs-${VERSION}-${LABEL}-cli"
             SRC_APP="$TMP_DIR/$STAGE/$APP_NAME"
             SRC="$SRC_APP/Contents/MacOS/$BINARY_NAME"
-            SRC_THEME="$SRC_APP/Contents/MacOS/cua-cursor-theme"
         else
             STAGE="cua-driver-rs-${VERSION}-darwin-universal"
             SRC="$TMP_DIR/$STAGE/$BINARY_NAME"
-            SRC_THEME="$TMP_DIR/$STAGE/cua-cursor-theme"
             SRC_APP="$TMP_DIR/$STAGE/$APP_NAME"
         fi
         ;;
     *)
         SRC="$TMP_DIR/$BINARY_NAME"
-        SRC_THEME="$TMP_DIR/cua-cursor-theme"
         SRC_WAYLAND_HELPER="$TMP_DIR/wayland-helper"
         SRC_APP=""
         ;;
@@ -1316,23 +1310,6 @@ if [[ ! -f "$SRC" ]]; then
     err "expected $BINARY_NAME in tarball but didn't find it"
     ls -la "$TMP_DIR"
     exit 1
-fi
-THEME_AVAILABLE=1
-if [[ ! -f "$SRC_THEME" ]] || {
-    [[ -n "$SRC_APP" ]] &&
-    [[ ! -f "$SRC_APP/Contents/MacOS/cua-cursor-theme" ]]
-}; then
-    THEME_AVAILABLE=0
-fi
-if [[ "$THEME_AVAILABLE" == "0" ]] && version_is_at_least \
-    "$VERSION" "$CURSOR_THEME_REQUIRED_FROM"; then
-    err "expected cua-cursor-theme in tarball but didn't find it"
-    ls -la "$TMP_DIR"
-    exit 1
-fi
-if [[ "$THEME_AVAILABLE" == "0" ]]; then
-    printf 'warning: release %s predates cua-cursor-theme; installing without custom cursor themes\n' \
-        "$VERSION" >&2
 fi
 
 if [[ "$CHANNEL_EXPLICIT" == "1" ]]; then
@@ -1616,9 +1593,6 @@ else
 
     mkdir -p "$VERSIONED_DIR"
     install -m 0755 "$SRC" "$VERSIONED_DIR/$BINARY_NAME"
-    if [[ "$THEME_AVAILABLE" == "1" ]]; then
-        install -m 0755 "$SRC_THEME" "$VERSIONED_DIR/cua-cursor-theme"
-    fi
     if [[ -d "${SRC_WAYLAND_HELPER:-}" ]]; then
         mkdir -p "$VERSIONED_DIR/wayland-helper"
         cp -R "$SRC_WAYLAND_HELPER/." "$VERSIONED_DIR/wayland-helper/"

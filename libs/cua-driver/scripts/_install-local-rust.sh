@@ -237,20 +237,15 @@ if [ -n "${CUA_E2E_DESKTOP:-}" ]; then
     fi
     python3 "$REPO_ROOT/../../../scripts/ci/lib/desktop_e2e.py" restore driver
 elif [ "$BUILD_CONFIG" = "release" ]; then
-    cargo build --release -p cua-driver -p cursor-theme-cli
+    cargo build --release -p cua-driver
 else
-    cargo build -p cua-driver -p cursor-theme-cli
+    cargo build -p cua-driver
 fi
 
 BUILT_BINARY="$BUILD_TARGET_DIR/$BUILD_CONFIG/cua-driver"
-BUILT_THEME_BINARY="$BUILD_TARGET_DIR/$BUILD_CONFIG/cua-cursor-theme"
 BUILT_LAUNCH_HELPER_BINARY="$BUILD_TARGET_DIR/$BUILD_CONFIG/cua-launch-helper"
 if [ ! -x "$BUILT_BINARY" ]; then
     echo "${RED}Error: build produced no binary at $BUILT_BINARY${NORMAL}"
-    exit 1
-fi
-if [ ! -x "$BUILT_THEME_BINARY" ]; then
-    echo "${RED}Error: build produced no cursor-theme compiler at $BUILT_THEME_BINARY${NORMAL}"
     exit 1
 fi
 if [ "$OS" = "Darwin" ] && [ ! -x "$BUILT_LAUNCH_HELPER_BINARY" ]; then
@@ -290,7 +285,6 @@ stage_binary() {
     mv -f "$stage_tmp" "$stage_dest"
 }
 stage_binary "$BUILT_BINARY" "$VERSIONED_DIR/cua-driver-local"
-stage_binary "$BUILT_THEME_BINARY" "$VERSIONED_DIR/cua-cursor-theme"
 if [ "$OS" = "Darwin" ]; then
     stage_binary "$BUILT_LAUNCH_HELPER_BINARY" "$VERSIONED_DIR/cua-launch-helper"
 fi
@@ -310,8 +304,6 @@ if [ "$OS" = "Darwin" ]; then
     if command -v codesign >/dev/null 2>&1; then
         codesign --force --sign - "$VERSIONED_DIR/cua-driver-local" 2>/dev/null \
             || echo "${YELLOW}warning: codesign --force --sign - failed; first run may fail with SIGKILL on macOS 26+${NORMAL}" >&2
-        codesign --force --sign - "$VERSIONED_DIR/cua-cursor-theme" 2>/dev/null \
-            || echo "${YELLOW}warning: cursor-theme sidecar signing failed${NORMAL}" >&2
         codesign --force --options runtime,library \
             --identifier com.trycua.driver.launch-helper \
             --sign - "$VERSIONED_DIR/cua-launch-helper" 2>/dev/null \
@@ -417,10 +409,8 @@ if [ "$OS" = "Darwin" ]; then
     mkdir -p "$APP_STAGE/Contents/MacOS" "$APP_STAGE/Contents/Helpers"
     cp -R "$SKELETON/Contents/." "$APP_STAGE/Contents/"
     cp "$VERSIONED_DIR/cua-driver-local" "$APP_STAGE/Contents/MacOS/cua-driver-local"
-    cp "$VERSIONED_DIR/cua-cursor-theme" "$APP_STAGE/Contents/MacOS/cua-cursor-theme"
     cp "$VERSIONED_DIR/cua-launch-helper" "$APP_STAGE/Contents/Helpers/cua-launch-helper"
     chmod +x "$APP_STAGE/Contents/MacOS/cua-driver-local"
-    chmod +x "$APP_STAGE/Contents/MacOS/cua-cursor-theme"
     chmod 0755 "$APP_STAGE/Contents/Helpers/cua-launch-helper"
     rm -f "$APP_STAGE/Contents/MacOS/.gitkeep"
     PREVIOUS_REQUIREMENT=""

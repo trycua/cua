@@ -9,12 +9,9 @@
 //! backend lives in the `serve` daemon selected at compile time.
 //!
 //! Extra CLI flags (consumed here, not by MCP):
-//!   --cursor-theme <installed-theme-id>   installed cursor theme
-//!   --cursor-reduced-motion <auto|on|off> accessibility motion preference
-//!   --no-overlay                          start with overlay disabled
-//!   --glide-ms     <f64>                  glide duration override
-//!   --dwell-ms     <f64>                  post-click dwell override
-//!   --idle-hide-ms <f64>                  idle-hide timeout override
+//!   --cursor-reduced-motion <auto|on|off> `on` moves the cursor without gliding
+//!   --no-overlay                          run without the cursor overlay
+//!   --idle-hide-ms <f64>                  idle time before the cursor fades, 0 for never
 //!
 //! Every OS runs the same `main` and command dispatch; `platform_main` holds
 //! the per-OS hooks. On macOS, `serve` keeps AppKit work on the main thread
@@ -184,40 +181,6 @@ fn run_telemetry_command(command: cli::TelemetryCommand) {
             }
         },
     }
-}
-
-fn run_cursor_theme_command(args: &[String]) -> ! {
-    let executable = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(error) => {
-            eprintln!("cua-driver: cannot locate cursor-theme compiler: {error}");
-            cli::exit(1);
-        }
-    };
-    // On macOS, current_exe can retain the launch symlink. Find the compiler
-    // beside the actual driver rather than beside its PATH entry.
-    let executable = executable.canonicalize().unwrap_or(executable);
-    let binary_name = if cfg!(target_os = "windows") {
-        "cua-cursor-theme.exe"
-    } else {
-        "cua-cursor-theme"
-    };
-    let sidecar = executable
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join(binary_name);
-    let status = match std::process::Command::new(&sidecar).args(args).status() {
-        Ok(status) => status,
-        Err(error) => {
-            eprintln!(
-                "cua-driver: cursor-theme compiler is unavailable at {}: {error}",
-                sidecar.display()
-            );
-            eprintln!("Reinstall Cua Driver so the matching authoring sidecar is present.");
-            cli::exit(1);
-        }
-    };
-    cli::exit(status.code().unwrap_or(1));
 }
 
 // ── Public SDK runtime host ──────────────────────────────────────────────
@@ -741,9 +704,6 @@ fn dispatch() -> i32 {
         }
         cli::Command::Perception { args } => {
             perception_cli::run(&args);
-        }
-        cli::Command::CursorTheme { args } => {
-            run_cursor_theme_command(&args);
         }
         cli::Command::Config {
             subcommand,

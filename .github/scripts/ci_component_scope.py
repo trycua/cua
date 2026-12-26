@@ -55,8 +55,7 @@ DRIVER_PLATFORM = {
 }
 # Driver crates every OS compiles.
 DRIVER_COMMON = (
-    "cua-driver-core", "cua-driver-contract", "cua-driver-sdk", "cua-cursor-motion",
-    "cursor-overlay",
+    "cua-driver-core", "cua-driver-contract", "cua-driver-sdk", "cursor-overlay",
 )
 
 LANES = {

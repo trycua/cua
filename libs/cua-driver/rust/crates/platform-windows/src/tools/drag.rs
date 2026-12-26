@@ -8,37 +8,7 @@ use serde_json::json;
 
 #[cfg(test)]
 use super::impl_::ToolState;
-use super::impl_::{
-    bitmap_to_screen, overlay_glide_to, pin_overlay_above, resolve_cursor_key, screenshot_scale,
-};
-
-async fn track_overlay_drag(
-    key: String,
-    from: (f64, f64),
-    to: (f64, f64),
-    duration_ms: u64,
-    steps: usize,
-) {
-    if key.is_empty() || !crate::overlay::is_enabled(&key) {
-        return;
-    }
-    crate::overlay::send_command(
-        key.clone(),
-        cursor_overlay::OverlayCommand::SetPressed(true),
-    );
-    let steps = steps.max(1);
-    let step_delay = std::time::Duration::from_millis(duration_ms / steps as u64);
-    for index in 0..=steps {
-        let t = index as f64 / steps as f64;
-        let x = from.0 + (to.0 - from.0) * t;
-        let y = from.1 + (to.1 - from.1) * t;
-        crate::overlay::send_command(key.clone(), cursor_overlay::track_pointer_command(x, y));
-        if index < steps && !step_delay.is_zero() {
-            tokio::time::sleep(step_delay).await;
-        }
-    }
-    crate::overlay::send_command(key, cursor_overlay::OverlayCommand::SetPressed(false));
-}
+use super::impl_::{bitmap_to_screen, pin_overlay_above, resolve_cursor_key, screenshot_scale};
 
 impl super::backend::Native {
     pub(super) async fn deliver_drag(&self, drag: cua_driver_core::os_backend::Drag) -> ToolResult {
@@ -78,8 +48,8 @@ impl super::backend::Native {
                     &modifier_refs,
                 )
             });
-            let visual_drag = track_overlay_drag(
-                cursor_key.clone(),
+            let visual_drag = self.state.cursor_registry.drag(
+                &cursor_key,
                 (f64::from(from_x), f64::from(from_y)),
                 (f64::from(to_x), f64::from(to_y)),
                 duration_ms,
@@ -165,17 +135,15 @@ impl super::backend::Native {
             let target = hwnd;
             let btn = button.clone();
             pin_overlay_above(&cursor_key, hwnd);
-            overlay_glide_to(&cursor_key, sx_from as f64, sy_from as f64, None);
+            self.state
+                .cursor_registry
+                .aim(&cursor_key, sx_from as f64, sy_from as f64);
             if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "drag") {
                 return refusal;
             }
-            crate::overlay::send_command(
-                cursor_key.clone(),
-                cursor_overlay::OverlayCommand::ClickPulse {
-                    x: sx_from as f64,
-                    y: sy_from as f64,
-                },
-            );
+            self.state
+                .cursor_registry
+                .click(&cursor_key, sx_from as f64, sy_from as f64);
             let inj = spawn_blocking(move || {
                 crate::input::inject::inject_drag_screen(
                     target,
@@ -187,8 +155,8 @@ impl super::backend::Native {
                     &btn,
                 )
             });
-            let visual_drag = track_overlay_drag(
-                cursor_key.clone(),
+            let visual_drag = self.state.cursor_registry.drag(
+                &cursor_key,
                 (f64::from(sx_from), f64::from(sy_from)),
                 (f64::from(sx_to), f64::from(sy_to)),
                 duration_ms,
@@ -232,8 +200,8 @@ impl super::backend::Native {
                     &modifier_refs,
                 )
             });
-            let visual_drag = track_overlay_drag(
-                cursor_key.clone(),
+            let visual_drag = self.state.cursor_registry.drag(
+                &cursor_key,
                 (f64::from(sx_from), f64::from(sy_from)),
                 (f64::from(sx_to), f64::from(sy_to)),
                 duration_ms,
@@ -292,17 +260,15 @@ impl super::backend::Native {
         // Move the agent cursor to the drag-start, show the press state, and
         // track the same interpolated step count and duration while the
         // posted-message drag runs.
-        overlay_glide_to(&cursor_key, sx_from as f64, sy_from as f64, None);
+        self.state
+            .cursor_registry
+            .aim(&cursor_key, sx_from as f64, sy_from as f64);
         if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "drag") {
             return refusal;
         }
-        crate::overlay::send_command(
-            cursor_key.clone(),
-            cursor_overlay::OverlayCommand::ClickPulse {
-                x: sx_from as f64,
-                y: sy_from as f64,
-            },
-        );
+        self.state
+            .cursor_registry
+            .click(&cursor_key, sx_from as f64, sy_from as f64);
 
         let button_c = button.clone();
         let result = spawn_blocking(move || {
@@ -320,8 +286,8 @@ impl super::backend::Native {
                 &button_c,
             )
         });
-        let visual_drag = track_overlay_drag(
-            cursor_key.clone(),
+        let visual_drag = self.state.cursor_registry.drag(
+            &cursor_key,
             (f64::from(sx_from), f64::from(sy_from)),
             (f64::from(sx_to), f64::from(sy_to)),
             duration_ms,

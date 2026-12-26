@@ -39,6 +39,7 @@ use crate::key_focus_guard::{stacked, KEY_FOCUS};
 use crate::window_change_detector::WindowChangeDetector;
 use crate::windows::ActionWindowSnapshot;
 use cua_driver_core::security_prompt::PromptInput;
+use cursor_overlay::{CursorRegistry, OverlayCommand, OVERLAY};
 
 use super::action_common::{
     input_refusal, run_guarded, run_input, BackgroundPixelFocus, KnownTarget,
@@ -1002,10 +1003,12 @@ impl super::backend::Native {
         let windows =
             super::desktop_pointer_guard::check_keeping_windows("click", call, vec![(x, y)])
                 .await?;
-        if Dispatch::draw_cursor() {
+        let cursors = &self.state.cursor_registry;
+        let cursor_key = super::cursor_tools::resolve_cursor_key(call);
+        let draws = Dispatch::draw_cursor();
+        if draws {
             let overlay_started = std::time::Instant::now();
-            let cursor_key = super::cursor_tools::resolve_cursor_key(call);
-            show_press(&self.state, &cursor_key, (x, y), None);
+            cursors.aim(&cursor_key, x, y);
             timings.overlay = timings.overlay.saturating_add(elapsed_ms(overlay_started));
         }
         let deliver_started = std::time::Instant::now();
@@ -1032,6 +1035,9 @@ impl super::backend::Native {
         timings.deliver = elapsed_ms(deliver_started);
         apps::invalidate_frontmost_pid_cache();
         clicked?;
+        if draws {
+            cursors.click(&cursor_key, x, y);
+        }
         let button_label = match button {
             "right" => "right-click",
             "middle" => "middle-click",
@@ -1472,15 +1478,16 @@ impl super::backend::Native {
         let fg = delivery_mode.is_foreground() && window_id.is_some();
         let background_wid = window_id.filter(|_| !fg);
         let (x, y) = aim.screen;
-        let overlay = |command| crate::cursor::overlay::send_command(cursor_key.clone(), command);
+        let cursors = &self.state.cursor_registry;
+        let draws = Dispatch::draw_cursor();
 
         // Pin the overlay above the target window BEFORE animating so
         // the cursor is already sandwiched correctly while it glides in.
         // Both PX deliveries below (AX hit-test and routed events) share
         // this glide, so the cursor shows whichever one lands the click.
         let overlay_started = std::time::Instant::now();
-        let pinned_window = if let Some(wid) = window_id.filter(|_| Dispatch::draw_cursor()) {
-            overlay(cursor_overlay::OverlayCommand::PinAbove(wid.into()));
+        let pinned_window = if let Some(wid) = window_id.filter(|_| draws) {
+            OVERLAY.send(&cursor_key, OverlayCommand::PinAbove(wid.into()));
             Some(wid)
         } else {
             None
@@ -1495,9 +1502,9 @@ impl super::backend::Native {
             timings.menu_check = elapsed_ms(menu_started);
             under_point = checked?;
         }
-        if Dispatch::draw_cursor() {
+        if draws {
             let overlay_started = std::time::Instant::now();
-            show_press(&self.state, &cursor_key, (x, y), None);
+            cursors.aim(&cursor_key, x, y);
             timings.overlay = timings.overlay.saturating_add(elapsed_ms(overlay_started));
         }
 
@@ -1518,7 +1525,9 @@ impl super::backend::Native {
             timings.hit_test = elapsed_ms(hit_started);
             match pressed {
                 Ok(result) => {
-                    overlay(cursor_overlay::OverlayCommand::ClickPulse { x, y });
+                    if draws {
+                        cursors.click(&cursor_key, x, y);
+                    }
                     return Ok(result);
                 }
                 Err(failed) if focus_only => {
@@ -1669,7 +1678,9 @@ impl super::backend::Native {
 
         // Pulse only after the activation settle so it visually coincides
         // with the real target click rather than the private focus prelude.
-        overlay(cursor_overlay::OverlayCommand::ClickPulse { x, y });
+        if draws {
+            cursors.click(&cursor_key, x, y);
+        }
 
         let button_label = match (button.as_str(), count) {
             ("right", _) => "right-click",
@@ -1750,14 +1761,6 @@ impl super::backend::Native {
             }),
         ))
     }
-}
-
-/// Glide the agent cursor `key` to a point and note the press there, for the
-/// overlay and the viewers that follow it.
-fn show_press(state: &ToolState, key: &str, (x, y): (f64, f64), frame: Option<[f64; 4]>) {
-    crate::cursor::overlay::animate_cursor_to(key.to_owned(), x, y, frame);
-    state.cursor_registry.update_position(key, x, y);
-    state.cursor_registry.note_press(key, x, y);
 }
 
 /// Hand the user's frontmost app, key window and key focus back after a pixel
@@ -2305,11 +2308,10 @@ impl ElementClick {
         }
 
         if let Some(center) = center.filter(|_| !self.cursor_key.is_empty()) {
-            crate::cursor::overlay::send_command(
-                self.cursor_key.clone(),
-                cursor_overlay::OverlayCommand::PinAbove(wid.into()),
-            );
-            show_press(state, &self.cursor_key, center, target.frame);
+            OVERLAY.send(&self.cursor_key, OverlayCommand::PinAbove(wid.into()));
+            state
+                .cursor_registry
+                .aim(&self.cursor_key, center.0, center.1);
         }
         // What the gate read is reused only when it was read at once.
         let gate = gate.filter(|gate| !gate.retried);
@@ -2323,7 +2325,11 @@ impl ElementClick {
                 .and_then(|gate| gate.window)
                 .map(|window| window.bounds);
             return Err(match self.pointer_click(center, bounds) {
-                Ok(delivery) => element_pointer_result(pid, idx, gesture, delivery),
+                Ok(delivery) => {
+                    let cursors = &state.cursor_registry;
+                    cursors.click(&self.cursor_key, center.0, center.1);
+                    element_pointer_result(pid, idx, gesture, delivery)
+                }
                 Err(error) => self.error(error, gesture),
             });
         }
@@ -3181,10 +3187,8 @@ fn perform_ax_click(
         ));
     }
     if let Some((x, y)) = center {
-        crate::cursor::overlay::send_command(
-            click.cursor_key.clone(),
-            cursor_overlay::OverlayCommand::ClickPulse { x, y },
-        );
+        CursorRegistry::emit_cursor_event(&click.cursor_key, x, y, true);
+        OVERLAY.send(&click.cursor_key, OverlayCommand::ClickPulse { x, y });
     }
     Ok(AxClickOutcome {
         summary,

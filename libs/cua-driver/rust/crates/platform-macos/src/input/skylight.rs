@@ -7050,17 +7050,17 @@ mod repin_tests {
 
     #[test]
     fn delivering_to_an_already_front_window_re_pins_the_overlay_after_the_event() {
-        let _serial = crate::cursor::overlay::REPIN_TEST_LOCK.lock().unwrap();
-        crate::cursor::overlay::take_repin_request();
+        use crate::cursor::overlay::REPINS;
+        let before = REPINS.get();
         let mut delivered = false;
         let result = deliver_then_repin_overlay(|| {
             delivered = true;
             // Not requested before the event has been delivered.
-            assert!(!crate::cursor::overlay::take_repin_request());
+            assert_eq!(REPINS.get(), before);
             Ok(())
         });
         assert!(result.is_ok() && delivered);
-        assert!(crate::cursor::overlay::take_repin_request());
+        assert_eq!(REPINS.get(), before + 1);
     }
 }
 

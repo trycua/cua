@@ -100,12 +100,10 @@ def tarball(version: str, driver: bytes = b"#!/bin/sh\nexit 0\n") -> tuple[str, 
     name = f"cua-driver-rs-{version}-linux-x86_64-binary.tar.gz"
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-        for member in ("cua-driver", "cua-cursor-theme"):
-            body = driver if member == "cua-driver" else b"#!/bin/sh\nexit 0\n"
-            info = tarfile.TarInfo(member)
-            info.size = len(body)
-            info.mode = 0o755
-            archive.addfile(info, io.BytesIO(body))
+        info = tarfile.TarInfo("cua-driver")
+        info.size = len(driver)
+        info.mode = 0o755
+        archive.addfile(info, io.BytesIO(driver))
     return name, buffer.getvalue()
 
 

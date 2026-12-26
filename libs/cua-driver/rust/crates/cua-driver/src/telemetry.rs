@@ -433,8 +433,6 @@ pub fn inspect_event(event_name: &str) -> Result<Value, String> {
             ("used_config_write", Value::Bool(false)),
             ("cursor_outcome_observed", Value::Bool(true)),
             ("cursor_overlay_enabled_at_end", Value::Bool(true)),
-            ("cursor_theme", Value::String("default".into())),
-            ("cursor_motion_customized", Value::Bool(false)),
             ("multi_cursor_bucket", Value::String("1".into())),
             ("observed_multiple_transports", Value::Bool(false)),
             ("client_kind", Value::String("mcp".into())),
@@ -650,7 +648,7 @@ impl AgentSessionState {
         reason: cua_driver_core::session::SessionEndReason,
         cursor: Option<cua_driver_core::session::CursorOutcomeObservation>,
     ) -> Map<String, Value> {
-        use cua_driver_core::session::{CursorThemeCategory, SessionEndReason};
+        use cua_driver_core::session::SessionEndReason;
         let end_reason = match reason {
             SessionEndReason::Explicit => "explicit",
             SessionEndReason::IdleTimeout => "idle_timeout",
@@ -661,15 +659,8 @@ impl AgentSessionState {
             observed: false,
             enabled: false,
             visible: false,
-            theme: CursorThemeCategory::Unknown,
-            motion_customized: false,
             active_cursor_count: 0,
         });
-        let cursor_theme = match cursor.theme {
-            CursorThemeCategory::Default => "default",
-            CursorThemeCategory::Custom => "custom",
-            CursorThemeCategory::Unknown => "unknown",
-        };
         bounded_properties(&[
             ("end_reason", Value::String(end_reason.into())),
             (
@@ -711,11 +702,6 @@ impl AgentSessionState {
             ),
             ("cursor_outcome_observed", Value::Bool(cursor.observed)),
             ("cursor_overlay_enabled_at_end", Value::Bool(cursor.enabled)),
-            ("cursor_theme", Value::String(cursor_theme.into())),
-            (
-                "cursor_motion_customized",
-                Value::Bool(cursor.motion_customized),
-            ),
             (
                 "multi_cursor_bucket",
                 Value::String(cursor_count_bucket(cursor.active_cursor_count).into()),
@@ -3614,8 +3600,6 @@ mod tests {
                 observed: true,
                 enabled: true,
                 visible: true,
-                theme: cua_driver_core::session::CursorThemeCategory::Custom,
-                motion_customized: true,
                 active_cursor_count: 3,
             }),
         );
@@ -3627,8 +3611,6 @@ mod tests {
         assert_eq!(properties["had_successful_computer_action"], true);
         assert_eq!(properties["used_browser"], false);
         assert_eq!(properties["browser_refusal_count_bucket"], "0");
-        assert_eq!(properties["cursor_theme"], "custom");
-        assert_eq!(properties["cursor_motion_customized"], true);
         assert_eq!(properties["multi_cursor_bucket"], "3_5");
         assert_eq!(properties["observed_multiple_transports"], true);
         assert_eq!(properties["client_kind"], "python_sdk");

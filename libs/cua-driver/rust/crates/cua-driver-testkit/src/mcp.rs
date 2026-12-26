@@ -130,7 +130,7 @@ impl McpDriver {
     }
 
     /// Spawn a named overlay-enabled driver with environment variables scoped
-    /// to this child (e.g. `CUA_OVERLAY_DEBUG=1` for visual regression checks).
+    /// to this child.
     pub fn spawn_named_with_overlay_and_env(
         recording_label: &str,
         env: &[(&str, &str)],

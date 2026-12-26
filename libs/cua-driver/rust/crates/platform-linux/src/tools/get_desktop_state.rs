@@ -3,7 +3,7 @@
 
 use cua_driver_core::os_backend::DesktopImage;
 use cua_driver_core::protocol::ToolResult;
-use cursor_overlay::capture_exclusion::AgentOverlayCapture;
+use cursor_overlay::capture_exclusion::{AgentOverlayCapture, ResidualCheck};
 use serde_json::{json, Value};
 
 use super::impl_::{
@@ -16,17 +16,15 @@ fn capture_display(max_image_dimension: Option<u32>) -> anyhow::Result<DesktopIm
     let ((image, coverage), overlay_capture) =
         cursor_overlay::capture_exclusion::capture_excluding_overlays(
             &crate::overlay_capture::OverlayExcluder,
-            |hidden| {
-                let (image, coverage) = match &layout {
+            |_| {
+                let capture = match &layout {
                     Some(plan) if plan.composite => (
                         plan.backend.compose_display(&plan.frame)?,
                         crate::capture::DisplayCoverage::Screen,
                     ),
                     _ => crate::desktop::desktop().capture_display()?,
                 };
-                let (image, residual) =
-                    crate::overlay_capture::verify_hidden_image_region(image, Some((0, 0)), hidden);
-                Ok::<_, anyhow::Error>(((image, coverage), residual))
+                Ok::<_, anyhow::Error>((capture, ResidualCheck::Clean))
             },
         )?;
     let overlay_capture = overlay_report(coverage, overlay_capture);

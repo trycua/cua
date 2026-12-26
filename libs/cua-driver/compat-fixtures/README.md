@@ -47,6 +47,14 @@ appended as ordinal 3. `GetWindowStateInput.max_image_dimension` is appended to
 the existing record fields. Future UniFFI enum variants and record fields must
 remain append-only unless an explicit compatibility decision says otherwise.
 
+The agent cursor has one built-in look and one glide. The `motion` and `theme`
+fields of `SetAgentCursorInput`, `cursor_motion` and `cursor_theme` of
+`StartSessionInput`, the matching output fields and types, and the cursor motion
+planner (`CursorTrajectory`, `plan_cursor_move` and related items) are removed
+from the contract and both SDKs. Their records are encoded without the removed
+fields, so upgrade the bindings and the native library together. The TypeScript
+fixture drops `CursorTrajectoryLike`; no baseline application used these items.
+
 RFC 2549 independently accepts one additive CLI change: `cua-driver mcp
 --direct`. Bare MCP behavior remains platform-defined (direct on Windows and
 Linux, signed app service on macOS), while `--socket` continues to select an

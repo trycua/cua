@@ -27,12 +27,11 @@ use cua_spacesd_session::ServerRuntime;
 /// overlay could not exist on macOS at all.
 ///
 /// This is the shape cua-driver's own `main.rs` uses for its daemon (build the
-/// driver, which initializes the overlay channel; spawn the async work on a
+/// driver, which sets the overlay up; spawn the async work on a
 /// plain thread; that thread owns process exit; park main in the AppKit loop).
 /// Following that precedent rather than inventing one matters because the
-/// ordering is load-bearing: the overlay channel must be initialized *before*
-/// main parks, or `run_on_main_thread` finds no receiver and parks forever
-/// without rendering. Here `run()` constructs the provider bundle (and with it
+/// ordering is load-bearing: the overlay must be set up *before* main parks, or
+/// `run_on_main_thread` never renders. Here `run()` constructs the provider bundle (and with it
 /// the driver registry that calls `overlay::init`) before it ever serves, and
 /// the ready handshake below blocks main until that has happened.
 ///
@@ -72,15 +71,14 @@ pub fn main(args: Vec<String>) {
     // Block until the provider bundle (and with it `cursor::overlay::init`)
     // exists. Not a sleep and not a poll: the provider signals this from the
     // same function that initializes the overlay, so the ordering holds in
-    // every daemon mode. Entering the AppKit loop first would take the command
-    // receiver before it was installed and park forever without rendering.
+    // every daemon mode. Entered first, the AppKit loop would run without the
+    // overlay.
     cua_spacesd_desktop::wait_for_overlay_ready();
     platform_macos::cursor::overlay::run_on_main_thread();
 }
 
-/// Platforms whose overlay needs no main-thread dispatch. Windows and Linux
-/// overlays spawn their own loop thread from inside registry construction
-/// (`overlay::run_on_thread()`), so the daemon keeps the ordinary shape.
+/// Platforms whose overlay needs no main-thread dispatch. Registry construction
+/// starts it on its own threads, so the daemon keeps the ordinary shape.
 #[cfg(not(target_os = "macos"))]
 pub fn main(args: Vec<String>) {
     let runtime = tokio::runtime::Builder::new_multi_thread()

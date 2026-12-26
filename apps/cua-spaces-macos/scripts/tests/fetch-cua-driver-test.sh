@@ -15,10 +15,9 @@ trap 'rm -rf "$work"; rm -rf "$here/.build/cua-driver/9.9.9-test"' EXIT
 
 mkdir -p "$work/src" "$work/srv"
 printf '#!/bin/sh\necho driver\n' >"$work/src/cua-driver"
-printf '#!/bin/sh\necho theme\n' >"$work/src/cua-cursor-theme"
 chmod 0755 "$work/src/"*
 asset=cua-driver-rs-9.9.9-test-darwin-universal-binary.tar.gz
-tar -czf "$work/srv/$asset" -C "$work/src" cua-driver cua-cursor-theme
+tar -czf "$work/srv/$asset" -C "$work/src" cua-driver
 bytes="$(stat -f %z "$work/srv/$asset")"
 sha="$(shasum -a 256 "$work/srv/$asset" | awk '{print $1}')"
 
@@ -39,17 +38,17 @@ fails_with() { # expected-message
   case "$out" in *"$1"*) echo "ok: $1" ;; *) echo "FAIL: wanted '$1', got: $out" >&2; exit 1 ;; esac
 }
 
-table $((bytes + 1)) "$sha" '["cua-driver", "cua-cursor-theme"]'
+table $((bytes + 1)) "$sha" '["cua-driver"]'
 fails_with "bytes, cua-driver.release.json says $((bytes + 1))"
 
-table "$bytes" "0000000000000000000000000000000000000000000000000000000000000000" '["cua-driver", "cua-cursor-theme"]'
+table "$bytes" "0000000000000000000000000000000000000000000000000000000000000000" '["cua-driver"]'
 fails_with "has SHA-256 $sha"
 
-table "$bytes" "$sha" '["cua-driver", "cua-cursor-theme", "missing-helper"]'
+table "$bytes" "$sha" '["cua-driver", "missing-helper"]'
 fails_with "lacks one of"
 
 # Size and checksum match, but the files are unsigned shell scripts.
-table "$bytes" "$sha" '["cua-driver", "cua-cursor-theme"]'
+table "$bytes" "$sha" '["cua-driver"]'
 fails_with "is not signed by Cua's Developer ID (team YCK386LBJ7)"
 
 # The committed table names a real release asset and every field.

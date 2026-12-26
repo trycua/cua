@@ -24,6 +24,7 @@
 use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
+use cursor_overlay::capture_exclusion::ResidualCheck;
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -82,21 +83,21 @@ pub(crate) fn screenshot_window_image_with_overlay_report(
     cursor_overlay::capture_exclusion::AgentOverlayCapture,
 )> {
     require_x11_capture_unlocked()?;
-    let overlay_live = crate::overlay::x11_overlay_live();
-    crate::overlay_capture::capture_window_excluding_overlay(
+    if let Some(image) = capture_via_xshm_offscreen(xid) {
+        let report = crate::overlay_capture::offscreen_window_capture_report();
+        return Ok((image, report));
+    }
+    cursor_overlay::capture_exclusion::capture_excluding_overlays(
         &crate::overlay_capture::OverlayExcluder,
-        overlay_live,
-        || capture_via_xshm_offscreen(xid),
-        || crate::x11::window_info(xid).map(|w| (w.x, w.y)),
-        || {
-            capture_window_with_backends(
+        |_| {
+            let image = capture_window_with_backends(
                 xid,
                 capture_via_xshm,
                 capture_via_persistent_xgetimage,
                 capture_via_import,
-            )
+            )?;
+            Ok((image, ResidualCheck::Clean))
         },
-        crate::overlay_capture::verify_hidden_image_region,
     )
 }
 
@@ -1349,7 +1350,7 @@ pub(crate) fn screenshot_root_region_image_with_overlay_report(
     require_x11_capture_unlocked()?;
     cursor_overlay::capture_exclusion::capture_excluding_overlays(
         &crate::overlay_capture::OverlayExcluder,
-        |hidden| {
+        |_| {
             let (conn, screen_num) = RustConnection::connect(None)
                 .map_err(|e| anyhow::anyhow!("{e}{}", crate::no_display_hint()))?;
             let root = conn.setup().roots[screen_num].root;
@@ -1385,15 +1386,12 @@ pub(crate) fn screenshot_root_region_image_with_overlay_report(
                 let (b, g, r) = (chunk[0], chunk[1], chunk[2]);
                 rgba.extend_from_slice(&[r, g, b, 255]);
             }
-            let check = crate::overlay_capture::verify_hidden_rgba_region(
-                &mut rgba, x0, y0, w as usize, h as usize, hidden,
-            );
             let frame = RgbaFrame {
                 width: w,
                 height: h,
                 rgba,
             };
-            Ok::<_, anyhow::Error>((CapturedImage::Rgba(frame), check))
+            Ok::<_, anyhow::Error>((CapturedImage::Rgba(frame), ResidualCheck::Clean))
         },
     )
 }

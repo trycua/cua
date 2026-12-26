@@ -18,8 +18,6 @@ cursor-overlay = { path = "../cursor-overlay" }
 # IndexMap gives the keyed cursor render collection deterministic
 # insertion-ordered iteration = stable per-session cursor z-order frame to
 # frame (mirrors platform-macos's per-session overlay).
-# tiny-skia for cross-platform cursor rendering (used in overlay.rs on all targets)
-tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 clipboard-rs = "0.3.5"

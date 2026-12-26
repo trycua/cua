@@ -8,6 +8,7 @@ use crate::ax::{
     bindings::{element_screen_rect, finite_screen_center, AXUIElementRef},
     snapshot::RetainedElement,
 };
+use cursor_overlay::{OverlayCommand, OVERLAY};
 
 /// Resolve the cursor identity from the current session. The removed
 /// `cursor_id` alias is intentionally not accepted by the new contract.
@@ -32,19 +33,15 @@ pub(super) async fn position_element_cursor(
     element: &RetainedElement,
 ) {
     let key = resolve_cursor_key(call);
-    if !crate::cursor::overlay::draws_cursor(&key) {
+    if !cursor_overlay::draws_cursor(&key) {
         return;
     }
     let frame = element_rect(element).await;
     let Some((x, y)) = frame.and_then(finite_screen_center) else {
         return;
     };
-    crate::cursor::overlay::send_command(
-        key.clone(),
-        cursor_overlay::OverlayCommand::PinAbove(window_id.into()),
-    );
-    crate::cursor::overlay::animate_cursor_to(key.clone(), x, y, frame);
-    state.cursor_registry.update_position(&key, x, y);
+    OVERLAY.send(&key, OverlayCommand::PinAbove(window_id.into()));
+    state.cursor_registry.aim(&key, x, y);
 }
 
 /// Place and reveal a named session's cursor before keyboard or text input.
@@ -81,10 +78,7 @@ pub(crate) async fn position_keyboard_cursor_with_bounds(
         Some(element) => element_rect(element).await.and_then(finite_screen_center),
         None => None,
     };
-    let remembered = state
-        .cursor_registry
-        .get(cursor_key)
-        .and_then(|cursor| cursor.x.zip(cursor.y));
+    let remembered = state.cursor_registry.position(cursor_key);
     let (window_center, pointer) =
         if cursor_overlay::keyboard_cursor_target(explicit, remembered, None, None).is_none() {
             let bounds_center = |bounds: crate::windows::WindowBounds| {
@@ -115,13 +109,9 @@ pub(crate) async fn position_keyboard_cursor_with_bounds(
         return;
     };
     if let Some(wid) = window_id {
-        crate::cursor::overlay::send_command(
-            cursor_key.to_owned(),
-            cursor_overlay::OverlayCommand::PinAbove(u64::from(wid)),
-        );
+        OVERLAY.send(cursor_key, OverlayCommand::PinAbove(u64::from(wid)));
     }
-    crate::cursor::overlay::animate_cursor_to(cursor_key.to_owned(), x, y, None);
-    state.cursor_registry.update_position(cursor_key, x, y);
+    state.cursor_registry.aim(cursor_key, x, y);
 }
 
 /// Place a named session's cursor before a desktop-scope keyboard action
@@ -154,25 +144,10 @@ pub(crate) fn pointer_location() -> Option<(f64, f64)> {
 }
 
 pub(super) fn controls(state: &ToolState) -> cursor_overlay::tools::SessionCursors {
-    use crate::cursor::overlay;
-    let reader = state.cursor_registry.clone();
-
     cursor_overlay::tools::SessionCursors {
         disabled: state.cursor_overlay_unavailable_reason,
         platform: cua_driver_contract::Platform::Macos,
-        ensure_ready: || Box::pin(overlay::OVERLAY.ready()),
-        set_enabled: |key, enabled| Box::pin(overlay::OVERLAY.set_enabled(key, enabled)),
-        read: Box::new(move |key| {
-            let cursor = reader.get(key);
-            let enabled = cursor.as_ref().is_none_or(|c| c.config.enabled);
-            let point = cursor.and_then(|c| c.x.zip(c.y));
-            (enabled, point)
-        }),
-        send: cursor_overlay::tools::registry_sender(
-            state.cursor_registry.clone(),
-            overlay::send_command,
-        ),
-        views: &overlay::OVERLAY,
+        registry: state.cursor_registry.clone(),
     }
 }
 

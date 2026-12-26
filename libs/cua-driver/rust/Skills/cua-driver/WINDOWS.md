@@ -196,7 +196,8 @@ frontmost state:
   there is no UIA-only workaround: page content (HTML, DOM,
   WebView2's accessible tree) populates only for the focused tab;
   inspecting a background tab requires activating it, which is the
-  visible flip.
+  visible flip. To activate one without a shortcut or focus change, `click`
+  its `TabItem` by `element_token`.
 
   **Prefer the windows-over-tabs pattern**: for each URL you need to
   drive backgrounded, use `launch_app({urls: [url]})`. Chromium-

@@ -776,7 +776,7 @@ fn win32_control_role(class: &str, style: i32) -> Option<&'static str> {
     }
 }
 
-fn inspect_win32_control_role(raw_hwnd: isize) -> Option<&'static str> {
+pub(crate) fn inspect_win32_control_role(raw_hwnd: isize) -> Option<&'static str> {
     let class = crate::win32::combo::class_name(raw_hwnd);
     if class.is_empty() {
         return None;
@@ -964,6 +964,9 @@ fn cached_actions(
             continue;
         }
         actions.push(action.to_owned());
+        if id == UIA_IsExpandCollapsePatternAvailablePropertyId {
+            actions.push("collapse".into());
+        }
         if id == UIA_IsTogglePatternAvailablePropertyId {
             toggle = true;
             selected = cached_toggle(element);

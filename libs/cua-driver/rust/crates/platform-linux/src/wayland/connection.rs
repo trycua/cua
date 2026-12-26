@@ -7,6 +7,7 @@
 use super::compositor::{owner, WaylandCompositor};
 use super::geometry::logical_output_size;
 use super::primary_seat;
+use crate::wlr_foreign_toplevel::LiveToplevel;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use wayland_client::protocol::wl_buffer::WlBuffer;
@@ -33,14 +34,6 @@ use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::Z
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
-#[derive(Default)]
-pub(super) struct Toplevel {
-    pub(super) title: String,
-    pub(super) app_id: String,
-    pub(super) closed: bool,
-    pub(super) activated: bool,
-}
-
 /// Per-capture in-flight state populated by the screencopy frame Dispatch.
 #[derive(Default)]
 pub(super) struct CaptureState {
@@ -53,7 +46,7 @@ pub(super) struct CaptureState {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) manager: Option<ZwlrForeignToplevelManagerV1>,
-    pub(super) toplevels: HashMap<u32, Toplevel>,
+    pub(super) toplevels: HashMap<u32, LiveToplevel>,
     // Live handles + a seat, kept so `click` can `activate` a target toplevel by
     // its window_id (foreign-toplevel protocol id) — the focus-based input model.
     pub(super) handles: HashMap<u32, ZwlrForeignToplevelHandleV1>,
@@ -577,6 +570,7 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for State {
         let id = handle.id().protocol_id();
         state.handles.entry(id).or_insert_with(|| handle.clone());
         let tl = state.toplevels.entry(id).or_default();
+        tl.protocol_id = id;
         match event {
             ftl_handle::Event::Title { title } => tl.title = title,
             ftl_handle::Event::AppId { app_id } => tl.app_id = app_id,

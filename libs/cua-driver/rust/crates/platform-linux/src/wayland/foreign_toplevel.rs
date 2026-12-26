@@ -11,41 +11,34 @@ use super::connection::{exposed, Client, ProtocolUnsupported, RoundTripTimedOut,
 use super::cua_compositor::is_inject_mode;
 use super::geometry::{crop_to_rect, Rect};
 use super::identity::windows as ids;
-use super::identity::{identity_for, remember_identity};
-use super::identity::{listed_pid_ownership, remember_listed_windows};
+use super::identity::{
+    identity_for, listed_pid_ownership, remember_listed_windows, ToplevelIdentity,
+};
 use super::windows::{
-    enrich_native_windows, fallback_windows, foreign_windows, undecorated_native_title,
-    wayland_atspi_windows,
+    decorated_native_title, enrich_native_windows, fallback_windows, foreign_windows,
+    undecorated_native_title, wayland_atspi_windows, window_info,
 };
 use super::{ext_toplevel, window_tree};
 use crate::capture::pixels;
 use crate::input::Request;
 use crate::routes::{Backend, Outcome};
-use crate::wlr_foreign_toplevel::SavePlan;
+use crate::wlr_foreign_toplevel::{active_summary, LiveToplevel, SavePlan};
 use crate::x11::WindowInfo;
 use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
-use std::collections::HashSet;
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{Connection, Proxy as _};
 use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1;
 
 pub(super) fn matching_handle(state: &State, id: u64) -> Option<ZwlrForeignToplevelHandleV1> {
-    if let Some(identity) = identity_for(id) {
-        let by_title = state.toplevels.iter().find_map(|(protocol_id, toplevel)| {
-            (!identity.title.is_empty() && toplevel.title == identity.title)
-                .then(|| state.handles.get(protocol_id).cloned())
-                .flatten()
-        });
-        return by_title.or_else(|| {
-            state.toplevels.iter().find_map(|(protocol_id, toplevel)| {
-                (!identity.app_id.is_empty() && toplevel.app_id == identity.app_id)
-                    .then(|| state.handles.get(protocol_id).cloned())
-                    .flatten()
-            })
-        });
-    }
-
-    let protocol_id = u32::try_from(id).ok()?;
+    let protocol_id = match identity_for(id) {
+        Some(identity) => {
+            let toplevels = state.toplevels.values();
+            identity
+                .find(toplevels, |tl| (&tl.title, &tl.app_id), false)?
+                .protocol_id
+        }
+        None => u32::try_from(id).ok()?,
+    };
     state.handles.get(&protocol_id).cloned()
 }
 
@@ -65,54 +58,48 @@ pub(super) fn list_windows_with_sway(
     // Manager emits a `toplevel` per window; each handle then emits title/app_id
     // and a `done`. A few roundtrips drain the initial enumeration.
     client.roundtrips(4, None)?;
-    let state = client.state;
-
-    let mut used_sway_ids = HashSet::new();
-    let mut out = Vec::new();
-    for (id, tl) in &state.toplevels {
-        if tl.closed {
-            continue;
-        }
-        let title = if tl.app_id.is_empty() {
-            tl.title.clone()
-        } else {
-            format!("{} [{}]", tl.title, tl.app_id)
+    let mut unclaimed: Vec<_> = sway_windows.iter().collect();
+    let listed = open_toplevels(&client.state).map(|tl| {
+        let identity = ToplevelIdentity {
+            title: tl.title.clone(),
+            app_id: tl.app_id.clone(),
         };
-        let sway = sway_windows
-            .iter()
-            .find(|window| {
-                !used_sway_ids.contains(&window.id)
-                    && !tl.title.is_empty()
-                    && window.title == tl.title
-            })
-            .or_else(|| {
-                sway_windows.iter().find(|window| {
-                    !used_sway_ids.contains(&window.id)
-                        && !tl.app_id.is_empty()
-                        && window.app_id == tl.app_id
-                })
-            });
-        let stable_id = sway.map(|window| window.id).unwrap_or(*id as u64);
-        if let Some(window) = sway {
-            used_sway_ids.insert(window.id);
-        }
-        if sway.is_none() {
-            remember_identity(stable_id, tl);
-        }
-        out.push(WindowInfo {
-            xid: stable_id,
-            pid: sway.map(|window| window.pid),
-            app_name: tl.app_id.clone(),
-            title,
-            is_on_screen: sway.map(|window| window.visible).unwrap_or(true),
-            z_index: None,
-            x: sway.map(|window| window.x).unwrap_or(0),
-            y: sway.map(|window| window.y).unwrap_or(0),
-            width: sway.map(|window| window.width).unwrap_or(0),
-            height: sway.map(|window| window.height).unwrap_or(0),
-        });
-    }
-    Ok(out)
+        let sway = identity.find(
+            unclaimed.iter().copied(),
+            |window| (&window.title, &window.app_id),
+            false,
+        );
+        let Some(sway) = sway else {
+            ids().name(u64::from(tl.protocol_id), &tl.title, &tl.app_id);
+            return unplaced(tl);
+        };
+        unclaimed.retain(|window| window.id != sway.id);
+        window_info(
+            sway.id,
+            Some(sway.pid),
+            tl.app_id.clone(),
+            decorated_native_title(tl),
+            sway.visible,
+            sway.bounds(),
+        )
+    });
+    Ok(listed.collect())
+}
+
+fn open_toplevels(state: &State) -> impl Iterator<Item = &LiveToplevel> {
+    state.toplevels.values().filter(|toplevel| !toplevel.closed)
+}
+
+/// A toplevel as the protocol alone describes it: no process and no place.
+fn unplaced(tl: &LiveToplevel) -> WindowInfo {
+    window_info(
+        u64::from(tl.protocol_id),
+        None,
+        tl.app_id.clone(),
+        decorated_native_title(tl),
+        true,
+        Default::default(),
+    )
 }
 
 /// Why a round trip of a foreground transaction failed.
@@ -126,47 +113,8 @@ fn unanswered(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-fn snapshot_toplevels(state: &State) -> Vec<crate::wlr_foreign_toplevel::LiveToplevel> {
-    state
-        .toplevels
-        .iter()
-        .map(
-            |(&protocol_id, tl)| crate::wlr_foreign_toplevel::LiveToplevel {
-                protocol_id,
-                title: tl.title.clone(),
-                app_id: tl.app_id.clone(),
-                activated: tl.activated,
-                closed: tl.closed,
-            },
-        )
-        .collect()
-}
-
-fn wlr_windows_from_state(state: &State) -> Vec<WindowInfo> {
-    let mut out = Vec::new();
-    for (&id, tl) in &state.toplevels {
-        if tl.closed {
-            continue;
-        }
-        let title = if tl.app_id.is_empty() {
-            tl.title.clone()
-        } else {
-            format!("{} [{}]", tl.title, tl.app_id)
-        };
-        out.push(WindowInfo {
-            xid: u64::from(id),
-            pid: None,
-            app_name: tl.app_id.clone(),
-            title,
-            is_on_screen: true,
-            z_index: None,
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-        });
-    }
-    out
+fn snapshot_toplevels(state: &State) -> Vec<LiveToplevel> {
+    state.toplevels.values().cloned().collect()
 }
 
 fn cached_wlr_identity(id: u64) -> Option<crate::wlr_foreign_toplevel::TargetIdentity> {
@@ -197,7 +145,11 @@ fn atspi_wlr_identity(
 }
 
 fn refresh_wlr_registry(state: &State, window_id: u64, atspi_windows: &[WindowInfo]) {
-    let mut enriched = enrich_native_windows(wlr_windows_from_state(state), atspi_windows, false);
+    let mut enriched = enrich_native_windows(
+        open_toplevels(state).map(unplaced).collect(),
+        atspi_windows,
+        false,
+    );
     if !is_inject_mode()
         && enriched
             .iter()
@@ -374,9 +326,7 @@ impl ForeignToplevelSession {
                  no input was sent"
             ),
             ConfirmOutcome::TimedOut => {
-                let active = crate::wlr_foreign_toplevel::active_summary(&snapshot_toplevels(
-                    &self.client.state,
-                ));
+                let active = active_summary(&snapshot_toplevels(&self.client.state));
                 anyhow::bail!(
                     "foreground_unavailable: Wayland compositor did not confirm activation of \
                      {label} (active: {active}); no input was sent"
@@ -407,9 +357,7 @@ impl ForeignToplevelSession {
         match self.activate_and_confirm(id, deadline, &label, "")? {
             ConfirmOutcome::Confirmed | ConfirmOutcome::Closed => Ok(()),
             ConfirmOutcome::TimedOut => {
-                let active = crate::wlr_foreign_toplevel::active_summary(&snapshot_toplevels(
-                    &self.client.state,
-                ));
+                let active = active_summary(&snapshot_toplevels(&self.client.state));
                 anyhow::bail!(
                     "Wayland compositor did not confirm activation of {label} (active: {active})"
                 );
@@ -580,25 +528,23 @@ fn generic_windows(pid: Option<u32>) -> anyhow::Result<Vec<WindowInfo>> {
     }
 }
 
-fn attested_crop(
-    xid: u64,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-    visible: bool,
-) -> anyhow::Result<Rect> {
-    if !visible {
-        return Err(surface_identity_unproven(
-            xid,
+/// Resolve a crop only from compositor-owned metadata that also proves the
+/// surface is present on the currently rendered workspace. X11 geometry and
+/// AT-SPI bounds are intentionally insufficient: an off-workspace XWayland
+/// window retains both while the output contains another application's pixels.
+fn attested_window_crop(xid: u64) -> anyhow::Result<Rect> {
+    let unproven = |reason| Err(surface_identity_unproven(xid, reason));
+    let Some(window) = window_tree::by_id(xid) else {
+        return unproven("no compositor-attested window geometry is available");
+    };
+    if !window.visible {
+        return unproven(
             "the compositor reports the surface is not visible on the active workspace",
-        ));
+        );
     }
+    let (x, y, width, height) = window.bounds();
     if width == 0 || height == 0 {
-        return Err(surface_identity_unproven(
-            xid,
-            "the compositor reports empty surface geometry",
-        ));
+        return unproven("the compositor reports empty surface geometry");
     }
     Ok(Rect {
         x,
@@ -606,27 +552,6 @@ fn attested_crop(
         width,
         height,
     })
-}
-
-/// Resolve a crop only from compositor-owned metadata that also proves the
-/// surface is present on the currently rendered workspace. X11 geometry and
-/// AT-SPI bounds are intentionally insufficient: an off-workspace XWayland
-/// window retains both while the output contains another application's pixels.
-fn attested_window_crop(xid: u64) -> anyhow::Result<Rect> {
-    if let Some(window) = window_tree::by_id(xid) {
-        return attested_crop(
-            xid,
-            window.x,
-            window.y,
-            window.width,
-            window.height,
-            window.visible,
-        );
-    }
-    Err(surface_identity_unproven(
-        xid,
-        "no compositor-attested window geometry is available",
-    ))
 }
 
 /// Crop the display capture to the window's compositor-attested geometry,
@@ -647,7 +572,6 @@ fn crop_attested_window(
 #[cfg(test)]
 mod tests {
     use super::super::capture::is_surface_identity_unproven;
-    use super::super::connection::Toplevel;
     use super::super::identity::window_was_listed_for_pid;
     use super::*;
 
@@ -656,19 +580,12 @@ mod tests {
         let protocol_id = 0xff00_6711_u32;
         let window_id = u64::from(protocol_id);
         let pid = std::process::id();
-        remember_identity(
-            window_id,
-            &Toplevel {
-                title: "New Tab".into(),
-                app_id: "chromium".into(),
-                closed: false,
-                activated: false,
-            },
-        );
+        ids().name(window_id, "New Tab", "chromium");
         let mut state = State::default();
         state.toplevels.insert(
             protocol_id,
-            Toplevel {
+            LiveToplevel {
+                protocol_id,
                 title: "bash".into(),
                 app_id: "foot".into(),
                 closed: false,

@@ -159,16 +159,19 @@ pub fn wayland_input_unavailable_reason() -> Option<String> {
     }
 }
 
+/// `wayland-<number>`, as a compositor names its own socket.
+fn is_wayland_socket_name(name: &str) -> bool {
+    name.strip_prefix("wayland-")
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn wl_sockets(dir: &str) -> std::collections::HashSet<String> {
     std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| {
-            n.strip_prefix("wayland-")
-                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-        })
+        .filter(|name| is_wayland_socket_name(name))
         .collect()
 }
 

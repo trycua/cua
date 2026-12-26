@@ -92,7 +92,7 @@ pub(crate) fn identity_conflicts(
 }
 
 /// Snapshot of one `zwlr_foreign_toplevel_handle_v1` on a single connection.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LiveToplevel {
     pub protocol_id: u32,
     pub title: String,

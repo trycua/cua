@@ -12,7 +12,9 @@ use super::capture::{exact_toplevel, oriented_output};
 use super::compositor::{Listing, WaylandCompositor};
 use super::connection::{client_state, exposed, Client, Global, Globals};
 use super::identity::{listed_pid_ownership, windows as ids, Source};
-use super::windows::foreign_windows;
+use super::windows::{
+    adopt_accessible, atspi_candidates, foreign_windows, native_toplevel, window_info,
+};
 use std::collections::{HashMap, HashSet};
 
 use wayland_client::{event_created_child, Connection, Dispatch, Proxy, QueueHandle};
@@ -189,13 +191,11 @@ fn correlate_with_host_context(
         .iter()
         .filter_map(|p| Some((p.pid, p.exe_name.as_deref()?)))
         .collect();
-    let enriched_atspi: Vec<AtspiCandidate<'_>> = atspi
-        .iter()
-        .map(|w| AtspiCandidate {
-            pid: w.pid,
-            app_name: &w.app_name,
-            title: &w.title,
-            exe_name: w.pid.and_then(|pid| exe_by_pid.get(&pid).copied()),
+    let enriched_atspi: Vec<_> = atspi_candidates(atspi)
+        .into_iter()
+        .map(|candidate| AtspiCandidate {
+            exe_name: candidate.pid.and_then(|pid| exe_by_pid.get(&pid).copied()),
+            ..candidate
         })
         .collect();
     let desktops = crate::installed_apps::lookup_desktop_entries_for_app_ids(unmatched_app_ids);
@@ -215,12 +215,12 @@ fn correlate_with_host_context(
             title: &w.title,
         })
         .collect();
-    let wayland_display = std::env::var("WAYLAND_DISPLAY")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    let display = std::env::var("DISPLAY")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
+    let named = |name| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    };
+    let (wayland_display, display) = (named("WAYLAND_DISPLAY"), named("DISPLAY"));
     let session = SessionContext {
         self_pid,
         effective_uid: euid,
@@ -280,11 +280,21 @@ fn has_other_wayland_socket(wayland_display: Option<&str>) -> bool {
             return false;
         };
         name_str != current_name
-            && name_str
-                .strip_prefix("wayland-")
-                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            && super::is_wayland_socket_name(name_str)
             && entry.file_type().is_ok_and(|ft| ft.is_socket())
     })
+}
+
+fn record_inputs(
+    native: &[(u64, ToplevelRecord)],
+) -> Vec<crate::foreign_toplevel_pid::ToplevelInput<'_>> {
+    native
+        .iter()
+        .map(|(_, record)| crate::foreign_toplevel_pid::ToplevelInput {
+            app_id: &record.app_id,
+            title: &record.title,
+        })
+        .collect()
 }
 
 fn correlate_and_merge_records(
@@ -293,25 +303,10 @@ fn correlate_and_merge_records(
     atspi: Vec<WindowInfo>,
     unambiguous: bool,
 ) -> Vec<WindowInfo> {
-    use crate::foreign_toplevel_pid::{match_atspi_exact, AtspiCandidate, ToplevelInput};
+    use crate::foreign_toplevel_pid::match_atspi_exact;
 
-    let inputs: Vec<ToplevelInput<'_>> = native
-        .iter()
-        .map(|(_, record)| ToplevelInput {
-            app_id: &record.app_id,
-            title: &record.title,
-        })
-        .collect();
-    let initial_atspi: Vec<AtspiCandidate<'_>> = atspi
-        .iter()
-        .map(|w| AtspiCandidate {
-            pid: w.pid,
-            app_name: &w.app_name,
-            title: &w.title,
-            exe_name: None,
-        })
-        .collect();
-    let exact = match_atspi_exact(&inputs, &initial_atspi, unambiguous);
+    let inputs = record_inputs(&native);
+    let exact = match_atspi_exact(&inputs, &atspi_candidates(&atspi), unambiguous);
     let unmatched_app_ids: Vec<&str> = exact
         .matched
         .iter()
@@ -341,19 +336,8 @@ pub(crate) fn correlate_unmatched_wlr_windows(
     windows: &mut [WindowInfo],
     unfiltered_atspi: Option<&[WindowInfo]>,
 ) {
-    use crate::foreign_toplevel_pid::{ExactAtspiResult, ToplevelInput, ToplevelMatch};
+    use crate::foreign_toplevel_pid::{ExactAtspiResult, ToplevelMatch};
 
-    let titles: Vec<String> = windows
-        .iter()
-        .map(|w| {
-            if w.app_name.is_empty() {
-                w.title.clone()
-            } else {
-                let suffix = format!(" [{}]", w.app_name);
-                w.title.strip_suffix(&suffix).unwrap_or(&w.title).to_owned()
-            }
-        })
-        .collect();
     let unmatched_app_ids: Vec<&str> = windows
         .iter()
         .filter(|w| w.pid.is_none() && !w.app_name.trim().is_empty())
@@ -363,14 +347,7 @@ pub(crate) fn correlate_unmatched_wlr_windows(
         return;
     }
 
-    let inputs: Vec<ToplevelInput<'_>> = windows
-        .iter()
-        .zip(&titles)
-        .map(|(w, title)| ToplevelInput {
-            app_id: &w.app_name,
-            title,
-        })
-        .collect();
+    let inputs: Vec<_> = windows.iter().map(native_toplevel).collect();
     let fetched_atspi = if unfiltered_atspi.is_none() {
         crate::atspi::list_windows(None)
     } else {
@@ -386,9 +363,9 @@ pub(crate) fn correlate_unmatched_wlr_windows(
             .iter()
             .map(|a| {
                 a.pid.is_some_and(|p| p != 0)
-                    && windows.iter().zip(&titles).any(|(w, t)| {
+                    && windows.iter().zip(&inputs).any(|(w, native)| {
                         w.pid == a.pid
-                            && ((!t.is_empty() && t == &a.title)
+                            && ((!native.title.is_empty() && native.title == a.title)
                                 || (!w.app_name.is_empty() && w.app_name == a.app_name))
                     })
             })
@@ -400,20 +377,8 @@ pub(crate) fn correlate_unmatched_wlr_windows(
             continue;
         }
         match found {
-            Some(ToplevelMatch::Atspi(index)) => {
-                let enrichment = &atspi[index];
-                window.pid = enrichment.pid;
-                if window.width == 0 || window.height == 0 {
-                    window.x = enrichment.x;
-                    window.y = enrichment.y;
-                    window.width = enrichment.width;
-                    window.height = enrichment.height;
-                }
-                window.is_on_screen = enrichment.is_on_screen;
-            }
-            Some(ToplevelMatch::Pid(pid)) => {
-                window.pid = Some(pid);
-            }
+            Some(ToplevelMatch::Atspi(index)) => adopt_accessible(window, &atspi[index]),
+            Some(ToplevelMatch::Pid(pid)) => window.pid = Some(pid),
             None => {}
         }
     }
@@ -462,25 +427,9 @@ fn merge_atspi_records(
     atspi: Vec<WindowInfo>,
     unambiguous: bool,
 ) -> Vec<WindowInfo> {
-    use crate::foreign_toplevel_pid::{
-        correlate_unmatched, match_atspi_exact, AtspiCandidate, SessionContext, ToplevelInput,
-    };
-    let inputs: Vec<ToplevelInput<'_>> = native
-        .iter()
-        .map(|(_, record)| ToplevelInput {
-            app_id: &record.app_id,
-            title: &record.title,
-        })
-        .collect();
-    let candidates: Vec<AtspiCandidate<'_>> = atspi
-        .iter()
-        .map(|w| AtspiCandidate {
-            pid: w.pid,
-            app_name: &w.app_name,
-            title: &w.title,
-            exe_name: None,
-        })
-        .collect();
+    use crate::foreign_toplevel_pid::{correlate_unmatched, match_atspi_exact, SessionContext};
+    let inputs = record_inputs(&native);
+    let candidates = atspi_candidates(&atspi);
     let exact = match_atspi_exact(&inputs, &candidates, unambiguous);
     let session = SessionContext {
         self_pid: std::process::id(),
@@ -513,28 +462,19 @@ fn apply_matches(
     let mut out = Vec::with_capacity(native.len() + atspi.len());
     let mut pid_matched = HashSet::new();
     for ((id, record), found) in native.into_iter().zip(resolved.matched) {
-        let mut window = WindowInfo {
-            xid: id,
-            pid: None,
-            app_name: record.app_id,
-            title: record.title,
-            is_on_screen: true,
-            z_index: None,
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-        };
+        let mut window = window_info(
+            id,
+            None,
+            record.app_id,
+            record.title,
+            true,
+            Default::default(),
+        );
         match found {
             Some(ToplevelMatch::Atspi(index)) => {
                 let enrichment = &atspi[index];
-                window.pid = enrichment.pid;
-                window.is_on_screen = enrichment.is_on_screen;
+                adopt_accessible(&mut window, enrichment);
                 window.z_index = enrichment.z_index;
-                window.x = enrichment.x;
-                window.y = enrichment.y;
-                window.width = enrichment.width;
-                window.height = enrichment.height;
                 if window.app_name.is_empty() {
                     window.app_name = enrichment.app_name.clone();
                 }

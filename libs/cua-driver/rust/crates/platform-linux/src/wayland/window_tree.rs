@@ -29,6 +29,12 @@ pub struct Window {
     pub fullscreen: bool,
 }
 
+impl Window {
+    pub(super) fn bounds(&self) -> super::compositor::Bounds {
+        (self.x, self.y, self.width, self.height)
+    }
+}
+
 pub fn snapshot() -> Option<Vec<Window>> {
     umbriel_ipc::list_windows().or_else(sway_ipc::list_windows)
 }
@@ -83,9 +89,6 @@ pub fn reconcile(windows: &[Window], info: &mut crate::x11::WindowInfo) {
         return;
     };
     info.xid = window.id;
-    info.x = window.x;
-    info.y = window.y;
-    info.width = window.width;
-    info.height = window.height;
+    (info.x, info.y, info.width, info.height) = window.bounds();
     info.is_on_screen = window.visible;
 }

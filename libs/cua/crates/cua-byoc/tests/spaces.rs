@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use cua_byoc::model::{self, Tier};
+use cua_byoc::model::{self, Resource, Tier};
 use cua_byoc::testing::FakeProvider;
 use cua_byoc::{RelayAccess, Target};
 use cua_host::testing::FakeRelay;
@@ -304,4 +304,135 @@ async fn the_creating_host_deletes_it_for_the_owner() {
     );
     assert!(w.fake.account.lock().unwrap().resources.is_empty());
     assert!(w.relay.machine(&machine).is_none());
+}
+
+/// An `--on aws` create killed after the instance was recorded but before
+/// its sandbox state was saved (a killed client, or Ctrl-C): the pending
+/// record still names the relay computer, so this home lists it as "here"
+/// and delete terminates the instance instead of refusing on itself.
+#[tokio::test]
+async fn a_create_killed_midflight_is_deleted_here() {
+    use cua_sandbox_core::byoc::CloudManager;
+
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Arc::new(FakeRelay::start().await);
+    relay.add_account("acct-token", "user-1", Some("ada@example.com"));
+    let fake = FakeProvider::new("aws", Tier::Vm);
+    let access = RelayAccess::new(
+        relay.url.clone(),
+        Arc::new(cua_host::relay::StaticToken("acct-token".into())),
+    );
+    let (providers, clouds) = cua_byoc::clouds(dir.path(), vec![fake.clone()], access.clone());
+    let mut builder = Sandboxes::builder().state_dir(dir.path().join("sandboxes"));
+    for p in providers {
+        builder = builder.provider(p);
+    }
+    let sandboxes = builder.clouds(clouds.clone()).build();
+    clouds
+        .connect(
+            &Target {
+                provider: "aws".into(),
+                ..Default::default()
+            },
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let spaces = Spaces::builder()
+        .home(dir.path())
+        .sandboxes(sandboxes.clone())
+        .relay(RelayAccount::new(
+            relay.url.clone(),
+            Arc::new(cua_host::relay::StaticToken("acct-token".into())),
+        ))
+        .build();
+
+    let machine = "cloud-killedhere01";
+    let instance = "i-killed-midflight";
+    let owner = clouds.store().owner_id().unwrap();
+    // The record `provider.rs` writes before the cloud call, then updates
+    // with the cloud's id after it returns (the client died in between).
+    let rec = Resource {
+        provider: "aws".into(),
+        id: instance.into(),
+        resource_type: "instance".into(),
+        name: "cua-aws-killed01".into(),
+        region: "fake-1".into(),
+        sandbox: "aws:kill-test".into(),
+        machine: machine.into(),
+        created: model::now(),
+        tags: model::tags(&owner, "kill-test", machine, 0),
+        state: "pending".into(),
+        ..Default::default()
+    };
+    clouds.store().record(rec.clone()).unwrap();
+    fake.preexisting(rec);
+    access
+        .register_with(
+            machine,
+            "kill-test",
+            BTreeMap::from([
+                (meta::PROVIDER.to_string(), "aws".to_string()),
+                (meta::PLACE.to_string(), "AWS · us-west-2".to_string()),
+                (meta::SANDBOX.to_string(), "kill-test".to_string()),
+                (meta::OWNER.to_string(), owner),
+                (meta::DEVICE.to_string(), "This Mac".to_string()),
+            ]),
+        )
+        .await
+        .unwrap();
+    // No HOST meta: this home is not a relay host, so the old
+    // delete_cloud_elsewhere branch refuses and names this very computer.
+    spaces.relay_machines().await.unwrap();
+
+    let id = format!("relay:{machine}");
+    let killed = spaces
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|i| i.id == id)
+        .unwrap();
+    assert_eq!(killed.cloud_delete, "here", "{killed:?}");
+    assert_eq!(killed.cloud, "aws");
+    assert!(spaces.cloud_sandbox_of(&id).unwrap().is_none());
+
+    let msg = spaces.delete(&id).await.unwrap();
+    assert!(msg.contains("pending"), "{msg}");
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|c| c == &format!("delete {instance}"))
+    );
+    assert!(clouds.store().resources().unwrap().is_empty());
+    assert!(relay.machine(machine).is_none());
+
+    // A Space another device created keeps the old refusal: no record in
+    // this home, so this fix does not widen delete authority.
+    let foreign = "cloud-foreign-here01";
+    access
+        .register_with(
+            foreign,
+            "foreign",
+            BTreeMap::from([
+                (meta::PROVIDER.to_string(), "aws".to_string()),
+                (meta::PLACE.to_string(), "AWS · us-west-2".to_string()),
+                (meta::SANDBOX.to_string(), "foreign".to_string()),
+                (meta::DEVICE.to_string(), "Studio Mac".to_string()),
+            ]),
+        )
+        .await
+        .unwrap();
+    spaces.relay_machines().await.unwrap();
+    let foreign_id = format!("relay:{foreign}");
+    let other = spaces
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|i| i.id == foreign_id)
+        .unwrap();
+    assert_eq!(other.cloud_delete, "elsewhere", "{other:?}");
+    let err = spaces.delete(&foreign_id).await.unwrap_err();
+    assert_eq!(err.tag(), "host_capability_missing", "{err}");
+    assert!(relay.machine(foreign).is_some(), "kept");
 }

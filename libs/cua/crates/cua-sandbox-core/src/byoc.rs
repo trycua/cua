@@ -814,6 +814,16 @@ pub trait CloudManager: Send + Sync + 'static {
     /// `cloud_status`: `provider` narrows it to one cloud.
     async fn status(&self, provider: Option<&str>) -> Result<CloudStatusReport>;
 
+    /// A cloud resource of this home that joined the relay as `machine`
+    /// but has no finished sandbox state: a create recorded before the
+    /// cloud call and killed before it returned. `Ok(None)` when this home
+    /// has no such record (another device created it, or it is gone).
+    /// Errors reading the local record are returned so callers can decide
+    /// whether to fail loudly or degrade a read-only listing. No cloud call.
+    fn pending_of_relay_machine(&self, _machine: &str) -> Result<Option<CloudResource>> {
+        Ok(None)
+    }
+
     /// `cloud_test`: creates nothing.
     async fn test(&self, target: &CloudTarget) -> Result<CloudTestReport>;
 

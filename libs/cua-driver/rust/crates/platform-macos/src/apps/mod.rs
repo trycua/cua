@@ -8,6 +8,7 @@ pub mod launch_helper;
 mod names;
 pub mod nsworkspace;
 
+use crate::ax::bindings::lossy_string;
 use anyhow::Context;
 use core_foundation::{
     base::{CFType, TCFType},
@@ -1006,7 +1007,7 @@ fn plist_value(plist: &CFDictionary, key: &str) -> Option<CFType> {
 
 fn plist_string(plist: &CFDictionary, key: &str) -> Option<String> {
     let value = plist_value(plist, key)?.downcast::<CFString>()?;
-    let value = value.to_string().trim().to_owned();
+    let value = lossy_string(&value).trim().to_owned();
     (!value.is_empty()).then_some(value)
 }
 
@@ -1022,7 +1023,7 @@ fn plist_flag(plist: &CFDictionary, key: &str) -> bool {
             && value.to_i64() == Some(1);
     }
     value.downcast::<CFString>().is_some_and(|value| {
-        let raw = value.to_string();
+        let raw = lossy_string(&value);
         let raw = raw.trim();
         raw == "1" || raw.eq_ignore_ascii_case("true")
     })
@@ -1495,6 +1496,32 @@ mod plist_tests {
             assert_eq!(bundle_id_for_app_path(bundle), app.bundle_id);
             assert!(is_background_bundle(bundle));
         }
+    }
+
+    #[test]
+    fn a_bundle_name_with_half_an_emoji_still_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = write_plist(
+            temp.path(),
+            r#"<dict>
+<key>CFBundleIdentifier</key><string>com.trycua.test</string>
+<key>CFBundleDisplayName</key><string>Hi😀</string>
+</dict>"#,
+        );
+        let whole = read_bundle_plist(&path).unwrap();
+        let mut bytes = create_data(whole.as_CFTypeRef(), kCFPropertyListBinaryFormat_v1_0)
+            .unwrap()
+            .bytes()
+            .to_vec();
+        // The emoji in the binary plist's big-endian UTF-16, its low half swapped for `!`.
+        let emoji = bytes
+            .windows(4)
+            .position(|units| units == [0xD8, 0x3D, 0xDE, 0x00])
+            .unwrap();
+        bytes[emoji + 2..emoji + 4].copy_from_slice(&[0x00, 0x21]);
+        std::fs::write(&path, bytes).unwrap();
+
+        assert_eq!(read_app_plist(&path).unwrap().name, "Hi\u{FFFD}!");
     }
 
     #[test]

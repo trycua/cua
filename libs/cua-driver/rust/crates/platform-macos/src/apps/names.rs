@@ -4,6 +4,7 @@
 //! Find an installed `.app` bundle by any name it ships.
 
 use super::{plist_string, read_bundle_plist};
+use crate::ax::bindings::lossy_string;
 use core_foundation::{
     array::{CFArray, CFArrayRef},
     base::{CFType, TCFType},
@@ -156,7 +157,7 @@ fn localized_names(resources: &Path) -> Vec<AppName> {
             else {
                 continue;
             };
-            names.extend(named(&strings, &language_code(&language.to_string())));
+            names.extend(named(&strings, &language_code(&lossy_string(&language))));
         }
     }
     for folder in sorted_dirs(resources) {

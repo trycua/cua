@@ -15,6 +15,8 @@
 //   click_target   — NSButton (AX-addressable) records click/double_click/right_click
 //   slider         — NSSlider drives drag / set_value (slider_value=)
 //   checkable_controls — NSButton checkbox (agreed=)
+//   long_list      — opt-in (CUA_APPKIT_LONG_LIST=1): the selection table has
+//                    500 rows, all but a few scrolled out of view
 //   erroring_toggles — opt-in (CUA_APPKIT_ERRORING_TOGGLES=1): two checkboxes
 //                    whose accessibility press raises, so AppKit answers AXPress
 //                    with an AX error; one toggles before raising (#3835)
@@ -66,6 +68,7 @@ let kSliderAID = "sld-value"
 let kSliderValueAID = "lbl-slider-value"
 let kCheckboxAID = "chk-agree"
 let kCheckStateAID = "lbl-chk-state"
+let kLongListEnv = "CUA_APPKIT_LONG_LIST"
 let kErroringTogglesEnv = "CUA_APPKIT_ERRORING_TOGGLES"
 let kActsThenErrorsAID = "chk-acts-then-errors"
 let kErrorsOnlyAID = "chk-errors-only"
@@ -240,7 +243,8 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
     lazy var activeOnlyLabel = NSTextField(labelWithString: "active_only=none")
     lazy var activationsLabel = NSTextField(labelWithString: "activations=0")
     var activations = 0
-    let selectionItems = ["alpha", "beta", "gamma"]
+    let selectionItems = ProcessInfo.processInfo.environment[kLongListEnv] == "1"
+        ? (1...500).map { "row-\($0)" } : ["alpha", "beta", "gamma"]
     let selectionTable = NSTableView()
     let selectionStateLabel = NSTextField(labelWithString: "selection=none")
     let rowHelpGroup = HelpfulGroupView()

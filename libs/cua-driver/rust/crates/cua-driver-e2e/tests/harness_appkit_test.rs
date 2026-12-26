@@ -16,6 +16,7 @@
 //!   - click_target   : right_click / double_click recognised by NSView
 //!   - scroll_target  : scroll updates VerticalOffset label
 //!   - ns_menubar     : main menubar item enumerable (Mac-specific)
+//!   - long_list      : recorded state lists only the rows in view
 //!   - save_sheet     : NSSavePanel sheet acts through its window
 //!
 //! Run locally (after `libs/cua-driver/tests/fixtures/build/macos.sh`):
@@ -136,6 +137,11 @@ impl Harness {
     /// Launch with the opt-in Save sheet button (`save_sheet` scenario).
     fn launch_with_save_sheet() -> Self {
         Self::spawn(None, None, false, None, &[("CUA_APPKIT_SAVE_SHEET", "1")]).presented()
+    }
+
+    /// Launch with 500 rows in the selection table (`long_list` scenario).
+    fn launch_with_long_list() -> Self {
+        Self::spawn(None, None, false, None, &[("CUA_APPKIT_LONG_LIST", "1")]).presented()
     }
 
     fn presented(self) -> Self {
@@ -1078,6 +1084,65 @@ fn harness_appkit_first_snapshot_waits_for_a_launching_app() {
         }
         assert!(first.tree_text().contains("slider_value=0"));
         println!("first snapshot of a launching app returned the whole window after {waited:?}");
+        Observation::delivered(vec![OracleKind::AxState], Evidence::default())
+    });
+}
+
+/// The state recorded around an action lists the rows in view of a long table
+/// and still reaches the controls after it.
+#[test]
+#[ignore]
+fn harness_appkit_recorded_state_lists_only_the_rows_in_view() {
+    let case = native_readonly_case(
+        "appkit",
+        "recorded_long_list",
+        Targeting::Ax,
+        DriverRoute::AxRead,
+        vec![OracleKind::AxState],
+    );
+    run_case_with(case, Harness::launch_with_long_list, |pid, wid, driver| {
+        // The lane records every cell. A local run has no recording yet.
+        let own_dir = tempfile::tempdir().expect("recording directory");
+        let dir = match driver.recording_dir() {
+            Some(dir) => dir.to_path_buf(),
+            None => {
+                let started = driver.call(
+                    "start_recording",
+                    serde_json::json!({ "output_dir": own_dir.path() }),
+                );
+                assert!(!started.is_error(), "{}", started.raw);
+                own_dir.path().to_path_buf()
+            }
+        };
+        let snapshot = snapshot_elements(driver, pid, wid);
+        let clicked = driver.call(
+            "click",
+            serde_json::json!({
+                "pid": pid as i64,
+                "window_id": wid,
+                "element_token": element_token_by_id(&snapshot, "btn-increment"),
+                "delivery_mode": "background"
+            }),
+        );
+        assert!(!clicked.is_error(), "{}", clicked.raw);
+        driver.finish_behavior_recording();
+        driver.call("stop_recording", serde_json::json!({}));
+
+        for name in ["before_state.json", "after_state.json"] {
+            let state = std::fs::read(dir.join("turn-00001").join(name))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let state: serde_json::Value = serde_json::from_slice(&state).expect(name);
+            let tree = state["tree_markdown"].as_str().expect("recorded tree");
+            assert_eq!(state["truncated"], false, "{name}: {tree}");
+            for id in ["selection-row-1", "btn-exit"] {
+                assert!(has_id(tree, id), "{name} is missing {id}: {tree}");
+            }
+            assert!(!has_id(tree, "selection-row-500"), "{name}: {tree}");
+            assert!(
+                tree.contains("row(s) scrolled out of view"),
+                "{name}: {tree}"
+            );
+        }
         Observation::delivered(vec![OracleKind::AxState], Evidence::default())
     });
 }

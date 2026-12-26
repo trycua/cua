@@ -155,7 +155,7 @@ impl super::backend::Native {
         let typed = spawn_blocking_bounded(
             "set_value keyboard fallback",
             foreground_budget(value.len()),
-            move |req| -> anyhow::Result<(Option<crate::input::FocusGuardReport>, Option<String>)> {
+            move |req| -> anyhow::Result<(FallbackReport, u64)> {
                 let (win, lx, ly) = resolve_element_local_coords(pid, &target, xid_opt)?;
                 if is_combo {
                     return pick_from_popup(
@@ -166,7 +166,8 @@ impl super::backend::Native {
                         (win, lx, ly),
                         &value_for_keys,
                         foreground_route,
-                    );
+                    )
+                    .map(|report| (report, win));
                 }
                 if foreground_route {
                     let (sx, sy) = window_local_to_screen(win, lx, ly)?;
@@ -189,7 +190,7 @@ impl super::backend::Native {
                             crate::input::send_key_xtest(req, "Tab", &[])
                         },
                     )?;
-                    return Ok((None, None));
+                    return Ok(((None, None), win));
                 }
                 let (_, guard) = crate::input::focus_guard::guarded(req, Some(pid), || {
                     x11_pixel_click_no_focus_steal(
@@ -208,15 +209,14 @@ impl super::backend::Native {
                     background_virtual_key(req, &cursor_id, pid, win, "Tab", &[])?;
                     Ok(())
                 })?;
-                Ok((guard, None))
+                Ok(((guard, None), win))
             },
         )
         .await;
         match typed {
-            Ok(Ok((guard, warning))) => {
-                // Let the toolkit commit on focus-out before reading back.
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            Ok(Ok(((guard, warning), win))) => {
                 let readback = cua_driver_core::desktop_state::spawn_blocking(move || {
+                    crate::input::settle_client(win, COMMIT_SETTLE);
                     crate::atspi::read_value_token(&token)
                 })
                 .await
@@ -269,9 +269,17 @@ fn no_such_option_result(idx: usize, error: &anyhow::Error) -> ToolResult {
     .with_structured(json!({ "code": "option_not_found", "detail": detail, "effect": "none" }))
 }
 
+/// The focus guard's report and a warning about the fallback's cleanup.
+type FallbackReport = (Option<crate::input::FocusGuardReport>, Option<String>);
+
+/// The longest wait for the toolkit to commit a typed value on focus-out, or a
+/// picked option as its popup closes, before the value is read back.
+const COMMIT_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+
 /// How long `set_value` waits for an opened combo box popup to list its
 /// options.
 const POPUP_OPTIONS_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+const POPUP_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// Keyboard-fallback `set_value` on a combo box whose options cannot be
 /// selected while it is closed: click it open (the real pointer: XTest in
@@ -288,9 +296,10 @@ fn pick_from_popup(
     (win, lx, ly): (u64, f64, f64),
     value: &str,
     foreground: bool,
-) -> anyhow::Result<(Option<crate::input::FocusGuardReport>, Option<String>)> {
+) -> anyhow::Result<FallbackReport> {
+    let popup_open = || crate::atspi::options_showing_token(token);
     let close_popup = || -> anyhow::Result<()> {
-        if !crate::atspi::options_showing_token(token) {
+        if !popup_open() {
             return Ok(());
         }
         if foreground {
@@ -305,7 +314,7 @@ fn pick_from_popup(
             crate::atspi::activate_option_token(token, value)
         })
     };
-    let open_and_pick = || pick_then_close(pick, close_popup);
+    let open_and_pick = || pick_then_close(pick, popup_open, close_popup);
     if foreground {
         // Open, pick and close in one transaction, so the restore runs once
         // the popup is gone instead of closing it before the pick.
@@ -340,11 +349,14 @@ fn pick_from_popup(
 /// an error: the option was set, and an error would invite picking again.
 fn pick_then_close(
     pick: impl FnOnce() -> anyhow::Result<String>,
+    popup_open: impl Fn() -> bool,
     close: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<Option<String>> {
     let picked = pick();
-    // Let the toolkit close the popup on activation before checking.
-    std::thread::sleep(std::time::Duration::from_millis(150));
+    // Let the toolkit close the popup on activation. `close` reads it again.
+    cua_driver_core::pacing::poll_until(COMMIT_SETTLE, POPUP_POLL, || {
+        (!popup_open()).then_some(())
+    });
     let closed = close();
     picked?;
     Ok(closed.err().map(|error| {
@@ -356,21 +368,38 @@ fn pick_then_close(
 #[test]
 fn a_failed_popup_close_never_turns_a_pick_into_an_error() {
     let closing_fails = || Err(anyhow::anyhow!("virtual keyboard unavailable"));
-    let warning =
-        pick_then_close(|| Ok("Medium".into()), closing_fails).expect("the option was picked");
+    let warning = pick_then_close(|| Ok("Medium".into()), || false, closing_fails)
+        .expect("the option was picked");
     assert!(
         warning.is_some_and(|warning| warning.contains("virtual keyboard unavailable")),
         "a failed close is reported beside the pick"
     );
     assert_eq!(
-        pick_then_close(|| Ok("Medium".into()), || Ok(())).unwrap(),
+        pick_then_close(|| Ok("Medium".into()), || false, || Ok(())).unwrap(),
         None
     );
     let failed = pick_then_close(
         || Err(anyhow::anyhow!("no option named Huge")),
+        || false,
         closing_fails,
     );
     assert_eq!(failed.unwrap_err().to_string(), "no option named Huge");
+}
+
+#[cfg(test)]
+#[test]
+fn a_pick_waits_for_its_popup_to_close_and_no_longer() {
+    let reads = std::cell::Cell::new(0);
+    let popup_open = || {
+        reads.set(reads.get() + 1);
+        reads.get() < 3
+    };
+    pick_then_close(|| Ok("Medium".into()), popup_open, || Ok(())).unwrap();
+    assert_eq!(reads.get(), 3);
+
+    let started = std::time::Instant::now();
+    pick_then_close(|| Ok("Medium".into()), || true, || Ok(())).unwrap();
+    assert!(started.elapsed() >= COMMIT_SETTLE);
 }
 
 /// Retry `activate` until the opened popup answers with its options or
@@ -394,7 +423,7 @@ fn pick_listed_option(
                 return Err(crate::atspi::no_such_option(value, &options))
             }
             OptionPick::NoOptions | OptionPick::Unavailable if waiting => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(POPUP_POLL);
             }
             OptionPick::NoOptions => return Err(crate::atspi::no_such_option(value, &[])),
             OptionPick::Unavailable => {

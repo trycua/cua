@@ -6518,8 +6518,8 @@ pub(crate) fn insert_text_target(
                                 return Ok(None);
                             };
 
-                            // Small delay for the click to register and the widget to update focus.
-                            tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+                            // Let the click move the widget focus.
+                            crate::input::settle_client(xid, Duration::from_millis(150));
 
                             // Now type via X11 XSendEvent — the entry widget has internal focus
                             // so it should accept the keystrokes even though the window is unfocused.

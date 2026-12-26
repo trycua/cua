@@ -1488,14 +1488,23 @@ pub fn run(fix: bool) -> Report {
     report
 }
 
-/// macOS: other copies of the app that macOS can launch instead of the
-/// installed one, and permission rows tied to another path or version.
+/// macOS: symlinked app-bundle check, other copies of the app that macOS can
+/// launch instead of the installed one, and permission rows (system and user
+/// TCC databases) tied to another path or version.
 #[cfg(target_os = "macos")]
 fn append_install_hygiene_probes(report: &mut Report, fix: bool) {
     use crate::duplicate_copies as copies;
 
     let active = PathBuf::from(crate::bundle::app_bundle_path());
+    let app_name = crate::bundle::app_name();
+    let cli_name = crate::bundle::cli_name();
     let bundle_id = crate::bundle::bundle_id();
+
+    let current_exe = std::env::current_exe().ok();
+    for probe in copies::app_bundle_probes(&active, current_exe.as_deref(), app_name, cli_name) {
+        report.push(probe);
+    }
+
     let (registered, indexed_only): (Vec<_>, Vec<_>) =
         copies::discover(&active, bundle_id, &copies::run_program)
             .into_iter()
@@ -1513,7 +1522,7 @@ fn append_install_hygiene_probes(report: &mut Report, fix: bool) {
     };
     report.push(copies::duplicate_probe(
         &active,
-        crate::bundle::app_name(),
+        app_name,
         &registered,
         &indexed_only,
         fixed
@@ -1521,16 +1530,14 @@ fn append_install_hygiene_probes(report: &mut Report, fix: bool) {
             .map(|(outcomes, remaining)| (outcomes.as_slice(), remaining.as_slice())),
     ));
 
-    let executable = active
-        .join("Contents/MacOS")
-        .join(crate::bundle::cli_name());
-    let rows = crate::bundle::app_paths()
-        .user_home
-        .ok_or_else(|| "HOME is not set".to_owned())
-        .and_then(|home| copies::read_tcc_rows(&home, &copies::run_program));
-    report.push(copies::permission_row_probe(&executable, rows, |bundle| {
-        copies::bundle_version_of(bundle, &copies::run_program)
-    }));
+    let executable = active.join("Contents/MacOS").join(cli_name);
+    let user_home = crate::bundle::app_paths().user_home;
+    let tcc_checks = copies::read_tcc_databases(user_home.as_deref(), &copies::run_program_result);
+    report.push(copies::permission_row_probe(
+        &executable,
+        &tcc_checks,
+        |bundle| copies::bundle_version_of(bundle, &copies::run_program),
+    ));
 }
 
 /// The cross-platform probes over explicit host inputs, then `platform`'s.

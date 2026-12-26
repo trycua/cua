@@ -25,6 +25,8 @@ fn windows_from_enumeration(
     ),
 ) -> Result<WindowList, ToolResult> {
     let current_space_id = enumeration.current_space_id;
+    let cache_stamp = enumeration.cache_stamp;
+    let all_descriptions = enumeration.all_descriptions;
     let mut windows = enumeration.windows;
 
     // The driver's own windows (the agent cursor overlay) are not targets.
@@ -48,9 +50,12 @@ fn windows_from_enumeration(
     classify(
         &mut windows,
         current_space_id.is_some(),
-        enumeration.all_descriptions.as_deref(),
+        all_descriptions.as_deref(),
     );
     crate::windows::normalize_z_indices(&mut windows);
+    if let Some(stamp) = &cache_stamp {
+        stamp.refresh();
+    }
 
     Ok(WindowList {
         records: windows.iter().map(window_record_json).collect(),
@@ -198,11 +203,56 @@ mod tests {
             ],
             current_space_id: Some(1),
             all_descriptions: None,
+            cache_stamp: None,
         };
         let list = windows_from_enumeration(None, enumeration, |_, _, _| {})
             .expect("window listing succeeds");
         assert_eq!(list.records.len(), 1);
         assert_eq!(list.records[0]["window_id"], 1);
         assert!(crate::capture::shareable_content_cache_is_idle_for_test());
+    }
+
+    #[test]
+    fn windows_from_enumeration_stamps_cache_after_classify_without_reviving_invalidated() {
+        let _serial = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::windows::invalidate_window_description_cache();
+        let make_desc = |id| crate::windows::WindowDescription {
+            window_id: id,
+            pid: 100,
+            app_name: "A".into(),
+            title: "Win".into(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 200.0,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        let stamp = crate::windows::seed_expired_descriptions_with_stamp_for_test(vec![
+            make_desc(0x7FFF_0401),
+            make_desc(0x7FFF_0402),
+        ]);
+        // Both start expired before `windows_from_enumeration` completes.
+        assert!(crate::windows::cached_window_description(0x7FFF_0401).is_none());
+        let enumeration = crate::windows::WindowEnumeration {
+            windows: vec![
+                window(0x7FFF_0401, 100, "A", "kept", true),
+                window(0x7FFF_0402, 100, "A", "closed", true),
+            ],
+            current_space_id: Some(1),
+            all_descriptions: None,
+            cache_stamp: Some(stamp),
+        };
+        windows_from_enumeration(None, enumeration, |_, _, _| {
+            crate::windows::invalidate_window_description(0x7FFF_0402);
+        })
+        .expect("window listing succeeds");
+        assert!(crate::windows::cached_window_description(0x7FFF_0401).is_some());
+        assert!(crate::windows::cached_window_description(0x7FFF_0402).is_none());
     }
 }

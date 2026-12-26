@@ -63,6 +63,8 @@ impl OsBackend for Native {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         self.deliver_click(input).await
     }
+    /// The focus click already read the focused element back.
+    async fn settle_focus_click(&self, _window_id: Option<u64>, _foreground: bool) {}
     async fn hover(&self, hover: Hover) -> ToolResult {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         self.move_pointer(hover).await

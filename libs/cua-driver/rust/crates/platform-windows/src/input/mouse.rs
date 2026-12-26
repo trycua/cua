@@ -842,7 +842,9 @@ fn send_click_synthesized_mods_impl(
         }
         if let Some(previous) = prev_cursor {
             // Retained-mode apps can lose a queued click if the cursor is
-            // warped away before they consume mouse-up. Yield to user moves.
+            // warped away before they consume mouse-up. Nothing reports that
+            // they did: a sent WM_NULL overtakes queued mouse input. Yield to
+            // user moves.
             if mode == ClickMode::Window {
                 sleep(Duration::from_millis(120));
             }

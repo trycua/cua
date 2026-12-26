@@ -431,6 +431,9 @@ fn amount_is_clamped_to_the_advertised_range() {
     assert_eq!(clamp_amount(3), 3);
 }
 
+/// The longest wait for a focus click to take effect before keys follow it.
+pub const FOCUS_CLICK_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
+
 /// A keyboard tool's preliminary click uses the same snapshot, session,
 /// coordinate transform and structured refusals as a standalone click.
 pub struct FocusClick<'a> {
@@ -487,10 +490,8 @@ impl FocusClick<'_> {
         if result.is_error == Some(true) {
             return Err(result);
         }
-        // The protected Win32 and Linux routes queue focus asynchronously.
-        // macOS confirms the focused element before continuing.
-        if B::PLATFORM != Platform::Macos && !crate::desktop_state::DesktopMode::foreground() {
-            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        if !crate::desktop_state::DesktopMode::foreground() {
+            os.settle_focus_click(self.window_id, foreground).await;
         }
         Ok(())
     }

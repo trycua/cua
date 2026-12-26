@@ -3,6 +3,9 @@
 
 use cua_driver_core::protocol::ToolResult;
 
+/// The longest a window that just came forward may take to update its menu.
+const ACTIVATION_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Activate a window for a visible native-menu operation. Windows may reject
 /// the first foreground request after the test/user session has been idle even
 /// when we attach to the current foreground thread. A reserved no-name key has
@@ -60,10 +63,12 @@ pub(super) async fn menu(menu: cua_driver_core::os_backend::Menu) -> ToolResult 
         } else {
             false
         };
+        let mut settled_by = std::time::Instant::now();
         if needs_activation {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            settled_by += ACTIVATION_SETTLE;
+            crate::input::settle_activation(hwnd, ACTIVATION_SETTLE);
         }
-        let result = crate::uia::invoke_menu_path(hwnd_value, &path);
+        let result = crate::uia::invoke_menu_path(hwnd_value, &path, settled_by);
         if needs_activation && !prior.0.is_null() {
             let _ = unsafe { crate::input::force_foreground_attached(prior) };
         }

@@ -4412,6 +4412,144 @@ mod admission_tests {
         (server, display)
     }
 
+    /// Map a window whose client reads its events only after `busy`, then
+    /// answers every ping. Returns the window and the time of its first read.
+    fn busy_client(
+        display: &str,
+        answers_ping: bool,
+        busy: Duration,
+    ) -> (Window, std::thread::JoinHandle<Instant>) {
+        use x11rb::wrapper::ConnectionExt as _;
+        let (client, screen) = RustConnection::connect(Some(display)).unwrap();
+        let root = client.setup().roots[screen].root;
+        let window = client.generate_id().unwrap();
+        client
+            .create_window(
+                0,
+                window,
+                root,
+                0,
+                0,
+                50,
+                50,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        if answers_ping {
+            let atom = |name: &[u8]| client.intern_atom(false, name).unwrap().reply();
+            let protocols = atom(b"WM_PROTOCOLS").unwrap().atom;
+            let ping = atom(b"_NET_WM_PING").unwrap().atom;
+            client
+                .change_property32(
+                    PropMode::REPLACE,
+                    window,
+                    protocols,
+                    AtomEnum::ATOM,
+                    &[ping],
+                )
+                .unwrap();
+        }
+        client.map_window(window).unwrap();
+        client.get_input_focus().unwrap().reply().unwrap();
+        let answering = std::thread::spawn(move || {
+            sleep(busy);
+            let read_at = Instant::now();
+            let until = read_at + Duration::from_millis(400);
+            while let Some(event) = event_before(&client, until) {
+                if let x11rb::protocol::Event::ClientMessage(mut pong) = event {
+                    pong.response_type = CLIENT_MESSAGE_EVENT;
+                    pong.window = root;
+                    client
+                        .send_event(false, root, EventMask::SUBSTRUCTURE_NOTIFY, pong)
+                        .unwrap();
+                    client.flush().unwrap();
+                }
+            }
+            read_at
+        });
+        (window, answering)
+    }
+
+    #[test]
+    fn input_counts_as_handled_only_after_a_busy_client_answered() {
+        let (_server, display) = private_display();
+        let (conn, _) = RustConnection::connect(Some(&display)).unwrap();
+        let (window, answering) = busy_client(&display, true, Duration::from_millis(80));
+        let until = Instant::now() + Duration::from_secs(5);
+        assert!(client_handled_input(&conn, window, until));
+        let handled_at = Instant::now();
+        assert!(handled_at < until);
+        assert!(
+            handled_at >= answering.join().unwrap() + crate::x11_focus_ready::POST_FOCUS_SETTLE
+        );
+    }
+
+    #[test]
+    fn input_is_never_called_handled_without_an_answer_in_time() {
+        let (_server, display) = private_display();
+        let (conn, _) = RustConnection::connect(Some(&display)).unwrap();
+        let (silent, _) = busy_client(&display, false, Duration::ZERO);
+        let until = Instant::now() + Duration::from_secs(5);
+        assert!(!client_handled_input(&conn, silent, until));
+        let (stuck, _) = busy_client(&display, true, Duration::from_secs(1));
+        let until = Instant::now() + Duration::from_millis(60);
+        assert!(!client_handled_input(&conn, stuck, until));
+        assert!(Instant::now() >= until);
+    }
+
+    #[test]
+    fn a_popup_wait_ends_at_the_next_paint_not_at_pixels_already_there() {
+        let (_server, display) = private_display();
+        let (conn, _) = RustConnection::connect(Some(&display)).unwrap();
+        let (client, screen) = RustConnection::connect(Some(&display)).unwrap();
+        let screen = &client.setup().roots[screen];
+        let popup = client.generate_id().unwrap();
+        let look = CreateWindowAux::new()
+            .override_redirect(1)
+            .background_pixel(screen.white_pixel);
+        client
+            .create_window(
+                0,
+                popup,
+                screen.root,
+                0,
+                0,
+                50,
+                50,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &look,
+            )
+            .unwrap();
+        client.map_window(popup).unwrap();
+        client.get_input_focus().unwrap().reply().unwrap();
+
+        let until = Instant::now() + Duration::from_millis(100);
+        hover::await_paint(&conn, popup, until);
+        assert!(
+            Instant::now() >= until,
+            "nothing painted after the wait began"
+        );
+
+        let painting = std::thread::spawn(move || {
+            sleep(Duration::from_millis(100));
+            let painted_at = Instant::now();
+            client.clear_area(false, popup, 0, 0, 0, 0).unwrap();
+            client.flush().unwrap();
+            sleep(Duration::from_millis(200));
+            painted_at
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        hover::await_paint(&conn, popup, until);
+        let ended_at = Instant::now();
+        assert!(ended_at < until);
+        assert!(ended_at >= painting.join().unwrap());
+    }
+
     #[test]
     fn a_veto_between_presses_releases_the_admitted_modifier() -> Result<()> {
         use cua_driver_core::desktop_state::{Dispatch, Mode, Window as Target, Worker};
@@ -5561,8 +5699,60 @@ fn sync_client(conn: &RustConnection, window: Option<Window>) -> ClientSync {
     ping_client(conn, window, PING_TIMEOUT)
 }
 
-fn ping_client(conn: &RustConnection, window: Option<Window>, timeout: Duration) -> ClientSync {
+/// Wait until the client of `xid` has handled the input sent to it so far, for
+/// at most `cap`.
+///
+/// A client that cannot prove it gets the whole `cap`: one that does not
+/// answer `_NET_WM_PING`, and any window outside native X11, where a ping can
+/// overtake input the compositor still holds.
+pub(crate) fn settle_client(xid: u64, cap: Duration) {
+    let until = Instant::now() + cap;
+    let handled = crate::desktop::desktop() == crate::desktop::Desktop::X11
+        && Window::try_from(xid).is_ok_and(|window| {
+            RustConnection::connect(None)
+                .is_ok_and(|(conn, _)| client_handled_input(&conn, window, until))
+        });
+    if !handled {
+        sleep(until.saturating_duration_since(Instant::now()));
+    }
+}
+
+/// Two answers prove the client read its events and finished a dispatch turn
+/// (see [`required_pings`](crate::x11_focus_ready::required_pings)). No X event
+/// reports that its input method followed the widget focus, so
+/// [`POST_FOCUS_SETTLE`](crate::x11_focus_ready::POST_FOCUS_SETTLE) passes
+/// before the third, which covers a uinput event the server read late.
+fn client_handled_input(conn: &RustConnection, window: Window, until: Instant) -> bool {
+    let left = || until.saturating_duration_since(Instant::now());
+    let answers = || ping_client(conn, Some(window), left()) == ClientSync::Confirmed;
+    answers() && answers() && {
+        sleep(crate::x11_focus_ready::POST_FOCUS_SETTLE.min(left()));
+        answers()
+    }
+}
+
+/// The next event on `conn`, or `None` at `until` or on a lost connection.
+fn event_before(conn: &RustConnection, until: Instant) -> Option<x11rb::protocol::Event> {
     use std::os::fd::AsRawFd;
+    while Instant::now() < until {
+        if let Some(event) = conn.poll_for_event().ok()? {
+            return Some(event);
+        }
+        let mut socket = libc::pollfd {
+            fd: conn.stream().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = until.saturating_duration_since(Instant::now()).as_millis() as i32;
+        // SAFETY: the connection outlives this single, initialized pollfd.
+        if unsafe { libc::poll(&mut socket, 1, ms + 1) } <= 0 {
+            return None;
+        }
+    }
+    None
+}
+
+fn ping_client(conn: &RustConnection, window: Option<Window>, timeout: Duration) -> ClientSync {
     let atom = |name: &str| {
         conn.intern_atom(false, name.as_bytes())
             .ok()?
@@ -5590,31 +5780,12 @@ fn ping_client(conn: &RustConnection, window: Option<Window>, timeout: Duration)
     {
         return ClientSync::Unanswered;
     }
-    let deadline = std::time::Instant::now() + timeout;
-    while std::time::Instant::now() < deadline {
-        match conn.poll_for_event() {
-            Ok(Some(x11rb::protocol::Event::ClientMessage(pong)))
-                if pong.type_ == protocols
-                    && pong.data.as_data32()[..3] == [ping, serial, window] =>
-            {
-                return ClientSync::Confirmed;
-            }
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                let mut socket = libc::pollfd {
-                    fd: conn.stream().as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let ms = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis() as i32;
-                // SAFETY: the connection outlives this single, initialized pollfd.
-                if unsafe { libc::poll(&mut socket, 1, ms + 1) } <= 0 {
-                    break;
-                }
-            }
-            Err(_) => return ClientSync::Unanswered,
+    let deadline = Instant::now() + timeout;
+    while let Some(event) = event_before(conn, deadline) {
+        if matches!(event, x11rb::protocol::Event::ClientMessage(pong)
+            if pong.type_ == protocols && pong.data.as_data32()[..3] == [ping, serial, window])
+        {
+            return ClientSync::Confirmed;
         }
     }
     ClientSync::Unanswered

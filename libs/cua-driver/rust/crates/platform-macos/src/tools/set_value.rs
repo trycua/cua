@@ -1130,15 +1130,18 @@ fn set_value_blocking(
             == Some("AXSecureTextField");
         // Some apps apply the write a moment later; give it a short settle
         // before calling it not applied.
-        let settle = |mut seen: (Option<String>, Option<bool>, Option<bool>)| {
-            for _ in 0..NOT_APPLIED_REREADS {
-                if secure || !write_not_applied(seen.1, seen.2) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                seen = read_back();
+        let settle = |seen: (Option<String>, Option<bool>, Option<bool>)| {
+            if secure || !write_not_applied(seen.1, seen.2) {
+                return seen;
             }
-            seen
+            let started = std::time::Instant::now();
+            loop {
+                std::thread::sleep(REREAD_POLL);
+                let seen = read_back();
+                if reread_settled(seen.1, seen.2, started.elapsed()) {
+                    return seen;
+                }
+            }
         };
         let mut seen = settle(read_back());
         // WebKit form fields ignore an AXValue write while they are not
@@ -1220,8 +1223,24 @@ fn honest_verdict(
     }
 }
 
-/// Re-reads (100 ms apart) before an unchanged value counts as not applied.
-const NOT_APPLIED_REREADS: usize = 3;
+const REREAD_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Whether the read-back `waited` after a write that had not moved the value
+/// is final. The requested value is at once. Any other change may be a step
+/// on the way there, so it counts after 100 ms; an unchanged value counts as
+/// not applied after 300 ms.
+fn reread_settled(
+    verified: Option<bool>,
+    changed: Option<bool>,
+    waited: std::time::Duration,
+) -> bool {
+    let limit = if write_not_applied(verified, changed) {
+        300
+    } else {
+        100
+    };
+    verified == Some(true) || waited >= std::time::Duration::from_millis(limit)
+}
 
 /// The read-back did not match and the value did not move: the app accepted
 /// the accessibility write (LibreOffice Calc cells do) but did not apply it.
@@ -1703,6 +1722,21 @@ mod tests {
         let data = refusal.structured_content.unwrap();
         assert_eq!(data["code"], "write_not_applied");
         assert_eq!(data["effect"], "not_applied");
+    }
+
+    #[test]
+    fn a_reread_ends_early_only_on_the_requested_value() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        let settled = |after: Option<&str>, waited| {
+            let (verified, changed) = classify_write(Some("old"), after, "new", false);
+            super::reread_settled(verified, changed, waited)
+        };
+        assert!(settled(Some("new"), ms(20)));
+        assert!(!settled(Some("ne"), ms(80)));
+        assert!(settled(Some("ne"), ms(100)));
+        assert!(!settled(Some("old"), ms(280)));
+        assert!(settled(Some("old"), ms(300)));
     }
 
     #[test]

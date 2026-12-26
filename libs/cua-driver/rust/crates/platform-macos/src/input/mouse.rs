@@ -1145,8 +1145,8 @@ fn background_drag_plan(
 /// to the drop point and repeats the drag there until the session ends or
 /// [`DRAG_SESSION_HOLD`] runs out, then releases at the drop point.
 ///
-/// `user_button_held` reports whether the user holds a hardware mouse button;
-/// the release waits until it reads false. After [`USER_RELEASE_WAIT`] the
+/// `user_button_held` reports whether the user holds the left, right or middle
+/// hardware mouse button; the release waits until it reads false. After [`USER_RELEASE_WAIT`] the
 /// release goes out anyway.
 pub fn drag_background(
     pid: i32,

@@ -54,7 +54,8 @@ pub fn user_activity() -> cua_driver_core::user_activity::Activity {
     }
 }
 
-/// Whether the user holds a mouse button on the real hardware right now.
+/// Whether the user holds the left, right or middle mouse button on the real
+/// hardware right now.
 pub(crate) fn user_button_held() -> bool {
     (0..3).any(|button| unsafe { CGEventSourceButtonState(HID_SYSTEM_STATE, button) })
 }

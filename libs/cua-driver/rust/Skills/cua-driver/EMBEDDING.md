@@ -306,8 +306,8 @@ These clicks always keep the fixed waits between their events: left and right
 clicks in Java (AWT) windows, left clicks in GTK 3 apps, and left clicks
 without a `window_id`.
 
-A drag also waits before its release while the user holds a mouse button, for at
-most 2 seconds. WebKit reads the held buttons from the hardware and would take
+A drag also waits before its release while the user holds the left, right or
+middle mouse button, for at most 2 seconds. WebKit reads the held buttons from the hardware and would take
 the release for one more move.
 
 A value set with `CUA_DRIVER_MOUSE_PRIMER_MS` still applies to right clicks,

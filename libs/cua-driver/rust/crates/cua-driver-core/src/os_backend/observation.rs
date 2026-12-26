@@ -254,7 +254,7 @@ pub(super) async fn desktop<B: OsBackend>(os: &B, args: Value) -> Result<ToolRes
         let mut note = String::new();
         append_summary_note(&mut note, &image.overlay);
         note.push_str(&image.note);
-        let summary = match B::PLATFORM {
+        let mut summary = match B::PLATFORM {
             Platform::Linux => {
                 let frame_scale = f64::from(sw) / f64::from(w.max(1));
                 data["frame_scale"] = json!(frame_scale);
@@ -281,6 +281,9 @@ pub(super) async fn desktop<B: OsBackend>(os: &B, args: Value) -> Result<ToolRes
                 format!("desktop screenshot {w}x{h} px (screen {sw}x{sh} px){note}")
             }
         };
+        if let Some(capture_id) = data.get("capture_id").and_then(Value::as_str) {
+            window_state_view::append_capture_id(&mut summary, capture_id);
+        }
         content.push(Content::text(summary));
         Ok(response(content, data))
     })

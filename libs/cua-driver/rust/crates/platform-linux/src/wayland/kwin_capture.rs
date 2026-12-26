@@ -3,6 +3,7 @@
 
 use super::capture::WindowMinimized;
 use super::compositor_peer::session;
+use super::connection::{client_state, Client, Global, Globals};
 use super::identity::{windows as ids, PopupRecord, Source};
 use cua_driver_core::image_utils::RgbaFrame;
 use std::collections::HashMap;
@@ -11,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context};
 use tokio::io::AsyncReadExt;
-use wayland_client::{protocol::{wl_callback, wl_registry}, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols_plasma::plasma_window_management::client::org_kde_plasma_window_management::{
     self as management, OrgKdePlasmaWindowManagement,
 };
@@ -36,45 +37,19 @@ struct Windows {
     uuids: Vec<String>,
     stacking: Vec<String>,
     stacking_complete: bool,
-    roundtrips: u32,
     target_state: Option<u32>,
     pids: HashMap<String, u32>,
 }
 
-impl Dispatch<wl_callback::WlCallback, ()> for Windows {
-    fn event(
-        state: &mut Self,
-        _: &wl_callback::WlCallback,
-        _: wl_callback::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        state.roundtrips += 1;
-    }
-}
-
-impl Dispatch<wl_registry::WlRegistry, ()> for Windows {
-    fn event(
-        state: &mut Self,
-        registry: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            if interface == OrgKdePlasmaWindowManagement::interface().name && version >= 13 {
-                state.manager = Some(registry.bind(name, version.min(17), qh, ()));
-            }
+impl Globals for Windows {
+    fn global(&mut self, global: Global<'_, Self>) {
+        if global.version() >= 13 {
+            global.bind_to(&mut self.manager, 17);
         }
     }
 }
+
+client_state!(Windows);
 
 impl Dispatch<OrgKdePlasmaWindowManagement, ()> for Windows {
     fn event(
@@ -146,32 +121,19 @@ pub(crate) fn is_protocol_unavailable(error: &anyhow::Error) -> bool {
 
 /// A Plasma window-management connection, past its registry roundtrip.
 struct Plasma {
-    connection: Connection,
-    queue: EventQueue<Windows>,
-    state: Windows,
+    client: Client<Windows>,
     manager: OrgKdePlasmaWindowManagement,
     deadline: Instant,
 }
 
 impl Plasma {
     fn connect(connection: Connection) -> anyhow::Result<Self> {
-        let mut queue = connection.new_event_queue::<Windows>();
-        connection.display().get_registry(&queue.handle(), ());
-        connection.display().sync(&queue.handle(), ());
-        let mut state = Windows::default();
+        let mut client = Client::new(connection, Windows::default());
         let deadline = Instant::now() + TIMEOUT;
-        super::connection::dispatch_until(
-            &mut queue,
-            &mut state,
-            deadline,
-            "KWin registry",
-            |state| state.roundtrips == 1,
-        )?;
-        let manager = state.manager.clone().ok_or(ProtocolUnavailable)?;
+        client.sync_until("KWin registry", deadline, |_| true)?;
+        let manager = client.state.manager.clone().ok_or(ProtocolUnavailable)?;
         Ok(Self {
-            connection,
-            queue,
-            state,
+            client,
             manager,
             deadline,
         })
@@ -179,31 +141,21 @@ impl Plasma {
 
     /// One more server roundtrip, then until `done` holds.
     fn roundtrip(&mut self, what: &str, done: impl Fn(&Windows) -> bool) -> anyhow::Result<()> {
-        self.connection.display().sync(&self.queue.handle(), ());
-        let target = self.state.roundtrips + 1;
-        super::connection::dispatch_until(
-            &mut self.queue,
-            &mut self.state,
-            self.deadline,
-            what,
-            |state| state.roundtrips == target && done(state),
-        )
+        self.client.sync_until(what, self.deadline, done)
     }
 }
 
 fn window_snapshot(connection: Connection) -> anyhow::Result<(Vec<String>, Vec<String>)> {
     let mut plasma = Plasma::connect(connection)?;
     if plasma.manager.version() >= 17 {
-        plasma
-            .manager
-            .get_stacking_order(&plasma.queue.handle(), ());
+        plasma.manager.get_stacking_order(&plasma.client.qh(), ());
     }
     plasma.roundtrip("KWin windows", |state| state.stacking_complete)?;
     let Windows {
         mut uuids,
         stacking,
         ..
-    } = plasma.state;
+    } = plasma.client.state;
     uuids.sort();
     uuids.dedup();
     Ok((uuids, stacking))
@@ -218,15 +170,15 @@ fn window_pids(connection: Connection, uuids: &[String]) -> anyhow::Result<HashM
         .map(|uuid| {
             plasma
                 .manager
-                .get_window_by_uuid(uuid.clone(), &plasma.queue.handle(), uuid.clone())
+                .get_window_by_uuid(uuid.clone(), &plasma.client.qh(), uuid.clone())
         })
         .collect();
     plasma.roundtrip("KWin window owners", |_| true)?;
     for window in windows {
         window.destroy();
     }
-    let _ = plasma.connection.flush();
-    Ok(plasma.state.pids)
+    let _ = plasma.client.connection.flush();
+    Ok(plasma.client.state.pids)
 }
 
 /// The window's owner: KWin's own answer when it gives one, else the announced pid.
@@ -742,21 +694,17 @@ pub fn activate(window_id: u64, pid: Option<u32>) -> anyhow::Result<()> {
 fn request_active(mut plasma: Plasma, uuid: String) -> anyhow::Result<()> {
     let window = plasma
         .manager
-        .get_window_by_uuid(uuid.clone(), &plasma.queue.handle(), uuid);
+        .get_window_by_uuid(uuid.clone(), &plasma.client.qh(), uuid);
     plasma.roundtrip("KWin window state", |_| true)?;
     let active = management::State::Active as u32;
     window.set_state(active, active);
-    plasma.connection.display().sync(&plasma.queue.handle(), ());
-    let after_request = plasma.state.roundtrips + 1;
-    let confirmed = super::connection::dispatch_until(
-        &mut plasma.queue,
-        &mut plasma.state,
-        Instant::now() + Duration::from_secs(1),
+    let confirmed = plasma.client.sync_until(
         "KWin activation",
-        |state| state.roundtrips >= after_request && is_active(state.target_state),
+        Instant::now() + Duration::from_secs(1),
+        |state| is_active(state.target_state),
     );
     window.destroy();
-    let _ = plasma.connection.flush();
+    let _ = plasma.client.connection.flush();
     confirmed
 }
 

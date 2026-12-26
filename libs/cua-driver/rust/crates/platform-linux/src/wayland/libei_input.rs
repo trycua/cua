@@ -3,7 +3,7 @@
 
 //! Pointer and keyboard calls that go out through libei.
 
-use super::connection::State;
+use super::connection::{Client, State};
 use super::gate::{expect_presses, passed};
 use super::libei;
 use super::pointer::{record_synth_cursor, wheel, PointerButton};
@@ -17,16 +17,12 @@ use wayland_client::Connection;
 /// resolve its `(0, 0)` centre default; it is not the desktop layout, so it
 /// must not bound coordinates. Falls back to `(1, 1)` when no output reports a mode.
 fn output_dimensions() -> anyhow::Result<(u32, u32)> {
-    let conn = Connection::connect_to_env()?;
-    let mut queue = conn.new_event_queue::<State>();
-    let qh = queue.handle();
-    conn.display().get_registry(&qh, ());
-    let mut state = State::default();
-    queue.roundtrip(&mut state)?;
-    for _ in 0..4 {
-        queue.roundtrip(&mut state)?;
-    }
-    Ok((state.output_w.max(1), state.output_h.max(1)))
+    let mut client = Client::open(Connection::connect_to_env()?, State::default(), None)?;
+    client.roundtrips(4, None)?;
+    let State {
+        output_w, output_h, ..
+    } = client.state;
+    Ok((output_w.max(1), output_h.max(1)))
 }
 
 pub(super) fn libei_click(

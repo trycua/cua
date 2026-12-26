@@ -5,7 +5,7 @@
 //! how its pixels are identified before they are returned.
 
 use super::compositor::{ask, owner};
-use super::connection::{attested, dispatch_until, sync_by, wayland_connection, State};
+use super::connection::{attested, exposed, wayland_connection, Client, State};
 use super::frame::DesktopFrame;
 use super::geometry::rotate;
 use super::shm;
@@ -52,23 +52,13 @@ pub(super) fn screencopy_output(
     // a stalled compositor ends the capture instead of hanging it.
     let attested = attested();
     let bounded = attested.map(|_| deadline);
-    let conn = wayland_connection(attested)?;
-    let mut queue = conn.new_event_queue::<State>();
-    let qh = queue.handle();
-    conn.display().get_registry(&qh, ());
+    let mut client = Client::open(wayland_connection(attested)?, State::default(), bounded)?;
+    client.roundtrip(bounded)?; // outputs report their Mode
 
-    let mut state = State::default();
-    sync_by(&conn, &mut queue, &mut state, bounded)?;
-    sync_by(&conn, &mut queue, &mut state, bounded)?; // outputs report their Mode
-
-    let manager = state
-        .scrcopy_manager
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("compositor does not expose zwlr_screencopy_manager_v1"))?;
-    let shm = state
-        .shm
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("compositor does not expose wl_shm"))?;
+    let qh = client.qh();
+    let state = &client.state;
+    let manager = exposed(&state.scrcopy_manager)?;
+    let shm = exposed(&state.shm)?;
     let output = match wanted {
         Some(name) => state
             .outputs
@@ -84,20 +74,21 @@ pub(super) fn screencopy_output(
 
     let frame = manager.capture_output(0, &output, &qh, ());
     // Drain Buffer / Flags events; spin until Ready or Failed (or timeout).
-    dispatch_until(&mut queue, &mut state, deadline, "screencopy buffer", |s| {
+    client.dispatch_until("screencopy buffer", deadline, |s| {
         s.capture.failed || s.capture.ready || s.capture.buffer.is_some()
     })?;
-    let params = state
-        .capture
+    let copy = &client.state.capture;
+    let params = copy
         .buffer
-        .filter(|_| !state.capture.failed && !state.capture.ready)
+        .filter(|_| !copy.failed && !copy.ready)
         .ok_or_else(|| anyhow::anyhow!("screencopy failed before buffer negotiation"))?;
     let buffer = shm::Buffer::create(&shm, &qh, params)?;
     frame.copy(&buffer.object);
-    dispatch_until(&mut queue, &mut state, deadline, "screencopy frame", |s| {
+    client.dispatch_until("screencopy frame", deadline, |s| {
         s.capture.failed || s.capture.ready
     })?;
     frame.destroy();
+    let state = client.state;
     if state.capture.failed {
         anyhow::bail!("compositor signalled screencopy failure");
     }

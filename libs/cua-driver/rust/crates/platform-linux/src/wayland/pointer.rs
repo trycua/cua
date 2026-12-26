@@ -9,7 +9,7 @@ use super::activation::activate_window_for_input;
 use super::compositor::{owner, WaylandCompositor};
 use super::compositor_peer::session;
 use super::connection::{
-    attested, bounded_roundtrip, sync_by, wayland_connection, State, ATTESTED_POINTER_TIMEOUT,
+    attested, exposed, wayland_connection, Client, State, ATTESTED_POINTER_TIMEOUT,
 };
 use super::cua_compositor::{
     inject_drag_desktop, inject_scroll_desktop, inject_send, is_inject_mode,
@@ -31,7 +31,6 @@ use crate::input::Request;
 use crate::routes::{CursorReadout, CursorReadoutRoute, DesktopDrag, DesktopPointerRoute, Outcome};
 use cua_driver_core::action_record::ActionTransport;
 use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
-use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::Connection;
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
@@ -115,14 +114,11 @@ fn virtual_pointer_outcome<T>(attested: Option<&str>, result: anyhow::Result<T>)
     }
 }
 
-/// Live virtual-pointer session: connection + queue + the bound objects every
-/// pointer op (click, scroll, drag) needs. Returned by [`open_vptr_session_in`].
+/// Live virtual-pointer session: the client and pointer every pointer op
+/// (click, scroll, drag) needs. Returned by [`open_vptr_session_in`].
 pub struct VptrSession {
-    pub conn: Connection,
-    queue: wayland_client::EventQueue<State>,
-    state: State,
-    pub seat: WlSeat,
-    pub vptr: ZwlrVirtualPointerV1,
+    client: Client<State>,
+    vptr: ZwlrVirtualPointerV1,
     /// `motion_absolute` extent, in the same frame as caller coordinates.
     /// See [`virtual_pointer_space`].
     pub output_w: u32,
@@ -144,22 +140,31 @@ pub struct VptrSession {
 impl VptrSession {
     /// Wait until the compositor has handled every request sent so far.
     fn sync(&mut self) -> anyhow::Result<()> {
-        sync_by(&self.conn, &mut self.queue, &mut self.state, self.deadline)
+        self.client.roundtrip(self.deadline)
     }
 
     /// Send pointer events, unless the tool call this action serves is over
-    /// (see [`crate::input::action`]), then wait for the compositor.
+    /// (see [`crate::input::action`]).
+    fn emit(
+        &self,
+        req: Request<'_>,
+        events: impl FnOnce(&ZwlrVirtualPointerV1),
+    ) -> anyhow::Result<()> {
+        req.admit(|| {
+            events(&self.vptr);
+            self.vptr.frame();
+            self.client.connection.flush()
+        })??;
+        Ok(())
+    }
+
+    /// Send pointer events, then wait for the compositor.
     fn send(
         &mut self,
         req: Request<'_>,
         events: impl FnOnce(&ZwlrVirtualPointerV1),
     ) -> anyhow::Result<()> {
-        let (conn, vptr) = (&self.conn, &self.vptr);
-        req.admit(|| {
-            events(vptr);
-            vptr.frame();
-            conn.flush()
-        })??;
+        self.emit(req, events)?;
         self.sync()
     }
 
@@ -171,12 +176,9 @@ impl VptrSession {
     }
 
     fn press(&mut self, req: Request<'_>, button: u32) -> anyhow::Result<()> {
-        let (conn, vptr) = (&self.conn, &self.vptr);
-        req.admit(|| {
+        self.emit(req, |vptr| {
             vptr.button(event_time_ms(), button, ButtonState::Pressed);
-            vptr.frame();
-            conn.flush()
-        })??;
+        })?;
         self.held.push(button);
         self.sync()
     }
@@ -184,10 +186,14 @@ impl VptrSession {
     /// Release `button`. Cleanup: it goes out even once the call is over.
     fn release(&mut self, button: u32) -> anyhow::Result<()> {
         self.held.retain(|held| *held != button);
+        self.send_release(button);
+        self.sync()
+    }
+
+    fn send_release(&self, button: u32) {
         self.vptr
             .button(event_time_ms(), button, ButtonState::Released);
         self.vptr.frame();
-        self.sync()
     }
 
     /// Destroy the virtual pointer once the action is complete.
@@ -261,19 +267,14 @@ impl Drop for VptrSession {
             return;
         }
         for button in std::mem::take(&mut self.held) {
-            self.vptr
-                .button(event_time_ms(), button, ButtonState::Released);
-            self.vptr.frame();
+            self.send_release(button);
         }
         self.vptr.destroy();
         let _ = match self.deadline {
-            Some(_) => bounded_roundtrip(
-                &self.conn,
-                &mut self.queue,
-                &mut self.state,
+            Some(_) => self.client.roundtrip(Some(
                 std::time::Instant::now() + cua_driver_core::desktop_state::foreground::CLEANUP_CAP,
-            ),
-            None => self.conn.flush().map_err(Into::into),
+            )),
+            None => self.client.connection.flush().map_err(Into::into),
         };
     }
 }
@@ -313,14 +314,8 @@ fn open_vptr_session_on(
                 |action| action.deadline(),
             )
         });
-    let mut queue = conn.new_event_queue::<State>();
-    let qh = queue.handle();
-    conn.display().get_registry(&qh, ());
-
-    let mut state = State::default();
-    for _ in 0..5 {
-        sync_by(&conn, &mut queue, &mut state, deadline)?;
-    }
+    let mut client = Client::open(conn, State::default(), deadline)?;
+    client.roundtrips(4, deadline)?;
 
     // Evaluate the virtual-pointer / NO_VPTR_MARKER path FIRST: on compositors
     // that expose neither zwlr_virtual_pointer nor zwlr_foreign_toplevel
@@ -330,7 +325,11 @@ fn open_vptr_session_on(
     // fallback dead. See #1982.
     // An armed input gate sees only libei input, so the virtual pointer
     // stands down while there is one.
-    let vptr_manager = state.vptr_manager.clone().filter(|_| req.gate.is_none());
+    let vptr_manager = client
+        .state
+        .vptr_manager
+        .clone()
+        .filter(|_| req.gate.is_none());
     let mgr = vptr_manager.ok_or_else(|| {
         if PORTAL_INPUT_ENABLED {
             // The caller (via `with_libei_fallback`) recognises NO_VPTR_MARKER
@@ -358,11 +357,11 @@ fn open_vptr_session_on(
     let owned = owner.is_some_and(WaylandCompositor::raises_for_pointer);
     // foreign-toplevel is only needed to activate a specific window before
     // synthesising input; require it only when a caller actually asks for that.
-    if activate_window_id.is_some() && !owned && state.manager.is_none() {
-        anyhow::bail!("compositor does not expose zwlr_foreign_toplevel_manager_v1");
+    if activate_window_id.is_some() && !owned {
+        exposed(&client.state.manager)?;
     }
 
-    let seat = state.seats.selected().ok_or_else(|| {
+    let seat = client.state.seats.selected().ok_or_else(|| {
         anyhow::anyhow!("compositor exposed no wl_seat for virtual-pointer input")
     })?;
 
@@ -370,25 +369,21 @@ fn open_vptr_session_on(
         if let Some(owner) = owner.filter(|_| owned) {
             owner.raise_for_pointer(id)?;
         } else {
-            let handle = matching_handle(&state, id)
+            let handle = matching_handle(&client.state, id)
                 .ok_or_else(|| anyhow::anyhow!("no native Wayland toplevel for window_id {id}"))?;
             handle.activate(&seat);
-            sync_by(&conn, &mut queue, &mut state, deadline)?;
+            client.roundtrip(deadline)?;
         }
     }
 
-    let vptr = mgr.create_virtual_pointer(Some(&seat), &qh, ());
+    let vptr = mgr.create_virtual_pointer(Some(&seat), &client.qh(), ());
+    let output = (client.state.output_w, client.state.output_h);
     let (origin_x, origin_y, output_w, output_h) = match snapshot {
-        Some(snapshot) => {
-            select_virtual_pointer_space((state.output_w, state.output_h), snapshot.pointer)
-        }
-        None => virtual_pointer_space((state.output_w, state.output_h))?,
+        Some(snapshot) => select_virtual_pointer_space(output, snapshot.pointer),
+        None => virtual_pointer_space(output)?,
     };
     Ok(VptrSession {
-        conn,
-        queue,
-        state,
-        seat,
+        client,
         vptr,
         output_w,
         output_h,
@@ -1625,7 +1620,10 @@ mod tests {
             assert_eq!((sess.output_w, sess.output_h), (768, 1366));
 
             sess.sync().unwrap();
-            assert_eq!((sess.state.output_w, sess.state.output_h), (720, 1280));
+            assert_eq!(
+                (sess.client.state.output_w, sess.client.state.output_h),
+                (720, 1280)
+            );
             sess.finish().unwrap();
             compositor.join().unwrap();
         }
@@ -1657,9 +1655,10 @@ mod tests {
             )
             .unwrap();
             assert_eq!((sess.output_w, sess.output_h), (1366, 768));
-            assert_eq!(sess.state.output_transform, 0);
-            assert_eq!(sess.state.output_name.as_deref(), Some("eDP-1"));
+            assert_eq!(sess.client.state.output_transform, 0);
+            assert_eq!(sess.client.state.output_name.as_deref(), Some("eDP-1"));
             let names: Vec<_> = sess
+                .client
                 .state
                 .outputs
                 .iter()

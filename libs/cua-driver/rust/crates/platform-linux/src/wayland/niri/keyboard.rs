@@ -33,11 +33,12 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 
+use crate::wayland::connection::{client_state, ignore_events, Client, Global, Globals};
 use crate::wayland::xkb;
 use anyhow::{anyhow, bail, Context, Result};
 use cua_driver_core::desktop_state::foreground::CLEANUP_CAP;
-use wayland_client::protocol::{wl_callback, wl_keyboard, wl_registry, wl_seat};
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_client::protocol::{wl_keyboard, wl_seat};
+use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 
 use super::super::text_keys::{
     chromium_receives, evdev_in, find_key, level_mods, refused, text_sym, with_line_feeds, xkb1,
@@ -566,9 +567,7 @@ struct State {
 /// A virtual keyboard on the attested niri, holding niri's keymap.
 struct Keyboard<'a> {
     req: crate::input::Request<'a>,
-    connection: Connection,
-    queue: EventQueue<State>,
-    state: State,
+    client: Client<State>,
     device: ZwpVirtualKeyboardV1,
     /// The compositor's keymap, uploaded when the device was made.
     base: Keymap,
@@ -582,25 +581,29 @@ impl<'a> Keyboard<'a> {
         let socket = super::attested_wayland_socket()?;
         let connection =
             Connection::from_socket(socket).context("connect to niri's Wayland display")?;
-        let mut queue = connection.new_event_queue::<State>();
-        let handle = queue.handle();
-        connection.display().get_registry(&handle, ());
-        let mut state = State::default();
-        super::super::connection::bounded_roundtrip(&connection, &mut queue, &mut state, deadline)?;
+        let deadline = Some(deadline);
+        let mut client = Client::open(connection, State::default(), deadline)?;
         // The seats' names.
-        super::super::connection::bounded_roundtrip(&connection, &mut queue, &mut state, deadline)?;
-        let seat = state.seats.selected().context("niri exposes no wl_seat")?;
-        let manager = state
+        client.roundtrip(deadline)?;
+        let handle = client.qh();
+        let seat = client
+            .state
+            .seats
+            .selected()
+            .context("niri exposes no wl_seat")?;
+        let manager = client
+            .state
             .manager
             .clone()
             .context("niri exposes no zwp_virtual_keyboard_manager_v1")?;
         let wl_keyboard = seat.get_keyboard(&handle, ());
-        super::super::connection::bounded_roundtrip(&connection, &mut queue, &mut state, deadline)?;
+        client.roundtrip(deadline)?;
         wl_keyboard.release();
-        if let Some(error) = state.error.take() {
+        if let Some(error) = client.state.error.take() {
             bail!("{error}");
         }
-        let base = state
+        let base = client
+            .state
             .keymap
             .take()
             .context("niri sent no keyboard keymap")?;
@@ -608,9 +611,7 @@ impl<'a> Keyboard<'a> {
         device.keymap(1, base.file.as_fd(), base.size);
         Ok(Self {
             req,
-            connection,
-            queue,
-            state,
+            client,
             device,
             base,
             extended: false,
@@ -632,14 +633,9 @@ impl<'a> Keyboard<'a> {
                 .keymap(1, self.base.file.as_fd(), self.base.size);
         }
         self.device.modifiers(0, 0, 0, group);
-        let restored = super::super::connection::bounded_roundtrip(
-            &self.connection,
-            &mut self.queue,
-            &mut self.state,
-            deadline,
-        );
+        let restored = self.client.roundtrip(Some(deadline));
         self.device.destroy();
-        let flushed = self.queue.flush().context("flush to niri");
+        let flushed = self.client.queue.flush().context("flush to niri");
         restored.and(flushed)
     }
 }
@@ -661,7 +657,7 @@ impl Strokes for Keyboard<'_> {
     fn stroke(&mut self, key: Key, group: u32, deadline: Instant) -> Result<()> {
         // Nothing goes out once the tool call is over (see
         // `crate::input::action`).
-        let (device, queue) = (&self.device, &self.queue);
+        let (device, queue) = (&self.device, &self.client.queue);
         self.req
             .admit(|| {
                 device.modifiers(key.modifiers, 0, 0, key.group);
@@ -680,12 +676,7 @@ impl Strokes for Keyboard<'_> {
             })?
             .context("flush to niri")?;
         self.pressed.push(key.code);
-        super::super::connection::bounded_roundtrip(
-            &self.connection,
-            &mut self.queue,
-            &mut self.state,
-            deadline,
-        )?;
+        self.client.roundtrip(Some(deadline))?;
         self.pressed.clear();
         Ok(())
     }
@@ -708,46 +699,17 @@ fn read_keymap(fd: OwnedFd, size: u32) -> Result<Keymap, String> {
     Ok(Keymap { file, size, text })
 }
 
-impl Dispatch<wl_registry::WlRegistry, ()> for State {
-    fn event(
-        state: &mut Self,
-        registry: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _: &(),
-        _: &Connection,
-        handle: &QueueHandle<Self>,
-    ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            if interface == wl_seat::WlSeat::interface().name {
-                state
-                    .seats
-                    .add(registry.bind(name, version.min(7), handle, ()));
-            } else if interface == ZwpVirtualKeyboardManagerV1::interface().name {
-                state.manager = Some(registry.bind(name, 1, handle, ()));
-            }
+impl Globals for State {
+    fn global(&mut self, global: Global<'_, Self>) {
+        global.bind_to(&mut self.manager, 1);
+        if let Some(seat) = global.bind(7) {
+            self.seats.add(seat);
         }
     }
 }
 
-impl Dispatch<wl_seat::WlSeat, ()> for State {
-    fn event(
-        state: &mut Self,
-        seat: &wl_seat::WlSeat,
-        event: wl_seat::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let wl_seat::Event::Name { name } = event {
-            state.seats.name(seat, name);
-        }
-    }
-}
+client_state!(State, seats);
+ignore_events!(State: ZwpVirtualKeyboardManagerV1, ZwpVirtualKeyboardV1);
 
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     fn event(
@@ -770,11 +732,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
         }
     }
 }
-
-wayland_client::delegate_dispatch!(State: [wl_callback::WlCallback: super::super::connection::Answered] => super::super::connection::Answered);
-
-wayland_client::delegate_noop!(State: ZwpVirtualKeyboardManagerV1);
-wayland_client::delegate_noop!(State: ZwpVirtualKeyboardV1);
 
 #[cfg(test)]
 mod tests {

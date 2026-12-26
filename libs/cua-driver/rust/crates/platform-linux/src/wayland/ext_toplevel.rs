@@ -10,13 +10,12 @@
 
 use super::capture::{exact_toplevel, oriented_output};
 use super::compositor::{Listing, WaylandCompositor};
+use super::connection::{client_state, exposed, Client, Global, Globals};
 use super::identity::{listed_pid_ownership, windows as ids, Source};
 use super::windows::foreign_windows;
 use std::collections::{HashMap, HashSet};
 
-use wayland_client::{
-    event_created_child, protocol::wl_registry, Connection, Dispatch, Proxy, QueueHandle,
-};
+use wayland_client::{event_created_child, Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
     ext_foreign_toplevel_handle_v1::{self as ext_handle, ExtForeignToplevelHandleV1},
     ext_foreign_toplevel_list_v1::{
@@ -57,37 +56,19 @@ struct State {
     finished: bool,
 }
 
-impl Dispatch<wl_registry::WlRegistry, ()> for State {
-    fn event(
-        state: &mut Self,
-        registry: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
+impl Globals for State {
+    fn global(&mut self, global: Global<'_, Self>) {
+        global.bind_to(&mut self.manager, 1);
+        for (name, advertised) in TOPLEVEL_CAPTURE_GLOBALS
+            .iter()
+            .zip(&mut self.capture_globals)
         {
-            if interface == ExtForeignToplevelListV1::interface().name {
-                state.manager = Some(registry.bind::<ExtForeignToplevelListV1, _, _>(
-                    name,
-                    version.min(1),
-                    qh,
-                    (),
-                ));
-            } else if let Some(index) = TOPLEVEL_CAPTURE_GLOBALS
-                .iter()
-                .position(|global| *global == interface)
-            {
-                state.capture_globals[index] = true;
-            }
+            *advertised |= *name == global.interface;
         }
     }
 }
+
+client_state!(State);
 
 impl Dispatch<ExtForeignToplevelListV1, ()> for State {
     fn event(
@@ -440,23 +421,20 @@ pub(crate) fn correlate_unmatched_wlr_windows(
 
 fn enumerate_records(require_capture: bool) -> anyhow::Result<Option<RawRecords>> {
     let started = std::time::Instant::now();
-    let conn = Connection::connect_to_env()?;
-    let mut queue = conn.new_event_queue::<State>();
-    let qh = queue.handle();
-    conn.display().get_registry(&qh, ());
-
-    let mut state = State::default();
-    queue.roundtrip(&mut state)?;
-    if state.manager.is_none() {
-        return Err(super::connection::ProtocolUnsupported("ext_foreign_toplevel_list_v1").into());
-    }
-    if require_capture && !state.capture_globals.iter().all(|advertised| *advertised) {
+    let mut client = Client::open(Connection::connect_to_env()?, State::default(), None)?;
+    exposed(&client.state.manager)?;
+    if require_capture
+        && !client
+            .state
+            .capture_globals
+            .iter()
+            .all(|advertised| *advertised)
+    {
         return Ok(None);
     }
-    for _ in 0..3 {
-        queue.roundtrip(&mut state)?;
-    }
+    client.roundtrips(3, None)?;
 
+    let state = client.state;
     let mut complete = !state.finished && state.pending.is_empty();
     let mut native = Vec::with_capacity(state.toplevels.len());
     for record in state.toplevels.into_values() {

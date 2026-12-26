@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{mpsc::Receiver, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use super::connection::{client_state, ignore_events, Client, Global, Globals};
 use crate::overlay::{self, Command, RenderMap, OVERLAY};
 use cua_driver_core::agent_cursor::OverlayUnavailableReason;
 use cursor_overlay::{
@@ -703,7 +704,7 @@ pub(crate) fn owner_thread(
     let Some(first_command) = wait_for_renderer_command(&rx, render) else {
         return Ok(());
     };
-    let mut state = OverlayState::new();
+    let state = OverlayState::new();
     OVERLAY.state.mark_starting();
 
     dbg("connecting after positioned cursor command");
@@ -712,11 +713,12 @@ pub(crate) fn owner_thread(
             .state
             .mark_unavailable(OverlayUnavailableReason::NoDisplay);
     })?;
-    let mut queue = conn.new_event_queue::<OverlayState>();
+    let Client {
+        mut queue,
+        mut state,
+        ..
+    } = Client::open(conn, state, None)?;
     let qh = queue.handle();
-    let _registry = conn.display().get_registry(&qh, ());
-
-    queue.roundtrip(&mut state)?;
 
     state.compositor.clone().ok_or_else(|| {
         OVERLAY
@@ -1083,84 +1085,39 @@ fn output_label(state: &OverlayState, id: u32) -> String {
 
 // ── Wayland Dispatch impls ───────────────────────────────────────────────
 
-impl Dispatch<wl_registry::WlRegistry, ()> for OverlayState {
-    fn event(
-        state: &mut Self,
-        registry: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _data: &(),
-        _conn: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        match event {
-            wl_registry::Event::Global {
-                name,
-                interface,
-                version,
-            } => {
-                match interface.as_str() {
-                    "wl_compositor" => {
-                        state.compositor =
-                            Some(registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ()));
-                    }
-                    "wl_shm" => {
-                        state.shm =
-                            Some(registry.bind::<WlShm, _, _>(name, version.min(1), qh, ()));
-                    }
-                    "wl_output" => {
-                        let output = registry.bind::<WlOutput, _, _>(
-                            name,
-                            version.min(4),
-                            qh,
-                            OutputData { id: name },
-                        );
-                        state.outputs.insert(name, NativeOutput::new(output));
-                        state.topology_dirty = true;
-                    }
-                    "zwlr_layer_shell_v1" => {
-                        state.layer_shell = Some(registry.bind::<ZwlrLayerShellV1, _, _>(
-                            name,
-                            version.min(4),
-                            qh,
-                            (),
-                        ));
-                    }
-                    "zxdg_output_manager_v1" => {
-                        state.xdg_output_manager =
-                            Some(registry.bind::<ZxdgOutputManagerV1, _, _>(
-                                name,
-                                version.min(3),
-                                qh,
-                                (),
-                            ));
-                    }
-                    _ => {}
-                }
-                ensure_output_resources(state, qh);
+impl Globals for OverlayState {
+    fn global(&mut self, global: Global<'_, Self>) {
+        global.bind_to(&mut self.compositor, 6);
+        global.bind_to(&mut self.shm, 1);
+        global.bind_to(&mut self.layer_shell, 4);
+        global.bind_to(&mut self.xdg_output_manager, 3);
+        if let Some(output) = global.bind_with(4, OutputData { id: global.name }) {
+            self.outputs.insert(global.name, NativeOutput::new(output));
+            self.topology_dirty = true;
+        }
+        ensure_output_resources(self, global.qh);
+    }
+
+    fn removed(&mut self, name: u32) {
+        self.painted_outputs.remove(&name);
+        self.initialized_outputs.remove(&name);
+        if let Some(mut output) = self.outputs.remove(&name) {
+            output.destroy_surfaces();
+            // wl_output.release was added in v3. On an older generic
+            // wlroots compositor, dropping the client proxy is the only
+            // valid cleanup; issuing the newer request would be a
+            // protocol error.
+            if output.output.version() >= 3 {
+                output.output.release();
             }
-            wl_registry::Event::GlobalRemove { name } => {
-                state.painted_outputs.remove(&name);
-                state.initialized_outputs.remove(&name);
-                if let Some(mut output) = state.outputs.remove(&name) {
-                    output.destroy_surfaces();
-                    // wl_output.release was added in v3. On an older generic
-                    // wlroots compositor, dropping the client proxy is the only
-                    // valid cleanup; issuing the newer request would be a
-                    // protocol error.
-                    if output.output.version() >= 3 {
-                        output.output.release();
-                    }
-                    state.topology_dirty = true;
-                }
-            }
-            _ => {}
+            self.topology_dirty = true;
         }
     }
 }
 
-wayland_client::delegate_noop!(OverlayState: ignore WlCompositor);
-
-wayland_client::delegate_noop!(OverlayState: ignore WlShm);
+client_state!(OverlayState);
+ignore_events!(OverlayState: WlCompositor, WlShm, WlShmPool, WlSurface, WlRegion,
+    ZxdgOutputManagerV1, ZwlrLayerShellV1);
 
 impl Dispatch<WlOutput, OutputData> for OverlayState {
     fn event(
@@ -1201,8 +1158,6 @@ impl Dispatch<WlOutput, OutputData> for OverlayState {
     }
 }
 
-wayland_client::delegate_noop!(OverlayState: ignore ZxdgOutputManagerV1);
-
 impl Dispatch<ZxdgOutputV1, OutputData> for OverlayState {
     fn event(
         state: &mut Self,
@@ -1231,8 +1186,6 @@ impl Dispatch<ZxdgOutputV1, OutputData> for OverlayState {
         }
     }
 }
-
-wayland_client::delegate_noop!(OverlayState: ignore ZwlrLayerShellV1);
 
 impl Dispatch<ZwlrLayerSurfaceV1, LayerData> for OverlayState {
     fn event(
@@ -1279,10 +1232,6 @@ impl Dispatch<ZwlrLayerSurfaceV1, LayerData> for OverlayState {
     }
 }
 
-wayland_client::delegate_noop!(OverlayState: ignore WlSurface);
-
-wayland_client::delegate_noop!(OverlayState: ignore WlShmPool);
-
 impl Dispatch<WlBuffer, ()> for OverlayState {
     fn event(
         state: &mut Self,
@@ -1298,8 +1247,6 @@ impl Dispatch<WlBuffer, ()> for OverlayState {
         }
     }
 }
-
-wayland_client::delegate_noop!(OverlayState: ignore WlRegion);
 
 #[cfg(test)]
 mod tests {

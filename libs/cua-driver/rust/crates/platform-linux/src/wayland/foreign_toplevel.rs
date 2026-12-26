@@ -7,7 +7,7 @@
 use super::capture::{capture_output, oriented_output, surface_identity_unproven};
 use super::compositor::{Body, Focused, Listing, WaylandCompositor, FOCUS_CONFIRM_CAP};
 use super::compositor_peer::session;
-use super::connection::{bounded_roundtrip, ProtocolUnsupported, RoundTripTimedOut, State};
+use super::connection::{exposed, Client, ProtocolUnsupported, RoundTripTimedOut, State};
 use super::cua_compositor::is_inject_mode;
 use super::geometry::{crop_to_rect, Rect};
 use super::identity::windows as ids;
@@ -60,21 +60,12 @@ pub(super) fn matching_handle(state: &State, id: u64) -> Option<ZwlrForeignTople
 pub(super) fn list_windows_with_sway(
     sway_windows: &[window_tree::Window],
 ) -> anyhow::Result<Vec<WindowInfo>> {
-    let conn = Connection::connect_to_env()?;
-    let mut queue = conn.new_event_queue::<State>();
-    let qh = queue.handle();
-    conn.display().get_registry(&qh, ());
-
-    let mut state = State::default();
-    queue.roundtrip(&mut state)?; // registry globals -> bind manager
-    if state.manager.is_none() {
-        return Err(ProtocolUnsupported("zwlr_foreign_toplevel_manager_v1").into());
-    }
+    let mut client = Client::open(Connection::connect_to_env()?, State::default(), None)?;
+    exposed(&client.state.manager)?;
     // Manager emits a `toplevel` per window; each handle then emits title/app_id
     // and a `done`. A few roundtrips drain the initial enumeration.
-    for _ in 0..4 {
-        queue.roundtrip(&mut state)?;
-    }
+    client.roundtrips(4, None)?;
+    let state = client.state;
 
     let mut used_sway_ids = HashSet::new();
     let mut out = Vec::new();
@@ -124,21 +115,15 @@ pub(super) fn list_windows_with_sway(
     Ok(out)
 }
 
-fn wlr_roundtrip(
-    connection: &Connection,
-    queue: &mut wayland_client::EventQueue<State>,
-    state: &mut State,
-    deadline: std::time::Instant,
-) -> anyhow::Result<()> {
-    bounded_roundtrip(connection, queue, state, deadline).map_err(|error| {
-        if error.is::<RoundTripTimedOut>() {
-            anyhow::anyhow!(
-                "foreground_unavailable: Wayland compositor did not answer a round trip in time"
-            )
-        } else {
-            anyhow::anyhow!("foreground_unavailable: {error:#}")
-        }
-    })
+/// Why a round trip of a foreground transaction failed.
+fn unanswered(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<RoundTripTimedOut>() {
+        anyhow::anyhow!(
+            "foreground_unavailable: Wayland compositor did not answer a round trip in time"
+        )
+    } else {
+        anyhow::anyhow!("foreground_unavailable: {error:#}")
+    }
 }
 
 fn snapshot_toplevels(state: &State) -> Vec<crate::wlr_foreign_toplevel::LiveToplevel> {
@@ -274,9 +259,7 @@ enum ConfirmOutcome {
 /// for both the target and previously active toplevels valid from save through
 /// restore without relying on cross-connection title lookups.
 pub(crate) struct ForeignToplevelSession {
-    conn: Connection,
-    queue: wayland_client::EventQueue<State>,
-    state: State,
+    client: Client<State>,
     seat: WlSeat,
     target_protocol_id: u32,
     target_pid: u32,
@@ -307,18 +290,13 @@ impl ForeignToplevelSession {
                  {window_id} for pid {pid}: {error}; no input was sent"
             )
         })?;
-        let mut queue = conn.new_event_queue::<State>();
-        let qh = queue.handle();
-        conn.display().get_registry(&qh, ());
-        let mut state = State::default();
-        wlr_roundtrip(&conn, &mut queue, &mut state, deadline)?;
-        if state.manager.is_none() {
+        let deadline = Some(deadline);
+        let mut client = Client::open(conn, State::default(), deadline).map_err(unanswered)?;
+        if client.state.manager.is_none() {
             return Ok(None);
         }
-        for _ in 0..4 {
-            wlr_roundtrip(&conn, &mut queue, &mut state, deadline)?;
-        }
-        let Some(seat) = state.seats.selected() else {
+        client.roundtrips(4, deadline).map_err(unanswered)?;
+        let Some(seat) = client.state.seats.selected() else {
             anyhow::bail!(
                 "foreground_unavailable: Wayland compositor exposed \
                  zwlr_foreign_toplevel_manager_v1 but no wl_seat to activate window {window_id} \
@@ -334,7 +312,7 @@ impl ForeignToplevelSession {
             && (ownership == PidOwnership::Unknown || identity.is_none())
         {
             let fetched_atspi = wayland_atspi_windows(None);
-            refresh_wlr_registry(&state, window_id, &fetched_atspi);
+            refresh_wlr_registry(&client.state, window_id, &fetched_atspi);
             ownership = listed_pid_ownership(pid, window_id);
             identity = cached_wlr_identity(window_id);
             atspi_windows = Some(fetched_atspi);
@@ -345,14 +323,12 @@ impl ForeignToplevelSession {
             let fetched = atspi_windows.get_or_insert_with(|| wayland_atspi_windows(None));
             identity = atspi_wlr_identity(pid, window_id, fetched);
         }
-        let snapshot = snapshot_toplevels(&state);
+        let snapshot = snapshot_toplevels(&client.state);
         let target_protocol_id = resolve_target(window_id, identity.as_ref(), &snapshot)
             .map_err(|error| anyhow::Error::msg(format_resolve_error(pid, window_id, error)))?;
 
         Ok(Some(Self {
-            conn,
-            queue,
-            state,
+            client,
             seat,
             target_protocol_id,
             target_pid: pid,
@@ -368,8 +344,8 @@ impl ForeignToplevelSession {
         deadline: std::time::Instant,
     ) -> anyhow::Result<crate::wlr_foreign_toplevel::SavePlan> {
         use crate::wlr_foreign_toplevel::{format_resolve_error, plan_save};
-        wlr_roundtrip(&self.conn, &mut self.queue, &mut self.state, deadline)?;
-        let snapshot = snapshot_toplevels(&self.state);
+        self.roundtrip(deadline)?;
+        let snapshot = snapshot_toplevels(&self.client.state);
         plan_save(self.target_protocol_id, &snapshot).map_err(|error| {
             anyhow::Error::msg(format_resolve_error(
                 self.target_pid,
@@ -398,8 +374,9 @@ impl ForeignToplevelSession {
                  no input was sent"
             ),
             ConfirmOutcome::TimedOut => {
-                let active =
-                    crate::wlr_foreign_toplevel::active_summary(&snapshot_toplevels(&self.state));
+                let active = crate::wlr_foreign_toplevel::active_summary(&snapshot_toplevels(
+                    &self.client.state,
+                ));
                 anyhow::bail!(
                     "foreground_unavailable: Wayland compositor did not confirm activation of \
                      {label} (active: {active}); no input was sent"
@@ -419,8 +396,8 @@ impl ForeignToplevelSession {
         let Some(prior_id) = prior else {
             return Ok(());
         };
-        wlr_roundtrip(&self.conn, &mut self.queue, &mut self.state, deadline)?;
-        let snapshot = snapshot_toplevels(&self.state);
+        self.roundtrip(deadline)?;
+        let snapshot = snapshot_toplevels(&self.client.state);
         let RestorePlan::Activate(id) =
             plan_restore(self.target_protocol_id, Some(prior_id), &snapshot)
         else {
@@ -430,13 +407,18 @@ impl ForeignToplevelSession {
         match self.activate_and_confirm(id, deadline, &label, "")? {
             ConfirmOutcome::Confirmed | ConfirmOutcome::Closed => Ok(()),
             ConfirmOutcome::TimedOut => {
-                let active =
-                    crate::wlr_foreign_toplevel::active_summary(&snapshot_toplevels(&self.state));
+                let active = crate::wlr_foreign_toplevel::active_summary(&snapshot_toplevels(
+                    &self.client.state,
+                ));
                 anyhow::bail!(
                     "Wayland compositor did not confirm activation of {label} (active: {active})"
                 );
             }
         }
+    }
+
+    fn roundtrip(&mut self, deadline: std::time::Instant) -> anyhow::Result<()> {
+        self.client.roundtrip(Some(deadline)).map_err(unanswered)
     }
 
     fn activate_and_confirm(
@@ -447,7 +429,7 @@ impl ForeignToplevelSession {
         suffix: &str,
     ) -> anyhow::Result<ConfirmOutcome> {
         use crate::wlr_foreign_toplevel::{check_activation, ActivationState};
-        let Some(handle) = self.state.handles.get(&protocol_id).cloned() else {
+        let Some(handle) = self.client.state.handles.get(&protocol_id).cloned() else {
             return Ok(ConfirmOutcome::Closed);
         };
         if std::time::Instant::now() >= deadline {
@@ -460,8 +442,8 @@ impl ForeignToplevelSession {
         let confirmed = cua_driver_core::desktop_state::foreground::confirm(
             deadline,
             |limit| -> anyhow::Result<bool> {
-                wlr_roundtrip(&self.conn, &mut self.queue, &mut self.state, limit)?;
-                let snapshot = snapshot_toplevels(&self.state);
+                self.roundtrip(limit)?;
+                let snapshot = snapshot_toplevels(&self.client.state);
                 match check_activation(protocol_id, &snapshot) {
                     ActivationState::Confirmed => Ok(true),
                     ActivationState::Pending => Ok(false),
@@ -549,26 +531,21 @@ impl WaylandCompositor for Adapter {
 /// say so. `false` when the protocol, a seat or the toplevel is missing, or
 /// the activation was not confirmed.
 fn activate(req: Request<'_>, id: u64) -> anyhow::Result<bool> {
-    let conn = Connection::connect_to_env()?;
-    let mut queue = conn.new_event_queue::<State>();
-    let qh = queue.handle();
-    conn.display().get_registry(&qh, ());
-    let mut state = State::default();
-    for _ in 0..5 {
-        queue.roundtrip(&mut state)?;
-    }
+    let mut client = Client::open(Connection::connect_to_env()?, State::default(), None)?;
+    client.roundtrips(4, None)?;
     let (Some(_), Some(seat), Some(handle)) = (
-        state.manager.as_ref(),
-        state.seats.selected(),
-        matching_handle(&state, id),
+        client.state.manager.as_ref(),
+        client.state.seats.selected(),
+        matching_handle(&client.state, id),
     ) else {
         return Ok(false);
     };
     let protocol_id = handle.id().protocol_id();
     handle.activate(&seat);
     cua_driver_core::desktop_state::foreground::confirm(req.deadline(FOCUS_CONFIRM_CAP), |_| {
-        queue.roundtrip(&mut state)?;
-        Ok(state
+        client.roundtrip(None)?;
+        Ok(client
+            .state
             .toplevels
             .get(&protocol_id)
             .is_some_and(|toplevel| toplevel.activated))

@@ -38,16 +38,16 @@ struct SyntheticFocusWrite<T = ()> {
     focus_out: Option<anyhow::Error>,
 }
 
-/// Send FocusIn (Qt5 exposes its widget tree only to a focused window),
-/// write, then FocusOut. A failed FocusOut is kept beside the write's
-/// outcome instead of replacing it: the write may already have landed.
+/// Send FocusIn (Qt5 exposes its widget tree only to a focused window), which
+/// returns once the app has handled it, write, then FocusOut. A failed
+/// FocusOut is kept beside the write's outcome instead of replacing it: the
+/// write may already have landed.
 fn write_with_synthetic_focus<T>(
     focus_in: impl FnOnce() -> anyhow::Result<()>,
     write: impl FnOnce() -> anyhow::Result<T>,
     focus_out: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<SyntheticFocusWrite<T>> {
     focus_in()?;
-    std::thread::sleep(std::time::Duration::from_millis(100));
     let write = write();
     let focus_out = focus_out().err();
     Ok(SyntheticFocusWrite { write, focus_out })
@@ -1105,7 +1105,11 @@ impl super::backend::Native {
                     anyhow::bail!("not a Qt5 process; synthetic-FocusIn bridge workaround skipped");
                 }
                 write_with_synthetic_focus(
-                    || crate::input::send_focus_in(req, xid),
+                    || {
+                        crate::input::send_focus_in(req, xid)?;
+                        crate::input::settle_client(xid, std::time::Duration::from_millis(100));
+                        Ok(())
+                    },
                     // Try AT-SPI again now that widgets should be exposed, and
                     // read back while synthetic focus still keeps them exposed.
                     || {

@@ -892,16 +892,27 @@ pub(crate) fn is_chromium_identity(bundle_id: &str) -> bool {
 const SELECTED_RANGE: &str = "AXSelectedTextRange";
 
 /// After an activation, wait until WindowServer has kept `window_id`'s
-/// process front for [`FRONT_SETTLE_STABLE`], bounded by
+/// process front for `stable` (see [`front_hold`]), bounded by
 /// [`FRONT_SETTLE_TIMEOUT`]. Returns whether it settled.
-fn await_front_settled(pid: i32, window_id: u32) -> bool {
+fn await_front_settled(pid: i32, window_id: u32, stable: std::time::Duration) -> bool {
     let poll = std::time::Duration::from_millis(20);
-    poll_until_held(FRONT_SETTLE_TIMEOUT, poll, FRONT_SETTLE_STABLE, || {
+    poll_until_held(FRONT_SETTLE_TIMEOUT, poll, stable, || {
         crate::input::skylight::front_process_matches(pid, window_id) == Some(true)
     })
 }
 
-const FRONT_SETTLE_STABLE: std::time::Duration = std::time::Duration::from_millis(250);
+/// How long the front must hold after an activation. A window that was front
+/// already has no previous app about to take the front back, so one read that
+/// it still is suffices. A `confirmed` activation has already held for the
+/// `bring_to_front` settle; an unconfirmed one gets the full hold.
+fn front_hold(already_front: bool, confirmed: bool) -> std::time::Duration {
+    std::time::Duration::from_millis(match (already_front, confirmed) {
+        (true, true) => 0,
+        (false, true) => 100,
+        (_, false) => 250,
+    })
+}
+
 const FRONT_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Types the insert's text as pid-routed Unicode keys at the insertion point,
@@ -1302,8 +1313,12 @@ impl BrowserActivation {
             selection,
         };
         if !cua_driver_core::desktop_state::DesktopMode::foreground() {
-            super::bring_to_front::activate_exact_window_blocking(pid, window_id);
-            await_front_settled(pid, window_id);
+            let already_front = crate::input::skylight::front_process_matches(pid, window_id)
+                == Some(true)
+                && crate::ax::bindings::focused_window_id_of_pid(pid)
+                    .is_some_and(|window| window.own == window_id);
+            let confirmed = super::bring_to_front::activate_exact_window_blocking(pid, window_id);
+            await_front_settled(pid, window_id, front_hold(already_front, confirmed));
         }
         activation
     }
@@ -1851,6 +1866,17 @@ mod tests {
         };
         let outcome = super::kitty_delivery(value, write, "git status");
         (outcome, reads.get())
+    }
+
+    #[test]
+    fn only_a_confirmed_activation_shortens_the_front_hold() {
+        use std::time::Duration;
+        assert_eq!(super::front_hold(true, true), Duration::ZERO);
+        let activated = super::front_hold(false, true);
+        assert!(!activated.is_zero());
+        for already_front in [true, false] {
+            assert!(super::front_hold(already_front, false) > activated);
+        }
     }
 
     /// A completed write is verified once kitty's readable line gains the

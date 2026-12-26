@@ -339,7 +339,15 @@ fn focus_exact_window(pid: i32, window_id: u32) -> Result<(), String> {
         if !app_is_front(pid, window_id) && !crate::apps::activate_pid(pid) {
             return Err("invoke_menu: target application could not be activated".into());
         }
-        std::thread::sleep(Duration::from_millis(120));
+        // Both views of the front app must have followed the activation.
+        poll_until(
+            Duration::from_millis(120),
+            Duration::from_millis(10),
+            || {
+                (app_is_front(pid, window_id) && crate::apps::frontmost_pid_fresh() == Some(pid))
+                    .then_some(())
+            },
+        );
     }
 
     // An embedded driver targeting its own window must raise it on AppKit's

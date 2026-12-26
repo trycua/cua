@@ -75,8 +75,8 @@ async fn inspector(pid: i32) -> anyhow::Result<String> {
         }
     }
     request_inspector(pid)?;
-    for _ in 0..10 {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
         for port in ports().await {
             if !before.contains(&port) {
                 if let Some(url) = node_inspector_ws_url(port).await {

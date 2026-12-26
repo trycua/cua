@@ -121,7 +121,7 @@ type ShellLaunch = (u32, Option<std::collections::HashSet<u64>>);
 
 /// Minimum delay before re-polling after a `DesktopState` wake so rapid bursts
 /// of events (such as `EVENT_OBJECT_DESTROY`) cannot trigger zero-sleep
-/// back-to-back desktop and process scans inside the packaged launch wait.
+/// back-to-back desktop and process scans inside a launch wait.
 const PACKAGED_WINDOW_MIN_REPOLL_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(15);
 
@@ -153,6 +153,45 @@ fn windows_to_json(wins: &[crate::win32::WindowInfo]) -> Vec<serde_json::Value> 
             })
         })
         .collect()
+}
+
+/// The windows of the first of `pids` that has any.
+fn windows_of_any(pids: &[u32]) -> Option<(u32, Vec<crate::win32::WindowInfo>)> {
+    pids.iter().filter(|pid| **pid != 0).find_map(|&pid| {
+        let windows = crate::win32::list_windows(Some(pid));
+        (!windows.is_empty()).then_some((pid, windows))
+    })
+}
+
+/// Read a launch's windows, off the runtime, until there are some or `budget`
+/// runs out. A window change on the desktop wakes the next read early.
+async fn await_launch_windows<T, R>(
+    budget: std::time::Duration,
+    mut reader: impl FnMut() -> R,
+) -> Option<T>
+where
+    T: Send + 'static,
+    R: FnOnce() -> Option<T> + Send + 'static,
+{
+    let until = std::time::Instant::now() + budget;
+    loop {
+        let before = cua_driver_core::desktop_state::desktop().snapshot();
+        let found = cua_driver_core::desktop_state::spawn_blocking(reader())
+            .await
+            .ok()
+            .flatten();
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if found.is_some() || left.is_zero() {
+            return found;
+        }
+        cua_driver_core::desktop_state::desktop()
+            .windows_changed_since(
+                before,
+                left.min(crate::packaged_launch::PACKAGED_WINDOW_POLL_INTERVAL),
+                PACKAGED_WINDOW_MIN_REPOLL_INTERVAL,
+            )
+            .await;
+    }
 }
 
 async fn restore_after_launch(
@@ -719,9 +758,9 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
     }
 
     // Resolve the pid's windows so the caller can skip a list_windows
-    // round-trip — same approach as Swift's `resolveWindows`. Retry
-    // 5×200ms (10×200ms for File Explorer handoffs); Win32 window
-    // registration can lag the launch.
+    // round-trip — same approach as Swift's `resolveWindows`. Win32 window
+    // registration can lag the launch, so wait up to 0.8 s for it (1.8 s for
+    // File Explorer handoffs).
     //
     // Launcher-stub fallback: when the launched binary is a wrapper that
     // re-execs and exits (GIMP's `gimp-3.exe` → `gimp-3.2.exe`; LO's
@@ -806,46 +845,25 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
         }
     }
 
-    let primary_attempts = if aumid_for_uwp.is_some() {
-        0
-    } else if pre_launch_explorer_hwnds.is_some() {
-        10
-    } else if pid != 0 {
-        5
-    } else {
-        0
+    let primary_budget = match &pre_launch_explorer_hwnds {
+        _ if aumid_for_uwp.is_some() => None,
+        Some(_) => Some(std::time::Duration::from_millis(1800)),
+        None => (pid != 0).then_some(std::time::Duration::from_millis(800)),
     };
-    for attempt in 0..primary_attempts {
-        if !windows_json.is_empty() {
-            break;
-        }
-        if pid != 0 {
-            let wins = cua_driver_core::desktop_state::spawn_blocking(move || {
-                crate::win32::list_windows(Some(pid))
-            })
-            .await
-            .unwrap_or_default();
-            if !wins.is_empty() {
-                windows_json = windows_to_json(&wins);
-                break;
-            }
-        }
-        if let Some(pre_hwnds) = pre_launch_explorer_hwnds.as_ref() {
-            let pre_hwnds = pre_hwnds.clone();
-            if let Some((explorer_pid, wins)) =
-                cua_driver_core::desktop_state::spawn_blocking(move || {
-                    crate::win32::find_new_explorer_windows(&pre_hwnds)
+    if let Some(budget) = primary_budget {
+        let explorer = std::sync::Arc::new(pre_launch_explorer_hwnds);
+        let found = await_launch_windows(budget, move || {
+            let explorer = std::sync::Arc::clone(&explorer);
+            move || {
+                windows_of_any(&[pid]).or_else(|| {
+                    crate::win32::find_new_explorer_windows(explorer.as_ref().as_ref()?)
                 })
-                .await
-                .unwrap_or(None)
-            {
-                windows_json = windows_to_json(&wins);
-                resolved_pid = explorer_pid;
-                break;
             }
-        }
-        if attempt + 1 < primary_attempts {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        })
+        .await;
+        if let Some((owner, wins)) = found {
+            windows_json = windows_to_json(&wins);
+            resolved_pid = owner;
         }
     }
     if windows_json.is_empty() && aumid_for_uwp.is_none() && pid != 0 {
@@ -868,63 +886,46 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
                 || bn_lower.starts_with("inkscape")         // similar GTK pattern
                 || bn_lower.starts_with("krita")
                 || bn_lower.starts_with("freecad");
-        let max_candidate_attempts: usize = if is_slow_launcher { 30 } else { 3 };
 
-        let basename_clone = basename_for_match.clone();
-        let candidates_initial = cua_driver_core::desktop_state::spawn_blocking(move || {
-            crate::win32::related_processes(pid, &basename_clone)
-        })
-        .await
-        .unwrap_or_default();
-
-        // For slow launchers we may also need to RE-SCAN candidates over
-        // time, because the wrapper may not have spawned its child yet
-        // when we first scanned. Cap total wait at ~12s (slow) / 0.6s (fast).
-        let mut tried: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        tried.insert(pid); // already tried in the primary loop
-        let mut candidate_queue: Vec<u32> = candidates_initial
-            .into_iter()
-            .filter(|p| tried.insert(*p))
-            .collect();
-        let mut total_attempts: usize = 0;
-        'outer: loop {
-            while let Some(candidate_pid) = candidate_queue.pop() {
-                for _ in 0..max_candidate_attempts {
-                    total_attempts += 1;
-                    let wins = cua_driver_core::desktop_state::spawn_blocking(move || {
-                        crate::win32::list_windows(Some(candidate_pid))
-                    })
-                    .await
-                    .unwrap_or_default();
-                    if !wins.is_empty() {
-                        windows_json = windows_to_json(&wins);
-                        resolved_pid = candidate_pid;
-                        break 'outer;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                }
-            }
-            // For slow launchers, keep re-scanning descendants — the
-            // wrapper may not have spawned its child yet. Cap total
-            // wait at ~12s (60 × 200ms) for the slow path.
-            if !is_slow_launcher || total_attempts > 60 {
-                break;
-            }
-            // Give the wrapper a moment to spawn before re-scanning.
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            total_attempts += 3; // count the 500ms wait as 3 attempts
-            let basename_rescan = basename_for_match.clone();
-            let fresh = cua_driver_core::desktop_state::spawn_blocking(move || {
-                crate::win32::related_processes(pid, &basename_rescan)
+        // Every candidate is polled together. A slow wrapper may not have
+        // spawned its child yet, so its processes are also read again.
+        let ms = std::time::Duration::from_millis;
+        let mut until = None;
+        loop {
+            let basename = basename_for_match.clone();
+            let mut candidates = cua_driver_core::desktop_state::spawn_blocking(move || {
+                crate::win32::related_processes(pid, &basename)
             })
             .await
             .unwrap_or_default();
-            let new_ones: Vec<u32> = fresh.into_iter().filter(|p| tried.insert(*p)).collect();
-            candidate_queue = new_ones;
-            // Continue the outer loop regardless — even with empty
-            // new_ones we want another iteration that hits the
-            // total_attempts cap. The loop body handles the empty queue
-            // by falling through to the re-scan again.
+            candidates.retain(|candidate| *candidate != pid);
+            candidates.reverse();
+            let budget = if is_slow_launcher {
+                ms(12_000)
+            } else {
+                ms(600) * candidates.len() as u32
+            };
+            let until = *until.get_or_insert_with(|| std::time::Instant::now() + budget);
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            let step = if is_slow_launcher {
+                left.min(ms(500))
+            } else {
+                left
+            };
+            let candidates = std::sync::Arc::new(candidates);
+            let found = await_launch_windows(step, move || {
+                let candidates = std::sync::Arc::clone(&candidates);
+                move || windows_of_any(&candidates)
+            })
+            .await;
+            if let Some((owner, wins)) = found {
+                windows_json = windows_to_json(&wins);
+                resolved_pid = owner;
+                break;
+            }
+            if std::time::Instant::now() >= until {
+                break;
+            }
         }
     }
     let pid = resolved_pid;

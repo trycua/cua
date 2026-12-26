@@ -11,7 +11,7 @@ pub use cursor::CursorCommand;
 mod input;
 pub use input::{
     desktop_input_result, invalid_pointer_arguments, scale_points, Click, Drag, FocusClick, Hover,
-    Input, Key, Scroll, Text,
+    Input, Key, Scroll, Text, FOCUS_CLICK_SETTLE,
 };
 mod observation;
 mod schema;
@@ -106,6 +106,12 @@ pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
     async fn cursor(&self, command: CursorCommand) -> ToolResult;
 
     async fn click(&self, input: Input<Self, Click>) -> ToolResult;
+    /// Wait until keys sent next reach the widget a focus click named. An
+    /// adapter returns early only on proof that the click was handled or that
+    /// the keys queue behind it; without one it waits [`FOCUS_CLICK_SETTLE`].
+    async fn settle_focus_click(&self, _window_id: Option<u64>, _foreground: bool) {
+        tokio::time::sleep(FOCUS_CLICK_SETTLE).await;
+    }
     async fn hover(&self, hover: Hover) -> ToolResult;
     async fn drag(&self, input: Drag) -> ToolResult;
     async fn scroll(&self, input: Input<Self, Scroll>) -> ToolResult;

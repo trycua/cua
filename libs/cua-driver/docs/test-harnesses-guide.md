@@ -468,6 +468,10 @@ publish a performance number. Read it accordingly:
   superseded within the same refresh is never shown. It is retained as evidence
   but measures no presentation, so the cell repeats that action instead of
   counting it, and fails only if it cannot gather its samples at all;
+- feedback must arrive after the presentation it reports. The headless KDE
+  session gets 1 ms of slack: its output has no display to measure, so KWin
+  stamps the next frame boundary and waits for it with a timer in whole
+  milliseconds, rounded down;
 - a compositor with an incomparable presentation clock, or one that cannot
   attribute a presentation, records a typed limitation
   (`wayland-presentation-latency-limitation.json`) instead of a missing
@@ -643,12 +647,12 @@ hierarchy:
    [`action-support.md`](action-support.md).
 2. **Preserve exact-source validation.** Every accepted platform run must record
    one immutable source SHA and retain the typed evidence contract.
-3. **Close representative-desktop gaps.** Hosted Sway passes the complete
-   Electron, Tauri, GTK3, capture, and desktop-scope catalogs. A real GNOME 46
-   session passes GTK3, capture, and desktop scope, but still needs the shared
-   renderer catalog and portal-video parity. Plasma 6 still needs a verified
-   KWin activation adapter and its first accepted behavioral lane. Issue `#1922`
-   tracks the grouped backend work.
+3. **Close representative-desktop gaps.** Hosted Sway, niri, GNOME, and KDE
+   sessions pass the complete Electron, Tauri, GTK3, capture, and desktop-scope
+   catalogs. They have one output at scale 1 and no GPU. A real GNOME 46 login
+   passes GTK3, capture, and desktop scope, but still needs the shared renderer
+   catalog and portal-video parity; a real Plasma 6 login still needs its first
+   accepted lane. Issue `#1922` tracks the grouped backend work.
 4. **Add representative toolkit surfaces.** GTK4, Qt5/Qt6, VTE, VCL, and GL
    canvases remain optional real-app gaps; shared Electron/Tauri coverage does
    not substitute for those native stacks.

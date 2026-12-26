@@ -1,15 +1,16 @@
 # Linux representative desktop validation
 
-Hosted CI owns the canonical Xvfb/Openbox and headless Sway environments. Some
-contracts require a real user desktop and therefore run only when a maintainer
-explicitly provisions the corresponding environment.
+Hosted CI owns the canonical Xvfb/Openbox environment and the headless Sway,
+niri, GNOME, and KDE sessions. Some contracts require a real user desktop and
+therefore run only when a maintainer explicitly provisions the corresponding
+environment.
 
 ## Environments
 
 | Environment | Required evidence | Current status | Preflight |
 | --- | --- | --- | --- |
-| GNOME/Mutter | WinRects geometry and activation, portal/libei input, portal recording, and shared renderer apps | Native GTK behavior, capture, and desktop scope are accepted; shared renderers and portal video remain open | Wayland user session, enabled WinRects helper, and portal grant |
-| KDE/KWin | KWin-specific activation and portal behavior | Plasma 6 session startup, GTK AT-SPI discovery, and portal interfaces were observed; no behavioral matrix is accepted | Plasma/KWin 6 Wayland session; Plasma 5.27 is rejected |
+| GNOME/Mutter | WinRects geometry and activation, portal/libei input, portal recording, and shared renderer apps | The whole canonical matrix is accepted on hosted headless GNOME 46; on a real login, native GTK behavior, capture, and desktop scope are. Portal video remains open | Wayland user session, enabled WinRects helper, and portal grant |
+| KDE/KWin | KWin-specific activation and portal behavior | The whole canonical matrix is accepted on hosted headless KWin 6.6, portal video included. No matrix is accepted on a real login | Plasma/KWin 6 Wayland session; Plasma 5.27 is rejected |
 | Real Xorg | MPX/uinput behavior that Xvfb cannot provide | Not yet validated | Non-Wayland Xorg session with `/dev/uinput` access |
 | DRM/EGL renderer | Representative WebKitGTK/Tauri accessibility tree | Not available on the hosted Sway or representative desktop hosts used so far | A real `/dev/dri/renderD128`; software-only headless rendering is rejected |
 

@@ -10,6 +10,12 @@ const stub = new Proxy(function () {}, {
   apply: () => stub,
   construct: () => stub,
 });
+// GDK's modifier masks, which Clutter reuses.
+const ModifierType = {
+  SHIFT_MASK: 1, LOCK_MASK: 2, CONTROL_MASK: 4, MOD1_MASK: 8, MOD2_MASK: 16, MOD3_MASK: 32, MOD4_MASK: 64, MOD5_MASK: 128,
+};
+const WindowType = { NORMAL: 0, DROPDOWN_MENU: 9, POPUP_MENU: 10, TOOLTIP: 11, COMBO: 13 };
+const keymap = { caps: false, num: true, get_caps_lock_state: () => keymap.caps, get_num_lock_state: () => keymap.num };
 globalThis.helperMocks = {
   Gio: {
     _promisify() {},
@@ -26,7 +32,12 @@ globalThis.helperMocks = {
   },
   Shell: { Screenshot: class {} },
   St: new Proxy({}, { get: () => class { constructor() { bump('actor'); return stub; } } }),
-  Clutter: stub, Cogl: stub,
+  Clutter: {
+    ActorAlign: stub, AnimationMode: stub, ModifierType,
+    get_default_backend: () => ({ get_default_seat: () => ({ get_keymap: () => keymap }) }),
+  },
+  Meta: { WindowType }, Cogl: stub,
+  keyboard: { _xkbOptions: [], _current: { groupIndex: 1 } },
   cairo: new Proxy(function () {}, {
     get: () => globalThis.helperMocks.cairo,
     construct: () => { bump('cairo'); return stub; },
@@ -46,6 +57,7 @@ export async function load(url, context, next) {
     if (name.endsWith('/extension.js')) source = 'export class Extension {}';
     else if (name.includes('/config.js')) source = 'export const PACKAGE_VERSION = globalThis.shellVersion';
     else if (name.endsWith('/main.js')) source = 'export const layoutManager = globalThis.helperMocks.Main.layoutManager';
+    else if (name.endsWith('/keyboardManager.js')) source = 'export const getKeyboardManager = () => globalThis.helperMocks.keyboard';
     else source = 'export default globalThis.helperMocks[' + JSON.stringify(name.replace('gi://', '')) + ']';
     return { format: 'module', source, shortCircuit: true };
   }
@@ -69,7 +81,7 @@ for (const version of ['50', '50.1', '50.beta', '50.rc', '51', '45', '46', '47',
     assert.deepEqual(counts, {});
   } else {
     helper.enable();
-    assert.equal(helper.GetVersion(), 13);
+    assert.equal(helper.GetVersion(), 14);
     assert.equal(counts.export, 1);
     assert.equal(counts.own, 1);
     assert.equal(counts.actor, 5);
@@ -82,6 +94,42 @@ for (const version of ['50', '50.1', '50.beta', '50.rc', '51', '45', '46', '47',
 }
 const metadata = JSON.parse(await readFile(new URL('metadata.json', extension)));
 assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
+
+// API 14: what a key press goes through, and which windows are popups.
+{
+  const { default: Extension } = await import(`${extension}?keyboard`);
+  const helper = new Extension();
+  const manager = globalThis.helperMocks.keyboard;
+  let modifiers = ModifierType.LOCK_MASK | ModifierType.MOD2_MASK;
+  const window = (id, type) => ({
+    get_stable_sequence: () => id, get_pid: () => 7, get_title: () => `w${id}`, get_window_type: () => type,
+    get_frame_rect: () => ({ x: 0, y: 0, width: 9, height: 9 }),
+  });
+  const windows = Object.values(WindowType).map((type, id) => window(id, type));
+  const nodeGlobal = globalThis.global;
+  globalThis.global = {
+    get_pointer: () => [0, 0, modifiers],
+    get_window_actors: () => windows.map(meta_window => ({ meta_window, visible: true })),
+    display: { focus_window: null, sort_windows_by_stacking: list => list },
+  };
+  const keyboard = () => JSON.parse(helper.GetKeyboard());
+  assert.deepEqual(keyboard(), { layout: 1, caps: false, num: true, modifier_held: false }, 'a lock is not a held key');
+  for (const held of ['SHIFT_MASK', 'CONTROL_MASK', 'MOD1_MASK', 'MOD4_MASK', 'MOD5_MASK']) {
+    modifiers = ModifierType[held];
+    assert.equal(keyboard().modifier_held, true, held);
+  }
+  // A key that switches layouts does so without the Shell knowing.
+  manager._xkbOptions = ['compose:ralt', 'grp:alt_shift_toggle'];
+  assert.equal(keyboard().layout, null);
+  manager._xkbOptions = ['compose:ralt'];
+  assert.equal(keyboard().layout, 1);
+  manager._current = null;
+  assert.equal(keyboard().layout, null);
+
+  const popups = JSON.parse(helper.GetRects()).map(({ popup }) => popup);
+  assert.deepEqual(popups, [false, true, true, true, true]);
+  globalThis.global = nodeGlobal;
+}
 
 // API 11: the helper plays cua-driver's planned poses and paints its halo.
 {

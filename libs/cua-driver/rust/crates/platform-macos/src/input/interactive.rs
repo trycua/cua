@@ -488,7 +488,7 @@ impl NativeInputState {
 
     fn post_keyboard(&self, event: &CGEvent) {
         if self.is_foreground() {
-            crate::input::source::post_hid(&event);
+            crate::input::source::post_hid(event);
         } else {
             super::keyboard::post_keyboard_event(self.config.pid, event);
         }
@@ -502,7 +502,7 @@ impl NativeInputState {
         click: bool,
     ) {
         if self.is_foreground() {
-            crate::input::source::post_hid(&event);
+            crate::input::source::post_hid(event);
         } else {
             let (click_state, subtype) = if click { (1, 3) } else { (0, 0) };
             self.post_to_window(

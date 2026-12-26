@@ -148,14 +148,16 @@ fn classify(
     }
 }
 
-/// Whether this is a KDE Plasma session on X11, read fresh: an explicit
+/// Whether this is a KDE Plasma or Cinnamon session on X11, whose shell or apps
+/// can crash when an XI2 master or uinput slave is hotplugged. Creating the
+/// device is itself the dangerous operation. Read fresh: an explicit
 /// `XDG_SESSION_TYPE`, else `WAYLAND_DISPLAY` or `DISPLAY`, decides X11, and
-/// any desktop-name variable or `KDE_FULL_SESSION` names KDE.
-pub(crate) fn kde_x11() -> bool {
-    kde_x11_from(|name| std::env::var_os(name))
+/// any desktop-name variable or `KDE_FULL_SESSION` names the desktop.
+pub(crate) fn unsafe_mpx_hotplug_x11() -> bool {
+    unsafe_mpx_hotplug_x11_from(|name| std::env::var_os(name))
 }
 
-fn kde_x11_from(var: impl Fn(&str) -> Option<OsString>) -> bool {
+fn unsafe_mpx_hotplug_x11_from(var: impl Fn(&str) -> Option<OsString>) -> bool {
     let text = |name| var(name).and_then(|value| value.into_string().ok());
     let set = |name| text(name).is_some_and(|value| !value.trim().is_empty());
     let session_type = text("XDG_SESSION_TYPE");
@@ -168,62 +170,25 @@ fn kde_x11_from(var: impl Fn(&str) -> Option<OsString>) -> bool {
     if explicit_wayland || (!explicit_x11 && set("WAYLAND_DISPLAY")) {
         return false;
     }
-    let names_kde = |name| {
+    let names_unsafe = |name| {
         text(name).is_some_and(|value| {
             value.split([':', ';', ',']).map(str::trim).any(|token| {
-                token.eq_ignore_ascii_case("kde") || token.eq_ignore_ascii_case("plasma")
+                ["kde", "plasma", "cinnamon", "x-cinnamon"]
+                    .iter()
+                    .any(|desktop| token.eq_ignore_ascii_case(desktop))
             })
         })
     };
-    let kde = names_kde("XDG_CURRENT_DESKTOP")
-        || names_kde("XDG_SESSION_DESKTOP")
-        || names_kde("DESKTOP_SESSION")
+    let unsafe_desktop = names_unsafe("XDG_CURRENT_DESKTOP")
+        || names_unsafe("XDG_SESSION_DESKTOP")
+        || names_unsafe("DESKTOP_SESSION")
         || text("KDE_FULL_SESSION").is_some_and(|value| {
             matches!(
                 value.trim().to_ascii_lowercase().as_str(),
                 "1" | "true" | "yes"
             )
         });
-    (explicit_x11 || set("DISPLAY")) && kde
-}
-
-/// Whether this is a Cinnamon session on X11, read fresh with the same
-/// session-type rules as [`kde_x11`]. Mint and Cinnamon name the desktop
-/// `Cinnamon` or `X-Cinnamon`.
-pub(crate) fn cinnamon_x11() -> bool {
-    cinnamon_x11_from(|name| std::env::var_os(name))
-}
-
-fn cinnamon_x11_from(var: impl Fn(&str) -> Option<OsString>) -> bool {
-    let text = |name| var(name).and_then(|value| value.into_string().ok());
-    let set = |name| text(name).is_some_and(|value| !value.trim().is_empty());
-    let session_type = text("XDG_SESSION_TYPE");
-    let explicit_x11 = session_type
-        .as_deref()
-        .is_some_and(|value| value.eq_ignore_ascii_case("x11"));
-    let explicit_wayland = session_type
-        .as_deref()
-        .is_some_and(|value| value.eq_ignore_ascii_case("wayland"));
-    if explicit_wayland || (!explicit_x11 && set("WAYLAND_DISPLAY")) {
-        return false;
-    }
-    let names_cinnamon = |name| {
-        text(name).is_some_and(|value| {
-            value.split([':', ';', ',']).map(str::trim).any(|token| {
-                token.eq_ignore_ascii_case("cinnamon") || token.eq_ignore_ascii_case("x-cinnamon")
-            })
-        })
-    };
-    let cinnamon = names_cinnamon("XDG_CURRENT_DESKTOP")
-        || names_cinnamon("XDG_SESSION_DESKTOP")
-        || names_cinnamon("DESKTOP_SESSION");
-    (explicit_x11 || set("DISPLAY")) && cinnamon
-}
-
-/// X11 desktops whose shell can crash when a new XI2 master or uinput slave
-/// is hotplugged. Creating the device is itself the dangerous operation.
-pub(crate) fn unsafe_mpx_hotplug_x11() -> bool {
-    kde_x11() || cinnamon_x11()
+    (explicit_x11 || set("DISPLAY")) && unsafe_desktop
 }
 
 #[cfg(test)]
@@ -358,7 +323,7 @@ mod tests {
 
     #[test]
     fn kde_on_x11_is_named_by_any_desktop_variable_unless_the_session_is_wayland() {
-        let kde_x11 = |vars: &[(&str, &str)]| kde_x11_from(env(vars));
+        let kde_x11 = |vars: &[(&str, &str)]| unsafe_mpx_hotplug_x11_from(env(vars));
         let table: &[(&[(&str, &str)], bool)] = &[
             (
                 &[
@@ -437,7 +402,7 @@ mod tests {
 
     #[test]
     fn cinnamon_on_x11_is_named_by_any_desktop_variable_unless_the_session_is_wayland() {
-        let cinnamon_x11 = |vars: &[(&str, &str)]| cinnamon_x11_from(env(vars));
+        let cinnamon_x11 = |vars: &[(&str, &str)]| unsafe_mpx_hotplug_x11_from(env(vars));
         let table: &[(&[(&str, &str)], bool)] = &[
             (
                 &[
@@ -498,14 +463,6 @@ mod tests {
                 false,
             ),
             (&[("XDG_CURRENT_DESKTOP", "X-Cinnamon")], false),
-            (
-                &[
-                    ("XDG_SESSION_TYPE", "x11"),
-                    ("XDG_CURRENT_DESKTOP", "KDE"),
-                    ("DISPLAY", ":0"),
-                ],
-                false,
-            ),
         ];
         for (vars, expected) in table {
             assert_eq!(cinnamon_x11(vars), *expected, "{vars:?}");

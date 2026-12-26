@@ -30,7 +30,7 @@ fn supported_server(x: &focus_guard::X) -> bool {
 /// gesture also requires an exposed path and a verified private XTEST slave.
 pub fn gtk3_drag_available() -> bool {
     crate::desktop::desktop() == crate::desktop::Desktop::X11
-        && !crate::desktop::kde_x11()
+        && !crate::desktop::unsafe_mpx_hotplug_x11()
         && focus_guard::X::open()
             .is_ok_and(|x| supported_server(&x) && button_base(&x.conn).is_ok())
 }

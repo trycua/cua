@@ -51,8 +51,10 @@ enum Phase {
 const FOCUS_MOVED: &str = "focus moved away from the guarded window";
 
 /// One request, whose loan this is.
-#[derive(Default)]
 pub(super) struct Owner {
+    /// The latest double Escape when the request began. A newer one stops it
+    /// for good, whatever other sessions do meanwhile.
+    aborts_seen: u64,
     /// Whether the request uses the isolated desktop. A direct one never
     /// does: its end seals this with `false`, so a late blocking task cannot
     /// acquire a loan.
@@ -61,12 +63,23 @@ pub(super) struct Owner {
     failure: OnceLock<FocusCleanupError>,
 }
 
+impl Default for Owner {
+    fn default() -> Self {
+        Self {
+            aborts_seen: crate::preemption::aborts_seen(),
+            attached: OnceLock::new(),
+            stopped: OnceLock::new(),
+            failure: OnceLock::new(),
+        }
+    }
+}
+
 impl Owner {
     /// Refuse further input once the request was stopped.
     fn go(&self) -> Result<()> {
         match self.stopped.get() {
             Some(why) => bail!("input interrupted: {why}"),
-            None => Ok(()),
+            None => crate::preemption::admit_send_since(Some(self.aborts_seen)),
         }
     }
 
@@ -462,7 +475,23 @@ impl Dispatch {
     pub fn check(&self) -> Result<()> {
         self.owner
             .as_ref()
-            .map_or(Ok(()), |owner| owner.check(self.mode))
+            .map_or_else(|| self.check_abort(), |owner| owner.check(self.mode))
+    }
+
+    /// Whether the person stopped the agent since this request began. This is
+    /// the whole check for a send that must not touch the request's loan.
+    pub fn check_abort(&self) -> Result<()> {
+        crate::preemption::admit_send_since(self.owner.as_ref().map(|owner| owner.aborts_seen))
+    }
+
+    /// The refusal for a further action of a request the person stopped.
+    pub(crate) fn check_request(
+        &self,
+        preemption: &crate::preemption::PreemptionController,
+    ) -> Result<(), crate::preemption::PreemptionNack> {
+        self.owner.as_ref().map_or(Ok(()), |owner| {
+            preemption.check_not_stopped_since(owner.aborts_seen)
+        })
     }
 
     fn stopped(&self) -> Option<&'static str> {
@@ -482,13 +511,12 @@ impl Dispatch {
     /// Admission of a native send, immediately before handing it to the OS.
     /// A release of a key or button already down must bypass this veto.
     pub fn admit(&self) -> Result<()> {
-        crate::preemption::admit_send()?;
         self.permit(true)
     }
 
     fn permit(&self, sending: bool) -> Result<()> {
         let Some(owner) = &self.owner else {
-            return Ok(());
+            return self.check_abort();
         };
         if self.mode == DesktopMode::Background && owner.is_attached() {
             let state = &mut *desktop().lock();
@@ -539,7 +567,7 @@ impl Dispatch {
         let Err(error) = self.admit() else {
             return Ok(());
         };
-        if index == 0 {
+        if index == 0 || self.check_abort().is_err() {
             return Err(error);
         }
         let (alive, front) = live();
@@ -761,7 +789,7 @@ impl Worker {
             let epoch = desktop().snapshot().epoch;
             read()?;
             match self.checked(epoch) {
-                Err(_) if self.owner.stopped.get().is_none() && Instant::now() < end => {}
+                Err(_) if self.owner.go().is_ok() && Instant::now() < end => {}
                 result => return result,
             }
         }

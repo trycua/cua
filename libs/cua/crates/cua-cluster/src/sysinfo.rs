@@ -2,87 +2,24 @@
 
 /// Total physical memory in MiB, when the OS says.
 pub fn total_memory_mb() -> Option<u64> {
-    imp()
+    cua_home::memory::host_memory()
+        .map(|m| m.total_mb)
+        .filter(|&mb| mb > 0)
 }
 
 /// Memory available for new work in MiB, when the OS says: Linux
-/// `MemAvailable`; macOS `kern.memorystatus_level` (the share of memory the
-/// kernel counts as available, file cache and compressible idle memory
-/// included; what `memory_pressure` prints and its pressure levels follow).
+/// `MemAvailable`; macOS `kern.memorystatus_level` (with `vm_statistics64`
+/// fallback); Windows `GlobalMemoryStatusEx`.
 pub fn available_memory_mb() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
-        let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-        Some(kb / 1024)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        mac::available_mb()
-    }
-    #[cfg(windows)]
-    {
-        win_memory().map(|(_, avail)| avail)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    {
-        None
-    }
-}
-
-/// `(total, available)` physical memory in MiB (`GlobalMemoryStatusEx`).
-#[cfg(windows)]
-fn win_memory() -> Option<(u64, u64)> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: a zeroed MEMORYSTATUSEX with its length set, as the call needs.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
-        return None;
-    }
-    Some((
-        m.ullTotalPhys / (1024 * 1024),
-        m.ullAvailPhys / (1024 * 1024),
-    ))
+    cua_home::memory::host_memory().map(|m| m.available_mb)
 }
 
 /// Memory pressure: 0 normal, 1 warn (compressing or swapping), 2 critical
-/// (about to kill processes). macOS `kern.memorystatus_vm_pressure_level`;
-/// Linux PSI (`some` / `full` avg10 over 10%).
+/// (about to kill processes). Uses [`cua_home::memory::host_memory`] (macOS
+/// `kern.memorystatus_vm_pressure_level`, Linux PSI gated by memory scarcity,
+/// and Windows available-memory thresholds).
 pub fn memory_pressure() -> u32 {
-    #[cfg(target_os = "macos")]
-    {
-        match mac::sysctl_u64(c"kern.memorystatus_vm_pressure_level") {
-            Some(4) => 2,
-            Some(2) => 1,
-            _ => 0,
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let Ok(t) = std::fs::read_to_string("/proc/pressure/memory") else {
-            return 0;
-        };
-        let avg10 = |kind: &str| -> f64 {
-            t.lines()
-                .find(|l| l.starts_with(kind))
-                .and_then(|l| l.split_whitespace().find_map(|w| w.strip_prefix("avg10=")))
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0.0)
-        };
-        if avg10("full") > 10.0 {
-            2
-        } else if avg10("some") > 10.0 {
-            1
-        } else {
-            0
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        0
-    }
+    cua_home::memory::host_memory().map_or(0, |m| m.pressure.level())
 }
 
 /// What this machine's VM runtime measures ([`set_vm_capacity_report`]).
@@ -131,11 +68,19 @@ pub fn vm_millicpus(millicpus: u32) -> u32 {
 }
 
 /// Adds what is measured rather than reserved to `st`: the OS's available
-/// memory and pressure, and the VM runtime's capacity.
+/// memory and pressure (from one coherent [`cua_home::memory::host_memory`]
+/// snapshot), and the VM runtime's capacity.
 pub fn fill_measured(st: &mut cua_proto::env::v1::HostNodeStatus) {
+    fill_measured_with(st, cua_home::memory::host_memory());
+}
+
+fn fill_measured_with(
+    st: &mut cua_proto::env::v1::HostNodeStatus,
+    mem: Option<cua_home::memory::HostMemory>,
+) {
     let m = st.measured.get_or_insert_with(Default::default);
-    m.memory_available_mb = available_memory_mb().unwrap_or(0);
-    m.memory_pressure = memory_pressure();
+    m.memory_available_mb = mem.map_or(0, |h| h.available_mb);
+    m.memory_pressure = mem.map_or(0, |h| h.pressure.level());
     if let Some(v) = vm_capacity() {
         m.vm_memory_known = true;
         m.vm_memory_free_mb = v.memory_free_mb;
@@ -177,25 +122,31 @@ pub fn container_millicpus(millicpus: u32) -> u32 {
 }
 
 /// This machine as a placement candidate sees it when it has no job runner
-/// report: every CPU, and its memory, less what is in use (Linux;
-/// elsewhere the total). The CPU is free until Spaces reserve it
-/// ([`apply_reservations`]): the load average is never a reason to refuse
-/// work (other programs' busy CPUs share), only to rank this machine lower
-/// ([`load_share`]).
+/// report: every CPU, and its available memory as measured by
+/// [`cua_home::memory::host_memory`] (Linux, macOS, and Windows; falling
+/// back to the total when the OS does not report it). The CPU is free until
+/// Spaces reserve it ([`apply_reservations`]): the load average is never a
+/// reason to refuse work (other programs' busy CPUs share), only to rank
+/// this machine lower ([`load_share`]).
 pub fn this_machine_status() -> cua_proto::env::v1::HostNodeStatus {
+    this_machine_status_snapshot().0
+}
+
+fn this_machine_status_snapshot() -> (cua_proto::env::v1::HostNodeStatus, bool) {
     let total_cpu = cpu_count() * 1000;
-    let mem = total_memory_mb().unwrap_or(4096);
+    let mem = cua_home::memory::host_memory();
+    let total = mem.map(|h| h.total_mb).filter(|&mb| mb > 0).unwrap_or(4096);
     let mut st = cua_proto::env::v1::HostNodeStatus {
         arch: std::env::consts::ARCH.into(),
         kinds: vec!["container".into(), "vm".into()],
         millicpus_total: total_cpu,
         millicpus_free: total_cpu,
-        memory_total_mb: mem,
-        memory_free_mb: available_memory_mb().unwrap_or(mem),
+        memory_total_mb: total,
+        memory_free_mb: mem.map_or(total, |h| h.available_mb),
         ..Default::default()
     };
-    fill_measured(&mut st);
-    st
+    fill_measured_with(&mut st, mem);
+    (st, mem.is_some())
 }
 
 /// This machine's CPUs.
@@ -291,8 +242,8 @@ pub fn this_machine_status_reserving(
     reservations: &[LocalReservation],
     factor: f64,
 ) -> (cua_proto::env::v1::HostNodeStatus, Reserved) {
-    let mut st = this_machine_status();
-    let held = apply_reservations(&mut st, reservations, available_memory_mb().is_some());
+    let (mut st, memory_measured) = this_machine_status_snapshot();
+    let held = apply_reservations(&mut st, reservations, memory_measured);
     let f = if factor.is_finite() {
         factor.max(1.0)
     } else {
@@ -768,115 +719,6 @@ fn interfaces() -> Vec<(String, std::net::Ipv4Addr, u8)> {
     Vec::new()
 }
 
-#[cfg(target_os = "linux")]
-fn imp() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
-    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kb / 1024)
-}
-
-#[cfg(target_os = "macos")]
-fn imp() -> Option<u64> {
-    mac::sysctl_u64(c"hw.memsize")
-        .filter(|b| *b > 0)
-        .map(|b| b / (1024 * 1024))
-}
-
-/// macOS memory figures (the same as `cua_vmm::density::host_memory`,
-/// which this crate does not depend on).
-#[cfg(target_os = "macos")]
-mod mac {
-    pub fn sysctl_u64(name: &std::ffi::CStr) -> Option<u64> {
-        let mut v: u64 = 0;
-        let mut len = std::mem::size_of::<u64>();
-        // SAFETY: a valid NUL-terminated name, an out pointer to a u64 and
-        // its length; sysctlbyname writes at most `len` bytes.
-        let r = unsafe {
-            libc::sysctlbyname(
-                name.as_ptr(),
-                (&mut v as *mut u64).cast(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        // A 4-byte value lands in the low half (little endian).
-        (r == 0).then_some(if len == 4 { v & 0xffff_ffff } else { v })
-    }
-
-    /// The classic `vm_statistics64` every macOS fills.
-    #[repr(C)]
-    #[derive(Default)]
-    struct VmStats {
-        free_count: u32,
-        active_count: u32,
-        inactive_count: u32,
-        wire_count: u32,
-        zero_fill_count: u64,
-        reactivations: u64,
-        pageins: u64,
-        pageouts: u64,
-        faults: u64,
-        cow_faults: u64,
-        lookups: u64,
-        hits: u64,
-        purges: u64,
-        purgeable_count: u32,
-        speculative_count: u32,
-        decompressions: u64,
-        compressions: u64,
-        swapins: u64,
-        swapouts: u64,
-        compressor_page_count: u32,
-        throttled_count: u32,
-        external_page_count: u32,
-        internal_page_count: u32,
-        total_uncompressed_pages_in_compressor: u64,
-    }
-
-    pub fn available_mb() -> Option<u64> {
-        let total = sysctl_u64(c"hw.memsize")?;
-        let mut s = VmStats::default();
-        let mut count = (std::mem::size_of::<VmStats>() / std::mem::size_of::<i32>()) as u32;
-        // SAFETY: `s` is a buffer of `count` integers, which
-        // host_statistics64 fills at most.
-        #[allow(deprecated)]
-        let r = unsafe {
-            libc::host_statistics64(
-                libc::mach_host_self(),
-                libc::HOST_VM_INFO64,
-                (&mut s as *mut VmStats).cast(),
-                &mut count,
-            )
-        };
-        if r != 0 {
-            return None;
-        }
-        // The kernel's own figure, the one its pressure levels follow (and
-        // `memory_pressure` prints): idle app memory it can compress counts
-        // as available.
-        if let Some(level) = sysctl_u64(c"kern.memorystatus_level").filter(|l| *l <= 100) {
-            return Some((total >> 20) * level / 100);
-        }
-        // SAFETY: sysconf has no preconditions.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
-        let app = u64::from(s.internal_page_count).saturating_sub(u64::from(s.purgeable_count));
-        let used = (app + u64::from(s.wire_count) + u64::from(s.compressor_page_count)) * page;
-        Some(total.saturating_sub(used) >> 20)
-    }
-}
-
-#[cfg(windows)]
-fn imp() -> Option<u64> {
-    win_memory().map(|(total, _)| total)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn imp() -> Option<u64> {
-    None
-}
-
 /// Why this machine cannot start another job for lack of open-file
 /// capacity, when the system file table has less than
 /// [`cua_home::filetable::MIN_FREE_ENV`] percent (default 10) free: a
@@ -1035,6 +877,28 @@ mod tests {
         assert_eq!(super::vm_millicpus(1), 1);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert!(m.memory_available_mb > 0);
+    }
+
+    #[test]
+    fn fill_measured_records_snapshot_and_defaults_to_zero_when_absent() {
+        use cua_home::memory::{HostMemory, Pressure, linux_pressure};
+        let mut st = cua_proto::env::v1::HostNodeStatus::default();
+        let snap = HostMemory {
+            total_mb: 7_990,
+            available_mb: 6_550,
+            compressed_mb: 0,
+            pressure: linux_pressure(12.0, 30.0, 6_550, 7_990),
+        };
+        assert_eq!(snap.pressure, Pressure::Warn);
+        super::fill_measured_with(&mut st, Some(snap));
+        let m = st.measured.as_ref().unwrap();
+        assert_eq!(m.memory_available_mb, 6_550);
+        assert_eq!(m.memory_pressure, 1);
+
+        super::fill_measured_with(&mut st, None);
+        let m = st.measured.as_ref().unwrap();
+        assert_eq!(m.memory_available_mb, 0);
+        assert_eq!(m.memory_pressure, 0);
     }
 
     #[test]

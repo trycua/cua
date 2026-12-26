@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.6](https://github.com/trycua/cua/compare/lume-v0.11.5...lume-v0.11.6) (2026-12-26)
+
+
+### Performance Improvements
+
+* **lume:** use cached disk mode with fsync for macOS VMs ([#10452](https://github.com/trycua/cua/issues/10452)) ([eb8de94](https://github.com/trycua/cua/commit/eb8de9441a522a40d59ced58448e189c8edcf9c0))
+
 ## [0.11.5](https://github.com/trycua/cua/compare/lume-v0.11.4...lume-v0.11.5) (2026-12-24)
 
 

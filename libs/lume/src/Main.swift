@@ -19,7 +19,7 @@ struct Lume: AsyncParsableCommand {
 // MARK: - Version Management
 extension Lume {
     enum Version {
-        static let current: String = "0.11.5" // x-release-please-version
+        static let current: String = "0.11.6" // x-release-please-version
     }
 }
 

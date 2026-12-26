@@ -1,0 +1,116 @@
+{
+  "mode": "terminate",
+  "payload": "a",
+  "client_scope": "actual CuaDriverBackend.call_tool + _CuaDriverSession + actual MCP SDK + actual Driver + container KWin + GTK entry; not LLM-agent loop",
+  "first_exception": {
+    "type": "MCPError",
+    "module": "mcp.shared.exceptions",
+    "message": "Connection closed"
+  },
+  "elapsed_first_seconds": 0.490979227994103,
+  "state_after_loss": {
+    "A": {
+      "text": "a",
+      "pid": 395,
+      "target": "A"
+    },
+    "B": {
+      "text": "",
+      "pid": 396,
+      "target": "B"
+    }
+  },
+  "mutation_sends_after_loss": 1,
+  "fresh_state_exception": {
+    "type": "MCPError",
+    "message": "Connection closed"
+  },
+  "explicit_reconnect_fresh_state": {
+    "data": "Found 2 windows:\n  window_id=3758096384 pid=395 \"Transport-A\" 500x250+417+292 app=ai.cua.transport.A\n  window_id=3758096385 pid=396 \"Transport-B\" 500x250+390+275 app=ai.cua.transport.B",
+    "images": [],
+    "image_mime_types": [],
+    "structuredContent": {
+      "windows": [
+        {
+          "app_name": "ai.cua.transport.A",
+          "bounds": {
+            "height": 250,
+            "width": 500,
+            "x": 417,
+            "y": 292
+          },
+          "height": 250,
+          "is_on_screen": true,
+          "pid": 395,
+          "title": "Transport-A",
+          "width": 500,
+          "window_id": 3758096384,
+          "x": 417,
+          "y": 292,
+          "z_index": 1
+        },
+        {
+          "app_name": "ai.cua.transport.B",
+          "bounds": {
+            "height": 250,
+            "width": 500,
+            "x": 390,
+            "y": 275
+          },
+          "height": 250,
+          "is_on_screen": true,
+          "pid": 396,
+          "title": "Transport-B",
+          "width": 500,
+          "window_id": 3758096385,
+          "x": 390,
+          "y": 275,
+          "z_index": 0
+        }
+      ]
+    },
+    "isError": false
+  },
+  "generation_after_fresh_state": 2,
+  "mutation_sends_after_reconnect": 1,
+  "deliberate_resubmission": {
+    "data": "Typed 1 character(s) (via libei).",
+    "images": [],
+    "image_mime_types": [],
+    "structuredContent": {
+      "delivery": {
+        "mode": "foreground"
+      },
+      "effect": "unverifiable",
+      "hint": "The text was delivered but not read back. Read the field before typing again, or it may be duplicated.",
+      "next_call": {
+        "arguments": {
+          "pid": 395,
+          "session": "hermes-f49d8e78920d",
+          "since": "latest",
+          "window_id": 3758096384
+        },
+        "tool": "get_window_state"
+      },
+      "route": "global_input",
+      "summary": "Typed 1 character(s) (via libei)."
+    },
+    "isError": false
+  },
+  "final_state": {
+    "A": {
+      "text": "aa",
+      "pid": 395,
+      "target": "A"
+    },
+    "B": {
+      "text": "",
+      "pid": 396,
+      "target": "B"
+    }
+  },
+  "mutation_sends_total": 2,
+  "automatic_mutation_replays": 0,
+  "assertions_passed": true,
+  "wire_connections": 2
+}

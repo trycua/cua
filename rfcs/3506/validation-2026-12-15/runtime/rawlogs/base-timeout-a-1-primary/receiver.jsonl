@@ -1,0 +1,12 @@
+{"t": 353400222696117, "target": "A", "kind": "changed", "text": ""}
+{"t": 353400223780205, "target": "B", "kind": "changed", "text": ""}
+{"t": 353403036633327, "target": "A", "kind": "key-pressed", "key": "Shift_L", "keyval": 65505, "keycode": 50, "modifiers": 0}
+{"t": 353403037370917, "target": "A", "kind": "key-released", "key": "Shift_L", "keyval": 65505, "keycode": 50, "modifiers": 1}
+{"t": 353403037555632, "target": "A", "kind": "key-pressed", "key": "a", "keyval": 97, "keycode": 38, "modifiers": 0}
+{"t": 353403037808145, "target": "A", "kind": "changed", "text": "a"}
+{"t": 353403038021083, "target": "A", "kind": "key-released", "key": "a", "keyval": 97, "keycode": 38, "modifiers": 0}
+{"t": 353405894972824, "target": "A", "kind": "key-pressed", "key": "Shift_L", "keyval": 65505, "keycode": 50, "modifiers": 0}
+{"t": 353405895250854, "target": "A", "kind": "key-released", "key": "Shift_L", "keyval": 65505, "keycode": 50, "modifiers": 1}
+{"t": 353405895371309, "target": "A", "kind": "key-pressed", "key": "a", "keyval": 97, "keycode": 38, "modifiers": 0}
+{"t": 353405895570532, "target": "A", "kind": "changed", "text": "aa"}
+{"t": 353405895803658, "target": "A", "kind": "key-released", "key": "a", "keyval": 97, "keycode": 38, "modifiers": 0}

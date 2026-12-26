@@ -1,0 +1,458 @@
+{
+  "repetitions": 5,
+  "cases_per_repetition": 3,
+  "verified_cases": 15,
+  "cross_window_releases": 10,
+  "rows": [
+    {
+      "run": 1,
+      "case": "same_focus_a",
+      "gate": {
+        "dropped": 0,
+        "passed": 1
+      },
+      "release_windows": [
+        "A"
+      ],
+      "before": {
+        "A": "",
+        "B": ""
+      },
+      "after_release": {
+        "A": "a",
+        "B": ""
+      },
+      "after_probe": {
+        "A": "a",
+        "B": ""
+      },
+      "release_modifiers": {
+        "A": [
+          0
+        ],
+        "B": []
+      },
+      "verified": true
+    },
+    {
+      "run": 1,
+      "case": "moved_a",
+      "gate": {
+        "dropped": 0,
+        "passed": 1
+      },
+      "release_windows": [
+        "B"
+      ],
+      "before": {
+        "A": "a",
+        "B": ""
+      },
+      "after_release": {
+        "A": "aa",
+        "B": ""
+      },
+      "after_probe": {
+        "A": "aa",
+        "B": "b"
+      },
+      "release_modifiers": {
+        "A": [],
+        "B": [
+          0
+        ]
+      },
+      "verified": true
+    },
+    {
+      "run": 1,
+      "case": "moved_shift",
+      "gate": {
+        "dropped": 0,
+        "passed": 1
+      },
+      "release_windows": [
+        "B"
+      ],
+      "before": {
+        "A": "aa",
+        "B": "b"
+      },
+      "after_release": {
+        "A": "aa",
+        "B": "b"
+      },
+      "after_probe": {
+        "A": "aa",
+        "B": "bb"
+      },
+      "release_modifiers": {
+        "A": [],
+        "B": [
+          1
+        ]
+      },
+      "verified": true
+    },
+    {
+      "run": 2,
+      "case": "same_focus_a",
+      "gate": {
+        "dropped": 0,
+        "passed": 1
+      },
+      "release_windows": [
+        "A"
+      ],
+      "before": {
+        "A": "",
+        "B": ""
+      },
+      "after_release": {
+        "A": "a",
+        "B": ""
+      },
+      "after_probe": {
+        "A": "a",
+        "B": ""
+      },
+      "release_modifiers": {
+        "A": [
+          0
+        ],
+        "B": []
+      },
+      "verified": true
+    },
+    {
+      "run": 2,
+      "case": "moved_a",
+      "gate": {
+        "dropped": 0,
+        "passed": 1
+      },
+      "release_windows": [
+        "B"
+      ],
+      "before": {
+        "A": "a",
+        "B": ""
+      },
+      "after_release": {
+        "A": "aa",
+        "B": ""
+      },
+      "after_probe": {
+        "A": "aa",
+        "B": "b"
+      },
+      "release_modifiers": {
+        "A": [],
+        "B": [
+          0
+        ]
+      },
+      "verified": true
+    },
+    {
+      "run": 2,
+      "case": "moved_shift",
+      "gate": {
+        "dropped": 0,
+        "passed": 1
+      },
+      "release_windows": [
+        "B"
+      ],
+      "before": {
+        "A": "aa",
+        "B": "b"
+      },
+      "after_release": {
+        "A": "aa",
+        "B": "b"
+      },
+      "after_probe": {
+        "A": "aa",
+        "B": "bb"
+      },
+      "release_modifiers": {
+        "A": [],
+        "B": [
+          1
+        ]
+      },
+      "verified": true
+    },
+    {
+      "run": 3,
+      "case": "same_focus_a",
+      "gate": {
+        "dropped": 0,
+        "passed": 1
+      },
+      "release_windows": [
+        "A"
+      ],
+      "before": {
+        "A": "",
+        "B": ""
+      },
+      "after_release": {
+        "A": "a",
+        "B": ""
+      },
+      "after_probe": {
+        "A": "a",
+        "B": ""
+      },
+      "release_modifiers": {
+        "A": [
+          0
+        ],
+        "B": []
+      },
+      "verified": true
+    },
+    {
+      "run": 3,
+      "case": "moved_a",
+      "gate": {
+        "dropped": 0,
+        "passed": 1
+      },
+      "release_windows": [
+        "B"
+      ],
+      "before": {
+        "A": "a",
+        "B": ""
+      },
+      "after_release": {
+        "A": "aa",
+        "B": ""
+      },
+      "after_probe": {
+        "A": "aa",
+        "B": "b"
+      },
+      "release_modifiers": {
+        "A": [],
+        "B": [
+          0
+        ]
+      },
+      "verified": true
+    },
+    {
+      "run": 3,
+      "case": "moved_shift",
+      "gate": {
+        "dropped": 0,
+        "passed": 1
+      },
+      "release_windows": [
+        "B"
+      ],
+      "before": {
+        "A": "aa",
+        "B": "b"
+      },
+      "after_release": {
+        "A": "aa",
+        "B": "b"
+      },
+      "after_probe": {
+        "A": "aa",
+        "B": "bb"
+      },
+      "release_modifiers": {
+        "A": [],
+        "B": [
+          1
+        ]
+      },
+      "verified": true
+    },
+    {
+      "run": 4,
+      "case": "same_focus_a",
+      "gate": {
+        "dropped": 0,
+        "passed": 1
+      },
+      "release_windows": [
+        "A"
+      ],
+      "before": {
+        "A": "",
+        "B": ""
+      },
+      "after_release": {
+        "A": "a",
+        "B": ""
+      },
+      "after_probe": {
+        "A": "a",
+        "B": ""
+      },
+      "release_modifiers": {
+        "A": [
+          0
+        ],
+        "B": []
+      },
+      "verified": true
+    },
+    {
+      "run": 4,
+      "case": "moved_a",
+      "gate": {
+        "dropped": 0,
+        "passed": 1
+      },
+      "release_windows": [
+        "B"
+      ],
+      "before": {
+        "A": "a",
+        "B": ""
+      },
+      "after_release": {
+        "A": "aa",
+        "B": ""
+      },
+      "after_probe": {
+        "A": "aa",
+        "B": "b"
+      },
+      "release_modifiers": {
+        "A": [],
+        "B": [
+          0
+        ]
+      },
+      "verified": true
+    },
+    {
+      "run": 4,
+      "case": "moved_shift",
+      "gate": {
+        "dropped": 0,
+        "passed": 1
+      },
+      "release_windows": [
+        "B"
+      ],
+      "before": {
+        "A": "aa",
+        "B": "b"
+      },
+      "after_release": {
+        "A": "aa",
+        "B": "b"
+      },
+      "after_probe": {
+        "A": "aa",
+        "B": "bb"
+      },
+      "release_modifiers": {
+        "A": [],
+        "B": [
+          1
+        ]
+      },
+      "verified": true
+    },
+    {
+      "run": 5,
+      "case": "same_focus_a",
+      "gate": {
+        "dropped": 0,
+        "passed": 1
+      },
+      "release_windows": [
+        "A"
+      ],
+      "before": {
+        "A": "",
+        "B": ""
+      },
+      "after_release": {
+        "A": "a",
+        "B": ""
+      },
+      "after_probe": {
+        "A": "a",
+        "B": ""
+      },
+      "release_modifiers": {
+        "A": [
+          0
+        ],
+        "B": []
+      },
+      "verified": true
+    },
+    {
+      "run": 5,
+      "case": "moved_a",
+      "gate": {
+        "dropped": 0,
+        "passed": 1
+      },
+      "release_windows": [
+        "B"
+      ],
+      "before": {
+        "A": "a",
+        "B": ""
+      },
+      "after_release": {
+        "A": "aa",
+        "B": ""
+      },
+      "after_probe": {
+        "A": "aa",
+        "B": "b"
+      },
+      "release_modifiers": {
+        "A": [],
+        "B": [
+          0
+        ]
+      },
+      "verified": true
+    },
+    {
+      "run": 5,
+      "case": "moved_shift",
+      "gate": {
+        "dropped": 0,
+        "passed": 1
+      },
+      "release_windows": [
+        "B"
+      ],
+      "before": {
+        "A": "aa",
+        "B": "b"
+      },
+      "after_release": {
+        "A": "aa",
+        "B": "b"
+      },
+      "after_probe": {
+        "A": "aa",
+        "B": "bb"
+      },
+      "release_modifiers": {
+        "A": [],
+        "B": [
+          1
+        ]
+      },
+      "verified": true
+    }
+  ]
+}

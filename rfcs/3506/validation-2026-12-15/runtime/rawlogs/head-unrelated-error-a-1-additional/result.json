@@ -1,0 +1,141 @@
+{
+  "mode": "unrelated-error",
+  "payload": "a",
+  "settlement_seconds": 0.4,
+  "scope": "Actual generic CuaDriverBackend.call_tool/session/bridge/MCP/Driver/KWin/GTK, not full agent loop",
+  "calls": [
+    {
+      "label": "unrelated-protocol-error",
+      "tool": "__validation_nonexistent_tool__",
+      "args": {},
+      "start_ns": 353687047532021,
+      "result": {
+        "data": "Permission denied: tool '__validation_nonexistent_tool__' has no reviewed risk classification",
+        "images": [],
+        "image_mime_types": [],
+        "structuredContent": {
+          "code": "permission_denied"
+        },
+        "isError": true
+      },
+      "return_ns": 353687049971235,
+      "state_at_return": {
+        "A": {
+          "text": "",
+          "pid": 395,
+          "target": "A",
+          "monotonic_ns": 353684927686832
+        },
+        "B": {
+          "text": "",
+          "pid": 396,
+          "target": "B",
+          "monotonic_ns": 353684928654171
+        }
+      },
+      "settled_ns": 353687450262940,
+      "state_after_settlement": {
+        "A": {
+          "text": "",
+          "pid": 395,
+          "target": "A",
+          "monotonic_ns": 353684927686832
+        },
+        "B": {
+          "text": "",
+          "pid": 396,
+          "target": "B",
+          "monotonic_ns": 353684928654171
+        }
+      }
+    },
+    {
+      "label": "read-after-unrelated-error",
+      "tool": "list_windows",
+      "args": {},
+      "start_ns": 353687450608056,
+      "result": {
+        "data": "Found 2 windows:\n  window_id=3758096384 pid=395 \"Transport-A\" 500x250+417+292 app=ai.cua.transport.A\n  window_id=3758096385 pid=396 \"Transport-B\" 500x250+390+275 app=ai.cua.transport.B",
+        "images": [],
+        "image_mime_types": [],
+        "structuredContent": {
+          "windows": [
+            {
+              "app_name": "ai.cua.transport.A",
+              "bounds": {
+                "height": 250,
+                "width": 500,
+                "x": 417,
+                "y": 292
+              },
+              "height": 250,
+              "is_on_screen": true,
+              "pid": 395,
+              "title": "Transport-A",
+              "width": 500,
+              "window_id": 3758096384,
+              "x": 417,
+              "y": 292,
+              "z_index": 1
+            },
+            {
+              "app_name": "ai.cua.transport.B",
+              "bounds": {
+                "height": 250,
+                "width": 500,
+                "x": 390,
+                "y": 275
+              },
+              "height": 250,
+              "is_on_screen": true,
+              "pid": 396,
+              "title": "Transport-B",
+              "width": 500,
+              "window_id": 3758096385,
+              "x": 390,
+              "y": 275,
+              "z_index": 0
+            }
+          ]
+        },
+        "isError": false
+      },
+      "return_ns": 353687456449976,
+      "state_at_return": {
+        "A": {
+          "text": "",
+          "pid": 395,
+          "target": "A",
+          "monotonic_ns": 353684927686832
+        },
+        "B": {
+          "text": "",
+          "pid": 396,
+          "target": "B",
+          "monotonic_ns": 353684928654171
+        }
+      },
+      "settled_ns": 353687856627478,
+      "state_after_settlement": {
+        "A": {
+          "text": "",
+          "pid": 395,
+          "target": "A",
+          "monotonic_ns": 353684927686832
+        },
+        "B": {
+          "text": "",
+          "pid": 396,
+          "target": "B",
+          "monotonic_ns": 353684928654171
+        }
+      }
+    }
+  ],
+  "connections_before_error": 1,
+  "connections_after_error": 1,
+  "mutation_sends_total": 0,
+  "generation_final": 1,
+  "observation_assertions_passed": true,
+  "finished_ns": 353687873494015
+}

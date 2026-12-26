@@ -1,0 +1,53 @@
+{
+  "mode": "read-repeated",
+  "payload": "a",
+  "settlement_seconds": 0.4,
+  "scope": "Actual generic CuaDriverBackend.call_tool/session/bridge/MCP/Driver/KWin/GTK, not full agent loop",
+  "calls": [
+    {
+      "label": "interrupted-replay-safe-read",
+      "tool": "list_windows",
+      "args": {},
+      "start_ns": 353649534827334,
+      "exception": {
+        "type": "MCPError",
+        "module": "mcp.shared.exceptions",
+        "message": "Connection closed"
+      },
+      "return_ns": 353649653441643,
+      "state_at_return": {
+        "A": {
+          "text": "",
+          "pid": 395,
+          "target": "A",
+          "monotonic_ns": 353647240840140
+        },
+        "B": {
+          "text": "",
+          "pid": 396,
+          "target": "B",
+          "monotonic_ns": 353647236426552
+        }
+      },
+      "settled_ns": 353650053620846,
+      "state_after_settlement": {
+        "A": {
+          "text": "",
+          "pid": 395,
+          "target": "A",
+          "monotonic_ns": 353647240840140
+        },
+        "B": {
+          "text": "",
+          "pid": 396,
+          "target": "B",
+          "monotonic_ns": 353647236426552
+        }
+      }
+    }
+  ],
+  "mutation_sends_total": 0,
+  "generation_final": 2,
+  "observation_assertions_passed": true,
+  "finished_ns": 353650060544962
+}

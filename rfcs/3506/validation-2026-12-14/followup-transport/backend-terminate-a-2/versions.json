@@ -1,0 +1,7 @@
+{
+  "python": "3.14.4 (main, Aug 20 2026, 10:41:58) [GCC 15.2.0]",
+  "mcp": "2.3.0",
+  "anyio": "4.15.1",
+  "session_source": "/hermes/tools/computer_use/cua_backend_session.py",
+  "facade_source": "/hermes/tools/computer_use/cua_backend.py"
+}

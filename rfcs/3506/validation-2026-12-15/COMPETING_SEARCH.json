@@ -1,0 +1,219 @@
+[
+  {
+    "query": "repo:NousResearch/hermes-agent is:pr is:open \"CONNECTION_CLOSED\"",
+    "total_count": 6,
+    "incomplete_results": false,
+    "items": [
+      {
+        "number": 108222,
+        "html_url": "https://github.com/NousResearch/hermes-agent/pull/108222",
+        "title": "fix(computer_use): reconnect the MCP session on MCPError(CONNECTION_CLOSED)",
+        "state": "open",
+        "updated_at": "2026-12-15T19:28:06Z"
+      },
+      {
+        "number": 115064,
+        "html_url": "https://github.com/NousResearch/hermes-agent/pull/115064",
+        "title": "fix(computer-use): reconnect on MCPError CONNECTION_CLOSED / REQUEST_TIMEOUT",
+        "state": "open",
+        "updated_at": "2026-09-18T12:21:14Z"
+      },
+      {
+        "number": 158203,
+        "html_url": "https://github.com/NousResearch/hermes-agent/pull/158203",
+        "title": "computer_use: reconnect after MCPError 'Connection closed'",
+        "state": "open",
+        "updated_at": "2026-11-20T12:08:01Z"
+      },
+      {
+        "number": 128053,
+        "html_url": "https://github.com/NousResearch/hermes-agent/pull/128053",
+        "title": "fix(mcp): a stdio server's JSON-RPC error answer is not a child death",
+        "state": "open",
+        "updated_at": "2026-10-10T00:34:10Z"
+      },
+      {
+        "number": 117367,
+        "html_url": "https://github.com/NousResearch/hermes-agent/pull/117367",
+        "title": "fix(computer_use): reconnect the cua-driver session after a closed JSON-RPC transport",
+        "state": "open",
+        "updated_at": "2026-09-20T17:19:43Z"
+      },
+      {
+        "number": 142864,
+        "html_url": "https://github.com/NousResearch/hermes-agent/pull/142864",
+        "title": "fix(mcp): say \"rejected\" when a server answers a call with a JSON-RPC error",
+        "state": "open",
+        "updated_at": "2026-10-22T04:26:53Z"
+      }
+    ]
+  },
+  {
+    "query": "repo:NousResearch/hermes-agent is:pr is:open \"recreation\" \"uncertainty\"",
+    "total_count": 2,
+    "incomplete_results": false,
+    "items": [
+      {
+        "number": 98240,
+        "html_url": "https://github.com/NousResearch/hermes-agent/pull/98240",
+        "title": "Reduce unchanged Kanban notifier polling I/O",
+        "state": "open",
+        "updated_at": "2026-09-23T16:01:45Z"
+      },
+      {
+        "number": 106869,
+        "html_url": "https://github.com/NousResearch/hermes-agent/pull/106869",
+        "title": "feat(config): operator settings lock \u2014 named settings no writer may change until unlocked",
+        "state": "open",
+        "updated_at": "2026-10-02T00:22:47Z"
+      }
+    ]
+  },
+  {
+    "query": "repo:trycua/cua is:pr is:open \"kwin\"",
+    "total_count": 20,
+    "incomplete_results": false,
+    "items": [
+      {
+        "number": 9348,
+        "html_url": "https://github.com/trycua/cua/pull/9348",
+        "title": "test(cua-driver): cover padded KWin pixel layouts",
+        "state": "open",
+        "updated_at": "2026-12-09T20:15:15Z"
+      },
+      {
+        "number": 9394,
+        "html_url": "https://github.com/trycua/cua/pull/9394",
+        "title": "test(cua-driver): hide the host's kwin_wayland from the release-install test",
+        "state": "open",
+        "updated_at": "2026-12-13T07:44:50Z"
+      },
+      {
+        "number": 8912,
+        "html_url": "https://github.com/trycua/cua/pull/8912",
+        "title": "fix(cua-driver): name KWin's focus-bound input in doctor instead of a missing adapter",
+        "state": "open",
+        "updated_at": "2026-12-13T18:54:37Z"
+      },
+      {
+        "number": 7766,
+        "html_url": "https://github.com/trycua/cua/pull/7766",
+        "title": "test(cua-driver): cover padded KWin pixel layouts",
+        "state": "open",
+        "updated_at": "2026-11-14T20:03:31Z"
+      },
+      {
+        "number": 8400,
+        "html_url": "https://github.com/trycua/cua/pull/8400",
+        "title": "feat(cua-driver): bind KDE foreground input to the target window",
+        "state": "open",
+        "updated_at": "2026-12-05T18:37:49Z"
+      },
+      {
+        "number": 3507,
+        "html_url": "https://github.com/trycua/cua/pull/3507",
+        "title": "docs(rfc): specify KWin target-input safety contract",
+        "state": "open",
+        "updated_at": "2026-12-15T20:45:26Z"
+      },
+      {
+        "number": 7070,
+        "html_url": "https://github.com/trycua/cua/pull/7070",
+        "title": "feat(cua-driver): bind KDE foreground input to the target window",
+        "state": "open",
+        "updated_at": "2026-11-15T04:19:04Z"
+      },
+      {
+        "number": 9321,
+        "html_url": "https://github.com/trycua/cua/pull/9321",
+        "title": "fix(cua-driver): stop claiming bring_to_front binds later input on Linux",
+        "state": "open",
+        "updated_at": "2026-12-12T16:27:55Z"
+      },
+      {
+        "number": 7683,
+        "html_url": "https://github.com/trycua/cua/pull/7683",
+        "title": "fix(cua-driver): clarify activation input safety",
+        "state": "open",
+        "updated_at": "2026-11-24T19:52:18Z"
+      },
+      {
+        "number": 9561,
+        "html_url": "https://github.com/trycua/cua/pull/9561",
+        "title": "fix(cua-driver): preserve literal Wayland text in Chromium",
+        "state": "open",
+        "updated_at": "2026-12-13T07:40:16Z"
+      },
+      {
+        "number": 9625,
+        "html_url": "https://github.com/trycua/cua/pull/9625",
+        "title": "fix(cua-driver): the real-pointer hover on Linux no longer links libXtst",
+        "state": "open",
+        "updated_at": "2026-12-14T19:57:47Z"
+      },
+      {
+        "number": 9382,
+        "html_url": "https://github.com/trycua/cua/pull/9382",
+        "title": "fix(cua-driver): preserve literal Wayland text in Chromium",
+        "state": "open",
+        "updated_at": "2026-12-13T19:53:59Z"
+      },
+      {
+        "number": 8229,
+        "html_url": "https://github.com/trycua/cua/pull/8229",
+        "title": "fix(cua-driver): sample the Hyprland cursor for recordings with a bounded socket query",
+        "state": "open",
+        "updated_at": "2026-12-05T18:35:50Z"
+      },
+      {
+        "number": 9164,
+        "html_url": "https://github.com/trycua/cua/pull/9164",
+        "title": "fix(cua-driver): complete the third-party notices for release binaries",
+        "state": "open",
+        "updated_at": "2026-12-13T04:11:50Z"
+      },
+      {
+        "number": 9084,
+        "html_url": "https://github.com/trycua/cua/pull/9084",
+        "title": "fix(cua-driver): Linux XTest typing ignores latched and locked modifiers",
+        "state": "open",
+        "updated_at": "2026-12-02T06:16:03Z"
+      },
+      {
+        "number": 8438,
+        "html_url": "https://github.com/trycua/cua/pull/8438",
+        "title": "feat(cua-driver): support tiled niri windows and multi-output capture",
+        "state": "open",
+        "updated_at": "2026-12-05T19:29:27Z"
+      },
+      {
+        "number": 8574,
+        "html_url": "https://github.com/trycua/cua/pull/8574",
+        "title": "fix(cua-driver): discover a fail-closed DISPLAY/XAUTHORITY pair on Linux",
+        "state": "open",
+        "updated_at": "2026-11-23T05:03:32Z"
+      },
+      {
+        "number": 8412,
+        "html_url": "https://github.com/trycua/cua/pull/8412",
+        "title": "feat(cua-driver): add browser_new_tab to open a background tab in a bound window",
+        "state": "open",
+        "updated_at": "2026-12-15T00:37:02Z"
+      },
+      {
+        "number": 9141,
+        "html_url": "https://github.com/trycua/cua/pull/9141",
+        "title": "fix(cua-driver): capture native Wayland surfaces on gamescope through gamescope_control",
+        "state": "open",
+        "updated_at": "2026-12-02T16:01:03Z"
+      },
+      {
+        "number": 2694,
+        "html_url": "https://github.com/trycua/cua/pull/2694",
+        "title": "test(cua-driver): restore NixOS desktop matrix",
+        "state": "open",
+        "updated_at": "2026-11-22T09:03:28Z"
+      }
+    ]
+  }
+]

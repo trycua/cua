@@ -1,0 +1,34 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.10, pytest-9.2.0, pluggy-1.7.0 -- /venv/bin/python
+metadata: {'Python': '3.14.10', 'Platform': 'Linux-7.3.8-1-cachyos-x86_64-with-glibc2.44', 'Packages': {'pytest': '9.2.0', 'pluggy': '1.7.0'}, 'Plugins': {'asyncio': '1.5.0', 'json-report': '1.5.0', 'metadata': '3.1.1', 'platformdirs': '4.15.1', 'anyio': '4.16.0'}}
+rootdir: /suite
+configfile: ../dev/null
+plugins: asyncio-1.5.0, json-report-1.5.0, metadata-3.1.1, platformdirs-4.15.1, anyio-4.16.0
+asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+collecting ... collected 39 items / 24 deselected / 15 selected
+
+../suite/test_computer_use_cua_0_10_permissions.py::test_embedded_daemon_ensure_alive_restarts_only_a_dead_process PASSED [  6%]
+../suite/test_computer_use_cua_0_10_permissions.py::test_session_reconnect_revives_a_dead_embedded_daemon_before_the_proxy PASSED [ 13%]
+../suite/test_computer_use_delivery_ladder.py::test_closed_session_error_classifies_mcp_connection_closed PASSED [ 20%]
+../suite/test_computer_use_delivery_ladder.py::test_call_tool_reconnects_on_mcp_connection_closed PASSED [ 26%]
+../suite/test_computer_use_mcp_crash.py::test_mcp_crash_recovers_reads_without_replaying_mutations[list_apps] PASSED [ 33%]
+../suite/test_computer_use_mcp_crash.py::test_mcp_crash_recovers_reads_without_replaying_mutations[click] PASSED [ 40%]
+../suite/test_computer_use_mcp_crash.py::test_mcp_application_error_is_not_a_closed_transport PASSED [ 46%]
+../suite/test_computer_use_mcp_recovery.py::test_sdk_eof_recovers_without_replaying_mutations[idle-eof-list_windows] PASSED [ 53%]
+../suite/test_computer_use_mcp_recovery.py::test_sdk_eof_recovers_without_replaying_mutations[idle-eof-click] PASSED [ 60%]
+../suite/test_computer_use_mcp_recovery.py::test_sdk_eof_recovers_without_replaying_mutations[lost-response-list_windows] PASSED [ 66%]
+../suite/test_computer_use_mcp_recovery.py::test_sdk_eof_recovers_without_replaying_mutations[lost-response-click] PASSED [ 73%]
+../suite/test_computer_use_mcp_recovery.py::test_only_sdk_connection_closed_enters_recovery[error0-True] PASSED [ 80%]
+../suite/test_computer_use_mcp_recovery.py::test_only_sdk_connection_closed_enters_recovery[error1-False] PASSED [ 86%]
+../suite/test_computer_use_mcp_recovery.py::test_only_sdk_connection_closed_enters_recovery[error2-False] PASSED [ 93%]
+../suite/test_computer_use_mcp_recovery.py::test_only_sdk_connection_closed_enters_recovery[error3-False] PASSED [100%]
+
+=============================== warnings summary ===============================
+../suite/test_computer_use_cua_0_10_permissions.py:139
+  /suite/test_computer_use_cua_0_10_permissions.py:139: PytestUnknownMarkWarning: Unknown pytest.mark.platforms - is this a typo?  You can register custom marks to avoid this warning - for details, see https://docs.pytest.org/en/stable/how-to/mark.html
+    @pytest.mark.platforms("linux")
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+--------------------------------- JSON report ----------------------------------
+report saved to: /out/results.json
+================= 15 passed, 24 deselected, 1 warning in 1.58s =================

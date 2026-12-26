@@ -1,0 +1,226 @@
+{
+  "mode": "nofault",
+  "payload": "wxy",
+  "settlement_seconds": 0.4,
+  "scope": "Actual generic CuaDriverBackend.call_tool/session/bridge/MCP/Driver/KWin/GTK, not full agent loop",
+  "calls": [
+    {
+      "label": "initial-user-submission",
+      "tool": "type_text",
+      "args": {
+        "pid": 395,
+        "window_id": 3758096384,
+        "text": "wxy",
+        "delivery_mode": "foreground"
+      },
+      "start_ns": 353600765557672,
+      "result": {
+        "data": "Typed 3 character(s) (via libei).",
+        "images": [],
+        "image_mime_types": [],
+        "structuredContent": {
+          "delivery": {
+            "mode": "foreground"
+          },
+          "effect": "unverifiable",
+          "hint": "The text was delivered but not read back. Read the field before typing again, or it may be duplicated.",
+          "next_call": {
+            "arguments": {
+              "pid": 395,
+              "session": "hermes-77e43ff2d6d5",
+              "since": "latest",
+              "window_id": 3758096384
+            },
+            "tool": "get_window_state"
+          },
+          "route": "global_input",
+          "summary": "Typed 3 character(s) (via libei)."
+        },
+        "isError": false
+      },
+      "return_ns": 353601262649277,
+      "state_at_return": {
+        "A": {
+          "text": "",
+          "pid": 395,
+          "target": "A",
+          "monotonic_ns": 353598518087085
+        },
+        "B": {
+          "text": "",
+          "pid": 396,
+          "target": "B",
+          "monotonic_ns": 353598526065542
+        }
+      },
+      "settled_ns": 353601662900192,
+      "state_after_settlement": {
+        "A": {
+          "text": "wxy",
+          "pid": 395,
+          "target": "A",
+          "monotonic_ns": 353601321262764
+        },
+        "B": {
+          "text": "",
+          "pid": 396,
+          "target": "B",
+          "monotonic_ns": 353598526065542
+        }
+      }
+    },
+    {
+      "label": "fresh-state-after-loss",
+      "tool": "list_windows",
+      "args": {},
+      "start_ns": 353601667863638,
+      "result": {
+        "data": "Found 2 windows:\n  window_id=3758096384 pid=395 \"Transport-A\" 500x250+390+275 app=ai.cua.transport.A\n  window_id=3758096385 pid=396 \"Transport-B\" 500x250+417+292 app=ai.cua.transport.B",
+        "images": [],
+        "image_mime_types": [],
+        "structuredContent": {
+          "windows": [
+            {
+              "app_name": "ai.cua.transport.A",
+              "bounds": {
+                "height": 250,
+                "width": 500,
+                "x": 390,
+                "y": 275
+              },
+              "height": 250,
+              "is_on_screen": true,
+              "pid": 395,
+              "title": "Transport-A",
+              "width": 500,
+              "window_id": 3758096384,
+              "x": 390,
+              "y": 275,
+              "z_index": 0
+            },
+            {
+              "app_name": "ai.cua.transport.B",
+              "bounds": {
+                "height": 250,
+                "width": 500,
+                "x": 417,
+                "y": 292
+              },
+              "height": 250,
+              "is_on_screen": true,
+              "pid": 396,
+              "title": "Transport-B",
+              "width": 500,
+              "window_id": 3758096385,
+              "x": 417,
+              "y": 292,
+              "z_index": 1
+            }
+          ]
+        },
+        "isError": false
+      },
+      "return_ns": 353601674449120,
+      "state_at_return": {
+        "A": {
+          "text": "wxy",
+          "pid": 395,
+          "target": "A",
+          "monotonic_ns": 353601321262764
+        },
+        "B": {
+          "text": "",
+          "pid": 396,
+          "target": "B",
+          "monotonic_ns": 353598526065542
+        }
+      },
+      "settled_ns": 353602074617831,
+      "state_after_settlement": {
+        "A": {
+          "text": "wxy",
+          "pid": 395,
+          "target": "A",
+          "monotonic_ns": 353601321262764
+        },
+        "B": {
+          "text": "",
+          "pid": 396,
+          "target": "B",
+          "monotonic_ns": 353598526065542
+        }
+      }
+    },
+    {
+      "label": "deliberate-user-resubmission",
+      "tool": "type_text",
+      "args": {
+        "pid": 395,
+        "window_id": 3758096384,
+        "text": "wxy",
+        "delivery_mode": "foreground"
+      },
+      "start_ns": 353602076607504,
+      "result": {
+        "data": "Typed 3 character(s) (via libei).",
+        "images": [],
+        "image_mime_types": [],
+        "structuredContent": {
+          "delivery": {
+            "mode": "foreground"
+          },
+          "effect": "unverifiable",
+          "hint": "The text was delivered but not read back. Read the field before typing again, or it may be duplicated. Send known next actions in one run_steps call with observe:{} (no separate read): it runs them in order, stops at the first failure and returns what changed. Ready: run_steps({pid:395,window_id:3758096384,steps:[{click:{role,name}},{type_text:{text}}],observe:{}})",
+          "next_call": {
+            "arguments": {
+              "pid": 395,
+              "session": "hermes-77e43ff2d6d5",
+              "since": "latest",
+              "window_id": 3758096384
+            },
+            "tool": "get_window_state"
+          },
+          "route": "global_input",
+          "summary": "Typed 3 character(s) (via libei)."
+        },
+        "isError": false
+      },
+      "return_ns": 353602394715859,
+      "state_at_return": {
+        "A": {
+          "text": "wxywxy",
+          "pid": 395,
+          "target": "A",
+          "monotonic_ns": 353602392743809
+        },
+        "B": {
+          "text": "",
+          "pid": 396,
+          "target": "B",
+          "monotonic_ns": 353598526065542
+        }
+      },
+      "settled_ns": 353602794908114,
+      "state_after_settlement": {
+        "A": {
+          "text": "wxywxy",
+          "pid": 395,
+          "target": "A",
+          "monotonic_ns": 353602392743809
+        },
+        "B": {
+          "text": "",
+          "pid": 396,
+          "target": "B",
+          "monotonic_ns": 353598526065542
+        }
+      }
+    }
+  ],
+  "mutation_sends_before_read": 1,
+  "mutation_sends_total": 2,
+  "automatic_mutation_replays": 0,
+  "generation_final": 1,
+  "observation_assertions_passed": true,
+  "finished_ns": 353602812775885
+}

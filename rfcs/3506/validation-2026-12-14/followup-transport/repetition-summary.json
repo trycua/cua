@@ -1,0 +1,49 @@
+{
+  "case_repetitions": [
+    {
+      "mode": "nofault",
+      "payload": "a",
+      "independent_repetitions": 3
+    },
+    {
+      "mode": "nofault",
+      "payload": "wxy",
+      "independent_repetitions": 3
+    },
+    {
+      "mode": "terminate",
+      "payload": "a",
+      "independent_repetitions": 3
+    },
+    {
+      "mode": "terminate",
+      "payload": "wxy",
+      "independent_repetitions": 3
+    },
+    {
+      "mode": "timeout",
+      "payload": "a",
+      "independent_repetitions": 3
+    },
+    {
+      "mode": "timeout",
+      "payload": "wxy",
+      "independent_repetitions": 3
+    }
+  ],
+  "generic_backend_fault_runs": 12,
+  "matched_no_fault_control_runs": 6,
+  "total_assertion_successes": 24,
+  "all_result_bearing_runs": 28,
+  "all_run_directories": 29,
+  "unchanged_existing_harness_sha256": {
+    "client_test.py": "6fa5955ae129155de15ce54620f3ea66fac82861d1754e96c6a1f9cf99f998cb",
+    "proxy.py": "e81d3ac0c6cbc250c63231c6102ef71c13f20afa38ecb033268e1b621c3645c6",
+    "receiver.py": "3766303ac46c415ce9828e8112818ab663a4a39af8fc017085b52f23290ddee6",
+    "session.sh": "1751ccc8def54512a05f52f7775b5f3f042f1470139777bb4645aa11f00475c4",
+    "run.py": "e95233c89c99494942733daa57286796e267590f60893a70b11e138d1be718a1"
+  },
+  "termination_recovery": "FAIL automatic reconnect in all six terminate cases; deliberate caller stop/start succeeds; zero automatic mutation replay",
+  "cleanup_evidence": "cleanup-verification.json",
+  "provenance_evidence": "retrospective-provenance.json"
+}

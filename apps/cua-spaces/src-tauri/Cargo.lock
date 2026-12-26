@@ -2333,7 +2333,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spaces-app"
-version = "0.45.19"
+version = "0.45.20"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

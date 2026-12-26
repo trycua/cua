@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.45.20](https://github.com/trycua/cua/compare/cua-spaces-v0.45.19...cua-spaces-v0.45.20) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cua:** skip answered bridge calls after supervisor restart ([#10514](https://github.com/trycua/cua/issues/10514)) ([9ea7298](https://github.com/trycua/cua/commit/9ea7298bd0ff2228fd0034935ead55bb312c0a54))
+
 ## [0.45.19](https://github.com/trycua/cua/compare/cua-spaces-v0.45.18...cua-spaces-v0.45.19) (2026-12-26)
 
 

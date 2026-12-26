@@ -4038,11 +4038,13 @@ async fn read_node<'a>(
             }
             // Chromium puts the Document interface on nearly every node; only
             // a document's own URI names the rendered page, so read it there
-            // alone. Chromium maps AXTreeData.url to the standard ATK / AT-SPI
-            // Document "URI" attribute.
+            // alone. Chromium names the attribute "URI", Firefox "DocURL".
             "document web" | "document frame" if ifaces.contains(Interface::Document) => {
                 let document = interface_of::<DocumentProxy<'_>>(&acc).await?;
-                call(document.get_attribute_value("URI")).await?
+                match call(document.get_attribute_value("URI")).await? {
+                    Ok(url) if !url.trim().is_empty() => Ok(url),
+                    _ => call(document.get_attribute_value("DocURL")).await?,
+                }
             }
             _ => return None,
         };
@@ -4131,6 +4133,12 @@ mod node_read_tests {
         let asked = match member.as_str() {
             "Get" => format!("Get:{}", body.deserialize::<(String, String)>().unwrap().1),
             "GetName" => format!("GetName:{}", body.deserialize::<i32>().unwrap()),
+            "GetAttributeValue" => {
+                format!(
+                    "GetAttributeValue:{}",
+                    body.deserialize::<String>().unwrap()
+                )
+            }
             _ => member,
         };
         log.lock().unwrap().push(asked.clone());
@@ -4165,13 +4173,16 @@ mod node_read_tests {
                 };
                 conn.reply(&header, &role).await
             }
-            "GetURI" | "GetAttributeValue" if is("refuses") => {
+            "GetURI" if is("refuses") => {
                 conn.reply_error(&header, "org.freedesktop.DBus.Error.Failed", &"no")
                     .await
             }
             "GetURI" if is("empty") => conn.reply(&header, &"").await,
             "GetURI" => conn.reply(&header, &"https://example.com/docs").await,
-            "GetAttributeValue" => conn.reply(&header, &"https://example.com/").await,
+            "GetAttributeValue:URI" if is("firefox") => conn.reply(&header, &"").await,
+            "GetAttributeValue:URI" | "GetAttributeValue:DocURL" => {
+                conn.reply(&header, &"https://example.com/").await
+            }
             "GetRole" => {
                 let role = if is("static") {
                     atspi::Role::Static
@@ -4404,6 +4415,7 @@ mod node_read_tests {
         for (path, url) in [
             ("/link/hyperlink", Some("https://example.com/docs")),
             ("/page/document", Some("https://example.com/")),
+            ("/page/document/firefox", Some("https://example.com/")),
             ("/link/hyperlink/refuses", None),
             ("/link/hyperlink/empty", None),
         ] {
@@ -4417,7 +4429,7 @@ mod node_read_tests {
             assert!(
                 !asked
                     .iter()
-                    .any(|call| call == "GetURI" || call == "GetAttributeValue"),
+                    .any(|call| call == "GetURI" || call.starts_with("GetAttributeValue")),
                 "{path}: {asked:?}"
             );
         }

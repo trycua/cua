@@ -144,6 +144,15 @@ impl AxWindowId {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn sheet_for_test(own: u32, root: u32) -> Self {
+        Self {
+            own,
+            root,
+            enclosing_sheets: [0; MAX_SHEET_NESTING],
+        }
+    }
+
     /// A sheet attached to the window `root`.
     pub(crate) fn sheet(own: u32, root: u32) -> Self {
         Self {
@@ -512,10 +521,26 @@ fn inspect_ancestry<E: PartialEq + Clone>(
 ///
 /// # Safety
 ///
+/// Probe `pid`'s `AXFocusedUIElement` once and resolve both:
+/// - the retained element when it provably belongs to `window_id`, and
+/// - the owning window id reported by [`element_window_id`] (even when it is a
+///   sibling window, so key-focus settlement can preserve the app-wide element
+///   window without issuing a second `AXFocusedUIElement` read).
+pub(crate) fn probe_focused_element_in_window(
+    pid: i32,
+    window_id: u32,
+) -> (Option<Ax>, Option<u32>) {
+    let Some(element) = focused_element_of_pid(pid) else {
+        return (None, None);
+    };
+    let window = unsafe { element_window_id(*element) };
+    let element_window = window.map(|w| w.own);
+    let in_window = window.is_some_and(|w| w.is(window_id)).then_some(element);
+    (in_window, element_window)
+}
+
 pub fn focused_element_in_window(pid: i32, window_id: u32) -> Option<Ax> {
-    focused_element_of_pid(pid).filter(|element| {
-        unsafe { element_window_id(**element) }.is_some_and(|window| window.is(window_id))
-    })
+    probe_focused_element_in_window(pid, window_id).0
 }
 
 /// The addressed element, or without one the focused element: the window's own
@@ -544,6 +569,9 @@ struct AxWindowRecord {
 struct AxWindowRecordsRead<F> {
     records: Vec<AxWindowRecord>,
     complete: bool,
+    /// `true` when the app's live `AXWindows` listing (or complete union)
+    /// succeeded and contained strictly one window matching `window_id`.
+    sole_listed_window: bool,
     /// `AXFocusedWindow` returned by `full_union`, when the union ran and read
     /// it, so the caller can reuse it instead of issuing a second IPC.
     focused_window: Option<F>,
@@ -573,7 +601,8 @@ fn resolve_ax_window_records_with<W, F>(
     let forwarded = if !count_competing_keyboard {
         match listed {
             Ok(windows) => {
-                let mut mapped = Vec::with_capacity(windows.len());
+                let listed_len = windows.len();
+                let mut mapped = Vec::with_capacity(listed_len);
                 for window in windows {
                     let id = read_window_id(&window);
                     if id == Some(window_id) {
@@ -584,6 +613,7 @@ fn resolve_ax_window_records_with<W, F>(
                                 minimized,
                             }],
                             complete: false,
+                            sole_listed_window: listed_len == 1,
                             focused_window: None,
                         };
                     }
@@ -598,8 +628,9 @@ fn resolve_ax_window_records_with<W, F>(
     };
 
     let (union_windows, complete, focused_window) = full_union(forwarded);
+    let union_windows_len = union_windows.len();
     let target_in_union = union_windows.iter().any(|(_, id)| *id == Some(window_id));
-    let records = union_windows
+    let records: Vec<AxWindowRecord> = union_windows
         .into_iter()
         .filter_map(|(window, id)| {
             let id = id?;
@@ -617,9 +648,14 @@ fn resolve_ax_window_records_with<W, F>(
             })
         })
         .collect();
+    let sole_listed_window = complete
+        && union_windows_len == 1
+        && records.len() == 1
+        && records[0].window_id == window_id;
     AxWindowRecordsRead {
         records,
         complete,
+        sole_listed_window,
         focused_window,
     }
 }
@@ -807,6 +843,9 @@ pub(crate) struct AxBackgroundFacts {
     pub(crate) screen_locked: bool,
     pub(crate) locked_on_screen_siblings: Option<usize>,
     pub(crate) app_unresponsive: bool,
+    /// `true` when `AXWindows` (or the complete union) confirmed `window_id`
+    /// itself was the app's sole listed window (not sheet-remapped).
+    pub(crate) sole_listed_window: bool,
 }
 
 /// Combine a WindowServer description (for `pid` ownership) with AX facts from
@@ -853,6 +892,7 @@ pub(crate) fn gather_ax_background_facts(
     let mut app_unresponsive = false;
     let mut records = Vec::new();
     let mut all_windows_read = false;
+    let mut sole_listed_window = false;
     let mut ax_target = window_id;
     let mut app_hidden = None;
     let mut element = element_ptr.map(|_| ElementAncestry::Unproven);
@@ -897,6 +937,7 @@ pub(crate) fn gather_ax_background_facts(
                     );
                     records = read.records;
                     all_windows_read = read.complete;
+                    sole_listed_window = read.sole_listed_window;
                     let reused_focused = read.focused_window;
                     // A sheet's own id stands for the window it is attached to:
                     // AX lists only that window, and the sheet's elements
@@ -974,9 +1015,157 @@ pub(crate) fn gather_ax_background_facts(
             screen_locked,
             locked_on_screen_siblings,
             app_unresponsive,
+            sole_listed_window: !app_unresponsive
+                && ax_target == window_id
+                && target.is_some()
+                && sole_listed_window,
         },
         focused_window_id,
     )
+}
+
+/// Candidate observer-backed `WindowDescription` paired with its cache
+/// invalidation token. Accepted only after live AX facts confirm `window_id`
+/// belongs to `pid` while the observer stayed connected with unchanged epochs
+/// and invalidation token.
+struct SpeculativeWindowDescription {
+    description: crate::windows::WindowDescription,
+    token: (u64, u64),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_background_window_with<AxMeta>(
+    pid: i32,
+    window_id: u32,
+    initial_window: Option<crate::windows::WindowDescription>,
+    speculative: Option<SpeculativeWindowDescription>,
+    gather_ax: impl FnOnce() -> (AxBackgroundFacts, AxMeta),
+    still_valid: impl FnOnce((u64, u64)) -> bool,
+    invalidate_cached: impl FnOnce(),
+    fetch_live: impl FnOnce() -> Option<crate::windows::WindowDescription>,
+) -> (
+    Option<crate::windows::WindowDescription>,
+    AxBackgroundFacts,
+    AxMeta,
+    bool,
+) {
+    if let Some(window) = initial_window.filter(|w| w.window_id == window_id) {
+        let (ax, meta) = gather_ax();
+        return (Some(window), ax, meta, false);
+    }
+    if let Some(spec) = speculative.filter(|s| {
+        s.description.window_id == window_id && s.description.pid == pid && s.description.layer >= 0
+    }) {
+        let (ax, meta) = gather_ax();
+        if ax.ax_window_present
+            && !ax.app_unresponsive
+            && !ax.screen_locked
+            && still_valid(spec.token)
+        {
+            return (Some(spec.description), ax, meta, true);
+        }
+        invalidate_cached();
+        let described = fetch_live();
+        return (described, ax, meta, false);
+    }
+    let described = fetch_live();
+    let (ax, meta) = gather_ax();
+    (described, ax, meta, false)
+}
+
+/// Outcome of [`gather_background_facts_with_window_and_cache`].
+pub(crate) struct GatheredBackgroundFacts {
+    pub(crate) facts: BackgroundTargetFacts,
+    pub(crate) window: Option<crate::windows::WindowDescription>,
+    pub(crate) focused_window: Option<AxWindowId>,
+    pub(crate) sole_listed_window: bool,
+    pub(crate) window_from_cache: bool,
+}
+
+/// Like [`gather_background_facts_with_window`], optionally reusing a fresh
+/// observer-backed `WindowDescriptionCache` entry when `allow_cached_window` is
+/// `true`, lifecycle observers and the target `pid`'s geometry `AXObserver` are
+/// installed and connected, `cached.pid == pid`, and live `AXWindows` in the
+/// same call confirms `window_id` belongs to `pid` with unchanged epochs and
+/// cache invalidation token.
+pub(crate) fn gather_background_facts_with_window_and_cache(
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    count_competing_keyboard: bool,
+    count_locked_siblings: bool,
+    initial_window: Option<crate::windows::WindowDescription>,
+    allow_cached_window: bool,
+) -> GatheredBackgroundFacts {
+    let mut snap_before = None;
+    let mut expected_obs_gen = None;
+    let speculative = if allow_cached_window
+        && initial_window
+            .as_ref()
+            .is_none_or(|w| w.window_id != window_id)
+        && pid > 0
+        && !count_locked_siblings
+    {
+        let snap = cua_driver_core::desktop_state::desktop().snapshot();
+        let obs_gen = crate::events::active_geometry_observer_generation(pid as u32);
+        if snap.connected {
+            if let Some(observer_gen) = obs_gen {
+                crate::windows::observer_backed_cached_window_description(window_id)
+                    .filter(|(desc, _)| {
+                        desc.window_id == window_id && desc.pid == pid && desc.layer >= 0
+                    })
+                    .map(|(description, token)| {
+                        snap_before = Some(snap);
+                        expected_obs_gen = Some(observer_gen);
+                        SpeculativeWindowDescription { description, token }
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let (described, ax, focused_window, window_from_cache) = resolve_background_window_with(
+        pid,
+        window_id,
+        initial_window,
+        speculative,
+        || {
+            gather_ax_background_facts(
+                pid,
+                window_id,
+                element_ptr,
+                count_competing_keyboard,
+                count_locked_siblings,
+            )
+        },
+        |token| {
+            let (Some(before), Some(observer_gen)) = (snap_before, expected_obs_gen) else {
+                return false;
+            };
+            let after = cua_driver_core::desktop_state::desktop().snapshot();
+            after.connected
+                && after.epoch == before.epoch
+                && after.windows_epoch == before.windows_epoch
+                && crate::events::active_geometry_observer_generation(pid as u32)
+                    == Some(observer_gen)
+                && crate::windows::window_description_invalidation_token(window_id) == token
+        },
+        || crate::windows::invalidate_window_description(window_id),
+        || describe_window(window_id),
+    );
+    let sole_listed_window = ax.sole_listed_window;
+    GatheredBackgroundFacts {
+        facts: assemble_background_facts(pid, described.as_ref(), ax),
+        window: described,
+        focused_window,
+        sole_listed_window,
+        window_from_cache,
+    }
 }
 
 /// Like [`gather_background_facts_for`], reusing `initial_window` when its
@@ -995,22 +1184,16 @@ pub(crate) fn gather_background_facts_with_window(
     Option<crate::windows::WindowDescription>,
     Option<AxWindowId>,
 ) {
-    let described = match initial_window.filter(|w| w.window_id == window_id) {
-        Some(window) => Some(window),
-        None => describe_window(window_id),
-    };
-    let (ax, focused_window_id) = gather_ax_background_facts(
+    let gathered = gather_background_facts_with_window_and_cache(
         pid,
         window_id,
         element_ptr,
         count_competing_keyboard,
         count_locked_siblings,
+        initial_window,
+        false,
     );
-    (
-        assemble_background_facts(pid, described.as_ref(), ax),
-        described,
-        focused_window_id,
-    )
+    (gathered.facts, gathered.window, gathered.focused_window)
 }
 
 /// The pid's on-screen windows other than the target, on every layer and of
@@ -1823,5 +2006,172 @@ mod tests {
             count_competing_keyboard_destinations(42, 10, rows, &records, true),
             0
         );
+    }
+
+    #[test]
+    fn resolve_ax_window_records_tracks_sole_listed_window() {
+        // Fast path: single matching window in AXWindows -> true.
+        let single = resolve_ax_window_records_with::<u32, ()>(
+            Ok(vec![7]),
+            7,
+            false,
+            |&w| Some(w),
+            |_| Some(false),
+            |_| panic!("must not run full union"),
+        );
+        assert!(single.sole_listed_window);
+
+        // Fast path: multiple windows -> false.
+        let multi = resolve_ax_window_records_with::<u32, ()>(
+            Ok(vec![7, 8]),
+            7,
+            false,
+            |&w| Some(w),
+            |_| Some(false),
+            |_| panic!("must not run full union"),
+        );
+        assert!(!multi.sole_listed_window);
+
+        // Fallback union: complete with strictly [(7, Some(7))] -> true.
+        let union_single = resolve_ax_window_records_with::<u32, ()>(
+            Ok(vec![7]),
+            7,
+            true,
+            |_| unreachable!(),
+            |_| Some(false),
+            |_| (vec![(7, Some(7))], true, None),
+        );
+        assert!(union_single.sole_listed_window);
+
+        // Fallback union with unmapped extra window -> false.
+        let union_unmapped = resolve_ax_window_records_with::<u32, ()>(
+            Ok(vec![7, 8]),
+            7,
+            true,
+            |_| unreachable!(),
+            |_| Some(false),
+            |_| (vec![(7, Some(7)), (8, None)], true, None),
+        );
+        assert!(!union_unmapped.sole_listed_window);
+
+        // Fallback union incomplete -> false.
+        let union_incomplete = resolve_ax_window_records_with::<u32, ()>(
+            Ok(vec![7]),
+            7,
+            true,
+            |_| unreachable!(),
+            |_| Some(false),
+            |_| (vec![(7, Some(7))], false, None),
+        );
+        assert!(!union_incomplete.sole_listed_window);
+    }
+
+    #[test]
+    fn resolve_background_window_reuses_speculative_cache_only_when_ax_and_token_hold() {
+        use super::{
+            resolve_background_window_with, AxBackgroundFacts, SpeculativeWindowDescription,
+        };
+        use std::cell::Cell;
+
+        let make_desc = |window_id, pid, layer| crate::windows::WindowDescription {
+            window_id,
+            pid,
+            app_name: "Demo".into(),
+            title: "Win".into(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        let make_ax = |present, unresponsive, locked| AxBackgroundFacts {
+            ax_window_present: present,
+            target_minimized: Some(false),
+            app_hidden: Some(false),
+            competing_keyboard_destinations: 0,
+            element: ElementAncestry::NotAddressed,
+            screen_locked: locked,
+            locked_on_screen_siblings: None,
+            app_unresponsive: unresponsive,
+            sole_listed_window: present,
+        };
+
+        // 1. Accepted speculative window skips `fetch_live` and `invalidate_cached`.
+        let (desc, _, _, from_cache) = resolve_background_window_with(
+            42,
+            7,
+            None,
+            Some(SpeculativeWindowDescription {
+                description: make_desc(7, 42, 0),
+                token: (1, 2),
+            }),
+            || (make_ax(true, false, false), ()),
+            |tok| tok == (1, 2),
+            || panic!("must not invalidate accepted speculative window"),
+            || panic!("must not call describe_window when speculative window holds"),
+        );
+        assert!(from_cache);
+        assert_eq!(desc.expect("desc").window_id, 7);
+
+        // 2. Rejected when AX does not confirm window, unresponsive, locked, or token drifted.
+        for (present, unresponsive, locked, valid) in [
+            (false, false, false, true),
+            (true, true, false, true),
+            (true, false, true, true),
+            (true, false, false, false),
+        ] {
+            let invalidated = Cell::new(false);
+            let fetched = Cell::new(false);
+            let (desc, _, _, from_cache) = resolve_background_window_with(
+                42,
+                7,
+                None,
+                Some(SpeculativeWindowDescription {
+                    description: make_desc(7, 42, 0),
+                    token: (1, 2),
+                }),
+                || (make_ax(present, unresponsive, locked), ()),
+                |_| valid,
+                || invalidated.set(true),
+                || {
+                    fetched.set(true);
+                    Some(make_desc(7, 99, 0))
+                },
+            );
+            assert!(!from_cache);
+            assert!(invalidated.get());
+            assert!(fetched.get());
+            assert_eq!(desc.expect("live desc").pid, 99);
+        }
+
+        // 3. Mismatched pid or negative layer bypasses speculative path and calls live first.
+        for (pid, layer) in [(99, 0), (42, -1)] {
+            let order = std::cell::RefCell::new(Vec::new());
+            let (_, _, _, from_cache) = resolve_background_window_with(
+                42,
+                7,
+                None,
+                Some(SpeculativeWindowDescription {
+                    description: make_desc(7, pid, layer),
+                    token: (1, 2),
+                }),
+                || {
+                    order.borrow_mut().push("ax");
+                    (make_ax(true, false, false), ())
+                },
+                |_| panic!("must not validate ignored speculative window"),
+                || panic!("must not invalidate ignored speculative window"),
+                || {
+                    order.borrow_mut().push("live");
+                    Some(make_desc(7, 42, 0))
+                },
+            );
+            assert!(!from_cache);
+            assert_eq!(*order.borrow(), vec!["live", "ax"]);
+        }
     }
 }

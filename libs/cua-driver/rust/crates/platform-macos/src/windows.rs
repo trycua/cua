@@ -510,6 +510,20 @@ impl WindowDescriptionCache {
             .map(|(desc, _)| desc)
     }
 
+    /// Return a fresh `WindowDescription` together with its current
+    /// invalidation token only when lifecycle observers are installed.
+    fn observer_backed_get_with_token_at(
+        &mut self,
+        window_id: u32,
+        now: Instant,
+    ) -> Option<(WindowDescription, (u64, u64))> {
+        if !self.observers_installed {
+            return None;
+        }
+        let token = self.window_token(window_id);
+        self.get_at(window_id, now).map(|desc| (desc, token))
+    }
+
     fn descriptions_for_pid_at(&mut self, pid: i32, now: Instant) -> Vec<WindowDescription> {
         let ttl = self.effective_ttl();
         self.entries
@@ -647,6 +661,14 @@ impl InvalidateWindowCacheGuard {
         invalidate_window_description_cache();
         Self
     }
+
+    /// Defer invalidation until drop so a read-before-write entrypoint (such as
+    /// non-pixel unlocked background `press_key`) can inspect an observer-backed
+    /// cached description before verifying it against live AX ownership, while
+    /// still flushing the cache on exit, early return, cancellation, or unwind.
+    pub(crate) fn on_drop() -> Self {
+        Self
+    }
 }
 
 impl Drop for InvalidateWindowCacheGuard {
@@ -659,6 +681,15 @@ impl Drop for InvalidateWindowCacheGuard {
 /// any WindowServer IPC.
 pub(crate) fn cached_window_description(window_id: u32) -> Option<WindowDescription> {
     lock_window_description_cache().get_at(window_id, Instant::now())
+}
+
+/// Return a fresh observer-backed `WindowDescription` and its atomic
+/// invalidation token `(all_generation, window_seq)` without issuing any
+/// WindowServer IPC. Returns `None` until lifecycle observers are installed.
+pub(crate) fn observer_backed_cached_window_description(
+    window_id: u32,
+) -> Option<(WindowDescription, (u64, u64))> {
+    lock_window_description_cache().observer_backed_get_with_token_at(window_id, Instant::now())
 }
 
 /// Return all fresh cached `WindowDescription` entries owned by `pid` without
@@ -1198,6 +1229,12 @@ pub(crate) struct ActionWindowSnapshot {
     front_process: Option<Option<i32>>,
     on_screen: OnScreenWindows,
     focused_window: Option<(crate::ax::exact_target::AxWindowId, u64)>,
+    /// `(window_id, in_target_window, element_window, epoch)` captured from a
+    /// single `AXFocusedUIElement` probe while `DesktopState` was connected.
+    focused_element: Option<(u32, Option<crate::ax::bindings::Ax>, Option<u32>, u64)>,
+    /// `(window_id, epoch, windows_epoch)` when `AXWindows` confirmed
+    /// `window_id` was the target application's sole listed window.
+    sole_window: Option<(u32, u64, u64)>,
 }
 
 impl ActionWindowSnapshot {
@@ -1320,6 +1357,81 @@ impl ActionWindowSnapshot {
             .and_then(|(window, at)| (at == epoch).then_some(window))
     }
 
+    /// Seed a focused-element probe for `window_id` observed at `epoch`.
+    pub(crate) fn seed_focused_element(
+        &mut self,
+        window_id: u32,
+        in_target_window: Option<crate::ax::bindings::Ax>,
+        element_window: Option<u32>,
+        epoch: u64,
+    ) {
+        self.focused_element = Some((window_id, in_target_window, element_window, epoch));
+    }
+
+    /// Return the cached `(element_window, epoch)` probed for `window_id` when
+    /// the desktop observer is connected and `epoch` has not advanced.
+    pub(crate) fn cached_focused_element_window_with_epoch(
+        &self,
+        window_id: u32,
+    ) -> Option<(Option<u32>, u64)> {
+        let snap = cua_driver_core::desktop_state::desktop().snapshot();
+        self.cached_focused_element_window_at(window_id, snap.connected, snap.epoch)
+            .map(|element_window| (element_window, snap.epoch))
+    }
+
+    pub(crate) fn cached_focused_element_window_at(
+        &self,
+        window_id: u32,
+        connected: bool,
+        epoch: u64,
+    ) -> Option<Option<u32>> {
+        let (wid, _, element_window, at) = self.focused_element.as_ref()?;
+        (connected && *wid == window_id && *at == epoch).then_some(*element_window)
+    }
+
+    /// Return the cached `(in_target_window, epoch)` probed for `window_id`
+    /// when the desktop observer is connected and `epoch` has not advanced.
+    pub(crate) fn cached_focused_element_in_window_with_epoch(
+        &self,
+        window_id: u32,
+    ) -> Option<(Option<crate::ax::bindings::Ax>, u64)> {
+        let snap = cua_driver_core::desktop_state::desktop().snapshot();
+        let (wid, element, _, at) = self.focused_element.as_ref()?;
+        (snap.connected && *wid == window_id && *at == snap.epoch)
+            .then(|| (element.clone(), snap.epoch))
+    }
+
+    /// Record whether `AXWindows` confirmed `window_id` was the app's sole
+    /// listed window at `(epoch, windows_epoch)`.
+    pub(crate) fn seed_sole_window(
+        &mut self,
+        window_id: Option<u32>,
+        epoch: u64,
+        windows_epoch: u64,
+    ) {
+        self.sole_window = window_id.map(|wid| (wid, epoch, windows_epoch));
+    }
+
+    /// Return `(epoch, windows_epoch)` when `window_id` was confirmed as the
+    /// app's sole listed window and the desktop observer stayed connected with
+    /// matching epochs.
+    pub(crate) fn cached_sole_window_with_epochs(&self, window_id: u32) -> Option<(u64, u64)> {
+        let snap = cua_driver_core::desktop_state::desktop().snapshot();
+        self.cached_sole_window_at(window_id, snap.connected, snap.epoch, snap.windows_epoch)
+    }
+
+    pub(crate) fn cached_sole_window_at(
+        &self,
+        window_id: u32,
+        connected: bool,
+        epoch: u64,
+        windows_epoch: u64,
+    ) -> Option<(u64, u64)> {
+        let (wid, at_epoch, at_windows_epoch) = self.sole_window?;
+        (connected && wid == window_id && at_epoch == epoch && at_windows_epoch == windows_epoch)
+            .then_some((at_epoch, at_windows_epoch))
+    }
+
     /// Borrow the request-scoped lazy on-screen window list.
     pub(crate) fn on_screen(&self) -> &OnScreenWindows {
         &self.on_screen
@@ -1330,6 +1442,17 @@ impl ActionWindowSnapshot {
         &mut self.on_screen
     }
 
+    /// Discard cached focus, frontmost, sole-window, and on-screen list state
+    /// after a key-scope prime or activation, keeping already-fetched window
+    /// geometry (`descriptions`) for downstream cursor placement.
+    pub(crate) fn clear_focus_after_scope_mutation(&mut self) {
+        self.front_process = None;
+        self.on_screen.clear();
+        self.focused_window = None;
+        self.focused_element = None;
+        self.sole_window = None;
+    }
+
     /// Discard cached state after a sleeping or mutating step (AX mutation,
     /// focus-without-raise activation, key-scope record post, or retry pause).
     pub(crate) fn invalidate_after_mutation(&mut self) {
@@ -1337,6 +1460,8 @@ impl ActionWindowSnapshot {
         self.front_process = None;
         self.on_screen.clear();
         self.focused_window = None;
+        self.focused_element = None;
+        self.sole_window = None;
     }
 }
 
@@ -2756,9 +2881,36 @@ fn panel_sheet(
 
 impl PanelRoute {
     pub(crate) fn find(pid: i32, window: Option<u32>, sheet_only: bool) -> Option<Self> {
-        let focused = crate::ax::bindings::focused_window_id_of_pid(pid)?;
+        Self::find_with_focused(pid, window, sheet_only, None)
+    }
+
+    /// Like [`Self::find`], reusing `cached_focused` when the caller just read
+    /// `AXFocusedWindow` under the same connected `DesktopState` epoch.
+    pub(crate) fn find_with_focused(
+        pid: i32,
+        window: Option<u32>,
+        sheet_only: bool,
+        cached_focused: Option<crate::ax::exact_target::AxWindowId>,
+    ) -> Option<Self> {
+        Self::find_with_focused_and(
+            window,
+            sheet_only,
+            cached_focused,
+            || crate::ax::bindings::focused_window_id_of_pid(pid),
+            |sheet| panel_key_recipient(pid, sheet),
+        )
+    }
+
+    fn find_with_focused_and(
+        window: Option<u32>,
+        sheet_only: bool,
+        cached_focused: Option<crate::ax::exact_target::AxWindowId>,
+        read_focused: impl FnOnce() -> Option<crate::ax::exact_target::AxWindowId>,
+        resolve_recipient: impl FnOnce(u32) -> Option<i32>,
+    ) -> Option<Self> {
+        let focused = cached_focused.or_else(read_focused)?;
         let sheet = panel_sheet(focused, window, sheet_only)?;
-        panel_key_recipient(pid, sheet).map(|recipient| Self { recipient, sheet })
+        resolve_recipient(sheet).map(|recipient| Self { recipient, sheet })
     }
 
     /// The same sheet is still the app's focused window. Checked before each
@@ -5083,5 +5235,147 @@ mod tests {
         for id in 1..=10 {
             assert!(cache.get_at(id, t0 + Duration::from_millis(40)).is_some());
         }
+    }
+
+    #[test]
+    fn on_drop_window_cache_guard_preserves_entry_until_drop() {
+        let _serial = WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let synthetic = sample_cached_desc(0x7FFF_0901, 42, 0, true);
+        record_window_description_for_test(synthetic.clone());
+        {
+            let _guard = InvalidateWindowCacheGuard::on_drop();
+            assert!(
+                cached_window_description(synthetic.window_id).is_some(),
+                "on_drop must preserve existing entry during the scope"
+            );
+            let mid = sample_cached_desc(0x7FFF_0902, 42, 0, true);
+            record_window_description_for_test(mid);
+        }
+        assert!(cached_window_description(0x7FFF_0901).is_none());
+        assert!(cached_window_description(0x7FFF_0902).is_none());
+    }
+
+    #[test]
+    fn observer_backed_window_description_requires_observers_and_tracks_token() {
+        let t0 = Instant::now();
+        let mut cache = WindowDescriptionCache::new(WINDOW_DESCRIPTION_CACHE_TTL, 16);
+        let desc = sample_cached_desc(55, 42, 0, true);
+        let fence = cache.fence();
+        cache.insert_at(desc.clone(), fence, t0);
+        assert!(cache.observer_backed_get_with_token_at(55, t0).is_none());
+
+        cache.mark_observers_installed();
+        assert!(cache.observer_backed_get_with_token_at(55, t0).is_none());
+        let fence = cache.fence();
+        cache.insert_at(desc.clone(), fence, t0);
+        let (hit, tok1) = cache
+            .observer_backed_get_with_token_at(55, t0)
+            .expect("observer-backed hit");
+        assert_eq!(hit.pid, 42);
+
+        cache.invalidate_window(55);
+        assert!(cache.observer_backed_get_with_token_at(55, t0).is_none());
+        let fence = cache.fence();
+        cache.insert_at(desc, fence, t0);
+        let (_, tok2) = cache
+            .observer_backed_get_with_token_at(55, t0)
+            .expect("re-inserted hit");
+        assert_ne!(tok1, tok2);
+        assert!(cache
+            .observer_backed_get_with_token_at(
+                55,
+                t0 + WINDOW_DESCRIPTION_CACHE_OBSERVED_TTL + Duration::from_secs(1),
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn action_window_snapshot_tracks_focused_element_and_sole_window_and_clears_on_mutation() {
+        let mut snap = ActionWindowSnapshot::default();
+        snap.seed_window_description(sample_cached_desc(7, 42, 0, true));
+        snap.seed_focused_window(Some(crate::ax::exact_target::AxWindowId::window(7)), 10);
+        snap.seed_focused_element(7, None, Some(7), 10);
+        snap.seed_sole_window(Some(7), 10, 3);
+
+        assert_eq!(
+            snap.cached_focused_element_window_at(7, true, 10),
+            Some(Some(7))
+        );
+        assert_eq!(snap.cached_focused_element_window_at(8, true, 10), None);
+        assert_eq!(snap.cached_focused_element_window_at(7, false, 10), None);
+        assert_eq!(snap.cached_focused_element_window_at(7, true, 11), None);
+
+        assert_eq!(snap.cached_sole_window_at(7, true, 10, 3), Some((10, 3)));
+        assert_eq!(snap.cached_sole_window_at(8, true, 10, 3), None);
+        assert_eq!(snap.cached_sole_window_at(7, false, 10, 3), None);
+        assert_eq!(snap.cached_sole_window_at(7, true, 11, 3), None);
+        assert_eq!(snap.cached_sole_window_at(7, true, 10, 4), None);
+
+        // `clear_focus_after_scope_mutation` drops focus/sole_window/on_screen but keeps geometry.
+        snap.clear_focus_after_scope_mutation();
+        assert_eq!(snap.cached_focused_window_at(true, 10), None);
+        assert_eq!(snap.cached_focused_element_window_at(7, true, 10), None);
+        assert_eq!(snap.cached_sole_window_at(7, true, 10, 3), None);
+        assert!(snap.cached_window_description(7).is_some());
+
+        snap.invalidate_after_mutation();
+        assert!(snap.cached_window_description(7).is_none());
+    }
+
+    #[test]
+    fn panel_route_find_with_focused_reuses_cached_window_and_resolves_sheets() {
+        use crate::ax::exact_target::AxWindowId;
+
+        // Ordinary window (own == root) with sheet_only: skips both AX read and recipient scan.
+        assert_eq!(
+            PanelRoute::find_with_focused_and(
+                Some(7),
+                true,
+                Some(AxWindowId::window(7)),
+                || panic!("must reuse cached focused window"),
+                |_| panic!("must not look up panel recipient for non-sheet"),
+            ),
+            None
+        );
+
+        // Sheet attached to window 7: skips AX read, resolves recipient.
+        assert_eq!(
+            PanelRoute::find_with_focused_and(
+                Some(7),
+                true,
+                Some(AxWindowId::sheet_for_test(99, 7)),
+                || panic!("must reuse cached focused sheet"),
+                |sheet| {
+                    assert_eq!(sheet, 99);
+                    Some(500)
+                },
+            ),
+            Some(PanelRoute {
+                recipient: 500,
+                sheet: 99,
+            })
+        );
+
+        // Cache miss: falls back to live focused window reader.
+        let mut reads = 0;
+        assert_eq!(
+            PanelRoute::find_with_focused_and(
+                Some(7),
+                true,
+                None,
+                || {
+                    reads += 1;
+                    Some(AxWindowId::sheet_for_test(88, 7))
+                },
+                |_| Some(501),
+            ),
+            Some(PanelRoute {
+                recipient: 501,
+                sheet: 88,
+            })
+        );
+        assert_eq!(reads, 1);
     }
 }

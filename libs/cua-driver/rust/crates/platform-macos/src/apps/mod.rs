@@ -1155,6 +1155,7 @@ pub(crate) fn frontmost_pid_cache_generation() -> u64 {
 
 pub(crate) fn handle_workspace_invalidation_notification(name: &str) {
     invalidate_frontmost_pid_cache();
+    crate::input::skylight::invalidate_primed_key_windows();
     if WORKSPACE_WINDOW_INVALIDATION_NOTIFICATIONS.contains(&name) {
         crate::windows::invalidate_window_description_cache();
     }
@@ -1299,6 +1300,7 @@ pub fn reactivate_app(pid: i32) -> bool {
         }
     };
     invalidate_frontmost_pid_cache();
+    crate::input::skylight::invalidate_primed_key_windows();
     activated
 }
 

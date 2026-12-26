@@ -781,12 +781,14 @@ impl Gesture {
 /// How a click posted to a pid must be delivered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PidClick {
-    /// Native AppKit/WebKit background click: leading `mouseMoved` plus target
-    /// down/up pairs with standard mouse pacing (no off-screen primer).
+    /// Background click: leading `mouseMoved`, the off-screen `(-1, -1)`
+    /// activation primer, then the target down/up pairs. Every pid-routed
+    /// background click gets the primer, not only Chromium: an unfocused
+    /// WebKit, Tauri or AppKit window otherwise treats the first click as
+    /// focus-only and swallows it. The primer is harmless to apps that do not
+    /// need it, and no process classification can decide it reliably (a
+    /// launching app has not loaded its framework yet).
     Background,
-    /// Chromium/Electron/CEF/GPUI background click: leading `mouseMoved`,
-    /// off-screen `(-1, -1)` activation primer, and target down/up pairs.
-    BackgroundChromium,
     /// The target reads delivered `NSEvent` coordinates (Java AWT/Swing), and
     /// takes neither Chromium's activation primer nor its 1 ms tap.
     JavaAwt,
@@ -798,19 +800,6 @@ impl PidClick {
     pub fn routed(foreground: bool) -> Self {
         if foreground {
             Self::Foreground
-        } else {
-            Self::Background
-        }
-    }
-
-    /// Select the routed click posture for `pid`, enabling Chromium's
-    /// off-screen primer only for Chromium, Electron, CEF, WebView2, and GPUI
-    /// processes (using the cached per-process toolkit table).
-    pub fn routed_for_pid(pid: i32, foreground: bool) -> Self {
-        if foreground {
-            Self::Foreground
-        } else if super::pointer_toolkit::needs_chromium_primer(pid) {
-            Self::BackgroundChromium
         } else {
             Self::Background
         }
@@ -843,11 +832,8 @@ pub fn click_pid(
         (PointerButton::Left, _, PidClick::JavaAwt) => {
             (background_route(), ClickRecipe::mouse(true, 0), count)
         }
-        (PointerButton::Left, _, PidClick::BackgroundChromium) => {
-            (background_route(), ClickRecipe::CHROMIUM, count)
-        }
         (PointerButton::Left, _, PidClick::Background) => {
-            (background_route(), ClickRecipe::mouse(false, 3), count)
+            (background_route(), ClickRecipe::CHROMIUM, count)
         }
         (PointerButton::Right, _, PidClick::JavaAwt) => {
             (background_route(), ClickRecipe::mouse(false, 0), 1)
@@ -1672,7 +1658,7 @@ mod tests {
             in_window(),
             PointerButton::Left,
             2,
-            PidClick::BackgroundChromium,
+            PidClick::Background,
             &|| {
                 asked.set(asked.get() + 1);
                 false
@@ -1955,25 +1941,6 @@ mod tests {
             capture.posted(),
             [
                 Posted::new("MouseMoved", PostRoute::SkyLight, 0),
-                Posted::new("LeftMouseDown", PostRoute::SkyLight, 0),
-                Posted::new("LeftMouseUp", PostRoute::SkyLight, 0),
-            ]
-        );
-        assert_eq!(capture.locations(), [AT; 3]);
-    }
-
-    #[test]
-    fn chromium_background_left_click_includes_offscreen_primer_through_skylight() {
-        let capture = Capture::start(true);
-        click(
-            in_window(),
-            PointerButton::Left,
-            PidClick::BackgroundChromium,
-        );
-        assert_eq!(
-            capture.posted(),
-            [
-                Posted::new("MouseMoved", PostRoute::SkyLight, 0),
                 // Off-screen primer pair that satisfies Chromium's activation gate.
                 Posted::new("LeftMouseDown", PostRoute::SkyLight, 0),
                 Posted::new("LeftMouseUp", PostRoute::SkyLight, 0),
@@ -1989,17 +1956,6 @@ mod tests {
         let capture = Capture::start(false);
         click(in_window(), PointerButton::Left, PidClick::Background);
         let posted = capture.posted();
-        assert_eq!(posted.len(), 3);
-        assert!(posted.iter().all(|p| p.route == PostRoute::PublicPid));
-
-        drop(capture);
-        let chromium = Capture::start(false);
-        click(
-            in_window(),
-            PointerButton::Left,
-            PidClick::BackgroundChromium,
-        );
-        let posted = chromium.posted();
         assert_eq!(posted.len(), 5);
         assert!(posted.iter().all(|p| p.route == PostRoute::PublicPid));
     }

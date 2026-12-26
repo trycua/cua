@@ -784,14 +784,6 @@ pub(crate) fn key_scope(
     pid: i32,
     window_id: Option<u32>,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, String> {
-    key_scope_with_focused(pid, window_id, None)
-}
-
-fn key_scope_with_focused(
-    pid: i32,
-    window_id: Option<u32>,
-    known_focused: Option<crate::ax::exact_target::AxWindowId>,
-) -> Result<Option<crate::input::skylight::WindowKeyScope>, String> {
     match window_id {
         Some(wid) if crate::input::skylight::is_focus_without_raise_available() => {
             // GTK 3 on Quartz routes keys through the window of the event
@@ -802,15 +794,8 @@ fn key_scope_with_focused(
                 == Some(crate::input::pointer_toolkit::PointerReadingToolkit::GdkQuartz))
             .then(|| crate::input::appkit_activation::hold_active(pid, wid))
             .transpose()?;
-            // If `hold_active` activated the app, re-read AXFocusedWindow live.
-            let known_focused = known_focused.filter(|_| activation.is_none());
             let mut scope =
-                crate::input::skylight::enter_exact_window_key_for_toolkit_with_focused(
-                    pid as libc::pid_t,
-                    wid,
-                    toolkit,
-                    known_focused,
-                )?;
+                crate::input::skylight::enter_exact_window_key(pid as libc::pid_t, wid)?;
             if let Some(lease) = activation {
                 scope.hold_activation(lease);
             }
@@ -828,26 +813,10 @@ pub(crate) async fn acquire_key_scope(
     window_id: Option<u32>,
     foreground: bool,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
-    acquire_key_scope_with_focused(pid, window_id, foreground, None).await
-}
-
-/// Like [`acquire_key_scope`], reusing `known_focused` (when the desktop
-/// observer is connected and `epoch` has not changed since the gate read it)
-/// for non-VCL, non-GdkQuartz apps when `known_focused` already matches `wid`.
-pub(crate) async fn acquire_key_scope_with_focused(
-    pid: i32,
-    window_id: Option<u32>,
-    foreground: bool,
-    known_focused: Option<crate::ax::exact_target::AxWindowId>,
-) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
     let Some(wid) = window_id.filter(|_| !foreground) else {
         return Ok(None);
     };
-    match tokio::task::spawn_blocking(move || {
-        key_scope_or_refusal_with_focused(pid, wid, known_focused)
-    })
-    .await
-    {
+    match tokio::task::spawn_blocking(move || key_scope_or_refusal(pid, wid)).await {
         Ok(scope) => scope,
         Err(error) => Err(cua_driver_core::protocol::ToolResult::error(format!(
             "Could not prepare the key window for pid {pid}: {error}"
@@ -861,15 +830,7 @@ pub(crate) fn key_scope_or_refusal(
     pid: i32,
     wid: u32,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
-    key_scope_or_refusal_with_focused(pid, wid, None)
-}
-
-fn key_scope_or_refusal_with_focused(
-    pid: i32,
-    wid: u32,
-    known_focused: Option<crate::ax::exact_target::AxWindowId>,
-) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
-    match key_scope_with_focused(pid, Some(wid), known_focused) {
+    match key_scope(pid, Some(wid)) {
         Ok(scope) => Ok(scope),
         Err(_) if crate::input::skylight::windowserver_connection_invalid() => {
             Err(windowserver_connection_refusal(pid, Some(wid)))

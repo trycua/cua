@@ -145,25 +145,13 @@ impl KeyFocus {
         self.window.is_some_and(|window| window.is(target))
     }
 
-    /// `target` is key with nothing left to prime.
-    ///
-    /// When `require_element_window` is true (LibreOffice/VCL, CUA-1767), a
-    /// focused window without any focused element is a never-active VCL window
-    /// that drops every key until primed. Standard native and web-view apps
-    /// (such as Safari when no form control is focused) routinely report
-    /// `element_window == None` while the window itself is already key, so they
-    /// only require `routes_to(target)`.
-    pub(crate) fn settled_on_with(self, target: u32, require_element_window: bool) -> bool {
-        self.routes_to(target) && (!require_element_window || self.element_window.is_some())
+    /// `target` is key with nothing left to prime. A focused window without
+    /// any focused element is an app that has never been active: LibreOffice
+    /// (CUA-1767) and Electron/WebKit web views drop or mis-route every key
+    /// until the window is primed, so no toolkit is exempt.
+    fn settled_on(self, target: u32) -> bool {
+        self.routes_to(target) && self.element_window.is_some()
     }
-}
-
-/// Whether `toolkit` requires a focused `AXFocusedUIElement` before treating an
-/// `AXFocusedWindow` match as already settled (LibreOffice/VCL, CUA-1767).
-pub(crate) fn toolkit_requires_focused_element(
-    toolkit: Option<crate::input::pointer_toolkit::PointerReadingToolkit>,
-) -> bool {
-    toolkit == Some(crate::input::pointer_toolkit::PointerReadingToolkit::Vcl)
 }
 
 /// Make `target` the app's key window and PROVE it before any key is posted.
@@ -176,23 +164,11 @@ pub(crate) fn toolkit_requires_focused_element(
 /// field, another document) is not.
 pub fn prime_exact_window_key(
     target: u32,
-    focus: impl FnMut() -> KeyFocus,
-    key_records: impl FnMut() -> bool,
-    ax_focus: impl FnMut() -> bool,
-) -> Result<KeyPrime, String> {
-    prime_exact_window_key_with(target, false, focus, key_records, ax_focus)
-}
-
-/// Like [`prime_exact_window_key`], allowing LibreOffice/VCL callers to require
-/// a non-`None` `element_window` before treating `target` as already settled.
-pub fn prime_exact_window_key_with(
-    target: u32,
-    require_element_window: bool,
     mut focus: impl FnMut() -> KeyFocus,
     mut key_records: impl FnMut() -> bool,
     mut ax_focus: impl FnMut() -> bool,
 ) -> Result<KeyPrime, String> {
-    if focus().settled_on_with(target, require_element_window) {
+    if focus().settled_on(target) {
         return Ok(KeyPrime::AlreadyKey);
     }
     // The records go out at most twice: WindowServer delivers them
@@ -235,6 +211,11 @@ impl WindowKeyScope {
     /// Keep `lease` for as long as this scope holds the window key.
     pub fn hold_activation(&mut self, lease: ActivationLease) {
         self.activation = Some(lease);
+    }
+
+    /// Whether this scope holds the app AppKit-active.
+    pub fn has_activation(&self) -> bool {
+        self.activation.is_some()
     }
 }
 
@@ -319,15 +300,9 @@ fn set_app_focused_window(pid: pid_t, wid: u32) -> bool {
 
 /// The app's focus as Accessibility reports it.
 fn key_focus_of_pid(pid: pid_t) -> KeyFocus {
-    key_focus_of_pid_for(pid, true)
-}
-
-fn key_focus_of_pid_for(pid: pid_t, read_element_window: bool) -> KeyFocus {
     KeyFocus {
         window: crate::ax::bindings::focused_window_id_of_pid(pid),
-        element_window: read_element_window
-            .then(|| crate::ax::bindings::focused_element_window_id_of_pid(pid))
-            .flatten(),
+        element_window: crate::ax::bindings::focused_element_window_id_of_pid(pid),
     }
 }
 
@@ -377,10 +352,9 @@ fn defocused(current: Option<u32>, target: u32) -> Option<u32> {
 /// The make-key records are handled on the app's main thread, so the change
 /// trails the post; a never-active LibreOffice shows it last, when a focused
 /// element appears. The caller re-reads and decides.
-fn await_key_focus(pid: pid_t, target: u32, require_element_window: bool, budget: Duration) {
+fn await_key_focus(pid: pid_t, target: u32, budget: Duration) {
     desktop().confirm(Instant::now() + budget, || {
-        key_focus_of_pid_for(pid, require_element_window)
-            .settled_on_with(target, require_element_window)
+        key_focus_of_pid(pid).settled_on(target)
     });
 }
 
@@ -452,49 +426,12 @@ fn dismiss_first_run_blocker(pid: pid_t, blocker: u32) -> bool {
 /// is closed first and the confirmation retried once, rather than refusing:
 /// the app has nothing waiting on it and every later key would be refused.
 pub fn enter_exact_window_key(pid: pid_t, target_wid: u32) -> Result<WindowKeyScope, String> {
-    enter_exact_window_key_for_toolkit(pid, target_wid, crate::input::pointer_toolkit::detect(pid))
-}
-
-/// Like [`enter_exact_window_key`], reusing an already-detected toolkit so
-/// LibreOffice/VCL retains the focused-element priming requirement while other
-/// apps skip priming when `AXFocusedWindow` already matches `target_wid`.
-pub(crate) fn enter_exact_window_key_for_toolkit(
-    pid: pid_t,
-    target_wid: u32,
-    toolkit: Option<crate::input::pointer_toolkit::PointerReadingToolkit>,
-) -> Result<WindowKeyScope, String> {
-    enter_exact_window_key_for_toolkit_with_focused(pid, target_wid, toolkit, None)
-}
-
-/// Like [`enter_exact_window_key_for_toolkit`], reusing `known_focused` (when
-/// freshly captured in the same request under a connected observer with an
-/// unchanged `DesktopState::epoch`) for non-VCL apps when it already matches
-/// `target_wid`.
-pub(crate) fn enter_exact_window_key_for_toolkit_with_focused(
-    pid: pid_t,
-    target_wid: u32,
-    toolkit: Option<crate::input::pointer_toolkit::PointerReadingToolkit>,
-    known_focused: Option<crate::ax::exact_target::AxWindowId>,
-) -> Result<WindowKeyScope, String> {
-    let require_element_window = toolkit_requires_focused_element(toolkit);
-    if !require_element_window {
-        if let Some(focused) = known_focused.filter(|w| w.is(target_wid)) {
-            return Ok(WindowKeyScope {
-                pid,
-                target: target_wid,
-                previous: Some(focused.own),
-                order_before: Vec::new(),
-                primed: KeyPrime::AlreadyKey,
-                activation: None,
-            });
-        }
-    }
-    match enter_exact_window_key_once(pid, target_wid, require_element_window) {
+    match enter_exact_window_key_once(pid, target_wid) {
         Err(_)
             if first_run_blocker(pid, target_wid)
                 .is_some_and(|b| dismiss_first_run_blocker(pid, b)) =>
         {
-            enter_exact_window_key_once(pid, target_wid, require_element_window)
+            enter_exact_window_key_once(pid, target_wid)
         }
         other => other,
     }
@@ -504,7 +441,6 @@ pub(crate) fn enter_exact_window_key_for_toolkit_with_focused(
 fn enter_exact_window_key_with(
     pid: pid_t,
     target_wid: u32,
-    require_element_window: bool,
     mut read_focus: impl FnMut() -> KeyFocus,
     read_order: impl FnOnce() -> Vec<u32>,
     mut post_records_for: impl FnMut(Option<u32>) -> bool,
@@ -516,7 +452,7 @@ fn enter_exact_window_key_with(
     // Check whether the target window is already settled BEFORE querying
     // `app_window_order` (`CGWindowListCopyWindowInfo`), so already-key windows
     // perform zero WindowServer IPCs on entry and drop.
-    if before.settled_on_with(target_wid, require_element_window) {
+    if before.settled_on(target_wid) {
         return Ok(WindowKeyScope {
             pid,
             target: target_wid,
@@ -528,9 +464,8 @@ fn enter_exact_window_key_with(
     }
     let order_before = read_order();
     let mut initial = Some(before);
-    let primed = prime_exact_window_key_with(
+    let primed = prime_exact_window_key(
         target_wid,
-        require_element_window,
         || initial.take().unwrap_or_else(&mut read_focus),
         || post_records_for(previous),
         ax_focus,
@@ -553,38 +488,23 @@ fn enter_exact_window_key_with(
     })
 }
 
-fn enter_exact_window_key_once(
-    pid: pid_t,
-    target_wid: u32,
-    require_element_window: bool,
-) -> Result<WindowKeyScope, String> {
+fn enter_exact_window_key_once(pid: pid_t, target_wid: u32) -> Result<WindowKeyScope, String> {
     enter_exact_window_key_with(
         pid,
         target_wid,
-        require_element_window,
-        || key_focus_of_pid_for(pid, require_element_window),
+        || key_focus_of_pid(pid),
         || app_window_order(pid),
         |previous| {
             let ok = post_window_key_records(pid, previous, target_wid);
             if ok {
-                await_key_focus(
-                    pid,
-                    target_wid,
-                    require_element_window,
-                    Duration::from_millis(400),
-                );
+                await_key_focus(pid, target_wid, Duration::from_millis(400));
             }
             ok
         },
         || {
             let ok = set_app_focused_window(pid, target_wid);
             if ok {
-                await_key_focus(
-                    pid,
-                    target_wid,
-                    require_element_window,
-                    Duration::from_millis(200),
-                );
+                await_key_focus(pid, target_wid, Duration::from_millis(200));
             }
             ok
         },
@@ -2393,6 +2313,20 @@ mod tests {
     }
 
     #[test]
+    fn a_scope_without_a_lease_reports_no_activation() {
+        let scope = WindowKeyScope {
+            pid: 1,
+            target: 42,
+            previous: None,
+            order_before: Vec::new(),
+            primed: KeyPrime::AlreadyKey,
+            activation: None,
+        };
+        assert!(!scope.has_activation());
+        assert!(!scope.posted_records());
+    }
+
+    #[test]
     fn a_1002_post_status_is_remembered_and_other_failures_are_not() {
         reset_windowserver_connection_invalid_for_test();
         assert!(note_post_status(0));
@@ -2639,15 +2573,6 @@ mod tests {
             Ok(Some(target_psn))
         );
         assert_eq!(unavail_owner_calls, 1);
-    }
-
-    #[test]
-    fn enter_exact_window_key_with_focused_reuses_matching_non_vcl_window() {
-        let focused = crate::ax::exact_target::AxWindowId::window(77);
-        let scope = enter_exact_window_key_for_toolkit_with_focused(42, 77, None, Some(focused))
-            .expect("matching non-VCL focused window returns AlreadyKey without AX IPC");
-        assert_eq!(scope.primed, KeyPrime::AlreadyKey);
-        assert!(!scope.posted_records());
     }
 
     #[test]
@@ -3040,15 +2965,15 @@ mod key_prime_tests {
         assert_eq!(r, Ok(KeyPrime::AlreadyKey));
     }
 
-    /// LibreOffice (VCL) that was never active: AX names the window but no
-    /// element has focus, and keys are dropped. It must be primed, not trusted.
+    /// An app that was never active (LibreOffice/VCL, Electron or WebKit web
+    /// views) names the window in AX but has no focused element, and drops or
+    /// mis-routes keys. It must be primed for every toolkit, not trusted.
     #[test]
     fn focused_window_without_focused_element_is_primed() {
         let focus = Cell::new(at(Some(7), None));
         let records = Cell::new(0);
-        let r = super::prime_exact_window_key_with(
+        let r = prime_exact_window_key(
             7,
-            true,
             || focus.get(),
             || {
                 records.set(records.get() + 1);
@@ -3061,42 +2986,28 @@ mod key_prime_tests {
         assert_eq!(records.get(), 1);
     }
 
-    /// Standard apps (e.g. Safari with no focused form control) report
-    /// `AXFocusedWindow == target` and `element_window == None`. They must be
-    /// accepted as `AlreadyKey` without posting key-window records or spinning.
+    /// `settled_on` needs both the routed window and a focused element, so a
+    /// window-only match is never treated as already key.
     #[test]
-    fn standard_app_without_focused_element_is_already_key() {
-        assert!(!super::toolkit_requires_focused_element(None));
-        assert!(!super::toolkit_requires_focused_element(Some(
-            crate::input::pointer_toolkit::PointerReadingToolkit::Tk
-        )));
-        assert!(!super::toolkit_requires_focused_element(Some(
-            crate::input::pointer_toolkit::PointerReadingToolkit::GdkQuartz
-        )));
-        assert!(super::toolkit_requires_focused_element(Some(
-            crate::input::pointer_toolkit::PointerReadingToolkit::Vcl
-        )));
-
-        let r = prime_exact_window_key(
-            7,
-            || at(Some(7), None),
-            || panic!("must not post key records for non-VCL app"),
-            || panic!("must not write AXFocusedWindow for non-VCL app"),
-        );
-        assert_eq!(r, Ok(KeyPrime::AlreadyKey));
+    fn settled_on_requires_a_focused_element_window() {
+        assert!(!at(Some(7), None).settled_on(7));
+        assert!(at(Some(7), Some(7)).settled_on(7));
+        assert!(at(Some(7), Some(9)).settled_on(7));
+        assert!(!at(Some(8), Some(7)).settled_on(7));
+        assert!(!at(None, Some(7)).settled_on(7));
     }
 
-    /// `enter_exact_window_key_with` must check `settled_on_with` before reading
-    /// `app_window_order` (`CGWindowListCopyWindowInfo`), and only require
-    /// `element_window` for VCL.
+    /// `enter_exact_window_key_with` checks `settled_on` before reading
+    /// `app_window_order` (`CGWindowListCopyWindowInfo`), so an already-key
+    /// window costs no WindowServer IPC, but a window without a focused element
+    /// still posts the key records and reads the order.
     #[test]
     fn enter_exact_window_key_checks_settled_before_window_order() {
         let order_reads = Cell::new(0);
         let scope = super::enter_exact_window_key_with(
             42,
             7,
-            false,
-            || at(Some(7), None),
+            || at(Some(7), Some(7)),
             || {
                 order_reads.set(order_reads.get() + 1);
                 vec![7]
@@ -3114,31 +3025,31 @@ mod key_prime_tests {
         );
         drop(scope);
 
-        // LibreOffice/VCL (require_element_window = true) must still prime and read order.
+        // Window matches but no element is focused (never-active Electron/WebKit
+        // or LibreOffice window): must prime and read order.
         let focus = Cell::new(at(Some(7), None));
-        let vcl_orders = Cell::new(0);
-        let vcl_posts = Cell::new(0);
+        let orders = Cell::new(0);
+        let posts = Cell::new(0);
         let scope = super::enter_exact_window_key_with(
             42,
             7,
-            true,
             || focus.get(),
             || {
-                vcl_orders.set(vcl_orders.get() + 1);
+                orders.set(orders.get() + 1);
                 vec![7]
             },
             |_| {
-                vcl_posts.set(vcl_posts.get() + 1);
+                posts.set(posts.get() + 1);
                 focus.set(at(Some(7), Some(7)));
                 true
             },
             || panic!("ax"),
             |_| String::new(),
         )
-        .expect("vcl primed");
+        .expect("primed");
         assert!(scope.posted_records());
-        assert_eq!(vcl_orders.get(), 1);
-        assert_eq!(vcl_posts.get(), 1);
+        assert_eq!(orders.get(), 1);
+        assert_eq!(posts.get(), 1);
         scope.keep();
     }
 

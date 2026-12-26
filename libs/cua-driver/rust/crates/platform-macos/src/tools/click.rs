@@ -633,13 +633,7 @@ fn pixel_activation_policy(
 ) -> PixelActivationPolicy {
     if effective_foreground {
         PixelActivationPolicy::ForegroundAssist
-    } else if button == "left"
-        && has_window
-        && matches!(
-            route,
-            PixelClickRoute::BackgroundPid | PixelClickRoute::BackgroundChromium
-        )
-    {
+    } else if button == "left" && has_window && route == PixelClickRoute::BackgroundPid {
         PixelActivationPolicy::AllowTargetWithoutRaise
     } else {
         PixelActivationPolicy::SuppressTarget
@@ -1343,7 +1337,6 @@ impl PixelPost {
                 return Ok(aim.screen);
             }
             (PixelClickRoute::BackgroundJavaAwt, _) => PidClick::JavaAwt,
-            (PixelClickRoute::BackgroundChromium, _) => PidClick::BackgroundChromium,
             _ => PidClick::Background,
         };
         click_pid(pid, aim, pointer, count, delivery, &|| true)?;
@@ -1868,7 +1861,7 @@ impl ElementClick {
                 .or_else(|| crate::windows::window_bounds_by_id(wid))
                 .ok_or_else(|| anyhow::anyhow!("cannot resolve bounds for window_id {wid}"))?;
             let aim = Aim::over(wid, center, &bounds);
-            let delivery = PidClick::routed_for_pid(pid, foreground);
+            let delivery = PidClick::routed(foreground);
             click_pid(pid, aim, button, self.count, delivery, &|| true).map(drop)
         };
         // Re-read after any activation: the early read skips a
@@ -2185,7 +2178,7 @@ fn focus_text_entry(
              Take a fresh snapshot and click it by pixel"
         );
     };
-    let delivery = PidClick::routed_for_pid(pid, click.foreground);
+    let delivery = PidClick::routed(click.foreground);
     click_pid(pid, aim, PointerButton::Left, 1, delivery, &|| true)?;
     let focused_by_pointer = crate::input::ax_actions::with_confirmed_key_focus(
         Some(element_ptr),
@@ -2302,7 +2295,7 @@ fn click_without_press(
         return Ok(None);
     };
     let still_aimed = || under_point().as_ref() == Some(&aimed);
-    let delivery = PidClick::routed_for_pid(pid, click.foreground);
+    let delivery = PidClick::routed(click.foreground);
     let clicked = click_pid(pid, aim, PointerButton::Left, 1, delivery, &still_aimed)?;
     Ok(clicked.then(|| AxClickOutcome {
         summary: format!(
@@ -2341,7 +2334,7 @@ fn select_by_click(
             &unchecked,
         )?;
     } else {
-        let delivery = PidClick::routed_for_pid(click.pid, click.foreground);
+        let delivery = PidClick::routed(click.foreground);
         click_pid(click.pid, aim, left, 1, delivery, &|| true)?;
     }
     // AppKit may publish a transient AXSelected transition while the
@@ -3371,10 +3364,6 @@ mod tests {
         assert_eq!(
             pixel_activation_policy("left", true, true, PixelClickRoute::ForegroundHid),
             PixelActivationPolicy::ForegroundAssist
-        );
-        assert_eq!(
-            pixel_activation_policy("left", false, true, PixelClickRoute::BackgroundChromium),
-            PixelActivationPolicy::AllowTargetWithoutRaise
         );
         assert_eq!(
             pixel_activation_policy("left", false, true, PixelClickRoute::BackgroundJavaAwt),

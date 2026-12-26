@@ -532,27 +532,15 @@ impl super::backend::Native {
         // Under a lock it cannot be confirmed, and the caller accepted that.
         let _key_scope = match key_scope {
             Some(scope) => Some(scope),
-            None => {
-                let known_focused = action_snapshot.cached_focused_window();
-                match super::acquire_key_scope_with_focused(
-                    pid,
-                    window_id,
-                    fg || under_lock,
-                    known_focused,
-                )
-                .await
-                {
-                    Ok(scope) => scope,
-                    Err(refusal) => return refusal,
-                }
-            }
+            None => match super::acquire_key_scope(pid, window_id, fg || under_lock).await {
+                Ok(scope) => scope,
+                Err(refusal) => return refusal,
+            },
         };
         if action_snapshot.on_screen().as_deref().is_some()
-            && _key_scope.as_ref().is_some_and(|scope| {
-                scope.posted_records()
-                    || crate::input::pointer_toolkit::detect(pid)
-                        == Some(crate::input::pointer_toolkit::PointerReadingToolkit::GdkQuartz)
-            })
+            && _key_scope
+                .as_ref()
+                .is_some_and(|scope| scope.posted_records() || scope.has_activation())
         {
             action_snapshot.on_screen_mut().clear();
         }

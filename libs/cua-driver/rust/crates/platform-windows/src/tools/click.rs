@@ -780,8 +780,26 @@ impl super::backend::Native {
         }
 
         let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(window_id);
-        if let Some(refusal) = super::impl_::refuse_if_disabled(pid, &admitted, "click").await {
-            return refusal;
+        let plain_click = modifiers.is_empty() && count == 1 && button == "left";
+        // Optional `action` arg picks among the actions exposed in the
+        // accessibility tree. `explicit_action_pattern` maps it for UIA
+        // elements. On an MSAA BUTTONDROPDOWN, `"expand"` clicks the
+        // right-edge (dropdown arrow half) instead of the center (press half).
+        let explicit = explicit_action_pattern(&action, plain_click);
+        // An opening dialog can finish animating after the snapshot. This
+        // button's enabled state and center are read together after the glide.
+        let button_target = admitted.as_ref().filter(|target| {
+            delivery.is_background()
+                && plain_click
+                && explicit.is_none()
+                && !target.read_while_minimized
+                && target.cached_control_type() == Some(UIA_ButtonControlTypeId)
+                && hwnd_opt.is_some_and(crate::input::is_chromium_target_window)
+        });
+        if button_target.is_none() {
+            if let Some(refusal) = super::impl_::refuse_if_disabled(pid, &admitted, "click").await {
+                return refusal;
+            }
         }
         let (x, y) = point.unzip();
         if !modifiers.is_empty() && delivery != DeliveryMode::Foreground {
@@ -798,13 +816,6 @@ impl super::backend::Native {
                 }
             }));
         }
-        // Optional `action` arg picks among the actions exposed in the
-        // accessibility tree. `explicit_action_pattern` maps it for UIA
-        // elements. On an MSAA BUTTONDROPDOWN, `"expand"` clicks the
-        // right-edge (dropdown arrow half) instead of the center (press half).
-
-        let plain_click = modifiers.is_empty() && count == 1 && button == "left";
-
         // Resolve HWND: explicit, or auto from pid.
         let hwnd = match hwnd_opt {
             Some(h) => h,
@@ -1025,30 +1036,25 @@ impl super::backend::Native {
             {
                 return refusal;
             }
-            // An opening dialog can finish animating after the snapshot. Use
-            // the retained button's live center for both the pulse and the post.
-            let explicit = explicit_action_pattern(&action, plain_click);
-            let button_target = admitted.as_ref().filter(|target| {
-                delivery.is_background()
-                    && plain_click
-                    && explicit.is_none()
-                    && !target.read_while_minimized
-                    && target.cached_control_type() == Some(UIA_ButtonControlTypeId)
-                    && crate::input::is_chromium_target_window(hwnd)
-            });
+            // Use the live center for both the pulse and the post.
             let (cx, cy) = if let Some(target) = button_target.cloned() {
                 let read = spawn_blocking(move || {
-                    crate::uia::windows_enum::live_center_bounded(pid, hwnd, &target)
+                    crate::uia::windows_enum::enabled_center_bounded(pid, hwnd, &target)
                 })
-                .await;
-                let live = match read {
-                    Ok(Ok(Some(point))) => point,
-                    Ok(Ok(None)) => return super::impl_::element_not_visible(format!(
+                .await
+                .unwrap_or(Err(()));
+                if let Some(refusal) = super::impl_::is_enabled_refusal(
+                    read.map(|(enabled, _)| enabled),
+                    true,
+                    pid,
+                    "click",
+                ) {
+                    return refusal;
+                }
+                let Some(live) = read.ok().and_then(|(_, center)| center) else {
+                    return super::impl_::element_not_visible(format!(
                         "Button [{idx}] moved out of view or is unavailable. No click was sent. Refresh the window state."
-                    )),
-                    _ => return app_unresponsive_refusal(format!(
-                        "Button [{idx}] did not answer the bounds check. No click was sent."
-                    )),
+                    ));
                 };
                 if live != (cx, cy) {
                     record_moved_aim(hwnd, live.0, live.1);

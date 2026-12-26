@@ -1054,28 +1054,32 @@ where
     .map_err(|_| ())
 }
 
-/// The retained element's live center when it lies inside `hwnd`. Whether the
-/// element is off screen is not read: a covered window still takes posted
-/// clicks. A failed read never yields the cached center, which may now hold
-/// another control.
-pub(crate) fn live_center_bounded(
+/// Whether the retained element is enabled, and its live center when that lies
+/// inside `hwnd`, in one bounded call. Whether the element is off screen is not
+/// read: a covered window still takes posted clicks. A failed read never yields
+/// the cached center, which may now hold another control.
+pub(crate) fn enabled_center_bounded(
     pid: u32,
     hwnd: u64,
     target: &RetainedElement,
-) -> Result<Option<(i32, i32)>, ()> {
+) -> Result<(Option<bool>, Option<(i32, i32)>), ()> {
     read_element_bounded(
         pid,
         target,
-        "live bounds read",
+        "enabled and bounds read",
         ELEMENT_READ_TIMEOUT,
         move |retained| {
             // SAFETY: read_element_bounded owns a reference on this COM thread.
             let element = std::mem::ManuallyDrop::new(unsafe {
                 IUIAutomationElement::from_raw(retained.as_ptr() as *mut _)
             });
-            center_in_window(hwnd, &element)
+            Some((
+                retained.element_is_enabled(),
+                center_in_window(hwnd, &element),
+            ))
         },
     )
+    .map(Option::unwrap_or_default)
 }
 
 fn center_in_window(hwnd: u64, element: &IUIAutomationElement) -> Option<(i32, i32)> {
@@ -1093,8 +1097,7 @@ pub(crate) fn focused_select_bounded(
 ) -> Result<Option<(i32, i32)>, ()> {
     use windows::Win32::UI::Accessibility::{
         ExpandCollapseState_Collapsed, IUIAutomationExpandCollapsePattern,
-        UIA_ComboBoxControlTypeId, UIA_ExpandCollapsePatternId,
-        UIA_IsTextPatternAvailablePropertyId,
+        UIA_ComboBoxControlTypeId, UIA_ExpandCollapsePatternId, UIA_TextPatternId,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, IsWindowVisible, GA_ROOT};
     read_element_bounded(
@@ -1121,17 +1124,17 @@ pub(crate) fn focused_select_bounded(
                     .ok()?
                     .cast()
                     .ok()?;
-                // A failed pattern lookup is not evidence of a non-editable
-                // select. Require an explicit false from the provider.
-                let text = element
-                    .GetCurrentPropertyValueEx(UIA_IsTextPatternAvailablePropertyId, true)
-                    .ok()?;
+                // An editable combo box has a text pattern. A null pattern with
+                // S_OK proves there is none; any other failure proves nothing.
+                match element.GetCurrentPattern(UIA_TextPatternId) {
+                    Err(error) if error.code() == windows::Win32::Foundation::S_OK => {}
+                    _ => return None,
+                }
                 if element.CurrentProcessId().ok()? != pid as i32
                     || element.CurrentControlType().ok()? != UIA_ComboBoxControlTypeId
                     || !element.CurrentIsEnabled().ok()?.as_bool()
                     || element.CurrentIsPassword().ok()?.as_bool()
                     || element.CurrentFrameworkId().ok()? != "Chrome"
-                    || super::variant_bool(&text)?
                     || expand.CurrentExpandCollapseState().ok()? != ExpandCollapseState_Collapsed
                     || !element.CurrentHasKeyboardFocus().ok()?.as_bool()
                 {

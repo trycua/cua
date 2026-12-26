@@ -329,7 +329,7 @@ async fn read_is_enabled(
     .ok()
 }
 
-fn is_enabled_refusal(
+pub(super) fn is_enabled_refusal(
     read: Result<Option<bool>, ()>,
     refuse_disabled: bool,
     pid: u32,

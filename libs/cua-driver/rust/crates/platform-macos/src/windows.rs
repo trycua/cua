@@ -8,7 +8,6 @@
 
 use cua_driver_contract::WindowKind;
 use cua_driver_core::desktop_state::Window;
-use cua_driver_core::fast_path::guard::Cover;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -17,6 +16,20 @@ pub struct WindowBounds {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+}
+
+/// Whether a window can receive a screen-point click at a point of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cover {
+    /// On screen, holds the point, and no other interactive window covers it.
+    Uncovered,
+    /// This other window, not the driver's, is in front and would receive the
+    /// click (or pass-through could not be confirmed).
+    Covered(Window),
+    /// The target is not on screen.
+    TargetMissing,
+    /// The target is on screen, but does not hold the point.
+    PointOutsideTarget,
 }
 
 /// The area two window bounds share; zero when they only touch or are apart.

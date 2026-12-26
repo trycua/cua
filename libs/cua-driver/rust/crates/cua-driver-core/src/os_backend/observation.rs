@@ -8,8 +8,8 @@ use super::OsBackend;
 use crate::{
     call::Call,
     image_utils::ScreenshotEncoding,
+    observations::{FrameUpdate, Observations, Rows, SnapshotPayload, SnapshotUpdate},
     protocol::{Content, ToolResult},
-    snapshot_store::{FrameUpdate, Rows, SnapshotPayload, SnapshotStore, SnapshotUpdate},
     tool_args::{desktop_state_input, ArgsExt},
     tool_schema,
     walk_defaults::{self, WalkDefaults, WalkLimits},
@@ -37,8 +37,6 @@ pub struct WindowRead {
     pub capture_timeout_ms: u64,
     pub screenshot_out_file: Option<String>,
     pub should_capture: bool,
-    /// A `since` read that did not say whether it wants a screenshot.
-    pub optional_capture: bool,
     pub max_image_dimension: Option<u32>,
     pub encoding: ScreenshotEncoding,
     pub defaults: WalkDefaults,
@@ -78,9 +76,6 @@ impl WindowRead {
             .opt_str("screenshot_out_file")
             .map(|p| output_path(platform, p));
         let should_capture = args["include_screenshot"] != false || screenshot_out_file.is_some();
-        let optional_capture = args.get("include_screenshot").is_none()
-            && args.get("screenshot_out_file").is_none()
-            && args.get("since").is_some_and(|since| !since.is_null());
         if !options.tree_read && !should_capture {
             return Err(ToolResult::error(
                 "Nothing to return: both include_accessibility_tree:false and \
@@ -125,7 +120,6 @@ impl WindowRead {
             capture_timeout_ms,
             screenshot_out_file,
             should_capture,
-            optional_capture,
             max_image_dimension,
             encoding,
             defaults,
@@ -142,7 +136,7 @@ impl WindowRead {
 impl WindowView {
     pub fn snapshot<S: SnapshotPayload>(
         &self,
-        store: &SnapshotStore<S>,
+        store: &Observations<S>,
         (pid, window_id): (i32, u64),
         session: Option<&str>,
         rows: impl Into<Rows<S>>,
@@ -154,10 +148,10 @@ impl WindowView {
         store.record_read(pid, window_id, session, rows.into(), frame)
     }
 
-    pub fn finish(
+    pub fn finish<S: SnapshotPayload>(
         self,
-        pid: i64,
-        window_id: u64,
+        store: &Observations<S>,
+        (pid, window_id): (i32, u64),
         mut content: Vec<Content>,
         mut structured: Value,
         focus_probe: Option<&dyn Fn() -> Option<String>>,
@@ -172,6 +166,7 @@ impl WindowView {
         }
         if !self.observation_only {
             window_state_view::apply(
+                store,
                 &self.options,
                 &ViewContext {
                     pid,
@@ -421,7 +416,7 @@ impl SnapshotUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot_store::WindowGeometry;
+    use crate::observations::WindowGeometry;
     use crate::snapshot_test_support::Payload;
 
     /// Read a window with a screenshot, read it again without one, then resolve
@@ -436,7 +431,7 @@ mod tests {
         };
         let click = Call::parse(&json!({"pid":1,"window_id":2,"x":40,"y":30,"_session_id":"a"}));
         for platform in [Platform::Linux, Platform::Windows, Platform::Macos] {
-            let store = SnapshotStore::new();
+            let store = Observations::new();
             let read = |screenshot: bool, (size, display_scale)| {
                 let args = json!({
                     "pid": 1, "window_id": 2, "include_screenshot": screenshot, "_session_id": "a",

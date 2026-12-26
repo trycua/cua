@@ -1096,10 +1096,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
     crate::pin_mta_or_warn();
     let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
     let state = ToolState::new_with_overlay(Some(r.capture_service()), cursor_overlay_enabled);
-    {
-        let state = state.clone();
-        r.set_token_window_resolver(Arc::new(move |args| state.snapshots.window_for_token(args)));
-    }
+    r.set_observations(state.snapshots.clone());
     r.set_window_identity_resolver(Arc::new(|pid, window_id| {
         crate::win32::hosted_app_pid(u32::try_from(pid).ok()?, window_id).map(i64::from)
     }));
@@ -1123,7 +1120,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
     );
     // Share the element cache with the recording-hook layer so it can
     // resolve element_index → window-local screenshot coords for click.png.
-    cua_driver_core::snapshot_store::register_runtime_store(&state.snapshots);
+    cua_driver_core::observations::register_runtime_store(&state.snapshots);
     crate::recording_hooks::install();
 
     let pid_window_candidates: PidWindowGuardParts = (
@@ -1231,7 +1228,7 @@ pub(crate) fn live_uia_root_snapshot() -> crate::uia::snapshot::UiaSnapshot {
 #[cfg(test)]
 mod is_enabled_refusal_tests {
     use super::is_enabled_refusal;
-    use cua_driver_core::snapshot_store::SnapshotPayload;
+    use cua_driver_core::observations::SnapshotPayload;
 
     fn code(refusal: Option<cua_driver_core::protocol::ToolResult>) -> Option<String> {
         refusal.map(|result| {

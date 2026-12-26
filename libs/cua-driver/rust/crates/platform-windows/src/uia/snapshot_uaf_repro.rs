@@ -309,8 +309,8 @@ fn eviction_remove_and_clear_release_payload_but_not_acquired_guard() {
         PID as i32,
         HWND,
         None,
-        cua_driver_core::snapshot_store::Rows::Retire,
-        cua_driver_core::snapshot_store::FrameUpdate::Omitted { geometry: None },
+        cua_driver_core::observations::Rows::Retire,
+        cua_driver_core::observations::FrameUpdate::Omitted { geometry: None },
     );
     assert!(acquire(&cache, removed, 0).is_none());
     assert_eq!(
@@ -397,7 +397,7 @@ fn recording_metadata_uses_snapshot_without_native_geometry() {
     cua_driver_core::tool::with_runtime_scope("windows-recording-metadata-test".into(), || {
         let hits = Box::leak(Box::new(AtomicUsize::new(0)));
         let cache = Arc::new(Snapshots::new());
-        cua_driver_core::snapshot_store::register_runtime_store(&cache);
+        cua_driver_core::observations::register_runtime_store(&cache);
         let ptr = make_fake(hits);
         let id = cache.publish(PID as i32, HWND, snapshot_with(vec![ptr]));
         let args = serde_json::json!({"element_token": token_for(id, 0)});

@@ -4,11 +4,11 @@
 //! The buttonless branch of `click`. An overlay move never presses a button.
 
 use super::backend::Native;
+use crate::windows::Cover;
 use cua_driver_core::{
     action_record::{ActionExecutionRecord, ActionTransport},
     background_input::refusal_codes::WINDOW_NOT_FOUND,
     desktop_state::{spawn_blocking, Window},
-    fast_path::guard::Cover,
     protocol::ToolResult,
 };
 
@@ -519,10 +519,8 @@ mod tests {
         deliver_real_pointer_hover, hover_cover_refusal, should_update_overlay,
         RealPointerHoverOutcome, UNDRAWN_OVERLAY_NOTE,
     };
-    use cua_driver_core::{
-        desktop_state::{DesktopMode, Window},
-        fast_path::guard::Cover,
-    };
+    use crate::windows::Cover;
+    use cua_driver_core::desktop_state::{DesktopMode, Window};
     use std::cell::Cell;
 
     fn result_text(result: &cua_driver_core::protocol::ToolResult) -> String {

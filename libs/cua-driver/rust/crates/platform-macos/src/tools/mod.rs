@@ -1216,11 +1216,11 @@ mod pixel_focus_refusal_tests {
     use super::*;
     use crate::ax::snapshot::AxSnapshot;
     use cua_driver_core::authorization::PermissionMode;
+    use cua_driver_core::observations::NATIVE_WINDOW_PIXELS_ARG;
     use cua_driver_core::protocol::{Content, ToolResult};
     use cua_driver_core::session_authorization::{
         EffectiveAuthorizationContext, SessionAuthorizationRegistry, SessionModeCeiling,
     };
-    use cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG;
     use cua_driver_core::tool::{Tool, ToolDef};
     use std::time::Duration;
 
@@ -1601,7 +1601,7 @@ pub(crate) unsafe fn element_ptr_holds_keyboard_focus_sync(
         .is_some_and(|focused| !in_window(**focused));
     let focused_is_target_or_descendant = !focused_in_other_window
         && focused
-            .is_some_and(|focused| crate::fast_path_guard::is_self_or_ancestor(*focused, target));
+            .is_some_and(|focused| crate::ax::bindings::is_self_or_ancestor(*focused, target));
     let target_reports_focus = !focused_in_other_window
         && !focused_is_target_or_descendant
         && !require_app_focus
@@ -1700,7 +1700,7 @@ async fn focused_element_holds_point(
             let hit = element_at_screen_position(pid, screen_x, screen_y).filter(in_window);
             let hit = hit.as_ref();
             let focused_within_hit =
-                hit.is_some_and(|hit| crate::fast_path_guard::is_self_or_ancestor(*focused, **hit));
+                hit.is_some_and(|hit| crate::ax::bindings::is_self_or_ancestor(*focused, **hit));
             let hit_reports_focus =
                 hit.is_some_and(|hit| copy_bool_attr(**hit, "AXFocused") == Some(true));
             let hit_is_web_document = (focused_within_hit || hit_reports_focus)
@@ -1796,8 +1796,6 @@ pub struct ToolState {
     pub snapshots: Arc<Snapshots>,
     pub cursor_registry: Arc<CursorRegistry>,
     pub(crate) capture_bindings: Arc<capture_binding::MacCaptureBindings>,
-    /// The runtime registry's fast-path guard store.
-    pub(crate) guard_store: Arc<cua_driver_core::fast_path::store::GuardStore>,
     /// Global, disk-persisted config — the base layer and the only one the
     /// anonymous session / CLI writes.
     pub config: Arc<std::sync::RwLock<DriverConfig>>,
@@ -1832,7 +1830,6 @@ impl ToolState {
     ) -> Self {
         Self::new_with_runtime_services(
             Arc::new(cua_driver_core::capture_runtime::CaptureService::default()),
-            Arc::new(cua_driver_core::fast_path::store::GuardStore::new()),
             cursor_overlay_available,
             None,
             host_owns_permission_ux,
@@ -1842,7 +1839,6 @@ impl ToolState {
 
     fn new_with_runtime_services(
         capture_service: Arc<cua_driver_core::capture_runtime::CaptureService>,
-        guard_store: Arc<cua_driver_core::fast_path::store::GuardStore>,
         cursor_overlay_available: bool,
         cursor_overlay_unavailable_reason: Option<
             cua_driver_core::agent_cursor::OverlayUnavailableReason,
@@ -1861,7 +1857,6 @@ impl ToolState {
             snapshots: Arc::new(Snapshots::new()),
             cursor_registry: Arc::new(CursorRegistry::new()),
             capture_bindings: Arc::new(capture_binding::MacCaptureBindings::new(capture_service)),
-            guard_store,
             // Load persisted config from ~/.cua-driver/config.json so that
             // `cua-driver config set` changes carry over into MCP sessions.
             config: Arc::new(std::sync::RwLock::new(DriverConfig::load(
@@ -1927,18 +1922,12 @@ pub(crate) fn register_all_with_overlay_reason(
     cua_driver_core::desktop_state::desktop().install(crate::events::watch);
     let state = Arc::new(ToolState::new_with_runtime_services(
         registry.capture_service(),
-        registry.guard_store(),
         cursor_overlay_available,
         cursor_overlay_unavailable_reason,
         host_owns_permission_ux,
         host_bundle_id,
     ));
-    {
-        let state = state.clone();
-        registry.set_token_window_resolver(Arc::new(move |args| {
-            state.snapshots.window_for_token(args)
-        }));
-    }
+    registry.set_observations(state.snapshots.clone());
     cursor_overlay::tools::bind_sessions(
         registry,
         state.cursor_registry.clone(),
@@ -1952,7 +1941,7 @@ pub(crate) fn register_all_with_overlay_reason(
     }
     // Share the element cache with the recording-hook layer so it can
     // resolve element_index → window-local screenshot coords for click.png.
-    cua_driver_core::snapshot_store::register_runtime_store(&state.snapshots);
+    cua_driver_core::observations::register_runtime_store(&state.snapshots);
     crate::recording_hooks::install();
 
     let sessions = state.session_config.clone();
@@ -2246,7 +2235,6 @@ mod cursor_overlay_facility_tests {
         use cua_driver_core::agent_cursor::OverlayUnavailableReason;
         let state = Arc::new(ToolState::new_with_runtime_services(
             Arc::new(cua_driver_core::capture_runtime::CaptureService::default()),
-            Arc::new(cua_driver_core::fast_path::store::GuardStore::new()),
             false,
             Some(OverlayUnavailableReason::NoGraphicAccess),
             false,
@@ -2287,14 +2275,14 @@ mod cursor_overlay_facility_tests {
 #[cfg(test)]
 mod focus_click_tests {
     use crate::ax::snapshot::AxSnapshot;
-    use cua_driver_core::{os_backend::FocusClick, snapshot_store::SnapshotStore};
+    use cua_driver_core::{observations::Observations, os_backend::FocusClick};
 
     #[test]
     fn a_web_element_point_is_not_rescaled_by_the_screenshot_ratio() {
         // #9155: web_ax_focus_point returns native window pixels. Without the
         // marker, the driver multiplied them by the last screenshot's downscale
         // ratio (a miss), or refused when the latest read had no screenshot.
-        let store = SnapshotStore::new();
+        let store = Observations::new();
         let scale = |native| {
             let click = FocusClick {
                 pid: 1,

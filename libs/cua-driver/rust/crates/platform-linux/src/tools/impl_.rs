@@ -353,7 +353,7 @@ impl ToolState {
         cursor_overlay_enabled: bool,
     ) -> Arc<Self> {
         let snapshots = Arc::new(Snapshots::new());
-        cua_driver_core::snapshot_store::register_runtime_store(&snapshots);
+        cua_driver_core::observations::register_runtime_store(&snapshots);
         Arc::new(Self {
             snapshots,
             cursor_registry: Arc::new(CursorRegistry::new()),
@@ -4154,10 +4154,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
 ) -> ToolRegistry {
     let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
     let state = ToolState::new_with_capture_service(r.capture_service(), cursor_overlay_enabled);
-    {
-        let state = state.clone();
-        r.set_token_window_resolver(Arc::new(move |args| state.snapshots.window_for_token(args)));
-    }
+    r.set_observations(state.snapshots.clone());
     crate::recording_hooks::install();
     if crate::wayland::compositor::records_desktop() {
         let recording_state = Arc::downgrade(&state);

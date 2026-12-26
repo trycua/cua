@@ -66,8 +66,8 @@ pub enum Operation {
 #[async_trait]
 pub trait OsBackend: Clone + Send + Sync + 'static {
     const PLATFORM: Platform;
-    type Snapshot: crate::snapshot_store::SnapshotPayload<Element: Send + Sync>;
-    fn snapshots(&self) -> &crate::snapshot_store::SnapshotStore<Self::Snapshot>;
+    type Snapshot: crate::observations::SnapshotPayload<Element: Send + Sync>;
+    fn snapshots(&self) -> &crate::observations::Observations<Self::Snapshot>;
 
     /// Refuse a process that input may not reach, before anything about the
     /// target is resolved.

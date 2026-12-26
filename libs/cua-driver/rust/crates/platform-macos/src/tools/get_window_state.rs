@@ -3,8 +3,8 @@
 
 use cua_driver_contract::Platform;
 use cua_driver_core::accessibility::Projection;
+use cua_driver_core::observations::{FrameUpdate, Rows, WindowGeometry};
 use cua_driver_core::os_backend::WindowImage;
-use cua_driver_core::snapshot_store::{FrameUpdate, Rows, WindowGeometry};
 
 #[cfg(test)]
 use cua_driver_core::tool::Tool;
@@ -86,7 +86,6 @@ struct WindowCapture {
     bytes: Vec<u8>,
     bounds: crate::windows::WindowBounds,
     scale: f64,
-    guard_read: Option<cua_driver_core::fast_path::store::ReadImage>,
 }
 
 type CaptureTaskOutput = (
@@ -169,7 +168,7 @@ fn record_screenshot_only_failure(
     session_id: Option<&str>,
     error: &super::px_frame::PxFrameError,
     capture_timed_out: bool,
-) -> cua_driver_core::snapshot_store::SnapshotUpdate {
+) -> cua_driver_core::observations::SnapshotUpdate {
     view.snapshot(
         snapshots,
         (target.0, u64::from(target.1)),
@@ -179,7 +178,7 @@ fn record_screenshot_only_failure(
     )
 }
 
-/// Choose which row update to pass to `SnapshotStore` for `window_scope`.
+/// Choose which row update to pass to `Observations` for `window_scope`.
 /// `NotFound` and `OwnerPidMismatch` must already have been refused before
 /// reaching snapshot storage. `AxUnresolved` retires stale AX element tokens
 /// while the caller still passes `frame_input` through unmodified so a
@@ -1430,7 +1429,6 @@ impl super::backend::Native {
             capture_timeout_ms,
             screenshot_out_file,
             should_capture,
-            optional_capture,
             max_image_dimension,
             encoding,
             defaults: walk_defaults,
@@ -1489,20 +1487,6 @@ impl super::backend::Native {
                 .effective_max_image_dimension(session_id.as_deref(), &cfg)
         };
         let max_dim = max_image_dimension.unwrap_or(effective_max_dim);
-        let capture_max_dim = if crate::fast_path_guard::needs_native_image() {
-            0
-        } else {
-            max_dim
-        };
-        // Fast path `on`: re-reads skip the screenshot unless asked for one.
-        let should_capture = should_capture
-            && !(optional_capture
-                && cua_driver_core::fast_path::wire::skip_reread_screenshot(
-                    &self.state.guard_store,
-                    session_id.as_deref(),
-                    pid,
-                    u64::from(window_id),
-                ));
         // Start the screenshot grab before the tree walk so the two overlap:
         // ScreenCaptureKit and the accessibility walk use independent system
         // services, and the read otherwise pays for them one after the other.
@@ -1519,7 +1503,7 @@ impl super::backend::Native {
                     deadline,
                     off_space,
                     preflight_for_capture,
-                    capture_max_dim,
+                    max_dim,
                 )
             })
         });
@@ -1703,7 +1687,7 @@ impl super::backend::Native {
                                         deadline,
                                         off_space,
                                         capture_preflight,
-                                        capture_max_dim,
+                                        max_dim,
                                     )
                                 },
                             );
@@ -1711,10 +1695,6 @@ impl super::backend::Native {
                                 Ok(frame) => frame,
                                 Err(err) => return (Err(err), trace, 0),
                             };
-                            // Published after the join, while this call still holds its
-                            // session, so a cancelled read cannot outlive session_end.
-                            let guard_read =
-                                crate::fast_path_guard::read_image(pid, window_id, &raw, &bounds);
                             // Encode once from the raw pixels, resizing first unless
                             // ScreenCaptureKit already scaled them to this cap.
                             let encode_started = std::time::Instant::now();
@@ -1757,7 +1737,6 @@ impl super::backend::Native {
                                     bytes: png,
                                     bounds,
                                     scale,
-                                    guard_read,
                                 }),
                                 trace,
                                 encode_elapsed,
@@ -1766,14 +1745,9 @@ impl super::backend::Native {
                     )
                     .await;
                     match unwrap_capture_task(window_id, res) {
-                        (Ok(mut shot), trace, encoded_ms) => {
+                        (Ok(shot), trace, encoded_ms) => {
                             capture_trace = trace;
                             encode_ms = encoded_ms;
-                            if let Some(read) = shot.guard_read.take() {
-                                self.state
-                                    .guard_store
-                                    .put_image(session_id.as_deref(), pid, read);
-                            }
                             if !observation_only {
                                 screenshot_resize_scale = Some(shot.image.capture_scale());
                             }
@@ -1968,26 +1942,6 @@ impl super::backend::Native {
             frame_input,
         );
         let snapshot_id = update.id;
-        if let (Some(sid), Some(tree)) = (snapshot_id, tree_result.as_ref()) {
-            if !observation_only {
-                crate::fast_path_guard::record_snapshot(
-                    &self.state.guard_store,
-                    session_id.as_deref(),
-                    pid,
-                    u64::from(window_id),
-                    sid,
-                    &tree.nodes,
-                );
-                if let (None, Some(live)) = (&screenshot, live) {
-                    crate::fast_path_guard::record_window(
-                        &self.state.guard_store,
-                        session_id.as_deref(),
-                        pid,
-                        live,
-                    );
-                }
-            }
-        }
         // The capture registry holds PNG captures only; a JPEG read mints none.
         let capture_id = match (snapshot_id, screenshot.as_mut().filter(|_| !jpeg)) {
             (Some(_), Some(shot)) => {
@@ -2367,8 +2321,8 @@ impl super::backend::Native {
 
         let focus_probe = || focused_element_description(pid, tree_result.as_ref());
         view.finish(
-            i64::from(pid),
-            u64::from(window_id),
+            &self.state.snapshots,
+            (pid, u64::from(window_id)),
             content,
             structured,
             Some(&focus_probe),
@@ -3319,7 +3273,9 @@ mod tests {
             total: 5005,
         };
         publish_capture_timings(&mut structured, &timings, None, true, true);
-        window_state_view::apply(&opts, &ctx, &mut content, &mut structured);
+        let store =
+            cua_driver_core::observations::Observations::<crate::ax::snapshot::AxSnapshot>::new();
+        window_state_view::apply(&store, &opts, &ctx, &mut content, &mut structured);
 
         assert!(structured.get("_note").is_none());
         assert_eq!(structured["capture_timed_out"], true);
@@ -3467,7 +3423,7 @@ mod tests {
                 timed_out,
             );
 
-            let result = view.finish(42, 7, content, structured, None, None);
+            let result = view.finish(&state.snapshots, (42, 7), content, structured, None, None);
             assert_ne!(result.is_error, Some(true));
             let body = result.structured_content.expect("structured content");
             assert_eq!(body["screenshot_frame_valid"], false);

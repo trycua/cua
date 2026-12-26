@@ -15,6 +15,18 @@ use crate::{
     tool::{Tool, ToolDef, ToolRegistry},
 };
 
+/// What a `get_window_state` read of the window printed.
+fn remember(registry: &ToolRegistry, snapshot: &str, pid: i32, window_id: u64, markdown: &str) {
+    let snapshot = crate::element_token::parse_snapshot_handle(snapshot).unwrap();
+    let view = crate::window_state_view::ViewKey {
+        query: None,
+        max_elements: 250,
+        max_depth: None,
+    };
+    let reads = registry.observations();
+    reads.remember_text(snapshot, (pid, window_id), &view, markdown);
+}
+
 // ── schema leniency ──────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -491,7 +503,8 @@ async fn a_menu_bar_item_token_runs_as_invoke_menu() {
     let harness = Harness::new();
     // v037-full: a click on the LibreOffice menu item "To Next Sheet" by
     // token is refused as outside the window (menu-bar menus are the app's).
-    crate::window_state_view::remember_for_test(
+    remember(
+        &harness.registry,
         "s0000a0e1",
         80,
         90,
@@ -654,7 +667,8 @@ async fn a_stale_element_token_is_found_again_by_its_role_and_label() {
     ]);
     // The read the model took its token from (snapshot s0000002c, row 14),
     // remembered as get_window_state remembers every read.
-    crate::window_state_view::remember_for_test(
+    remember(
+        &registry,
         "s0000002c",
         42,
         7,
@@ -688,7 +702,8 @@ async fn a_found_again_target_refused_in_the_background_falls_back_on_its_fresh_
             state.refuse_background = true;
             state.foreground_fails = foreground_fails;
         }
-        crate::window_state_view::remember_for_test(
+        remember(
+            &registry,
             "s0000002e",
             42,
             7,
@@ -743,7 +758,8 @@ async fn a_found_again_target_refused_in_the_background_falls_back_on_its_fresh_
 #[tokio::test]
 async fn a_stale_token_is_not_retried_when_its_label_is_ambiguous_or_unknown() {
     let (registry, state) = rerender_registry(vec![("AXButton", "OK"), ("AXButton", "OK")]);
-    crate::window_state_view::remember_for_test(
+    remember(
+        &registry,
         "s0000002d",
         42,
         7,

@@ -30,8 +30,9 @@
 //! both paths, which is the cross-platform half of the contract.
 
 use cua_driver_core::session::{
-    active_session_count, begin_session_dispatch, end_session, evict_idle, is_session_ended,
-    register_session_end_hook, revive_session, SessionClientKind, SessionTransport,
+    active_session_count, begin_session_dispatch, end_session, evict_idle_with_prefix,
+    is_session_ended, register_session_end_hook, revive_session, SessionClientKind,
+    SessionTransport,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -48,6 +49,11 @@ fn eviction_lock() -> MutexGuard<'static, ()> {
     LOCK.get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The sweep of every session in the process.
+fn evict_idle(ttl: Duration) -> Vec<String> {
+    evict_idle_with_prefix(ttl, "")
 }
 
 /// One completed session-requiring call, the only production path that
@@ -265,4 +271,28 @@ fn fresh_session_survives_short_ttl_that_evicts_idle_sibling() {
     fresh_disposal.assert_not_disposed("fresh session not disposed by the sweep");
 
     end_session(&fresh); // cleanup
+}
+
+/// A host that shares the process's authorization (cua-spacesd) sweeps through
+/// its surface, which must reach sessions no runtime scope owns.
+#[test]
+fn a_process_surface_ends_any_session_left_idle_past_its_ttl() {
+    let _guard = eviction_lock();
+    let idle = unique_id("surface-idle");
+    let busy = unique_id("surface-busy");
+    let disposal = Disposal::wire(&idle);
+    let surface = cua_driver_core::driver_surface::DriverSurface::for_process(|| {
+        Ok::<_, std::convert::Infallible>(cua_driver_core::tool::ToolRegistry::new())
+    })
+    .unwrap();
+
+    use_session(&idle);
+    std::thread::sleep(Duration::from_millis(400));
+    use_session(&busy);
+    let ended = surface.end_idle_sessions(Duration::from_millis(300));
+
+    assert!(ended.contains(&idle), "an idle session ends at its TTL");
+    disposal.assert_fully_disposed_once("surface sweep");
+    assert!(!is_session_ended(&busy), "a session in use is kept");
+    end_session(&busy);
 }

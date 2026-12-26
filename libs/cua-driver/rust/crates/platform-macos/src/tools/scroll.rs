@@ -1275,13 +1275,13 @@ mod tests {
     async fn desktop_scroll_refuses_before_get_desktop_state_without_reading_display_scale() {
         use cua_driver_core::authorization::PermissionMode;
         use cua_driver_core::element_token::SESSION_SCOPED_SNAPSHOTS;
+        use cua_driver_core::observations::NATIVE_WINDOW_PIXELS_ARG;
         use cua_driver_core::session::{
             end_sessions_for_owner, forget_ended_sessions_with_prefix, SessionEndReason,
         };
         use cua_driver_core::session_authorization::{
             SessionAuthorizationRegistry, SessionModeCeiling,
         };
-        use cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG;
         use cua_driver_core::tool::{ToolRegistry, TrustedInvocationEvidence};
         use serde_json::json;
         use std::time::Duration;

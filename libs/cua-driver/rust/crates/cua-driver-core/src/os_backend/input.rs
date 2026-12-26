@@ -9,9 +9,9 @@ use crate::{
     call::{Call, Pixels},
     delivery::DeliveryMode,
     element_token::ResolvedElement,
+    observations::SnapshotPayload,
     protocol::ToolResult,
     security_prompt::PromptInput,
-    snapshot_store::SnapshotPayload,
     text_sanitize::strip_unless_literal,
     tool_args::{parse_typed_projection, ArgsExt},
 };

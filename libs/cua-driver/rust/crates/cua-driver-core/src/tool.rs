@@ -20,6 +20,7 @@ thread_local! {
 use crate::{
     authority::{CallLease, CallRefusal},
     dispatch_identity::DispatchIdentity,
+    observations::{Observations, ReadLog, SnapshotPayload},
     protocol::{Content, ToolResult},
     recording::{now_ms, RecordingSession},
     session::DispatchRefusal,
@@ -51,6 +52,17 @@ tokio::task_local! {
 pub(crate) fn current_dispatch_authorization_context(
 ) -> Option<Arc<crate::session_authorization::EffectiveAuthorizationContext>> {
     DISPATCH_AUTHORIZATION_CONTEXT.try_with(Arc::clone).ok()
+}
+
+/// The process's own authorization, for a call that brings none, or the
+/// refusal its broken configuration earns every such call.
+pub(crate) fn process_context(
+) -> Result<Arc<crate::session_authorization::EffectiveAuthorizationContext>, ToolResult> {
+    crate::session_authorization::configured_registry()
+        .and_then(|registry| registry.legacy_context())
+        .map_err(|error| {
+            permission_denied_result(format!("authorization configuration is invalid: {error}"))
+        })
 }
 
 #[doc(hidden)]
@@ -1301,7 +1313,7 @@ impl TrustedInvocationEvidence {
         };
         if self.native_window_pixels {
             arguments.insert(
-                crate::snapshot_store::NATIVE_WINDOW_PIXELS_ARG.to_owned(),
+                crate::observations::NATIVE_WINDOW_PIXELS_ARG.to_owned(),
                 Value::Bool(true),
             );
         }
@@ -1321,9 +1333,6 @@ pub struct ToolRegistry {
     hooks: Vec<crate::session::HookRegistration>,
     runtime_cleanups: Vec<RuntimeCleanup>,
     capture_service: Arc<crate::capture_runtime::CaptureService>,
-    /// Fast-path read-time state, owned by this runtime and cleared per
-    /// session when that session ends.
-    guard_store: Arc<crate::fast_path::store::GuardStore>,
     /// Runtime-owned protected-consent broker shared by every resource
     /// adapter. Keeping it at the canonical dispatch boundary prevents
     /// browser, desktop, and file adapters from growing independent provider
@@ -1331,9 +1340,9 @@ pub struct ToolRegistry {
     approval_broker: Arc<crate::consent::ApprovalBroker>,
     protected_resource_grants: Arc<crate::consent::ProtectedResourceGrants>,
     protected_resource_ownership: Arc<crate::consent::ProtectedResourceOwnershipStore>,
-    /// How a batch learns which window an `element_token` belongs to; set by
-    /// the platform that owns the snapshot store.
-    token_window_resolver: Option<TokenWindowResolver>,
+    /// What this runtime remembers of the windows it read; set by the platform
+    /// that publishes them.
+    observations: Arc<dyn ReadLog>,
     /// How a capability-manifest check learns which process a window really
     /// belongs to; set by a platform whose windows can be hosted by another
     /// process.
@@ -1383,10 +1392,6 @@ const APP_IDENTITY_TTL: Duration = Duration::from_secs(60);
 /// answer is reused. A Windows listing takes longer than this, so in practice
 /// an unnamed process is listed twice there, then remembered.
 const APP_UNNAMED_SETTLE: Duration = Duration::from_millis(250);
-
-/// Call arguments (carrying an `element_token`) -> the `(pid, window_id)` of
-/// the live snapshot that token names, or `None` when it is stale or unknown.
-pub type TokenWindowResolver = Arc<dyn Fn(&Value) -> Option<(i32, u64)> + Send + Sync + 'static>;
 
 /// The `(pid, window_id)` of a window -> the pid of the app it hosts, when the
 /// owning process is a shared host rather than the app (a Windows packaged
@@ -1447,8 +1452,6 @@ impl ToolRegistry {
         let weak_grants = Arc::downgrade(&protected_resource_grants);
         let weak_ownership = Arc::downgrade(&protected_resource_ownership);
         let weak_captures = Arc::downgrade(&capture_service);
-        let guard_store = Arc::new(crate::fast_path::store::GuardStore::new());
-        let weak_guard_store = Arc::downgrade(&guard_store);
         let session_end_hook =
             crate::session::register_scoped_session_end_hook(move |session_id| {
                 crate::agent_cursor::forget_input_origin(session_id);
@@ -1465,9 +1468,6 @@ impl ToolRegistry {
                 }
                 if let Some(captures) = weak_captures.upgrade() {
                     captures.retire_session_id(session_id);
-                }
-                if let Some(guard_store) = weak_guard_store.upgrade() {
-                    guard_store.retire_session(session_id);
                 }
                 let Some(grants) = weak_grants.upgrade() else {
                     return;
@@ -1508,11 +1508,10 @@ impl ToolRegistry {
             hooks: vec![session_end_hook, recording_state_reader],
             runtime_cleanups: Vec::new(),
             capture_service,
-            guard_store,
             approval_broker,
             protected_resource_grants,
             protected_resource_ownership,
-            token_window_resolver: None,
+            observations: Arc::new(Observations::<()>::new()),
             window_identity_resolver: None,
             running_pids_resolver: None,
             app_identities: Arc::new(Mutex::new(HashMap::new())),
@@ -1520,10 +1519,14 @@ impl ToolRegistry {
         }
     }
 
-    /// Install the resolver that maps an `element_token` to its snapshot's
-    /// window, so `run_steps` can take the window to observe from a token.
-    pub fn set_token_window_resolver(&mut self, resolver: TokenWindowResolver) {
-        self.token_window_resolver = Some(resolver);
+    /// Share the platform's reads, so dispatch can check a `ui_tree_revision`
+    /// and `run_steps` can tell a token's window and what its row was.
+    pub fn set_observations<S: SnapshotPayload>(&mut self, store: Arc<Observations<S>>) {
+        self.observations = store;
+    }
+
+    pub(crate) fn observations(&self) -> &dyn ReadLog {
+        self.observations.as_ref()
     }
 
     /// Install the resolver that maps a hosted window to the app it hosts, so
@@ -1538,11 +1541,6 @@ impl ToolRegistry {
         self.running_pids_resolver = Some(resolver);
     }
 
-    /// The `(pid, window_id)` a live `element_token` in `args` names.
-    pub fn window_for_token(&self, args: &Value) -> Option<(i32, u64)> {
-        (self.token_window_resolver.as_ref()?)(args)
-    }
-
     /// Return the runtime-owned broker for adapter construction.
     ///
     /// This is intentionally not exposed through MCP/CLI arguments. Platform
@@ -1555,11 +1553,6 @@ impl ToolRegistry {
     /// Return the immutable-capture service owned by this runtime registry.
     pub fn capture_service(&self) -> Arc<crate::capture_runtime::CaptureService> {
         self.capture_service.clone()
-    }
-
-    /// Return the fast-path guard store owned by this runtime registry.
-    pub fn guard_store(&self) -> Arc<crate::fast_path::store::GuardStore> {
-        self.guard_store.clone()
     }
 
     pub fn protected_resource_grants(&self) -> Arc<crate::consent::ProtectedResourceGrants> {
@@ -1961,15 +1954,9 @@ impl ToolRegistry {
                 .invoke_authorized(name, args, context.as_ref(), &evidence)
                 .await;
         }
-        let context = match crate::session_authorization::configured_registry()
-            .and_then(|registry| registry.legacy_context())
-        {
+        let context = match process_context() {
             Ok(context) => context,
-            Err(error) => {
-                return permission_denied_result(format!(
-                    "authorization configuration is invalid: {error}"
-                ))
-            }
+            Err(refusal) => return refusal,
         };
         let evidence = TrustedInvocationEvidence {
             native_window_pixels,
@@ -2008,15 +1995,9 @@ impl ToolRegistry {
     ) -> ToolResult {
         let mut evidence = TrustedInvocationEvidence::extract_from_adapter_args(&mut args);
         evidence.native_window_pixels = native_window_pixels;
-        let context = match crate::session_authorization::configured_registry()
-            .and_then(|registry| registry.legacy_context())
-        {
+        let context = match process_context() {
             Ok(context) => context,
-            Err(error) => {
-                return permission_denied_result(format!(
-                    "authorization configuration is invalid: {error}"
-                ))
-            }
+            Err(refusal) => return refusal,
         };
         self.invoke_with_context_and_evidence(name, args, context, evidence)
             .await
@@ -2092,9 +2073,6 @@ impl ToolRegistry {
             .map(str::to_owned);
         let in_batch = crate::pacing::in_batch();
         let wait = crate::desktop_state::Dispatch::current().action_wait(name, &args);
-        let delta_target = (!in_batch && crate::fast_path::wire::returns_delta(name))
-            .then(|| crate::fast_path::wire::delta_target(&args, &self.guard_store))
-            .flatten();
         // Nested SDK plans can reenter this path. Keep a single copy of
         // the registry future off the native executor's stack.
         let invoke = Box::pin(async {
@@ -2123,21 +2101,6 @@ impl ToolRegistry {
             } else {
                 invoke.await
             };
-        // Fast path `on` (CUA-3102): a direct action returns the window's
-        // delta in the same result, so the agent needs no separate re-read.
-        if let Some((pid, window_id)) = delta_target.filter(|_| result.is_error != Some(true)) {
-            let mut read = serde_json::json!({
-                "pid": pid,
-                "window_id": window_id,
-                "since": "latest",
-            });
-            if let Some(session) = session.as_deref() {
-                read["session"] = Value::String(session.to_owned());
-            }
-            let delta =
-                Box::pin(self.invoke_authorized("get_window_state", read, context, evidence)).await;
-            crate::fast_path::wire::attach_delta(&mut result, delta);
-        }
         crate::recovery_hint::annotate(name, &seed, &mut result);
         crate::batch_nudge::annotate(name, session.as_deref(), in_batch, &nudge_args, &mut result);
         result
@@ -2585,8 +2548,9 @@ impl ToolRegistry {
         // Checked once the action holds its input lanes, so a read that
         // finished while it waited for them is seen.
         let lane_refusal = lane_refusal.or_else(|| {
-            planned_revision
-                .and_then(|expected| crate::ui_tree_revision::check(name, expected, &args).err())
+            planned_revision.and_then(|expected| {
+                crate::ui_tree_revision::check(self.observations(), name, expected, &args).err()
+            })
         });
         // Strip again in case `file_transfer_and_output` restored `public_args`.
         if let Some(arguments) = args.as_object_mut() {
@@ -5286,7 +5250,7 @@ resources:
 
     #[tokio::test]
     async fn native_window_pixels_come_only_from_the_in_process_entry_points() {
-        use crate::snapshot_store::NATIVE_WINDOW_PIXELS_ARG;
+        use crate::observations::NATIVE_WINDOW_PIXELS_ARG;
         let hits = Arc::new(AtomicUsize::new(0));
         let last_args = Arc::new(Mutex::new(None));
         let handle = Arc::new(std::sync::OnceLock::new());
@@ -5512,7 +5476,7 @@ resources:
 
     #[tokio::test]
     async fn dispatch_refuses_a_stale_ui_tree_revision_before_delivery() {
-        use crate::ui_tree_revision::{record, UI_TREE_REVISION_ARG, UI_TREE_REVISION_TOOLS};
+        use crate::ui_tree_revision::{UI_TREE_REVISION_ARG, UI_TREE_REVISION_TOOLS};
         use crate::window_state_view::ViewKey;
         use serde_json::json;
         let schema = json!({
@@ -5548,7 +5512,12 @@ resources:
             max_elements: 250,
             max_depth: None,
         };
-        let planned = record(9301, 5, &view, Some("s0000d301"), "- [1] Button \"OK\"");
+        let record = |snapshot, markdown| {
+            let reads = registry.observations();
+            reads.remember_text(snapshot, (9301, 5), &view, markdown);
+            reads.revise((9301, 5), &view, markdown)
+        };
+        let planned = record(0xd301, "- [1] Button \"OK\"");
         let result = registry
             .invoke_with_context(
                 "click",
@@ -5559,7 +5528,7 @@ resources:
         assert_ne!(result.is_error, Some(true), "{result:?}");
         assert_eq!(seen.lock().unwrap().len(), 1);
 
-        record(9301, 5, &view, Some("s0000d302"), "- [1] Button \"Done\"");
+        record(0xd302, "- [1] Button \"Done\"");
         let result = registry
             .invoke_with_context(
                 "click",
@@ -6765,39 +6734,6 @@ resources:
         let after_end = registry.invoke_with_context("click", args, context).await;
         assert_eq!(after_end.is_error, Some(true));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn guard_state_belongs_to_its_runtime_and_ends_with_its_session() {
-        use crate::fast_path::{pixel::GrayImage, store::ReadImage, window::WindowFingerprint};
-        let image = |snapshot_id| ReadImage {
-            snapshot_id,
-            image: GrayImage::filled(2, 2, 0),
-            window: WindowFingerprint {
-                window_id: 7,
-                pid: 42,
-                frame: crate::fast_path::Rect::new(0.0, 0.0, 10.0, 10.0),
-                scale: 1.0,
-            },
-        };
-        let context = standard_context();
-        let ended = context.runtime_session_key("guard-ended");
-        let kept = context.runtime_session_key("guard-kept");
-        let first = super::ToolRegistry::new();
-        let second = super::ToolRegistry::new();
-        first.guard_store().put_image(Some(&ended), 42, image(1));
-        first.guard_store().put_image(Some(&kept), 42, image(2));
-        assert!(second.guard_store().image(Some(&ended), 42, 7).is_none());
-
-        crate::session::fire_session_end(&ended);
-        assert!(first.guard_store().image(Some(&ended), 42, 7).is_none());
-        assert_eq!(
-            first
-                .guard_store()
-                .image(Some(&kept), 42, 7)
-                .map(|read| read.snapshot_id),
-            Some(2)
-        );
     }
 
     #[tokio::test]

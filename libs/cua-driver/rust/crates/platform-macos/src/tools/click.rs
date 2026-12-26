@@ -22,11 +22,7 @@ use crate::ax::exact_target::{sheet_target, Host, SheetTarget};
 use crate::ax::snapshot::{ClickTarget, RetainedElement};
 
 use cua_driver_core::background_input::BackgroundAction;
-use cua_driver_core::desktop_state::{desktop, spawn_blocking, Dispatch, Window};
-use cua_driver_core::fast_path::guard::{
-    ensure_uncovered, guard_pixel, occluded_result, Outcome, PointerAction,
-};
-use cua_driver_core::fast_path::wire;
+use cua_driver_core::desktop_state::{desktop, spawn_blocking, Dispatch};
 use cua_driver_core::interactive_input::PointerButton;
 use cua_driver_core::pacing::poll_until;
 use cua_driver_core::protocol::ToolResult;
@@ -35,7 +31,8 @@ use serde_json::Value;
 use crate::apps;
 use crate::ax::bindings::{
     ancestry, copy_bool_attr, copy_children, copy_element_attr, copy_string_attr,
-    element_at_screen_position, kAXErrorSuccess, perform_action, AXUIElementRef, Ax,
+    element_at_screen_position, is_self_or_ancestor, kAXErrorSuccess, perform_action,
+    AXUIElementRef, Ax,
 };
 use crate::input::mouse::{button_named, click_desktop, click_pid, Aim, PidClick};
 use crate::key_focus_guard::{stacked, KEY_FOCUS};
@@ -978,21 +975,6 @@ impl super::backend::Native {
         &self,
         input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Click>,
     ) -> ToolResult {
-        // Fast path (CUA-3102): the guards below leave their check summary
-        // here; it lands in the result under `fast_path`. Off by default.
-        let mut fast_path = None;
-        let mut result = self.invoke_guarded(input, &mut fast_path).await;
-        if let Some(summary) = fast_path {
-            wire::annotate(&mut result, summary);
-        }
-        result
-    }
-
-    async fn invoke_guarded(
-        &self,
-        input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Click>,
-        fast_path: &mut Option<Value>,
-    ) -> ToolResult {
         use cua_driver_core::os_backend::{Click, Input};
         let Input {
             call,
@@ -1094,12 +1076,6 @@ impl super::backend::Native {
 
         let pid = pid as i32;
         let cursor_key = super::cursor_tools::resolve_cursor_key(&call);
-        let snapshot_id = match &resolved {
-            cua_driver_core::element_token::ResolvedElement::Element { snapshot_id, .. } => {
-                Some(*snapshot_id)
-            }
-            cua_driver_core::element_token::ResolvedElement::None => None,
-        };
         let (element_index, window_id, element_guard) = resolved.into_parts(window_id);
         let window_id = match super::native_window_id(window_id) {
             Ok(window_id) => window_id,
@@ -1132,15 +1108,14 @@ impl super::backend::Native {
             }));
         }
 
-        if let (Some(snapshot_id), Some(idx), Some(wid), Some(element_guard)) =
-            (snapshot_id, element_index, window_id, element_guard)
+        if let (Some(idx), Some(wid), Some(element_guard)) =
+            (element_index, window_id, element_guard)
         {
             let foreground = delivery_mode.is_foreground();
             let prompt = call.prompt;
             let click = ElementClick {
                 pid,
                 wid,
-                snapshot_id,
                 idx,
                 element: element_guard,
                 foreground,
@@ -1154,15 +1129,8 @@ impl super::backend::Native {
             let state = self.state.clone();
             // The worker keeps the desktop lane and the retained element through
             // dispatch and handback, even if the async caller goes away.
-            match spawn_blocking(move || {
-                let mut summary = None;
-                let outcome = click.run(&state, &mut summary);
-                (outcome, summary)
-            })
-            .await
-            {
-                Ok((outcome, summary)) => {
-                    *fast_path = summary;
+            match spawn_blocking(move || click.run(&state)).await {
+                Ok(outcome) => {
                     let (aim, origin) = match outcome {
                         Ok(link) => link,
                         Err(done) => return done,
@@ -1180,7 +1148,7 @@ impl super::backend::Native {
                         element: Some(origin),
                         snapshot: crate::windows::ActionWindowSnapshot::default(),
                     };
-                    self.dispatch_pixel_click(click, fast_path).await
+                    self.dispatch_pixel_click(click).await
                 }
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             }
@@ -1248,7 +1216,7 @@ impl super::backend::Native {
             let mut action_snapshot = crate::windows::ActionWindowSnapshot::default();
             // One exact-owner lookup and one set of dimensions for admission
             // and translation. Neither step can independently recapture.
-            let mut aim = if let Some(wid) = window_id {
+            let aim = if let Some(wid) = window_id {
                 let (frame, description) =
                     match super::px_frame::resolve_or_refuse_with_info(pid, wid).await {
                         Ok(resolved) => resolved,
@@ -1313,34 +1281,6 @@ impl super::backend::Native {
                 }
             }
 
-            // Fast path: window guards, then the AX or pixel check at the
-            // point, before the cursor moves (so hover cannot change the crop).
-            if let Some((wid, local)) = aim.window {
-                let action = PointerAction {
-                    tool: "click",
-                    session: call.session().map(str::to_owned),
-                    pid,
-                    window_id: u64::from(wid),
-                    local,
-                    screen: aim.screen,
-                    foreground: delivery_mode.is_foreground(),
-                };
-                let live = crate::fast_path_guard::Point {
-                    pid,
-                    window_id: wid,
-                };
-                match guard_pixel(self.state.guard_store.clone(), action, live).await {
-                    Outcome::Refuse(refusal) => return refusal,
-                    Outcome::Proceed { summary, relocate } => {
-                        *fast_path = summary;
-                        if let Some((dx, dy)) = relocate {
-                            let moved = |(x, y): (f64, f64)| (x + dx, y + dy);
-                            aim = Aim::in_window(wid, moved(aim.screen), moved(local));
-                        }
-                    }
-                }
-            }
-
             let click = PixelClickRequest {
                 pid,
                 aim,
@@ -1354,21 +1294,17 @@ impl super::backend::Native {
                 element: None,
                 snapshot: action_snapshot,
             };
-            self.dispatch_pixel_click(click, fast_path).await
+            self.dispatch_pixel_click(click).await
         }
     }
 
     /// Execute a resolved window- or screen-point click after coordinate
-    /// translation, exact-target gating, and pre-cursor fast-path guards.
+    /// translation and exact-target gating.
     /// Shared by `x, y` pixel clicks and token clicks on `AXLink` nodes that
     /// advertise no `AXPress`, so both paths use the same background
     /// focus-without-raise prologue, popup/occlusion refusals, foreground HID
     /// escalation, focus restoration, and honest unverifiable result contract.
-    async fn dispatch_pixel_click(
-        &self,
-        req: PixelClickRequest,
-        fast_path: &mut Option<Value>,
-    ) -> ToolResult {
+    async fn dispatch_pixel_click(&self, req: PixelClickRequest) -> ToolResult {
         let PixelClickRequest {
             pid,
             aim,
@@ -1658,7 +1594,7 @@ impl super::backend::Native {
         };
         let origin_label = origin.as_ref().map(|origin| origin.label.clone());
         let pointer = button_named(&button).unwrap_or(PointerButton::Left);
-        // Returns the point clicked, and the occlusion check's summary.
+        // Returns the point clicked.
         let deliver = move || {
             // A link can move until the click, so its point is resolved again
             // right before it.
@@ -1678,7 +1614,6 @@ impl super::backend::Native {
                 }?)
             };
             let clicked = std::cell::Cell::new(aim);
-            let mut occlusion = None;
             let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
             let result = match (route, window_id) {
                 // Foreground rung: front the exact window → HID click →
@@ -1692,15 +1627,6 @@ impl super::backend::Native {
                         || prepare(true).map(|aim| clicked.set(aim)),
                         || {
                             let point = clicked.get().screen;
-                            // The window is raised by now, so anything
-                            // still over the point would take the click.
-                            let target = Window {
-                                pid: pid as u32,
-                                id: u64::from(wid),
-                            };
-                            occlusion = ensure_uncovered(target, || {
-                                crate::windows::window_covering(wid, point.0, point.1)
-                            })?;
                             // The pointer stays at the target, as on Windows
                             // and X11, so apps that read the pointer when
                             // handling the event see it.
@@ -1736,7 +1662,7 @@ impl super::backend::Native {
                     }
                 }),
             };
-            (result.map(|()| clicked.get()), occlusion)
+            result.map(|()| clicked.get())
         };
         let stack = action_snapshot.on_screen().as_deref().map(stacked);
         let suppress_known_front = pixel_suppress_known_front(
@@ -1765,13 +1691,10 @@ impl super::backend::Native {
         let changes = snapshot.detect_async().await;
         apps::invalidate_frontmost_pid_cache();
 
-        let (result, occlusion) = match result {
+        let result = match result {
             Ok(delivered) => delivered,
             Err(e) => return ToolResult::error(format!("Task error: {e}")),
         };
-        if let Some(summary) = occlusion {
-            apply_shadow_occlusion(fast_path, summary);
-        }
         match result {
             Ok(clicked) => {
                 let (x, y) = clicked.screen;
@@ -1802,9 +1725,7 @@ impl super::backend::Native {
                 )
             }
             Err(e) => element_dispatch_refusal(pid, window_id.unwrap_or_default(), fg, &e)
-                .unwrap_or_else(|| {
-                    pixel_delivery_error_result(&e, route, button_label, window_id, fast_path)
-                }),
+                .unwrap_or_else(|| pixel_delivery_error_result(&e, route, button_label, window_id)),
         }
     }
 }
@@ -1846,35 +1767,17 @@ fn take_hit_probe<T>(probe: HitProbe<T>, fetch: impl FnOnce() -> Option<T>) -> O
     }
 }
 
-/// Record a shadow-mode post-activation occlusion verdict without discarding an
-/// earlier pre-activation `would_refuse` verdict.
-fn apply_shadow_occlusion(fast_path: &mut Option<Value>, summary: Value) {
-    let already_would_refuse = fast_path
-        .as_ref()
-        .is_some_and(|existing| existing.get("would_refuse").is_some());
-    if !already_would_refuse {
-        *fast_path = Some(summary);
-    }
-}
-
-/// Translate a pixel-delivery failure into its tool result, preserving the
-/// occlusion refusal's own `fast_path` payload so the click handler does not
-/// overwrite it with the stale pre-activation `guard_pixel` summary.
+/// Translate a pixel-delivery failure into its tool result.
 fn pixel_delivery_error_result(
     error: &anyhow::Error,
     route: PixelClickRoute,
     button_label: &str,
     window_id: Option<u32>,
-    fast_path: &mut Option<Value>,
 ) -> ToolResult {
     if let Some(refusal) = crate::security_prompt::tool_result(error) {
         return refusal;
     }
     if let Some(refusal) = crate::input::skylight::foreground_target_tool_result(error) {
-        return refusal;
-    }
-    if let Some(refusal) = occluded_result("click", error) {
-        *fast_path = None;
         return refusal;
     }
     if route == PixelClickRoute::ForegroundHid {
@@ -2050,7 +1953,6 @@ enum NoopSuspicion {
 struct ElementClick {
     pid: i32,
     wid: u32,
-    snapshot_id: u32,
     idx: usize,
     element: RetainedElement,
     action: String,
@@ -2084,18 +1986,14 @@ fn element_pointer_gesture(button: &str, count: usize, actions: &[String]) -> Op
 impl ElementClick {
     /// `Err` is the finished click. `Ok` hands the live point of a link that has
     /// no AXPress to the pixel path.
-    fn run(
-        mut self,
-        state: &ToolState,
-        fast_path: &mut Option<Value>,
-    ) -> Result<(Aim, PixelElementOrigin), ToolResult> {
+    fn run(mut self, state: &ToolState) -> Result<(Aim, PixelElementOrigin), ToolResult> {
         let (pid, wid, idx) = (self.pid, self.wid, self.idx);
         let ptr = self.element.as_ptr();
         let element = ptr as AXUIElementRef;
-        let (Some(target), Some(live)) = (self.element.click_target(), self.element.ax()) else {
+        let Some(target) = self.element.click_target() else {
             return Err(StaleTarget::IdentityChanged.refusal());
         };
-        // Pick one actuator from the same retained target used by the guard.
+        // Pick one actuator from the retained target.
         // A failed AXOpen never retries through a differently gated pointer.
         let pointer = element_pointer_gesture(&self.button, self.count, &target.actions);
         if self.count == 2 && pointer.is_none() {
@@ -2121,18 +2019,6 @@ impl ElementClick {
             &target.actions,
             target.actions_confirmed,
         );
-        match crate::fast_path_guard::guard_element(
-            &state.guard_store,
-            pid,
-            wid,
-            (self.snapshot_id, idx),
-            live,
-            &target,
-            pointer.is_some() || route_link_to_pixel,
-        ) {
-            Outcome::Refuse(refusal) => return Err(refusal),
-            Outcome::Proceed { summary, .. } => *fast_path = summary,
-        }
         // Foreground activation is itself a side effect, and pixel-routed link
         // clicks bypass `perform_ax_click`'s write-time sheet check. Other
         // routes check for a sheet at the first actual write.
@@ -2586,7 +2472,7 @@ fn needs_web_focus_settle(ax_action: &str, role: &str, in_web_area: impl FnOnce(
 /// `element` must be a valid, live `AXUIElementRef`.
 unsafe fn aimed_hit(pid: i32, point: (f64, f64), element: AXUIElementRef) -> Option<Ax> {
     element_at_screen_position(pid, point.0, point.1)
-        .filter(|hit| crate::fast_path_guard::is_self_or_ancestor(**hit, element))
+        .filter(|hit| is_self_or_ancestor(**hit, element))
 }
 
 /// Whether `element` or an ancestor of it inside its window is a web area.
@@ -3908,39 +3794,6 @@ mod tests {
     }
 
     #[test]
-    fn occluded_refusal_keeps_its_own_fast_path_payload() {
-        let mut fast_path = Some(serde_json::json!({
-            "mode": "guard",
-            "verified": "pixels",
-            "target_class": "sparse",
-            "check_ms": 1.2,
-        }));
-        let error = anyhow::Error::new(cua_driver_core::fast_path::guard::Occluded {
-            target: Window { pid: 42, id: 7 },
-            detail: "target window is no longer on screen",
-            check_ms: 251.3,
-        })
-        .context("foreground activation returned occlusion error");
-
-        let result = pixel_delivery_error_result(
-            &error,
-            PixelClickRoute::ForegroundHid,
-            "click",
-            Some(7),
-            &mut fast_path,
-        );
-        assert_eq!(fast_path, None);
-
-        let structured = result.structured_content.expect("structured refusal");
-        assert_eq!(structured["reason"], "occluded");
-        assert_eq!(structured["effect"], "refused");
-        assert_eq!(structured["detail"], "target window is no longer on screen");
-        assert_eq!(structured["fast_path"]["check_ms"], 251.3);
-        assert!(structured["fast_path"].get("verified").is_none());
-        assert!(structured["fast_path"].get("target_class").is_none());
-    }
-
-    #[test]
     fn foreground_hid_click_maps_dead_and_mismatched_windows_to_structured_refusals() {
         let pid = std::process::id() as libc::pid_t;
         let start = std::time::Instant::now();
@@ -3967,14 +3820,8 @@ mod tests {
         .unwrap_err()
         .into();
 
-        let mut fast_path = Some(serde_json::json!({ "mode": "guard", "verified": "window" }));
-        let px_missing = pixel_delivery_error_result(
-            &missing,
-            PixelClickRoute::ForegroundHid,
-            "click",
-            Some(0),
-            &mut fast_path,
-        );
+        let px_missing =
+            pixel_delivery_error_result(&missing, PixelClickRoute::ForegroundHid, "click", Some(0));
         assert_eq!(px_missing.is_error, Some(true));
         let px_missing_body = px_missing.structured_content.expect("structured refusal");
         assert_eq!(px_missing_body["code"], "window_not_found");
@@ -3992,7 +3839,6 @@ mod tests {
             PixelClickRoute::ForegroundHid,
             "click",
             Some(122),
-            &mut fast_path,
         );
         assert_eq!(px_mismatch.is_error, Some(true));
         let px_mismatch_body = px_mismatch.structured_content.expect("structured refusal");
@@ -4009,7 +3855,6 @@ mod tests {
             PixelClickRoute::ForegroundHid,
             "click",
             Some(7),
-            &mut fast_path,
         );
         assert_eq!(
             px_other.structured_content.unwrap()["code"],
@@ -4040,37 +3885,6 @@ mod tests {
         );
         assert_eq!(el_other.is_error, Some(true));
         assert!(el_other.structured_content.is_none());
-    }
-
-    #[test]
-    fn shadow_occlusion_replaces_ok_summary_but_keeps_earlier_would_refuse() {
-        let occlusion = serde_json::json!({
-            "mode": "shadow",
-            "verified": "window",
-            "check_ms": 12.0,
-            "would_refuse": "occluded",
-            "detail": "another app's window is at the point",
-        });
-        let mut passed = Some(serde_json::json!({
-            "mode": "shadow",
-            "verified": "pixels",
-            "check_ms": 1.5,
-        }));
-        apply_shadow_occlusion(&mut passed, occlusion.clone());
-        assert_eq!(passed.as_ref().unwrap()["would_refuse"], "occluded");
-
-        let mut earlier_refuse = Some(serde_json::json!({
-            "mode": "shadow",
-            "verified": "pixels",
-            "check_ms": 1.5,
-            "would_refuse": "region_changed",
-            "detail": "pixels shifted",
-        }));
-        apply_shadow_occlusion(&mut earlier_refuse, occlusion);
-        assert_eq!(
-            earlier_refuse.as_ref().unwrap()["would_refuse"],
-            "region_changed"
-        );
     }
 
     #[test]
@@ -4782,8 +4596,7 @@ mod tests {
         .expect("structured refusal");
         assert_eq!(px_missing_body["code"], "px_window_not_found");
 
-        // Structured refusal for missing / foreign-PID / occluded foreground targets.
-        let mut fast_path = None;
+        // Structured refusal for missing / foreign-PID foreground targets.
         let missing_err: anyhow::Error = crate::input::skylight::check_window_owner_from(
             42,
             2,
@@ -4796,7 +4609,6 @@ mod tests {
             PixelClickRoute::ForegroundHid,
             "click",
             Some(2),
-            &mut fast_path,
         )
         .structured_content
         .expect("structured refusal");
@@ -4817,28 +4629,9 @@ mod tests {
             PixelClickRoute::ForegroundHid,
             "click",
             Some(2),
-            &mut fast_path,
         )
         .structured_content
         .expect("structured refusal");
         assert_eq!(mismatch_body["code"], "window_pid_mismatch");
-
-        let occluded_err: anyhow::Error = cua_driver_core::fast_path::guard::Occluded {
-            target: Window { pid: 42, id: 2 },
-            detail: "another window covers the point",
-            check_ms: 1.5,
-        }
-        .into();
-        let occluded_body = pixel_delivery_error_result(
-            &occluded_err,
-            PixelClickRoute::ForegroundHid,
-            "click",
-            Some(2),
-            &mut fast_path,
-        )
-        .structured_content
-        .expect("structured refusal");
-        assert_eq!(occluded_body["reason"], "occluded");
-        assert_eq!(occluded_body["effect"], "refused");
     }
 }

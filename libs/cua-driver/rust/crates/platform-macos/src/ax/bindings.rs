@@ -839,6 +839,17 @@ pub unsafe fn ancestry(element: AXUIElementRef, max: usize) -> impl Iterator<Ite
     .fuse()
 }
 
+/// Whether `hit` is `target` or a descendant within a few ancestors.
+///
+/// # Safety
+///
+/// Both must be valid `AXUIElementRef`s.
+pub(crate) unsafe fn is_self_or_ancestor(hit: AXUIElementRef, target: AXUIElementRef) -> bool {
+    const MAX_ANCESTORS: usize = 5;
+    Ax::retain(target)
+        .is_some_and(|target| ancestry(hit, MAX_ANCESTORS + 1).any(|element| element == target))
+}
+
 /// Whether `element` answers a read of `attr_name` with no value or as
 /// unsupported. A failed read is not an absence.
 ///

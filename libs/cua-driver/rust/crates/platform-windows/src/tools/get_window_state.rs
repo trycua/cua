@@ -3,8 +3,8 @@
 
 use cua_driver_contract::Platform;
 use cua_driver_core::accessibility::Projection;
+use cua_driver_core::observations::{FrameUpdate, WindowGeometry};
 use cua_driver_core::os_backend::WindowImage;
-use cua_driver_core::snapshot_store::{FrameUpdate, WindowGeometry};
 
 use cua_driver_core::protocol::ToolResult;
 use serde_json::json;
@@ -671,7 +671,14 @@ impl super::backend::Native {
                 );
 
                 let missing=content.is_empty().then(||format!("No content produced for window_id {hwnd}: the accessibility tree was skipped (include_accessibility_tree:false) and no screenshot was returned."));
-                view.finish(i64::from(pid), hwnd, content, structured, None, missing)
+                view.finish(
+                    &state.snapshots,
+                    (pid as i32, hwnd),
+                    content,
+                    structured,
+                    None,
+                    missing,
+                )
             }
             Err(e) => ToolResult::error(format!("Error: {e}")),
         }

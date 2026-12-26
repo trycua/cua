@@ -39,7 +39,7 @@ impl OsBackend for Native {
     const PLATFORM: Platform = Platform::Linux;
 
     type Snapshot = crate::atspi::snapshot::AtspiSnapshot;
-    fn snapshots(&self) -> &cua_driver_core::snapshot_store::SnapshotStore<Self::Snapshot> {
+    fn snapshots(&self) -> &cua_driver_core::observations::Observations<Self::Snapshot> {
         &self.state.snapshots
     }
     fn processes(&self) -> &dyn BrowserPlatform {

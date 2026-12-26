@@ -5,7 +5,7 @@
 //! so the driver core has no dependency on the renderer.
 
 use crate::{
-    config_file, fast_path, image_defaults,
+    config_file, image_defaults,
     protocol::ToolResult,
     tool::{ToolDef, ToolRegistry},
     tool_args::ArgsExt,
@@ -105,7 +105,6 @@ pub fn register(
             "description":"Max dimension for screenshot resizing (0 = no limit)."
         }),
     );
-    properties.insert("fast_path".into(), fast_path::wire::config_schema());
     let settings = Arc::new(Settings {
         config,
         sessions,
@@ -172,7 +171,6 @@ impl Settings {
             "max_image_dimension": dimension,
             "image": image_defaults::config_json(),
             "get_window_state": walk_defaults::config_json(self.limits),
-            "fast_path": fast_path::wire::config_value(),
         });
         if read_only {
             payload["schema_version"] = json!(1);
@@ -208,12 +206,6 @@ impl Settings {
         }
         if !immediate.is_empty() {
             parts.push(format!("{} (applies now)", immediate.join(", ")));
-        }
-        if let Some(mode) = fast_path::wire::apply_config_args(args)? {
-            parts.push(format!(
-                "fast_path={} (applies now, not saved)",
-                mode.as_str()
-            ));
         }
         if let Some(dim) = dimension {
             if let Some((sessions, id)) = session {

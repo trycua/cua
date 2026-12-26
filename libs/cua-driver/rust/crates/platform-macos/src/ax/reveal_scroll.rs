@@ -81,7 +81,7 @@ const REVEAL_GRACE_BUDGET: Duration = Duration::from_millis(350);
 /// avatar, icon, or quote stripe.
 const MIN_SIBLING_PANE_SPAN: f64 = 80.0;
 /// Per-element AX messaging timeout, in seconds, matching other bounded AX
-/// probes (`web_effect`, `fast_path_guard`, `security_prompt`) so a stalled
+/// probes (`web_effect`, `security_prompt`) so a stalled
 /// renderer cannot block an IPC for the system default (~6 s).
 const AX_MESSAGING_TIMEOUT_SECONDS: f32 = 0.25;
 /// Positive floor for `AXUIElementSetMessagingTimeout`: macOS treats `0.0` as

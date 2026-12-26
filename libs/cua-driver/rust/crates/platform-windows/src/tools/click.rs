@@ -1038,12 +1038,7 @@ impl super::backend::Native {
             });
             let (cx, cy) = if let Some(target) = button_target.cloned() {
                 let read = spawn_blocking(move || {
-                    crate::uia::windows_enum::chromium_target_bounded(
-                        pid,
-                        hwnd,
-                        &target,
-                        UIA_ButtonControlTypeId,
-                    )
+                    crate::uia::windows_enum::live_center_bounded(pid, hwnd, &target)
                 })
                 .await;
                 let live = match read {

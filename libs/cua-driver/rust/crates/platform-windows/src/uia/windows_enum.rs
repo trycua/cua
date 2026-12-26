@@ -1054,24 +1054,53 @@ where
     .map_err(|_| ())
 }
 
-/// Read the retained Chromium control again, without a global hit test that
-/// could select an occluding app. No messages are posted from the UIA worker.
-pub(crate) fn chromium_target_bounded(
+/// The retained element's live center when it lies inside `hwnd`. Whether the
+/// element is off screen is not read: a covered window still takes posted
+/// clicks. A failed read never yields the cached center, which may now hold
+/// another control.
+pub(crate) fn live_center_bounded(
     pid: u32,
     hwnd: u64,
     target: &RetainedElement,
-    kind: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID,
+) -> Result<Option<(i32, i32)>, ()> {
+    read_element_bounded(
+        pid,
+        target,
+        "live bounds read",
+        ELEMENT_READ_TIMEOUT,
+        move |retained| {
+            // SAFETY: read_element_bounded owns a reference on this COM thread.
+            let element = std::mem::ManuallyDrop::new(unsafe {
+                IUIAutomationElement::from_raw(retained.as_ptr() as *mut _)
+            });
+            center_in_window(hwnd, &element)
+        },
+    )
+}
+
+fn center_in_window(hwnd: u64, element: &IUIAutomationElement) -> Option<(i32, i32)> {
+    let (x, y) = control_center(unsafe { element.CurrentBoundingRectangle() }.ok()?)?;
+    crate::input::point_in_window_bounds(hwnd, x, y).then_some((x, y))
+}
+
+/// The retained element's live center when it is a focused, collapsed Chromium
+/// `<select>` in `hwnd`, where a plain arrow changes the value and nothing else.
+/// No messages are posted from the UIA worker.
+pub(crate) fn focused_select_bounded(
+    pid: u32,
+    hwnd: u64,
+    target: &RetainedElement,
 ) -> Result<Option<(i32, i32)>, ()> {
     use windows::Win32::UI::Accessibility::{
         ExpandCollapseState_Collapsed, IUIAutomationExpandCollapsePattern,
         UIA_ComboBoxControlTypeId, UIA_ExpandCollapsePatternId,
         UIA_IsTextPatternAvailablePropertyId,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, IsWindowVisible, GA_ROOT};
     read_element_bounded(
         pid,
         target,
-        "Chromium target",
+        "focused select read",
         ELEMENT_READ_TIMEOUT,
         move |retained| {
             // SAFETY: read_element_bounded owns a reference on this COM thread.
@@ -1080,38 +1109,36 @@ pub(crate) fn chromium_target_bounded(
             });
             let native = HWND(retained.nearest_native_window_handle()? as *mut _);
             unsafe {
-                if GetAncestor(native, GA_ROOT) != HWND(hwnd as *mut _)
-                    || element.CurrentProcessId().ok()? != pid as i32
-                    || element.CurrentControlType().ok()? != kind
+                // While covered, Chromium may park its renderer window under a
+                // hidden root (see `fg_bypass`), so only another visible root
+                // proves that the control left this window.
+                let root = GetAncestor(native, GA_ROOT);
+                if root != HWND(hwnd as *mut _) && IsWindowVisible(root).as_bool() {
+                    return None;
+                }
+                let expand: IUIAutomationExpandCollapsePattern = element
+                    .GetCurrentPattern(UIA_ExpandCollapsePatternId)
+                    .ok()?
+                    .cast()
+                    .ok()?;
+                // A failed pattern lookup is not evidence of a non-editable
+                // select. Require an explicit false from the provider.
+                let text = element
+                    .GetCurrentPropertyValueEx(UIA_IsTextPatternAvailablePropertyId, true)
+                    .ok()?;
+                if element.CurrentProcessId().ok()? != pid as i32
+                    || element.CurrentControlType().ok()? != UIA_ComboBoxControlTypeId
                     || !element.CurrentIsEnabled().ok()?.as_bool()
-                    || element.CurrentIsOffscreen().ok()?.as_bool()
+                    || element.CurrentIsPassword().ok()?.as_bool()
+                    || element.CurrentFrameworkId().ok()? != "Chrome"
+                    || super::variant_bool(&text)?
+                    || expand.CurrentExpandCollapseState().ok()? != ExpandCollapseState_Collapsed
+                    || !element.CurrentHasKeyboardFocus().ok()?.as_bool()
                 {
                     return None;
                 }
-                if kind == UIA_ComboBoxControlTypeId {
-                    let expand: IUIAutomationExpandCollapsePattern = element
-                        .GetCurrentPattern(UIA_ExpandCollapsePatternId)
-                        .ok()?
-                        .cast()
-                        .ok()?;
-                    // A failed pattern lookup is not evidence of a non-editable
-                    // select. Require an explicit false from the provider.
-                    let text = element
-                        .GetCurrentPropertyValueEx(UIA_IsTextPatternAvailablePropertyId, true)
-                        .ok()?;
-                    if element.CurrentIsPassword().ok()?.as_bool()
-                        || element.CurrentFrameworkId().ok()? != "Chrome"
-                        || super::variant_bool(&text)?
-                        || expand.CurrentExpandCollapseState().ok()?
-                            != ExpandCollapseState_Collapsed
-                        || !element.CurrentHasKeyboardFocus().ok()?.as_bool()
-                    {
-                        return None;
-                    }
-                }
-                let point = control_center(element.CurrentBoundingRectangle().ok()?)?;
-                crate::input::point_in_window_bounds(hwnd, point.0, point.1).then_some(point)
             }
+            center_in_window(hwnd, &element)
         },
     )
 }

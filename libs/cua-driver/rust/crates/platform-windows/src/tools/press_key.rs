@@ -313,17 +313,13 @@ impl super::backend::Native {
                 {
                     return refusal;
                 }
-                let sent = spawn_blocking(move || -> anyhow::Result<Option<(i32, i32)>> {
-                    let Some(point) = crate::uia::windows_enum::chromium_target_bounded(
-                        pid,
-                        hwnd,
-                        &target,
-                        UIA_ComboBoxControlTypeId,
-                    )
-                    .map_err(|()| anyhow::anyhow!("Combo box did not respond. No key was sent."))?
-                    else {
-                        return Ok(None);
-                    };
+                let sent = spawn_blocking(move || -> anyhow::Result<(i32, i32)> {
+                    let point =
+                        crate::uia::windows_enum::focused_select_bounded(pid, hwnd, &target)
+                            .map_err(|()| anyhow::anyhow!("the combo box did not respond"))?
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("the target is not a focused, collapsed select")
+                            })?;
                     use windows::Win32::Foundation::HWND;
                     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
                     use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
@@ -338,15 +334,15 @@ impl super::backend::Native {
                         || super::impl_::refuse_blocked_window(pid, hwnd, None, "press_key")
                             .is_some()
                     {
-                        return Ok(None);
+                        anyhow::bail!("the target window changed or takes no input");
                     }
                     cua_driver_core::desktop_state::Dispatch::current().admit()?;
                     crate::input::keyboard::post_key_to_hwnd(hwnd, &key, &[])?;
-                    Ok(Some(point))
+                    Ok(point)
                 })
                 .await;
                 match sent {
-                    Ok(Ok(Some((x, y)))) => {
+                    Ok(Ok((x, y))) => {
                         position_keyboard_cursor(
                             &self.state,
                             &call,
@@ -357,16 +353,20 @@ impl super::backend::Native {
                         return ToolResult::text("Posted one arrow to the focused combo box. Check the selection before continuing.")
                             .with_structured(json!({"path":"post_message","effect":"unverifiable","delivery_mode":"background"}));
                     }
-                    Ok(Ok(None)) => {
-                        return crate::input::delivery::background_unavailable_error(
-                            hwnd, event_kind,
+                    Ok(Err(error)) => {
+                        return crate::input::delivery::background_injection_error(
+                            hwnd, event_kind, &error,
                         )
                     }
-                    Ok(Err(error)) => return ToolResult::error(error.to_string()),
                     Err(error) => {
-                        return ToolResult::error(format!(
-                            "Key outcome unknown: {error}. Check the selection before continuing."
-                        ))
+                        return crate::input::delivery::background_injection_error(
+                            hwnd,
+                            event_kind,
+                            &crate::input::inject::StrokeInterrupted(format!(
+                                "the key outcome is unknown ({error}); check the selection first"
+                            ))
+                            .into(),
+                        )
                     }
                 }
             }

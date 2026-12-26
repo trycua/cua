@@ -7,16 +7,44 @@ protocol HostVolumeSpaceProbe {
     func volume(of url: URL) -> (volume: URL, availableBytes: UInt64)?
 }
 
-struct FoundationHostVolumeSpaceProbe: HostVolumeSpaceProbe {
-    func volume(of url: URL) -> (volume: URL, availableBytes: UInt64)? {
+protocol HostVolumeResourceReader: Sendable {
+    /// The volume holding `url` and the capacities Foundation reports for it.
+    func resources(of url: URL) -> HostVolumeResources?
+}
+
+struct HostVolumeResources: Sendable {
+    let volume: URL
+    let importantUsage: Int64?
+    let standardCapacity: Int?
+}
+
+struct FoundationHostVolumeResourceReader: HostVolumeResourceReader {
+    func resources(of url: URL) -> HostVolumeResources? {
         guard
             let values = try? url.resourceValues(forKeys: [
                 .volumeURLKey, .volumeAvailableCapacityForImportantUsageKey,
+                .volumeAvailableCapacityKey,
             ]),
-            let volume = values.volume,
-            let available = values.volumeAvailableCapacityForImportantUsage
+            let volume = values.volume
         else { return nil }
-        return (volume, UInt64(max(0, available)))
+        return HostVolumeResources(
+            volume: volume,
+            importantUsage: values.volumeAvailableCapacityForImportantUsage,
+            standardCapacity: values.volumeAvailableCapacity)
+    }
+}
+
+struct FoundationHostVolumeSpaceProbe: HostVolumeSpaceProbe {
+    var reader: any HostVolumeResourceReader = FoundationHostVolumeResourceReader()
+
+    func volume(of url: URL) -> (volume: URL, availableBytes: UInt64)? {
+        guard
+            let resources = reader.resources(of: url),
+            let available = HostDiskSpace.availableCapacity(
+                importantUsage: resources.importantUsage,
+                standardCapacity: resources.standardCapacity)
+        else { return nil }
+        return (resources.volume, available)
     }
 }
 
@@ -35,6 +63,21 @@ enum HostDiskSpace {
         let volume: String
         let requiredBytes: UInt64
         let availableBytes: UInt64
+    }
+
+    /// The capacity the host can offer for writes. A positive Important Usage
+    /// figure is authoritative: it accounts for purgeable space the guard
+    /// relies on. Without a GUI login macOS reports 0 for it on a volume with
+    /// room (#9888), so fall back to the standard capacity there.
+    static func availableCapacity(
+        importantUsage: Int64?,
+        standardCapacity: Int?
+    ) -> UInt64? {
+        if let importantUsage, importantUsage > 0 {
+            return UInt64(importantUsage)
+        }
+        guard let standardCapacity else { return nil }
+        return UInt64(max(0, standardCapacity))
     }
 
     /// The first volume without the room the writable `disks` need, or nil.

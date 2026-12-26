@@ -62,7 +62,7 @@ impl Ledger {
     fn save(&self, home: &Path) -> std::io::Result<()> {
         let p = Self::path(home);
         if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d)?;
+            super::ensure_spawn_dir(d)?;
         }
         let tmp = p.with_extension("tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap_or_default())?;

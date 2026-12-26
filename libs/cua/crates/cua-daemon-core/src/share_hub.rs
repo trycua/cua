@@ -54,6 +54,7 @@ pub struct ShareHub {
     // starts only on Unix today.
     #[cfg_attr(not(unix), allow(dead_code))]
     gateway: Mutex<Option<GatewayHandle>>,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 /// The hash-chained share audit: `<cua home>/share/audit.jsonl`.
@@ -174,6 +175,7 @@ impl ShareHub {
             #[cfg(feature = "byoc")]
             cloud: Arc::new(cua_byoc::cloud_shares::CloudShares::builtin(home)),
             gateway: Mutex::new(None),
+            tasks: Mutex::new(Vec::new()),
         }))
     }
 
@@ -211,28 +213,59 @@ impl ShareHub {
         }
         #[cfg(not(unix))]
         let _ = gw;
+        let home_id = crate::DirIdentity::capture(&self.home);
         let hub = Arc::downgrade(self);
         let rt2 = rt.clone();
-        tokio::spawn(async move {
+        let sweep_task = tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(15));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
                 let Some(hub) = hub.upgrade() else { return };
+                if !home_id.is_intact(&hub.home) {
+                    continue;
+                }
                 hub.sweep(&rt2);
                 hub.sweep_tcp(&rt2).await;
             }
         });
         let hub = Arc::downgrade(self);
         let rt = rt.clone();
-        tokio::spawn(async move {
+        let keepalive_task = tokio::spawn(async move {
             let mut tick = tokio::time::interval(TCP_KEEPALIVE_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
                 let Some(hub) = hub.upgrade() else { return };
+                if !home_id.is_intact(&hub.home) {
+                    continue;
+                }
                 hub.keepalive_tcp(&rt).await;
             }
         });
+        self.tasks
+            .lock()
+            .unwrap()
+            .extend([sweep_task, keepalive_task]);
         Ok(())
+    }
+
+    /// Aborts the background sweep and TCP keep-alive tasks without waiting.
+    pub fn abort_tasks(&self) {
+        for t in self.tasks.lock().unwrap().drain(..) {
+            t.abort();
+        }
+    }
+
+    /// Aborts and awaits the background sweep and TCP keep-alive tasks.
+    pub async fn stop_tasks(&self) {
+        let tasks: Vec<_> = self.tasks.lock().unwrap().drain(..).collect();
+        for t in &tasks {
+            t.abort();
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
     }
 
     /// Ends TCP shares whose Space, or whose asking Space, is gone. (A
@@ -240,6 +273,9 @@ impl ShareHub {
     /// catches what that missed: a Space that vanished while the daemon was
     /// down, or a tree whose root went away.)
     pub async fn sweep_tcp(&self, rt: &Runtime) {
+        if !self.home.is_dir() {
+            return;
+        }
         let shares: Vec<Share> = self
             .store
             .list()
@@ -255,6 +291,9 @@ impl ShareHub {
                 gone |= rt.resolve_key(origin).await.is_err();
             }
             if gone {
+                if !self.home.is_dir() {
+                    return;
+                }
                 let removed = self
                     .store
                     .remove_where(|o| o.handle == s.handle)
@@ -270,6 +309,9 @@ impl ShareHub {
 
     /// Ends the shares whose time is up.
     pub fn sweep(&self, rt: &Runtime) {
+        if !self.home.is_dir() {
+            return;
+        }
         match self.store.purge_expired(cua_share::now_ms()) {
             Ok(gone) => {
                 for s in &gone {
@@ -922,5 +964,29 @@ mod tcp_tests {
             );
         }
         cua_vmm::experiments::set_enabled(cua_vmm::experiments::Gate::TcpShares, None);
+    }
+
+    #[tokio::test]
+    async fn keepalive_tcp_skips_unchanged_usage_and_deleted_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("env");
+        let home = env.join("home");
+        std::fs::create_dir_all(home.join("share")).unwrap();
+        let rt = Runtime::new(crate::RuntimeConfig {
+            state_dir: Some(home.join("sandboxes")),
+            spaces_home: Some(home.join("spaces")),
+            ..Default::default()
+        })
+        .unwrap();
+        let hub = ShareHub::open(&home).unwrap();
+        hub.keepalive_tcp(&rt).await;
+        assert!(!home.join("share").join("usage.json").exists());
+        assert!(!home.join("share").join("usage.json.tmp").exists());
+
+        std::fs::remove_dir_all(&env).unwrap();
+        hub.sweep(&rt);
+        hub.sweep_tcp(&rt).await;
+        hub.keepalive_tcp(&rt).await;
+        assert!(!env.exists());
     }
 }

@@ -39,6 +39,16 @@ use crate::server::Shared;
 /// The feature a daemon reached on a spawn channel reports.
 pub const CHILDREN_FEATURE: &str = "children";
 
+/// Creates `dir` without recreating missing ancestor directories, so a
+/// background writer cannot bring a deleted home directory back.
+pub(crate) fn ensure_spawn_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::create_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// The capability a request presented (for the passthrough's bearer).
 #[derive(Clone, Debug)]
 pub struct Presented(pub String);

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.35.8](https://github.com/trycua/cua/compare/cua-sdk-v0.35.7...cua-sdk-v0.35.8) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cua-cluster:** share scarcity-gated host memory pressure via cua-home ([#10465](https://github.com/trycua/cua/issues/10465)) ([ccd7401](https://github.com/trycua/cua/commit/ccd74011d84a044e9acea51bfd6feb9dfac723bf))
+
 ## [0.35.7](https://github.com/trycua/cua/compare/cua-sdk-v0.35.6...cua-sdk-v0.35.7) (2026-12-25)
 
 

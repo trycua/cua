@@ -113,11 +113,11 @@ fn concurrent_multi_driver_isolation() {
     if !cfg!(target_os = "windows") {
         child_a.send(&serde_json::json!({
             "jsonrpc":"2.0","id":5,"method":"tools/call",
-            "params":{"name":"click","arguments":{"button":"none", "session":"alpha","x":100,"y":100}}
+            "params":{"name":"hover","arguments":{"session":"alpha","x":100,"y":100}}
         }));
         child_b.send(&serde_json::json!({
             "jsonrpc":"2.0","id":5,"method":"tools/call",
-            "params":{"name":"click","arguments":{"button":"none", "session":"beta","x":200,"y":200}}
+            "params":{"name":"hover","arguments":{"session":"beta","x":200,"y":200}}
         }));
         let mv_a = child_a.recv();
         let mv_b = child_b.recv();
@@ -258,7 +258,7 @@ fn overlay_hover_stays_alive() {
             "jsonrpc": "2.0",
             "id": id,
             "method": "tools/call",
-            "params": { "name":"click","arguments":{"button":"none",  "x": x, "y": y } }
+            "params": { "name":"hover","arguments":{"x": x, "y": y } }
         }));
         let resp = d.recv();
         assert_eq!(resp["id"], id);

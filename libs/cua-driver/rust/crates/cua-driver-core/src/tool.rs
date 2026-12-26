@@ -444,15 +444,9 @@ impl ToolDef {
         let input_schema = advertised_runtime_input_schema(&self.name, &self.input_schema);
         let caps = advertised_capabilities_for(&self.name, &input_schema);
         let risk = crate::authorization::risk_metadata_json(&self.name);
-        // Tools that most often need a guide point at `get_guide`, so an agent
-        // that never reads the skill still learns where the guidance lives.
-        let description = match crate::guide::description_hint(&self.name) {
-            Some(hint) => format!("{} {hint}", self.description),
-            None => self.description.clone(),
-        };
         let mut entry = serde_json::json!({
             "name": self.name,
-            "description": description,
+            "description": self.description,
             "inputSchema": input_schema,
             "annotations": {
                 "readOnlyHint": self.read_only,
@@ -534,9 +528,6 @@ pub(crate) fn unknown_argument(def: &ToolDef, args: &Value) -> Option<String> {
 /// validation, so a batch step accepts what a direct call accepts. `Err` is a
 /// refusal detail for an alias that cannot be translated.
 pub(crate) fn normalize_argument_aliases(tool_name: &str, args: &mut Value) -> Result<(), String> {
-    if tool_name == "drag" && args.get("button").and_then(Value::as_str) == Some("none") {
-        return Err("drag requires a mouse button".into());
-    }
     if cfg!(target_os = "linux") && tool_name == "set_value" {
         if let Some(value @ Value::Number(_)) = args.get_mut("value") {
             *value = Value::String(value.to_string());
@@ -809,7 +800,7 @@ fn normalize_scroll_args(tool_name: &str, args: &mut Value) -> Result<(), String
             return Err(
                 "dx and dy are both 0, so there is nothing to scroll. Pass direction \
                  (up, down, left or right) and amount (wheel notches). To hover without \
-                 scrolling, use click with button=none."
+                 scrolling, use hover."
                     .to_owned(),
             )
         }
@@ -923,7 +914,7 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
 ///   `agent_cursor.set_badge`, `agent_cursor.state`
 /// - `recording.start`, `recording.stop`, `recording.state`
 /// - `browser.state`, `browser.prepare`, `browser.cdp`
-/// - `driver.update_check`, `driver.guide`, `driver.probe`
+/// - `driver.update_check`, `driver.probe`
 ///
 /// Tools with no entry get `[]` — that's fine, it just means
 /// downstream consumers fall back to matching by tool name for them.
@@ -1004,7 +995,6 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
 
         // ── driver self-service ──────────────────────────────────────
         "check_for_update" => &["driver.update_check"],
-        "get_guide" => &["driver.guide"],
         "probe" => &["driver.probe"],
 
         // ── unsupported_platform stub & anything else ────────────────
@@ -1722,9 +1712,6 @@ impl ToolRegistry {
     /// Register the platform-independent session lifecycle tools.
     pub fn register_session_tools(&mut self) {
         crate::session_tools::register(self);
-        self.register_handler(crate::guide::def(), |args| {
-            std::future::ready(crate::guide::get_guide(args))
-        });
         self.register_batch_tools();
     }
 
@@ -3522,12 +3509,7 @@ fn platform_args(
 fn session_requiring_tool(tool_name: &str) -> bool {
     !matches!(
         tool_name,
-        "check_permissions"
-            | "health_report"
-            | "get_guide"
-            | "get_session"
-            | "list_sessions"
-            | "end_session"
+        "check_permissions" | "health_report" | "get_session" | "list_sessions" | "end_session"
     )
 }
 
@@ -3807,7 +3789,7 @@ mod runtime_isolation_tests {
             self.last_args.lock().unwrap().replace(args.clone());
             let result = crate::protocol::ToolResult::text("operation ran");
             // Hover producers attach their own record.
-            if self.def.name == "click" && args["button"] == "none" {
+            if self.def.name == "hover" {
                 return result.with_action_record(
                     crate::action_record::ActionExecutionRecord::cursor_move(
                         crate::action_record::ActionTransport::MacosCgEventHid,
@@ -7607,6 +7589,7 @@ mod capability_tests {
     const TOOLS_REQUIRING_CAPABILITIES: &[&str] = &[
         // pointer
         "click",
+        "hover",
         "drag",
         "scroll",
         "parallel_mouse_drag",
@@ -7644,7 +7627,6 @@ mod capability_tests {
         "get_recording_state",
         // misc
         "check_for_update",
-        "get_guide",
         "probe",
         // Browser binding and CDP
         "get_browser_state",
@@ -8008,13 +7990,7 @@ mod capability_tests {
         // Keys old consumers (Swift Hermes, the .NET driver, etc.)
         // already read — must still be present.
         assert_eq!(entry["name"], "click");
-        // `click` also carries the one-line batching pointer.
-        let description = entry["description"].as_str().unwrap();
-        assert!(
-            description.starts_with("Click an element."),
-            "{description}"
-        );
-        assert!(description.contains("run_steps"), "{description}");
+        assert_eq!(entry["description"], "Click an element.");
         assert!(entry["inputSchema"].is_object());
         assert_eq!(entry["annotations"]["readOnlyHint"], false);
         assert_eq!(entry["annotations"]["destructiveHint"], true);

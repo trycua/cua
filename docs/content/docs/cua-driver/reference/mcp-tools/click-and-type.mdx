@@ -24,7 +24,7 @@ Served by `cua-driver mcp`; see [MCP tools](/cua-driver/reference/mcp-tools) for
 
 ## Click tool
 
-Click by element or pixel, choose a button and count, or hover.
+Click by element or pixel and choose a button and count.
 
 ### `click`
 
@@ -33,9 +33,9 @@ Effect: destructive. Platforms: macOS, Linux, Windows.
 <Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
 <Tab value="macOS">
 
-Use element_token from the latest AX tree for this window. For custom surfaces use visible window screenshot x/y. Right-click on a token uses AXShowMenu. A double-click uses AXOpen where advertised, otherwise the element centre. Middle-click uses its centre. Use show_alternate_ui for supported hover controls. To hover with the real pointer (hover-only controls, tooltips), pass button:"none" and delivery_mode:"foreground" with the window target: it moves the real pointer to that window point without fronting.
+Use element_token from the latest AX tree for this window. For custom surfaces use visible window screenshot x/y. Right-click on a token uses AXShowMenu. A double-click uses AXOpen where advertised, otherwise the element centre. Middle-click uses its centre. Use show_alternate_ui for supported hover controls. To hover, use the hover tool.
 
-A popup press waits up to 1 s for items and leaves the menu open. Prefer set_value for a known choice. Background presses that would raise a web select or covered popup are refused (select_menu_would_raise_window or background_unavailable with popup_menu_would_raise_window). A menu button can raise its window. It waits for 3 s of keyboard and button inactivity and 0.5 s of pointer inactivity. After 8 s, user_busy means nothing was sent. Several known actions: one `run_steps` (`get_guide({topic:"batching"})`).
+A popup press waits up to 1 s for items and leaves the menu open. Prefer set_value for a known choice. Background presses that would raise a web select or covered popup are refused (select_menu_would_raise_window or background_unavailable with popup_menu_would_raise_window). A menu button can raise its window. It waits for 3 s of keyboard and button inactivity and 0.5 s of pointer inactivity. After 8 s, user_busy means nothing was sent.
 
 **macOS parameters**
 
@@ -45,21 +45,21 @@ A popup press waits up to 1 s for items and leaves the menu open. Prefer set_val
 | <span id="click--macos--capture_id"></span>`capture_id` | `string` |  | Optional capture ID from get_window_state or get_desktop_state. With x,y it is consumed atomically; stale or mismatched captures are refused. |
 | <span id="click--macos--count"></span>`count` | `integer` |  | Left clicks (1–3). Default 1. |
 | <span id="click--macos--debug_image_out"></span>`debug_image_out` | `string` |  | Write a screenshot with a crosshair at (x, y) to this path. Needs window_id. |
-| <span id="click--macos--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` |  | Default "background" (no fronting). "foreground" briefly fronts the window, acts, then restores the prior app; needs window_id and is required for modified clicks. With button:"none" and a window target, "background" moves only the agent cursor, and "foreground" moves the real pointer to that window point without fronting so the app sees a hover (x,y stay window screenshot pixels); use it only when nobody is using this screen or the user agreed. Escalate in order: AX element_token, background pixel, foreground, checking state between rungs; a click has no read-back except list-row selection. |
+| <span id="click--macos--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` |  | Default "background" (no fronting). "foreground" briefly fronts the window, acts, then restores the prior app; needs window_id and is required for modified clicks. Escalate in order: AX element_token, background pixel, foreground, checking state between rungs; a click has no read-back except list-row selection. |
 | <span id="click--macos--modifier"></span>`modifier` | `string[]` |  | Modifier keys: cmd, shift, option/alt, ctrl. |
 | <span id="click--macos--pid"></span>`pid` | `integer` |  | Target process ID. Optional with element_token (it carries the pid). |
-| <span id="click--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process. |
 | <span id="click--macos--scope"></span>`scope` | `"window" \| "desktop"` |  | Default "window". "desktop": x,y with no pid/window_id are get_desktop_state screenshot pixels. |
 | <span id="click--macos--window_id"></span>`window_id` | `integer` |  | Target window ID. Omit with element_token. |
 | <span id="click--macos--x"></span>`x` | `number` |  | X in screenshot pixels (get_window_state PNG, or get_desktop_state PNG for a desktop target). |
 | <span id="click--macos--y"></span>`y` | `number` |  | Y in screenshot pixels from the image selected by target. |
+| <span id="click--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process. |
 
 </Tab>
 <Tab value="Linux">
 
 Prefer `pid` and `element_token` from the latest window tree. For a missing or custom-drawn target, use window_id and window screenshot x/y. Out-of-window points are refused. Check window_point and screen_point in the result.
 
-Background pixel clicks try the accessible action or container selection first, then the virtual pointer. A newly opened menu returns popup.window_id for get_window_state. X11 supports left, middle, right and modifiers. Native Wayland accepts only unmodified left clicks. Several known actions: one `run_steps` (`get_guide({topic:"batching"})`).
+Background pixel clicks try the accessible action or container selection first, then the virtual pointer. A newly opened menu returns popup.window_id for get_window_state. X11 supports left, middle, right and modifiers. Native Wayland supports left, right and double clicks but no modifiers. Clicks there that need the pointer require delivery_mode "foreground".
 
 **Linux parameters**
 
@@ -70,7 +70,6 @@ Background pixel clicks try the accessible action or container selection first, 
 | <span id="click--linux--count"></span>`count` | `integer` |  | Number of clicks in one press train: 1 (default), 2 = double-click, 3 = triple-click (line/paragraph selection). There is no separate triple_click tool: pass count: 3 here. Range: 1 to 3. |
 | <span id="click--linux--cursor_id"></span>`cursor_id` | `string` |  | Optional multi-cursor instance id. Default: 'default'. |
 | <span id="click--linux--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` | `"background"` | Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus. |
-| <span id="click--linux--dwell_ms"></span>`dwell_ms` | `integer` |  | X11 button=none hover observation budget in milliseconds. Range: 50 to 5000. |
 | <span id="click--linux--modifier"></span>`modifier` | `string[]` |  | Modifier keys held during the action: cmd, shift, option/alt, ctrl. |
 | <span id="click--linux--pid"></span>`pid` | `integer` |  | Target process ID. Required unless scope is "desktop" or element_token is supplied (the token carries the pid). |
 | <span id="click--linux--scope"></span>`scope` | `"window" \| "desktop"` | `"window"` | Coordinate frame (default "window"). Pass "desktop" with x,y and no pid/window_id for a screen-absolute click in get_desktop_state coordinates. |
@@ -83,7 +82,7 @@ Background pixel clicks try the accessible action or container selection first, 
 
 Use an element_token from this turn's latest get_window_state for UIA actions, including on minimized or hidden windows. Use action:"expand" for a dropdown. For custom surfaces use x/y in the visible window's screenshot. Choose exactly one addressing mode. Window scope requires pid. Desktop scope omits it.
 
-Try background first. Pixel clicks try UIA Invoke before PostMessage. If neither can deliver, background_unavailable signals that foreground input may be needed. Foreground clicks can take focus. debug_image_out is unsupported. Several known actions: one `run_steps` (`get_guide({topic:"batching"})`).
+Try background first. Pixel clicks try UIA Invoke before PostMessage. If neither can deliver, background_unavailable signals that foreground input may be needed. Foreground clicks can take focus. debug_image_out is unsupported.
 
 **Windows parameters**
 
@@ -107,7 +106,7 @@ Try background first. Pixel clicks try UIA Invoke before PostMessage. If neither
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| <span id="click--button"></span>`button` | `"left" \| "right" \| "middle" \| "none"` |  | Default left. Use right for a context menu or none to hover at x/y without pressing. A window target uses screenshot pixels. With no target only the agent cursor moves. Explicit desktop scope moves the real pointer. |
+| <span id="click--button"></span>`button` | `"left" \| "right" \| "middle"` |  | Mouse button. Default "left". |
 | <span id="click--coordinate_space"></span>`coordinate_space` | `object` |  | Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing. |
 | <span id="click--coordinate_space-height"></span>`coordinate_space.height` | `number` |  | Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured. Minimum: 0. |
 | <span id="click--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
@@ -133,7 +132,7 @@ Effect: destructive. Platforms: macOS, Linux, Windows.
 
 Insert at the token or focused element with AXSelectedText. For special keys and shortcuts use press_key. If AX is unsupported or unsafe, use key events within the transport budget. Longer inputs return a safe chunk size. target_focus_unconfirmed means no key was sent.
 
-AX echoes cannot confirm web input. Inspect the screenshot for an unverifiable result or use get_browser_state and browser_cdp with Input.insertText. Some web views refuse background delivery. For embedded web fields, x/y without a token clicks then types. Open closed controls with AX first. Use foreground only if background delivery fails. Several known actions: one `run_steps` (`get_guide({topic:"batching"})`).
+AX echoes cannot confirm web input. Inspect the screenshot for an unverifiable result or use get_browser_state and browser_cdp with Input.insertText. Some web views refuse background delivery. For embedded web fields, x/y without a token clicks then types. Open closed controls with AX first. Use foreground only if background delivery fails.
 
 **macOS parameters**
 
@@ -144,17 +143,17 @@ AX echoes cannot confirm web input. Inspect the screenshot for an unverifiable r
 | <span id="type_text--macos--element_token"></span>`element_token` | `string` |  | Element handle `<snapshot_id>:<row>` from get_window_state: row `[11]` of snapshot s0000002a is "s0000002a:11". |
 | <span id="type_text--macos--locked_input"></span>`locked_input` | `boolean` |  | Send the keys even while the screen is locked, when window_id is its app's only on-screen window and neither an element nor x,y is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses. |
 | <span id="type_text--macos--pid"></span>`pid` | `integer` |  | Target process ID. |
-| <span id="type_text--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process. |
 | <span id="type_text--macos--scope"></span>`scope` | `"window" \| "desktop"` | `"window"` | "desktop" with no pid/window_id types into the frontmost app. |
 | <span id="type_text--macos--text"></span>`text` | `string` | required | Text to insert. |
 | <span id="type_text--macos--window_id"></span>`window_id` | `integer` |  | Window ID. Omit with element_token. |
 | <span id="type_text--macos--x"></span>`x` | `number` |  | Screenshot-pixel X of the field (get_window_state PNG, as in click). With y and no element_token, pixel-clicks to focus, then types. |
 | <span id="type_text--macos--y"></span>`y` | `number` |  | Screenshot-pixel Y (see x). |
+| <span id="type_text--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process. |
 
 </Tab>
 <Tab value="Linux">
 
-Type via AT-SPI or key events. Foreground input can change focus. Several known actions: one `run_steps` (`get_guide({topic:"batching"})`).
+Type via AT-SPI or key events. Foreground input can change focus.
 
 **Linux parameters**
 
@@ -178,7 +177,7 @@ Insert text at the focused control, or supply element_token to replace the UIA v
 
 Foreground input can replace the exact focused, writable, empty UIA Document when supported. This checks value and caret, but may lose formatting or undo history. Packaged Notepad instead gets the text at the caret or over the selection, with formatting and undo kept. A browser echo cannot prove renderer acceptance. After the write starts, inspect an unverifiable outcome before retrying. No automatic native replay.
 
-delay_ms=0 batches up to 16 UTF-16 units. A positive delay paces keys for autocomplete. Remaining text after partial acceptance is paced. UIA writes are atomic. Several known actions: one `run_steps` (`get_guide({topic:"batching"})`).
+delay_ms=0 batches up to 16 UTF-16 units. A positive delay paces keys for autocomplete. Remaining text after partial acceptance is paced. UIA writes are atomic.
 
 **Windows parameters**
 
@@ -230,9 +229,9 @@ Effect: destructive. Platforms: macOS, Linux, Windows.
 <Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
 <Tab value="macOS">
 
-Press and release one key (return, tab, escape, arrows, space, delete, home, end, pageup, pagedown, f1–f12, letter or digit). Background posts to the pid or uses menu shortcut handling. Foreground requires window_id and sends HID events.
+Press and release one key (return, tab, escape, arrows, space, delete, home, end, pageup, pagedown, f1–f12, letter or digit). For a shortcut, pass modifiers (key "c", modifiers ["cmd"]) or one string ("cmd+c"). Background posts to the pid or uses menu shortcut handling. Foreground requires window_id and sends HID events.
 
-An element_token focuses that element first. target_focus_unconfirmed means no key was sent. On covered popup buttons, background up, down, space or return can fail with background_unavailable (popup_menu_would_raise_window). Use set_value for the option. A native AX value or selection change confirms the key. Otherwise the effect is unverifiable. Several known actions: one `run_steps` (`get_guide({topic:"batching"})`).
+An element_token focuses that element first. target_focus_unconfirmed means no key was sent. On covered popup buttons, background up, down, space or return can fail with background_unavailable (popup_menu_would_raise_window). Use set_value for the option. A native AX value or selection change confirms the key. Otherwise the effect is unverifiable.
 
 **macOS parameters**
 
@@ -243,16 +242,16 @@ An element_token focuses that element first. target_focus_unconfirmed means no k
 | <span id="press_key--macos--locked_input"></span>`locked_input` | `boolean` |  | Send the keys even while the screen is locked, when window_id is its app's only on-screen window and neither an element nor x,y is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses. |
 | <span id="press_key--macos--modifiers"></span>`modifiers` | `string[]` |  | cmd, shift, option/alt, ctrl, fn. |
 | <span id="press_key--macos--pid"></span>`pid` | `integer` |  | Target process ID. |
-| <span id="press_key--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process. |
 | <span id="press_key--macos--scope"></span>`scope` | `"window" \| "desktop"` | `"window"` | "desktop" with no pid/window_id sends to the frontmost app. |
 | <span id="press_key--macos--window_id"></span>`window_id` | `integer` |  | Target window; required for foreground. Does not raise by itself. |
 | <span id="press_key--macos--x"></span>`x` | `number` |  | Screenshot-pixel X: pixel-click to focus, then send the key. With y, no element_token. |
 | <span id="press_key--macos--y"></span>`y` | `number` |  | Screenshot-pixel Y (see x). |
+| <span id="press_key--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process. |
 
 </Tab>
 <Tab value="Linux">
 
-Press and release a key in the target window. Several known actions: one `run_steps` (`get_guide({topic:"batching"})`).
+Press and release a key in the target window. For a shortcut, pass modifiers (key "c", modifiers ["ctrl"]) or one string ("ctrl+c").
 
 **Linux parameters**
 
@@ -273,7 +272,7 @@ Press and release a key in the target window. Several known actions: one `run_st
 
 Press and release one key. Specify window_id when the pid owns multiple windows. Background uses PostMessage or a matching UIA accelerator for XAML shortcuts. Use modifiers for chords.
 
-With element_token, foreground focuses the control first. Background posts to the exact native HWND without establishing focus for later keys. WebView targets may use a focus click. Unsafe background delivery returns background_unavailable. Several known actions: one `run_steps` (`get_guide({topic:"batching"})`).
+With element_token, foreground focuses the control first. Background posts to the exact native HWND without establishing focus for later keys. WebView targets may use a focus click. Unsafe background delivery returns background_unavailable.
 
 **Windows parameters**
 
@@ -336,9 +335,9 @@ For a Finder file name cell pass the full name including extension. Renaming use
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| <span id="set_value--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process. |
 | <span id="set_value--macos--value"></span>`value` | `string` | required | New value, coerced to the element's type. |
 | <span id="set_value--macos--window_id"></span>`window_id` | `integer` |  | Window ID. Omit with element_token. |
+| <span id="set_value--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process. |
 
 </Tab>
 <Tab value="Linux">

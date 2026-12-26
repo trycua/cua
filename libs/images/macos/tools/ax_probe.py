@@ -170,7 +170,7 @@ async def run(url: str, token: str, log: list[dict[str, Any]]) -> bool:
             # for it to arrive; it must return promptly.
             try:
                 await asyncio.wait_for(
-                    call("click", {"button": "none", "x": 200, "y": 200, "session": "ax-probe"}),
+                    call("hover", {"x": 200, "y": 200, "session": "ax-probe"}),
                     timeout=30,
                 )
             except asyncio.TimeoutError:

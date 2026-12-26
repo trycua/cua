@@ -44,8 +44,8 @@ use crate::image_utils::CapturedImage;
 use crate::observations::{Observations, SnapshotPayload};
 use state::StatePlan;
 use turn::{
-    capture_after, capture_turn, presses_button, resolve_click_point, strip_internal_keys,
-    write_phase_artifacts, write_turn, TurnCapture,
+    capture_after, capture_turn, resolve_click_point, strip_internal_keys, write_phase_artifacts,
+    write_turn, TurnCapture,
 };
 use video::{VideoBackend, VideoMetadata};
 
@@ -610,7 +610,7 @@ impl RecordingSession {
         let args = strip_internal_keys(args).into_owned();
         use crate::tool_args::ArgsExt;
         let pid = args.opt_i64("pid");
-        let click = presses_button(tool_name, &args);
+        let click = tool_name == "click";
         let source = self.source.get();
         let element = pid.and_then(|pid| source?.element(pid, &args, click));
         let window_id = element

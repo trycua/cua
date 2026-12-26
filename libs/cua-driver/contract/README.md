@@ -34,7 +34,7 @@ It also covers the portable whole-desktop loop:
 - `set_window_frame` for exact, read-back-verified top-level window geometry
 - `invoke_menu` for an exact native application-menu path resolved live at each hop
 - `click` with an exact per-call window or desktop `target`, `count` and `button`
-  (use `none` with coordinates to hover)
+- `hover` to move the pointer over a point without clicking
 - `drag` and `scroll` in native desktop coordinates
 - `type_text` and `press_key` against the foreground application, including
   shortcuts with `modifiers`
@@ -103,7 +103,7 @@ Compatibility is tracked separately at each boundary:
 
 | Field | Current | Meaning |
 | --- | --- | --- |
-| `contract_version` | `0.11.0` | Generated manifest and typed SDK shape |
+| `contract_version` | `0.12.0` | Generated manifest and typed SDK shape |
 | `tools_list_schema_version` | `1` | cua-driver `tools/list` extension shape |
 | `capability_version` | `1` | Additive capability-token vocabulary |
 | `mcp_protocol_version` | `2025-06-18` | Legacy `initialize.params.protocolVersion` and loopback HTTP compatibility version; modern stdio negotiation is endpoint-owned |

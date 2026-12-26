@@ -28,7 +28,7 @@
 use arbitrary::Unstructured;
 use cua_driver_contract::{
     ClickInput, ClipboardReadInput, ClipboardWriteInput, DragInput, EndSessionInput,
-    GetAgentCursorStateInput, GetDesktopStateInput, GetSessionInput, InvokeMenuInput,
+    GetAgentCursorStateInput, GetDesktopStateInput, GetSessionInput, HoverInput, InvokeMenuInput,
     ListSessionsInput, PressKeyInput, ScrollInput, SetAgentCursorInput, SetWindowFrameInput,
     StartSessionInput, ToolInput, TypeTextInput,
 };
@@ -479,6 +479,7 @@ typed_inputs!(
     SetWindowFrameInput,
     InvokeMenuInput,
     ClickInput,
+    HoverInput,
     DragInput,
     ScrollInput,
     TypeTextInput,

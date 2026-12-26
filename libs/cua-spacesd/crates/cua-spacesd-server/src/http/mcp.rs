@@ -273,7 +273,7 @@ mod tests {
             headers.insert(AGENT_SESSION_HEADER, HeaderValue::from_str(a).unwrap());
         }
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "click", "arguments": {"button": "none", "x": 10, "y": 10}}});
+            "params": {"name": "hover", "arguments": {"x": 10, "y": 10}}});
         let response = handle(
             State(state.clone()),
             Method::POST,

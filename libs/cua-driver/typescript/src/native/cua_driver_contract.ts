@@ -1073,8 +1073,7 @@ const FfiConverterTypeInputDeliveryMode = (() => {
 export enum ClickButton {
     Left,
     Right,
-    Middle,
-    None
+    Middle
 }
 
 const FfiConverterTypeClickButton = (() => {
@@ -1086,7 +1085,6 @@ const FfiConverterTypeClickButton = (() => {
                 case 1: return ClickButton.Left;
                 case 2: return ClickButton.Right;
                 case 3: return ClickButton.Middle;
-                case 4: return ClickButton.None;
                 default: throw new UniffiInternalError.UnexpectedEnumCase();
             }
         }
@@ -1095,7 +1093,6 @@ const FfiConverterTypeClickButton = (() => {
                 case ClickButton.Left: return ordinalConverter.write(1, into);
                 case ClickButton.Right: return ordinalConverter.write(2, into);
                 case ClickButton.Middle: return ordinalConverter.write(3, into);
-                case ClickButton.None: return ordinalConverter.write(4, into);
             }
         }
         allocationSize(value: TypeName): number {
@@ -2894,6 +2891,82 @@ const FfiConverterTypeGetWindowStateInput = (() => {
     return new FFIConverter();
 })();
 
+export type HoverInput = {
+    /**
+     * Destination X in screenshot pixels: the target window's own screenshot for a window
+     * target, the get_desktop_state screenshot for a desktop target.
+     */
+    x: number,
+    /**
+     * Destination Y, in the same screenshot as `x`.
+     */
+    y: number,
+    /**
+     * Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
+     * primary desktop (`kind="desktop"`, `display_id="primary"`).
+     */
+    target?: ActionTarget,
+    /**
+     * `background` (default for a window) never moves the user's pointer. `foreground` may
+     * move the real pointer to the point and leave it there. A desktop target always moves the
+     * real pointer, so it refuses `background`.
+     */
+    deliveryMode?: InputDeliveryMode,
+    /**
+     * For multi-call work, prefer a short public session label and repeat it on every call that
+     * accepts it.
+     */
+    session?: string
+}
+
+/**
+ * Generated factory for {@link HoverInput} record objects.
+ */
+export const HoverInput = (() => {
+    const defaults = () => ({
+        deliveryMode: undefined,
+    });
+    const create = (() => {
+        return uniffiCreateRecord<HoverInput, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<HoverInput>,
+    });
+})();
+
+const FfiConverterTypeHoverInput = (() => {
+    type TypeName = HoverInput;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                x: FfiConverterFloat64.read(from),
+                y: FfiConverterFloat64.read(from),
+                target: FfiConverterOptionalTypeActionTarget.read(from),
+                deliveryMode: FfiConverterOptionalTypeInputDeliveryMode.read(from),
+                session: FfiConverterOptionalString.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterFloat64.write(value.x, into);
+            FfiConverterFloat64.write(value.y, into);
+            FfiConverterOptionalTypeActionTarget.write(value.target, into);
+            FfiConverterOptionalTypeInputDeliveryMode.write(value.deliveryMode, into);
+            FfiConverterOptionalString.write(value.session, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterFloat64.allocationSize(value.x) +
+             FfiConverterFloat64.allocationSize(value.y) +
+             FfiConverterOptionalTypeActionTarget.allocationSize(value.target) +
+             FfiConverterOptionalTypeInputDeliveryMode.allocationSize(value.deliveryMode) +
+             FfiConverterOptionalString.allocationSize(value.session);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
 /**
  * Exact, immediate-child application menu path to resolve and invoke through
  * the operating system's accessibility API. Path labels are matched after
@@ -2934,6 +3007,7 @@ export type InvokeMenuInput = {
  */
 export const InvokeMenuInput = (() => {
     const defaults = () => ({
+        deliveryMode: undefined,
     });
     const create = (() => {
         return uniffiCreateRecord<InvokeMenuInput, ReturnType<typeof defaults>>(defaults);
@@ -6027,6 +6101,7 @@ export default Object.freeze({
     FfiConverterTypeGetDesktopStateInput,
     FfiConverterTypeGetSessionInput,
     FfiConverterTypeGetWindowStateInput,
+    FfiConverterTypeHoverInput,
     FfiConverterTypeInputDeliveryMode,
     FfiConverterTypeInvokeMenuInput,
     FfiConverterTypeListAppsInput,

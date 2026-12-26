@@ -4190,7 +4190,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         |tool| match tool.operation {
             Activate => pid_window_guarded(tool, &pid_window_candidates),
             Menu => screen_lock_guarded(crate::security_prompt::SecurityPromptGuardTool::new(tool)),
-            Click | Drag | TypeText | PressKey | SetValue | Scroll => {
+            Click | Hover | Drag | TypeText | PressKey | SetValue | Scroll => {
                 screen_lock_guarded(pid_window_guarded_tool(
                     crate::security_prompt::SecurityPromptGuardTool::new(tool),
                     &pid_window_candidates,

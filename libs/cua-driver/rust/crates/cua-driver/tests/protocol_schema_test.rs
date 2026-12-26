@@ -222,6 +222,7 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
     }
     const DELIVERY_MODE_TOOLS: &[&str] = &[
         "click",
+        "hover",
         "drag",
         "type_text",
         "press_key",
@@ -259,7 +260,7 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
         schema_tools, expected_tools,
         "unexpected delivery_mode schema set"
     );
-    for action in ["click", "type_text", "press_key", "scroll", "drag"] {
+    for action in ["click", "hover", "type_text", "press_key", "scroll", "drag"] {
         let scope = &properties(action)["scope"];
         assert!(
             enum_contains(scope, "window") && enum_contains(scope, "desktop"),

@@ -500,8 +500,8 @@ fn harness_winui3_type_text_preserves_isolated_cursor_glide() {
                     );
 
                     let move_away = driver.call(
-                        "click",
-                        serde_json::json!({"button":"none", "x": start.0, "y": start.1}),
+                        "hover",
+                        serde_json::json!({"x": start.0, "y": start.1}),
                     );
                     assert!(
                         !move_away.is_error(),

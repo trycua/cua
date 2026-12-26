@@ -125,8 +125,8 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
 
         call_ok(
             &mut driver,
-            "click",
-            serde_json::json!({"button":"none",
+            "hover",
+            serde_json::json!({
                 "session": SESSION,
                 "x": center_x - 180.0,
                 "y": center_y - 80.0
@@ -137,16 +137,16 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
         // The verbose session badge stays fully visible for two seconds, so
         // this settle stays inside that window.
         settle(900);
-        // On macOS the pixel oracle reads a recorded `click(button="none")` turn's
-        // `after.png`. Because the initial `click(button="none")` returns immediately
+        // On macOS the pixel oracle reads a recorded `hover` turn's
+        // `after.png`. Because the initial `hover` returns immediately
         // while the 420 ms glide is still starting, issue a zero-distance
         // follow-up move after the settle so the newest `after.png` captures
         // the landed cursor and badge.
         #[cfg(target_os = "macos")]
         call_ok(
             &mut driver,
-            "click",
-            serde_json::json!({"button":"none",
+            "hover",
+            serde_json::json!({
                 "session": SESSION,
                 "x": center_x - 180.0,
                 "y": center_y - 80.0
@@ -330,7 +330,7 @@ impl FirstAction {
 /// A declared session's first recorded actions, a keyboard action, a semantic
 /// accessibility action and a coordinate action, each show its agent cursor
 /// in the recorded MP4, and the first one shows the session badge with it.
-/// No `click(button="none")` comes first: the keyboard action is the cursor's first
+/// No `hover` comes first: the keyboard action is the cursor's first
 /// placement.
 #[test]
 #[ignore]
@@ -456,8 +456,8 @@ fn session_first_actions_show_pointer_and_badge_in_the_video() {
         let parking = parking_point((screen_width, screen_height), &places);
         call_ok(
             &mut driver,
-            "click",
-            serde_json::json!({"button":"none", "session": session, "x": parking.0, "y": parking.1}),
+            "hover",
+            serde_json::json!({"session": session, "x": parking.0, "y": parking.1}),
         );
         settle(ACTION_DWELL_MS);
         call_ok(

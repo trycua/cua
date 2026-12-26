@@ -195,8 +195,8 @@
      "description": "Save the screenshot from a tool response"
     },
     {
-     "command": "cua-driver call --text get_guide '{\"topic\":\"overview\"}'",
-     "description": "Print a tool's text output (guides, summaries) instead of its structured JSON"
+     "command": "cua-driver call --text list_windows",
+     "description": "Print a tool's text output instead of its structured JSON"
     },
     {
      "command": "cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725,\"since\":\"s0000002a\"}'",
@@ -210,7 +210,7 @@
    "flags": [
     {
      "default_value": false,
-     "help": "Print the result's text content instead of its structured JSON, for tools whose output is text (for example get_guide).",
+     "help": "Print the result's text content instead of its structured JSON.",
      "name": "text",
      "short_name": null
     }

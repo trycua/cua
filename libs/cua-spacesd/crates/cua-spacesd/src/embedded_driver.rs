@@ -439,9 +439,8 @@ impl EmbeddedDriver {
         .await
         .map_err(|e| format!("couldn't read the screen: {e}"))?;
         self.call(
-            "click",
+            "hover",
             serde_json::json!({
-                "button": "none",
                 "x": 200,
                 "y": 200,
                 "scope": "window",

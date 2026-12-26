@@ -515,6 +515,7 @@ fn is_computer(server: Option<&str>, key: &str) -> bool {
         || matches!(
             key,
             "click"
+                | "hover"
                 | "double_click"
                 | "right_click"
                 | "type_text"
@@ -544,7 +545,7 @@ fn computer_row(key: &str, input: &Value) -> ToolRow {
     let input = input.get("arguments").unwrap_or(input);
     let k = key.strip_prefix("computer_").unwrap_or(key);
     match k {
-        "click" if input["button"] == "none" => row(c, "Moved the cursor", ""),
+        "hover" => row(c, "Moved the cursor", ""),
         "click" if input["button"] == "right" => row(c, "Right-clicked", ""),
         "click" if input["count"] == 2 => row(c, "Double-clicked", ""),
         "click" => row(c, "Clicked", ""),
@@ -608,7 +609,7 @@ mod tests {
     #[test]
     fn direct_and_relayed_computer_rows_report_gestures_and_omit_page_data() {
         for (name, args, line) in [
-            ("click", json!({"button":"none"}), "Moved the cursor"),
+            ("hover", json!({"x":1,"y":2}), "Moved the cursor"),
             ("click", json!({"button":"right"}), "Right-clicked"),
             ("click", json!({"count":2}), "Double-clicked"),
             (

@@ -151,6 +151,28 @@ def test_sdk_and_embedded_or_workflow_paths_return_true(touched):
     assert touched in reason
 
 
+@pytest.mark.parametrize(
+    "touched",
+    [
+        ".github/scripts/flaky/flaky.sh",
+        ".github/scripts/flaky/flaky.py",
+        ".github/scripts/flaky/timings.py",
+        ".github/actions/flaky-upload/action.yml",
+        ".github/actions/apt-install/action.yml",
+    ],
+)
+def test_gated_sdk_flaky_and_apt_install_prefixes_return_true(touched):
+    api, _ = make_api()
+    changed, reason = scope.decide(
+        PUSH_ENV,
+        api=api,
+        diff_fn=lambda b, h: ["libs/cua-driver/rust/crates/cua-driver/src/lib.rs", touched],
+    )
+    assert scope.is_cua_path(touched) is True
+    assert changed is True
+    assert touched in reason
+
+
 def test_superseded_cancelled_run_is_ignored_so_intermediate_cua_change_is_kept():
     runs = [
         # Current run itself and a newer run must be ignored.
@@ -369,16 +391,17 @@ def test_ci_cua_sdk_skips_only_sdk_only_jobs_on_push_when_unchanged():
         assert not (set(needs) & gated), f"kept job {job_id} must not depend on gated job"
 
 
-def test_ci_cua_sdk_node_guards_rust_setup_steps_on_linux():
+def test_ci_cua_sdk_node_guards_only_protoc_on_linux():
+    """Linux node smoke still compiles cua_node_runtime.node via build-node-runtime.mjs."""
     wf = _load(SDK_WF)
     steps = wf["jobs"]["node"]["steps"]
     by_uses = {s.get("uses"): s for s in steps if "uses" in s}
+    assert by_uses["./.github/actions/setup-protoc"].get("if") == "runner.os != 'Linux'"
     for action in (
-        "./.github/actions/setup-protoc",
         "dtolnay/rust-toolchain@1.97.1",
         "./.github/actions/rust-cache",
     ):
-        assert by_uses[action].get("if") == "runner.os != 'Linux'", action
+        assert "if" not in by_uses[action], f"{action} must stay active on Linux for build-node-runtime.mjs"
 
 
 # ---- cd-cua-spaces-build.yml slice cache pre-check -------------------------

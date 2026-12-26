@@ -881,16 +881,16 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: ./.github/actions/linux-rust-prep
+      # Linux unpacks shared builds and still compiles cua_node_runtime.node
+      # (build-node-runtime.mjs), which needs Rust and rust-cache but not protoc.
       - name: Install protoc
         if: runner.os != 'Linux'
         uses: ./.github/actions/setup-protoc
       - uses: dtolnay/rust-toolchain@1.97.1
-        if: runner.os != 'Linux'
       # On macOS the same family as the swift job (the same release cua-sdk
       # and fixtures), saved even when a step fails or times out.
       - uses: ./.github/actions/rust-cache
         id: cache
-        if: runner.os != 'Linux'
         with:
           workspaces: libs/cua
           shared-key: ${{ runner.os == 'macOS' && 'cua-sdk-swift' || '' }}

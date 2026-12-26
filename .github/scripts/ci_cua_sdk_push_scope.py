@@ -50,13 +50,16 @@ CUA_PREFIXES: tuple[str, ...] = (
     # Cargo merges parent .cargo/config.toml files into libs/cua builds.
     ".cargo/",
     "libs/.cargo/",
-    # Local actions and nextest/flaky configuration used by gated SDK jobs.
+    # Local actions and nextest/flaky scripts and configuration used by gated SDK jobs.
+    ".github/actions/apt-install/",
     ".github/actions/linux-rust-prep/",
     ".github/actions/setup-protoc/",
     ".github/actions/rust-cache/",
     ".github/actions/rust-cache-save/",
     ".github/actions/nextest/",
+    ".github/actions/flaky-upload/",
     ".github/flaky/",
+    ".github/scripts/flaky/",
 )
 
 # Exact files whose changes require running the SDK-only jobs.

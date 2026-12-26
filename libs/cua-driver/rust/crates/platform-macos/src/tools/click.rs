@@ -3201,7 +3201,9 @@ struct PendingAxGather<T>(Option<tokio::task::JoinHandle<T>>);
 
 impl<T> PendingAxGather<T> {
     async fn take_result(&mut self) -> Option<T> {
-        self.0.take()?.await.ok()
+        let result = self.0.as_mut()?.await.ok();
+        self.0 = None;
+        result
     }
 }
 
@@ -4764,5 +4766,51 @@ mod tests {
         assert!(usable_pregathered_ax(PxFrameSource::Cached, make_pre(), false, 10, 20).is_none());
         assert!(usable_pregathered_ax(PxFrameSource::Cached, make_pre(), true, 11, 20).is_none());
         assert!(usable_pregathered_ax(PxFrameSource::Cached, make_pre(), true, 10, 21).is_none());
+    }
+
+    #[tokio::test]
+    async fn pending_ax_gather_aborts_task_when_dropped_mid_await() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        struct MarkDropped(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for MarkDropped {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let mut done = PendingAxGather(Some(tokio::spawn(async { 7u32 })));
+        assert_eq!(done.take_result().await, Some(7));
+        assert_eq!(done.take_result().await, None);
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+        let completed = Arc::new(AtomicBool::new(false));
+        let completed_flag = Arc::clone(&completed);
+
+        let mut pending = PendingAxGather(Some(tokio::spawn(async move {
+            let _guard = MarkDropped(Some(dropped_tx));
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+            completed_flag.store(true, Ordering::SeqCst);
+        })));
+
+        started_rx.await.expect("spawned task must start");
+        tokio::select! {
+            biased;
+            _ = pending.take_result() => panic!("pending task cannot complete"),
+            _ = tokio::task::yield_now() => {}
+        }
+        drop(pending);
+
+        tokio::time::timeout(Duration::from_secs(2), dropped_rx)
+            .await
+            .expect("dropping PendingAxGather mid-await must abort task")
+            .expect("abort must drop task guard");
+        assert!(!completed.load(Ordering::SeqCst));
     }
 }

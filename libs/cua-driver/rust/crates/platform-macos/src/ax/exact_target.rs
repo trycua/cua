@@ -864,7 +864,12 @@ pub(crate) fn gather_ax_background_facts(
             // Electron/Chromium apps may need per-process-lifetime enablement
             // before their AX windows and subtrees are materialized.
             if matches!(
-                super::enablement::ensure_chromium_ax_enabled_within(pid, app, None),
+                super::enablement::ensure_chromium_ax_enabled_within(
+                    pid,
+                    app,
+                    None,
+                    super::enablement::WebContentWaitBudget::FullWindow,
+                ),
                 super::enablement::ChromiumEnablement::Stopped(
                     super::responsiveness::AxIpcStop::AppUnresponsive
                 )

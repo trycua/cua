@@ -136,53 +136,62 @@ fn resolve_with_info(
     window_id: u32,
 ) -> Result<(WindowPxFrame, crate::windows::WindowDescription), PxFrameError> {
     let info = crate::windows::describe_window(window_id)
-        .filter(|w| {
-            pid.is_none_or(|pid| w.pid == pid) && w.bounds.width > 0. && w.bounds.height > 0.
-        })
+        .filter(|w| valid_window_info(w, pid))
         .ok_or(PxFrameError::WindowNotFound { window_id })?;
+    let (frame, _) = resolve_frame_for_info(window_id, &info)?;
+    Ok((frame, info))
+}
+
+fn valid_window_info(window: &crate::windows::WindowDescription, pid: Option<i32>) -> bool {
+    pid.is_none_or(|pid| window.pid == pid) && window.bounds.width > 0. && window.bounds.height > 0.
+}
+
+fn resolve_frame_for_info(
+    window_id: u32,
+    info: &crate::windows::WindowDescription,
+) -> Result<(WindowPxFrame, bool), PxFrameError> {
     let cached = cua_driver_core::desktop_state::DesktopMode::foreground()
-        .then(|| crate::capture::cached_window_dimensions(&info))
+        .then(|| crate::capture::cached_window_dimensions(info))
         .flatten();
+    resolve_frame_for_info_with(
+        window_id,
+        info,
+        || cached,
+        || crate::capture::computed_window_size(info),
+        || capture_window_dimensions(window_id, info),
+    )
+}
+
+fn resolve_frame_for_info_with(
+    window_id: u32,
+    info: &crate::windows::WindowDescription,
+    cached_size: impl FnOnce() -> Option<(u32, u32)>,
+    computed_size: impl FnOnce() -> Option<((u32, u32), f64)>,
+    capture_size: impl FnOnce() -> Result<(u32, u32), PxFrameError>,
+) -> Result<(WindowPxFrame, bool), PxFrameError> {
+    let cached = cached_size();
     // The computed scale comes from the display, not from pixels, so there is
     // no capture of another surface to pair with these bounds and nothing for
     // `validate_capture_frame` to check. Sheets, panels and every other window
     // where a capture can disagree with the bounds (#2237, #9254) are measured
     // below instead.
     if cached.is_none() {
-        if let Some((native_size, scale)) = crate::capture::computed_window_size(&info) {
-            let bounds = info.bounds.clone();
+        if let Some((native_size, scale)) = computed_size() {
             return Ok((
                 WindowPxFrame {
-                    bounds,
+                    bounds: info.bounds.clone(),
                     scale,
                     native_size,
                 },
-                info,
+                false,
             ));
         }
     }
     // Keep raw pixels on a miss. Encoding a PNG to immediately decode its
     // dimensions used to dominate this branch.
-    let native_size = match cached {
-        Some(size) => size,
-        None => {
-            let off_space = crate::windows::on_current_space_for_description(&info) == Some(false);
-            let deadline =
-                std::time::Instant::now() + crate::capture::DEFAULT_WINDOW_CAPTURE_TIMEOUT;
-            crate::capture::screenshot_window_image_within(
-                window_id,
-                deadline,
-                off_space,
-                Some(info.clone()),
-                0,
-            )
-            .result
-            .and_then(|raw| raw.dimensions())
-            .map_err(|e| PxFrameError::CaptureUnavailable {
-                window_id,
-                reason: e.to_string(),
-            })?
-        }
+    let (native_size, captured) = match cached {
+        Some(size) => (size, false),
+        None => (capture_size()?, true),
     };
     let bounds = info.bounds.clone();
     let scale = validate_capture_frame(window_id, &bounds, native_size.0, native_size.1)?;
@@ -192,8 +201,77 @@ fn resolve_with_info(
             scale,
             native_size,
         },
-        info,
+        captured,
     ))
+}
+
+fn capture_window_dimensions(
+    window_id: u32,
+    info: &crate::windows::WindowDescription,
+) -> Result<(u32, u32), PxFrameError> {
+    let off_space = crate::windows::on_current_space_for_description(info) == Some(false);
+    let deadline = std::time::Instant::now() + crate::capture::DEFAULT_WINDOW_CAPTURE_TIMEOUT;
+    crate::capture::screenshot_window_image_within(
+        window_id,
+        deadline,
+        off_space,
+        Some(info.clone()),
+        0,
+    )
+    .result
+    .and_then(|raw| raw.dimensions())
+    .map_err(|e| PxFrameError::CaptureUnavailable {
+        window_id,
+        reason: e.to_string(),
+    })
+}
+
+fn resolve_with_on_screen_via(
+    pid: Option<i32>,
+    window_id: u32,
+    list_on_screen: impl FnOnce() -> Vec<crate::windows::WindowDescription>,
+    describe: impl FnOnce(u32) -> Option<crate::windows::WindowDescription>,
+    cached_size: impl FnOnce(&crate::windows::WindowDescription) -> Option<(u32, u32)>,
+    computed_size: impl FnOnce(&crate::windows::WindowDescription) -> Option<((u32, u32), f64)>,
+    capture_size: impl FnOnce(&crate::windows::WindowDescription) -> Result<(u32, u32), PxFrameError>,
+) -> Result<
+    (
+        WindowPxFrame,
+        crate::windows::WindowDescription,
+        Option<Vec<crate::windows::WindowDescription>>,
+    ),
+    PxFrameError,
+> {
+    if window_id == 0 {
+        return Err(PxFrameError::WindowNotFound { window_id });
+    }
+    let listed = list_on_screen();
+    let (info, from_listed) = match listed
+        .iter()
+        .find(|w| w.window_id == window_id && w.layer >= 0)
+        .cloned()
+    {
+        Some(info) => (info, true),
+        None => (
+            describe(window_id).ok_or(PxFrameError::WindowNotFound { window_id })?,
+            false,
+        ),
+    };
+    if !valid_window_info(&info, pid) {
+        return Err(PxFrameError::WindowNotFound { window_id });
+    }
+    let (frame, captured) = resolve_frame_for_info_with(
+        window_id,
+        &info,
+        || cached_size(&info),
+        || computed_size(&info),
+        || capture_size(&info),
+    )?;
+    // Discard `listed` whenever we fell back to a screenshot capture (which
+    // may have blocked/yielded) or to `describe_window` (meaning `window_id`
+    // was absent from `listed` at layer >= 0), so downstream occlusion checks
+    // always read fresh.
+    Ok((frame, info, (from_listed && !captured).then_some(listed)))
 }
 
 /// The shared refusal for a pixel action whose window cannot be framed.
@@ -291,6 +369,56 @@ pub(crate) async fn resolve_or_refuse_with_info(
 ) -> Result<(WindowPxFrame, crate::windows::WindowDescription), ToolResult> {
     match cua_driver_core::desktop_state::spawn_blocking(move || {
         resolve_with_info(Some(pid), window_id)
+    })
+    .await
+    {
+        Ok(Ok(resolved)) => Ok(resolved),
+        Ok(Err(e)) => Err(refusal(&e)),
+        Err(e) => Err(ToolResult::error(format!(
+            "window frame lookup for window_id {window_id} failed: {e}. Not dispatching."
+        ))),
+    }
+}
+
+/// Like [`resolve_or_refuse_with_info`], capturing `on_screen_descriptions()`
+/// once and extracting `window_id` from it so background pixel clicks do not
+/// issue separate `describe_window` and `on_screen_descriptions` IPCs.
+///
+/// Falls back to `describe_window` when `window_id` is absent from the
+/// on-screen layer `>= 0` list, and returns an empty `OnScreenWindows` if a
+/// screenshot capture or `describe_window` fallback was needed.
+pub(crate) async fn resolve_or_refuse_with_on_screen(
+    pid: i32,
+    window_id: u32,
+) -> Result<
+    (
+        WindowPxFrame,
+        crate::windows::WindowDescription,
+        crate::windows::OnScreenWindows,
+    ),
+    ToolResult,
+> {
+    match cua_driver_core::desktop_state::spawn_blocking(move || {
+        let snap = cua_driver_core::desktop_state::desktop().snapshot();
+        let stamp = (snap.windows_epoch, snap.epoch);
+        let (frame, info, listed) = resolve_with_on_screen_via(
+            Some(pid),
+            window_id,
+            crate::windows::on_screen_descriptions,
+            crate::windows::describe_window,
+            |info| {
+                cua_driver_core::desktop_state::DesktopMode::foreground()
+                    .then(|| crate::capture::cached_window_dimensions(info))
+                    .flatten()
+            },
+            crate::capture::computed_window_size,
+            |info| capture_window_dimensions(window_id, info),
+        )?;
+        let on_screen = match listed {
+            Some(windows) => crate::windows::OnScreenWindows::from_captured(windows, stamp),
+            None => crate::windows::OnScreenWindows::default(),
+        };
+        Ok((frame, info, on_screen))
     })
     .await
     {
@@ -403,6 +531,128 @@ mod tests {
                 .unwrap()
                 .contains("list_windows"),
             "the refusal must name the retry path"
+        );
+    }
+
+    #[test]
+    fn px_frame_with_on_screen_reuses_listed_window_and_falls_back_for_offscreen() {
+        let make = |id, pid, layer, is_on_screen| crate::windows::WindowDescription {
+            window_id: id,
+            pid,
+            app_name: "App".into(),
+            title: "Main".into(),
+            bounds: WindowBounds {
+                x: 10.0,
+                y: 20.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer,
+            is_on_screen,
+            alpha: 1.0,
+        };
+
+        // On-screen layer-0 window: 1 list call, 0 describe calls, snapshot retained.
+        let mut list_calls = 0usize;
+        let on_screen = make(10, 42, 0, true);
+        let (frame, info, kept) = resolve_with_on_screen_via(
+            Some(42),
+            10,
+            || {
+                list_calls += 1;
+                vec![on_screen.clone()]
+            },
+            |_| panic!("must not call describe_window when window is listed at layer >= 0"),
+            |_| None,
+            |_| Some(((800, 600), 2.0)),
+            |_| panic!("must not capture when computed_window_size succeeds"),
+        )
+        .expect("resolved from on-screen list");
+        assert_eq!(list_calls, 1);
+        assert_eq!(frame.scale, 2.0);
+        assert_eq!(info.window_id, 10);
+        assert_eq!(kept.as_ref().map(Vec::len), Some(1));
+
+        // Capture fallback discards the pre-capture on-screen list.
+        let (_, _, kept_after_capture) = resolve_with_on_screen_via(
+            Some(42),
+            10,
+            || vec![on_screen.clone()],
+            |_| panic!("must not call describe_window"),
+            |_| None,
+            |_| None,
+            |_| Ok((800, 600)),
+        )
+        .expect("resolved via capture");
+        assert!(kept_after_capture.is_none());
+
+        // Off-screen window falls back to describe_window and discards the list.
+        let mut describe_calls = 0usize;
+        let off_screen = make(11, 42, 0, false);
+        let (_, info, kept_offscreen) = resolve_with_on_screen_via(
+            Some(42),
+            11,
+            Vec::new,
+            |id| {
+                describe_calls += 1;
+                assert_eq!(id, 11);
+                Some(off_screen.clone())
+            },
+            |_| None,
+            |_| Some(((400, 300), 1.0)),
+            |_| panic!("no capture expected"),
+        )
+        .expect("resolved via describe_window fallback");
+        assert_eq!(describe_calls, 1);
+        assert_eq!(info.window_id, 11);
+        assert!(kept_offscreen.is_none());
+
+        // layer < 0 entry in the list falls back to describe_window.
+        let mut neg_describe_calls = 0usize;
+        let neg_layer = make(12, 42, -1, true);
+        let _ = resolve_with_on_screen_via(
+            Some(42),
+            12,
+            || vec![neg_layer.clone()],
+            |_| {
+                neg_describe_calls += 1;
+                Some(neg_layer.clone())
+            },
+            |_| None,
+            |_| Some(((400, 300), 1.0)),
+            |_| panic!("no capture expected"),
+        )
+        .expect("resolved layer < 0 via describe_window");
+        assert_eq!(neg_describe_calls, 1);
+
+        // Foreign pid refuses with WindowNotFound.
+        assert_eq!(
+            resolve_with_on_screen_via(
+                Some(99),
+                10,
+                || vec![on_screen],
+                |_| None,
+                |_| None,
+                |_| Some(((800, 600), 2.0)),
+                |_| panic!("no capture expected"),
+            )
+            .unwrap_err(),
+            PxFrameError::WindowNotFound { window_id: 10 }
+        );
+
+        // Zero window id refuses without calling list_on_screen.
+        assert_eq!(
+            resolve_with_on_screen_via(
+                Some(42),
+                0,
+                || panic!("zero id must not query on-screen list"),
+                |_| panic!("zero id must not call describe_window"),
+                |_| None,
+                |_| None,
+                |_| panic!("no capture expected"),
+            )
+            .unwrap_err(),
+            PxFrameError::WindowNotFound { window_id: 0 }
         );
     }
 }

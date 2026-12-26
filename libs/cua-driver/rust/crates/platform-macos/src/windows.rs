@@ -453,12 +453,24 @@ fn appkit_mouse_hit_on_main(
 /// Never stored across calls or reused after any sleep, activation, or input
 /// dispatch.
 #[derive(Clone, Default)]
-pub(crate) struct OnScreenWindows(Option<std::sync::Arc<[WindowDescription]>>);
+pub(crate) struct OnScreenWindows {
+    windows: Option<std::sync::Arc<[WindowDescription]>>,
+    captured_at: Option<(u64, u64)>,
+}
 
 impl OnScreenWindows {
+    /// Wrap an on-screen window list together with the `(windows_epoch, epoch)`
+    /// snapshot observed immediately before it was captured.
+    pub(crate) fn from_captured(windows: Vec<WindowDescription>, captured_at: (u64, u64)) -> Self {
+        Self {
+            windows: Some(std::sync::Arc::from(windows.into_boxed_slice())),
+            captured_at: Some(captured_at),
+        }
+    }
+
     /// Return the captured slice without querying WindowServer.
     pub(crate) fn as_deref(&self) -> Option<&[WindowDescription]> {
-        self.0.as_deref()
+        self.windows.as_deref()
     }
 
     /// Return the captured slice, invoking `capture` once if empty.
@@ -466,18 +478,35 @@ impl OnScreenWindows {
         &mut self,
         capture: impl FnOnce() -> Vec<WindowDescription>,
     ) -> &[WindowDescription] {
-        self.0
+        self.windows
             .get_or_insert_with(|| std::sync::Arc::from(capture().into_boxed_slice()))
     }
 
-    /// Return the captured slice, querying WindowServer once if empty.
+    /// Return the captured slice, querying WindowServer once if empty and
+    /// stamping it with the `(windows_epoch, epoch)` snapshot read immediately
+    /// beforehand.
     pub(crate) fn get_or_capture(&mut self) -> &[WindowDescription] {
-        self.get_or_capture_with(on_screen_descriptions)
+        if self.windows.is_none() {
+            let snap = cua_driver_core::desktop_state::desktop().snapshot();
+            let captured = on_screen_descriptions();
+            self.windows = Some(std::sync::Arc::from(captured.into_boxed_slice()));
+            self.captured_at = Some((snap.windows_epoch, snap.epoch));
+        }
+        self.windows.as_deref().unwrap_or(&[])
+    }
+
+    /// Discard the captured snapshot when either `(windows_epoch, epoch)` has
+    /// changed since it was captured.
+    pub(crate) fn clear_if_stale(&mut self, current: (u64, u64)) {
+        if self.captured_at.is_some_and(|at| at != current) {
+            self.clear();
+        }
     }
 
     /// Discard any captured snapshot before a sleeping or mutating step.
     pub(crate) fn clear(&mut self) {
-        self.0 = None;
+        self.windows = None;
+        self.captured_at = None;
     }
 }
 
@@ -495,6 +524,7 @@ pub(crate) struct ActionWindowSnapshot {
     descriptions: std::collections::HashMap<u32, Option<WindowDescription>>,
     front_process: Option<Option<i32>>,
     on_screen: OnScreenWindows,
+    focused_window: Option<(crate::ax::exact_target::AxWindowId, u64)>,
 }
 
 impl ActionWindowSnapshot {
@@ -566,6 +596,46 @@ impl ActionWindowSnapshot {
         })
     }
 
+    /// Seed a pre-captured `OnScreenWindows` snapshot into this request.
+    pub(crate) fn seed_on_screen(&mut self, on_screen: OnScreenWindows) {
+        self.on_screen = on_screen;
+    }
+
+    /// Discard the cached on-screen window list if either `windows_epoch` or
+    /// `epoch` has advanced since it was captured.
+    pub(crate) fn invalidate_on_screen_if_epoch_changed(&mut self) {
+        let snap = cua_driver_core::desktop_state::desktop().snapshot();
+        self.on_screen
+            .clear_if_stale((snap.windows_epoch, snap.epoch));
+    }
+
+    /// Seed the target application's `AXFocusedWindow` observed at `epoch`.
+    pub(crate) fn seed_focused_window(
+        &mut self,
+        focused: Option<crate::ax::exact_target::AxWindowId>,
+        epoch: u64,
+    ) {
+        self.focused_window = focused.map(|window| (window, epoch));
+    }
+
+    /// Return the cached `AXFocusedWindow` when the desktop observer is
+    /// connected and `epoch` has not advanced since it was observed.
+    pub(crate) fn cached_focused_window(&self) -> Option<crate::ax::exact_target::AxWindowId> {
+        let snap = cua_driver_core::desktop_state::desktop().snapshot();
+        self.cached_focused_window_at(snap.connected, snap.epoch)
+    }
+
+    pub(crate) fn cached_focused_window_at(
+        &self,
+        connected: bool,
+        epoch: u64,
+    ) -> Option<crate::ax::exact_target::AxWindowId> {
+        connected
+            .then_some(self.focused_window)
+            .flatten()
+            .and_then(|(window, at)| (at == epoch).then_some(window))
+    }
+
     /// Borrow the request-scoped lazy on-screen window list.
     pub(crate) fn on_screen(&self) -> &OnScreenWindows {
         &self.on_screen
@@ -582,6 +652,7 @@ impl ActionWindowSnapshot {
         self.descriptions.clear();
         self.front_process = None;
         self.on_screen.clear();
+        self.focused_window = None;
     }
 }
 
@@ -2964,6 +3035,41 @@ mod tests {
             snap.front_process_pid_with(|| panic!("None frontmost must be cached")),
             None
         );
+    }
+
+    #[test]
+    fn on_screen_windows_clears_when_epoch_advances() {
+        let win = cover_window(10, 42, 0, 1.0, 0.0);
+        let mut cache = OnScreenWindows::from_captured(vec![win.clone()], (3, 7));
+        assert_eq!(cache.as_deref().map(<[_]>::len), Some(1));
+
+        // Matching (windows_epoch, epoch) retains the snapshot.
+        cache.clear_if_stale((3, 7));
+        assert_eq!(cache.as_deref().map(<[_]>::len), Some(1));
+
+        // Advancing windows_epoch clears the snapshot.
+        cache.clear_if_stale((4, 7));
+        assert!(cache.as_deref().is_none());
+
+        // Advancing epoch alone also clears the snapshot.
+        let mut cache = OnScreenWindows::from_captured(vec![win], (3, 7));
+        cache.clear_if_stale((3, 8));
+        assert!(cache.as_deref().is_none());
+    }
+
+    #[test]
+    fn action_window_snapshot_focused_window_requires_connected_and_matching_epoch() {
+        let focused = crate::ax::exact_target::AxWindowId::window(55);
+        let mut snap = ActionWindowSnapshot::default();
+        assert_eq!(snap.cached_focused_window_at(true, 10), None);
+
+        snap.seed_focused_window(Some(focused), 10);
+        assert_eq!(snap.cached_focused_window_at(true, 10), Some(focused));
+        assert_eq!(snap.cached_focused_window_at(false, 10), None);
+        assert_eq!(snap.cached_focused_window_at(true, 11), None);
+
+        snap.invalidate_after_mutation();
+        assert_eq!(snap.cached_focused_window_at(true, 10), None);
     }
 
     #[test]

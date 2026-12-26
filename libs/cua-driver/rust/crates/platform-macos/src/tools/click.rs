@@ -829,6 +829,7 @@ pub(super) struct BackgroundPixelFocus {
     wid: u32,
     prior_front: Option<i32>,
     prior_key_wid: Option<u32>,
+    target_psn: Option<crate::input::skylight::WindowPsn>,
     /// Whether the focus-without-raise recipe succeeded.
     pub(super) without_raise: bool,
 }
@@ -852,35 +853,45 @@ impl BackgroundPixelFocus {
             prior_front,
             None,
             false,
+            None,
             cursor_key,
             on_screen,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn enter_with_front(
         undo: cua_driver_core::desktop_state::UndoWatch,
         (pid, wid): (i32, u32),
         prior_front: Option<i32>,
         known_front: Option<Option<i32>>,
         target_owner_verified: bool,
+        known_focused_window: Option<u32>,
         cursor_key: &str,
         on_screen: crate::windows::OnScreenWindows,
     ) -> Result<Self, ToolResult> {
-        let focus = spawn_blocking(move || Self {
-            undo,
-            pid,
-            wid,
-            prior_front,
-            prior_key_wid: prior_front.filter(|prior| *prior != pid).and_then(|prior| {
+        let focus = spawn_blocking(move || {
+            let prior_key_wid = prior_front.filter(|prior| *prior != pid).and_then(|prior| {
                 crate::input::skylight::key_window_of_pid_with_windows(prior, on_screen.as_deref())
-            }),
-            without_raise: crate::input::mouse::prepare_background_pixel_click_with(
+            });
+            let (without_raise, target_psn) =
+                crate::input::mouse::prepare_background_pixel_click_with_focus(
+                    pid,
+                    wid,
+                    known_front,
+                    target_owner_verified,
+                    known_focused_window,
+                );
+            Self {
+                undo,
                 pid,
                 wid,
-                known_front,
-                target_owner_verified,
-            ),
+                prior_front,
+                prior_key_wid,
+                target_psn,
+                without_raise,
+            }
         })
         .await
         .map_err(|error| {
@@ -909,14 +920,18 @@ impl BackgroundPixelFocus {
     pub(super) async fn restore(self) {
         apps::invalidate_frontmost_pid_cache();
         if self.prior_front != Some(self.pid) {
-            let _ = spawn_blocking(move || self.restore_blocking()).await;
+            let _ = spawn_blocking(move || {
+                let _ = self.restore_blocking();
+            })
+            .await;
         }
     }
 
-    fn restore_blocking(self) {
-        let Some(user) = self.prior_front else {
-            return;
-        };
+    /// Returns the freshly observed frontmost pid only when no focus mutation
+    /// was performed after reading it, so an immediately following `OrderWatch`
+    /// finish can skip repeating `_SLPSGetFrontProcess`.
+    fn restore_blocking(self) -> Option<i32> {
+        let user = self.prior_front?;
         std::thread::sleep(std::time::Duration::from_millis(50));
         apps::invalidate_frontmost_pid_cache();
         let observed_front = apps::frontmost_pid_fresh();
@@ -936,7 +951,7 @@ impl BackgroundPixelFocus {
             observed_front == Some(user)
         };
         if !user_is_front || (!reactivated && !self.without_raise) {
-            return;
+            return (!reactivated).then_some(observed_front).flatten();
         }
         // The prologue leaves the user's window key, but the input can still
         // make the target self-activate, and re-activating the prior app does
@@ -945,15 +960,22 @@ impl BackgroundPixelFocus {
         // user's app. Posting it while their window is still key re-activates
         // their app (AppKit sends it didBecomeActive), which Bench v2 counted
         // as a disturbance after every background pixel click.
-        let key_focus = crate::input::skylight::key_focus_pid();
-        if user_focus_needs_restore(reactivated, self.without_raise, key_focus, user) {
-            crate::input::skylight::restore_focus_after_without_raise(
+        if user_focus_needs_restore_lazy(
+            reactivated,
+            self.without_raise,
+            user,
+            crate::input::skylight::key_focus_pid,
+        ) {
+            crate::input::skylight::restore_focus_after_without_raise_with_psn(
                 user,
                 self.prior_key_wid,
                 self.pid,
                 self.wid,
+                self.target_psn,
             );
+            return None;
         }
+        (!reactivated).then_some(observed_front).flatten()
     }
 }
 
@@ -968,6 +990,21 @@ fn user_focus_needs_restore(
     previous_pid: i32,
 ) -> bool {
     reactivated || (focus_without_raise && key_focus.is_some_and(|pid| pid != previous_pid))
+}
+
+fn user_focus_needs_restore_lazy(
+    reactivated: bool,
+    focus_without_raise: bool,
+    previous_pid: i32,
+    key_focus: impl FnOnce() -> Option<i32>,
+) -> bool {
+    if reactivated {
+        true
+    } else if focus_without_raise {
+        user_focus_needs_restore(false, true, key_focus(), previous_pid)
+    } else {
+        false
+    }
 }
 
 impl super::backend::Native {
@@ -1019,11 +1056,16 @@ impl super::backend::Native {
             } else {
                 super::desktop_screenshot_point(sx_shot, sy_shot)
             };
-            if let Some(refusal) =
-                super::desktop_pointer_guard::check("click", &call, vec![(sx, sy)]).await
+            let checked_windows = match super::desktop_pointer_guard::check_keeping_windows(
+                "click",
+                &call,
+                vec![(sx, sy)],
+            )
+            .await
             {
-                return refusal;
-            }
+                Ok(windows) => windows,
+                Err(refusal) => return refusal,
+            };
             // Glide the session's agent cursor to the screen point for visibility.
             if Dispatch::draw_cursor() {
                 let cursor_key = super::cursor_tools::resolve_cursor_key(&call);
@@ -1044,7 +1086,7 @@ impl super::backend::Native {
                 // turn the foreground contract back into background delivery.
                 let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 let unchecked = || Ok(());
-                click_desktop(
+                crate::input::mouse::click_desktop_with_windows(
                     prompt,
                     (sx, sy),
                     pointer,
@@ -1052,6 +1094,7 @@ impl super::backend::Native {
                     &modifiers,
                     false,
                     &unchecked,
+                    checked_windows.as_deref(),
                 )
             })
             .await;
@@ -1132,7 +1175,7 @@ impl super::backend::Native {
             // dispatch and handback, even if the async caller goes away.
             match spawn_blocking(move || click.run(&state)).await {
                 Ok(outcome) => {
-                    let (aim, origin) = match outcome {
+                    let (aim, origin, snapshot) = match outcome {
                         Ok(link) => link,
                         Err(done) => return done,
                     };
@@ -1147,7 +1190,7 @@ impl super::backend::Native {
                         cursor_key,
                         prompt,
                         element: Some(origin),
-                        snapshot: crate::windows::ActionWindowSnapshot::default(),
+                        snapshot,
                     };
                     self.dispatch_pixel_click(click).await
                 }
@@ -1218,12 +1261,25 @@ impl super::backend::Native {
             // One exact-owner lookup and one set of dimensions for admission
             // and translation. Neither step can independently recapture.
             let aim = if let Some(wid) = window_id {
-                let (frame, description) =
-                    match super::px_frame::resolve_or_refuse_with_info(pid, wid).await {
+                let (frame, description, on_screen) = if delivery_mode.is_foreground() {
+                    let (frame, description) =
+                        match super::px_frame::resolve_or_refuse_with_info(pid, wid).await {
+                            Ok(resolved) => resolved,
+                            Err(refusal) => return refusal,
+                        };
+                    (
+                        frame,
+                        description,
+                        crate::windows::OnScreenWindows::default(),
+                    )
+                } else {
+                    match super::px_frame::resolve_or_refuse_with_on_screen(pid, wid).await {
                         Ok(resolved) => resolved,
                         Err(refusal) => return refusal,
-                    };
+                    }
+                };
                 action_snapshot.seed_window_description(description);
+                action_snapshot.seed_on_screen(on_screen);
                 if let Some(id) = capture_id {
                     (cx, cy) = match self.state.capture_bindings.admit_window_click(
                         id,
@@ -1277,9 +1333,13 @@ impl super::backend::Native {
                     Ok(outcome) => outcome,
                     Err(refusal) => return refusal,
                 };
+                if outcome.retried {
+                    action_snapshot.invalidate_after_mutation();
+                }
                 if let Some(window) = outcome.window {
                     action_snapshot.seed_window_description(window);
                 }
+                action_snapshot.seed_focused_window(outcome.focused_window, outcome.gate_epoch);
             }
 
             let click = PixelClickRequest {
@@ -1338,6 +1398,7 @@ impl super::backend::Native {
         let mut hit_probe = HitProbe::Unprobed;
         if let Some(select_wid) = window_id.filter(|_| !delivery_mode.is_foreground()) {
             let context = button == "right";
+            action_snapshot.invalidate_on_screen_if_epoch_changed();
             let mut windows = std::mem::take(action_snapshot.on_screen_mut());
             let outcome = spawn_blocking(move || unsafe {
                 let mut waited = false;
@@ -1382,6 +1443,8 @@ impl super::backend::Native {
                     *action_snapshot.on_screen_mut() = windows;
                 }
                 hit_probe = probe;
+            } else {
+                action_snapshot.invalidate_after_mutation();
             }
         }
         // Animate the visual cursor to the click point and wait for it to
@@ -1490,6 +1553,7 @@ impl super::backend::Native {
         // The AX hit-test above presses a popup's own element when AX puts
         // it in this window (Chrome's omnibox rows). A routed event cannot.
         if let Some(wid) = window_id.filter(|_| !fg) {
+            action_snapshot.invalidate_on_screen_if_epoch_changed();
             let windows = std::mem::take(action_snapshot.on_screen_mut());
             *action_snapshot.on_screen_mut() =
                 match super::refuse_point_under_own_popup_with_windows(pid, wid, x, y, windows)
@@ -1543,7 +1607,7 @@ impl super::backend::Native {
 
         // A raw click can open a menu (a popup drawn without AX, a canvas
         // context menu); keep the user's key focus if it does.
-        let _key_focus = if fg || current_front == Some(pid) {
+        let key_focus = if fg || current_front == Some(pid) {
             None
         } else {
             let stack = action_snapshot.on_screen().as_deref().map(stacked);
@@ -1556,6 +1620,7 @@ impl super::backend::Native {
         let target_owner_verified = window_id
             .and_then(|wid| action_snapshot.cached_window_description(wid))
             .is_some_and(|w| w.pid == pid);
+        let known_focused_window = action_snapshot.cached_focused_window().map(|w| w.own);
         let focus = match window_id {
             Some(wid) if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise => {
                 match BackgroundPixelFocus::enter_with_front(
@@ -1564,13 +1629,20 @@ impl super::backend::Native {
                     prior_front,
                     known_front,
                     target_owner_verified,
+                    known_focused_window,
                     &cursor_key,
                     action_snapshot.on_screen().clone(),
                 )
                 .await
                 {
                     Ok(focus) => Some(focus),
-                    Err(refusal) => return refusal,
+                    Err(refusal) => {
+                        if let Some(watch) = key_focus {
+                            let _ = spawn_blocking(move || watch.finish_with_observed_front(None))
+                                .await;
+                        }
+                        return refusal;
+                    }
                 }
             }
             _ => None,
@@ -1622,21 +1694,30 @@ impl super::backend::Native {
                 // pid addressing, so activation must be proven (the
                 // window is AX-focused) or no input is sent.
                 (PixelClickRoute::ForegroundHid, Some(wid)) => {
-                    crate::input::skylight::with_foreground_hid_activation_prepared(
-                        pid,
-                        wid,
-                        || prepare(true).map(|aim| clicked.set(aim)),
-                        || {
-                            let point = clicked.get().screen;
-                            // The pointer stays at the target, as on Windows
-                            // and X11, so apps that read the pointer when
-                            // handling the event see it.
-                            let unchecked = || Ok(());
-                            click_desktop(
-                                prompt, point, pointer, count, &modifiers, false, &unchecked,
-                            )
-                        },
-                    )
+                    let prepare_hid = || prepare(true).map(|aim| clicked.set(aim));
+                    let action_hid = || {
+                        let point = clicked.get().screen;
+                        // The pointer stays at the target, as on Windows
+                        // and X11, so apps that read the pointer when
+                        // handling the event see it.
+                        let unchecked = || Ok(());
+                        click_desktop(prompt, point, pointer, count, &modifiers, false, &unchecked)
+                    };
+                    if target_owner_verified {
+                        crate::input::skylight::with_foreground_hid_activation_prepared_verified_owner(
+                            pid,
+                            wid,
+                            prepare_hid,
+                            action_hid,
+                        )
+                    } else {
+                        crate::input::skylight::with_foreground_hid_activation_prepared(
+                            pid,
+                            wid,
+                            prepare_hid,
+                            action_hid,
+                        )
+                    }
                 }
                 _ => prepare(false).and_then(|aim| {
                     clicked.set(aim);
@@ -1685,8 +1766,23 @@ impl super::backend::Native {
             .await;
 
         apps::invalidate_frontmost_pid_cache();
-        if let Some(focus) = focus {
-            focus.restore().await;
+        match (focus, key_focus) {
+            (Some(focus), Some(watch)) => {
+                let _ = spawn_blocking(move || {
+                    let observed_front = if focus.prior_front != Some(focus.pid) {
+                        focus.restore_blocking()
+                    } else {
+                        None
+                    };
+                    watch.finish_with_observed_front(observed_front);
+                })
+                .await;
+            }
+            (Some(focus), None) => focus.restore().await,
+            (None, Some(watch)) => {
+                let _ = spawn_blocking(move || watch.finish_with_observed_front(None)).await;
+            }
+            (None, None) => {}
         }
 
         let changes = snapshot.detect_async().await;
@@ -1986,8 +2082,18 @@ fn element_pointer_gesture(button: &str, count: usize, actions: &[String]) -> Op
 
 impl ElementClick {
     /// `Err` is the finished click. `Ok` hands the live point of a link that has
-    /// no AXPress to the pixel path.
-    fn run(mut self, state: &ToolState) -> Result<(Aim, PixelElementOrigin), ToolResult> {
+    /// no AXPress to the pixel path along with any request-scoped snapshot.
+    fn run(
+        mut self,
+        state: &ToolState,
+    ) -> Result<
+        (
+            Aim,
+            PixelElementOrigin,
+            crate::windows::ActionWindowSnapshot,
+        ),
+        ToolResult,
+    > {
         let (pid, wid, idx) = (self.pid, self.wid, self.idx);
         let ptr = self.element.as_ptr();
         let element = ptr as AXUIElementRef;
@@ -2000,14 +2106,23 @@ impl ElementClick {
         if self.count == 2 && pointer.is_none() {
             self.action = "open".into();
         }
-        if !self.foreground {
-            let action = if pointer.is_some() {
-                BackgroundAction::WindowPointer
-            } else {
-                BackgroundAction::AxSemantic
-            };
-            super::decide_background_window_action_blocking(pid, wid, Some(ptr), action, false)?;
-        }
+        let gate_action = if pointer.is_some() {
+            BackgroundAction::WindowPointer
+        } else {
+            BackgroundAction::AxSemantic
+        };
+        let mut gate_outcome = if !self.foreground {
+            Some(super::decide_background_window_action_blocking_with_window(
+                pid,
+                wid,
+                Some(ptr),
+                gate_action,
+                false,
+                None,
+            )?)
+        } else {
+            None
+        };
         let center = target
             .frame
             .and_then(crate::ax::bindings::finite_screen_center);
@@ -2033,6 +2148,7 @@ impl ElementClick {
         };
         let mut pre_click_windows = crate::windows::OnScreenWindows::default();
         if !self.foreground && matches!(self.action.as_str(), "press" | "show_menu") {
+            let mut waited = false;
             if let Some(refusal) = super::menu_raise::background_menu_refusal_for_role_with_windows(
                 pid,
                 wid,
@@ -2041,8 +2157,13 @@ impl ElementClick {
                 &target.identity.role,
                 self.action == "show_menu",
                 Some(&mut pre_click_windows),
+                Some(&mut waited),
             ) {
                 return Err(refusal);
+            }
+            if waited {
+                gate_outcome = None;
+                pre_click_windows.clear();
             }
         }
         if route_link_to_pixel {
@@ -2056,13 +2177,31 @@ impl ElementClick {
                 crate::ax::exact_target::element_window_id(element)
             });
             if center.is_some() && !self.foreground {
-                super::decide_background_window_action_blocking(
-                    pid,
-                    target_wid,
-                    Some(ptr),
-                    BackgroundAction::WindowPointer,
-                    false,
-                )?;
+                let current_epoch = desktop().snapshot().epoch;
+                let reuse_gate = gate_outcome.as_ref().is_some_and(|outcome| {
+                    can_reuse_link_pixel_gate(
+                        gate_action,
+                        pid,
+                        wid,
+                        target_wid,
+                        outcome,
+                        current_epoch,
+                    )
+                });
+                if !reuse_gate {
+                    let outcome = super::decide_background_window_action_blocking_with_window(
+                        pid,
+                        target_wid,
+                        Some(ptr),
+                        BackgroundAction::WindowPointer,
+                        false,
+                        None,
+                    )?;
+                    if outcome.retried {
+                        pre_click_windows.clear();
+                    }
+                    gate_outcome = Some(outcome);
+                }
             }
             if center.is_some()
                 && (!self.foreground || apps::frontmost_pid() == Some(pid))
@@ -2076,8 +2215,16 @@ impl ElementClick {
                 .map_err(|error| self.error(error, "AX action"))?;
             let aim = unsafe { resolve_live_link_point(element, &label, target_wid, center) }
                 .map_err(|refusal| refusal.to_tool_result())?;
+            let mut snapshot = crate::windows::ActionWindowSnapshot::default();
+            if let Some(outcome) = gate_outcome {
+                if let Some(window) = outcome.window {
+                    snapshot.seed_window_description(window);
+                }
+                snapshot.seed_focused_window(outcome.focused_window, outcome.gate_epoch);
+            }
+            snapshot.seed_on_screen(pre_click_windows);
             let element = self.element;
-            return Ok((aim, PixelElementOrigin { element, label }));
+            return Ok((aim, PixelElementOrigin { element, label }, snapshot));
         }
         if pointer.is_some() && self.foreground && apps::frontmost_pid() == Some(pid) {
             if let Err(error) = ensure_enabled(ptr, "click", false) {
@@ -2103,12 +2250,29 @@ impl ElementClick {
                     "Cannot resolve the element centre for a pointer click. Pass x and y directly.",
                 ));
             };
-            return Err(match self.pointer_click(x, y) {
+            let known_bounds = gate_outcome
+                .as_ref()
+                .filter(|outcome| !self.foreground && !outcome.retried)
+                .and_then(|outcome| outcome.window.as_ref())
+                .map(|window| &window.bounds);
+            return Err(match self.pointer_click(x, y, known_bounds) {
                 Ok(delivery) => element_pointer_result(pid, idx, gesture, delivery),
                 Err(e) => self.error(e, gesture),
             });
         }
 
+        let window_verified_open_at = (!self.foreground)
+            .then(|| {
+                gate_outcome.as_ref().and_then(|outcome| {
+                    (!outcome.retried
+                        && outcome
+                            .window
+                            .as_ref()
+                            .is_some_and(|w| !window_closed(Some(w))))
+                    .then_some(outcome.gate_windows_epoch)
+                })
+            })
+            .flatten();
         let prior = KEY_FOCUS.prior();
         let snapshot = if self.foreground {
             WindowChangeDetector::snapshot_without_suppression(prior)
@@ -2120,10 +2284,12 @@ impl ElementClick {
             KEY_FOCUS.guard(pid, prior, "click.AXPress", stack.as_ref())
         });
         drop(pre_click_windows);
-        let result = self.dispatch(target, prior).map(|(outcome, fronted)| {
-            let suspicion = outcome.noop_suspicion();
-            (outcome, suspicion, fronted)
-        });
+        let result =
+            self.dispatch(target, prior, window_verified_open_at)
+                .map(|(outcome, fronted)| {
+                    let suspicion = outcome.noop_suspicion();
+                    (outcome, suspicion, fronted)
+                });
         if let Some(guard) = guard {
             guard.finish();
         }
@@ -2184,7 +2350,12 @@ impl ElementClick {
         element_click_error_result(self.pid, self.wid, self.foreground, &error, action)
     }
 
-    fn pointer_click(&self, cx: f64, cy: f64) -> anyhow::Result<ElementPointerDelivery> {
+    fn pointer_click(
+        &self,
+        cx: f64,
+        cy: f64,
+        known_bounds: Option<&crate::windows::WindowBounds>,
+    ) -> anyhow::Result<ElementPointerDelivery> {
         let (pid, wid, foreground, prompt) = (self.pid, self.wid, self.foreground, self.prompt);
         Dispatch::current().check()?;
         let button = button_named(&self.button).unwrap_or(PointerButton::Left);
@@ -2193,7 +2364,9 @@ impl ElementClick {
         // post never reaches the control (CUA-3797). Same as the
         // pixel path.
         let routed_click = || {
-            let bounds = crate::windows::window_bounds_by_id(wid)
+            let bounds = known_bounds
+                .cloned()
+                .or_else(|| crate::windows::window_bounds_by_id(wid))
                 .ok_or_else(|| anyhow::anyhow!("cannot resolve bounds for window_id {wid}"))?;
             let aim = Aim::over(wid, (cx, cy), &bounds);
             let delivery = PidClick::routed_for_pid(pid, foreground);
@@ -2246,6 +2419,7 @@ impl ElementClick {
         &self,
         target: ClickTarget<'_>,
         prior: Option<i32>,
+        window_verified_open_at: Option<u64>,
     ) -> anyhow::Result<(AxClickOutcome, bool)> {
         Dispatch::current().check()?;
         if !self.foreground {
@@ -2256,7 +2430,8 @@ impl ElementClick {
                     .click_target()
                     .ok_or(StaleTarget::IdentityChanged)?
             };
-            return perform_ax_click(self, target, prior).map(|outcome| (outcome, false));
+            return perform_ax_click(self, target, prior, window_verified_open_at)
+                .map(|outcome| (outcome, false));
         }
 
         // Activation can change enabled state, identity and the actions
@@ -2268,7 +2443,7 @@ impl ElementClick {
                 .element
                 .click_target()
                 .ok_or(StaleTarget::IdentityChanged)?;
-            outcome = Some(perform_ax_click(self, refreshed, prior)?);
+            outcome = Some(perform_ax_click(self, refreshed, prior, None)?);
             // AXPerformAction is synchronous. The activation worker owns
             // the menu-aware, bounded handback to the previous window.
             Ok(())
@@ -2558,10 +2733,60 @@ fn focus_text_entry(
     })
 }
 
+fn can_reuse_link_pixel_gate(
+    gate_action: BackgroundAction,
+    pid: i32,
+    wid: u32,
+    target_wid: u32,
+    outcome: &super::BackgroundGateOutcome,
+    current_epoch: u64,
+) -> bool {
+    if target_wid != wid || outcome.retried || outcome.gate_epoch != current_epoch {
+        return false;
+    }
+    if gate_action == BackgroundAction::WindowPointer {
+        return true;
+    }
+    matches!(
+        cua_driver_core::background_input::decide_background_input(
+            cua_driver_core::background_input::ExactWindowTarget {
+                pid,
+                window_id: target_wid,
+            },
+            &outcome.facts,
+            BackgroundAction::WindowPointer,
+        ),
+        cua_driver_core::background_input::BackgroundInputDecision::Execute { .. }
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_reuse_open_before_press(
+    foreground: bool,
+    unadvertised_press: bool,
+    primed: bool,
+    probe: bool,
+    menu_wait: bool,
+    has_own_sheet: bool,
+    window_verified_open_at: Option<u64>,
+    connected: bool,
+    current_windows_epoch: u64,
+) -> bool {
+    !foreground
+        && !unadvertised_press
+        && !primed
+        && !probe
+        && !menu_wait
+        && !has_own_sheet
+        && connected
+        && window_verified_open_at == Some(current_windows_epoch)
+}
+
 fn perform_ax_click(
     click: &ElementClick,
     target: ClickTarget<'_>,
     prior: Option<i32>,
+    window_verified_open_at: Option<u64>,
 ) -> anyhow::Result<AxClickOutcome> {
     let identity = target.identity;
     let advertised = &target.actions;
@@ -2779,8 +3004,27 @@ fn perform_ax_click(
         crate::input::ax_actions::ensure_ax_action_enabled(element_ptr, ax_action)?;
     }
     let is_open = |id: &u32| !window_closed(crate::windows::describe_window(*id).as_ref());
-    let mut open_before_press: Vec<u32> = own_sheet.into_iter().chain([window_id]).collect();
-    open_before_press.retain(is_open);
+    let reuse_open_target = window_verified_open_at.is_some_and(|epoch| {
+        let snap = desktop().snapshot();
+        should_reuse_open_before_press(
+            foreground,
+            unadvertised_press,
+            primed,
+            probe,
+            menu_wait,
+            own_sheet.is_some(),
+            Some(epoch),
+            snap.connected,
+            snap.windows_epoch,
+        )
+    });
+    let open_before_press: Vec<u32> = if reuse_open_target {
+        vec![window_id]
+    } else {
+        let mut ids: Vec<u32> = own_sheet.into_iter().chain([window_id]).collect();
+        ids.retain(is_open);
+        ids
+    };
     Dispatch::current().admit()?;
     let pressed_at = std::time::Instant::now();
     let err = unsafe { perform_action(element, ax_action) };
@@ -3746,6 +3990,146 @@ mod tests {
         assert!(!user_focus_needs_restore(false, false, Some(42), 7));
         assert!(user_focus_needs_restore(false, true, Some(42), 7));
         assert!(user_focus_needs_restore(true, false, Some(7), 7));
+    }
+
+    #[test]
+    fn restore_blocking_skips_key_focus_pid_when_reactivated() {
+        assert!(user_focus_needs_restore_lazy(true, true, 7, || {
+            panic!("key_focus_pid must not run when reactivated is true")
+        }));
+        assert!(user_focus_needs_restore_lazy(true, false, 7, || {
+            panic!("key_focus_pid must not run when reactivated is true")
+        }));
+        assert!(!user_focus_needs_restore_lazy(false, false, 7, || {
+            panic!("key_focus_pid must not run when without_raise is false")
+        }));
+        let mut probed = 0usize;
+        assert!(user_focus_needs_restore_lazy(false, true, 7, || {
+            probed += 1;
+            Some(42)
+        }));
+        assert_eq!(probed, 1);
+    }
+
+    #[test]
+    fn should_reuse_open_before_press_requires_clean_connected_matching_epoch() {
+        assert!(should_reuse_open_before_press(
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some(5),
+            true,
+            5,
+        ));
+        // Any flag, disconnect, missing epoch, or epoch mismatch forces a fresh read.
+        for case in [
+            (true, false, false, false, false, false, Some(5), true, 5),
+            (false, true, false, false, false, false, Some(5), true, 5),
+            (false, false, true, false, false, false, Some(5), true, 5),
+            (false, false, false, true, false, false, Some(5), true, 5),
+            (false, false, false, false, true, false, Some(5), true, 5),
+            (false, false, false, false, false, true, Some(5), true, 5),
+            (false, false, false, false, false, false, None, true, 5),
+            (false, false, false, false, false, false, Some(5), false, 5),
+            (false, false, false, false, false, false, Some(5), true, 6),
+        ] {
+            assert!(
+                !should_reuse_open_before_press(
+                    case.0, case.1, case.2, case.3, case.4, case.5, case.6, case.7, case.8
+                ),
+                "{case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn can_reuse_link_pixel_gate_rejects_retry_window_change_epoch_bump_and_hidden_target() {
+        use cua_driver_core::background_input::{
+            BackgroundTargetFacts, ElementAncestry, WindowServerOwnership,
+        };
+        let visible_facts = BackgroundTargetFacts {
+            window_server: WindowServerOwnership::SamePid,
+            ax_window_present: true,
+            target_minimized: Some(false),
+            app_hidden: Some(false),
+            competing_keyboard_destinations: 0,
+            element: ElementAncestry::ProvenDescendant,
+            screen_locked: false,
+            locked_on_screen_siblings: None,
+            app_unresponsive: false,
+        };
+        let outcome = super::super::BackgroundGateOutcome {
+            under_lock: false,
+            retried: false,
+            window: None,
+            focused_window: None,
+            gate_epoch: 12,
+            gate_windows_epoch: 4,
+            facts: visible_facts.clone(),
+        };
+        assert!(can_reuse_link_pixel_gate(
+            BackgroundAction::AxSemantic,
+            42,
+            10,
+            10,
+            &outcome,
+            12,
+        ));
+        assert!(!can_reuse_link_pixel_gate(
+            BackgroundAction::AxSemantic,
+            42,
+            10,
+            11,
+            &outcome,
+            12,
+        ));
+        assert!(!can_reuse_link_pixel_gate(
+            BackgroundAction::AxSemantic,
+            42,
+            10,
+            10,
+            &outcome,
+            13,
+        ));
+        let retried = super::super::BackgroundGateOutcome {
+            retried: true,
+            facts: visible_facts.clone(),
+            ..super::super::BackgroundGateOutcome {
+                under_lock: false,
+                retried: false,
+                window: None,
+                focused_window: None,
+                gate_epoch: 12,
+                gate_windows_epoch: 4,
+                facts: visible_facts.clone(),
+            }
+        };
+        assert!(!can_reuse_link_pixel_gate(
+            BackgroundAction::AxSemantic,
+            42,
+            10,
+            10,
+            &retried,
+            12,
+        ));
+        let hidden = super::super::BackgroundGateOutcome {
+            facts: BackgroundTargetFacts {
+                app_hidden: Some(true),
+                ..visible_facts
+            },
+            ..outcome
+        };
+        assert!(!can_reuse_link_pixel_gate(
+            BackgroundAction::AxSemantic,
+            42,
+            10,
+            10,
+            &hidden,
+            12,
+        ));
     }
 
     /// The no-foreground contract must not depend on the private activation

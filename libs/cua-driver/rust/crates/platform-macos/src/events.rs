@@ -539,7 +539,7 @@ pub fn watch(target: Window) {
         subscribe(pid, ready);
     });
     if target.id != 0 {
-        desktop().adopt(target.id, window_bounds(target.id));
+        desktop().adopt_with(target.id, || window_bounds(target.id));
     }
 }
 

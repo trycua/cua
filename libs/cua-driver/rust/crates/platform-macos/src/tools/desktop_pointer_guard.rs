@@ -60,6 +60,25 @@ pub(crate) async fn check(
     .await
 }
 
+/// Like [`check`], returning the captured all-layer on-screen window list when
+/// admitted so the caller can reuse it immediately for prompt protection with
+/// no intervening sleep, warp, or event dispatch.
+pub(crate) async fn check_keeping_windows(
+    tool: &'static str,
+    call: &cua_driver_core::call::Call,
+    points: Vec<(f64, f64)>,
+) -> Result<Option<Vec<WindowDescription>>, ToolResult> {
+    desktop_pointer::check_keeping_windows(
+        tool,
+        points,
+        call.delivery,
+        crate::apps::frontmost_pid,
+        on_screen_descriptions,
+        |windows, point| window_under_point(windows, point),
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

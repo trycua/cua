@@ -17,7 +17,7 @@
  * | `teleport.remoteWindows` `{spaceId}` | `list_remote_windows` |
  * | `teleport.icon` `{spaceId, icon}` | `teleport_app_icon` (this machine) / `space_app_icon` (the Space) |
  * | `teleport.thumbnail` `{spaceId, thumbnail}` | `capture_window_thumbnail` / `remote_window_thumbnail` |
- * | `teleport.plan` `{spaceId, entry, move, files, sensitiveGroups}` | `teleport_plan` |
+ * | `teleport.plan` `{spaceId, entry, move, files, sensitiveGroups, profile?}` | `teleport_plan` |
  * | `teleport.run` `{spaceId, plan, consent, runId}` | `teleport_run` (progress on its channel, re-sent as `teleport.progress`) |
  * | `teleport.sites` `{providerId}` | none: the Keyvault inventory has no Tauri command |
  * | `teleport.readiness` `{providerId, profile?}` | none: the readiness check has no Tauri command |
@@ -71,9 +71,10 @@ export interface TeleportOperations {
   "teleport.icon": { args: { spaceId: string; icon: PickerTileIcon }; result: string | null };
   /** A tile's live window preview as a `data:` URL, or null. */
   "teleport.thumbnail": { args: { spaceId: string; thumbnail: PickerTileThumbnail }; result: string | null };
-  /** What teleporting the app will install, send and import. */
+  /** What teleporting the app will install, send and import. `profile` is the
+   * browser profile whose items the plan lists (null/absent reads `Default`). */
   "teleport.plan": {
-    args: { spaceId: string; entry: CatalogEntry; move: TeleportMove; files: string[]; sensitiveGroups: SensitiveGroup[] };
+    args: { spaceId: string; entry: CatalogEntry; move: TeleportMove; files: string[]; sensitiveGroups: SensitiveGroup[]; profile?: string | null };
     result: TeleportPlan;
   };
   /** Runs a plan the user approved, with the consent `flow.consent` built.
@@ -309,12 +310,18 @@ export function tauriTeleportOps(
       }
       return null;
     },
-    "teleport.plan": async ({ spaceId, entry, move, files, sensitiveGroups }) =>
+    "teleport.plan": async ({ spaceId, entry, move, files, sensitiveGroups, profile }) =>
       planFromSdk(
         await invoke<Json>("teleport_plan", {
           spaceId,
           entry: JSON.parse(entry.json),
-          options: { moves: move, files, ...(sensitiveGroups.length ? { sensitive_groups: sensitiveGroups } : {}), launch: true },
+          options: {
+            moves: move,
+            files,
+            ...(sensitiveGroups.length ? { sensitive_groups: sensitiveGroups } : {}),
+            launch: true,
+            ...(profile ? { profile } : {}),
+          },
         }),
       ),
     "teleport.run": async ({ spaceId, plan, consent, runId }) => {

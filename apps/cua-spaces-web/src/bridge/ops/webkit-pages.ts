@@ -231,8 +231,8 @@ export function webkitPageOps(request: Request, toHostStatus: (h: WkHostState) =
     "teleport.remoteWindows": list("teleport.remoteWindows"),
     "teleport.icon": call("teleport.icon"),
     "teleport.thumbnail": call("teleport.thumbnail"),
-    "teleport.plan": async ({ spaceId, entry, move, files, sensitiveGroups }) =>
-      planFromWk(await request<Json>("teleport.plan", { spaceId, entry: { id: entry?.id }, move, files, sensitiveGroups })),
+    "teleport.plan": async ({ spaceId, entry, move, files, sensitiveGroups, profile }) =>
+      planFromWk(await request<Json>("teleport.plan", { spaceId, entry: { id: entry?.id }, move, files, sensitiveGroups, profile: profile ?? null })),
     // As long as the run takes (an install downloads the app); it reports
     // progress as it goes (teleport.progress) and answers when it is done.
     "teleport.run": ({ spaceId, plan, consent, runId }) => request("teleport.run", { spaceId, plan: { json: plan?.json }, consent, runId }, null),

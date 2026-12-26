@@ -551,6 +551,10 @@ mod space_side {
         /// Launch the app when done (default true).
         #[uniffi(default = None)]
         pub launch: Option<bool>,
+        /// Browser profile to read (a name such as `Profile 1`, or a path);
+        /// `None` reads `Default`. Listed items and the run's capture use it.
+        #[uniffi(default = None)]
+        pub profile: Option<String>,
     }
 
     /// What a consent item is.
@@ -824,6 +828,7 @@ mod space_side {
                     }
                 },
                 launch: options.launch.unwrap_or(true),
+                profile: options.profile,
             };
             cua_sdk::support::run(async move {
                 Ok(s.plan_app_teleport(sessions, &entry, &o).await?.into())

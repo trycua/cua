@@ -322,6 +322,11 @@ describe.skipIf(!wasmBuilt)("teleport setup sheet", () => {
       expect(h.ops("teleport.readiness").at(-1)).toEqual({ providerId: "chrome", profile: "Profile 2" });
       await t.finishSetup();
       await until(() => expect(t.getSession()!.frame.review!.needsDomains).toBe(false));
+      // The plan was built for Default before the sheet opened; choosing a
+      // profile plans again, so the review lists that profile's items too.
+      const plans = h.ops("teleport.plan") as { profile?: string | null }[];
+      expect(plans.map((p) => p.profile ?? null)).toEqual([null, "Profile 2"]);
+      expect(t.getSession()!.state.plan!.consent.map((c) => c.key)).toContain(".config/google-chrome/Profile 2/Cookies");
       expect(h.ops("teleport.sites")).toEqual([{ providerId: "chrome", profile: "Profile 2" }]);
       t.send({ type: "acknowledge", value: true });
       await t.confirm();

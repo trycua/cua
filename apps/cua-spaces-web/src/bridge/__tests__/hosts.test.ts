@@ -1304,7 +1304,7 @@ describe("webkit adapter", () => {
       json: "com.apple.Safari",
       hostPath: null,
     });
-    const plan = await a.call("teleport.plan", { spaceId: "s1", entry: e!, move: "app_with_state", files: [], sensitiveGroups: ["sign_ins"] });
+    const plan = await a.call("teleport.plan", { spaceId: "s1", entry: e!, move: "app_with_state", files: [], sensitiveGroups: ["sign_ins"], profile: "Profile 2" });
     expect(plan).toMatchObject({ moves: "app_with_state", json: "plan-1", consent: [{ kind: "secret", sensitive: true }] });
     const got: HostEvent[] = [];
     a.subscribe((ev) => got.push(ev));
@@ -1321,7 +1321,7 @@ describe("webkit adapter", () => {
     });
     expect(sent.map((r) => [r.method, r.args])).toEqual([
       ["teleport.catalog", { spaceId: "s1" }],
-      ["teleport.plan", { spaceId: "s1", entry: { id: "com.apple.Safari" }, move: "app_with_state", files: [], sensitiveGroups: ["sign_ins"] }],
+      ["teleport.plan", { spaceId: "s1", entry: { id: "com.apple.Safari" }, move: "app_with_state", files: [], sensitiveGroups: ["sign_ins"], profile: "Profile 2" }],
       ["teleport.run", { spaceId: "s1", plan: { json: "plan-1" }, consent: { approved: true, acknowledgeSensitive: true }, runId: "r1" }],
       ["teleport.sites", { providerId: "safari", profile: null }],
     ]);

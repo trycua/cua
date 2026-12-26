@@ -40,11 +40,21 @@ pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, ToolResult> {
     );
     crate::windows::normalize_z_indices(&mut windows);
 
+    if should_warm_shareable_content(&windows) {
+        crate::capture::warm_shareable_content_async();
+    }
+
     Ok(WindowList {
         records: windows.iter().map(window_record_json).collect(),
         current_space_id,
         notes: Vec::new(),
     })
+}
+
+fn should_warm_shareable_content(windows: &[crate::windows::WindowInfo]) -> bool {
+    windows
+        .iter()
+        .any(|window| window.is_on_screen && window.layer >= 0)
 }
 
 pub(super) fn window_record_json(w: &crate::windows::WindowInfo) -> Value {
@@ -175,5 +185,24 @@ mod tests {
         let record: cua_driver_contract::WindowInfo =
             serde_json::from_value(tagged).expect("record matches the contract");
         assert_eq!(record.kind.as_deref(), Some("window_sharing_indicator"));
+    }
+
+    #[test]
+    fn shareable_content_warmup_runs_only_for_visible_non_desktop_windows() {
+        assert!(!should_warm_shareable_content(&[]));
+        assert!(!should_warm_shareable_content(&[window(
+            1, 100, "A", "hidden", false
+        )]));
+        let desktop = crate::windows::WindowInfo {
+            layer: -1,
+            ..window(2, 100, "A", "desktop", true)
+        };
+        assert!(!should_warm_shareable_content(std::slice::from_ref(
+            &desktop
+        )));
+        assert!(should_warm_shareable_content(&[
+            desktop,
+            window(3, 100, "A", "visible", true),
+        ]));
     }
 }

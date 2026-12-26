@@ -9959,6 +9959,67 @@
      "usage": "cua trajectory view [OPTIONS] [TARGET]"
     },
     {
+     "abstract": "Export a session as a self-contained offline HTML report or JSON summary",
+     "after_help": "Examples:\n  cua traj export\n  cua traj export --out report.html\n  cua traj export dev --format json --out trace.json",
+     "aliases": [],
+     "arguments": [
+      {
+       "default_value": null,
+       "help": "Session id, target name, or directory path (default: the latest session)",
+       "hidden": false,
+       "is_optional": true,
+       "name": "TARGET",
+       "possible_values": [],
+       "repeatable": false,
+       "type": "string"
+      }
+     ],
+     "flags": [],
+     "hidden": false,
+     "hidden_aliases": [],
+     "name": "export",
+     "options": [
+      {
+       "aliases": [],
+       "default_value": null,
+       "env": null,
+       "help": "Output file path (default: <session>.html or <session>.json)",
+       "hidden": false,
+       "is_optional": true,
+       "multiple_values": false,
+       "name": "out",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": "o",
+       "takes_value": true,
+       "type": "path",
+       "value_name": "PATH"
+      },
+      {
+       "aliases": [],
+       "default_value": "html",
+       "env": null,
+       "help": "Output format: html (self-contained offline viewer) or json (summary)",
+       "hidden": false,
+       "is_optional": true,
+       "multiple_values": false,
+       "name": "format",
+       "possible_values": [
+        "html",
+        "json"
+       ],
+       "repeatable": false,
+       "short_name": "f",
+       "takes_value": true,
+       "type": "html | json",
+       "value_name": "FORMAT"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": [],
+     "usage": "cua trajectory export [OPTIONS] [TARGET]"
+    },
+    {
      "abstract": "Stop the file server started by `view`",
      "after_help": "Examples:\n  cua traj stop",
      "aliases": [],

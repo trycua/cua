@@ -1117,6 +1117,9 @@ struct KeyboardRoute {
 ///   the cursor, restore, read back.
 fn type_text_blocking(insert: &Insert, route: KeyboardRoute) -> anyhow::Result<TypeTextDelivery> {
     let &Insert { pid, window_id, .. } = insert;
+    if route.under_lock || route.delivery_mode.is_foreground() {
+        crate::input::order::await_field(pid, window_id);
+    }
     if let Some(wid) = window_id.filter(|_| route.under_lock) {
         return type_text_under_lock(insert, wid);
     }
@@ -1162,7 +1165,10 @@ fn type_text_blocking(insert: &Insert, route: KeyboardRoute) -> anyhow::Result<T
                 }))
             }
         },
-        BackgroundKeyboardPolicy::SemanticOnly(_) => None,
+        BackgroundKeyboardPolicy::SemanticOnly(_) => {
+            crate::input::order::await_field(pid, window_id);
+            None
+        }
     };
     let delivery = type_in_background(
         insert,

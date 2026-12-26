@@ -187,6 +187,7 @@ extern "C" {
         y: f32,
         element: *mut AXUIElementRef,
     ) -> AXError;
+    pub fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
     pub fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
     pub fn AXUIElementSetAttributeValue(
         element: AXUIElementRef,
@@ -894,13 +895,36 @@ pub unsafe fn element_destroyed(element: AXUIElementRef) -> bool {
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
 pub unsafe fn perform_action(element: AXUIElementRef, action_name: &str) -> AXError {
     let action = CFStr::new(action_name);
-    AXUIElementPerformAction(element, action.as_concrete_TypeRef())
+    let error = AXUIElementPerformAction(element, action.as_concrete_TypeRef());
+    // The other actions only scroll or show hover controls.
+    if !matches!(
+        action_name,
+        "AXScrollToVisible" | "AXShowAlternateUI" | "AXShowDefaultUI"
+    ) {
+        focus_may_have_moved(element, error);
+    }
+    error
+}
+
+/// Keys that follow must not wait for the field of an earlier click after this
+/// call. An app that timed out can still have acted.
+unsafe fn focus_may_have_moved(element: AXUIElementRef, error: AXError) {
+    let mut pid = 0;
+    if matches!(error, kAXErrorSuccess | kAXErrorCannotComplete)
+        && AXUIElementGetPid(element, &mut pid) == kAXErrorSuccess
+    {
+        crate::input::order::supersede_click(Some(pid));
+    }
 }
 
 /// Set an attribute to any CF value.
 unsafe fn set_attr(element: AXUIElementRef, attr_name: &str, value: CFTypeRef) -> AXError {
     let attr = CFStr::new(attr_name);
-    AXUIElementSetAttributeValue(element, attr.as_concrete_TypeRef(), value)
+    let error = AXUIElementSetAttributeValue(element, attr.as_concrete_TypeRef(), value);
+    if attr_name == "AXFocused" {
+        focus_may_have_moved(element, error);
+    }
+    error
 }
 
 /// Set an attribute to the C struct `value`, packed as an `AXValue` of `kind`.

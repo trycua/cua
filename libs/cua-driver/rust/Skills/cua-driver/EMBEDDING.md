@@ -288,6 +288,61 @@ change the gap. An explicit `type_text` `delay_ms` still applies on top of it.
   load. Read the field back after typing before relying on a low value for a
   new target. The 2 ms floor exists because `0` posts events with no gap at all.
 
+## Waits around background mouse events (macOS)
+
+Before a background mouse gesture, the driver asks the target app for its
+state. If the app confirms the state that the gesture needs, the driver sends
+the events without the fixed waits between them. If not, the driver waits as
+before. The question is asked before the first button or wheel event (a wheel
+gesture has moved the pointer by then), so no event is ever sent twice.
+
+| Gesture | State that the app must confirm | Waits that remain |
+| --- | --- | --- |
+| Left click, double click | It is active | None |
+| Drag | It is active | `duration_ms`, 30 ms after the press, 50 ms at the drop point, and up to 100 ms after the release to notice a drag-and-drop session |
+| Right click, middle click, wheel | It answers | None |
+
+These clicks always keep the fixed waits between their events: left and right
+clicks in Java (AWT) windows, left clicks in GTK 3 apps, and left clicks
+without a `window_id`.
+
+A drag also waits before its release while the user holds the left, right or
+middle mouse button, for at most 2 seconds. WebKit reads the held buttons from the hardware and would take
+the release for one more move.
+
+A value set with `CUA_DRIVER_MOUSE_PRIMER_MS` still applies to right clicks,
+middle clicks and the wheel, and one set with `CUA_DRIVER_CLICK_GAP_MS` to
+right and middle clicks. A wheel event for a window with
+`delivery_mode:"foreground"` takes the same route and follows the same rule.
+
+After a click without the fixed waits, only an action that needs a wait pays
+for it:
+
+- `type_text` and `press_key` in the window of a left click wait for
+  the clicked text field to report the keyboard focus, for at most 500 ms, once
+  per click and only within 2 seconds of it.
+- A wheel event, a display screenshot, and keys for the clicked app that have no
+  such field to wait for start no sooner than 165 ms after a left click, or
+  40 ms after a right or middle click.
+- `get_window_state` keeps the same distance from a click in the same app.
+  A click in another app does not delay it.
+- Any other action that sends input starts no sooner than 50 ms after a left
+  click, or 40 ms after a right or middle click.
+
+Gaps that the host set are waited inside a right or middle click and shorten its
+distance. When the target had confirmed its activation, the actions above also
+start no sooner than 50 ms after the driver begins to hand the focus back to the
+user's app.
+
+A left click or a drag without the fixed waits starts no sooner than 165 ms
+after the last key or wheel event, and a right or middle click without them no
+sooner than 50 ms. With the fixed waits, they wait for no earlier key or wheel
+event, because their own waits keep the distance.
+
+Set `CUA_DRIVER_INPUT_PACING=fixed` at trusted launch to always use the fixed
+waits. `EmbeddedCuaDriverHost` admits this variable too. Linux and Windows
+ignore it.
+
 ## The `screencapture` fallback (macOS)
 
 When ScreenCaptureKit cannot capture a window, the driver can fall back to

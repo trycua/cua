@@ -252,7 +252,7 @@ impl super::backend::Native {
                 "drag.CGEvent",
                 None,
                 || async move {
-                    spawn_blocking(move || -> anyhow::Result<BackgroundDrag> {
+                    spawn_blocking(move || -> anyhow::Result<SentDrag> {
                         let modifiers: Vec<&str> = mods_owned.iter().map(String::as_str).collect();
                         let drag = Drag {
                             from,
@@ -279,7 +279,7 @@ impl super::backend::Native {
                                     Ok(())
                                 },
                             )
-                            .map(|()| BackgroundDrag::Gesture);
+                            .map(|()| (BackgroundDrag::Gesture, None));
                         }
                         // A drag that starts a system drag-and-drop session
                         // (list reordering, file drags, HTML5 draggable) shows
@@ -291,20 +291,23 @@ impl super::backend::Native {
                         // outlives the hold did not drop there.
                         let before = drag_image_windows(pid);
                         let session_open = || !drag_image_windows(pid).is_subset(&before);
-                        let outcome = drag_background(pid, drag, observe, session_open)?;
+                        let outcome = drag_background(
+                            pid,
+                            drag,
+                            observe,
+                            session_open,
+                            crate::hid_activity::user_button_held,
+                        )?;
                         Ok(match outcome {
                             BackgroundDragOutcome::DragSession { ended: false } => {
-                                BackgroundDrag::SessionOpen
+                                (BackgroundDrag::SessionOpen, None)
                             }
                             BackgroundDragOutcome::DragSession { ended: true } => {
-                                BackgroundDrag::SessionDropped
+                                (BackgroundDrag::SessionDropped, None)
                             }
-                            // A session that showed only after the release is
-                            // sliding its image back: nothing dropped.
-                            BackgroundDragOutcome::Completed if session_open() => {
-                                BackgroundDrag::SessionOpen
+                            BackgroundDragOutcome::Completed { released: at } => {
+                                (BackgroundDrag::Gesture, Some(Released { at, before }))
                             }
-                            BackgroundDragOutcome::Completed => BackgroundDrag::Gesture,
                         })
                     })
                     .await
@@ -315,6 +318,25 @@ impl super::backend::Native {
             cursor_key.clone(),
             cursor_overlay::OverlayCommand::SetPressed(false),
         );
+        apps::invalidate_frontmost_pid_cache();
+        // Watch for a late session while the focus is handed back, which can
+        // take longer than the session shows.
+        let (mut result, released) = match result {
+            Ok(Ok((outcome, released))) => (Ok(Ok(outcome)), released),
+            Ok(Err(error)) => (Ok(Err(error)), None),
+            Err(error) => (Err(error), None),
+        };
+        let late = released.map(|released| spawn_blocking(move || released.session_showed(pid)));
+        if let Some(focus) = focus {
+            focus.restore().await;
+        }
+        if let Some(late) = late {
+            match late.await {
+                Ok(true) => result = Ok(Ok(BackgroundDrag::SessionOpen)),
+                Ok(false) => {}
+                Err(error) => result = Err(error),
+            }
+        }
         if matches!(
             &result,
             Ok(Ok(BackgroundDrag::Gesture | BackgroundDrag::SessionDropped))
@@ -322,11 +344,6 @@ impl super::backend::Native {
             self.state
                 .cursor_registry
                 .update_position(&cursor_key, to_sx, to_sy);
-        }
-
-        apps::invalidate_frontmost_pid_cache();
-        if let Some(focus) = focus {
-            focus.restore().await;
         }
 
         let changes = snapshot.detect_async().await;
@@ -602,6 +619,32 @@ enum BackgroundDrag {
     /// A drag-and-drop session started and was still showing when the gesture
     /// released, or showed only after it: no drop at the requested point.
     SessionOpen,
+}
+
+/// A posted drag, and its release if a session can still show after it.
+type SentDrag = (BackgroundDrag, Option<Released>);
+
+/// The release of a background drag that ran without a drag-and-drop session.
+struct Released {
+    at: std::time::Instant,
+    /// The target's windows at the dragging level before the gesture.
+    before: std::collections::HashSet<u32>,
+}
+
+impl Released {
+    /// How long after the release a session can still show.
+    const LATE: std::time::Duration = std::time::Duration::from_millis(100);
+    const POLL: std::time::Duration = std::time::Duration::from_millis(4);
+
+    /// Whether a drag-and-drop session showed only after the release: it is
+    /// sliding its image back, and nothing dropped.
+    fn session_showed(&self, pid: i32) -> bool {
+        let left = Self::LATE.saturating_sub(self.at.elapsed());
+        poll_until(left, Self::POLL, || {
+            (!drag_image_windows(pid).is_subset(&self.before)).then_some(())
+        })
+        .is_some()
+    }
 }
 
 /// Show each dispatched pointer position on the agent cursor.

@@ -463,7 +463,7 @@ fn format_pixel_click_message(
 
 /// Roles whose click means "put the caret here" rather than "activate". AppKit
 /// advertises no `AXPress` on any of them.
-fn is_text_entry_role(role: &str) -> bool {
+pub(crate) fn is_text_entry_role(role: &str) -> bool {
     matches!(
         role,
         "AXTextField"

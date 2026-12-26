@@ -480,7 +480,8 @@ pub fn decide_background_input(
 /// under a lock (`locked_input`). While the session is locked, pid-routed keys
 /// to a window WindowServer attributes to the pid execute when that window is
 /// on screen, no other on-screen window of the pid could hold the keys, and no
-/// element is addressed. The lock hides the window from accessibility and no
+/// element is addressed, and macOS did not deny accessibility for the app.
+/// The lock hides the window from accessibility and no
 /// window can be made key, so the keys reach the app's key window as it was
 /// before the lock. Every other action, and any unlocked state, decides as
 /// [`decide_background_input`].
@@ -494,6 +495,13 @@ pub fn decide_background_input_under_lock(
         && facts.window_server == WindowServerOwnership::SamePid)
     {
         return decide_background_input(target, facts, action);
+    }
+    if let Some(scope) = facts.accessibility_denied {
+        return BackgroundInputDecision::Refuse(accessibility_denied_refusal(
+            target.pid,
+            Some(target.window_id),
+            scope,
+        ));
     }
     if facts.element != ElementAncestry::NotAddressed {
         return refuse(
@@ -1342,6 +1350,15 @@ mod tests {
         ] {
             assert!(
                 decide_background_input_under_lock(TARGET, &locked, action).is_execute(),
+                "{action:?}"
+            );
+            let denied = BackgroundTargetFacts {
+                accessibility_denied: Some(AccessibilityDeniedScope::PerApp),
+                ..locked.clone()
+            };
+            assert_eq!(
+                code_of(decide_background_input_under_lock(TARGET, &denied, action)),
+                refusal_codes::ACCESSIBILITY_DENIED,
                 "{action:?}"
             );
             let sibling = BackgroundTargetFacts {

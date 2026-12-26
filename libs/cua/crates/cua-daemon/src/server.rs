@@ -441,6 +441,36 @@ impl Drop for TaskList {
     }
 }
 
+/// Aborts a spawned task when dropped before it finishes.
+#[cfg(feature = "spaces")]
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+#[cfg(feature = "spaces")]
+impl<T> AbortOnDrop<T> {
+    fn abort(&self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(feature = "spaces")]
+impl<T> std::future::Future for AbortOnDrop<T> {
+    type Output = std::result::Result<T, tokio::task::JoinError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+#[cfg(feature = "spaces")]
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl DaemonHandle {
     /// A handle that requests shutdown when sent `true` (signal handlers).
     pub fn shutdown_trigger(&self) -> watch::Sender<bool> {
@@ -1088,17 +1118,18 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
                     }
                 }
                 // A shutdown never waits for a pass that is still working.
-                let pass = tokio::spawn({
+                let mut pass = AbortOnDrop(tokio::spawn({
                     let spaces = spaces.clone();
                     async move { spaces.publish_to_relay().await }
-                });
-                let abort = pass.abort_handle();
+                }));
                 let more = tokio::select! {
+                    biased;
                     _ = rx.changed() => {
-                        abort.abort();
+                        pass.abort();
+                        let _ = pass.await;
                         return;
                     }
-                    r = pass => match r {
+                    r = &mut pass => match r {
                         Ok(Ok(r)) => {
                             if !r.published.is_empty() || !r.unpublished.is_empty() {
                                 tracing::info!(
@@ -2331,5 +2362,89 @@ impl Shared {
             inflight: Default::default(),
             last_activity: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+}
+
+#[cfg(all(test, feature = "spaces"))]
+mod abort_on_drop_tests {
+    use super::AbortOnDrop;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::sync::{Notify, watch};
+
+    struct DropFlag {
+        flag: Arc<AtomicBool>,
+        notify: Arc<Notify>,
+    }
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.flag.store(true, Ordering::SeqCst);
+            self.notify.notify_one();
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_guard_aborts_inner_task() {
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(Notify::new());
+
+        let s = started.clone();
+        let flag = DropFlag {
+            flag: dropped.clone(),
+            notify: done.clone(),
+        };
+        let outer = tokio::spawn(async move {
+            let mut pass = AbortOnDrop(tokio::spawn(async move {
+                let _flag = flag;
+                s.notify_one();
+                std::future::pending::<()>().await;
+            }));
+            let _ = (&mut pass).await;
+        });
+
+        started.notified().await;
+        outer.abort();
+        let _ = outer.await;
+        tokio::time::timeout(Duration::from_secs(5), done.notified())
+            .await
+            .expect("inner task should be aborted when outer task drops");
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn shutdown_branch_aborts_and_awaits_inner_task() {
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(Notify::new());
+        let (tx, mut rx) = watch::channel(false);
+
+        let s = started.clone();
+        let flag = DropFlag {
+            flag: dropped.clone(),
+            notify: done,
+        };
+        let outer = tokio::spawn(async move {
+            let mut pass = AbortOnDrop(tokio::spawn(async move {
+                let _flag = flag;
+                s.notify_one();
+                std::future::pending::<()>().await;
+            }));
+            tokio::select! {
+                biased;
+                _ = rx.changed() => {
+                    pass.abort();
+                    let _ = pass.await;
+                }
+                _ = &mut pass => {}
+            }
+        });
+
+        started.notified().await;
+        tx.send(true).unwrap();
+        outer.await.unwrap();
+        assert!(dropped.load(Ordering::SeqCst));
     }
 }

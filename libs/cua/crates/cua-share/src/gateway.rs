@@ -471,6 +471,7 @@ impl Gateway {
             std::fs::remove_file(path)?;
         }
         let listener = tokio::net::UnixListener::bind(path)?;
+        let socket_id = socket_file_id(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         let gw = self;
         let task = tokio::spawn(async move {
@@ -490,6 +491,7 @@ impl Gateway {
         });
         Ok(GatewayHandle {
             path: path.to_path_buf(),
+            socket_id,
             task: Some(task),
         })
     }
@@ -554,9 +556,19 @@ where
     tokio::join!(to_space, to_client);
 }
 
-/// A running gateway listener; dropping it stops it and removes the socket.
+#[cfg(unix)]
+fn socket_file_id(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// A running gateway listener; dropping it stops it and removes the socket if
+/// it still refers to the socket bound by this handle.
 pub struct GatewayHandle {
     path: PathBuf,
+    #[cfg(unix)]
+    socket_id: (u64, u64),
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -565,6 +577,15 @@ impl GatewayHandle {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Stops the listener, waits for its accept task to finish, and removes the
+    /// socket if it still matches the inode bound by this handle.
+    pub async fn stop(mut self) {
+        if let Some(t) = self.task.take() {
+            t.abort();
+            let _ = t.await;
+        }
+    }
 }
 
 impl Drop for GatewayHandle {
@@ -572,7 +593,13 @@ impl Drop for GatewayHandle {
         if let Some(t) = self.task.take() {
             t.abort();
         }
-        let _ = std::fs::remove_file(&self.path);
+        #[cfg(unix)]
+        let owned = socket_file_id(&self.path).ok() == Some(self.socket_id);
+        #[cfg(not(unix))]
+        let owned = true;
+        if owned {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 

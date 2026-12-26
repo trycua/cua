@@ -503,6 +503,11 @@ impl Runtime {
         self.inner.share_hub.get()
     }
 
+    #[cfg(all(test, feature = "spaces", unix))]
+    pub(crate) fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.inner)
+    }
+
     /// Opens the share records under `home` and starts the share gateway
     /// (the daemon calls this once).
     #[cfg(feature = "spaces")]

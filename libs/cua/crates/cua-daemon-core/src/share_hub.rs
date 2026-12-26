@@ -250,18 +250,27 @@ impl ShareHub {
         Ok(())
     }
 
-    /// Aborts the background sweep and TCP keep-alive tasks without waiting.
+    /// Stops the gateway and aborts the background sweep and TCP keep-alive
+    /// tasks without waiting.
     pub fn abort_tasks(&self) {
-        for t in self.tasks.lock().unwrap().drain(..) {
+        let gateway = self.gateway.lock().unwrap().take();
+        let tasks: Vec<_> = self.tasks.lock().unwrap().drain(..).collect();
+        drop(gateway);
+        for t in tasks {
             t.abort();
         }
     }
 
-    /// Aborts and awaits the background sweep and TCP keep-alive tasks.
+    /// Stops the gateway and aborts and awaits the background sweep and TCP
+    /// keep-alive tasks.
     pub async fn stop_tasks(&self) {
+        let gateway = self.gateway.lock().unwrap().take();
         let tasks: Vec<_> = self.tasks.lock().unwrap().drain(..).collect();
         for t in &tasks {
             t.abort();
+        }
+        if let Some(gateway) = gateway {
+            gateway.stop().await;
         }
         for t in tasks {
             let _ = t.await;
@@ -988,5 +997,46 @@ mod tcp_tests {
         hub.sweep_tcp(&rt).await;
         hub.keepalive_tcp(&rt).await;
         assert!(!env.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_tasks_releases_gateway_socket_and_runtime_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let make_rt = || {
+            Runtime::new(crate::RuntimeConfig {
+                state_dir: Some(home.join("sandboxes")),
+                spaces_home: Some(home.join("spaces")),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+
+        let rt = make_rt();
+        let base = rt.strong_count();
+        assert_eq!(base, 1);
+        rt.start_shares(&home).await.unwrap();
+        let hub = rt.share_hub().unwrap().clone();
+        let sock = hub.socket();
+        assert!(std::fs::symlink_metadata(&sock).is_ok());
+        assert!(rt.strong_count() > base);
+
+        hub.stop_tasks().await;
+        assert!(std::fs::symlink_metadata(&sock).is_err());
+        assert_eq!(rt.strong_count(), base);
+
+        let hub_weak = Arc::downgrade(&hub);
+        drop(hub);
+        drop(rt);
+        assert!(hub_weak.upgrade().is_none());
+
+        // A replacement runtime on the same home can bind the gateway socket at once.
+        let rt2 = make_rt();
+        rt2.start_shares(&home).await.unwrap();
+        assert!(tokio::net::UnixStream::connect(&sock).await.is_ok());
+        rt2.share_hub().unwrap().abort_tasks();
+        assert!(std::fs::symlink_metadata(&sock).is_err());
     }
 }

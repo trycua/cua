@@ -5,7 +5,7 @@
 //!
 //! This is a capability probe for no-element foreground typing. It never
 //! activates a window or selects a target. Before the write, every failed
-//! predicate leaves the existing input route available. Once SetValue starts,
+//! predicate leaves the existing input route available. Once the write starts,
 //! failures are unverifiable and must not be retried through another route.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +24,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::windows_enum::{run_focused_document_uia, UiaDeadlineError};
+use crate::win32::combo::{class_name, send, wide, window_text};
+use crate::win32::edit::{text_for_edit, EM_REPLACESEL};
+
+const EM_GETSEL: u32 = 0x00B0;
+const PACKAGED_NOTEPAD_EDIT: &str = "RichEditD2DPT";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FocusedDocumentTypeOutcome {
@@ -31,6 +36,12 @@ pub(crate) enum FocusedDocumentTypeOutcome {
     Unanswered,
     Confirmed,
     Unknown(&'static str),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Insertion {
+    value: String,
+    caret: u32,
 }
 
 static PENDING_WRITE: AtomicBool = AtomicBool::new(false);
@@ -144,6 +155,7 @@ fn try_type_focused_document_append_unbounded(
         let Ok(text_pattern) = text_pattern.cast::<IUIAutomationTextPattern>() else {
             return not_applicable("text_pattern_cast_failed");
         };
+        let in_place_edit = in_place_edit(&focused);
         let single_text_selection = unsafe { text_pattern.SupportedTextSelection() }
             .is_ok_and(|selection| selection == SupportedTextSelection_Single);
         let document_matches = unsafe { text_pattern.DocumentRange() }
@@ -152,7 +164,7 @@ fn try_type_focused_document_append_unbounded(
         if !focused_document_eligible(
             exact_foreground_target(target, Some(target_pid)),
             !initial_read_only.as_bool(),
-            initial_value.is_empty(),
+            initial_value.is_empty() || in_place_edit.is_some(),
             single_text_selection,
             document_matches,
         ) {
@@ -184,11 +196,27 @@ fn try_type_focused_document_append_unbounded(
         {
             return not_applicable("document_changed_before_write");
         }
+        let in_place = match in_place_edit {
+            Some(edit) => {
+                let (Some(value), Some(selection)) = (window_text(edit), selection(edit)) else {
+                    return not_applicable("text_or_selection_unavailable_before_write");
+                };
+                Some((edit, plan_insertion(&value, selection, text)))
+            }
+            None => None,
+        };
         // If the UIA deadline fired during pre-write checks, do not start a
         // write after the caller has already returned an unknown result.
         PENDING_WRITE.store(true, Ordering::Release);
         if cancelled.load(Ordering::Acquire) || !write.begin() {
             return not_applicable("cancelled_before_write");
+        }
+
+        if let Some((edit, insertion)) = in_place {
+            return match insert_in_place(edit, text, insertion) {
+                Ok(()) => FocusedDocumentTypeOutcome::Confirmed,
+                Err(stage) => FocusedDocumentTypeOutcome::Unknown(stage),
+            };
         }
 
         let expected_value = text.to_owned();
@@ -332,11 +360,61 @@ fn exact_foreground_target(target: HWND, expected_pid: Option<u32>) -> bool {
 fn focused_document_eligible(
     exact_target: bool,
     writable_value: bool,
-    value_is_empty: bool,
+    keeps_existing_text: bool,
     single_text_selection: bool,
     document_matches: bool,
 ) -> bool {
-    exact_target && writable_value && single_text_selection && value_is_empty && document_matches
+    exact_target
+        && writable_value
+        && single_text_selection
+        && keeps_existing_text
+        && document_matches
+}
+
+fn in_place_edit(element: &IUIAutomationElement) -> Option<isize> {
+    let hwnd = unsafe { element.CurrentNativeWindowHandle() }.ok()?.0 as isize;
+    (class_name(hwnd) == PACKAGED_NOTEPAD_EDIT).then_some(hwnd)
+}
+
+fn selection(edit: isize) -> Option<(u32, u32)> {
+    let (mut start, mut end) = (0u32, 0u32);
+    send(
+        edit,
+        EM_GETSEL,
+        &mut start as *mut u32 as usize,
+        &mut end as *mut u32 as isize,
+    )?;
+    Some((start, end))
+}
+
+fn plan_insertion(value: &str, (start, end): (u32, u32), text: &str) -> Option<Insertion> {
+    let value: Vec<u16> = normalize_newlines(value).encode_utf16().collect();
+    let text: Vec<u16> = normalize_newlines(text).encode_utf16().collect();
+    let before = value.get(..start as usize)?;
+    let after = value.get(end as usize..)?;
+    Some(Insertion {
+        value: String::from_utf16(&[before, &text, after].concat()).ok()?,
+        caret: start + text.len() as u32,
+    })
+}
+
+fn insert_in_place(
+    edit: isize,
+    text: &str,
+    expected: Option<Insertion>,
+) -> Result<(), &'static str> {
+    let text = wide(&text_for_edit(text, true));
+    send(edit, EM_REPLACESEL, 1, text.as_ptr() as isize)
+        .ok_or("EM_REPLACESEL was not answered after dispatch")?;
+    let expected = expected.ok_or("selection did not fit the text before dispatch")?;
+    let value = window_text(edit).ok_or("window text read-back failed after dispatch")?;
+    if !normalized_text_matches(&expected.value, &value) {
+        return Err("window text read-back did not match after dispatch");
+    }
+    if selection(edit) != Some((expected.caret, expected.caret)) {
+        return Err("caret was not after the typed text after dispatch");
+    }
+    Ok(())
 }
 
 fn normalized_text_matches(expected: &str, actual: &str) -> bool {
@@ -376,7 +454,7 @@ fn focused_document_worker_error(
 mod tests {
     use super::{
         focused_document_eligible, focused_document_worker_error, normalized_text_matches,
-        FocusedDocumentTypeOutcome,
+        plan_insertion, FocusedDocumentTypeOutcome, Insertion,
     };
     use crate::uia::windows_enum::UiaDeadlineError;
 
@@ -392,6 +470,40 @@ mod tests {
         assert!(!focused_document_eligible(true, true, false, false, true));
         assert!(!focused_document_eligible(false, true, false, true, true));
         assert!(!focused_document_eligible(true, false, false, true, true));
+    }
+
+    #[test]
+    fn an_insertion_replaces_only_the_selection_and_counts_utf16_units() {
+        let plan = |value, selection, text| {
+            plan_insertion(value, selection, text).map(|plan| (plan.value, plan.caret))
+        };
+        let planned = |value: &str, caret| Some((value.to_owned(), caret));
+        assert_eq!(plan("", (0, 0), "a/b"), planned("a/b", 3));
+        assert_eq!(plan("one\r\ntwo", (4, 4), "x"), planned("one\nxtwo", 5));
+        assert_eq!(plan("one WRONG end", (4, 9), "x"), planned("one x end", 5));
+        assert_eq!(
+            plan("\u{1f642} end", (3, 3), "\u{1f642}\r\nb"),
+            planned("\u{1f642} \u{1f642}\nbend", 7)
+        );
+    }
+
+    #[test]
+    fn an_insertion_after_a_link_counts_its_hidden_field() {
+        let value = "See HYPERLINK \"https://a.test\"the site.\r\nitem";
+        assert_eq!(
+            plan_insertion(value, (44, 44), "x"),
+            Some(Insertion {
+                value: "See HYPERLINK \"https://a.test\"the site.\nitemx".to_owned(),
+                caret: 45,
+            })
+        );
+    }
+
+    #[test]
+    fn a_selection_that_does_not_fit_the_value_plans_no_insertion() {
+        assert_eq!(plan_insertion("abc", (4, 4), "x"), None);
+        assert_eq!(plan_insertion("abc", (2, 9), "x"), None);
+        assert_eq!(plan_insertion("\u{1f642}", (1, 1), "x"), None);
     }
 
     #[test]

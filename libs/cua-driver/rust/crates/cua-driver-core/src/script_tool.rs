@@ -144,6 +144,8 @@ fn def() -> ToolDef {
             permission and approval checks apply. Failed calls throw CuaError.\n\
             \n\
             `cua.getApp(nameOrBundleId | {pid,windowId})` follows the frontmost window unless pinned. \
+            A name or title that matches more than one window fails with `ambiguous_window`; pass \
+            {pid} to follow that process or {pid,windowId} to pin one. \
             Also available are launch(nameOrBundleId), listApps(), listWindows({pid?}), sleep(ms) and \
             computer.target.\n\
             `app.getState(opts?)` accepts get_window_state options. `app.query({role?,name?,text?})` \
@@ -661,11 +663,14 @@ impl<'a> Api<'a> {
                 json!(found.token().unwrap_or_default()),
             );
             target = Some(json!({"window": found.window.to_json(), "element": found.describe()}));
-        } else if window.window_id.is_none()
-            && (window.pid.is_some() || window.app.is_some() || window.title.is_some())
+        } else if !window.is_empty()
+            && window.exact().is_none()
             && !args.contains_key("element_token")
         {
-            // Pixel and focus targets act on the app's frontmost window.
+            // Pixel and focus targets resolve any non-exact window spec; an
+            // `app` or `window` selector matching more than one candidate
+            // window (other than a same-process transient dialog over its owner
+            // for `app` alone) is refused as ambiguous.
             let resolved = self
                 .locator
                 .window(&window)

@@ -23,21 +23,38 @@ struct Ui {
     dialog_open: bool,
     /// A transient popup (no useful controls) stacked on top.
     bubble_open: bool,
+    /// A second instance of the app (pid 43) whose window 11 also has an
+    /// "Email" field: two documents of one editor.
+    second_instance: bool,
+    /// When set, `list_windows` returns these entries instead of the built-in flags.
+    custom_windows: Option<Vec<Value>>,
+    /// Extra scripted replies for `get_window_state` on a given `window_id`
+    /// (drained FIFO per matching call).
+    read_errors: std::collections::VecDeque<(u64, ToolResult)>,
     /// Reads left before the "Finish" button appears on screen 2.
     finish_delay_reads: u32,
     /// One-shot wall-clock stall on the next `get_window_state` call, simulating
     /// host preemption without advancing Tokio's paused clock.
     read_stall: Option<Duration>,
     snapshot: u32,
-    /// Element labels of the latest read, by element index.
-    last_labels: Vec<(String, String)>,
+    /// (window_id, element_token, label) of each window's latest read: a
+    /// read replaces only its own window's tokens, as the snapshot store
+    /// keeps one snapshot per window.
+    last_labels: Vec<(u64, String, String)>,
     calls: Vec<(String, Value)>,
 }
 
 impl Ui {
     fn elements(&mut self, window_id: u64) -> Vec<(&'static str, String, Option<String>)> {
-        if window_id == 9 {
+        // 9 and the ids from 20 up are windows without an "Email" field.
+        if window_id == 9 || window_id >= 20 {
             return vec![("AXButton", "Done".into(), None)];
+        }
+        if window_id == 11 {
+            return vec![
+                ("AXTextField", "Email".into(), None),
+                ("AXButton", "Save".into(), None),
+            ];
         }
         if window_id == 8 {
             return vec![
@@ -82,24 +99,40 @@ impl Tool for Fake {
         ui.calls.push((name.clone(), args.clone()));
         match name.as_str() {
             "list_windows" => {
-                let mut windows = vec![json!({
-                    "pid": 42, "window_id": 7, "app_name": "Demo", "title": "Main",
-                    "z_index": 1, "is_on_screen": true,
-                    "bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0}
-                })];
-                if ui.dialog_open {
-                    windows.push(json!({
-                        "pid": 42, "window_id": 8, "app_name": "Demo", "title": "Unsaved changes",
-                        "z_index": 2, "is_on_screen": true,
-                        "bounds": {"x": 100.0, "y": 100.0, "width": 300.0, "height": 200.0}
-                    }));
-                }
-                if ui.bubble_open {
-                    windows.push(json!({
-                        "pid": 42, "window_id": 9, "app_name": "Demo", "title": "Bookmark added",
-                        "z_index": 3, "is_on_screen": true,
-                        "bounds": {"x": 500.0, "y": 0.0, "width": 200.0, "height": 100.0}
-                    }));
+                let mut windows = if let Some(custom) = &ui.custom_windows {
+                    custom.clone()
+                } else {
+                    let mut windows = vec![json!({
+                        "pid": 42, "window_id": 7, "app_name": "Demo", "title": "Main",
+                        "z_index": 1, "is_on_screen": true,
+                        "bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0}
+                    })];
+                    if ui.dialog_open {
+                        windows.push(json!({
+                            "pid": 42, "window_id": 8, "app_name": "Demo", "title": "Unsaved changes",
+                            "z_index": 2, "is_on_screen": true,
+                            "transient_for": 7,
+                            "bounds": {"x": 100.0, "y": 100.0, "width": 300.0, "height": 200.0}
+                        }));
+                    }
+                    if ui.second_instance {
+                        windows.push(json!({
+                            "pid": 43, "window_id": 11, "app_name": "Demo", "title": "Scratch",
+                            "z_index": 4, "is_on_screen": true,
+                            "bounds": {"x": 200.0, "y": 200.0, "width": 800.0, "height": 600.0}
+                        }));
+                    }
+                    if ui.bubble_open {
+                        windows.push(json!({
+                            "pid": 42, "window_id": 9, "app_name": "Demo", "title": "Bookmark added",
+                            "z_index": 3, "is_on_screen": true,
+                            "bounds": {"x": 500.0, "y": 0.0, "width": 200.0, "height": 100.0}
+                        }));
+                    }
+                    windows
+                };
+                if let Some(pid) = args.get("pid").and_then(Value::as_i64) {
+                    windows.retain(|window| window["pid"].as_i64() == Some(pid));
                 }
                 ToolResult::text("windows").with_structured(json!({ "windows": windows }))
             }
@@ -111,12 +144,17 @@ impl Tool for Fake {
                     std::thread::sleep(stall);
                 }
                 let window_id = args["window_id"].as_u64().unwrap_or(7);
+                if let Some(position) = ui.read_errors.iter().position(|(id, _)| *id == window_id) {
+                    let (_, reply) = ui.read_errors.remove(position).unwrap();
+                    return reply;
+                }
+                let pid = if window_id == 11 { 43 } else { 42 };
                 ui.snapshot += 1;
                 let snapshot = ui.snapshot;
                 let rows = ui.elements(window_id);
                 let mut markdown = String::from("- [0] AXWindow \"Demo\"\n");
                 let mut elements = Vec::new();
-                ui.last_labels.clear();
+                ui.last_labels.retain(|(window, _, _)| *window != window_id);
                 for (offset, (role, label, value)) in rows.iter().enumerate() {
                     let index = offset + 1;
                     markdown.push_str(&format!("  - [{index}] {role} \"{label}\"\n"));
@@ -132,14 +170,17 @@ impl Tool for Fake {
                         element["value"] = json!(value);
                     }
                     elements.push(element);
-                    ui.last_labels
-                        .push((format!("s{snapshot:08x}:{index}"), label.clone()));
+                    ui.last_labels.push((
+                        window_id,
+                        format!("s{snapshot:08x}:{index}"),
+                        label.clone(),
+                    ));
                 }
                 if ui.screen == 1 && window_id == 7 {
                     markdown.push_str("  - AXStaticText \"Step 2 of 2\"\n");
                 }
                 ToolResult::text(markdown.clone()).with_structured(json!({
-                    "pid": 42,
+                    "pid": pid,
                     "window_id": window_id,
                     "snapshot_id": format!("s{snapshot:08x}"),
                     "elements": elements,
@@ -151,8 +192,8 @@ impl Tool for Fake {
                 let label = ui
                     .last_labels
                     .iter()
-                    .find(|(candidate, _)| candidate == token)
-                    .map(|(_, label)| label.clone());
+                    .find(|(_, candidate, _)| candidate == token)
+                    .map(|(_, _, label)| label.clone());
                 let Some(label) = label else {
                     return ToolResult::error(format!("{name}: stale or unknown element_token {token}"));
                 };
@@ -326,6 +367,132 @@ async fn several_matches_fail_with_the_candidates_and_nth_picks_one() {
         .as_str()
         .unwrap()
         .ends_with(":4"));
+}
+
+#[tokio::test]
+async fn an_element_in_two_windows_of_the_app_is_refused_until_one_is_named() {
+    let harness = Harness::new();
+    harness.ui.lock().unwrap().second_instance = true;
+    let result = harness
+        .run(json!({"steps": [
+            {"set_value": {"app": "Demo", "role": "textfield", "name": "Email", "value": "ada"}}
+        ]}))
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    let structured = result.structured_content.clone().unwrap();
+    assert_eq!(structured["steps"][0]["phase"], "find");
+    assert_eq!(structured["steps"][0]["code"], "ambiguous_window");
+    let message = text(&result);
+    assert!(
+        message.contains("pid 43 Demo window 11 \"Scratch\"")
+            && message.contains("pid 42 Demo window 7 \"Main\""),
+        "{message}"
+    );
+    assert!(harness.calls("set_value").is_empty(), "nothing typed");
+
+    // An element only one window holds is still found by app name.
+    let result = harness
+        .run(json!({"steps": [{"click": {"app": "Demo", "role": "button", "name": "Save"}}]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let target = &result.structured_content.unwrap()["steps"][0]["target"]["window"];
+    assert_eq!(
+        (target["pid"].as_i64(), target["window_id"].as_u64()),
+        (Some(43), Some(11))
+    );
+
+    // Naming the window settles it, and the report echoes the target.
+    let result = harness
+        .run(json!({"steps": [
+            {"set_value": {"app": "Demo", "window": "Scratch", "role": "textfield", "name": "Email", "value": "ada"}}
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let set = &harness.calls("set_value")[0];
+    assert_eq!(
+        (set["pid"].as_i64(), set["window_id"].as_u64()),
+        (Some(43), Some(11))
+    );
+    let target = &result.structured_content.unwrap()["steps"][0]["target"]["window"];
+    assert_eq!(target["title"], "Scratch");
+}
+
+#[tokio::test]
+async fn every_window_of_the_app_is_searched_however_many_are_open() {
+    let harness = Harness::new();
+    let mut windows = vec![
+        demo_window(42, 7, "Main", 1, true),
+        demo_window(43, 11, "Scratch", 9, true),
+    ];
+    windows.extend((20..26).map(|id| demo_window(42, id, "Other", id as i64 - 18, true)));
+    harness.ui.lock().unwrap().custom_windows = Some(windows);
+
+    // The bottom window also holds the element, so the top one is refused.
+    let result = harness
+        .run(json!({"steps": [
+            {"set_value": {"app": "Demo", "role": "textfield", "name": "Email", "value": "ada"}}
+        ]}))
+        .await;
+    assert_eq!(
+        result.structured_content.as_ref().unwrap()["steps"][0]["code"],
+        "ambiguous_window",
+        "{}",
+        text(&result)
+    );
+    assert!(harness.calls("set_value").is_empty(), "nothing typed");
+
+    // An element only the bottom window holds is found, and is not "gone".
+    let result = harness
+        .run(json!({"steps": [{"click": {"app": "Demo", "role": "button", "name": "Next"}}]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.calls("click")[0]["window_id"], 7);
+    let result = harness
+        .run(json!({"app": "Demo", "steps": [
+            {"expect": [{"role": "button", "name": "Back", "gone": true, "timeout_ms": 0}]}
+        ]}))
+        .await;
+    assert_eq!(result.is_error, Some(true), "{}", text(&result));
+}
+
+#[tokio::test]
+async fn a_step_without_an_element_refuses_an_app_running_twice() {
+    let harness = Harness::new();
+    // A dialog of the same process on top still gets the keys, also when
+    // an earlier step opened it and this step inherits only the app.
+    harness.ui.lock().unwrap().screen = 1;
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"app": "Demo", "role": "button", "name": "Back"}},
+            {"press_key": {"key": "return"}}
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let pressed = &harness.calls("press_key")[0];
+    assert_eq!(
+        (pressed["pid"].as_i64(), pressed["window_id"].as_u64()),
+        (Some(42), Some(8))
+    );
+
+    let harness = Harness::new();
+    harness.ui.lock().unwrap().second_instance = true;
+    let result = harness
+        .run(json!({"steps": [{"press_key": {"app": "Demo", "key": "a"}}]}))
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    let structured = result.structured_content.clone().unwrap();
+    assert_eq!(structured["steps"][0]["code"], "ambiguous_window");
+    assert!(harness.calls("press_key").is_empty(), "no key sent");
+
+    let result = harness
+        .run(json!({"steps": [{"press_key": {"app": "Demo", "window": "Main", "key": "a"}}]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let pressed = &harness.calls("press_key")[0];
+    assert_eq!(
+        (pressed["pid"].as_i64(), pressed["window_id"].as_u64()),
+        (Some(42), Some(7))
+    );
 }
 
 #[tokio::test]
@@ -646,4 +813,272 @@ async fn a_trailing_get_window_state_in_shorthand_is_the_observation() {
         harness.calls("get_window_state").last().unwrap()["window_id"],
         7
     );
+}
+
+fn demo_window(pid: i64, window_id: u64, title: &str, z_index: i64, on_screen: bool) -> Value {
+    json!({
+        "pid": pid,
+        "window_id": window_id,
+        "app_name": "Demo",
+        "title": title,
+        "z_index": z_index,
+        "is_on_screen": on_screen,
+        "bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0},
+    })
+}
+
+#[tokio::test]
+async fn ambiguous_window_title_substring_within_same_pid_is_refused() {
+    let harness = Harness::new();
+    let mut dialog = demo_window(42, 8, "Draft - Confirm", 2, true);
+    dialog["transient_for"] = json!(7);
+    harness.ui.lock().unwrap().custom_windows =
+        Some(vec![demo_window(42, 7, "Draft 1", 1, true), dialog]);
+
+    // Even for a same-pid dialog over its owner, a `window` substring matching
+    // both on-screen windows must fail with `ambiguous_window`.
+    for step in [
+        json!({"press_key": {"app": "Demo", "window": "Draft", "key": "a"}}),
+        json!({"press_key": {"pid": 42, "window": "Draft", "key": "a"}}),
+    ] {
+        let result = harness.run(json!({"steps": [step.clone()]})).await;
+        assert_eq!(result.is_error, Some(true), "{step}");
+        assert_eq!(
+            result.structured_content.as_ref().unwrap()["steps"][0]["code"],
+            "ambiguous_window",
+            "{step}: {}",
+            text(&result)
+        );
+    }
+    assert!(harness.calls("press_key").is_empty());
+
+    // Narrowing the substring resolves uniquely.
+    let result = harness
+        .run(json!({"steps": [{"press_key": {"app": "Demo", "window": "Confirm", "key": "a"}}]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.calls("press_key")[0]["window_id"], 8);
+}
+
+#[tokio::test]
+async fn same_pid_independent_documents_are_refused_while_transient_dialog_resolves() {
+    let harness = Harness::new();
+    harness.ui.lock().unwrap().custom_windows = Some(vec![
+        demo_window(42, 7, "Doc A", 1, true),
+        demo_window(42, 8, "Doc B", 2, true),
+    ]);
+    let result = harness
+        .run(json!({"steps": [{"press_key": {"app": "Demo", "key": "a"}}]}))
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(
+        result.structured_content.as_ref().unwrap()["steps"][0]["code"],
+        "ambiguous_window",
+        "{}",
+        text(&result)
+    );
+    assert!(harness.calls("press_key").is_empty());
+
+    // Adding a transient dialog over Doc A still refuses when Doc B is open.
+    let mut dialog = demo_window(42, 9, "Unsaved changes", 3, true);
+    dialog["transient_for"] = json!(7);
+    harness.ui.lock().unwrap().custom_windows = Some(vec![
+        demo_window(42, 7, "Doc A", 1, true),
+        demo_window(42, 8, "Doc B", 2, true),
+        dialog.clone(),
+    ]);
+    let result = harness
+        .run(json!({"steps": [{"press_key": {"app": "Demo", "key": "return"}}]}))
+        .await;
+    assert_eq!(
+        result.structured_content.as_ref().unwrap()["steps"][0]["code"],
+        "ambiguous_window"
+    );
+
+    // With only Doc A and its transient dialog open, the frontmost dialog wins.
+    harness.ui.lock().unwrap().custom_windows =
+        Some(vec![demo_window(42, 7, "Doc A", 1, true), dialog]);
+    let result = harness
+        .run(json!({"steps": [{"press_key": {"app": "Demo", "key": "return"}}]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.calls("press_key")[0]["window_id"], 9);
+}
+
+#[tokio::test]
+async fn one_on_screen_and_one_off_screen_window_across_pids_resolves_cleanly() {
+    let harness = Harness::new();
+    harness.ui.lock().unwrap().custom_windows = Some(vec![
+        demo_window(42, 7, "Main", 1, true),
+        demo_window(43, 11, "Scratch", 4, false),
+    ]);
+    let result = harness
+        .run(json!({"steps": [{"press_key": {"app": "Demo", "key": "a"}}]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let pressed = &harness.calls("press_key")[0];
+    assert_eq!(
+        (pressed["pid"].as_i64(), pressed["window_id"].as_u64()),
+        (Some(42), Some(7))
+    );
+
+    // When both are off-screen, neither wins silently.
+    harness.ui.lock().unwrap().custom_windows = Some(vec![
+        demo_window(42, 7, "Main", 1, false),
+        demo_window(43, 11, "Scratch", 4, false),
+    ]);
+    let result = harness
+        .run(json!({"steps": [{"press_key": {"app": "Demo", "key": "a"}}]}))
+        .await;
+    assert_eq!(
+        result.structured_content.as_ref().unwrap()["steps"][0]["code"],
+        "ambiguous_window"
+    );
+}
+
+#[tokio::test]
+async fn auxiliary_windows_are_ignored_unless_window_id_is_pinned() {
+    let harness = Harness::new();
+    let mut indicator = demo_window(42, 11, "Window", 5, true);
+    indicator["kind"] = json!("window_sharing_indicator");
+    let mut popup = demo_window(42, 9, "Suggestions", 6, true);
+    popup["kind"] = json!("passive_popup");
+    harness.ui.lock().unwrap().custom_windows =
+        Some(vec![demo_window(42, 7, "Main", 1, true), indicator, popup]);
+
+    // Neither indicator nor passive popup causes ambiguity or gets searched.
+    let result = harness
+        .run(json!({"steps": [
+            {"set_value": {"app": "Demo", "role": "textfield", "name": "Email", "value": "ada"}},
+            {"press_key": {"key": "return"}}
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.calls("set_value")[0]["window_id"], 7);
+    assert_eq!(harness.calls("press_key")[0]["window_id"], 7);
+    assert!(harness
+        .calls("get_window_state")
+        .iter()
+        .all(|call| call["window_id"] == 7));
+
+    // Explicitly pinning the auxiliary window_id still targets it.
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"app": "Demo", "window_id": 9, "role": "button", "name": "Done"}}
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.calls("click")[0]["window_id"], 9);
+}
+
+#[tokio::test(start_paused = true)]
+async fn disappeared_secondary_window_during_find_is_skipped_or_retried_while_hard_errors_fail() {
+    // 1. Topmost secondary window vanishes mid-lookup -> skipped, main window wins.
+    for error in [
+        ToolResult::error("window_id 11 is not a live window")
+            .with_structured(json!({"code": "window_id_not_found"})),
+        ToolResult::error("closed").with_structured(json!({"code": "window_closed"})),
+        ToolResult::error("missing").with_structured(json!({"code": "window_not_found"})),
+        ToolResult::error("missing").with_structured(json!({"code": "not_found"})),
+        ToolResult::error(
+            "Window target pid 43, window_id 11 is stale or no longer running; refresh list_windows.",
+        ),
+        ToolResult::error("No window with window_id 11 exists."),
+    ] {
+        let harness = Harness::new();
+        {
+            let mut ui = harness.ui.lock().unwrap();
+            ui.second_instance = true;
+            ui.read_errors.push_back((11, error));
+        }
+        let result = harness
+            .run(json!({"steps": [
+                {"set_value": {"app": "Demo", "role": "textfield", "name": "Email", "value": "ada"}, "timeout_ms": 0}
+            ]}))
+            .await;
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        assert_eq!(harness.calls("set_value")[0]["window_id"], 7);
+    }
+
+    // 1b. Lower-stacked secondary window vanishes after the topmost matches -> topmost wins.
+    let harness = Harness::new();
+    {
+        let mut ui = harness.ui.lock().unwrap();
+        ui.second_instance = true;
+        ui.read_errors.push_back((
+            7,
+            ToolResult::error("closed").with_structured(json!({"code": "window_not_found"})),
+        ));
+    }
+    let result = harness
+        .run(json!({"steps": [
+            {"set_value": {"app": "Demo", "role": "textfield", "name": "Email", "value": "ada"}, "timeout_ms": 0}
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.calls("set_value")[0]["window_id"], 11);
+
+    // 2. All candidates vanish on the first poll -> retries cleanly instead of panicking or returning read_failed.
+    let harness = Harness::new();
+    {
+        let mut ui = harness.ui.lock().unwrap();
+        ui.bubble_open = true;
+        ui.read_errors.push_back((
+            9,
+            ToolResult::error("closed").with_structured(json!({"code": "window_closed"})),
+        ));
+        ui.read_errors.push_back((
+            7,
+            ToolResult::error("closed").with_structured(json!({"code": "window_not_found"})),
+        ));
+    }
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"app": "Demo", "role": "button", "name": "Next"}, "timeout_ms": 100}
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.calls("click")[0]["window_id"], 7);
+    assert!(harness.calls("list_windows").len() >= 2);
+
+    // 3. A non-gone refusal on a secondary window still aborts immediately with read_failed.
+    let harness = Harness::new();
+    {
+        let mut ui = harness.ui.lock().unwrap();
+        ui.second_instance = true;
+        ui.read_errors.push_back((
+            7,
+            ToolResult::error("denied").with_structured(json!({"code": "permission_denied"})),
+        ));
+    }
+    let result = harness
+        .run(json!({"steps": [
+            {"set_value": {"app": "Demo", "role": "textfield", "name": "Email", "value": "ada"}, "timeout_ms": 200}
+        ]}))
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(
+        result.structured_content.as_ref().unwrap()["steps"][0]["code"],
+        "read_failed"
+    );
+    assert!(harness.calls("set_value").is_empty());
+    assert_eq!(harness.calls("list_windows").len(), 1, "not retried");
+
+    // 4. An exact (pid, window_id) that is gone fails fast with read_failed instead of polling.
+    let harness = Harness::new();
+    harness.ui.lock().unwrap().read_errors.push_back((
+        7,
+        ToolResult::error("window_id 7 is not a live window")
+            .with_structured(json!({"code": "window_id_not_found"})),
+    ));
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"pid": 42, "window_id": 7, "role": "button", "name": "Next"}, "timeout_ms": 500}
+        ]}))
+        .await;
+    assert_eq!(
+        result.structured_content.as_ref().unwrap()["steps"][0]["code"],
+        "read_failed"
+    );
+    assert_eq!(harness.calls("get_window_state").len(), 1, "not retried");
 }

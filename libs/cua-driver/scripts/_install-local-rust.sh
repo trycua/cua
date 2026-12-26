@@ -579,6 +579,8 @@ if [ "$INSTALL_AUTOSTART" = true ]; then
         PLIST_PATH="$HOME/Library/LaunchAgents/com.trycua.cua-driver-local.plist"
         echo "${BOLD}Writing LaunchAgent → $PLIST_PATH${NORMAL}"
         mkdir -p "$(dirname "$PLIST_PATH")"
+        # Interactive keeps launchd from applying its daemon CPU and I/O
+        # limits to the driver, which slow list_windows under load.
         cat >"$PLIST_PATH" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -592,6 +594,7 @@ if [ "$INSTALL_AUTOSTART" = true ]; then
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
   <key>StandardOutPath</key><string>$HOME_DIR/serve.out.log</string>
   <key>StandardErrorPath</key><string>$HOME_DIR/serve.err.log</string>
 </dict>

@@ -111,8 +111,14 @@ EOF
 
 chmod +x "$SRV"/*.sh
 
-write_agent() {  # label, program-args...
+write_agent() {  # label, [--interactive], program-args...
   local label="$1"; shift
+  local process_type=""
+  if [ "${1:-}" = "--interactive" ]; then
+    process_type="  <key>ProcessType</key><string>Interactive</string>
+"
+    shift
+  fi
   local args=""
   for a in "$@"; do args="${args}    <string>${a}</string>
 "; done
@@ -127,7 +133,7 @@ write_agent() {  # label, program-args...
 ${args}  </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>${SRV}/${label}.out.log</string>
+${process_type}  <key>StandardOutPath</key><string>${SRV}/${label}.out.log</string>
   <key>StandardErrorPath</key><string>${SRV}/${label}.err.log</string>
 </dict>
 </plist>
@@ -136,7 +142,7 @@ EOF
 }
 
 say "Installing LaunchAgents"
-write_agent com.trycua.cua-driver-local "$DRIVER_APP/Contents/MacOS/cua-driver-local" serve
+write_agent com.trycua.cua-driver-local --interactive "$DRIVER_APP/Contents/MacOS/cua-driver-local" serve
 write_agent com.trycua.spacesd      /bin/bash "$SRV/start_spacesd.sh"
 
 say "Loading"

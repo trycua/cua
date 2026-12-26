@@ -11,6 +11,7 @@ on:
       - "docs/scripts/tests/test_unified_sandbox_docs.py"
       - "docs/scripts/tests/test_desktop_driver_guide.py"
       - "docs/scripts/tests/test_driver_sdk_guide.py"
+      - "docs/scripts/tests/test_cua_driver_operate_guide.py"
       - "docs/scripts/tests/test_sandbox_secret_example.py"
       - "docs/scripts/tests/test_docs_version_facts.py"
       - "docs/scripts/tests/test_openai_agents_example.py"
@@ -55,6 +56,7 @@ jobs:
           docs/scripts/tests/test_unified_sandbox_docs.py
           docs/scripts/tests/test_desktop_driver_guide.py
           docs/scripts/tests/test_driver_sdk_guide.py
+          docs/scripts/tests/test_cua_driver_operate_guide.py
           docs/scripts/tests/test_sandbox_secret_example.py
           docs/scripts/tests/test_docs_version_facts.py
           docs/scripts/tests/test_openai_agents_example.py

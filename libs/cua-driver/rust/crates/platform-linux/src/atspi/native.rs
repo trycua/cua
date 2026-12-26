@@ -632,7 +632,7 @@ fn is_password_role(role_lower: &str) -> bool {
 /// An editable text widget's typed content is its value, reported separately
 /// from its name (parity with macOS AXValue and the Windows ValuePattern).
 /// Without it a named entry ("Note") hides what it holds from
-/// `elements[].value` and `verify_state`. A terminal's buffer is likewise its
+/// `elements[].value`. A terminal's buffer is likewise its
 /// value: VTE publishes it through Text alone (#7568). A password field's
 /// content is never promoted to its value or name.
 ///

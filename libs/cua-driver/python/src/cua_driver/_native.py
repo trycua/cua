@@ -590,8 +590,6 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_type_text() != 25156:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_verify_state() != 26193:
-        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_call_tool() != 52859:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_click() != 50816:
@@ -635,8 +633,6 @@ def _uniffi_check_api_checksums(lib):
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_start_session() != 13118:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_type_text() != 63241:
-        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_verify_state() != 36472:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cursortrajectory_arrival_t() != 18003:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -1440,11 +1436,6 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_type_text.argtypes = (
     cua_driver._native_contract._UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_type_text.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_verify_state.argtypes = (
-    ctypes.c_uint64,
-    cua_driver._native_contract._UniffiRustBuffer,
-)
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_verify_state.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_call_tool.argtypes = (
     ctypes.c_uint64,
     _UniffiRustBuffer,
@@ -1556,11 +1547,6 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_type_text.argtypes =
     cua_driver._native_contract._UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_type_text.restype = ctypes.c_uint64
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_verify_state.argtypes = (
-    ctypes.c_uint64,
-    cua_driver._native_contract._UniffiRustBuffer,
-)
-_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_verify_state.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cursortrajectory_arrival_t.argtypes = (
     ctypes.c_uint64,
     ctypes.POINTER(_UniffiRustCallStatus),
@@ -1887,9 +1873,6 @@ _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_start_session.restype
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_type_text.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_type_text.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_verify_state.argtypes = (
-)
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_verify_state.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_call_tool.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_call_tool.restype = ctypes.c_uint16
@@ -1956,9 +1939,6 @@ _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_start_session.
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_type_text.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_type_text.restype = ctypes.c_uint16
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_verify_state.argtypes = (
-)
-_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_verify_state.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cursortrajectory_arrival_t.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cursortrajectory_arrival_t.restype = ctypes.c_uint16
@@ -6482,47 +6462,19 @@ class _UniffiFfiConverterOptionalTypeActionResult(_UniffiConverterRustBuffer):
         else:
             raise InternalError("Unexpected flag byte for optional type")
 
-
-
-class _UniffiFfiConverterOptionalTypeVerifyStateOutput(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            cua_driver._native_contract._UniffiFfiConverterTypeVerifyStateOutput.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        cua_driver._native_contract._UniffiFfiConverterTypeVerifyStateOutput.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return cua_driver._native_contract._UniffiFfiConverterTypeVerifyStateOutput.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
 @dataclass
 class ToolResult:
     """
     Transport-neutral result envelope used for open-ended tool calls and
     desktop tools whose platform extensions are intentionally preserved as JSON.
 """
-    def __init__(self, *, text:str, images:typing.List[ImageContent], structured_json:typing.Optional[str], is_error:bool, error_code:typing.Optional[str], action:typing.Optional[cua_driver._native_contract.ActionResult], verification:typing.Optional[cua_driver._native_contract.VerifyStateOutput], degraded:bool, raw_json:str):
+    def __init__(self, *, text:str, images:typing.List[ImageContent], structured_json:typing.Optional[str], is_error:bool, error_code:typing.Optional[str], action:typing.Optional[cua_driver._native_contract.ActionResult], degraded:bool, raw_json:str):
         self.text = text
         self.images = images
         self.structured_json = structured_json
         self.is_error = is_error
         self.error_code = error_code
         self.action = action
-        self.verification = verification
         self.degraded = degraded
         self.raw_json = raw_json
 
@@ -6530,7 +6482,7 @@ class ToolResult:
 
 
     def __str__(self):
-        return "ToolResult(text={}, images={}, structured_json={}, is_error={}, error_code={}, action={}, verification={}, degraded={}, raw_json={})".format(self.text, self.images, self.structured_json, self.is_error, self.error_code, self.action, self.verification, self.degraded, self.raw_json)
+        return "ToolResult(text={}, images={}, structured_json={}, is_error={}, error_code={}, action={}, degraded={}, raw_json={})".format(self.text, self.images, self.structured_json, self.is_error, self.error_code, self.action, self.degraded, self.raw_json)
     def __eq__(self, other):
         if self.text != other.text:
             return False
@@ -6543,8 +6495,6 @@ class ToolResult:
         if self.error_code != other.error_code:
             return False
         if self.action != other.action:
-            return False
-        if self.verification != other.verification:
             return False
         if self.degraded != other.degraded:
             return False
@@ -6562,7 +6512,6 @@ class _UniffiFfiConverterTypeToolResult(_UniffiConverterRustBuffer):
             is_error=_UniffiFfiConverterBoolean.read(buf),
             error_code=_UniffiFfiConverterOptionalString.read(buf),
             action=_UniffiFfiConverterOptionalTypeActionResult.read(buf),
-            verification=_UniffiFfiConverterOptionalTypeVerifyStateOutput.read(buf),
             degraded=_UniffiFfiConverterBoolean.read(buf),
             raw_json=_UniffiFfiConverterString.read(buf),
         )
@@ -6575,7 +6524,6 @@ class _UniffiFfiConverterTypeToolResult(_UniffiConverterRustBuffer):
         _UniffiFfiConverterBoolean.check_lower(value.is_error)
         _UniffiFfiConverterOptionalString.check_lower(value.error_code)
         _UniffiFfiConverterOptionalTypeActionResult.check_lower(value.action)
-        _UniffiFfiConverterOptionalTypeVerifyStateOutput.check_lower(value.verification)
         _UniffiFfiConverterBoolean.check_lower(value.degraded)
         _UniffiFfiConverterString.check_lower(value.raw_json)
 
@@ -6587,7 +6535,6 @@ class _UniffiFfiConverterTypeToolResult(_UniffiConverterRustBuffer):
         _UniffiFfiConverterBoolean.write(value.is_error, buf)
         _UniffiFfiConverterOptionalString.write(value.error_code, buf)
         _UniffiFfiConverterOptionalTypeActionResult.write(value.action, buf)
-        _UniffiFfiConverterOptionalTypeVerifyStateOutput.write(value.verification, buf)
         _UniffiFfiConverterBoolean.write(value.degraded, buf)
         _UniffiFfiConverterString.write(value.raw_json, buf)
 
@@ -7419,8 +7366,6 @@ class _UniffiFfiConverterTypeSdkClientKind(_UniffiConverterRustBuffer):
 
 
 
-
-
 class CuaDriverProtocol(typing.Protocol):
 
     async def call_tool(self, name: str,arguments_json: str) -> ToolResult:
@@ -7501,8 +7446,6 @@ class CuaDriverProtocol(typing.Protocol):
     async def start_session(self, input: cua_driver._native_contract.StartSessionInput) -> cua_driver._native_contract.StartSessionOutput:
         raise NotImplementedError
     async def type_text(self, input: cua_driver._native_contract.TypeTextInput) -> ToolResult:
-        raise NotImplementedError
-    async def verify_state(self, input: cua_driver._native_contract.VerifyStateInput) -> ToolResult:
         raise NotImplementedError
 
 class CuaDriver(CuaDriverProtocol):
@@ -8329,23 +8272,6 @@ class CuaDriver(CuaDriverProtocol):
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
-    async def verify_state(self, input: cua_driver._native_contract.VerifyStateInput) -> ToolResult:
-
-        cua_driver._native_contract._UniffiFfiConverterTypeVerifyStateInput.check_lower(input)
-        _uniffi_lowered_args = (
-            self._uniffi_clone_handle(),
-            cua_driver._native_contract._UniffiFfiConverterTypeVerifyStateInput.lower(input),
-        )
-        _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
-        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
-        return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_verify_state(*_uniffi_lowered_args),
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
-            _uniffi_lift_return,
-            _uniffi_error_converter,
-        )
 
 
 
@@ -8428,8 +8354,6 @@ class CuaDriverSessionProtocol(typing.Protocol):
     async def start_session(self, input: cua_driver._native_contract.StartSessionInput) -> cua_driver._native_contract.StartSessionOutput:
         raise NotImplementedError
     async def type_text(self, input: cua_driver._native_contract.TypeTextInput) -> ToolResult:
-        raise NotImplementedError
-    async def verify_state(self, input: cua_driver._native_contract.VerifyStateInput) -> ToolResult:
         raise NotImplementedError
 
 class CuaDriverSession(CuaDriverSessionProtocol):
@@ -8828,23 +8752,6 @@ class CuaDriverSession(CuaDriverSessionProtocol):
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
             _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_type_text(*_uniffi_lowered_args),
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
-            _uniffi_lift_return,
-            _uniffi_error_converter,
-        )
-    async def verify_state(self, input: cua_driver._native_contract.VerifyStateInput) -> ToolResult:
-
-        cua_driver._native_contract._UniffiFfiConverterTypeVerifyStateInput.check_lower(input)
-        _uniffi_lowered_args = (
-            self._uniffi_clone_handle(),
-            cua_driver._native_contract._UniffiFfiConverterTypeVerifyStateInput.lower(input),
-        )
-        _uniffi_lift_return = _UniffiFfiConverterTypeToolResult.lift
-        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
-        return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_verify_state(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,

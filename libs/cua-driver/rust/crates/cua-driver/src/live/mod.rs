@@ -13,6 +13,7 @@ mod browser;
 mod camera;
 mod context;
 mod journal;
+mod lookup;
 mod os;
 mod preview;
 mod program;
@@ -390,8 +391,6 @@ fn failure_hint(code: Option<&str>, step: &Value) -> Option<&'static str> {
         Some("target_occluded. Choose an exposed path between the same controls. For a vertical drag, try another x within both rows.")
     } else if code == Some("set_value_unavailable") || step["code"] == "set_value_unavailable" {
         Some("No accessibility write route. Inspect the field first. For Chromium/Electron, type into the field or use an approved browser attachment.")
-    } else if step["phase"] == "find" && step["code"] == "ambiguous" {
-        Some("Ambiguous name. No input sent for this action. Choose a numbered row from the new view or use a more exact name.")
     } else {
         None
     }
@@ -997,7 +996,7 @@ impl Live {
         #[cfg(target_os = "windows")]
         let mut click_anchors = Vec::new();
         let actions = &turn.actions;
-        for (i, step) in steps.into_iter().enumerate() {
+        for (i, mut step) in steps.into_iter().enumerate() {
             let action = &actions[i];
             let n = i + 1;
             let check = frame_check(actions, i);
@@ -1057,6 +1056,18 @@ impl Live {
                 && !self.activate(view, camera, n, deadline, log).await?
             {
                 break;
+            }
+            if let Some(miss) =
+                lookup::resolve(&self.driver, view, action, &mut step, deadline).await?
+            {
+                log.push(format!("{n}. {} error: {miss}", action.name()));
+                log.receipt(false);
+                break;
+            }
+            if matches!(action, program::Action::Expect(_)) {
+                log.action(action, None, &Value::Null);
+                log.receipt(true);
+                continue;
             }
             let dispatch = self.dispatch(view.window, action.session(), step);
             #[cfg(target_os = "windows")]
@@ -1724,19 +1735,14 @@ mod tests {
     }
 
     #[test]
-    fn only_a_refused_lookup_can_suggest_a_new_row() {
+    fn only_typed_failures_are_translated_for_the_live_app() {
         let set = json!({"tool":"set_value","code":"set_value_unavailable"});
         assert!(failure_hint(None, &set).unwrap().contains("Chromium"));
         assert!(failure_hint(Some("background_unavailable"), &set)
             .unwrap()
             .contains("host"));
-        let mut step = json!({"phase":"find","code":"ambiguous"});
         assert_eq!(
-            failure_hint(None, &step),
-            Some("Ambiguous name. No input sent for this action. Choose a numbered row from the new view or use a more exact name.")
-        );
-        assert_eq!(
-            failure_hint(Some("background_unavailable"), &step),
+            failure_hint(Some("background_unavailable"), &Value::Null),
             Some("background_unavailable. Only the host can grant foreground input.")
         );
         assert!(failure_hint(
@@ -1749,9 +1755,10 @@ mod tests {
             failure_hint(Some("set_value_unavailable"), &Value::Null),
             failure_hint(None, &set)
         );
-        step["phase"] = json!("action");
-        assert_eq!(failure_hint(None, &step), None);
-        assert_eq!(failure_hint(None, &json!({"message":"ambiguous"})), None);
+        assert_eq!(
+            failure_hint(None, &json!({"message":"background_unavailable"})),
+            None
+        );
         let error = json!({"phase":"action","code":"stale","message":"No input sent."});
         assert_eq!(
             failure_receipt(Some("stale"), &error, "batch header"),

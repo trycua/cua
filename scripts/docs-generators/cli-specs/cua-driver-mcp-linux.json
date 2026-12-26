@@ -138,144 +138,6 @@
    "read_only": true
   },
   {
-   "description": "Deterministically verify bounded predicates against one exact window. The driver evaluates structured window/accessibility state and may return the final screenshot as uninterpreted visual evidence for a multimodal caller. Predicate results are satisfied, unsatisfied, or unknown; unknown never implies success. Accessibility projections are conservative: absence remains unknown unless the observed search domain is proven exhaustive.",
-   "destructive": false,
-   "idempotent": false,
-   "input_schema": {
-    "additionalProperties": false,
-    "properties": {
-     "expect": {
-      "description": "One to eight predicates, combined with logical AND.",
-      "items": {
-       "additionalProperties": false,
-       "properties": {
-        "element": {
-         "additionalProperties": false,
-         "properties": {
-          "enabled": {
-           "type": "boolean"
-          },
-          "exists": {
-           "description": "Assert that at least one trusted element matches the selector.\n\nElement walks are not yet exhaustive on every platform, so absence\ncannot be proven. `false` is rejected instead of returning an\nindefinitely-unknown predicate.",
-           "type": "boolean"
-          },
-          "selected": {
-           "type": "boolean"
-          },
-          "selector": {
-           "additionalProperties": false,
-           "properties": {
-            "label_contains": {
-             "minLength": 1,
-             "type": "string"
-            },
-            "role": {
-             "minLength": 1,
-             "type": "string"
-            }
-           },
-           "required": [],
-           "type": "object"
-          },
-          "value_equals": {
-           "type": "string"
-          }
-         },
-         "required": [
-          "selector"
-         ],
-         "type": "object"
-        },
-        "window": {
-         "additionalProperties": false,
-         "properties": {
-          "bounds": {
-           "additionalProperties": false,
-           "properties": {
-            "height": {
-             "type": "number"
-            },
-            "tolerance_px": {
-             "maximum": 100,
-             "minimum": 0,
-             "type": "number"
-            },
-            "width": {
-             "type": "number"
-            },
-            "x": {
-             "type": "number"
-            },
-            "y": {
-             "type": "number"
-            }
-           },
-           "required": [
-            "x",
-            "y",
-            "width",
-            "height"
-           ],
-           "type": "object"
-          },
-          "exists": {
-           "type": "boolean"
-          }
-         },
-         "required": [],
-         "type": "object"
-        }
-       },
-       "required": [],
-       "type": "object"
-      },
-      "maxItems": 8,
-      "minItems": 1,
-      "type": "array"
-     },
-     "include_screenshot": {
-      "description": "Return the final window screenshot as image content for a multimodal\ncaller. The driver does not interpret that image.",
-      "type": "boolean"
-     },
-     "pid": {
-      "description": "Exact process whose window may be observed.",
-      "minimum": 1,
-      "type": "integer"
-     },
-     "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it. This field never selects capture modality or authorization.",
-      "type": "string"
-     },
-     "stable_samples": {
-      "default": 2,
-      "description": "Consecutive satisfied samples required before returning success.",
-      "maximum": 5,
-      "minimum": 1,
-      "type": "integer"
-     },
-     "timeout_ms": {
-      "default": 5000,
-      "description": "Bounded wait. Zero performs one sample.",
-      "maximum": 10000,
-      "minimum": 0,
-      "type": "integer"
-     },
-     "window_id": {
-      "description": "Exact native window identifier.",
-      "type": "integer"
-     }
-    },
-    "required": [
-     "pid",
-     "window_id",
-     "expect"
-    ],
-    "type": "object"
-   },
-   "name": "verify_state",
-   "read_only": true
-  },
-  {
    "description": "Launch a Linux app in the background. Provide launch_path (preferred — round-trip the value from list_apps), name (tried as a direct command, then matched against installed .desktop applications, then handed to xdg-open if it is a URL or existing file path), or urls (list of URLs to open). Resolution precedence: urls > launch_path > name. bundle_id is accepted but ignored on Linux, so it cannot launch an app by itself. Errors when the name resolves to nothing launchable.",
    "destructive": false,
    "idempotent": false,
@@ -2392,16 +2254,12 @@
    "read_only": true
   },
   {
-   "description": "Batch up to 64 known actions or checks in order (60 s total). Each action uses the same arguments and safeguards as a direct call. Results list each step and stop at the first failed lookup, action or check. Add `observe:{}` for a final window diff, even with one action. A blocking dialog may be read on failure. Intermediate reads are skipped. A final get_window_state becomes the observation.\n\nUse tokens from the preceding read before the UI changes. A stale token can be retried once on a unique role and label match. For controls revealed by earlier steps, use `role` and/or `name` for a fresh lookup. Names match case-insensitively, exact before substring. Ambiguous matches list candidates. Narrow the name or set `nth` (zero-based). Steps inherit the window. With `app` alone the frontmost window is used.\n\n`wait_for` polls before the action and `expect` after it (10 s max per check). `text` includes static rows. `gone:true` waits for disappearance.\nFor example, {\"pid\":42,\"window_id\":7,\"steps\":[{\"set_value\":{\"name\":\"City\",\"value\":\"Lima\"}},{\"click\":{\"name\":\"Save\"},\"expect\":[{\"text\":\"Saved\"}]}],\"observe\":{}} Batching rules: `get_guide({topic:\"batching\"})`.",
+   "description": "Run up to 64 known actions in order (60 s total). Each step takes the same arguments and safeguards as a direct call. All steps are checked before the first one runs, and the batch stops at the first action that fails. Add `observe:{}` for a final window diff, even with one action. A final get_window_state step becomes the observation.\n\nTake each `element_token` from the read before the batch. For a control that an earlier step reveals, end the batch there, read the window and send another batch. A step that names no window runs in the batch's `pid` and `window_id`, or in the window an earlier step named.\nFor example, {\"pid\":42,\"window_id\":7,\"steps\":[{\"tool\":\"set_value\",\"args\":{\"element_token\":\"s0000002a:3\",\"value\":\"Lima\"}},{\"tool\":\"press_key\",\"args\":{\"key\":\"enter\"}}],\"observe\":{}} Batching rules: `get_guide({topic:\"batching\"})`.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
     "additionalProperties": false,
     "properties": {
-     "app": {
-      "description": "Default app (name or bundle id) for steps that name no window.",
-      "type": "string"
-     },
      "delay_ms": {
       "description": "Pause between steps in milliseconds (not after the last). Default 0.",
       "maximum": 2000,
@@ -2425,7 +2283,7 @@
       "type": "object"
      },
      "pid": {
-      "description": "Default pid for steps that name no window (a step's own pid/window_id/app/window wins).",
+      "description": "Default pid for steps that name no window.",
       "type": "integer"
      },
      "session": {
@@ -2433,27 +2291,13 @@
       "type": "string"
      },
      "steps": {
-      "description": "Ordered {tool,args}, {tool,...args} or {<tool>:args} steps. May include wait_for, expect or timeout_ms. Check-only steps are allowed.",
+      "description": "Ordered {tool,args}, {tool,...args} or {<tool>:args} steps.",
       "items": {
        "additionalProperties": true,
        "properties": {
         "args": {
-         "description": "Arguments for that tool, as in a direct call, optionally with role/name/nth/app/window to name the target instead of pid/window_id/element_token.",
+         "description": "Arguments for that tool, as in a direct call. pid and window_id may be left to the batch.",
          "type": "object"
-        },
-        "expect": {
-         "description": "Up to 4 checks that must hold after the action: {role?, name?, text?, gone?, value?, value_contains?, enabled?, selected?, app?, window?, timeout_ms?}. Default timeout 2000 ms.",
-         "items": {
-          "type": "object"
-         },
-         "maxItems": 4,
-         "type": "array"
-        },
-        "timeout_ms": {
-         "description": "How long a named target may take to appear. Default 3000.",
-         "maximum": 10000,
-         "minimum": 0,
-         "type": "integer"
         },
         "tool": {
          "description": "Action tool to run.",
@@ -2466,10 +2310,6 @@
           "drag"
          ],
          "type": "string"
-        },
-        "wait_for": {
-         "description": "Check that must hold before the action: {role?, name?, text?, gone?, app?, window?, timeout_ms?}. Default timeout 5000 ms.",
-         "type": "object"
         }
        },
        "type": "object"
@@ -2477,10 +2317,6 @@
       "maxItems": 64,
       "minItems": 1,
       "type": "array"
-     },
-     "window": {
-      "description": "Default window title substring for steps that name no window.",
-      "type": "string"
      },
      "window_id": {
       "description": "Default window_id for steps that name no window, with `pid`.",

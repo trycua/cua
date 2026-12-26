@@ -106,8 +106,7 @@ from the new screenshot.
 **When the active model takes no images.** Some clients drop image content
 entirely, so `get_window_state` returns an image the reader never sees.
 The loop still closes for most questions, and none of this needs a vision model:
-`verify_state` proves state and returns a real `satisfied` / `unsatisfied` /
-`unknown` verdict; an out-of-band read such as
+the tree of a fresh `get_window_state` proves state; an out-of-band read such as
 `xprop -root _NET_ACTIVE_WINDOW` proves which window holds focus; and scanning the
 written capture for colour transitions (PIL or equivalent) proves coarse layout.
 What none of them prove is that a specific small control was activated. For that
@@ -293,11 +292,11 @@ Each input rung and its stable public route:
 
 | Modality                        | `delivery_mode`           | `route`                                                              | Postcondition proof                                      |
 | ------------------------------- | ------------------------- | -------------------------------------------------------------------- | -------------------------------------------------------- |
-| Element click (`element_token`) | `background`              | `accessibility`                                                      | Use `verify_state`; invocation alone is not confirmation |
-| **element px action (x,y)**     | `background`              | `accessibility` when AT-SPI-at-point lands, otherwise `global_input` | Use `verify_state` or multimodal reading                 |
-| Pixel (px) click, escalated     | `foreground`              | `global_input`                                                       | Use `verify_state` or multimodal reading                 |
+| Element click (`element_token`) | `background`              | `accessibility`                                                      | Read the window; invocation alone is not confirmation    |
+| **element px action (x,y)**     | `background`              | `accessibility` when AT-SPI-at-point lands, otherwise `global_input` | Read the tree or the screenshot                          |
+| Pixel (px) click, escalated     | `foreground`              | `global_input`                                                       | Read the tree or the screenshot                          |
 | `type_text` into editable       | `background`              | `accessibility`                                                      | `confirmed` only with `value_readback` evidence          |
-| `type_text`, non-editable focus | `background`/`foreground` | `synthetic_events` or `global_input`                                 | Use `verify_state` or multimodal reading                 |
+| `type_text`, non-editable focus | `background`/`foreground` | `synthetic_events` or `global_input`                                 | Read the tree or the screenshot                          |
 
 **A background element px action does land on X11**: for an AX-exposing app it
 takes the focus-free AT-SPI `do_action`-at-point path (`x11_atspi`), exactly

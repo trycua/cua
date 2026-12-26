@@ -83,7 +83,7 @@ returns the tree and the screenshot together, so element tokens and the
 `capture_id` describe the same moment. `native_roles.py` / `native_roles.ts`
 map raw macOS AX, Windows UIA, and Linux AT-SPI roles to a closed set of role
 classes (`button`, `toggle`, `checkbox`, `radio`, `popup`, `menu_item`, `link`,
-`text_input`), keyed by the same normalization as Driver's `verify_state`.
+`text_input`), keyed by the normalized role name.
 Only enabled, on-screen, labeled, native (not `in_web_content`) elements
 become candidates; a label equal to the element's value counts as unlabeled.
 Candidate IDs come from the role class, label, and actionable-ancestor path,

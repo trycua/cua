@@ -516,7 +516,7 @@ fn synthesis_refusal_result(
         })
     } else {
         serde_json::json!({
-            "recommended": "verify_state",
+            "recommended": "get_window_state",
             "reason": "The atomic AX attempt could not be observed. Re-read the target before deciding whether any suffix remains; do not retry blindly."
         })
     };
@@ -2229,7 +2229,10 @@ mod tests {
         assert!(indeterminate.get("delivered_chars").is_none());
         assert_eq!(indeterminate["synthesized_chars"], 0);
         assert_eq!(indeterminate["retryable"], false);
-        assert_eq!(indeterminate["escalation"]["recommended"], "verify_state");
+        assert_eq!(
+            indeterminate["escalation"]["recommended"],
+            "get_window_state"
+        );
     }
 
     #[test]

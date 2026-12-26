@@ -46,8 +46,8 @@ description: "Serve MCP and call tools from the shell; run the daemon; grant per
 | [`cua-driver kwin-capture on`](#cua-driver-kwin-capture-on) | Turn it on; on KWin 6.7 and older also write the desktop entry KWin checks. |
 | [`cua-driver kwin-capture off`](#cua-driver-kwin-capture-off) | Turn it off, remove the desktop entry and unload the Cua KWin helper. |
 | [`cua-driver doctor`](#cua-driver-doctor) | Run platform-aware diagnostic probes. |
-| [`cua-driver diagnose`](#cua-driver-diagnose) | Print a diagnostic report to paste into an issue. |
-| [`cua-driver test`](#cua-driver-test) | Check that Cua Driver works on this computer. |
+| [`cua-driver diagnose`](#cua-driver-diagnose) | Alias of `cua-driver doctor`. |
+| [`cua-driver test`](#cua-driver-test) | Alias of `cua-driver doctor`. |
 | [`cua-driver config`](#cua-driver-config) | Read or mutate persistent driver configuration. |
 | [`cua-driver config show`](#cua-driver-config-show) | Print the full config. |
 | [`cua-driver config get`](#cua-driver-config-get) | Print one config key. |
@@ -881,26 +881,30 @@ cua-driver doctor --fix
 
 ## `cua-driver diagnose`
 
-Print a diagnostic report to paste into an issue.
+Alias of `cua-driver doctor`.
 
-On macOS it reports the running build and its code signature, Accessibility and Screen Recording status, the install layout, TCC database rows, and config and state paths. On Windows it reports the running build, whether the daemon's named pipe answers, and the doctor probes.
+Prints the same probe report. On macOS, `cua-driver permissions status` reports Accessibility and Screen Recording access.
 
 ```text output
-cua-driver diagnose
+cua-driver diagnose [OPTIONS]
 ```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-diagnose--json"></span>`--json` | boolean | `false` | Emit the probe report as JSON. |
 
 **Examples**
 
 ```bash test="cli-shape" id="ref-cua-driver-diagnose"
-# Print a diagnostic report to paste into an issue
+# Print the probe report to paste into an issue
 cua-driver diagnose
 ```
 
 ## `cua-driver test`
 
-Check that Cua Driver works on this computer.
+Alias of `cua-driver doctor`.
 
-Checks the macOS permissions (Linux and Windows have none to check), a screen read, Cua Driver's own pointer, and (macOS) typing in a background TextEdit window that is closed without saving. Exit code is 0 when everything works and 1 when something needs fixing.
+Runs the same probes with the same exit code. The installers call it as their last step.
 
 ```text output
 cua-driver test [OPTIONS]
@@ -908,15 +912,15 @@ cua-driver test [OPTIONS]
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
-| <span id="cua-driver-test--json"></span>`--json` | boolean | `false` | Emit the result as JSON. |
+| <span id="cua-driver-test--json"></span>`--json` | boolean | `false` | Emit the probe report as JSON. |
 
 **Examples**
 
 ```bash test="cli-shape" id="ref-cua-driver-test"
-# Check that Cua Driver works on this computer
+# Run the diagnostic probes
 cua-driver test
 
-# Emit the result as JSON
+# Emit the probe report as JSON
 cua-driver test --json
 ```
 

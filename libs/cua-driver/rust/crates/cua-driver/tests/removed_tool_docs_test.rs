@@ -21,6 +21,8 @@ const REMOVED_TOOLS: &[&str] = &[
     "set_agent_cursor_enabled",
     "set_agent_cursor_theme",
     "set_agent_cursor_motion",
+    "run_script",
+    "verify_state",
 ];
 
 #[cfg(target_os = "macos")]

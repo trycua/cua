@@ -15,7 +15,7 @@ use cua_driver_contract::{
     ListSessionsOutput, ListWindowsInput, ListWindowsOutput, ParseVisualRegionsInput,
     PressKeyInput, ScrollInput, SessionOutput, SetAgentCursorInput, SetWindowFrameInput,
     SnapshotImage, StartSessionInput, StartSessionOutput, ToolInput, ToolOutput, TypeTextInput,
-    VerifyStateInput, VerifyStateOutput, WindowStateOutput,
+    WindowStateOutput,
 };
 use cua_driver_core::daemon::{
     is_daemon_listening, request_daemon_metadata, send_request, DaemonClientKind, DaemonMetadata,
@@ -121,7 +121,6 @@ pub struct ToolResult {
     pub is_error: bool,
     pub error_code: Option<String>,
     pub action: Option<ActionResult>,
-    pub verification: Option<VerifyStateOutput>,
     pub degraded: bool,
     pub raw_json: String,
 }
@@ -678,7 +677,6 @@ macro_rules! desktop_tool_methods {
     ($callback:ident) => {
         $callback! {
             get_desktop_state: GetDesktopStateInput,
-            verify_state: VerifyStateInput,
             parse_visual_regions: ParseVisualRegionsInput,
             set_window_frame: SetWindowFrameInput,
             invoke_menu: InvokeMenuInput,
@@ -1795,12 +1793,6 @@ impl ToolResult {
         self.action.as_ref()
     }
 
-    /// Typed tri-state postcondition result when this result came from
-    /// `verify_state`.
-    pub fn verification(&self) -> Option<&VerifyStateOutput> {
-        self.verification.as_ref()
-    }
-
     fn typed_success<T: ToolOutput>(self, tool: &str) -> Result<T, DriverError> {
         if self.is_error {
             return Err(DriverError::Tool {
@@ -1979,20 +1971,6 @@ fn normalize_result(tool: &str, raw: Value) -> Result<ToolResult, DriverError> {
     } else {
         None
     };
-    let verification = if !is_error && tool == VerifyStateInput::TOOL_NAME {
-        let structured = structured.ok_or_else(|| DriverError::Protocol {
-            reason: "verify_state response omitted VerifyStateOutput".into(),
-        })?;
-        Some(
-            serde_json::from_value::<VerifyStateOutput>(structured.clone()).map_err(|error| {
-                DriverError::Protocol {
-                    reason: format!("verify_state returned an invalid VerifyStateOutput: {error}"),
-                }
-            })?,
-        )
-    } else {
-        None
-    };
     let degraded = structured
         .and_then(|value| value.get("degraded"))
         .and_then(Value::as_bool)
@@ -2005,7 +1983,6 @@ fn normalize_result(tool: &str, raw: Value) -> Result<ToolResult, DriverError> {
         is_error,
         error_code,
         action,
-        verification,
         degraded,
         raw_json: raw.to_string(),
     })
@@ -3113,7 +3090,6 @@ mod tests {
         assert_eq!(result.text, "captured");
         assert_eq!(result.images[0].mime_type, "image/png");
         assert!(result.action().is_none());
-        assert!(result.verification().is_none());
 
         let request = server.join().unwrap();
         assert_eq!(request["method"], "call");
@@ -3193,7 +3169,7 @@ mod tests {
     }
 
     #[test]
-    fn result_normalization_exposes_typed_action_and_verification_views() {
+    fn result_normalization_exposes_the_typed_action_view() {
         let action = normalize_result(
             "type_text",
             serde_json::json!({
@@ -3212,28 +3188,6 @@ mod tests {
             action.action().map(|value| value.effect),
             Some(cua_driver_contract::ActionEffect::Confirmed)
         );
-        assert!(action.verification().is_none());
-
-        let verification = normalize_result(
-            "verify_state",
-            serde_json::json!({
-                "content": [{"type": "text", "text": "satisfied"}],
-                "structuredContent": {
-                    "status": "satisfied",
-                    "stable": true,
-                    "elapsed_ms": 42,
-                    "samples": 2,
-                    "predicates": []
-                },
-                "isError": false
-            }),
-        )
-        .unwrap();
-        assert_eq!(
-            verification.verification().map(|value| value.status),
-            Some(cua_driver_contract::VerificationStatus::Satisfied)
-        );
-        assert!(verification.action().is_none());
     }
 
     #[test]

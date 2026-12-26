@@ -822,7 +822,6 @@ const PRIVATE_OBSERVATION_OPERATIONS: &[&str] = &[
     "get_desktop_state",
     "get_window_state",
     "parse_visual_regions",
-    "verify_state",
     "list_apps",
     "list_windows",
     "debug_window_info",
@@ -1237,7 +1236,6 @@ pub fn advertised_risk_for(tool: &str) -> RiskClass {
         | "list_windows"
         | "debug_window_info"
         | "check_permissions"
-        | "verify_state"
         | "set_config"
         | "agent_display"
         | "start_recording"
@@ -1398,7 +1396,6 @@ fn enforce_hard_invariants(tool: &str, args: &Value) -> Result<(), Authorization
             | "kill_app"
             | "bring_to_front"
             | "get_window_state"
-            | "verify_state"
             | "browser_prepare"
     );
     if process_targeting_tool
@@ -1812,18 +1809,6 @@ mod tests {
             let file = classify_tool_call("clipboard_write", &args);
             assert_eq!(file, RiskClass::R3);
         }
-    }
-
-    #[test]
-    fn verify_state_is_bounded_observation_not_file_egress() {
-        for args in [
-            serde_json::json!({}),
-            serde_json::json!({"include_screenshot": true}),
-        ] {
-            let observation = classify_tool_call("verify_state", &args);
-            assert_eq!(observation, RiskClass::R2);
-        }
-        assert_eq!(advertised_risk_for("verify_state"), RiskClass::R2);
     }
 
     #[test]

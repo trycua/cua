@@ -170,8 +170,8 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   {
     slug: 'window-state',
     title: 'Window state tools',
-    summary: 'Screenshots, accessibility trees, verification and visual regions of a window',
-    tools: ['get_window_state', 'verify_state', 'parse_visual_regions'],
+    summary: 'Screenshots, accessibility trees and visual regions of a window',
+    tools: ['get_window_state', 'parse_visual_regions'],
   },
   {
     slug: 'screen',

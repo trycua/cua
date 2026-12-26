@@ -443,7 +443,7 @@ fn save_failure(
         "effect": "indeterminate",
         "retryable": false,
         "escalation": {
-            "recommended": "verify_state",
+            "recommended": "get_window_state",
             "reason": format!(
                 "{sent}; read the document's state before deciding whether to save again."
             )
@@ -1734,7 +1734,7 @@ mod tests {
             assert_ne!(data["code"], "background_unavailable", "{code}");
             assert_eq!(data["effect"], "indeterminate");
             assert_eq!(data["retryable"], false);
-            assert_eq!(data["escalation"]["recommended"], "verify_state");
+            assert_eq!(data["escalation"]["recommended"], "get_window_state");
             let sent = if code == "automation_timeout" {
                 "may have reached the app"
             } else {

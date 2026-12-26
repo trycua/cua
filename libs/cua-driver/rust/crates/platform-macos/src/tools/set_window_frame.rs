@@ -599,7 +599,7 @@ mod tests {
             mutation_errors: vec!["AXPosition timed out".into()],
         })
         .record();
-        let projection = record.stable_projection().expect("valid projection");
+        let projection = record.public_result().expect("valid projection");
         assert_eq!(
             projection.effect,
             cua_driver_core::action_record::ActionEffect::Unverifiable

@@ -1560,23 +1560,23 @@
    "subcommands": []
   },
   {
-   "abstract": "Check that Cua Driver works on this computer.",
+   "abstract": "Alias of `cua-driver doctor`.",
    "arguments": [],
-   "discussion": "Checks the macOS permissions (Linux and Windows have none to check), a screen read, Cua Driver's own pointer, and (macOS) typing in a background TextEdit window that is closed without saving. Exit code is 0 when everything works and 1 when something needs fixing.",
+   "discussion": "Runs the same probes with the same exit code. The installers call it as their last step.",
    "examples": [
     {
      "command": "cua-driver test",
-     "description": "Check that Cua Driver works on this computer"
+     "description": "Run the diagnostic probes"
     },
     {
      "command": "cua-driver test --json",
-     "description": "Emit the result as JSON"
+     "description": "Emit the probe report as JSON"
     }
    ],
    "flags": [
     {
      "default_value": false,
-     "help": "Emit the result as JSON.",
+     "help": "Emit the probe report as JSON.",
      "name": "json",
      "short_name": null
     }
@@ -1586,16 +1586,23 @@
    "subcommands": []
   },
   {
-   "abstract": "Print a diagnostic report to paste into an issue.",
+   "abstract": "Alias of `cua-driver doctor`.",
    "arguments": [],
-   "discussion": "On macOS it reports the running build and its code signature, Accessibility and Screen Recording status, the install layout, TCC database rows, and config and state paths. On Windows it reports the running build, whether the daemon's named pipe answers, and the doctor probes.",
+   "discussion": "Prints the same probe report. On macOS, `cua-driver permissions status` reports Accessibility and Screen Recording access.",
    "examples": [
     {
      "command": "cua-driver diagnose",
-     "description": "Print a diagnostic report to paste into an issue"
+     "description": "Print the probe report to paste into an issue"
     }
    ],
-   "flags": [],
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Emit the probe report as JSON.",
+     "name": "json",
+     "short_name": null
+    }
+   ],
    "name": "diagnose",
    "options": [],
    "subcommands": []

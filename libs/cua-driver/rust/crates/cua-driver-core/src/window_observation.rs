@@ -76,7 +76,7 @@ impl Dispatch {
     }
 
     /// Foreground input has no implicit before/after inventory. Hosts can
-    /// still request full reports or use an explicit verify_state step.
+    /// still request full reports or read the window afterwards.
     pub fn sample_windows(&self) -> bool {
         self.mode == DesktopMode::Background
             || pacing::full(std::env::var(BATCH_PACING_ENV).ok().as_deref())

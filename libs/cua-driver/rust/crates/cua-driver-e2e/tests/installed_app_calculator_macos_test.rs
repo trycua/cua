@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Calculator's result is display-only text, so it must be readable and
-//! verifiable without an action handle (#2958).
+//! Calculator's result is display-only text, so it must be readable without
+//! an action handle (#2958).
 //!
 //! `4 + 2 =` goes in through element-token clicks. The result `6` then has to
-//! appear in `get_window_state.observations` (and not in `elements`), and
-//! `verify_state` has to satisfy a unique selector on its raw value. The
-//! oracle is AppleScript reading Calculator's own accessibility tree through
-//! System Events, independent of the driver.
+//! appear in `get_window_state.observations` with its raw value, and not in
+//! `elements`. The oracle is AppleScript reading Calculator's own
+//! accessibility tree through System Events, independent of the driver.
 //!
 //! Run with:
 //! `cargo test -p cua-driver-e2e --test installed_app_calculator_macos_test -- --ignored --nocapture --test-threads=1`
@@ -152,33 +151,9 @@ fn click_button(driver: &mut McpDriver, pid: i64, window_id: u64, label: &str) {
     );
 }
 
-fn verify(driver: &mut McpDriver, pid: i64, window_id: u64, label: &str, value: &str) -> String {
-    let verified = driver.call(
-        "verify_state",
-        serde_json::json!({
-            "pid": pid,
-            "window_id": window_id,
-            "timeout_ms": 2000,
-            "expect": [{"element": {
-                "selector": {"role": "AXStaticText", "label_contains": label},
-                "value_equals": value,
-            }}],
-        }),
-    );
-    assert!(
-        !verified.is_error(),
-        "verify_state failed: {}",
-        verified.text()
-    );
-    verified.structured()["status"]
-        .as_str()
-        .expect("verify_state status")
-        .to_owned()
-}
-
 #[test]
 #[ignore = "needs a logged-in macOS desktop with Calculator and System Events access"]
-fn calculator_result_is_an_observation_that_verify_state_can_check() {
+fn calculator_result_is_an_observation() {
     // A fresh Calculator: an earlier run's history must not duplicate the result.
     drop(QuitCalculator);
     std::thread::sleep(Duration::from_millis(500));
@@ -222,18 +197,4 @@ fn calculator_result_is_an_observation_that_verify_state_can_check() {
         .unwrap_or_else(|| panic!("the result is not an observation: {state}"));
     assert!(shown.get("element_index").is_none());
     assert!(shown.get("element_token").is_none());
-
-    assert_eq!(
-        verify(&mut driver, pid, window_id, result, result),
-        "satisfied"
-    );
-    assert_eq!(
-        verify(&mut driver, pid, window_id, result, "\u{200e}7"),
-        "unsatisfied"
-    );
-    // Values compare exactly: the bare digit is not the displayed text.
-    assert_eq!(
-        verify(&mut driver, pid, window_id, result, "6"),
-        "unsatisfied"
-    );
 }

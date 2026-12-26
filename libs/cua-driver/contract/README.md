@@ -72,18 +72,6 @@ Cursor artwork is selected by installed theme ID. Theme installation and
 dotLottie compilation are intentionally local CLI operations, not SDK or MCP
 tool calls.
 
-The checked-observation slice is also shared by MCP and both generated SDKs:
-
-- `verify_state` evaluates one to eight ANDed predicates against one exact
-  `(pid, window_id)`.
-- Window existence/bounds and semantic accessibility element
-  existence/value/enabled/selected predicates return `satisfied`,
-  `unsatisfied`, or `unknown`.
-- A bounded poll can require consecutive stable samples. `unknown` never
-  implies success.
-- `include_screenshot=true` adds final image content for a multimodal agent
-  harness to interpret. Cua Driver does not OCR or assign task meaning to it.
-
 Session contracts are marked `canonical_runtime`: the same typed Rust input,
 output, and metadata declaration builds the live MCP tool. The preferred action
 target is a tagged union: `{kind:"window", pid, window_id}` or
@@ -108,14 +96,14 @@ schemas as `outputSchema`; all action tools share the closed `ActionResult`
 schema even when their richer runtime input is not part of the portable SDK
 manifest.
 
-See [Action results and postcondition verification](../docs/action-result-contract.md)
+See [Action results](../docs/action-result-contract.md)
 for the wire shape and 0.14 migration guidance.
 
 Compatibility is tracked separately at each boundary:
 
 | Field | Current | Meaning |
 | --- | --- | --- |
-| `contract_version` | `0.10.0` | Generated manifest and typed SDK shape |
+| `contract_version` | `0.11.0` | Generated manifest and typed SDK shape |
 | `tools_list_schema_version` | `1` | cua-driver `tools/list` extension shape |
 | `capability_version` | `1` | Additive capability-token vocabulary |
 | `mcp_protocol_version` | `2025-06-18` | Legacy `initialize.params.protocolVersion` and loopback HTTP compatibility version; modern stdio negotiation is endpoint-owned |

@@ -4,28 +4,9 @@
 //! One test per run_steps failure class seen in bench run v036: the call
 //! shapes models sent, and what the batch does with them now.
 
-use std::sync::{Arc, Mutex};
-
-use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::{text, Harness};
-use crate::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef, ToolRegistry},
-};
-
-/// What a `get_window_state` read of the window printed.
-fn remember(registry: &ToolRegistry, snapshot: &str, pid: i32, window_id: u64, markdown: &str) {
-    let snapshot = crate::element_token::parse_snapshot_handle(snapshot).unwrap();
-    let view = crate::window_state_view::ViewKey {
-        query: None,
-        max_elements: 250,
-        max_depth: None,
-    };
-    let reads = registry.observations();
-    reads.remember_text(snapshot, (pid, window_id), &view, markdown);
-}
 
 // ── schema leniency ──────────────────────────────────────────────────────
 
@@ -322,90 +303,7 @@ async fn batch_level_delivery_mode_is_the_steps_default() {
     );
 }
 
-// ── read steps ───────────────────────────────────────────────────────────
-
-#[tokio::test]
-async fn a_trailing_screenshot_step_is_observe() {
-    let harness = Harness::new();
-    let result = harness
-        .run(json!({"steps": [
-            {"tool": "click", "args": {"pid": 7, "window_id": 3, "x": 1, "y": 1}},
-            {"tool": "screenshot_placeholder", "args": {}}
-        ]}))
-        .await;
-    assert_ne!(result.is_error, Some(true), "{}", text(&result));
-    assert_eq!(harness.last("get_window_state")["include_screenshot"], true);
-}
-
-// ── tool and key shapes ──────────────────────────────────────────────────
-
-#[tokio::test]
-async fn tool_name_slips_become_the_action_they_mean() {
-    let harness = Harness::new();
-    let result = harness
-        .run(json!({"pid": 9, "window_id": 4, "steps": [
-            {"tool": "triple_click", "args": {"x": 186, "y": 254}},
-            {"tool": "down", "args": {}},
-            {"tool": "key", "args": {"key": "Right"}},
-            {"tool": "press_key", "args": {"key": "asterisk"}},
-            {"tool": "press_key", "args": {"key": "shift+Right"}},
-            {"tool": "press_key", "args": {"key": "Page_Down", "modifiers": ["ctrl"]}},
-            {"tool": "hover", "args": {"x": 640, "y": 190}}
-        ]}))
-        .await;
-    assert_ne!(result.is_error, Some(true), "{}", text(&result));
-    assert_eq!(harness.calls["click"].lock().unwrap()[0]["count"], 3);
-    let presses = harness.calls["press_key"].lock().unwrap().clone();
-    assert_eq!(presses.len(), 4);
-    assert_eq!(presses[0]["key"], "down");
-    assert_eq!(presses[1]["key"], "Right");
-    assert_eq!(presses[2]["key"], "Right");
-    assert_eq!(presses[2]["modifiers"], json!(["shift"]));
-    assert_eq!(harness.last("type_text")["text"], "*");
-    assert_eq!(presses[3]["key"], "pagedown");
-    assert_eq!(presses[3]["modifiers"], json!(["ctrl"]));
-    assert_eq!(harness.last("click")["button"], "none");
-
-    // v037-full: "press" with an element target is a click on it; with a
-    // key it stays a key press.
-    let result = harness
-        .run(json!({"pid": 9, "window_id": 4, "steps": [
-            {"tool": "press", "args": {"element_token": "s00000001:33"}},
-            {"tool": "press", "args": {"key": "tab"}}
-        ]}))
-        .await;
-    assert_ne!(result.is_error, Some(true), "{}", text(&result));
-    assert_eq!(harness.last("click")["element_token"], "s00000001:33");
-    assert_eq!(harness.last("press_key")["key"], "tab");
-}
-
-// ── recovery after a failed step ─────────────────────────────────────────
-
-#[tokio::test]
-async fn a_dialog_holding_focus_is_read_after_the_failure() {
-    let harness = Harness::new();
-    let message = "press_key delivery failed: exact target window did not become focused for \
-                   foreground HID delivery: window_id 1112 \"Delete Contents\" of the same app \
-                   holds focus (an open dialog or panel); act on that window_id, or close it first";
-    let result = harness
-        .run(json!({"steps": [
-            {"tool": "press_key", "args": {"pid": 13051, "window_id": 1069, "key": "tab", "fail_message": message}},
-            {"tool": "press_key", "args": {"pid": 13051, "window_id": 1069, "key": "tab"}}
-        ]}))
-        .await;
-    assert_eq!(result.is_error, Some(true));
-    let observed = harness.last("get_window_state");
-    assert_eq!(observed["pid"], 13051);
-    assert_eq!(
-        observed["window_id"], 1112,
-        "the dialog, not the blocked window"
-    );
-    assert!(
-        text(&result).contains("recovery read: window 1112"),
-        "{}",
-        text(&result)
-    );
-}
+// ── failed steps ─────────────────────────────────────────────────────────
 
 /// The hint and next call a refusal sets for itself reach the step report.
 #[tokio::test]
@@ -429,377 +327,52 @@ async fn a_failed_step_reports_the_refusals_own_hint_and_next_call() {
     assert_eq!(step["next_call"], next_call);
 }
 
+/// A stale target is the caller's to resolve: the batch reports the refusal
+/// and neither re-finds the element nor sends the step again.
 #[tokio::test]
-async fn a_window_never_captured_gets_a_screenshot_after_a_pixel_failure() {
+async fn a_stale_token_is_reported_and_never_retried() {
     let harness = Harness::new();
-    let message = "No screenshot of window 1320 in this session: it has not been read yet.";
     let result = harness
-        .run(json!({"steps": [
-            {"tool": "click", "args": {"pid": 19316, "window_id": 1320, "x": 1128, "y": 612, "fail_message": message}}
-        ], "observe": {"query": "AXTextField"}}))
-        .await;
-    assert_eq!(result.is_error, Some(true));
-    let observed = harness.last("get_window_state");
-    assert_eq!(observed["window_id"], 1320);
-    assert_eq!(observed["include_screenshot"], true);
-    assert_eq!(
-        observed["query"], "AXTextField",
-        "the caller's observe is kept"
-    );
-}
-
-#[tokio::test]
-async fn a_failed_capture_gets_a_screenshot_after_a_pixel_failure() {
-    let harness = Harness::new();
-    let message = "Latest screenshot capture timed out (px_capture_unavailable).";
-    let result = harness
-        .run(json!({"steps": [
-            {"tool": "click", "args": {
-                "pid": 19316,
-                "window_id": 1320,
-                "x": 1128,
-                "y": 612,
-                "fail_message": message,
-                "fail_structured": {
-                    "code": "screenshot_context_missing",
-                    "effect": "refused",
-                    "reason": "capture_failed",
-                    "capture_error_code": "px_capture_unavailable",
-                    "capture_timed_out": true,
-                    "pid": 19316,
-                    "window_id": 1320
-                }
-            }}
-        ], "observe": {"query": "AXTextField"}}))
-        .await;
-    assert_eq!(result.is_error, Some(true));
-    let observed = harness.last("get_window_state");
-    assert_eq!(observed["pid"], 19316);
-    assert_eq!(observed["window_id"], 1320);
-    assert_eq!(observed["include_screenshot"], true);
-    assert_eq!(
-        observed["query"], "AXTextField",
-        "the caller's observe is kept"
-    );
-}
-
-#[test]
-fn focus_holder_and_row_parsing() {
-    assert_eq!(
-        super::super::focus_holder(
-            "click failed: ...: window_id 5256 \"Welcome to LibreOffice!\" of the same app holds focus (an open dialog)"
-        ),
-        Some(5256)
-    );
-    assert_eq!(
-        super::super::focus_holder("exact target window did not become focused"),
-        None
-    );
-    assert_eq!(
-        super::super::row_role_and_label(
-            "  - [14] AXButton \"Cinder decision LHP-CINDER\" [actions=[press]]"
-        ),
-        Some((
-            "AXButton".to_owned(),
-            "Cinder decision LHP-CINDER".to_owned()
-        ))
-    );
-    assert_eq!(
-        super::super::row_role_and_label(
-            "- [17] AXButton (Lighthouse lunch hold (protected)) [actions=[press]]"
-        ),
-        Some((
-            "AXButton".to_owned(),
-            "Lighthouse lunch hold (protected)".to_owned()
-        ))
-    );
-    assert_eq!(
-        super::super::row_role_and_label("- [12] AXStaticText = \"Boreal review\""),
-        None,
-        "a row without a label cannot be found again safely"
-    );
-}
-
-#[tokio::test]
-async fn a_menu_bar_item_token_runs_as_invoke_menu() {
-    let harness = Harness::new();
-    // v037-full: a click on the LibreOffice menu item "To Next Sheet" by
-    // token is refused as outside the window (menu-bar menus are the app's).
-    remember(
-        &harness.registry,
-        "s0000a0e1",
-        80,
-        90,
-        "- [0] AXWindow \"Doc\"\n- [27] AXMenuBar\n  - [700] AXMenuBarItem \"Sheet\"\n    - [701] AXMenu\n      - [760] AXMenuItem \"Navigate\"\n        - [761] AXMenu\n          - [771] AXMenuItem \"To Next Sheet\"\n",
-    );
-    let refused = "Background input refused (element_outside_target_window): the addressed element could not be proven to belong to window 90";
-    let result = harness
-        .run(json!({"steps": [{"tool": "click", "args": {"pid": 80, "window_id": 90, "element_token": "s0000a0e1:771", "fail_message": refused}}]}))
-        .await;
-    // The probe invoke_menu carries no action record, so only the routing
-    // is checked here; the real tool reports its own outcome.
-    let menu = harness.last("invoke_menu");
-    assert_eq!(menu["path"], json!(["Sheet", "Navigate", "To Next Sheet"]));
-    assert_eq!(
-        (menu["pid"].clone(), menu["window_id"].clone()),
-        (json!(80), json!(90))
-    );
-    assert!(
-        text(&result).contains("ran as invoke_menu Sheet > Navigate > To Next Sheet"),
-        "{}",
-        text(&result)
-    );
-}
-
-// ── stale element targets ────────────────────────────────────────────────
-
-/// A window whose list re-renders on every click: element handles from an
-/// older snapshot are dead, as in Chromium/Electron web content.
-struct Rerender {
-    def: ToolDef,
-    state: Arc<Mutex<RerenderState>>,
-}
-
-#[derive(Default)]
-struct RerenderState {
-    snapshot: u32,
-    /// Labels of the current snapshot, by row.
-    rows: Vec<(&'static str, &'static str)>,
-    clicked: Vec<String>,
-    /// Every click's arguments, in order.
-    sent: Vec<Value>,
-    /// Refuse a live token's click unless it asks for the foreground, as a
-    /// toolkit that ignores background input does.
-    refuse_background: bool,
-    /// Fail a live token's foreground click too.
-    foreground_fails: bool,
-}
-
-#[async_trait]
-impl Tool for Rerender {
-    fn def(&self) -> &ToolDef {
-        &self.def
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let mut state = self.state.lock().unwrap();
-        match self.def.name.as_str() {
-            "get_window_state" => {
-                state.snapshot += 1;
-                let snapshot = format!("s{:08x}", state.snapshot);
-                let elements: Vec<Value> = state
-                    .rows
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (role, label))| {
-                        json!({
-                            "element_index": index + 1,
-                            "element_token": format!("{snapshot}:{}", index + 1),
-                            "role": role,
-                            "depth": 1,
-                            "label": label,
-                        })
-                    })
-                    .collect();
-                ToolResult::text("read").with_structured(json!({
-                    "pid": 42, "window_id": 7, "snapshot_id": snapshot,
-                    "elements": elements, "tree_markdown": "",
-                }))
-            }
-            "click" => {
-                let token = args["element_token"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-                state.sent.push(args.clone());
-                let current = format!("s{:08x}:", state.snapshot);
-                if !token.starts_with(&current) {
-                    return ToolResult::error(
-                        "Background input refused (element_outside_target_window): the addressed \
-                         element could not be proven to belong to window 7; take a fresh \
-                         get_window_state snapshot and re-address it",
-                    );
-                }
-                let foreground = args["delivery_mode"] == "foreground";
-                if state.refuse_background && !foreground {
-                    return crate::delivery::background_unavailable_result(
-                        "Background click is not available: this toolkit ignores background \
-                         mouse events.",
-                        "background_unavailable",
-                        "the toolkit ignores background mouse events",
-                        json!({}),
-                    );
-                }
-                if state.foreground_fails && foreground {
-                    return ToolResult::error("foreground click did not reach the element");
-                }
-                let row: usize = token[current.len()..].parse().unwrap();
-                let label = state.rows[row - 1].1.to_owned();
-                state.clicked.push(label.clone());
-                ToolResult::text(format!("clicked {label}"))
-            }
-            "list_windows" => ToolResult::text("windows").with_structured(json!({"windows": [{
-                "pid": 42, "window_id": 7, "app_name": "Daymark", "title": "Daymark",
-                "z_index": 1, "is_on_screen": true,
-                "bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0}
-            }]})),
-            _ => ToolResult::text("ok"),
-        }
-    }
-}
-
-fn rerender_registry(
-    rows: Vec<(&'static str, &'static str)>,
-) -> (Arc<ToolRegistry>, Arc<Mutex<RerenderState>>) {
-    let state = Arc::new(Mutex::new(RerenderState {
-        snapshot: 40,
-        rows,
-        ..Default::default()
-    }));
-    let mut registry = ToolRegistry::new();
-    for name in ["click", "get_window_state", "list_windows", "list_apps"] {
-        registry.register(Box::new(Rerender {
-            def: ToolDef {
-                name: name.into(),
-                description: "fake".into(),
-                input_schema: json!({"type": "object", "properties": {
-                    "pid": {"type": "integer"}, "window_id": {"type": "integer"},
-                    "element_token": {"type": "string"}, "delivery_mode": {"type": "string"}
-                }}),
-                read_only: name != "click",
-                destructive: false,
-                idempotent: false,
-                open_world: false,
-            },
-            state: state.clone(),
-        }));
-    }
-    registry.register_session_tools();
-    let registry = Arc::new(registry);
-    registry.init_self_weak();
-    (registry, state)
-}
-
-#[tokio::test]
-async fn a_stale_element_token_is_found_again_by_its_role_and_label() {
-    let (registry, state) = rerender_registry(vec![
-        ("AXButton", "Update event"),
-        ("AXButton", "Aster kickoff"),
-        ("AXButton", "Cinder decision LHP-CINDER"),
-    ]);
-    // The read the model took its token from (snapshot s0000002c, row 14),
-    // remembered as get_window_state remembers every read.
-    remember(
-        &registry,
-        "s0000002c",
-        42,
-        7,
-        "- [0] AXWindow \"Daymark\"\n  - [14] AXButton \"Cinder decision LHP-CINDER\" [actions=[press]]\n",
-    );
-    let result = registry
-        .invoke(
-            super::super::RUN_STEPS_TOOL,
-            json!({"steps": [{"tool": "click", "args": {"pid": 42, "window_id": 7, "element_token": "s0000002c:14"}}]}),
+        .run(
+            json!({"pid": 42, "window_id": 9, "foreground_fallback": true, "steps": [
+                {"tool": "click", "args": {"element_token": "s000000ff:3",
+                    "fail_message": "element_token is stale",
+                    "fail_structured": {"code": "stale_element_token"}}},
+                {"tool": "press_key", "args": {"key": "return"}}
+            ]}),
         )
         .await;
-    assert_ne!(result.is_error, Some(true), "{}", text(&result));
-    assert_eq!(
-        state.lock().unwrap().clicked,
-        vec!["Cinder decision LHP-CINDER"]
-    );
-    assert!(text(&result).contains("went stale"), "{}", text(&result));
+    assert_eq!(result.is_error, Some(true));
+    let structured = result.structured_content.unwrap();
+    assert_eq!(structured["steps"][0]["code"], "stale_element_token");
+    assert_eq!(harness.hits("click"), 1);
+    assert_eq!(harness.hits("press_key"), 0);
+    assert_eq!(harness.hits("get_window_state"), 0);
 }
 
+/// A refusal's first line is cut at the message limit before it says why, so
+/// the step's line carries the structured reasons too.
 #[tokio::test]
-async fn a_found_again_target_refused_in_the_background_falls_back_on_its_fresh_token() {
-    let rows = vec![
-        ("AXButton", "Update event"),
-        ("AXButton", "Aster kickoff"),
-        ("AXButton", "Cinder decision LHP-CINDER"),
-    ];
-    for foreground_fails in [false, true] {
-        let (registry, state) = rerender_registry(rows.clone());
-        {
-            let mut state = state.lock().unwrap();
-            state.refuse_background = true;
-            state.foreground_fails = foreground_fails;
-        }
-        remember(
-            &registry,
-            "s0000002e",
-            42,
-            7,
-            "- [0] AXWindow \"Daymark\"\n  - [14] AXButton \"Cinder decision LHP-CINDER\" [actions=[press]]\n",
-        );
-        let result = registry
-            .invoke(
-                super::super::RUN_STEPS_TOOL,
-                json!({"foreground_fallback": true, "steps": [{"tool": "click", "args": {
-                    "pid": 42, "window_id": 7, "element_token": "s0000002e:14"
-                }}]}),
+async fn a_refused_step_line_names_the_structured_reason() {
+    let harness = Harness::new();
+    for (structured, expected) in [
+        (
+            json!({"code": "background_unavailable", "reason": "popup_menu_would_raise_window",
+                "type_select": "activation_showed_windows"}),
+            "why (reason: popup_menu_would_raise_window, type_select: activation_showed_windows)",
+        ),
+        (
+            json!({"reason": "window_not_key"}),
+            "why (reason: window_not_key)",
+        ),
+        (json!({"code": "x"}), "ERROR (action): why"),
+    ] {
+        let result = harness
+            .run(
+                json!({"steps": [{"tool": "click", "args": {"pid": 1, "window_id": 2,
+                "fail_message": "why", "fail_structured": structured}}]}),
             )
             .await;
-        let state = state.lock().unwrap();
-        // Stale original, the re-found token in the background, then the
-        // same re-found token in the foreground.
-        let sent: Vec<(&str, &str)> = state
-            .sent
-            .iter()
-            .map(|args| {
-                (
-                    args["element_token"].as_str().unwrap_or_default(),
-                    args["delivery_mode"].as_str().unwrap_or_default(),
-                )
-            })
-            .collect();
-        assert_eq!(sent.len(), 3, "{sent:?}");
-        assert_eq!(sent[0], ("s0000002e:14", ""));
-        assert_ne!(sent[1].0, "s0000002e:14");
-        assert_eq!(sent[1].1, "");
-        assert_eq!(sent[2], (sent[1].0, "foreground"));
-        let text = text(&result);
-        assert!(text.contains("went stale"), "{text}");
-        if foreground_fails {
-            assert_eq!(result.is_error, Some(true), "{text}");
-            assert!(state.clicked.is_empty());
-            assert!(
-                text.contains("the foreground retry failed: foreground click did not reach"),
-                "{text}"
-            );
-            assert!(!text.contains("ran in the foreground"), "{text}");
-            assert!(!text.contains("acted on"), "{text}");
-        } else {
-            assert_ne!(result.is_error, Some(true), "{text}");
-            assert_eq!(state.clicked, vec!["Cinder decision LHP-CINDER"]);
-            assert!(text.contains("so it ran in the foreground"), "{text}");
-            assert!(!text.contains("element_outside_target_window"), "{text}");
-        }
+        assert!(text(&result).ends_with(expected), "{}", text(&result));
     }
-}
-
-#[tokio::test]
-async fn a_stale_token_is_not_retried_when_its_label_is_ambiguous_or_unknown() {
-    let (registry, state) = rerender_registry(vec![("AXButton", "OK"), ("AXButton", "OK")]);
-    remember(
-        &registry,
-        "s0000002d",
-        42,
-        7,
-        "- [3] AXButton \"OK\"\n- [4] AXStaticText = \"no label\"\n",
-    );
-    for token in ["s0000002d:3", "s0000002d:4", "s0000002d:99", "s0000777f:3"] {
-        let result = registry
-            .invoke(
-                super::super::RUN_STEPS_TOOL,
-                json!({"steps": [{"tool": "click", "args": {"pid": 42, "window_id": 7, "element_token": token}}]}),
-            )
-            .await;
-        assert_eq!(result.is_error, Some(true), "{token}");
-        assert!(
-            text(&result).contains("element_outside_target_window"),
-            "{token}: {}",
-            text(&result)
-        );
-    }
-    assert!(state.lock().unwrap().clicked.is_empty());
 }

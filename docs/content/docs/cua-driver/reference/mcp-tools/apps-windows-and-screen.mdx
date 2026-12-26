@@ -22,7 +22,6 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 | [`invoke_menu`](#invoke_menu) | Resolve an exact application-menu path one live native level at a time and normally invoke its final item through accessibility APIs. | macOS, Linux, Windows |
 | [`debug_window_info`](#debug_window_info) | Diagnostic: dump everything cua-driver sees about a pid's top-level windows from the daemon's session perspective. | Windows |
 | [`get_window_state`](#get_window_state) | Read a window's AX tree and screenshot. | macOS, Linux, Windows |
-| [`verify_state`](#verify_state) | Deterministically verify bounded predicates against one exact window. | macOS, Linux, Windows |
 | [`parse_visual_regions`](#parse_visual_regions) | Parse one immutable registered capture into model-neutral text and icon regions. | macOS, Linux, Windows |
 | [`get_desktop_state`](#get_desktop_state) | Capture the full display. | macOS, Linux, Windows |
 | [`agent_display`](#agent_display) | Create, list or remove a virtual display the agent works on, so app windows can be moved off the user's screen with set_window_frame (use the returned x, y, width, height as the target area; screenshots of a virtual display are 1:1, not Retina). | macOS |
@@ -400,7 +399,7 @@ Effect: read-only, idempotent. Platforms: Windows.
 
 ## Window state tools
 
-Screenshots, accessibility trees, verification and visual regions of a window.
+Screenshots, accessibility trees and visual regions of a window.
 
 ### `get_window_state`
 
@@ -489,28 +488,6 @@ Cross-check the image. Click in delivered screenshot pixels (centre of screensho
 
 ```json
 {"pid":1,"window_id":1}
-```
-
-### `verify_state`
-
-Deterministically verify bounded predicates against one exact window. The driver evaluates structured window/accessibility state and may return the final screenshot as uninterpreted visual evidence for a multimodal caller. Predicate results are satisfied, unsatisfied, or unknown; unknown never implies success. Accessibility projections are conservative: absence remains unknown unless the observed search domain is proven exhaustive.
-
-Effect: read-only. Platforms: macOS, Linux, Windows.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="verify_state--expect"></span>`expect` | `object[]` | required | One to eight predicates, combined with logical AND. Items: 1 to 8. |
-| <span id="verify_state--include_screenshot"></span>`include_screenshot` | `boolean` |  | Return the final window screenshot as image content for a multimodal caller. The driver does not interpret that image. |
-| <span id="verify_state--pid"></span>`pid` | `integer` | required | Exact process whose window may be observed. Minimum: 1. |
-| <span id="verify_state--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. This field never selects capture modality or authorization. |
-| <span id="verify_state--stable_samples"></span>`stable_samples` | `integer` | `2` | Consecutive satisfied samples required before returning success. Range: 1 to 5. |
-| <span id="verify_state--timeout_ms"></span>`timeout_ms` | `integer` | `5000` | Bounded wait. Zero performs one sample. Range: 0 to 10000. |
-| <span id="verify_state--window_id"></span>`window_id` | `integer` | required | Exact native window identifier. |
-
-**Example arguments**
-
-```json
-{"pid":1,"window_id":1,"expect":[{}]}
 ```
 
 ### `parse_visual_regions`

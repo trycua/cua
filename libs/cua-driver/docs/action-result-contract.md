@@ -1,13 +1,9 @@
-# Action results and postcondition verification
+# Action results
 
-Cua Driver 0.15 separates two facts that earlier releases mixed together:
+`ActionResult` says what route the driver used and how strongly it can account
+for the action itself. It does not say whether the task's postcondition holds.
 
-- `ActionResult` says what route the driver used and how strongly it can
-  account for the action itself.
-- `VerifyStateOutput` says whether a caller-defined postcondition is
-  `satisfied`, `unsatisfied`, or `unknown`.
-
-The driver reports these facts. The agent harness owns task meaning, visual
+The driver reports these facts. The agent harness owns postconditions, visual
 reading, stop/retry decisions, and movement through the action ladder.
 
 ## MCP action result
@@ -173,13 +169,11 @@ but they do not independently justify `confirmed`.
 
 ## Verification remains separate
 
-After an action, use `verify_state` for a bounded structured postcondition.
-`satisfied` is the only successful terminal status. `unsatisfied` can justify a
-retry or another ladder route. `unknown` means the available observation could
-not prove either answer and must never be promoted to success.
-
-When `include_screenshot` is enabled, the screenshot is uninterpreted evidence.
-A multimodal harness reads it and decides whether to stop, retry, or advance.
+After an action, read the window with `get_window_state` (`query` narrows the
+read, `since` returns only the changes) and compare it with the postcondition.
+A missing row in a truncated or empty tree proves nothing and must never be
+promoted to success. The screenshot is uninterpreted evidence: a multimodal
+harness reads it and decides whether to stop, retry, or advance.
 
 ## SDK access
 
@@ -187,23 +181,22 @@ Rust, Python, and TypeScript keep the transport-neutral `ToolResult` envelope:
 text, images, structured JSON, error state/code, degraded state, and raw JSON.
 The ambiguous `verified` field is removed.
 
-Successful action calls expose the typed value at `result.action`; successful
-`verify_state` calls expose it at `result.verification`. In Rust the equivalent
-borrow accessors are `result.action()` and `result.verification()`.
+Successful action calls expose the typed value at `result.action`. In Rust the
+equivalent borrow accessor is `result.action()`.
 
 ```python
-result = await driver.click(click_input)
+result = await driver.type_text(text_input)
 if result.action.effect is ActionEffect.CONFIRMED:
-    verification = await driver.verify_state(expectation)
-    if verification.verification.status is VerificationStatus.SATISFIED:
+    state = await driver.get_window_state(window_input)
+    if any(element.value == "Ada" for element in state.elements or []):
         return "done"
 ```
 
 ```ts
-const result = await driver.click(input)
+const result = await driver.typeText(input)
 if (result.action?.effect === ActionEffect.Confirmed) {
-  const checked = await driver.verifyState(expectation)
-  if (checked.verification?.status === VerificationStatus.Satisfied) {
+  const state = await driver.getWindowState(windowInput)
+  if (state.elements?.some((element) => element.value === "Ada")) {
     return "done"
   }
 }
@@ -227,7 +220,6 @@ actuator details.
 ## Migration from 0.14
 
 - Replace `result.verified` checks with `result.action.effect` for action facts.
-- Use `result.verification.status` only for `verify_state` postconditions.
 - Replace imports of the removed `ClickOutput`, `DesktopActionOutput`, and
   `MoveCursorOutput` types with `ActionResult`.
 - Do not read coordinates, `scope`, `path`, `transport`, or request targets from

@@ -29,7 +29,6 @@ use crate::{
     call::Call,
     clipboard::{register_clipboard_tools, ClipboardBackend},
     delivery::DeliveryMode,
-    expectation::{ToolObservationProvider, VerifyStateTool},
     protocol::ToolResult,
     recording::{DispatchClick, EvidenceSource},
     security_prompt::PromptInput,
@@ -283,14 +282,22 @@ pub fn register<B: OsBackend>(
             }
         }
     };
-    add(registry, &[ListApps, ListWindows, Window]);
-    registry.register(Box::new(VerifyStateTool::new(Arc::new(
-        ToolObservationProvider::new(Arc::new(tool(ListWindows)), Arc::new(tool(Window))),
-    ))));
     add(
         registry,
         &[
-            Launch, Kill, Activate, SetFrame, Menu, Click, Drag, TypeText, PressKey, SetValue,
+            ListApps,
+            ListWindows,
+            Window,
+            Launch,
+            Kill,
+            Activate,
+            SetFrame,
+            Menu,
+            Click,
+            Drag,
+            TypeText,
+            PressKey,
+            SetValue,
             Scroll,
         ],
     );

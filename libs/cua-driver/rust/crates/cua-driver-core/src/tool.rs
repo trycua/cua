@@ -483,7 +483,7 @@ impl ToolDef {
 /// The argument names absent from the tool's advertised closed schema, as one
 /// refusal message that also lists the accepted names, so the caller can fix
 /// every name in one retry instead of guessing one at a time.
-fn unknown_argument(def: &ToolDef, args: &Value) -> Option<String> {
+pub(crate) fn unknown_argument(def: &ToolDef, args: &Value) -> Option<String> {
     let schema = advertised_runtime_input_schema(&def.name, &def.input_schema);
     if schema["additionalProperties"] != false {
         return None;
@@ -498,7 +498,7 @@ fn unknown_argument(def: &ToolDef, args: &Value) -> Option<String> {
     if unknown.is_empty() {
         return None;
     }
-    // A direct action named by role/name: that targeting lives in run_steps.
+    // Actions take tokens or pixels, so a target given by name needs a read.
     const NAME_TARGET: &[&str] = &["role", "name", "label", "app", "window", "nth"];
     let name_targeted = crate::batch_tools::BATCHABLE_TOOLS.contains(&def.name.as_str())
         && unknown.iter().all(|name| NAME_TARGET.contains(name));
@@ -517,13 +517,10 @@ fn unknown_argument(def: &ToolDef, args: &Value) -> Option<String> {
         "arguments"
     };
     let hint = if name_targeted {
-        format!(
-            ". To target by role/name/app/window, send the same arguments as one run_steps \
-             step: run_steps {{\"steps\":[{{\"{}\": {{...}}}}]}}",
-            def.name
-        )
+        ". Actions do not look targets up: find the window with list_windows, read it with \
+         get_window_state (`query` narrows by name) and pass the row's element_token"
     } else {
-        String::new()
+        ""
     };
     Some(format!(
         "{noun} {}; accepted: {}{hint}",
@@ -1524,7 +1521,7 @@ impl ToolRegistry {
     }
 
     /// Share the platform's reads, so dispatch can check a `ui_tree_revision`
-    /// and `run_steps` can tell a token's window and what its row was.
+    /// and `run_steps` can tell a token's window.
     pub fn set_observations<S: SnapshotPayload>(&mut self, store: Arc<Observations<S>>) {
         self.observations = store;
     }
@@ -8119,9 +8116,9 @@ mod capability_tests {
 
     #[test]
     fn typed_non_action_tools_advertise_outputs_without_inventing_runtime_schemas() {
-        let verify = ToolDef {
-            name: "verify_state".into(),
-            description: "Verify.".into(),
+        let typed = ToolDef {
+            name: "get_desktop_state".into(),
+            description: "Capture.".into(),
             input_schema: serde_json::json!({"type":"object","properties":{}}),
             read_only: true,
             destructive: false,
@@ -8129,7 +8126,7 @@ mod capability_tests {
             open_world: false,
         }
         .to_list_entry();
-        assert!(verify["outputSchema"].is_object());
+        assert!(typed["outputSchema"].is_object());
 
         let runtime_only = ToolDef {
             name: "runtime_only_probe".into(),
@@ -8237,7 +8234,7 @@ mod argument_shape_tests {
     }
 
     #[test]
-    fn a_direct_action_named_by_role_points_to_run_steps() {
+    fn an_action_named_by_role_points_to_a_read_and_its_token() {
         let click = ToolDef {
             name: "click".into(),
             description: String::new(),
@@ -8249,9 +8246,9 @@ mod argument_shape_tests {
         };
         let detail =
             unknown_argument(&click, &json!({"pid": 1, "role": "button", "name": "OK"})).unwrap();
-        assert!(detail.contains("one run_steps step"), "{detail}");
+        assert!(detail.contains("pass the row's element_token"), "{detail}");
         let other = unknown_argument(&click, &json!({"pid": 1, "bogus": 1})).unwrap();
-        assert!(!other.contains("run_steps"), "{other}");
+        assert!(!other.contains("element_token"), "{other}");
     }
 
     #[test]

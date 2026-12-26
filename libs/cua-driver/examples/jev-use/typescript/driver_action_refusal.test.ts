@@ -85,7 +85,7 @@ for (const [name, data] of [
   ['confirmed returned unchanged', { effect: 'confirmed', result: { count: 1 } }],
   [
     'unverifiable is not refusal or retry permission',
-    { effect: 'unverifiable', escalation: { recommended: 'verify_state' } },
+    { effect: 'unverifiable', escalation: { recommended: 'px' } },
   ],
   ['observation returned unchanged', { windows: [] }],
 ] as const)

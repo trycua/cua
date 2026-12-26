@@ -53,7 +53,7 @@ The MCP server instructions carry the same rules, so they apply even when this f
 2. Act by `element_token`: row `[N]` of a read is `<snapshot_id>:N` (for example `"s0000002a:11"`, not `"11"`). Use pixels only for surfaces missing from the tree.
 3. Act through `run_steps` with `observe:{}`, even for a single step, and put every action you already know in the same call (fill three fields, click, see the result: one call, not five). It stops at the first failure and returns only what changed since your last read, so never follow it with a separate read; see [Workflow](WORKFLOW.md#batch-known-actions).
 4. To re-read a window, pass `since:"latest"`: you get the changed rows, not the whole tree. To just look, use `include_accessibility_tree:false` where advertised (it keeps the current tokens valid). Do not use `max_elements:1` or a junk `query` to get a picture.
-5. Verify at checkpoints (after a meaningful state change, before finishing), not after every action. One `verify_state` or one targeted `get_window_state` is usually enough. When a dialog, sheet or overlay interrupts an action (a consent banner that blocks a submit), the action may not have happened: after handling the dialog, check whether it took effect and redo it if not, before reporting done.
+5. Verify at checkpoints (after a meaningful state change, before finishing), not after every action. The diff from `observe` or one targeted `get_window_state` is usually enough. When a dialog, sheet or overlay interrupts an action (a consent banner that blocks a submit), the action may not have happened: after handling the dialog, check whether it took effect and redo it if not, before reporting done.
 
 ## Act
 
@@ -67,7 +67,7 @@ The MCP server instructions carry the same rules, so they apply even when this f
 | Act on a control                          | `click` / `type_text` with a fresh `element_token` and exact window target                            | [Workflow](WORKFLOW.md)                               |
 | Act and see what changed in one call      | `run_steps({steps:[{tool,args},...], observe:{}})`; stops at the first failure                        | [Workflow](WORKFLOW.md#batch-known-actions)           |
 | Use pixels when semantics cannot reach it | Fresh target screenshot, then `x,y` on the same target                                                | [Workflow](WORKFLOW.md)                               |
-| Verify the outcome                        | `verify_state({pid, window_id, expect})` or a fresh snapshot read by the agent                        | [Workflow](WORKFLOW.md)                               |
+| Verify the outcome                        | `observe:{}` on `run_steps`, or a fresh `get_window_state` with `query`                               | [Workflow](WORKFLOW.md#verify-and-stop)               |
 | Operate the authorized desktop            | `get_desktop_state` → input with `target:{kind:"desktop",display_id:"primary"}` → `get_desktop_state` | [Workflow](WORKFLOW.md), [Linux](LINUX.md) on Wayland |
 | Drive supported browser page content      | Use the [page workflow](BROWSER.md) for your transport      | [Browser](BROWSER.md)                                 |
 | Browser tools refuse in the background   | Not blocked: fill the page through `get_window_state` + `set_value`/click; if the first read shows only browser chrome, read again. BLOCKED only after that fails | [Browser](BROWSER.md) |

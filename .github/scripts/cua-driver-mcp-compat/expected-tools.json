@@ -6,9 +6,9 @@
     "computer"
   ],
   "outputSchemaCountByPlatform": {
-    "darwin": 22,
-    "linux": 23,
-    "win32": 22
+    "darwin": 21,
+    "linux": 22,
+    "win32": 21
   },
   "baseTools": [
     "bring_to_front",
@@ -48,8 +48,7 @@
     "start_recording",
     "start_session",
     "stop_recording",
-    "type_text",
-    "verify_state"
+    "type_text"
   ],
   "platformTools": {
     "darwin": [

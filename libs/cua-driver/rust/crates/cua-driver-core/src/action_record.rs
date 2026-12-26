@@ -3,63 +3,33 @@
 
 //! Internal, non-wire representation of what an action actually did.
 //!
-//! This deliberately has no serde derives: it is the driver's source of truth,
-//! not a protocol contract. Callers that need to publish an outcome should use
-//! [`ActionExecutionRecord::stable_projection`] after validation.
+//! The record deliberately has no serde derives: it is the driver's source of
+//! truth, not a protocol contract. [`ActionExecutionRecord::public_result`]
+//! publishes its outcome and [`ActionExecutionRecord::debug_json`] records it.
 
-/// The strongest truthful statement the driver can make about an action.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ActionEffect {
-    Confirmed,
-    Partial,
-    Unverifiable,
-    SuspectedNoop,
-    Refused,
-}
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
-/// Classify an idempotent native mutation using an independent value readback.
-/// A missing readback never confirms success, while a readable unchanged value
-/// is stronger evidence of a no-op than of an unknown outcome.
-pub fn effect_from_value_readback(
-    confirmed: bool,
-    changed: bool,
-    readback_available: bool,
-) -> ActionEffect {
-    if confirmed && readback_available {
-        ActionEffect::Confirmed
-    } else if changed || !readback_available {
-        ActionEffect::Unverifiable
-    } else {
-        ActionEffect::SuspectedNoop
-    }
-}
+pub use cua_driver_contract::{
+    is_action_result_tool as is_action_tool, ActionDeliveryMode as ActualDelivery, ActionEffect,
+    ActionRoute,
+};
 
 /// The delivery mode requested by the caller.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RequestedDelivery {
     Background,
     Foreground,
     NotApplicable,
 }
 
-/// The delivery mode actually used by the actuator.
-///
-/// `Unknown` means an attempt was made but the actuator could not determine
-/// whether it delivered in the requested mode. `None` means no delivery was
-/// attempted (for example, a refusal).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ActualDelivery {
-    Background,
-    Foreground,
-    NotApplicable,
-    Unknown,
-}
-
 /// A concrete action transport known to the driver.
 ///
 /// Keep this exhaustive rather than accepting arbitrary strings so a new
 /// actuator must choose both its internal identity and published route.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ActionTransport {
     AgentCursorOverlay,
     MacosAxAction,
@@ -82,7 +52,6 @@ pub enum ActionTransport {
     WindowsTargetedInjection,
     WindowsSendInput,
     WindowsSetCursorPos,
-    WindowsShellExecute,
     WindowsSetWindowPos,
     LinuxAtSpiAction,
     LinuxAtSpiValue,
@@ -103,46 +72,8 @@ pub enum ActionTransport {
 }
 
 impl ActionTransport {
-    pub const ALL: &'static [Self] = &[
-        Self::AgentCursorOverlay,
-        Self::MacosAxAction,
-        Self::MacosAxValue,
-        Self::MacosAxWindowFrame,
-        Self::MacosCgEventPid,
-        Self::MacosCgEventHid,
-        Self::MacosAppleEvent,
-        Self::WindowsUiaInvoke,
-        Self::WindowsUiaToggle,
-        Self::WindowsUiaSelection,
-        Self::WindowsUiaExpandCollapse,
-        Self::WindowsUiaValue,
-        Self::WindowsUiaRangeValue,
-        Self::WindowsUiaScroll,
-        Self::WindowsMsaaAction,
-        Self::WindowsPostMessage,
-        Self::WindowsTargetedInjection,
-        Self::WindowsSendInput,
-        Self::WindowsSetCursorPos,
-        Self::WindowsShellExecute,
-        Self::WindowsSetWindowPos,
-        Self::LinuxAtSpiAction,
-        Self::LinuxAtSpiValue,
-        Self::LinuxPty,
-        Self::LinuxXSendEvent,
-        Self::LinuxXTest,
-        Self::LinuxX11MpxUinput,
-        Self::LinuxLibei,
-        Self::LinuxWaylandVirtualPointer,
-        Self::LinuxCuaCompositorInject,
-        Self::LinuxHyprlandIsolatedInput,
-        Self::LinuxHyprlandForegroundInput,
-        Self::LinuxX11ConfigureWindow,
-        Self::BrowserCdpInputMouse,
-    ];
-
     pub const fn route(self) -> ActionRoute {
         match self {
-            Self::AgentCursorOverlay => ActionRoute::SyntheticEvents,
             Self::MacosAxAction
             | Self::MacosAxValue
             | Self::MacosAxWindowFrame
@@ -156,7 +87,8 @@ impl ActionTransport {
             | Self::WindowsMsaaAction
             | Self::LinuxAtSpiAction
             | Self::LinuxAtSpiValue => ActionRoute::Accessibility,
-            Self::MacosCgEventPid
+            Self::AgentCursorOverlay
+            | Self::MacosCgEventPid
             | Self::WindowsPostMessage
             | Self::LinuxPty
             | Self::LinuxXSendEvent
@@ -165,7 +97,6 @@ impl ActionTransport {
             | Self::WindowsTargetedInjection
             | Self::WindowsSendInput
             | Self::WindowsSetCursorPos
-            | Self::WindowsShellExecute
             | Self::LinuxXTest
             | Self::LinuxX11MpxUinput
             | Self::LinuxLibei
@@ -180,16 +111,6 @@ impl ActionTransport {
     }
 }
 
-/// A stable route label suitable for projecting internal action truth.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ActionRoute {
-    Accessibility,
-    SyntheticEvents,
-    GlobalInput,
-    SystemApi,
-    TrustedInput,
-}
-
 /// Evidence supporting an action effect, intentionally without request data.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActionEvidence {
@@ -197,7 +118,8 @@ pub struct ActionEvidence {
     pub detail: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EvidenceKind {
     AccessibilityReadback,
     BrowserReadback,
@@ -207,6 +129,23 @@ pub enum EvidenceKind {
     ScreenshotComparison,
     EventReceipt,
     OperatorObservation,
+}
+
+impl EvidenceKind {
+    /// The published kind, or `None` for evidence that stays internal.
+    fn published(self) -> Option<cua_driver_contract::ActionEvidenceKind> {
+        use cua_driver_contract::ActionEvidenceKind;
+        match self {
+            Self::AccessibilityReadback | Self::BrowserReadback | Self::ValueReadback => {
+                Some(ActionEvidenceKind::ValueReadback)
+            }
+            Self::WindowChange => Some(ActionEvidenceKind::WindowChange),
+            Self::NativeApiResult
+            | Self::ScreenshotComparison
+            | Self::EventReceipt
+            | Self::OperatorObservation => None,
+        }
+    }
 }
 
 /// A failed or superseded transport attempt.
@@ -225,21 +164,18 @@ pub struct ActionFallback {
     pub reason: String,
 }
 
-/// Escalation undertaken while trying to complete an action.
+/// The way on that a producer recommends after an action.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActionEscalation {
     pub kind: EscalationKind,
     pub detail: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EscalationKind {
-    ActivateTarget,
     RetryWithPixelTarget,
     RetryWithPageAction,
-    RefreshPageState,
-    RequestPermission,
-    ElevateAccess,
     PrepareSession,
     RetryWithForegroundDelivery,
 }
@@ -257,6 +193,8 @@ pub struct ActionExecutionRecord {
     pub effect: ActionEffect,
     pub transport: ActionTransport,
     pub requested_delivery: RequestedDelivery,
+    /// The mode the actuator used. `Unknown` means it could not tell, `None`
+    /// that no delivery was attempted (for example, a refusal).
     pub actual_delivery: Option<ActualDelivery>,
     pub attempts: Vec<ActionAttempt>,
     pub fallbacks: Vec<ActionFallback>,
@@ -304,49 +242,30 @@ impl ActionExecutionRecord {
     /// so the effect is unverifiable and no app delivery applies, whether the
     /// user's real pointer or only the drawn agent cursor moved.
     pub fn cursor_move(transport: ActionTransport, call: &crate::call::Call) -> Self {
-        let mut record = Self::new(
-            ActionEffect::Unverifiable,
-            transport,
-            call.requested_delivery(),
-        );
+        let requested = call.requested_delivery();
+        let mut record = Self::new(ActionEffect::Unverifiable, transport, requested);
         record.actual_delivery = Some(ActualDelivery::NotApplicable);
         record
     }
 
     pub fn validate(&self) -> Result<(), ActionRecordValidationError> {
+        use ActionRecordValidationError::*;
+        let undelivered = self.actual_delivery.is_none();
         match self.effect {
-            ActionEffect::Confirmed if projected_evidence(&self.evidence).is_none() => {
-                Err(ActionRecordValidationError::ConfirmedRequiresEvidence)
+            ActionEffect::Confirmed if !self.has_published_evidence() => {
+                Err(ConfirmedRequiresEvidence)
             }
-            ActionEffect::Partial
-                if self.actual_delivery.is_none() || self.delivered_count.is_none() =>
-            {
-                Err(ActionRecordValidationError::PartialRequiresDeliveredCount)
+            ActionEffect::Partial if undelivered || self.delivered_count.is_none() => {
+                Err(PartialRequiresDeliveredCount)
             }
-            ActionEffect::Refused if self.actual_delivery.is_some() => {
-                Err(ActionRecordValidationError::RefusedCannotHaveDelivery)
-            }
-            ActionEffect::Refused if !self.evidence.is_empty() => {
-                Err(ActionRecordValidationError::RefusedCannotHaveEvidence)
-            }
+            ActionEffect::Refused if !undelivered => Err(RefusedCannotHaveDelivery),
+            ActionEffect::Refused if !self.evidence.is_empty() => Err(RefusedCannotHaveEvidence),
             _ => Ok(()),
         }
     }
 
-    pub fn stable_projection(
-        &self,
-    ) -> Result<ActionOutcomeProjection, ActionRecordValidationError> {
-        self.validate()?;
-        Ok(ActionOutcomeProjection {
-            effect: self.effect,
-            route: self.transport.route(),
-            delivery: self.actual_delivery.map(|actual| ActionDeliveryProjection {
-                actual,
-                delivered_count: self.delivered_count,
-            }),
-            evidence: projected_evidence(&self.evidence),
-            escalation: self.escalation.clone(),
-        })
+    fn has_published_evidence(&self) -> bool {
+        self.evidence.iter().any(|e| e.kind.published().is_some())
     }
 
     /// Build the closed public action contract from the validated internal
@@ -356,120 +275,63 @@ impl ActionExecutionRecord {
     pub fn public_result(
         &self,
     ) -> Result<cua_driver_contract::ActionResult, ActionRecordValidationError> {
-        let projection = self.stable_projection()?;
+        self.validate()?;
+        let evidence = self.evidence.iter().filter_map(|evidence| {
+            Some(cua_driver_contract::ActionEvidence {
+                kind: evidence.kind.published()?,
+                detail: (!evidence.detail.is_empty()).then(|| evidence.detail.clone()),
+            })
+        });
+        let refusal = self.refusal.as_ref();
         Ok(cua_driver_contract::ActionResult {
-            effect: match projection.effect {
-                ActionEffect::Confirmed => cua_driver_contract::ActionEffect::Confirmed,
-                ActionEffect::Partial => cua_driver_contract::ActionEffect::Partial,
-                ActionEffect::Unverifiable => cua_driver_contract::ActionEffect::Unverifiable,
-                ActionEffect::SuspectedNoop => cua_driver_contract::ActionEffect::SuspectedNoop,
-                ActionEffect::Refused => cua_driver_contract::ActionEffect::Refused,
-            },
-            route: match projection.route {
-                ActionRoute::Accessibility => cua_driver_contract::ActionRoute::Accessibility,
-                ActionRoute::SyntheticEvents => cua_driver_contract::ActionRoute::SyntheticEvents,
-                ActionRoute::GlobalInput => cua_driver_contract::ActionRoute::GlobalInput,
-                ActionRoute::SystemApi => cua_driver_contract::ActionRoute::SystemApi,
-                ActionRoute::TrustedInput => cua_driver_contract::ActionRoute::TrustedInput,
-            },
-            delivery: projection
-                .delivery
-                .map(|delivery| cua_driver_contract::ActionDelivery {
-                    mode: match delivery.actual {
-                        ActualDelivery::Background => {
-                            cua_driver_contract::ActionDeliveryMode::Background
-                        }
-                        ActualDelivery::Foreground => {
-                            cua_driver_contract::ActionDeliveryMode::Foreground
-                        }
-                        ActualDelivery::NotApplicable => {
-                            cua_driver_contract::ActionDeliveryMode::NotApplicable
-                        }
-                        ActualDelivery::Unknown => cua_driver_contract::ActionDeliveryMode::Unknown,
-                    },
-                    delivered_count: delivery.delivered_count,
+            effect: self.effect,
+            route: self.transport.route(),
+            delivery: self
+                .actual_delivery
+                .map(|mode| cua_driver_contract::ActionDelivery {
+                    mode,
+                    delivered_count: self.delivered_count,
                 }),
-            evidence: projection.evidence.map(|evidence| {
-                evidence
-                    .into_iter()
-                    .map(|evidence| cua_driver_contract::ActionEvidence {
-                        detail: (!evidence.detail.is_empty()).then(|| evidence.detail.clone()),
-                        kind: match evidence.kind {
-                            ProjectedEvidenceKind::AccessibilityReadback
-                            | ProjectedEvidenceKind::BrowserReadback
-                            | ProjectedEvidenceKind::ValueReadback => {
-                                cua_driver_contract::ActionEvidenceKind::ValueReadback
-                            }
-                            ProjectedEvidenceKind::WindowChange => {
-                                cua_driver_contract::ActionEvidenceKind::WindowChange
-                            }
-                        },
-                    })
-                    .collect()
-            }),
-            escalation: projection.escalation.map(|escalation| {
-                use cua_driver_contract::{
-                    ActionEscalation, ActionEscalationReason, ActionEscalationTarget,
-                };
-
-                let (target, reason) = match escalation.kind {
-                    EscalationKind::ActivateTarget
-                    | EscalationKind::RetryWithForegroundDelivery => (
-                        ActionEscalationTarget::Foreground,
-                        ActionEscalationReason::DeliveryFailed,
-                    ),
-                    EscalationKind::RetryWithPixelTarget => (
-                        ActionEscalationTarget::Pixel,
-                        ActionEscalationReason::EffectUnconfirmed,
-                    ),
-                    EscalationKind::RetryWithPageAction => (
-                        ActionEscalationTarget::Page,
-                        ActionEscalationReason::EffectUnconfirmed,
-                    ),
-                    EscalationKind::RefreshPageState => (
-                        ActionEscalationTarget::Page,
-                        ActionEscalationReason::RouteUnavailable,
-                    ),
-                    EscalationKind::RequestPermission | EscalationKind::ElevateAccess => (
-                        ActionEscalationTarget::Session,
-                        ActionEscalationReason::PermissionRequired,
-                    ),
-                    EscalationKind::PrepareSession => (
-                        ActionEscalationTarget::Session,
-                        ActionEscalationReason::RouteUnavailable,
-                    ),
-                };
-                ActionEscalation {
-                    target,
-                    reason: if projection.effect == ActionEffect::SuspectedNoop
-                        && reason != ActionEscalationReason::PermissionRequired
-                    {
-                        ActionEscalationReason::SuspectedNoop
-                    } else {
-                        reason
-                    },
-                }
-            }),
+            evidence: self.has_published_evidence().then(|| evidence.collect()),
+            escalation: self.escalation.as_ref().map(|e| self.published(e.kind)),
             // The dispatch seam attaches the producer's text as the summary;
             // the record itself never carries prose that could echo request
             // data.
             summary: None,
-            error: match projection.effect {
-                ActionEffect::Refused => {
-                    self.refusal
-                        .as_ref()
-                        .map(|refusal| cua_driver_contract::ActionError {
-                            code: refusal.code.clone(),
-                            hint: refusal.hint.clone(),
-                        })
-                }
-                _ => None,
-            },
+            error: refusal
+                .filter(|_| self.effect == ActionEffect::Refused)
+                .map(|refusal| cua_driver_contract::ActionError {
+                    code: refusal.code.clone(),
+                    hint: refusal.hint.clone(),
+                }),
             // The dispatch seam adds these after the record is projected.
             hint: None,
             next_call: None,
             committed: self.committed,
         })
+    }
+
+    fn published(&self, kind: EscalationKind) -> cua_driver_contract::ActionEscalation {
+        use cua_driver_contract::{ActionEscalationReason as Reason, ActionEscalationTarget};
+        let (target, reason) = match kind {
+            EscalationKind::RetryWithForegroundDelivery => {
+                (ActionEscalationTarget::Foreground, Reason::DeliveryFailed)
+            }
+            EscalationKind::RetryWithPixelTarget => {
+                (ActionEscalationTarget::Pixel, Reason::EffectUnconfirmed)
+            }
+            EscalationKind::RetryWithPageAction => {
+                (ActionEscalationTarget::Page, Reason::EffectUnconfirmed)
+            }
+            EscalationKind::PrepareSession => {
+                (ActionEscalationTarget::Session, Reason::RouteUnavailable)
+            }
+        };
+        let reason = match self.effect {
+            ActionEffect::SuspectedNoop => Reason::SuspectedNoop,
+            _ => reason,
+        };
+        cua_driver_contract::ActionEscalation { target, reason }
     }
 
     /// Normalize the legacy hand-written payload at the canonical dispatch
@@ -479,11 +341,7 @@ impl ActionExecutionRecord {
     /// `Unknown` rather than copying a requested delivery mode when the old
     /// payload did not prove what actually happened. Platform producers can
     /// attach a richer record directly as they are migrated.
-    pub fn from_legacy(
-        tool_name: &str,
-        args: &serde_json::Value,
-        structured: &serde_json::Value,
-    ) -> Option<Self> {
+    pub fn from_legacy(tool_name: &str, args: &Value, structured: &Value) -> Option<Self> {
         if !is_action_tool(tool_name) {
             return None;
         }
@@ -493,92 +351,60 @@ impl ActionExecutionRecord {
         if tool_name == "click" && args["button"] == "none" && effect != ActionEffect::Refused {
             return None;
         }
-        let requested_delivery = requested_delivery(args);
-        let raw_path = structured
-            .get("path")
-            .or_else(|| structured.get("route"))
-            .and_then(serde_json::Value::as_str);
-        let transport = transport_from_legacy(tool_name, args, raw_path)?;
-        let actual_delivery = actual_delivery_from_legacy(args, structured, raw_path, effect);
+        let raw_path = structured["path"]
+            .as_str()
+            .or_else(|| structured["route"].as_str());
+        let transport = transport_from_legacy(tool_name, args, raw_path.unwrap_or(""))?;
 
-        let mut record = Self::new(effect, transport, requested_delivery);
-        record.actual_delivery = actual_delivery;
-        record.delivered_count = structured
-            .get("delivered_chars")
-            .and_then(serde_json::Value::as_u64)
+        let mut record = Self::new(effect, transport, requested_delivery(args));
+        record.actual_delivery = actual_delivery_from_legacy(args, structured, raw_path, effect);
+        record.delivered_count = structured["delivered_chars"]
+            .as_u64()
             .and_then(|count| u32::try_from(count).ok());
-        record.committed = structured
-            .get("committed")
-            .and_then(serde_json::Value::as_str)
+        record.committed = structured["committed"]
+            .as_str()
             .and_then(cua_driver_contract::ActionCommit::from_wire);
 
-        if legacy_has_publishable_readback(tool_name, structured) {
+        // Legacy `verified` alone is not proof: some producers used it as a
+        // delivery acknowledgement. The value-changing tools set it after
+        // comparing a fresh value against the request.
+        if matches!(tool_name, "type_text" | "set_value")
+            && structured["verified"] == true
+            && structured["effect"] == "confirmed"
+        {
             record.evidence.push(ActionEvidence {
                 kind: EvidenceKind::AccessibilityReadback,
-                detail: structured
-                    .get("verify")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
+                detail: structured["verify"].as_str().unwrap_or_default().to_owned(),
             });
         }
-        if let Some(escalation) = structured.get("escalation") {
-            let recommendation = escalation
-                .get("recommended")
-                .and_then(serde_json::Value::as_str);
-            let kind = match recommendation {
-                Some("foreground") => Some(EscalationKind::RetryWithForegroundDelivery),
-                Some("px" | "pixel") => Some(EscalationKind::RetryWithPixelTarget),
-                Some("page") => Some(EscalationKind::RetryWithPageAction),
-                Some("session") => Some(EscalationKind::PrepareSession),
-                _ => None,
-            };
-            if let Some(kind) = kind {
-                record.escalation = Some(ActionEscalation {
-                    kind,
-                    detail: escalation
-                        .get("reason")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned),
-                });
-            }
-        }
+        let escalation = &structured["escalation"];
+        let kind = match escalation["recommended"].as_str() {
+            Some("foreground") => Some(EscalationKind::RetryWithForegroundDelivery),
+            Some("px" | "pixel") => Some(EscalationKind::RetryWithPixelTarget),
+            Some("page") => Some(EscalationKind::RetryWithPageAction),
+            Some("session") => Some(EscalationKind::PrepareSession),
+            _ => None,
+        };
+        record.escalation = kind.map(|kind| ActionEscalation {
+            kind,
+            detail: escalation["reason"].as_str().map(str::to_owned),
+        });
         // Producers may declare explicit evidence items (`{kind, detail}`);
         // only the kinds the public contract publishes can carry a
         // `confirmed` effect (screenshot comparisons stay internal).
-        if let Some(items) = structured
-            .get("evidence")
-            .and_then(serde_json::Value::as_array)
-        {
-            for item in items {
-                let kind = match item.get("kind").and_then(serde_json::Value::as_str) {
-                    Some("accessibility_readback") => EvidenceKind::AccessibilityReadback,
-                    Some("browser_readback") => EvidenceKind::BrowserReadback,
-                    Some("value_readback") => EvidenceKind::ValueReadback,
-                    Some("window_change") => EvidenceKind::WindowChange,
-                    Some("native_api_result") => EvidenceKind::NativeApiResult,
-                    Some("screenshot_comparison") => EvidenceKind::ScreenshotComparison,
-                    Some("event_receipt") => EvidenceKind::EventReceipt,
-                    Some("operator_observation") => EvidenceKind::OperatorObservation,
-                    _ => continue,
-                };
-                let detail = item
-                    .get("detail")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                if !record.evidence.iter().any(|existing| existing.kind == kind) {
-                    record.evidence.push(ActionEvidence { kind, detail });
-                }
+        for item in structured["evidence"].as_array().into_iter().flatten() {
+            let Ok(kind) = EvidenceKind::deserialize(&item["kind"]) else {
+                continue;
+            };
+            if !record.evidence.iter().any(|existing| existing.kind == kind) {
+                let detail = item["detail"].as_str().unwrap_or_default().to_owned();
+                record.evidence.push(ActionEvidence { kind, detail });
             }
         }
         if effect == ActionEffect::Refused {
             record.refusal = legacy_refusal(structured);
         }
-        if effect == ActionEffect::Partial && record.delivered_count.is_none() {
-            return None;
-        }
-        if effect == ActionEffect::Confirmed && projected_evidence(&record.evidence).is_none() {
+        if effect == ActionEffect::Confirmed && !record.has_published_evidence() {
             // A legacy string claiming "confirmed" without a trusted readback
             // is not enough to preserve that stronger statement.
             record.effect = ActionEffect::Unverifiable;
@@ -590,34 +416,34 @@ impl ActionExecutionRecord {
     /// Explicit internal-only representation for recording and diagnostics.
     /// Keeping this constructor here prevents serde derives from accidentally
     /// turning the rich record into a protocol surface.
-    pub fn debug_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "effect": effect_name(self.effect),
-            "transport": transport_name(self.transport),
-            "route": route_name(self.transport.route()),
-            "requested_delivery": requested_delivery_name(self.requested_delivery),
-            "actual_delivery": self.actual_delivery.map(actual_delivery_name),
+    pub fn debug_json(&self) -> Value {
+        json!({
+            "effect": self.effect,
+            "transport": self.transport,
+            "route": self.transport.route(),
+            "requested_delivery": self.requested_delivery,
+            "actual_delivery": self.actual_delivery,
             "delivered_count": self.delivered_count,
-            "attempts": self.attempts.iter().map(|attempt| serde_json::json!({
-                "transport": transport_name(attempt.transport),
-                "delivery": actual_delivery_name(attempt.delivery),
+            "attempts": self.attempts.iter().map(|attempt| json!({
+                "transport": attempt.transport,
+                "delivery": attempt.delivery,
                 "detail": attempt.detail,
             })).collect::<Vec<_>>(),
-            "fallbacks": self.fallbacks.iter().map(|fallback| serde_json::json!({
-                "from": transport_name(fallback.from),
-                "to": transport_name(fallback.to),
+            "fallbacks": self.fallbacks.iter().map(|fallback| json!({
+                "from": fallback.from,
+                "to": fallback.to,
                 "reason": fallback.reason,
             })).collect::<Vec<_>>(),
-            "evidence": self.evidence.iter().map(|evidence| serde_json::json!({
-                "kind": evidence_kind_name(evidence.kind),
+            "evidence": self.evidence.iter().map(|evidence| json!({
+                "kind": evidence.kind,
                 "detail": evidence.detail,
             })).collect::<Vec<_>>(),
-            "escalation": self.escalation.as_ref().map(|escalation| serde_json::json!({
-                "kind": escalation_kind_name(escalation.kind),
+            "escalation": self.escalation.as_ref().map(|escalation| json!({
+                "kind": escalation.kind,
                 "detail": escalation.detail,
             })),
             "detail": self.detail,
-            "refusal": self.refusal.as_ref().map(|refusal| serde_json::json!({
+            "refusal": self.refusal.as_ref().map(|refusal| json!({
                 "code": refusal.code,
                 "hint": refusal.hint,
             })),
@@ -625,456 +451,148 @@ impl ActionExecutionRecord {
     }
 }
 
-pub fn is_action_tool(tool_name: &str) -> bool {
-    cua_driver_contract::is_action_result_tool(tool_name)
-}
-
-fn requested_delivery(args: &serde_json::Value) -> RequestedDelivery {
-    match args
-        .get("delivery_mode")
-        .and_then(serde_json::Value::as_str)
-    {
+fn requested_delivery(args: &Value) -> RequestedDelivery {
+    match args["delivery_mode"].as_str() {
         Some("foreground") => RequestedDelivery::Foreground,
         Some("background") => RequestedDelivery::Background,
-        _ if args.get("scope").and_then(serde_json::Value::as_str) == Some("desktop") => {
-            RequestedDelivery::NotApplicable
-        }
+        _ if args["scope"] == "desktop" => RequestedDelivery::NotApplicable,
         _ => RequestedDelivery::Background,
     }
 }
 
 /// The refusal code and hint a legacy payload carries, in either envelope
 /// (`{"refusal":{code,message}}` or `{"code":…, "hint"|"message":…}`).
-fn legacy_refusal(structured: &serde_json::Value) -> Option<ActionRefusal> {
-    let code = structured
-        .pointer("/refusal/code")
-        .or_else(|| structured.get("code"))
-        .and_then(serde_json::Value::as_str)?;
+fn legacy_refusal(structured: &Value) -> Option<ActionRefusal> {
+    let text = |pointer| structured.pointer(pointer).and_then(Value::as_str);
+    let code = text("/refusal/code").or_else(|| text("/code"))?;
     let hint = ["/refusal/hint", "/refusal/message", "/hint", "/message"]
-        .iter()
-        .find_map(|pointer| {
-            structured
-                .pointer(pointer)
-                .and_then(serde_json::Value::as_str)
-        })
-        .map(str::to_owned);
+        .into_iter()
+        .find_map(text);
     Some(ActionRefusal {
         code: code.to_owned(),
-        hint,
+        hint: hint.map(str::to_owned),
     })
 }
 
-fn legacy_effect(structured: &serde_json::Value) -> ActionEffect {
-    if structured.get("status").and_then(serde_json::Value::as_str) == Some("refused") {
+fn legacy_effect(structured: &Value) -> ActionEffect {
+    if structured["status"] == "refused" {
         return ActionEffect::Refused;
     }
-    match structured.get("effect").and_then(serde_json::Value::as_str) {
-        Some("confirmed") => ActionEffect::Confirmed,
-        Some("partial") => ActionEffect::Partial,
-        Some("suspected_noop") => ActionEffect::SuspectedNoop,
-        Some("refused") => ActionEffect::Refused,
-        _ => ActionEffect::Unverifiable,
+    ActionEffect::deserialize(&structured["effect"]).unwrap_or(ActionEffect::Unverifiable)
+}
+
+/// This platform's transport for one route.
+fn native(
+    macos: ActionTransport,
+    windows: ActionTransport,
+    linux: ActionTransport,
+) -> ActionTransport {
+    if cfg!(target_os = "macos") {
+        macos
+    } else if cfg!(target_os = "windows") {
+        windows
+    } else {
+        linux
     }
 }
 
-/// Legacy `verified` was not a sufficient proof by itself: some action
-/// producers used it as a delivery acknowledgement. Value-changing tools may
-/// promote that bit when their platform implementation compares a fresh value
-/// against the request. A click may do so only when the producer also declares
-/// explicit accessibility read-back evidence, as the macOS collection-item
-/// selection fallback does after observing `AXSelected`.
-fn legacy_has_publishable_readback(tool_name: &str, structured: &serde_json::Value) -> bool {
-    let value_readback_tool = matches!(tool_name, "type_text" | "set_value");
-    let click_selection_readback = tool_name == "click"
-        && structured
-            .get("evidence")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|evidence| {
-                evidence.iter().any(|item| {
-                    item.get("kind").and_then(serde_json::Value::as_str)
-                        == Some("accessibility_readback")
-                })
-            });
-
-    (value_readback_tool || click_selection_readback)
-        && structured
-            .get("verified")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-        && structured.get("effect").and_then(serde_json::Value::as_str) == Some("confirmed")
-}
-
-fn transport_from_legacy(
-    tool_name: &str,
-    args: &serde_json::Value,
-    raw_path: Option<&str>,
-) -> Option<ActionTransport> {
-    let path = raw_path.unwrap_or("");
-    let transport = match path {
-        "ax" | "ax_fg" => {
-            if cfg!(target_os = "macos") {
-                if matches!(tool_name, "type_text" | "set_value") {
-                    ActionTransport::MacosAxValue
-                } else {
-                    ActionTransport::MacosAxAction
-                }
-            } else if cfg!(target_os = "windows") {
-                if matches!(tool_name, "type_text" | "set_value") {
-                    ActionTransport::WindowsUiaValue
-                } else {
-                    ActionTransport::WindowsUiaInvoke
-                }
-            } else {
-                if matches!(tool_name, "type_text" | "set_value") {
-                    ActionTransport::LinuxAtSpiValue
-                } else {
-                    ActionTransport::LinuxAtSpiAction
-                }
-            }
-        }
-        "uia" if tool_name == "scroll" => ActionTransport::WindowsUiaScroll,
-        "uia" => ActionTransport::WindowsUiaInvoke,
-        "uia_expand_collapse" => ActionTransport::WindowsUiaExpandCollapse,
-        "uia_selection" => ActionTransport::WindowsUiaSelection,
-        "msaa" => ActionTransport::WindowsMsaaAction,
-        "post_message" | "PostMessage" => ActionTransport::WindowsPostMessage,
-        "SendInput" => ActionTransport::WindowsSendInput,
-        "atspi" | "wayland_atspi" | "x11_atspi" => ActionTransport::LinuxAtSpiAction,
-        "pty" => ActionTransport::LinuxPty,
+fn transport_from_legacy(tool_name: &str, args: &Value, path: &str) -> Option<ActionTransport> {
+    use ActionTransport::*;
+    let foreground = args["delivery_mode"] == "foreground";
+    let desktop = args["scope"] == "desktop";
+    let global = native(MacosCgEventHid, WindowsSendInput, LinuxXTest);
+    let value = native(MacosAxValue, WindowsUiaValue, LinuxAtSpiValue);
+    let pointer = if foreground {
+        global
+    } else {
+        native(MacosCgEventPid, WindowsTargetedInjection, LinuxXTest)
+    };
+    Some(match path {
+        "ax" | "ax_fg" if matches!(tool_name, "type_text" | "set_value") => value,
+        "ax" | "ax_fg" => native(MacosAxAction, WindowsUiaInvoke, LinuxAtSpiAction),
+        "uia" if tool_name == "scroll" => WindowsUiaScroll,
+        "uia" => WindowsUiaInvoke,
+        "uia_expand_collapse" => WindowsUiaExpandCollapse,
+        "uia_selection" => WindowsUiaSelection,
+        "msaa" => WindowsMsaaAction,
+        "post_message" | "PostMessage" => WindowsPostMessage,
+        "SendInput" => WindowsSendInput,
+        "atspi" | "wayland_atspi" | "x11_atspi" => LinuxAtSpiAction,
+        "pty" => LinuxPty,
         // set_value's keyboard fallback on Linux: the field (or combo box)
         // is clicked open with the session's MPX pointer, or with XTest in
         // the foreground, and typed into or picked from.
-        "mpx_uinput" | "mpx_pointer" | "click_type_mpx" | "click_select_mpx" => {
-            ActionTransport::LinuxX11MpxUinput
-        }
-        "click_type_fg" | "click_select_fg" => ActionTransport::LinuxXTest,
-        "x11_xsendevent" => ActionTransport::LinuxXSendEvent,
+        "mpx_uinput" | "mpx_pointer" | "click_type_mpx" | "click_select_mpx" => LinuxX11MpxUinput,
+        "click_type_fg" | "click_select_fg" => LinuxXTest,
+        "x11_xsendevent" => LinuxXSendEvent,
         "x11_pixel" | "x11_pixel_fg" | "x11_xtest_fg" | "xtest" | "xtest_desktop"
-        | "xtest_core_grab" => ActionTransport::LinuxXTest,
-        "wayland_activate" | "wayland_focused" => ActionTransport::LinuxLibei,
-        "wayland_desktop" => ActionTransport::LinuxWaylandVirtualPointer,
-        "cua_compositor_inject" | "wayland_cua_compositor" => {
-            ActionTransport::LinuxCuaCompositorInject
-        }
-        "hid" | "cgevent_hid" | "cgevent_fg" => ActionTransport::MacosCgEventHid,
+        | "xtest_core_grab" => LinuxXTest,
+        "wayland_activate" | "wayland_focused" => LinuxLibei,
+        "wayland_desktop" => LinuxWaylandVirtualPointer,
+        "cua_compositor_inject" | "wayland_cua_compositor" => LinuxCuaCompositorInject,
+        "hid" | "cgevent_hid" | "cgevent_fg" => MacosCgEventHid,
         // A GTK 3 app held AppKit-active by the activation event, with the
         // click posted to its pid as NSEvent-built events.
-        "appkit_activated" => ActionTransport::MacosCgEventPid,
+        "appkit_activated" => MacosCgEventPid,
         // macOS Electron `drag` through Chromium trusted input in the app's
         // main process (CDP Input or sendInputEvent).
-        "trusted" => ActionTransport::BrowserCdpInputMouse,
-        "cgevent" => {
-            if args
-                .get("delivery_mode")
-                .and_then(serde_json::Value::as_str)
-                == Some("foreground")
-            {
-                ActionTransport::MacosCgEventHid
-            } else {
-                ActionTransport::MacosCgEventPid
-            }
-        }
-        "key_events" | "key_events_fg" => {
-            let foreground = path.ends_with("_fg")
-                || args
-                    .get("delivery_mode")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("foreground");
-            if cfg!(target_os = "macos") {
-                if foreground {
-                    ActionTransport::MacosCgEventHid
-                } else {
-                    ActionTransport::MacosCgEventPid
-                }
-            } else if cfg!(target_os = "windows") {
-                if foreground {
-                    ActionTransport::WindowsSendInput
-                } else {
-                    ActionTransport::WindowsPostMessage
-                }
-            } else {
-                if foreground {
-                    ActionTransport::LinuxXTest
-                } else {
-                    ActionTransport::LinuxXSendEvent
-                }
-            }
-        }
-        "pixel" => {
-            if cfg!(target_os = "macos") {
-                if args
-                    .get("delivery_mode")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("foreground")
-                {
-                    ActionTransport::MacosCgEventHid
-                } else {
-                    ActionTransport::MacosCgEventPid
-                }
-            } else if cfg!(target_os = "windows") {
-                if args
-                    .get("delivery_mode")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("foreground")
-                {
-                    ActionTransport::WindowsSendInput
-                } else {
-                    ActionTransport::WindowsTargetedInjection
-                }
-            } else {
-                ActionTransport::LinuxXTest
-            }
-        }
+        "trusted" => BrowserCdpInputMouse,
+        "cgevent" if foreground => MacosCgEventHid,
+        "cgevent" => MacosCgEventPid,
+        "key_events_fg" => global,
+        "key_events" if foreground => global,
+        "key_events" => native(MacosCgEventPid, WindowsPostMessage, LinuxXSendEvent),
+        "pixel" => pointer,
         // Only hover refusals reach here: an agent-cursor or window
         // move was aimed at the overlay.
-        "" if tool_name == "click"
-            && args["button"] == "none"
-            && args.get("scope").and_then(serde_json::Value::as_str) != Some("desktop") =>
-        {
-            ActionTransport::AgentCursorOverlay
-        }
-        "" if args.get("scope").and_then(serde_json::Value::as_str) == Some("desktop") => {
-            if cfg!(target_os = "macos") {
-                ActionTransport::MacosCgEventHid
-            } else if cfg!(target_os = "windows") {
-                ActionTransport::WindowsSendInput
-            } else {
-                ActionTransport::LinuxXTest
+        "" if tool_name == "click" && args["button"] == "none" && !desktop => AgentCursorOverlay,
+        "" if desktop => global,
+        "" => match tool_name {
+            "type_text" | "press_key" if cfg!(target_os = "windows") && foreground => {
+                WindowsSendInput
             }
-        }
-        "" if matches!(tool_name, "type_text" | "press_key") => {
-            if cfg!(target_os = "macos") {
-                ActionTransport::MacosCgEventPid
-            } else if cfg!(target_os = "windows") {
-                if args
-                    .get("delivery_mode")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("foreground")
-                {
-                    ActionTransport::WindowsSendInput
-                } else {
-                    ActionTransport::WindowsPostMessage
-                }
-            } else {
-                ActionTransport::LinuxXSendEvent
+            "type_text" | "press_key" => {
+                native(MacosCgEventPid, WindowsPostMessage, LinuxXSendEvent)
             }
-        }
-        "" if tool_name == "set_value" => {
-            if cfg!(target_os = "macos") {
-                ActionTransport::MacosAxValue
-            } else if cfg!(target_os = "windows") {
-                ActionTransport::WindowsUiaValue
-            } else {
-                ActionTransport::LinuxAtSpiValue
-            }
-        }
-        "" if matches!(
-            tool_name,
-            "click" | "scroll" | "drag" | "parallel_mouse_drag"
-        ) =>
-        {
-            if cfg!(target_os = "macos") {
-                if args
-                    .get("delivery_mode")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("foreground")
-                {
-                    ActionTransport::MacosCgEventHid
-                } else {
-                    ActionTransport::MacosCgEventPid
-                }
-            } else if cfg!(target_os = "windows") {
-                if args
-                    .get("delivery_mode")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("foreground")
-                {
-                    ActionTransport::WindowsSendInput
-                } else {
-                    ActionTransport::WindowsTargetedInjection
-                }
-            } else {
-                ActionTransport::LinuxXTest
-            }
-        }
+            "set_value" => value,
+            "click" | "scroll" | "drag" | "parallel_mouse_drag" => pointer,
+            _ => return None,
+        },
         _ => return None,
-    };
-    Some(transport)
+    })
 }
 
 fn actual_delivery_from_legacy(
-    args: &serde_json::Value,
-    structured: &serde_json::Value,
+    args: &Value,
+    structured: &Value,
     raw_path: Option<&str>,
     effect: ActionEffect,
 ) -> Option<ActualDelivery> {
     if effect == ActionEffect::Refused {
         return None;
     }
-    if args.get("scope").and_then(serde_json::Value::as_str) == Some("desktop") {
+    if args["scope"] == "desktop" {
         return Some(ActualDelivery::NotApplicable);
     }
-    if let Some(delivery) = structured_delivery_mode(args, structured) {
-        return Some(delivery);
-    }
-    match raw_path {
-        Some(path) if path.ends_with("_fg") => Some(ActualDelivery::Foreground),
-        Some("hid" | "cgevent_hid" | "SendInput" | "wayland_activate" | "wayland_focused") => {
-            Some(ActualDelivery::Foreground)
-        }
-        Some(_) => Some(ActualDelivery::Background),
-        None => Some(ActualDelivery::Unknown),
-    }
-}
-
-/// Successful legacy foreground branches either complete their activation and
-/// dispatch or return an error. The request therefore identifies the executed
-/// branch even when the old payload omitted a path or reused a background path
-/// label such as Windows `pixel`. Prefer an explicit producer-emitted mode when
-/// one exists.
-fn structured_delivery_mode(
-    args: &serde_json::Value,
-    structured: &serde_json::Value,
-) -> Option<ActualDelivery> {
-    let mode = structured
-        .get("delivery_mode")
-        .or_else(|| args.get("delivery_mode"))
-        .and_then(serde_json::Value::as_str);
-    match mode {
-        Some("foreground") => Some(ActualDelivery::Foreground),
-        Some("background") if structured.get("delivery_mode").is_some() => {
-            Some(ActualDelivery::Background)
-        }
-        // A requested background mode alone is not proof when the legacy
-        // producer returned no route. Keep it unknown until the path branch
-        // below establishes background delivery.
-        _ => None,
-    }
-}
-
-fn projected_evidence(evidence: &[ActionEvidence]) -> Option<Vec<ActionEvidenceProjection>> {
-    let evidence: Vec<_> = evidence
-        .iter()
-        .filter_map(|evidence| {
-            let kind = match evidence.kind {
-                EvidenceKind::AccessibilityReadback => ProjectedEvidenceKind::AccessibilityReadback,
-                EvidenceKind::BrowserReadback => ProjectedEvidenceKind::BrowserReadback,
-                EvidenceKind::ValueReadback => ProjectedEvidenceKind::ValueReadback,
-                EvidenceKind::WindowChange => ProjectedEvidenceKind::WindowChange,
-                EvidenceKind::NativeApiResult
-                | EvidenceKind::ScreenshotComparison
-                | EvidenceKind::EventReceipt
-                | EvidenceKind::OperatorObservation => return None,
-            };
-            Some(ActionEvidenceProjection {
-                kind,
-                detail: evidence.detail.clone(),
-            })
-        })
-        .collect();
-    (!evidence.is_empty()).then_some(evidence)
-}
-
-fn effect_name(effect: ActionEffect) -> &'static str {
-    match effect {
-        ActionEffect::Confirmed => "confirmed",
-        ActionEffect::Partial => "partial",
-        ActionEffect::Unverifiable => "unverifiable",
-        ActionEffect::SuspectedNoop => "suspected_noop",
-        ActionEffect::Refused => "refused",
-    }
-}
-
-fn route_name(route: ActionRoute) -> &'static str {
-    match route {
-        ActionRoute::Accessibility => "accessibility",
-        ActionRoute::SyntheticEvents => "synthetic_events",
-        ActionRoute::GlobalInput => "global_input",
-        ActionRoute::SystemApi => "system_api",
-        ActionRoute::TrustedInput => "trusted_input",
-    }
-}
-
-fn requested_delivery_name(delivery: RequestedDelivery) -> &'static str {
-    match delivery {
-        RequestedDelivery::Background => "background",
-        RequestedDelivery::Foreground => "foreground",
-        RequestedDelivery::NotApplicable => "not_applicable",
-    }
-}
-
-fn actual_delivery_name(delivery: ActualDelivery) -> &'static str {
-    match delivery {
-        ActualDelivery::Background => "background",
-        ActualDelivery::Foreground => "foreground",
-        ActualDelivery::NotApplicable => "not_applicable",
-        ActualDelivery::Unknown => "unknown",
-    }
-}
-
-fn evidence_kind_name(kind: EvidenceKind) -> &'static str {
-    match kind {
-        EvidenceKind::AccessibilityReadback => "accessibility_readback",
-        EvidenceKind::BrowserReadback => "browser_readback",
-        EvidenceKind::ValueReadback => "value_readback",
-        EvidenceKind::WindowChange => "window_change",
-        EvidenceKind::NativeApiResult => "native_api_result",
-        EvidenceKind::ScreenshotComparison => "screenshot_comparison",
-        EvidenceKind::EventReceipt => "event_receipt",
-        EvidenceKind::OperatorObservation => "operator_observation",
-    }
-}
-
-fn escalation_kind_name(kind: EscalationKind) -> &'static str {
-    match kind {
-        EscalationKind::ActivateTarget => "activate_target",
-        EscalationKind::RetryWithPixelTarget => "retry_with_pixel_target",
-        EscalationKind::RetryWithPageAction => "retry_with_page_action",
-        EscalationKind::RefreshPageState => "refresh_page_state",
-        EscalationKind::RequestPermission => "request_permission",
-        EscalationKind::ElevateAccess => "elevate_access",
-        EscalationKind::PrepareSession => "prepare_session",
-        EscalationKind::RetryWithForegroundDelivery => "retry_with_foreground_delivery",
-    }
-}
-
-fn transport_name(transport: ActionTransport) -> &'static str {
-    match transport {
-        ActionTransport::AgentCursorOverlay => "agent_cursor_overlay",
-        ActionTransport::MacosAxAction => "macos_ax_action",
-        ActionTransport::MacosAxValue => "macos_ax_value",
-        ActionTransport::MacosAxWindowFrame => "macos_ax_window_frame",
-        ActionTransport::MacosCgEventPid => "macos_cg_event_pid",
-        ActionTransport::MacosCgEventHid => "macos_cg_event_hid",
-        ActionTransport::MacosAppleEvent => "macos_apple_event",
-        ActionTransport::WindowsUiaInvoke => "windows_uia_invoke",
-        ActionTransport::WindowsUiaToggle => "windows_uia_toggle",
-        ActionTransport::WindowsUiaSelection => "windows_uia_selection",
-        ActionTransport::WindowsUiaExpandCollapse => "windows_uia_expand_collapse",
-        ActionTransport::WindowsUiaValue => "windows_uia_value",
-        ActionTransport::WindowsUiaRangeValue => "windows_uia_range_value",
-        ActionTransport::WindowsUiaScroll => "windows_uia_scroll",
-        ActionTransport::WindowsMsaaAction => "windows_msaa_action",
-        ActionTransport::WindowsPostMessage => "windows_post_message",
-        ActionTransport::WindowsTargetedInjection => "windows_targeted_injection",
-        ActionTransport::WindowsSendInput => "windows_send_input",
-        ActionTransport::WindowsSetCursorPos => "windows_set_cursor_pos",
-        ActionTransport::WindowsShellExecute => "windows_shell_execute",
-        ActionTransport::WindowsSetWindowPos => "windows_set_window_pos",
-        ActionTransport::LinuxAtSpiAction => "linux_at_spi_action",
-        ActionTransport::LinuxAtSpiValue => "linux_at_spi_value",
-        ActionTransport::LinuxPty => "linux_pty",
-        ActionTransport::LinuxXSendEvent => "linux_x_send_event",
-        ActionTransport::LinuxXTest => "linux_x_test",
-        ActionTransport::LinuxX11MpxUinput => "linux_x11_mpx_uinput",
-        ActionTransport::LinuxLibei => "linux_libei",
-        ActionTransport::LinuxWaylandVirtualPointer => "linux_wayland_virtual_pointer",
-        ActionTransport::LinuxCuaCompositorInject => "linux_cua_compositor_inject",
-        ActionTransport::LinuxHyprlandIsolatedInput => "linux_hyprland_isolated_input",
-        ActionTransport::LinuxHyprlandForegroundInput => "linux_hyprland_foreground_input",
-        ActionTransport::LinuxX11ConfigureWindow => "linux_x11_configure_window",
-        ActionTransport::BrowserCdpInputMouse => "browser_cdp_input_mouse",
-    }
+    // Successful legacy foreground branches either complete their activation
+    // and dispatch or return an error, so the request identifies the executed
+    // branch even when the payload omits a path or reuses a background label
+    // such as Windows `pixel`. A requested background mode proves nothing
+    // when the producer returned no route.
+    let produced = structured["delivery_mode"].as_str();
+    Some(
+        match (produced.or(args["delivery_mode"].as_str()), raw_path) {
+            (Some("foreground"), _) => ActualDelivery::Foreground,
+            (Some("background"), _) if produced.is_some() => ActualDelivery::Background,
+            (
+                _,
+                Some("hid" | "cgevent_hid" | "SendInput" | "wayland_activate" | "wayland_focused"),
+            ) => ActualDelivery::Foreground,
+            (_, Some(path)) if path.ends_with("_fg") => ActualDelivery::Foreground,
+            (_, Some(_)) => ActualDelivery::Background,
+            (_, None) => ActualDelivery::Unknown,
+        },
+    )
 }
 
 /// Builder that requires callers to state both effect and selected transport.
@@ -1085,27 +603,13 @@ impl ActionExecutionRecordBuilder {
     pub fn new(
         effect: ActionEffect,
         transport: ActionTransport,
-        requested_delivery: RequestedDelivery,
+        requested: RequestedDelivery,
     ) -> Self {
-        Self(ActionExecutionRecord::new(
-            effect,
-            transport,
-            requested_delivery,
-        ))
+        Self(ActionExecutionRecord::new(effect, transport, requested))
     }
 
     pub fn actual_delivery(mut self, delivery: ActualDelivery) -> Self {
         self.0.actual_delivery = Some(delivery);
-        self
-    }
-
-    pub fn attempt(mut self, attempt: ActionAttempt) -> Self {
-        self.0.attempts.push(attempt);
-        self
-    }
-
-    pub fn fallback(mut self, fallback: ActionFallback) -> Self {
-        self.0.fallbacks.push(fallback);
         self
     }
 
@@ -1124,14 +628,6 @@ impl ActionExecutionRecordBuilder {
         self
     }
 
-    pub fn refusal(mut self, code: impl Into<String>, hint: Option<String>) -> Self {
-        self.0.refusal = Some(ActionRefusal {
-            code: code.into(),
-            hint,
-        });
-        self
-    }
-
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.0.detail = Some(detail.into());
         self
@@ -1141,38 +637,6 @@ impl ActionExecutionRecordBuilder {
         self.0.validate()?;
         Ok(self.0)
     }
-}
-
-/// Projection deliberately excludes request target, coordinates, and scope.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ActionOutcomeProjection {
-    pub effect: ActionEffect,
-    pub route: ActionRoute,
-    pub delivery: Option<ActionDeliveryProjection>,
-    pub evidence: Option<Vec<ActionEvidenceProjection>>,
-    pub escalation: Option<ActionEscalation>,
-}
-
-/// Published delivery accounting; the original request is intentionally absent.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ActionDeliveryProjection {
-    pub actual: ActualDelivery,
-    pub delivered_count: Option<u32>,
-}
-
-/// Evidence families that may appear in the stable projection.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ActionEvidenceProjection {
-    pub kind: ProjectedEvidenceKind,
-    pub detail: String,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ProjectedEvidenceKind {
-    AccessibilityReadback,
-    BrowserReadback,
-    ValueReadback,
-    WindowChange,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1195,53 +659,6 @@ mod tests {
     }
 
     #[test]
-    fn value_readback_never_claims_unobserved_success() {
-        assert_eq!(
-            effect_from_value_readback(true, false, true),
-            ActionEffect::Confirmed
-        );
-        assert_eq!(
-            effect_from_value_readback(false, true, true),
-            ActionEffect::Unverifiable
-        );
-        assert_eq!(
-            effect_from_value_readback(false, false, false),
-            ActionEffect::Unverifiable
-        );
-        assert_eq!(
-            effect_from_value_readback(true, false, false),
-            ActionEffect::Unverifiable
-        );
-        assert_eq!(
-            effect_from_value_readback(false, false, true),
-            ActionEffect::SuspectedNoop
-        );
-    }
-
-    #[test]
-    fn every_transport_projects_to_its_stable_route() {
-        let mut routes = Vec::new();
-        for transport in ActionTransport::ALL {
-            let record = ActionExecutionRecord::builder(
-                ActionEffect::Unverifiable,
-                *transport,
-                RequestedDelivery::Foreground,
-            )
-            .actual_delivery(ActualDelivery::Unknown)
-            .build()
-            .unwrap();
-            let route = record.stable_projection().unwrap().route;
-            assert_eq!(route, transport.route());
-            routes.push(route);
-        }
-        assert!(routes.contains(&ActionRoute::Accessibility));
-        assert!(routes.contains(&ActionRoute::SyntheticEvents));
-        assert!(routes.contains(&ActionRoute::GlobalInput));
-        assert!(routes.contains(&ActionRoute::SystemApi));
-        assert!(routes.contains(&ActionRoute::TrustedInput));
-    }
-
-    #[test]
     fn hyprland_foreground_does_not_claim_isolated_background_delivery() {
         let record = ActionExecutionRecord::builder(
             ActionEffect::Unverifiable,
@@ -1252,7 +669,7 @@ mod tests {
         .build()
         .unwrap();
         assert_eq!(
-            record.stable_projection().unwrap().route,
+            record.public_result().unwrap().route,
             ActionRoute::GlobalInput
         );
         assert_eq!(
@@ -1348,15 +765,15 @@ mod tests {
         .detail("portal session accepted input")
         .build()
         .unwrap()
-        .stable_projection()
+        .public_result()
         .unwrap();
 
         assert_eq!(projection.effect, ActionEffect::Confirmed);
         assert_eq!(projection.route, ActionRoute::GlobalInput);
         assert_eq!(
             projection.delivery,
-            Some(ActionDeliveryProjection {
-                actual: ActualDelivery::Foreground,
+            Some(cua_driver_contract::ActionDelivery {
+                mode: ActualDelivery::Foreground,
                 delivered_count: Some(1),
             })
         );
@@ -1377,7 +794,7 @@ mod tests {
         .build()
         .unwrap();
 
-        assert_eq!(record.stable_projection().unwrap().evidence, None);
+        assert_eq!(record.public_result().unwrap().evidence, None);
     }
 
     #[test]
@@ -1396,19 +813,9 @@ mod tests {
                 ActionEscalationReason::EffectUnconfirmed,
             ),
             (
-                EscalationKind::RefreshPageState,
-                ActionEscalationTarget::Page,
-                ActionEscalationReason::RouteUnavailable,
-            ),
-            (
                 EscalationKind::RetryWithForegroundDelivery,
                 ActionEscalationTarget::Foreground,
                 ActionEscalationReason::DeliveryFailed,
-            ),
-            (
-                EscalationKind::RequestPermission,
-                ActionEscalationTarget::Session,
-                ActionEscalationReason::PermissionRequired,
             ),
             (
                 EscalationKind::PrepareSession,
@@ -1433,25 +840,6 @@ mod tests {
                 Some(cua_driver_contract::ActionEscalation { target, reason })
             );
         }
-
-        let permission = ActionExecutionRecord::builder(
-            ActionEffect::SuspectedNoop,
-            ActionTransport::MacosCgEventPid,
-            RequestedDelivery::Background,
-        )
-        .escalation(ActionEscalation {
-            kind: EscalationKind::RequestPermission,
-            detail: None,
-        })
-        .build()
-        .unwrap()
-        .public_result()
-        .unwrap();
-        assert_eq!(
-            permission.escalation.unwrap().reason,
-            ActionEscalationReason::PermissionRequired,
-            "suspected-noop classification must not hide a permission blocker"
-        );
     }
 
     #[test]

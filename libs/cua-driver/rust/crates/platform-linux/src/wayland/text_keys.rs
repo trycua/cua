@@ -399,161 +399,114 @@ pub(super) fn chord_keysym(key: &str) -> String {
     }
 }
 
+/// Named keys: the names callers use, the X keysym, and the evdev code
+/// (`linux/input-event-codes.h`).
+const NAMED_KEYS: [(&[&str], &str, u32); 14] = [
+    (&["enter", "return"], "Return", 28),
+    (&["tab"], "Tab", 15),
+    (&["esc", "escape"], "Escape", 1),
+    (&["space"], "space", 57),
+    (&["backspace"], "BackSpace", 14),
+    (&["delete", "del"], "Delete", 111),
+    (&["up"], "Up", 103),
+    (&["down"], "Down", 108),
+    (&["left"], "Left", 105),
+    (&["right"], "Right", 106),
+    (&["home"], "Home", 102),
+    (&["end"], "End", 107),
+    (&["pageup", "page_up"], "Prior", 104),
+    (&["pagedown", "page_down"], "Next", 109),
+];
+
+/// The symbol keys of a US keyboard by row: the evdev code of the row's first
+/// key, then what its consecutive keys type without and with Shift.
+const US_ROWS: [(u32, &str, &str); 4] = [
+    (2, "1234567890-=", "!@#$%^&*()_+"),
+    (16, "qwertyuiop[]", "QWERTYUIOP{}"),
+    (30, "asdfghjkl;'`", "ASDFGHJKL:\"~"),
+    (43, "\\zxcvbnm,./", "|ZXCVBNM<>?"),
+];
+
+/// Names of unshifted US punctuation. Raw evdev shortcuts need physical
+/// punctuation keys too (e.g. Ctrl+,).
+const PUNCTUATION: [(&[&str], char); 11] = [
+    (&["minus", "dash"], '-'),
+    (&["equal", "equals"], '='),
+    (&["bracketleft"], '['),
+    (&["bracketright"], ']'),
+    (&["semicolon"], ';'),
+    (&["apostrophe", "quoteright"], '\''),
+    (&["grave", "quoteleft"], '`'),
+    (&["backslash"], '\\'),
+    (&["comma"], ','),
+    (&["period", "dot"], '.'),
+    (&["slash"], '/'),
+];
+
+/// `KEY_F1` to `KEY_F12`, whose codes are not consecutive.
+const FUNCTION_KEYS: [u32; 12] = [59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88];
+
+fn named_key(key: &str) -> Option<(&'static str, u32)> {
+    let key = key.to_lowercase();
+    NAMED_KEYS
+        .iter()
+        .find(|(names, ..)| names.contains(&key.as_str()))
+        .map(|&(_, keysym, code)| (keysym, code))
+}
+
 /// Map cua key names to X keysym names that `wtype -k` understands. Unknown
 /// values pass through (single characters and valid keysym names work as-is).
 pub(super) fn key_to_keysym(key: &str) -> String {
-    if let Some(modifier) = Modifier::named(key) {
-        return modifier.keysym().to_owned();
-    }
-    match key.to_lowercase().as_str() {
-        "enter" | "return" => "Return",
-        "tab" => "Tab",
-        "esc" | "escape" => "Escape",
-        "space" => "space",
-        "backspace" => "BackSpace",
-        "delete" | "del" => "Delete",
-        "up" => "Up",
-        "down" => "Down",
-        "left" => "Left",
-        "right" => "Right",
-        "home" => "Home",
-        "end" => "End",
-        "pageup" | "page_up" => "Prior",
-        "pagedown" | "page_down" => "Next",
-        _ => return key.to_string(),
-    }
-    .to_string()
+    let named = Modifier::named(key).map(Modifier::keysym);
+    let named = named.or_else(|| Some(named_key(key)?.0));
+    named.unwrap_or(key).to_owned()
 }
 
 /// Map cua key names to Linux evdev keycodes for the libei `press_key` path
-/// (libei emulates raw evdev, not X keysyms). Mirrors [`key_to_keysym`] but
-/// emits `linux/input-event-codes.h` values. Returns `None` for keys with no
-/// known mapping so the caller can fail loudly.
+/// (libei emulates raw evdev, not X keysyms), as [`key_to_keysym`] maps them to
+/// keysyms. Returns `None` for keys with no known mapping so the caller can
+/// fail loudly. Shifted symbols require an explicit Shift modifier; mapping
+/// them to an unshifted key here would silently emit a different shortcut.
 pub(super) fn key_to_evdev(key: &str) -> Option<u32> {
-    if let Some(modifier) = Modifier::named(key) {
-        return Some(modifier.key());
+    let modifier = Modifier::named(key).map(Modifier::key);
+    if let Some(code) = modifier.or_else(|| Some(named_key(key)?.1)) {
+        return Some(code);
     }
-    let code = match key.to_lowercase().as_str() {
-        "enter" | "return" => 28,        // KEY_ENTER
-        "tab" => 15,                     // KEY_TAB
-        "esc" | "escape" => 1,           // KEY_ESC
-        "space" => 57,                   // KEY_SPACE
-        "backspace" => 14,               // KEY_BACKSPACE
-        "delete" | "del" => 111,         // KEY_DELETE
-        "up" => 103,                     // KEY_UP
-        "down" => 108,                   // KEY_DOWN
-        "left" => 105,                   // KEY_LEFT
-        "right" => 106,                  // KEY_RIGHT
-        "home" => 102,                   // KEY_HOME
-        "end" => 107,                    // KEY_END
-        "pageup" | "page_up" => 104,     // KEY_PAGEUP
-        "pagedown" | "page_down" => 109, // KEY_PAGEDOWN
-        // Raw evdev shortcuts need physical punctuation keys too (e.g. Ctrl+,).
-        // Shifted symbols require an explicit Shift modifier; mapping them to
-        // an unshifted key here would silently emit a different shortcut.
-        "-" | "minus" | "dash" => 12,            // KEY_MINUS
-        "=" | "equal" | "equals" => 13,          // KEY_EQUAL
-        "[" | "bracketleft" => 26,               // KEY_LEFTBRACE
-        "]" | "bracketright" => 27,              // KEY_RIGHTBRACE
-        ";" | "semicolon" => 39,                 // KEY_SEMICOLON
-        "'" | "apostrophe" | "quoteright" => 40, // KEY_APOSTROPHE
-        "`" | "grave" | "quoteleft" => 41,       // KEY_GRAVE
-        "\\" | "backslash" => 43,                // KEY_BACKSLASH
-        "," | "comma" => 51,                     // KEY_COMMA
-        "." | "period" | "dot" => 52,            // KEY_DOT
-        "/" | "slash" => 53,                     // KEY_SLASH
-        // Letters a-z. evdev codes follow the QWERTY scancode layout, not the
-        // alphabet, so each is listed explicitly (linux/input-event-codes.h).
-        "a" => 30, // KEY_A
-        "b" => 48, // KEY_B
-        "c" => 46, // KEY_C
-        "d" => 32, // KEY_D
-        "e" => 18, // KEY_E
-        "f" => 33, // KEY_F
-        "g" => 34, // KEY_G
-        "h" => 35, // KEY_H
-        "i" => 23, // KEY_I
-        "j" => 36, // KEY_J
-        "k" => 37, // KEY_K
-        "l" => 38, // KEY_L
-        "m" => 50, // KEY_M
-        "n" => 49, // KEY_N
-        "o" => 24, // KEY_O
-        "p" => 25, // KEY_P
-        "q" => 16, // KEY_Q
-        "r" => 19, // KEY_R
-        "s" => 31, // KEY_S
-        "t" => 20, // KEY_T
-        "u" => 22, // KEY_U
-        "v" => 47, // KEY_V
-        "w" => 17, // KEY_W
-        "x" => 45, // KEY_X
-        "y" => 21, // KEY_Y
-        "z" => 44, // KEY_Z
-        // Digits. KEY_1=2 .. KEY_9=10, KEY_0=11 (input-event-codes.h).
-        "1" => 2,  // KEY_1
-        "2" => 3,  // KEY_2
-        "3" => 4,  // KEY_3
-        "4" => 5,  // KEY_4
-        "5" => 6,  // KEY_5
-        "6" => 7,  // KEY_6
-        "7" => 8,  // KEY_7
-        "8" => 9,  // KEY_8
-        "9" => 10, // KEY_9
-        "0" => 11, // KEY_0
-        // Function keys. KEY_F1=59 .. KEY_F10=68, then KEY_F11=87, KEY_F12=88.
-        "f1" => 59,
-        "f2" => 60,
-        "f3" => 61,
-        "f4" => 62,
-        "f5" => 63,
-        "f6" => 64,
-        "f7" => 65,
-        "f8" => 66,
-        "f9" => 67,
-        "f10" => 68,
-        "f11" => 87,
-        "f12" => 88,
+    let key = key.to_lowercase();
+    if let Some(at) = (1..=FUNCTION_KEYS.len()).find(|at| key == format!("f{at}")) {
+        return Some(FUNCTION_KEYS[at - 1]);
+    }
+    let punctuation = PUNCTUATION
+        .iter()
+        .find(|(names, _)| names.contains(&key.as_str()));
+    let mut symbols = key.chars();
+    let symbol = match (punctuation, symbols.next(), symbols.next()) {
+        (Some(&(_, symbol)), ..) | (None, Some(symbol), None) => symbol,
         _ => return None,
     };
-    Some(code)
+    us_symbol(symbol)
+        .filter(|(_, shift)| !shift)
+        .map(|(code, _)| code)
+}
+
+/// The US-layout key that types `symbol`, and whether Shift is held.
+fn us_symbol(symbol: char) -> Option<(u32, bool)> {
+    US_ROWS.iter().find_map(|&(first, plain, shifted)| {
+        let at = |row: &str| row.find(symbol).map(|at| first + at as u32);
+        let shifted = || at(shifted).map(|code| (code, true));
+        at(plain).map(|code| (code, false)).or_else(shifted)
+    })
 }
 
 /// The evdev code of the US-layout key that types ASCII `byte`, and whether
 /// Shift is held. `None` for a character no US key types.
 pub(super) fn us_key(byte: u8) -> Option<(u32, bool)> {
-    let unshifted = match byte {
-        b'\n' => "enter",
-        b'\t' => "tab",
-        b' ' => "space",
-        b'_' => "-",
-        b'+' => "=",
-        b'{' => "[",
-        b'}' => "]",
-        b':' => ";",
-        b'"' => "'",
-        b'~' => "`",
-        b'|' => "\\",
-        b'<' => ",",
-        b'>' => ".",
-        b'?' => "/",
-        b'!' => "1",
-        b'@' => "2",
-        b'#' => "3",
-        b'$' => "4",
-        b'%' => "5",
-        b'^' => "6",
-        b'&' => "7",
-        b'*' => "8",
-        b'(' => "9",
-        b')' => "0",
-        _ => {
-            let code = key_to_evdev(char::from(byte).encode_utf8(&mut [0; 4]))?;
-            return Some((code, byte.is_ascii_uppercase()));
-        }
-    };
-    let shift = !matches!(byte, b'\n' | b'\t' | b' ');
-    Some((key_to_evdev(unshifted)?, shift))
+    match byte {
+        b'\n' => key_to_evdev("enter").map(|code| (code, false)),
+        b'\t' => key_to_evdev("tab").map(|code| (code, false)),
+        b' ' => key_to_evdev("space").map(|code| (code, false)),
+        _ => us_symbol(char::from(byte)),
+    }
 }
 
 #[cfg(test)]

@@ -680,59 +680,40 @@ fn parse_windows(raw: &str, filter_pid: Option<u32>) -> Option<Vec<WindowInfo>> 
 
 fn parse_shell_windows(raw: &str, filter_pid: Option<u32>) -> Option<Vec<ShellWindow>> {
     let windows: Vec<serde_json::Value> = serde_json::from_str(raw).ok()?;
+    let window = |window| shell_window(&window, filter_pid);
+    Some(windows.into_iter().filter_map(window).collect())
+}
 
-    Some(
-        windows
-            .into_iter()
-            .filter_map(|window| {
-                let pid = u32::try_from(window.get("pid")?.as_u64()?).ok()?;
-                if filter_pid.is_some_and(|wanted| wanted != pid) {
-                    return None;
-                }
-                let id = window.get("id")?.as_u64()?.max(1);
-                let x = i32::try_from(window.get("x")?.as_i64()?).ok()?;
-                let y = i32::try_from(window.get("y")?.as_i64()?).ok()?;
-                let width = u32::try_from(window.get("w")?.as_u64()?).ok()?;
-                let height = u32::try_from(window.get("h")?.as_u64()?).ok()?;
-                let visible = window
-                    .get("visible")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(width > 0 && height > 0);
-                let minimized = window
-                    .get("minimized")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let title = window
-                    .get("title")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let z_index = window
-                    .get("stacking")
-                    .and_then(serde_json::Value::as_u64)
-                    .and_then(|value| usize::try_from(value).ok());
+/// One window of a `GetRects` reply. `None` for a window of another process
+/// than `filter_pid`, or one without a usable identity and frame.
+fn shell_window(window: &serde_json::Value, filter_pid: Option<u32>) -> Option<ShellWindow> {
+    let unsigned = |field: &str| window.get(field)?.as_u64();
+    let size = |field: &str| u32::try_from(unsigned(field)?).ok();
+    let position = |field: &str| i32::try_from(window.get(field)?.as_i64()?).ok();
+    let flag = |field: &str| window.get(field)?.as_bool();
 
-                Some(ShellWindow {
-                    info: WindowInfo {
-                        xid: id,
-                        pid: Some(pid),
-                        app_name: title.clone(),
-                        title,
-                        is_on_screen: visible && !minimized && width > 0 && height > 0,
-                        z_index,
-                        x,
-                        y,
-                        width,
-                        height,
-                    },
-                    focused: window
-                        .get("focused")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false),
-                })
-            })
-            .collect(),
-    )
+    let pid = size("pid").filter(|&pid| filter_pid.is_none_or(|wanted| wanted == pid))?;
+    let (width, height) = (size("w")?, size("h")?);
+    let sized = width > 0 && height > 0;
+    let title = window.get("title").and_then(serde_json::Value::as_str);
+    let title = title.unwrap_or_default().to_owned();
+    Some(ShellWindow {
+        info: WindowInfo {
+            xid: unsigned("id")?.max(1),
+            pid: Some(pid),
+            app_name: title.clone(),
+            title,
+            is_on_screen: sized
+                && flag("visible").unwrap_or(true)
+                && !flag("minimized").unwrap_or(false),
+            z_index: unsigned("stacking").and_then(|value| usize::try_from(value).ok()),
+            x: position("x")?,
+            y: position("y")?,
+            width,
+            height,
+        },
+        focused: flag("focused").unwrap_or(false),
+    })
 }
 
 /// Send one cursor command. Best effort: a helper that is gone or refuses

@@ -160,7 +160,9 @@ fn sq(s: &str) -> String {
 /// (the exec's parent first).
 const FIND_DAEMON: &str = r#"cua_exe() {
   e=$(readlink "/proc/$1/exe" 2>/dev/null) || e=""
-  [ -n "$e" ] || e=$(tr '\0' '\n' <"/proc/$1/cmdline" 2>/dev/null | head -n1) || true
+  # A failed `<` is reported before the `2>/dev/null` beside it applies, so
+  # bind stderr first: a pid with no /proc entry must stay quiet.
+  [ -n "$e" ] || e=$( (exec 2>/dev/null; tr '\0' '\n' <"/proc/$1/cmdline") | head -n1 ) || true
   [ -n "$e" ] || return 1
   echo "${e% (deleted)}"
 }
@@ -193,7 +195,12 @@ cua_server_exe() {
   exe=$(cua_exe "$1") || return 1
   case "${exe##*/}" in cua-spacesd|cua-guestd|cua-env-driver) ;; *) return 1;; esac
   args=$(cat "/proc/$1/cmdline" 2>/dev/null | tr '\0' '\n')
-  [ -n "$args" ] || { echo "cannot identify cua-spacesd role for pid $1" >&2; return 2; }
+  if [ -z "$args" ]; then
+    # An exe link that resolved, then no argv: the process exited during the
+    # scan (a restart, most often). Skip it; a live one refuses below.
+    test -d "/proc/$1" || return 1
+    echo "cannot identify cua-spacesd role for pid $1" >&2; return 2
+  fi
   arg=$(printf '%s\n' "$args" | sed -n '2p')
   case "$arg" in
     --help|-h|--version|-V) return 1;;
@@ -295,8 +302,10 @@ echo "pid=$pid"
 echo "how=$how"
 "#;
 
-/// Prints `<pid> <sha256>` of the running cua-spacesd.
-const DAEMON_IDENTITY: &str = r#"d=$(cua_daemon) || exit 1
+/// Prints `<pid> <sha256>` of the running cua-spacesd, or `none` when no
+/// serving daemon runs (the process exited, or has not started): the restart
+/// wait has to tell that apart from a daemon that runs another build.
+const DAEMON_IDENTITY: &str = r#"d=$(cua_daemon) || { rc=$?; case "$rc" in 1) echo none; exit 0;; *) exit "$rc";; esac; }
 pid=${d%% *}
 echo "$pid $(cua_exe_sha "$pid")"
 "#;
@@ -577,17 +586,19 @@ async fn apply_one(
 }
 
 /// Restarts the guest's cua-spacesd and waits (bounded by `deadline`)
-/// until a new process runs `sha256`.
+/// until a new process runs the injected build. Times out with an observation
+/// that says whether the daemon exited, kept another build, or refused to be
+/// read.
 async fn restart_daemon(
     sandbox: &Sandbox,
     guest: &Guest,
-    sha256: &str,
+    injected: &str,
     deadline: Instant,
 ) -> Result<String> {
     let identity = format!("{FIND_DAEMON}{DAEMON_IDENTITY}");
     // Already running this build (the same overlay applied twice): no restart.
     if let Ok(out) = guest.sh(identity.clone(), "identity").await
-        && out.split_whitespace().nth(1) == Some(sha256)
+        && out.split_whitespace().nth(1) == Some(injected)
     {
         return Ok(String::new());
     }
@@ -604,7 +615,7 @@ async fn restart_daemon(
         ));
     }
     let old_pid = field(&stdout, "pid").unwrap_or_default().to_string();
-    let mut last = String::from("no answer");
+    let mut last = None;
     // Bounded: one probe per second until the deadline.
     for _ in 0..600 {
         if Instant::now() >= deadline {
@@ -620,25 +631,70 @@ async fn restart_daemon(
                 Err(e) => Err(e),
             },
         };
-        match probe {
-            Ok(out) => {
-                let mut parts = out.split_whitespace();
-                let (pid, sha) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-                if pid != old_pid && sha == sha256 {
-                    return Ok(how);
-                }
-                last = if sha.is_empty() {
-                    format!("pid {pid}: its executable's sha256 could not be read")
-                } else {
-                    format!("pid {pid} runs sha256 {}", &sha[..sha.len().min(12)])
-                };
-            }
-            Err(e) => last = e.to_string(),
+        let observed = Identity::of(probe);
+        if let Identity::Daemon { pid, sha256 } = &observed
+            && pid != &old_pid
+            && sha256 == injected
+        {
+            return Ok(how);
         }
+        last = Some(observed);
     }
     Err(CuaError::Timeout(format!(
-        "overlay cua-spacesd: the restarted daemon does not run the injected build ({last})"
+        "overlay cua-spacesd: {}",
+        restart_timeout_message(last.as_ref())
     )))
+}
+
+/// What one identity probe observed of the guest's cua-spacesd.
+#[derive(Debug, PartialEq, Eq)]
+enum Identity {
+    /// A serving daemon; `sha256` is empty when its executable cannot be read.
+    Daemon { pid: String, sha256: String },
+    /// No serving cua-spacesd process: it exited, or has not started.
+    Gone,
+    /// The probe itself failed (an ambiguous guest, or a refused exec).
+    Failed(String),
+}
+
+impl Identity {
+    /// Classifies one probe. [`DAEMON_IDENTITY`] prints `none` or
+    /// `<pid> <sha256>`; anything else is a probe that answered nothing
+    /// usable.
+    fn of(probe: Result<String>) -> Identity {
+        let out = match probe {
+            Ok(out) => out,
+            Err(e) => return Identity::Failed(e.to_string()),
+        };
+        let mut parts = out.split_whitespace();
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some("none"), None, None) => Identity::Gone,
+            (Some(pid), sha256, None) if pid.bytes().all(|b| b.is_ascii_digit()) => {
+                Identity::Daemon {
+                    pid: pid.to_string(),
+                    sha256: sha256.unwrap_or_default().to_string(),
+                }
+            }
+            _ => Identity::Failed(format!("the identity probe answered {out:?}")),
+        }
+    }
+}
+
+/// The timeout diagnostic for the last observation. A wait that ended with no
+/// daemon must not read like a daemon running another build.
+fn restart_timeout_message(observed: Option<&Identity>) -> String {
+    match observed {
+        None => "no identity probe ran before the deadline".into(),
+        Some(Identity::Gone) => "the daemon exited and no cua-spacesd process ran again".into(),
+        Some(Identity::Daemon { pid, sha256 }) if sha256.is_empty() => {
+            format!("pid {pid}: its executable's sha256 could not be read")
+        }
+        Some(Identity::Daemon { pid, sha256 }) => format!(
+            "the restarted daemon does not run the injected build (pid {pid} runs sha256 {})",
+            sha256.chars().take(12).collect::<String>()
+        ),
+        Some(Identity::Failed(e)) => format!("the restart verification failed: {e}"),
+    }
 }
 
 #[uniffi::export]
@@ -690,9 +746,16 @@ impl Sandbox {
 mod tests {
     use super::*;
 
+    /// A fake /proc for `script`: `ls` lists `processes`, and each answers
+    /// `readlink /proc/PID/exe`, `cat /proc/PID/cmdline` and
+    /// `sha256sum /proc/PID/exe`. Pids in `exiting` answer their exe link but
+    /// no cmdline: the process was there when the scan started and exited
+    /// before its argv was read. `test -d /proc/PID` answers the same way, so
+    /// no test depends on what the host's /proc happens to hold.
     #[cfg(unix)]
-    fn daemon_shell(
+    fn daemon_shell_exiting(
         processes: &[(&str, &str, &str, &str)],
+        exiting: &[&str],
         setup: &str,
         script: &str,
     ) -> std::process::Output {
@@ -706,6 +769,7 @@ mod tests {
             for &(pid, exe, args, hash) in processes {
                 let output = match column {
                     1 => format!("printf '%s\\n' {}", sq(exe)),
+                    2 if exiting.contains(&pid) => "return 1".to_string(),
                     2 => format!(
                         "printf '%s\\0' {}",
                         std::iter::once(exe)
@@ -732,11 +796,27 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(" ")
         ));
+        let gone = exiting
+            .iter()
+            .map(|pid| format!("\"-d /proc/{pid}\") return 1;;"))
+            .collect::<String>();
+        fixture.push_str(&format!(
+            "test() {{ case \"$*\" in {gone}\"-d /proc/\"*) return 0;; *) command test \"$@\";; esac; }}\n"
+        ));
         std::process::Command::new("/bin/sh")
             .arg("-c")
             .arg(format!("{FIND_DAEMON}\n{fixture}\n{setup}\n{script}"))
             .output()
             .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn daemon_shell(
+        processes: &[(&str, &str, &str, &str)],
+        setup: &str,
+        script: &str,
+    ) -> std::process::Output {
+        daemon_shell_exiting(processes, &[], setup, script)
     }
 
     #[cfg(unix)]
@@ -814,6 +894,136 @@ setpriv() {
         let out = daemon_shell(&process, &user, DAEMON_IDENTITY);
         assert!(out.status.success(), "{out:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "30");
+    }
+
+    /// A pid no process can have: above the kernel's `PID_MAX_LIMIT`
+    /// (4194304). `daemon_shell`'s fake /proc does not answer for it, so the
+    /// script reads the real `/proc` entry, exactly as it does for the parent
+    /// `docker exec` gives the probe (a host-namespace pid that has no
+    /// `/proc` entry inside the container).
+    #[cfg(unix)]
+    fn absent_pid() -> &'static str {
+        "4194305"
+    }
+
+    /// The issue's `overlay identity: /bin/sh: 3: cannot open
+    /// /proc/<pid>/cmdline: No such file` came from the exe fallback: the
+    /// `2>/dev/null` behind a failed `<` redirect cannot suppress the shell's
+    /// own message, and the restart report is built from the probe's last
+    /// stderr line. Reading an absent pid must stay quiet.
+    #[cfg(unix)]
+    #[test]
+    fn daemon_identity_does_not_report_an_absent_pids_exe_read() {
+        let out = daemon_shell(
+            &[("30", "/usr/local/bin/cua-spacesd", "serve", "new")],
+            "readlink() { return 1; }",
+            &format!("cua_exe {}; echo rc=$?", absent_pid()),
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "rc=1");
+        assert!(
+            out.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// The restart wait has to tell "the daemon exited" from "it runs another
+    /// build". A probe that sees no serving daemon says `none`, so the caller
+    /// classifies the observation instead of reading a `/proc` message.
+    #[cfg(unix)]
+    #[test]
+    fn daemon_identity_reports_no_serving_daemon_as_none() {
+        let out = daemon_shell(
+            &[("1", "/usr/sbin/init", "init", "aaa")],
+            "",
+            DAEMON_IDENTITY,
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "none");
+        assert!(
+            out.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A cua-spacesd that exits between its exe read and its argv read is the
+    /// reported race, not a failed identity check. The scan skips it and
+    /// still answers with the daemon that is there.
+    #[cfg(unix)]
+    #[test]
+    fn daemon_identity_skips_a_process_that_exits_during_the_scan() {
+        let out = daemon_shell_exiting(
+            &[
+                ("25", "/usr/local/bin/cua-spacesd", "serve", "old"),
+                ("30", "/usr/local/bin/cua-spacesd", "serve", "new"),
+            ],
+            &["25"],
+            "",
+            DAEMON_IDENTITY,
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "30 new");
+    }
+
+    #[test]
+    fn identity_probes_classify_each_answer() {
+        let ok = |s: &str| Identity::of(Ok(s.to_string()));
+        assert_eq!(ok("none\n"), Identity::Gone);
+        assert_eq!(
+            ok("30 "),
+            Identity::Daemon {
+                pid: "30".into(),
+                sha256: String::new(),
+            }
+        );
+        assert_eq!(
+            ok("30 new\n\n"),
+            Identity::Daemon {
+                pid: "30".into(),
+                sha256: "new".into(),
+            }
+        );
+        for answer in ["", "garbage", "none 30", "30 new extra"] {
+            assert!(matches!(ok(answer), Identity::Failed(_)), "{answer:?}");
+        }
+        assert!(matches!(
+            Identity::of(Err(CuaError::Runtime("no answer".into()))),
+            Identity::Failed(e) if e.contains("no answer")
+        ));
+    }
+
+    /// The reported confusion was one message covering both a daemon that had
+    /// exited and a daemon running another build. Each observation names
+    /// itself now.
+    #[test]
+    fn restart_timeouts_name_what_was_observed() {
+        let gone = restart_timeout_message(Some(&Identity::Gone));
+        assert!(gone.contains("exited"), "{gone}");
+        assert!(!gone.contains("injected build"), "{gone}");
+
+        let other = restart_timeout_message(Some(&Identity::Daemon {
+            pid: "30".into(),
+            sha256: "0123456789abcdef".into(),
+        }));
+        assert!(other.contains("does not run the injected build"), "{other}");
+        assert!(other.contains("pid 30 runs sha256 0123456789ab"), "{other}");
+
+        let unreadable = restart_timeout_message(Some(&Identity::Daemon {
+            pid: "30".into(),
+            sha256: String::new(),
+        }));
+        assert!(
+            unreadable.contains("pid 30: its executable's sha256 could not be read"),
+            "{unreadable}"
+        );
+
+        let failed =
+            restart_timeout_message(Some(&Identity::Failed("overlay identity: boom".into())));
+        assert!(failed.contains("overlay identity: boom"), "{failed}");
+
+        let none = restart_timeout_message(None);
+        assert!(none.contains("no identity probe"), "{none}");
     }
 
     #[cfg(unix)]

@@ -218,6 +218,12 @@ pub(crate) enum WebContentWaitBudget {
     /// caller's deadline. A wait cut short this way is `Wait::Interrupted`,
     /// so the next tree read waits again.
     CallerDeadline,
+    /// A snapshot under a hard deadline, such as the application state a
+    /// trajectory recorder captures around each turn: the opt-in is sent and
+    /// the page tree is probed once, but nothing blocks for it. A tree that
+    /// is not there yet is `Wait::Interrupted`, so the next blocking read
+    /// still gets its full [`WEB_CONTENT_WAIT`].
+    Snapshot,
 }
 
 /// The deadline for the blocking page-tree wait: the caller's `deadline`, but
@@ -608,6 +614,14 @@ fn run_chromium_enablement(
         let wait_deadline = match budget {
             WebContentWaitBudget::FullWindow => web_content_wait_deadline(deadline, wait_started),
             WebContentWaitBudget::CallerDeadline => deadline,
+            WebContentWaitBudget::Snapshot => {
+                let (content, stop) = probe(deadline);
+                ipc_stop.set(stop);
+                return match content {
+                    WebContent::Present { .. } if stop.is_none() => TreeWait::Materialized,
+                    _ => TreeWait::CutShort,
+                };
+            }
         };
         let materialized = std::cell::Cell::new(false);
         let _ = await_web_content_until(
@@ -1730,6 +1744,116 @@ mod tests {
         );
         assert_eq!(next_wait, Some(Wait::Complete));
         assert_eq!(outcome, ChromiumEnablement::Waited);
+    }
+
+    #[test]
+    fn a_snapshot_of_a_cold_browser_never_blocks_and_leaves_the_full_wait_to_the_next_read() {
+        // The trajectory recorder walks a freshly launched Edge window before
+        // the agent has read it (release gate, standalone browser with remote
+        // debugging off). Its state capture gives up after timeout_ms plus a
+        // 1 s grace, so a 4 s page-tree wait here left the walk running past
+        // that backstop and the next capture of the same app found it busy.
+        let stamp = (100, 10);
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let enables = Cell::new(0u32);
+        let probes = Cell::new(0u32);
+        let (next_wait, outcome) = run_chromium_enablement(
+            None,
+            Some(stamp),
+            Some(t0 + Duration::from_millis(1_000)),
+            WebContentWaitBudget::Snapshot,
+            || clock.get(),
+            || true,
+            |_| {
+                enables.set(enables.get() + 1);
+                (AccessibilityOptIn::ManualAccessibility, None)
+            },
+            |_| {
+                probes.set(probes.get() + 1);
+                (WebContent::Absent, None)
+            },
+            |_| panic!("a snapshot must not sleep for the page tree"),
+        );
+        assert_eq!(clock.get(), t0, "a snapshot spends no time waiting");
+        assert_eq!(enables.get(), 1, "the opt-in is still sent");
+        assert_eq!(probes.get(), 1, "the page tree is probed once");
+        let interrupted = Wait::Interrupted { prior_timeouts: 0 };
+        assert_eq!(next_wait, Some(interrupted));
+        assert_eq!(outcome, ChromiumEnablement::WebContentTimedOut);
+        let cached = ProcessEnablement {
+            stamp,
+            wait: interrupted,
+        };
+        assert_eq!(
+            next_attempt(Some(&cached), Some(stamp), clock.get()),
+            Attempt::Run { prior_timeouts: 0 },
+            "a snapshot must not use up the next read's wait"
+        );
+
+        // The agent's own read still gets the whole WEB_CONTENT_WAIT under its
+        // 1 s budget, and finds the long editor the page builds after 2 s.
+        let appears_at = t0 + Duration::from_secs(2);
+        let (next_wait, outcome) = run_chromium_enablement(
+            Some(cached),
+            Some(stamp),
+            Some(t0 + Duration::from_secs(1)),
+            WebContentWaitBudget::FullWindow,
+            || clock.get(),
+            || true,
+            |_| (AccessibilityOptIn::ManualAccessibility, None),
+            |_| {
+                if clock.get() >= appears_at {
+                    (WebContent::Present { nodes: 40 }, None)
+                } else {
+                    (WebContent::Absent, None)
+                }
+            },
+            |secs| clock.set(clock.get() + Duration::from_secs_f64(secs)),
+        );
+        assert_eq!(next_wait, Some(Wait::Complete));
+        assert_eq!(outcome, ChromiumEnablement::Waited);
+        assert!(clock.get() >= appears_at);
+    }
+
+    #[test]
+    fn a_snapshot_that_finds_the_page_tree_records_it_complete_without_settling() {
+        let stamp = (100, 10);
+        let t0 = Instant::now();
+        let (next_wait, outcome) = run_chromium_enablement(
+            None,
+            Some(stamp),
+            Some(t0 + Duration::from_millis(1_000)),
+            WebContentWaitBudget::Snapshot,
+            || t0,
+            || true,
+            |_| (AccessibilityOptIn::ManualAccessibility, None),
+            |_| (WebContent::Present { nodes: 40 }, None),
+            |_| panic!("a snapshot must not sleep for the page tree"),
+        );
+        assert_eq!(next_wait, Some(Wait::Complete));
+        assert_eq!(outcome, ChromiumEnablement::Waited);
+    }
+
+    #[test]
+    fn a_snapshot_stops_fail_closed_on_an_unresponsive_app() {
+        let t0 = Instant::now();
+        let (next_wait, outcome) = run_chromium_enablement(
+            None,
+            Some((100, 10)),
+            Some(t0 + Duration::from_millis(1_000)),
+            WebContentWaitBudget::Snapshot,
+            || t0,
+            || true,
+            |_| (AccessibilityOptIn::ManualAccessibility, None),
+            |_| (WebContent::Absent, Some(AxIpcStop::AppUnresponsive)),
+            |_| panic!("a snapshot must not sleep for the page tree"),
+        );
+        assert_eq!(next_wait, None);
+        assert_eq!(
+            outcome,
+            ChromiumEnablement::Stopped(AxIpcStop::AppUnresponsive)
+        );
     }
 
     #[test]

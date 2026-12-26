@@ -349,79 +349,59 @@ impl Client {
         self.receive(deadline)
     }
 
+    /// Run `transfer` on the socket once it is ready for `events`, again
+    /// whenever it was not ready after all. Returns the bytes transferred.
+    fn when_ready(
+        &self,
+        events: i16,
+        deadline: Instant,
+        mut transfer: impl FnMut(libc::c_int) -> isize,
+    ) -> Result<usize> {
+        loop {
+            wait(
+                &self.socket,
+                &self.owner,
+                &self.cancellation,
+                events,
+                deadline,
+            )?;
+            if let Ok(count) = usize::try_from(transfer(self.socket.as_raw_fd())) {
+                return Ok(count);
+            }
+            let error = std::io::Error::last_os_error();
+            if !matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ) {
+                return Err(error.into());
+            }
+        }
+    }
+
     fn send_packet(&self, packet: &str, deadline: Instant) -> Result<()> {
         ensure!(
             packet.len() <= MAX_PACKET && packet.is_ascii(),
             "invalid input packet"
         );
-        loop {
-            wait(
-                &self.socket,
-                &self.owner,
-                &self.cancellation,
-                libc::POLLOUT,
-                deadline,
-            )?;
-            let count = unsafe {
-                libc::send(
-                    self.socket.as_raw_fd(),
-                    packet.as_ptr().cast(),
-                    packet.len(),
-                    libc::MSG_NOSIGNAL,
-                )
-            };
-            if count < 0 {
-                let error = std::io::Error::last_os_error();
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) {
-                    continue;
-                }
-                return Err(error.into());
-            }
-            ensure!(count as usize == packet.len(), "partial input packet");
-            break;
-        }
+        let count = self.when_ready(libc::POLLOUT, deadline, |fd| unsafe {
+            libc::send(fd, packet.as_ptr().cast(), packet.len(), libc::MSG_NOSIGNAL)
+        })?;
+        ensure!(count == packet.len(), "partial input packet");
         Ok(())
     }
 
     fn receive(&self, deadline: Instant) -> Result<Value> {
         let mut bytes = [0u8; MAX_PACKET];
-        loop {
-            wait(
-                &self.socket,
-                &self.owner,
-                &self.cancellation,
-                libc::POLLIN,
-                deadline,
-            )?;
-            let count = unsafe {
-                libc::recv(
-                    self.socket.as_raw_fd(),
-                    bytes.as_mut_ptr().cast(),
-                    bytes.len(),
-                    libc::MSG_TRUNC,
-                )
-            };
-            if count < 0 {
-                let error = std::io::Error::last_os_error();
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) {
-                    continue;
-                }
-                return Err(error.into());
-            }
-            ensure!(
-                count > 0 && count as usize <= MAX_PACKET,
-                "closed or oversized input reply"
-            );
-            let value: Value = serde_json::from_slice(&bytes[..count as usize])?;
-            validate_reply(&value)?;
-            return Ok(value);
-        }
+        let count = self.when_ready(libc::POLLIN, deadline, |fd| unsafe {
+            libc::recv(fd, bytes.as_mut_ptr().cast(), bytes.len(), libc::MSG_TRUNC)
+        })?;
+        ensure!(
+            (1..=MAX_PACKET).contains(&count),
+            "closed or oversized input reply"
+        );
+        let value: Value = serde_json::from_slice(&bytes[..count])?;
+        validate_reply(&value)?;
+        Ok(value)
     }
 
     fn execute_routed_with_attest(

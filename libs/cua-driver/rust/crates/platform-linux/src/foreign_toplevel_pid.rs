@@ -1403,13 +1403,16 @@ fn atspi_matches_app(window: &AtspiCandidate<'_>, keys: &AppIdentityKeys) -> boo
         })
 }
 
+/// The only item, `None` when there are none or several.
+pub(crate) fn sole<T>(items: impl IntoIterator<Item = T>) -> Option<T> {
+    let mut items = items.into_iter();
+    let first = items.next()?;
+    items.next().is_none().then_some(first)
+}
+
 fn unique_index<T>(items: &[T], claimed: &[bool], predicate: impl Fn(&T) -> bool) -> Option<usize> {
-    let mut matches = items
-        .iter()
-        .enumerate()
-        .filter(|(index, item)| !claimed[*index] && predicate(item));
-    let (index, _) = matches.next()?;
-    matches.next().is_none().then_some(index)
+    let free = items.iter().enumerate().filter(|(i, _)| !claimed[*i]);
+    sole(free.filter(|(_, item)| predicate(item))).map(|(index, _)| index)
 }
 
 fn sole_unclaimed<T>(
@@ -1417,9 +1420,9 @@ fn sole_unclaimed<T>(
     claimed: &[bool],
     mut predicate: impl FnMut(&T) -> bool,
 ) -> Option<usize> {
-    let mut matches = items.iter().enumerate().filter(|(_, item)| predicate(item));
-    let (index, _) = matches.next()?;
-    (matches.next().is_none() && !claimed[index]).then_some(index)
+    sole(items.iter().enumerate().filter(|(_, item)| predicate(item)))
+        .map(|(index, _)| index)
+        .filter(|&index| !claimed[index])
 }
 
 /// Step 1: exact AT-SPI title / `app_id == app_name` pairing, preserving the
@@ -1649,12 +1652,10 @@ fn matching_process(
     {
         return None;
     }
-    let mut pinned = best.iter().filter_map(|(p, _)| {
+    sole(best.iter().filter_map(|(p, _)| {
         let id = p.env(env_of)?.gio_desktop_id.as_ref()?.to_ascii_lowercase();
         keys.matches_id(&id).then_some(p.proc.pid)
-    });
-    let pid = pinned.next()?;
-    pinned.next().is_none().then_some(pid)
+    }))
 }
 
 fn toplevel_group_count(
@@ -1695,29 +1696,19 @@ pub(crate) fn correlate_unmatched(
     mut env_of: impl FnMut(u32) -> Option<ProcessEnvHint>,
     mut has_socket_fd: impl FnMut(u32) -> bool,
 ) -> ExactAtspiResult {
+    let named = |tl: &ToplevelInput<'_>| !tl.app_id.trim().is_empty();
+    let open = |(tl, matched): (_, &Option<_>)| matched.is_none() && named(tl);
+    if !complete || !toplevels.iter().zip(&exact.matched).any(open) {
+        return exact;
+    }
     let ExactAtspiResult {
         mut matched,
         mut claimed_atspi,
     } = exact;
 
-    if !complete
-        || !matched
-            .iter()
-            .enumerate()
-            .any(|(i, m)| m.is_none() && !toplevels[i].app_id.trim().is_empty())
-    {
-        return ExactAtspiResult {
-            matched,
-            claimed_atspi,
-        };
-    }
-
     let keys_by_toplevel: Vec<Option<AppIdentityKeys>> = toplevels
         .iter()
-        .map(|tl| {
-            (!tl.app_id.trim().is_empty())
-                .then(|| AppIdentityKeys::from_app_id(tl.app_id, desktop_entries))
-        })
+        .map(|tl| named(tl).then(|| AppIdentityKeys::from_app_id(tl.app_id, desktop_entries)))
         .collect();
 
     // Filter processes once to live, same-UID, non-self thread-group leaders
@@ -1824,7 +1815,7 @@ pub(crate) fn correlate_unmatched(
     if !x11.is_empty() {
         let mut claimed_x11 = vec![false; x11.len()];
         for (i, tl) in toplevels.iter().enumerate() {
-            if matched[i].is_some() || tl.title.is_empty() || tl.app_id.trim().is_empty() {
+            if matched[i].is_some() || tl.title.is_empty() || !named(tl) {
                 continue;
             }
             let native_count = toplevels

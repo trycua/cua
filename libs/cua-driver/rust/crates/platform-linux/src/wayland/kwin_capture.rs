@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::capture::WindowMinimized;
-use super::compositor_peer::{declares_desktop, session};
+use super::compositor_peer::{current_uid, declares_desktop, session};
 use super::connection::{client_state, Client, Global, Globals};
 use super::identity::{windows as ids, PopupRecord, Source};
 use cua_driver_core::image_utils::RgbaFrame;
@@ -282,8 +282,7 @@ async fn owner(connection: &zbus::Connection) -> anyhow::Result<String> {
         .await?;
     let uid = dbus.get_connection_unix_user(owner.clone().into()).await?;
     ensure!(
-        uid == super::kwin_helper::current_uid()
-            && super::kwin_helper::is_trusted_kwin_process(pid),
+        uid == current_uid() && super::kwin_helper::is_trusted_kwin_process(pid),
         "KWin D-Bus owner is not the trusted session compositor"
     );
     Ok(owner.to_string())
@@ -306,10 +305,14 @@ pub(super) fn same_uuid(left: &str, right: &str) -> bool {
     left.trim_matches(['{', '}']) == right.trim_matches(['{', '}'])
 }
 
-fn number(properties: &Properties, name: &str) -> anyhow::Result<u32> {
-    let value = properties
+fn property<'a>(properties: &'a Properties, name: &str) -> anyhow::Result<&'a OwnedValue> {
+    properties
         .get(name)
-        .with_context(|| format!("KWin omitted {name}"))?;
+        .with_context(|| format!("KWin omitted {name}"))
+}
+
+fn number(properties: &Properties, name: &str) -> anyhow::Result<u32> {
+    let value = property(properties, name)?;
     u32::try_from(value)
         .ok()
         .or_else(|| i32::try_from(value).ok().and_then(|n| n.try_into().ok()))
@@ -317,18 +320,12 @@ fn number(properties: &Properties, name: &str) -> anyhow::Result<u32> {
 }
 
 fn text<'a>(properties: &'a Properties, name: &str) -> anyhow::Result<&'a str> {
-    <&str>::try_from(
-        properties
-            .get(name)
-            .context(format!("KWin omitted {name}"))?,
-    )
-    .with_context(|| format!("KWin returned invalid {name}"))
+    <&str>::try_from(property(properties, name)?)
+        .with_context(|| format!("KWin returned invalid {name}"))
 }
 
 fn coordinate(properties: &Properties, name: &str) -> anyhow::Result<f64> {
-    let value = properties
-        .get(name)
-        .with_context(|| format!("KWin omitted {name}"))?;
+    let value = property(properties, name)?;
     f64::try_from(value)
         .ok()
         .or_else(|| i32::try_from(value).ok().map(f64::from))
@@ -501,11 +498,7 @@ fn properties_are_native_wayland(properties: &Properties) -> bool {
 }
 
 fn minimized(properties: &Properties) -> anyhow::Result<bool> {
-    Ok(bool::try_from(
-        properties
-            .get("minimized")
-            .context("KWin omitted minimized")?,
-    )?)
+    Ok(bool::try_from(property(properties, "minimized")?)?)
 }
 
 fn require_unminimized(properties: &Properties) -> anyhow::Result<()> {
@@ -552,12 +545,8 @@ pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
                 "KWin returned negative dimensions"
             );
             let (width, height) = (width.round() as u32, height.round() as u32);
-            let desktops = Vec::<String>::try_from(
-                properties
-                    .get("desktops")
-                    .context("KWin omitted desktops")?
-                    .try_clone()?,
-            )?;
+            let desktops =
+                Vec::<String>::try_from(property(&properties, "desktops")?.try_clone()?)?;
             let native_wayland = properties_are_native_wayland(&properties);
             let xid = ids().assign(&uuid, Source::kwin(native_wayland))?;
             windows.push(WindowInfo {

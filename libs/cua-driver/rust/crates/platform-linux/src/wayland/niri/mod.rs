@@ -43,6 +43,7 @@ use cua_driver_core::desktop_state::foreground::{
 use super::frame::{valid_dimensions, DesktopFrame, DesktopSnapshot, FrameOutput};
 use super::gate::{AimedPoint, InputGate, PointerTarget};
 use super::geometry::Rect;
+use crate::foreign_toplevel_pid::sole;
 use crate::routes::Backend;
 mod adapter;
 mod capture;
@@ -75,12 +76,8 @@ pub fn window_for_id(id: u64) -> Result<Window> {
 /// The process's only niri window. A process with several windows needs an
 /// exact window id; none is guessed.
 pub fn window_for_pid(pid: u32) -> Option<Window> {
-    let mut owned = list_windows()
-        .ok()?
-        .into_iter()
-        .filter(|window| window.pid == Some(pid));
-    let first = owned.next()?;
-    owned.next().is_none().then_some(first)
+    let windows = list_windows().ok()?.into_iter();
+    sole(windows.filter(|window| window.pid == Some(pid)))
 }
 
 /// The window a pid-only keyboard action means: the pid's on-screen window

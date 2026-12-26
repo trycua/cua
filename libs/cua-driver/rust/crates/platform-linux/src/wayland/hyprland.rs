@@ -31,6 +31,7 @@ const QUERY_MAX_ATTEMPTS: usize = 2;
 const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 use super::frame::valid_dimensions;
 pub use super::frame::{DesktopFrame, DesktopSnapshot, FrameOutput};
+use crate::foreign_toplevel_pid::sole;
 use crate::routes::Backend;
 
 mod adapter;
@@ -537,22 +538,6 @@ fn windows_from_clients(clients: Vec<Client>, active: &HashSet<i64>) -> Result<V
     Ok(windows)
 }
 
-/// Content-free logical geometry of the desktop frame (see [`DesktopFrame`])
-/// plus its output scale. A single output's frame is its mode divided by its
-/// scale, rounded as Hyprland rounds its logical monitor size. Desktop
-/// capture, desktop action admission, and the virtual-pointer extent all use
-/// this frame, matching the logical window geometry and window captures. The
-/// common policy adapter uses it for display-scoped observation. Never
-/// substitute a screenshot, XWayland root, or guessed primary monitor here.
-pub fn screen_size() -> Result<(u32, u32, f64)> {
-    screen_size_from_monitors(query("j/monitors")?)
-}
-
-fn screen_size_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<(u32, u32, f64)> {
-    let frame = desktop_frame_from_monitors(&monitors)?;
-    Ok((frame.width, frame.height, frame.scale))
-}
-
 /// The desktop frame and every monitor in the layout with its power state
 /// and scale, both from one compositor snapshot so the size and the monitor
 /// list always describe the same layout. Sizes and positions are
@@ -604,7 +589,12 @@ fn desktop_snapshot_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<Deskt
     })
 }
 
-/// Current desktop frame spanning every powered output.
+/// Current desktop frame spanning every powered output. A single output's
+/// frame is its mode divided by its scale, rounded as Hyprland rounds its
+/// logical monitor size. Desktop capture, desktop action admission, and the
+/// virtual-pointer extent all use this frame, matching the logical window
+/// geometry and window captures. Never substitute a screenshot, XWayland root,
+/// or guessed primary monitor here.
 pub fn desktop_frame() -> Result<DesktopFrame> {
     desktop_frame_from_monitors(&query::<Vec<_>>("j/monitors")?)
 }
@@ -864,13 +854,10 @@ fn accessibility_target(windows: &[Window], address: u64, pid: u32) -> Option<Wi
     let target = windows
         .iter()
         .find(|w| w.address == address && w.pid == pid)?;
-    (!target.title.is_empty()
-        && windows
-            .iter()
-            .filter(|w| w.pid == pid && w.title == target.title)
-            .count()
-            == 1)
-        .then(|| target.clone())
+    let named_alike = |w: &&Window| w.pid == pid && w.title == target.title;
+    sole(windows.iter().filter(named_alike))
+        .filter(|window| !window.title.is_empty())
+        .cloned()
 }
 
 /// True only when the compositor positively identifies the exact
@@ -906,9 +893,7 @@ fn pick_window_in_use(windows: &[Window], pid: u32) -> Option<u64> {
 /// The legacy PID-only bounds caller has no window identity: allow only a
 /// single mapped client. Explicit IDs never fall back to this function.
 pub fn window_for_pid(pid: u32) -> Option<Window> {
-    let mut owned = list_windows().ok()?.into_iter().filter(|w| w.pid == pid);
-    let first = owned.next()?;
-    owned.next().is_none().then_some(first)
+    sole(list_windows().ok()?.into_iter().filter(|w| w.pid == pid))
 }
 
 pub fn target_is_active(address: u64, pid: Option<u32>) -> Result<bool> {
@@ -983,6 +968,11 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::{UnixDatagram, UnixListener};
     use std::process::{Child, Command, Stdio};
+
+    fn screen_size_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<(u32, u32, f64)> {
+        let frame = desktop_frame_from_monitors(&monitors)?;
+        Ok((frame.width, frame.height, frame.scale))
+    }
 
     fn window(address: u64, pid: u32) -> Window {
         Window {

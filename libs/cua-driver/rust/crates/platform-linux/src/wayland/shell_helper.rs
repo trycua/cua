@@ -36,6 +36,8 @@ mod transport;
 pub(super) use adapter::Adapter;
 use std::time::{Duration, Instant};
 
+use super::compositor_peer::{current_uid, parse_first_u32, parse_quoted_string};
+use crate::foreign_toplevel_pid::sole;
 use crate::x11::WindowInfo;
 use cua_driver_core::desktop_state::foreground::operation_deadline;
 
@@ -289,29 +291,6 @@ fn version_call_deadline(now: Instant, deadline: Instant) -> Instant {
     now + deadline.saturating_duration_since(now) / 2
 }
 
-fn parse_quoted_string(raw: &str) -> Option<String> {
-    let start = raw.find('\'')? + 1;
-    let end = raw[start..].find('\'')? + start;
-    (end > start).then(|| raw[start..end].to_owned())
-}
-
-fn parse_first_u32(raw: &str) -> Option<u32> {
-    // `gdbus call` renders typed scalars as `(uint32 6079,)`. Searching the
-    // whole string would incorrectly return the `32` in the type annotation.
-    let payload = raw.split_once("uint32").map_or(raw, |(_, payload)| payload);
-    payload
-        .split(|character: char| !character.is_ascii_digit())
-        .find(|part| !part.is_empty())?
-        .parse()
-        .ok()
-}
-
-fn current_uid() -> u32 {
-    std::fs::metadata("/proc/self")
-        .map(|meta| meta.uid())
-        .unwrap_or(u32::MAX)
-}
-
 fn is_trusted_gnome_shell(pid: u32) -> bool {
     let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok();
     if comm.as_deref().map(str::trim) != Some("gnome-shell") {
@@ -549,11 +528,8 @@ fn parse_window_origin(raw: &str, pid: u32, window_id: u64) -> Option<(i32, i32)
 /// The one window matching `window_id`, or the only window when no ID is
 /// given. A duplicated ID is not authoritative.
 fn select_window(windows: Vec<WindowInfo>, window_id: Option<u64>) -> Option<WindowInfo> {
-    let mut matches = windows
-        .into_iter()
-        .filter(|window| window_id.is_none_or(|wanted| window.xid == wanted));
-    let window = matches.next()?;
-    matches.next().is_none().then_some(window)
+    let wanted = |window: &WindowInfo| window_id.is_none_or(|id| window.xid == id);
+    sole(windows.into_iter().filter(wanted))
 }
 
 /// Fallible GNOME Shell window enumeration via the verified WinRects helper.
@@ -598,10 +574,8 @@ fn shell_sequence_id(window_id: u64) -> Option<u32> {
 
 /// Fresh focus readback for one exact window ID.
 fn exact_window_focused(windows: &[ShellWindow], window_id: u32) -> bool {
-    let mut matches = windows
-        .iter()
-        .filter(|window| window.info.xid == u64::from(window_id));
-    matches.next().is_some_and(|window| window.focused) && matches.next().is_none()
+    let named = |window: &&ShellWindow| window.info.xid == u64::from(window_id);
+    sole(windows.iter().filter(named)).is_some_and(|window| window.focused)
 }
 
 /// Enumerate exact browser-window ids for one process through the verified

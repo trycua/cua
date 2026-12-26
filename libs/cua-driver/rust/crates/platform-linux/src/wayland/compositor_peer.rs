@@ -15,6 +15,31 @@ use std::time::{Duration, Instant};
 pub(super) use crate::proc_fs::peer_pid;
 use crate::wayland_display::{resolve_socket_path, IpcCompositor, IpcSocketState};
 
+/// The first quoted string of a D-Bus reply in `gdbus` notation.
+pub(super) fn parse_quoted_string(raw: &str) -> Option<String> {
+    let start = raw.find('\'')? + 1;
+    let end = raw[start..].find('\'')? + start;
+    (end > start).then(|| raw[start..end].to_owned())
+}
+
+/// The first number of a D-Bus reply in `gdbus` notation.
+pub(super) fn parse_first_u32(raw: &str) -> Option<u32> {
+    // `gdbus call` renders typed scalars as `(uint32 6079,)`. Searching the
+    // whole string would incorrectly return the `32` in the type annotation.
+    let payload = raw.split_once("uint32").map_or(raw, |(_, payload)| payload);
+    payload
+        .split(|character: char| !character.is_ascii_digit())
+        .find(|part| !part.is_empty())?
+        .parse()
+        .ok()
+}
+
+/// This process's user, or one that owns nothing when it can't be read.
+pub(super) fn current_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata("/proc/self").map_or(u32::MAX, |process| process.uid())
+}
+
 /// Whether `XDG_CURRENT_DESKTOP` names `desktop`.
 pub(super) fn declares_desktop(desktop: &str) -> bool {
     std::env::var("XDG_CURRENT_DESKTOP")

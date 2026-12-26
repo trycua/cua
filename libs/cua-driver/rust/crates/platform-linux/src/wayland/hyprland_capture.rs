@@ -24,7 +24,7 @@
 
 use super::connection::{client_state, ignore_events, Client, Global, Globals};
 use super::shm::Buffer;
-pub use super::shm::{frame_to_rgba8, RawFrame};
+pub use super::shm::RawFrame;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};

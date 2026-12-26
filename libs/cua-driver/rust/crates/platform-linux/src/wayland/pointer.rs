@@ -288,14 +288,15 @@ fn approach_pixel(px: u32, extent: u32) -> u32 {
     }
 }
 
-/// Open a virtual-pointer session, sized from `snapshot` when a desktop action
-/// was addressed in one.
+/// Open a virtual-pointer session, sized from the snapshot a `desktop` action
+/// was addressed in.
 fn open_vptr_session_in(
     req: Request<'_>,
     activate_window_id: Option<u64>,
-    snapshot: Option<&DesktopSnapshot>,
+    desktop: Option<&DesktopInputSpace>,
 ) -> anyhow::Result<VptrSession> {
     let conn = wayland_connection(attested())?;
+    let snapshot = desktop.and_then(|desktop| desktop.snapshot.as_ref());
     open_vptr_session_on(req, conn, owner(), activate_window_id, snapshot)
 }
 
@@ -443,17 +444,17 @@ pub(super) fn event_time_ms() -> u32 {
 /// readiness wait, re-enter the exact foreground guard *after* readiness so
 /// KWin/GNOME/Sway ownership and focus are freshly verified immediately before
 /// the actual libei dispatch.
-#[cfg(feature = "portal-input")]
 pub fn click_focused(
     req: Request<'_>,
     at: AimedPoint,
     count: u32,
     button: u8,
 ) -> anyhow::Result<()> {
-    let (x, y) = at.point;
     with_libei_fallback(
         || click_vptr(req, None, at, count, button, None),
+        #[cfg(feature = "portal-input")]
         || {
+            let (x, y) = at.point;
             libei::wait_pointer_ready()?;
             if let Some(target) = req.target {
                 return crate::interaction::with_target_foreground(
@@ -467,16 +468,6 @@ pub fn click_focused(
             libei_click(req, x, y, count, button)
         },
     )
-}
-
-#[cfg(not(feature = "portal-input"))]
-pub fn click_focused(
-    req: Request<'_>,
-    at: AimedPoint,
-    count: u32,
-    button: u8,
-) -> anyhow::Result<()> {
-    click_vptr(req, None, at, count, button, None)
 }
 
 /// Deliver the `count` events of one gesture, the presses of a click train
@@ -585,7 +576,7 @@ fn click_vptr(
     button: u8,
     desktop: Option<&DesktopInputSpace>,
 ) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session_in(req, window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
+    let mut sess = open_vptr_session_in(req, window_id, desktop)?;
     req.pause(std::time::Duration::from_millis(40));
     let (w, h) = (sess.output_w, sess.output_h);
     let (x, y) = at.point;
@@ -698,7 +689,7 @@ fn scroll_vptr(
         },
         (point, ..) => point,
     };
-    let mut sess = open_vptr_session_in(req, window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
+    let mut sess = open_vptr_session_in(req, window_id, desktop)?;
     let mut gate = None;
     if let Some(aimed) = point {
         let (px, py) = sess.abs(aimed.point.0, aimed.point.1);
@@ -793,7 +784,7 @@ fn move_cursor_absolute_vptr(
     y: i32,
     desktop: Option<&DesktopInputSpace>,
 ) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session_in(req, window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
+    let mut sess = open_vptr_session_in(req, window_id, desktop)?;
     let (px, py) = sess.abs(x, y);
     pointer_gate(req, window_id, desktop, &sess, &[(x, y).into()])?;
     sess.motion(req, px, py)?;
@@ -867,7 +858,7 @@ fn drag_vptr(
     button: u8,
     desktop: Option<&DesktopInputSpace>,
 ) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session_in(req, window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
+    let mut sess = open_vptr_session_in(req, window_id, desktop)?;
     req.pause(std::time::Duration::from_millis(40));
     let (w, h) = (sess.output_w, sess.output_h);
     let btn = evdev_pointer_button(button);
@@ -900,6 +891,17 @@ fn drag_vptr(
     sess.finish()
 }
 
+/// The virtual pointer's answer to a desktop action at `points` of the layout.
+fn at_layout<P, T>(
+    points: anyhow::Result<P>,
+    run: impl FnOnce(P) -> anyhow::Result<T>,
+) -> Outcome<T> {
+    match points {
+        Ok(points) => virtual_pointer_outcome(attested_name(), run(points)),
+        Err(error) => Outcome::Refused(error),
+    }
+}
+
 impl DesktopPointerRoute {
     /// Click a desktop-frame point without selecting or activating a
     /// toplevel: the Wayland peer of an XTest root-window click.
@@ -914,22 +916,13 @@ impl DesktopPointerRoute {
     ) -> Outcome<()> {
         match self {
             DesktopPointerRoute::Injected => {
-                if !is_inject_mode() {
-                    return Outcome::NotApplicable;
-                }
                 let btn = evdev_pointer_button(button);
-                inject_send(req, &[format!("d {x} {y} {} {btn}", (count as u32).max(1))]).into()
+                let click = format!("d {x} {y} {} {btn}", (count as u32).max(1));
+                Outcome::when(is_inject_mode(), || inject_send(req, &[click]))
             }
-            DesktopPointerRoute::VirtualPointer => {
-                let (x, y) = match space.input_layout(x, y) {
-                    Ok(point) => point,
-                    Err(error) => return Outcome::Refused(error),
-                };
-                virtual_pointer_outcome(
-                    attested_name(),
-                    click_vptr(req, None, (x, y).into(), count as u32, button, Some(space)),
-                )
-            }
+            DesktopPointerRoute::VirtualPointer => at_layout(space.input_layout(x, y), |at| {
+                click_vptr(req, None, at.into(), count as u32, button, Some(space))
+            }),
             #[cfg(feature = "portal-input")]
             DesktopPointerRoute::Libei => space
                 .input_layout(x, y)
@@ -953,29 +946,12 @@ impl DesktopPointerRoute {
         amount: usize,
     ) -> Outcome<()> {
         match self {
-            DesktopPointerRoute::Injected => {
-                if !is_inject_mode() {
-                    return Outcome::NotApplicable;
-                }
-                inject_scroll_desktop(req, x, y, direction, ticks).into()
-            }
-            DesktopPointerRoute::VirtualPointer => {
-                let (x, y) = match space.input_layout(x, y) {
-                    Ok(point) => point,
-                    Err(error) => return Outcome::Refused(error),
-                };
-                virtual_pointer_outcome(
-                    attested_name(),
-                    scroll_vptr(
-                        req,
-                        None,
-                        Some((x, y).into()),
-                        direction,
-                        ticks,
-                        Some(space),
-                    ),
-                )
-            }
+            DesktopPointerRoute::Injected => Outcome::when(is_inject_mode(), || {
+                inject_scroll_desktop(req, x, y, direction, ticks)
+            }),
+            DesktopPointerRoute::VirtualPointer => at_layout(space.input_layout(x, y), |at| {
+                scroll_vptr(req, None, Some(at.into()), direction, ticks, Some(space))
+            }),
             #[cfg(feature = "portal-input")]
             DesktopPointerRoute::Libei => space
                 .input_layout(x, y)
@@ -1006,50 +982,25 @@ impl DesktopPointerRoute {
             button,
             modifiers,
         } = drag;
-        let layout = || -> anyhow::Result<_> {
-            Ok((
-                space.input_layout(from.0, from.1)?,
-                space.input_layout(to.0, to.1)?,
-            ))
+        let motions = steps as u32;
+        let layout = || {
+            let from = space.input_layout(from.0, from.1)?;
+            anyhow::Ok((from, space.input_layout(to.0, to.1)?))
         };
         match self {
-            DesktopPointerRoute::Injected => {
-                if !is_inject_mode() {
-                    return Outcome::NotApplicable;
-                }
-                inject_drag_desktop(
-                    req,
-                    from,
-                    to,
-                    steps as u32,
-                    duration_ms,
-                    evdev_pointer_button(button),
-                )
-                .into()
-            }
-            DesktopPointerRoute::VirtualPointer => {
-                let (from, to) = match layout() {
-                    Ok(points) => points,
-                    Err(error) => return Outcome::Refused(error),
-                };
-                virtual_pointer_outcome(
-                    attested_name(),
-                    drag_vptr(
-                        req,
-                        None,
-                        from.into(),
-                        to.into(),
-                        steps as u32,
-                        button,
-                        Some(space),
-                    ),
-                )
-            }
+            DesktopPointerRoute::Injected => Outcome::when(is_inject_mode(), || {
+                let btn = evdev_pointer_button(button);
+                inject_drag_desktop(req, from, to, motions, duration_ms, btn)
+            }),
+            DesktopPointerRoute::VirtualPointer => at_layout(layout(), |(from, to)| {
+                let (from, to) = (from.into(), to.into());
+                drag_vptr(req, None, from, to, motions, button, Some(space))
+            }),
             #[cfg(feature = "portal-input")]
             DesktopPointerRoute::Libei => layout()
                 .and_then(|(from, to)| {
                     libei::wait_pointer_ready()?;
-                    libei_drag(req, from, to, steps as u32, duration_ms, button)
+                    libei_drag(req, from, to, motions, duration_ms, button)
                 })
                 .into(),
             DesktopPointerRoute::X11 => crate::input::send_drag_xtest_desktop_with_modifiers(
@@ -1077,17 +1028,10 @@ impl DesktopPointerRoute {
     ) -> Outcome<ActionTransport> {
         match self {
             DesktopPointerRoute::Injected => Outcome::NotApplicable,
-            DesktopPointerRoute::VirtualPointer => {
-                let (x, y) = match space.input_layout(x, y) {
-                    Ok(point) => point,
-                    Err(error) => return Outcome::Refused(error),
-                };
-                virtual_pointer_outcome(
-                    attested_name(),
-                    move_cursor_absolute_vptr(req, None, x, y, Some(space))
-                        .map(|()| ActionTransport::LinuxWaylandVirtualPointer),
-                )
-            }
+            DesktopPointerRoute::VirtualPointer => at_layout(space.input_layout(x, y), |(x, y)| {
+                move_cursor_absolute_vptr(req, None, x, y, Some(space))?;
+                Ok(ActionTransport::LinuxWaylandVirtualPointer)
+            }),
             #[cfg(feature = "portal-input")]
             DesktopPointerRoute::Libei => space
                 .input_layout(x, y)

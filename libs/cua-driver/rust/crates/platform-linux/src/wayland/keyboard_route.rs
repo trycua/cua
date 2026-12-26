@@ -194,10 +194,6 @@ pub fn press_key_focused(req: Request<'_>, key: &str) -> anyhow::Result<Keyboard
     Keyboard::Key(key).send(req, None)
 }
 
-pub fn hotkey(req: Request<'_>, window_id: u64, keys: &[String]) -> anyhow::Result<()> {
-    Keyboard::Chord(keys).send(req, Some(window_id)).map(drop)
-}
-
 pub fn hotkey_focused(req: Request<'_>, keys: &[String]) -> anyhow::Result<KeyboardVia> {
     Keyboard::Chord(keys).send(req, None)
 }

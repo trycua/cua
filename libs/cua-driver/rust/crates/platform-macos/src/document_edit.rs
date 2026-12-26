@@ -9,18 +9,21 @@
 //! change, and closing or saving keeps the old content on disk (Bench v2
 //! DS-07). Key events do go through the edit model.
 //!
-//! After an AX write that changed the text of a document window (one with an
-//! `AXDocument` URL), this sends one net-zero edit as key events (a space and
-//! a backspace), which registers the change with the document without
-//! changing its content, and checks that the text did not move. There is no
-//! accessibility readback of the edited state: `AXEdited` on the close button
-//! stays false for autosave-in-place documents even after a typed edit (VM
-//! check, TextEdit, 11 Oct 2026); TextEdit's autosave writing the new text is
-//! the evidence.
+//! After an AX write that changed the text of a native `AXTextArea` inside a
+//! local document window (a non-browser, non-Electron, non-terminal control
+//! outside web content whose window `AXDocument` is a `file://` URL), this
+//! sends one net-zero edit as key events (a space and a backspace), which
+//! registers the change with the document without changing its content, and
+//! checks that the text did not move. There is no accessibility readback of the
+//! edited state: `AXEdited` on the close button stays false for
+//! autosave-in-place documents even after a typed edit (VM check, TextEdit, 11
+//! Oct 2026); TextEdit's autosave writing the new text is the evidence.
 
 use std::time::Duration;
 
-use crate::ax::bindings::{copy_element_attr, copy_string_attr, set_range_attr, AXUIElementRef};
+use crate::ax::bindings::{
+    ancestry, copy_element_attr, copy_string_attr, set_range_attr, AXUIElementRef,
+};
 
 /// What the document's edited mark showed after an AX text write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,15 +64,77 @@ impl DocumentEdited {
     }
 }
 
-/// Whether `element` sits in a document window (its window has an
-/// `AXDocument` URL).
+/// The raw `AXDocument` attribute of `element`'s enclosing window, if any.
 ///
 /// # Safety
 /// `element` must be a live `AXUIElementRef`.
-unsafe fn in_document_window(element: AXUIElementRef) -> bool {
+unsafe fn window_document_url(element: AXUIElementRef) -> Option<String> {
     copy_element_attr(element, "AXWindow")
         .and_then(|window| copy_string_attr(*window, "AXDocument"))
-        .is_some_and(|url| !url.is_empty())
+}
+
+/// Whether `element` sits inside a web document container (`AXWebArea` or
+/// `AXDocumentWeb`), covering both unlisted browsers and embedded `WKWebView`
+/// surfaces inside native apps.
+///
+/// # Safety
+/// `element` must be a live `AXUIElementRef`.
+unsafe fn has_web_document_ancestor(element: AXUIElementRef) -> bool {
+    for node in ancestry(element, 40) {
+        match copy_string_attr(*node, "AXRole").as_deref() {
+            Some("AXWebArea" | "AXDocumentWeb") => return true,
+            Some("AXWindow" | "AXApplication") | None => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `(app_name, bundle_id)` identifies a web browser or Electron app.
+///
+/// Browsers expose the active tab's URL (including `http://`, `https://`, and
+/// local `file://` pages) on `AXWindow`'s `AXDocument`, and neither browsers
+/// nor Electron apps use AppKit's `NSDocument` / `NSTextView` autosave model.
+fn is_browser_identity(app_name: &str, bundle_id: &str) -> bool {
+    let bundle_lower = bundle_id.to_ascii_lowercase();
+    let name_lower = app_name.to_ascii_lowercase();
+    crate::browser::platform::is_chromium(app_name, bundle_id)
+        || bundle_lower.starts_with("com.apple.safari")
+        || name_lower == "safari"
+        || name_lower.starts_with("safari ")
+        || cua_driver_core::browser::is_firefox(&format!("{app_name} {bundle_id}"))
+}
+
+/// Whether an accessibility text write on an element belongs to a native
+/// `NSDocument` text body that needs a net-zero key edit (`space`, `delete`)
+/// to register the edit for autosave.
+///
+/// Only native `AXTextArea` (`NSTextView`) controls outside web content in a
+/// non-browser, non-Electron, non-terminal window backed by a local `file://`
+/// `AXDocument` URL qualify. Treating browser windows, embedded web views,
+/// terminals, or non-`AXTextArea` controls (such as Chrome's Omnibox, in-page
+/// web `<input>` fields, or find bars) as document bodies sends a trailing
+/// `space` + `delete`; when background Chrome drops the bare `space` key event,
+/// `delete` removes the last character of the written value.
+fn needs_document_edit_mark(
+    role: Option<&str>,
+    ax_document: Option<&str>,
+    app_name: &str,
+    bundle_id: &str,
+    is_electron: bool,
+    in_web_area: bool,
+) -> bool {
+    if role != Some("AXTextArea") {
+        return false;
+    }
+    if in_web_area
+        || is_electron
+        || is_browser_identity(app_name, bundle_id)
+        || crate::terminal::is_terminal_bundle_id(bundle_id)
+    {
+        return false;
+    }
+    ax_document.is_some_and(|url| crate::apple_events::file_url_to_path(url).is_some())
 }
 
 /// Whether the app's key window (its `AXFocusedWindow`) is the element's
@@ -95,7 +160,30 @@ pub unsafe fn ensure_marked_after_ax_write(
     element: AXUIElementRef,
     caret_to_end: bool,
 ) -> DocumentEdited {
-    if !in_document_window(element) {
+    let role = copy_string_attr(element, "AXRole");
+    if role.as_deref() != Some("AXTextArea") {
+        return DocumentEdited::NotADocument;
+    }
+    let ax_document = window_document_url(element);
+    let Some(path) = ax_document
+        .as_deref()
+        .and_then(crate::apple_events::file_url_to_path)
+    else {
+        return DocumentEdited::NotADocument;
+    };
+    let app_name = crate::apps::get_app_name_for_pid(pid).unwrap_or_default();
+    let bundle_id = crate::apps::bundle_id_for_pid(pid);
+    let bundle_id_str = bundle_id.as_deref().unwrap_or("");
+    let in_web_area = has_web_document_ancestor(element);
+    if !needs_document_edit_mark(
+        role.as_deref(),
+        ax_document.as_deref(),
+        &app_name,
+        bundle_id_str,
+        false,
+        in_web_area,
+    ) || crate::browser::is_electron(pid)
+    {
         return DocumentEdited::NotADocument;
     }
     if keys_reach_element_window(pid, element) {
@@ -111,10 +199,7 @@ pub unsafe fn ensure_marked_after_ax_write(
     let Some(own) = element_window_id(element) else {
         return DocumentEdited::NotMarked;
     };
-    let Some(path) = document_path(element) else {
-        return DocumentEdited::NotMarked;
-    };
-    let Some(bundle_id) = crate::apps::bundle_id_for_pid(pid) else {
+    let Some(bundle_id) = bundle_id else {
         return DocumentEdited::NotMarked;
     };
     // A document that already has unsaved changes autosaves its whole text,
@@ -141,15 +226,6 @@ pub unsafe fn ensure_marked_after_ax_write(
     } else {
         DocumentEdited::NotMarked
     }
-}
-
-/// The file behind the element's document window.
-///
-/// # Safety
-/// `element` must be a live `AXUIElementRef`.
-unsafe fn document_path(element: AXUIElementRef) -> Option<std::path::PathBuf> {
-    let window = copy_element_attr(element, "AXWindow")?;
-    crate::apple_events::file_url_to_path(&copy_string_attr(*window, "AXDocument")?)
 }
 
 /// Type a space and a backspace into `element` and check the text did not
@@ -195,4 +271,206 @@ unsafe fn caret_to_end_of(element: AXUIElementRef) {
         .map(|v| v.encode_utf16().count())
         .unwrap_or(0);
     set_range_attr(element, "AXSelectedTextRange", len as isize, 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_file_document_text_area_is_marked() {
+        assert!(needs_document_edit_mark(
+            Some("AXTextArea"),
+            Some("file:///tmp/notes.txt"),
+            "TextEdit",
+            "com.apple.TextEdit",
+            false,
+            false,
+        ));
+        assert!(needs_document_edit_mark(
+            Some("AXTextArea"),
+            Some("file:///tmp/my%20draft.rtf"),
+            "TextEdit",
+            "com.apple.TextEdit",
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn document_packages_remain_marked() {
+        // macOS bundle documents (.rtfd, .pages) are directories on disk with
+        // file:// AXDocument URLs and must not be filtered out.
+        assert!(needs_document_edit_mark(
+            Some("AXTextArea"),
+            Some("file:///tmp/rich_note.rtfd/"),
+            "TextEdit",
+            "com.apple.TextEdit",
+            false,
+            false,
+        ));
+        assert!(needs_document_edit_mark(
+            Some("AXTextArea"),
+            Some("file:///tmp/report.pages"),
+            "Pages",
+            "com.apple.iWork.Pages",
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn chrome_web_fields_and_omnibox_are_not_marked_as_documents() {
+        // Issue #10308: Chrome exposes the active tab's URL as AXDocument on
+        // AXWindow. Neither in-page web fields nor the Omnibox are NSDocument
+        // text bodies, so sending space + delete drops the last character when
+        // background Chrome ignores the bare space key event.
+        assert!(!needs_document_edit_mark(
+            Some("AXTextField"),
+            Some("https://mail.google.com/mail/u/0/#inbox"),
+            "Google Chrome",
+            "com.google.Chrome",
+            false,
+            true,
+        ));
+        assert!(!needs_document_edit_mark(
+            Some("AXTextArea"),
+            Some("https://mail.google.com/mail/u/0/#inbox"),
+            "Google Chrome",
+            "com.google.Chrome",
+            false,
+            true,
+        ));
+        assert!(!needs_document_edit_mark(
+            Some("AXTextField"),
+            Some("http://127.0.0.1:8080/"),
+            "Google Chrome",
+            "com.google.Chrome",
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn browsers_and_electron_are_skipped_even_for_file_urls() {
+        for (app_name, bundle_id, is_electron) in [
+            ("Google Chrome", "com.google.Chrome", false),
+            ("Chromium", "org.chromium.Chromium", false),
+            ("Microsoft Edge", "com.microsoft.edgemac", false),
+            ("Brave Browser", "com.brave.Browser", false),
+            ("Arc", "company.thebrowser.Browser", false),
+            ("Dia", "company.thebrowser.dia", false),
+            ("Helium", "net.imput.helium", false),
+            ("Safari", "com.apple.Safari", false),
+            (
+                "Safari Technology Preview",
+                "com.apple.SafariTechnologyPreview",
+                false,
+            ),
+            ("Safari Technology Preview", "", false),
+            ("Firefox", "org.mozilla.firefox", false),
+            ("Code", "com.microsoft.VSCode", true),
+        ] {
+            assert!(
+                !needs_document_edit_mark(
+                    Some("AXTextArea"),
+                    Some("file:///tmp/page.html"),
+                    app_name,
+                    bundle_id,
+                    is_electron,
+                    false,
+                ),
+                "{app_name} ({bundle_id}) must not receive net-zero document key edits"
+            );
+        }
+    }
+
+    #[test]
+    fn web_area_ancestry_blocks_unlisted_browsers_and_embedded_webviews() {
+        assert!(!needs_document_edit_mark(
+            Some("AXTextArea"),
+            Some("file:///tmp/preview.html"),
+            "Orion",
+            "com.kagi.kagimacOS",
+            false,
+            true,
+        ));
+        assert!(!needs_document_edit_mark(
+            Some("AXTextArea"),
+            Some("file:///tmp/doc.md"),
+            "NativeMarkdownApp",
+            "com.example.NativeMarkdownApp",
+            false,
+            true,
+        ));
+    }
+
+    #[test]
+    fn terminal_windows_with_working_directory_document_urls_are_skipped() {
+        for (app_name, bundle_id) in [
+            ("Terminal", "com.apple.Terminal"),
+            ("iTerm2", "com.googlecode.iterm2"),
+            ("Ghostty", "com.mitchellh.ghostty"),
+        ] {
+            assert!(
+                !needs_document_edit_mark(
+                    Some("AXTextArea"),
+                    Some("file:///tmp/project/"),
+                    app_name,
+                    bundle_id,
+                    false,
+                    false,
+                ),
+                "{app_name} ({bundle_id}) must not receive net-zero document key edits"
+            );
+        }
+    }
+
+    #[test]
+    fn non_text_area_controls_in_document_windows_are_not_marked() {
+        for role in [
+            Some("AXTextField"),
+            Some("AXSearchField"),
+            Some("AXSecureTextField"),
+            Some("AXComboBox"),
+            Some("AXSlider"),
+            None,
+        ] {
+            assert!(
+                !needs_document_edit_mark(
+                    role,
+                    Some("file:///tmp/notes.txt"),
+                    "TextEdit",
+                    "com.apple.TextEdit",
+                    false,
+                    false,
+                ),
+                "role {role:?} is not an NSTextView document body"
+            );
+        }
+    }
+
+    #[test]
+    fn non_file_ax_document_urls_are_not_marked() {
+        for url in [
+            None,
+            Some(""),
+            Some("https://example.com/doc"),
+            Some("http://localhost:3000/"),
+            Some("chrome://settings"),
+            Some("about:blank"),
+        ] {
+            assert!(
+                !needs_document_edit_mark(
+                    Some("AXTextArea"),
+                    url,
+                    "CustomApp",
+                    "com.example.CustomApp",
+                    false,
+                    false,
+                ),
+                "AXDocument {url:?} is not a local file:// document"
+            );
+        }
+    }
 }

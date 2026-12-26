@@ -430,13 +430,13 @@ type PixelPointFnBox =
 
 /// Resolve the same retained target as input dispatch. Metadata-only evidence
 /// never queries geometry, and a missing point still identifies the window.
-pub fn recorded_element<S: crate::snapshot_store::SnapshotPayload>(
+pub fn recorded_element<S: crate::observations::SnapshotPayload>(
     pid: i32,
     args: &Value,
     capture_point: bool,
     point: impl FnOnce(u64, usize, S::Element) -> Option<(f64, f64)>,
 ) -> Option<(u64, Option<(f64, f64)>)> {
-    let store = crate::snapshot_store::current_runtime_store::<S>()?;
+    let store = crate::observations::current_runtime_store::<S>()?;
     let crate::element_token::ResolvedElement::Element {
         window_id,
         element_index,

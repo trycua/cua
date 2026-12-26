@@ -88,8 +88,8 @@ async fn reveal_element_click_placement(
 mod token_window_scope_tests {
     use super::{element_click_placement, stale_observed_element, token_element_for};
     use crate::atspi::native::{window_element_membership, ObjectRef};
-    use crate::atspi::snapshot::{cached_element, forget_window, update_snapshot, CachedElement};
-    use crate::atspi::{AtspiIdentity, AtspiNode, Snapshots, TokenElement};
+    use crate::atspi::snapshot::{cached_element, registered_store, AtspiSnapshot, CachedElement};
+    use crate::atspi::{AtspiIdentity, AtspiNode, TokenElement};
     use cua_driver_core::element_token::{token_for, ResolvedElement};
     use cua_driver_core::protocol::ToolResult;
 
@@ -193,12 +193,11 @@ mod token_window_scope_tests {
 
     #[test]
     fn a_proven_token_dispatches_to_its_own_element_while_another_window_is_retained() {
-        // Both windows' snapshots are retained: in the runtime store and in the
-        // (pid, window) side index.
-        let snapshots = Snapshots::new();
+        // Both windows' snapshots are retained.
+        let snapshots = registered_store("token-window-scope");
         let tokens =
             [(WINDOW_A, "/window_a/text"), (WINDOW_B, "/window_b/text")].map(|(window, path)| {
-                let payload = update_snapshot(PID, window, &[text_field(path)], &[]);
+                let payload = AtspiSnapshot::from_nodes_with_bounds(&[text_field(path)], &[]);
                 (snapshots.publish(PID as i32, window, payload), window, path)
             });
         let mut pid_only = Vec::new();
@@ -226,8 +225,6 @@ mod token_window_scope_tests {
         // The PID-only lookup the earlier dispatch used gives both tokens the same
         // window's element, so it acted on the wrong window for one of them.
         assert_eq!(pid_only[0], pid_only[1]);
-        forget_window(PID, WINDOW_A);
-        forget_window(PID, WINDOW_B);
     }
 
     #[test]

@@ -102,6 +102,7 @@ pub mod interactive_input;
 pub mod ipc;
 pub mod launch_guard;
 pub mod mcp_result;
+pub mod observations;
 pub mod os_backend;
 pub mod pacing;
 pub mod paths;
@@ -131,7 +132,6 @@ pub mod session_manifest;
 pub mod session_resources;
 pub mod session_tools;
 pub mod single_flight;
-pub mod snapshot_store;
 #[cfg(test)]
 pub(crate) mod snapshot_test_support;
 pub mod text_only;

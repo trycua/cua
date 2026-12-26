@@ -192,7 +192,7 @@ fn element_window_local_xy_blocking(
     element: crate::atspi::snapshot::CachedElement,
 ) -> Option<(f64, f64)> {
     let pid = u32::try_from(pid).ok()?;
-    // A different session can replace the window's side index. Use only the
+    // A different session may have read the window since. Use only the
     // retained snapshot's frame or this exact object's extents.
     let (screen_x, screen_y, width, height) = element.bounds.or_else(|| {
         crate::atspi::native::element_bounds_ref(

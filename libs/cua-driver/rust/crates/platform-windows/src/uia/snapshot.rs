@@ -2,11 +2,11 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::UiaNode;
-use cua_driver_core::snapshot_store::{SnapshotPayload, SnapshotStore};
+use cua_driver_core::observations::{Observations, SnapshotPayload};
 use windows::core::Interface;
 use windows::Win32::UI::Accessibility::{IAccessible, IUIAutomationElement};
 
-pub type Snapshots = SnapshotStore<UiaSnapshot>;
+pub type Snapshots = Observations<UiaSnapshot>;
 
 #[derive(Debug)]
 pub struct RetainedElement {

@@ -20,6 +20,7 @@ use tokio::time::Instant;
 use crate::{
     delivery::DeliveryMode,
     desktop_state::Dispatch,
+    observations::ReadText,
     protocol::{Content, ToolResult},
     tool::{RegistrySlot, ToolDef, ToolRegistry},
 };
@@ -908,7 +909,7 @@ async fn run_step(
         let mut result = registry.invoke(tool, args.clone()).await;
         let mut attempt = StepAttempt::Original;
         if result.is_error == Some(true) && tool == "click" {
-            if let Some((menu_args, note)) = menu_bar_route(&args, &result) {
+            if let Some((menu_args, note)) = menu_bar_route(registry, &args, &result) {
                 report["refound"] = json!(note);
                 result = registry.invoke("invoke_menu", menu_args.clone()).await;
                 attempt = StepAttempt::MenuRoute {
@@ -918,7 +919,9 @@ async fn run_step(
             }
         }
         if result.is_error == Some(true) && matches!(attempt, StepAttempt::Original) {
-            if let Some((retry, note)) = refind_stale_target(locator, &args, &result).await {
+            if let Some((retry, note)) =
+                refind_stale_target(registry, locator, &args, &result).await
+            {
                 report["refound"] = json!(note);
                 result = registry.invoke(tool, retry.clone()).await;
                 attempt = StepAttempt::Refound { args: retry, note };
@@ -1158,7 +1161,7 @@ fn typed_target_window(args: &Value) -> Option<Window> {
 
 /// The window a step's live `element_token` was taken of, when it names one.
 fn token_window(registry: &ToolRegistry, args: &Value) -> Option<Window> {
-    let (pid, window_id) = registry.window_for_token(args)?;
+    let (pid, window_id) = registry.observations().window_for_token(args)?;
     Some(Window {
         pid: i64::from(pid),
         window_id,
@@ -1452,10 +1455,17 @@ fn stale_element(result: &ToolResult) -> bool {
     .any(|needle| message.contains(needle))
 }
 
+/// The read that printed a token's row, while its text is remembered.
+fn printed_row(registry: &ToolRegistry, token: &str) -> Option<(ReadText, u64)> {
+    let (snapshot, row) = crate::element_token::parse_token(token)?;
+    Some((registry.observations().text(snapshot)?, row as u64))
+}
+
 /// Act again on a target whose element token went stale: find the element
 /// with the same role and label (exact, and unique) in the same window, and
 /// return the arguments with its fresh token plus a note saying so.
 async fn refind_stale_target(
+    registry: &ToolRegistry,
     locator: &Locator<'_>,
     args: &Value,
     result: &ToolResult,
@@ -1464,20 +1474,19 @@ async fn refind_stale_target(
         return None;
     }
     let token = args.get("element_token").and_then(Value::as_str)?;
-    let (snapshot_id, row) = token.split_once(':')?;
-    let row: u64 = row.parse().ok()?;
-    let stored = crate::window_state_view::snapshot_row(snapshot_id, row)?;
-    let (role, label) = row_role_and_label(&stored.line)?;
+    let (read, row) = printed_row(registry, token)?;
+    let line = crate::window_state_view::row_in(&read.markdown, row)?;
+    let (role, label) = row_role_and_label(line)?;
     let window = WindowSpec {
         pid: Some(
             args.get("pid")
                 .and_then(Value::as_i64)
-                .unwrap_or(stored.pid),
+                .unwrap_or(read.pid.into()),
         ),
         window_id: Some(
             args.get("window_id")
                 .and_then(Value::as_u64)
-                .unwrap_or(stored.window_id),
+                .unwrap_or(read.window_id),
         ),
         ..Default::default()
     };
@@ -1512,23 +1521,25 @@ async fn refind_stale_target(
 /// A click on a menu-bar item addressed by token is refused as outside the
 /// window: menu-bar menus are the app's, not the window's. Send it as
 /// invoke_menu with the path read off the item's ancestors instead.
-fn menu_bar_route(args: &Value, result: &ToolResult) -> Option<(Value, String)> {
+fn menu_bar_route(
+    registry: &ToolRegistry,
+    args: &Value,
+    result: &ToolResult,
+) -> Option<(Value, String)> {
     if !stale_element(result) {
         return None;
     }
     let token = args.get("element_token").and_then(Value::as_str)?;
-    let (snapshot_id, row) = token.split_once(':')?;
-    let row: u64 = row.parse().ok()?;
-    let path = crate::window_state_view::snapshot_menu_path(snapshot_id, row)?;
-    let stored = crate::window_state_view::snapshot_row(snapshot_id, row)?;
+    let (read, row) = printed_row(registry, token)?;
+    let path = crate::window_state_view::menu_path_in(&read.markdown, row)?;
     let pid = args
         .get("pid")
         .and_then(Value::as_i64)
-        .unwrap_or(stored.pid);
+        .unwrap_or(read.pid.into());
     let window_id = args
         .get("window_id")
         .and_then(Value::as_u64)
-        .unwrap_or(stored.window_id);
+        .unwrap_or(read.window_id);
     let mut menu_args = json!({ "pid": pid, "window_id": window_id, "path": path });
     if let Some(session) = args.get("session") {
         menu_args["session"] = session.clone();

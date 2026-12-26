@@ -7,7 +7,7 @@
 
 use crate::{
     action_record::RequestedDelivery, delivery::DeliveryMode, desktop_capture_scale::DesktopRead,
-    security_prompt::PromptInput, snapshot_store::NATIVE_WINDOW_PIXELS_ARG,
+    observations::NATIVE_WINDOW_PIXELS_ARG, security_prompt::PromptInput,
 };
 use cua_driver_contract::Platform;
 use serde_json::Value;

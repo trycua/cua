@@ -3,8 +3,8 @@
 
 use cua_driver_contract::Platform;
 use cua_driver_core::accessibility::Projection;
+use cua_driver_core::observations::{FrameUpdate, Rows, WindowGeometry};
 use cua_driver_core::os_backend::WindowImage;
-use cua_driver_core::snapshot_store::{FrameUpdate, Rows, WindowGeometry};
 
 #[cfg(test)]
 use cua_driver_core::tool::Tool;
@@ -168,7 +168,7 @@ fn record_screenshot_only_failure(
     session_id: Option<&str>,
     error: &super::px_frame::PxFrameError,
     capture_timed_out: bool,
-) -> cua_driver_core::snapshot_store::SnapshotUpdate {
+) -> cua_driver_core::observations::SnapshotUpdate {
     view.snapshot(
         snapshots,
         (target.0, u64::from(target.1)),
@@ -178,7 +178,7 @@ fn record_screenshot_only_failure(
     )
 }
 
-/// Choose which row update to pass to `SnapshotStore` for `window_scope`.
+/// Choose which row update to pass to `Observations` for `window_scope`.
 /// `NotFound` and `OwnerPidMismatch` must already have been refused before
 /// reaching snapshot storage. `AxUnresolved` retires stale AX element tokens
 /// while the caller still passes `frame_input` through unmodified so a
@@ -2321,8 +2321,8 @@ impl super::backend::Native {
 
         let focus_probe = || focused_element_description(pid, tree_result.as_ref());
         view.finish(
-            i64::from(pid),
-            u64::from(window_id),
+            &self.state.snapshots,
+            (pid, u64::from(window_id)),
             content,
             structured,
             Some(&focus_probe),
@@ -3273,7 +3273,9 @@ mod tests {
             total: 5005,
         };
         publish_capture_timings(&mut structured, &timings, None, true, true);
-        window_state_view::apply(&opts, &ctx, &mut content, &mut structured);
+        let store =
+            cua_driver_core::observations::Observations::<crate::ax::snapshot::AxSnapshot>::new();
+        window_state_view::apply(&store, &opts, &ctx, &mut content, &mut structured);
 
         assert!(structured.get("_note").is_none());
         assert_eq!(structured["capture_timed_out"], true);
@@ -3421,7 +3423,7 @@ mod tests {
                 timed_out,
             );
 
-            let result = view.finish(42, 7, content, structured, None, None);
+            let result = view.finish(&state.snapshots, (42, 7), content, structured, None, None);
             assert_ne!(result.is_error, Some(true));
             let body = result.structured_content.expect("structured content");
             assert_eq!(body["screenshot_frame_valid"], false);

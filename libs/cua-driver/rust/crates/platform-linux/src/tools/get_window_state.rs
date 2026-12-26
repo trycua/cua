@@ -3,8 +3,8 @@
 
 use cua_driver_contract::Platform;
 use cua_driver_core::accessibility::Projection;
+use cua_driver_core::observations::{FrameUpdate, Rows, WindowGeometry};
 use cua_driver_core::os_backend::WindowImage;
-use cua_driver_core::snapshot_store::{FrameUpdate, Rows, WindowGeometry};
 
 use crate::input::focus_guard::X as X11;
 
@@ -1078,12 +1078,11 @@ impl super::backend::Native {
                 // A walk for a different window retires this session's old rows.
                 let rows = match &tree_opt {
                     Some(tr) if binds_window && !observation_only => Rows::Replace(
-                        crate::atspi::snapshot::update_snapshot(pid, xid, &tr.nodes, &tr.bounds),
+                        crate::atspi::snapshot::AtspiSnapshot::from_nodes_with_bounds(
+                            &tr.nodes, &tr.bounds,
+                        ),
                     ),
-                    Some(_) if !observation_only => {
-                        crate::atspi::snapshot::forget_window(pid, xid);
-                        Rows::Retire
-                    }
+                    Some(_) if !observation_only => Rows::Retire,
                     _ => Rows::Keep,
                 };
                 let update = view.snapshot(
@@ -1379,7 +1378,14 @@ impl super::backend::Native {
                   |error|format!(" and no screenshot could be captured ({error})"));
                   format!("No content produced for window_id {xid}: the accessibility tree was skipped (include_accessibility_tree:false){reason}.")
                 });
-                view.finish(i64::from(pid), xid, content, structured, None, missing)
+                view.finish(
+                    &state.snapshots,
+                    (pid as i32, xid),
+                    content,
+                    structured,
+                    None,
+                    missing,
+                )
             }
             Ok(Err(e)) => ToolResult::error(format!("Capture error: {e}")),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -1570,7 +1576,7 @@ mod get_window_state_actions_tests {
 
     #[test]
     fn element_entry_mints_token_only_for_snapshot_members() {
-        use cua_driver_core::snapshot_store::SnapshotPayload;
+        use cua_driver_core::observations::SnapshotPayload;
 
         let unproven = node(vec!["click".to_owned()]);
         let entry = unproven.row(None).element(Some(7)).unwrap();

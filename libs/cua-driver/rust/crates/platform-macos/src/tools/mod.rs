@@ -1216,11 +1216,11 @@ mod pixel_focus_refusal_tests {
     use super::*;
     use crate::ax::snapshot::AxSnapshot;
     use cua_driver_core::authorization::PermissionMode;
+    use cua_driver_core::observations::NATIVE_WINDOW_PIXELS_ARG;
     use cua_driver_core::protocol::{Content, ToolResult};
     use cua_driver_core::session_authorization::{
         EffectiveAuthorizationContext, SessionAuthorizationRegistry, SessionModeCeiling,
     };
-    use cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG;
     use cua_driver_core::tool::{Tool, ToolDef};
     use std::time::Duration;
 
@@ -1927,12 +1927,7 @@ pub(crate) fn register_all_with_overlay_reason(
         host_owns_permission_ux,
         host_bundle_id,
     ));
-    {
-        let state = state.clone();
-        registry.set_token_window_resolver(Arc::new(move |args| {
-            state.snapshots.window_for_token(args)
-        }));
-    }
+    registry.set_observations(state.snapshots.clone());
     cursor_overlay::tools::bind_sessions(
         registry,
         state.cursor_registry.clone(),
@@ -1946,7 +1941,7 @@ pub(crate) fn register_all_with_overlay_reason(
     }
     // Share the element cache with the recording-hook layer so it can
     // resolve element_index → window-local screenshot coords for click.png.
-    cua_driver_core::snapshot_store::register_runtime_store(&state.snapshots);
+    cua_driver_core::observations::register_runtime_store(&state.snapshots);
     crate::recording_hooks::install();
 
     let sessions = state.session_config.clone();
@@ -2280,14 +2275,14 @@ mod cursor_overlay_facility_tests {
 #[cfg(test)]
 mod focus_click_tests {
     use crate::ax::snapshot::AxSnapshot;
-    use cua_driver_core::{os_backend::FocusClick, snapshot_store::SnapshotStore};
+    use cua_driver_core::{observations::Observations, os_backend::FocusClick};
 
     #[test]
     fn a_web_element_point_is_not_rescaled_by_the_screenshot_ratio() {
         // #9155: web_ax_focus_point returns native window pixels. Without the
         // marker, the driver multiplied them by the last screenshot's downscale
         // ratio (a miss), or refused when the latest read had no screenshot.
-        let store = SnapshotStore::new();
+        let store = Observations::new();
         let scale = |native| {
             let click = FocusClick {
                 pid: 1,

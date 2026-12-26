@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 use crate::{
     authorization::PermissionMode,
+    observations::Observations,
     protocol::ToolResult,
     session_authorization::{
         EffectiveAuthorizationContext, SessionAuthorizationRegistry, SessionModeCeiling,
@@ -137,12 +138,9 @@ impl Harness {
         }
         // Snapshot 1 is live and was taken of window 9 of pid 42; any other
         // token is stale.
-        registry.set_token_window_resolver(Arc::new(|args| {
-            args["element_token"]
-                .as_str()
-                .filter(|token| token.starts_with("s00000001:"))
-                .map(|_| (42, 9))
-        }));
+        let reads = Arc::new(Observations::new());
+        reads.publish_as(1, 42, 9, ());
+        registry.set_observations(reads);
         registry.register_session_tools();
         let registry = Arc::new(registry);
         registry.init_self_weak();

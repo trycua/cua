@@ -74,7 +74,7 @@ pub type PidFallbackWindowResolver = Arc<dyn Fn(i64) -> Option<u64> + Send + Syn
 pub type SnapshotWindowResolver = Arc<dyn Fn(i64, &str) -> Option<u64> + Send + Sync + 'static>;
 
 /// Call arguments -> who their `element_token` belonged to, and that process's
-/// current snapshots (see `SnapshotStore::token_owner`), so a stale refusal can
+/// current snapshots (see `Observations::token_owner`), so a stale refusal can
 /// name what is current instead of only saying the token is stale.
 pub type TokenPidResolver = Arc<dyn Fn(&Value) -> TokenOwner + Send + Sync + 'static>;
 /// What the platform knows about why a pid has no window, for the

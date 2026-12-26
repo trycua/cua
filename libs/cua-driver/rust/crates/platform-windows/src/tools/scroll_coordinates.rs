@@ -5,12 +5,12 @@
 
 use cua_driver_core::{
     call::Call,
+    observations::{Observations, SnapshotPayload},
     protocol::ToolResult,
-    snapshot_store::{SnapshotPayload, SnapshotStore},
 };
 
 pub(super) fn window_bitmap_point<S: SnapshotPayload>(
-    snapshots: &SnapshotStore<S>,
+    snapshots: &Observations<S>,
     call: &Call,
     pid: u32,
     window_id: u64,
@@ -43,7 +43,7 @@ mod tests {
 
     #[test]
     fn native_size_scroll_preserves_fractional_pixel_cast() {
-        let snapshots = SnapshotStore::new();
+        let snapshots = Observations::new();
         snapshots.publish_for_session(42, 7, Empty, Some("a"), Some(1.0));
         assert_eq!(
             window_bitmap_point(&snapshots, &args("a"), 42, 7, 1000.75, 650.25).unwrap(),
@@ -53,7 +53,7 @@ mod tests {
 
     #[test]
     fn scroll_uses_the_selected_window_and_session() {
-        let snapshots = SnapshotStore::new();
+        let snapshots = Observations::new();
         snapshots.publish_for_session(42, 7, Empty, Some("a"), Some(2.0));
         snapshots.publish_for_session(42, 8, Empty, Some("b"), Some(3.0));
         assert_eq!(
@@ -68,7 +68,7 @@ mod tests {
 
     #[test]
     fn scroll_refuses_missing_or_foreign_screenshot_context() {
-        let snapshots = SnapshotStore::<Empty>::new();
+        let snapshots = Observations::<Empty>::new();
         let refusal = window_bitmap_point(&snapshots, &args("a"), 42, 7, 10.0, 20.0).unwrap_err();
         assert_eq!(
             refusal.structured_content.unwrap()["code"],
@@ -80,7 +80,7 @@ mod tests {
 
     #[test]
     fn trusted_native_pixels_are_not_scaled_twice() {
-        let snapshots = SnapshotStore::new();
+        let snapshots = Observations::new();
         snapshots.publish_for_session(42, 7, Empty, Some("a"), Some(2.0));
         let native = Call::parse(&json!({"_session_id":"a", "_native_window_pixels":true}));
         assert_eq!(

@@ -1240,7 +1240,7 @@ mod registry_tools_tests {
             .unwrap();
         let received = received.lock().unwrap().clone().expect("click ran");
         assert_eq!(
-            received[cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG],
+            received[cua_driver_core::observations::NATIVE_WINDOW_PIXELS_ARG],
             serde_json::json!(true)
         );
     }

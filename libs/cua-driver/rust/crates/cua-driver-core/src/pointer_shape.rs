@@ -254,7 +254,8 @@ pub enum ProbeOutcome {
 /// and back.
 ///
 /// `still_idle` is asked before moving, repeatedly during the dwell, and
-/// before trusting the reading; the first `false` aborts. The pointer always
+/// before trusting the reading; the first `false` aborts. So does a stop by the
+/// person before the first move. The pointer always
 /// ends where it started, unless restoring is impossible (a backend whose
 /// warp fails on the way back); the caller should then stop probing.
 ///
@@ -269,7 +270,7 @@ pub fn probe_by_warp(
     if backend.names().probe.is_empty() || backend.names().system.is_empty() {
         return ProbeOutcome::Unsupported;
     }
-    if !still_idle() {
+    if !still_idle() || crate::desktop_state::check_abort().is_err() {
         return ProbeOutcome::Aborted;
     }
     let Some(home) = backend.pointer_position() else {

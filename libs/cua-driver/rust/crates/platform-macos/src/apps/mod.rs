@@ -1138,11 +1138,19 @@ pub(crate) fn invalidate_frontmost_pid_cache() {
     crate::windows::invalidate_window_description_cache();
 }
 
-fn install_frontmost_pid_observer() {
+/// Register the process-wide `NSWorkspace` activation, deactivation, hide,
+/// terminate, and session-switch observers once graphic access is available.
+///
+/// Subsequent calls after registration completes return after a single atomic
+/// `Once::is_completed` check with no IPC.
+pub(crate) fn ensure_frontmost_pid_observer() {
+    static INSTALL: Once = Once::new();
+    if INSTALL.is_completed() {
+        return;
+    }
     if !crate::session::has_graphic_access() {
         return;
     }
-    static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
         use objc2_app_kit::NSWorkspace;
         use objc2_foundation::{NSNotification, NSOperationQueue, NSString};
@@ -1227,7 +1235,7 @@ where
 /// polling or restoring focus immediately after an activation call
 /// [`frontmost_pid_fresh`].
 pub fn frontmost_pid() -> Option<i32> {
-    install_frontmost_pid_observer();
+    ensure_frontmost_pid_observer();
     frontmost_pid_cached_with(
         frontmost_pid_cache(),
         FRONTMOST_PID_CACHE_TTL,

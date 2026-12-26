@@ -204,6 +204,11 @@ pub(super) fn isolated() -> Option<&'static DesktopState> {
     DESKTOP.get().filter(|desktop| desktop.is_isolated())
 }
 
+/// The desktop once initialized, without creating it or requiring isolation.
+pub(super) fn initialized() -> Option<&'static DesktopState> {
+    DESKTOP.get()
+}
+
 pub(super) fn unpoisoned<T>(locked: Result<T, PoisonError<T>>) -> T {
     locked.unwrap_or_else(PoisonError::into_inner)
 }
@@ -583,34 +588,35 @@ struct ObserveDispatcher {
 
 impl ObserveDispatcher {
     fn cancel_pending(&self) {
-        self.watch_epoch.fetch_add(1, Ordering::AcqRel);
         let mut queue = unpoisoned(self.queue.lock());
+        self.watch_epoch.fetch_add(1, Ordering::AcqRel);
         queue.pending = None;
     }
 
     fn shutdown(&self) {
-        self.watch_epoch.fetch_add(1, Ordering::AcqRel);
         let mut queue = unpoisoned(self.queue.lock());
+        self.watch_epoch.fetch_add(1, Ordering::AcqRel);
         queue.shutdown = true;
         queue.pending = None;
     }
 
-    fn enqueue(self: &Arc<Self>, feeder: fn(Window), target: Window) {
+    fn record_pending(&self, feeder: fn(Window), target: Window) -> bool {
+        let mut queue = unpoisoned(self.queue.lock());
+        if queue.shutdown {
+            return false;
+        }
         let generation = self.watch_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        let should_spawn = {
-            let mut queue = unpoisoned(self.queue.lock());
-            if queue.shutdown {
-                return;
-            }
-            queue.pending = Some((feeder, target, generation));
-            if queue.running {
-                false
-            } else {
-                queue.running = true;
-                true
-            }
-        };
-        if !should_spawn {
+        queue.pending = Some((feeder, target, generation));
+        if queue.running {
+            false
+        } else {
+            queue.running = true;
+            true
+        }
+    }
+
+    fn enqueue(self: &Arc<Self>, feeder: fn(Window), target: Window) {
+        if !self.record_pending(feeder, target) {
             return;
         }
         let dispatcher = Arc::clone(self);
@@ -650,6 +656,9 @@ impl ObserveDispatcher {
                 continue;
             }
             if !can_claim_lane() {
+                continue;
+            }
+            if self.watch_epoch.load(Ordering::Acquire) != generation {
                 continue;
             }
             let _ctx = ObserveContextGuard::enter(Arc::clone(&self.watch_epoch), generation);
@@ -729,10 +738,10 @@ struct SourceEnd(&'static DesktopState, u64);
 
 impl Drop for SourceEnd {
     fn drop(&mut self) {
-        let (exited_handle, next_to_spawn) = {
+        let (exited_live, next_to_spawn) = {
             let mut state = self.0.lock();
-            let exited_handle = if state.live_source.as_ref().is_some_and(|l| l.id == self.1) {
-                state.live_source.take().and_then(|live| live.thread)
+            let exited_live = if state.live_source.as_ref().is_some_and(|l| l.id == self.1) {
+                state.live_source.take()
             } else {
                 None
             };
@@ -757,9 +766,9 @@ impl Drop for SourceEnd {
                     thread: None,
                 });
             }
-            (exited_handle, pending)
+            (exited_live, pending)
         };
-        drop(exited_handle);
+        drop(exited_live);
         if let Some(pending) = next_to_spawn {
             self.0.spawn_reserved_source(pending);
         }
@@ -794,6 +803,10 @@ impl DesktopState {
     /// at the first authorized view or action, never on discovery.
     pub fn install(&self, feed: fn(Window)) {
         self.lock().feeder.get_or_insert(feed);
+    }
+
+    pub(super) fn cancel_pending_observe(&self) {
+        self.observe.cancel_pending();
     }
 
     pub(super) fn watch(&self, target: Window) {
@@ -894,7 +907,13 @@ impl DesktopState {
     }
 
     fn spawn_reserved_source(&'static self, pending: PendingSource) {
-        let PendingSource { name, id, run, .. } = pending;
+        let PendingSource {
+            name,
+            id,
+            reported,
+            run,
+            ..
+        } = pending;
         match thread::Builder::new().name(name).spawn(move || {
             let _end = SourceEnd(self, id);
             run(Ready {
@@ -922,19 +941,50 @@ impl DesktopState {
             }
             Err(error) => {
                 tracing::warn!(%error, "could not spawn desktop event source thread");
-                {
-                    let mut state = self.lock();
-                    if state.live_source.as_ref().is_some_and(|l| l.id == id) {
-                        state.live_source = None;
-                    }
-                    if state.source == id {
-                        state.source = 0;
-                        self.set_connected(&mut state, false);
-                    }
-                }
-                self.notify();
+                self.fail_reserved_source(id, &reported);
             }
         }
+    }
+
+    fn fail_reserved_source(&self, id: u64, reported: &AtomicU8) {
+        let _ = reported.compare_exchange(
+            REPORT_PENDING,
+            REPORT_DISCONNECTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        let (failed_live, dropped_pending) = {
+            let mut state = self.lock();
+            let failed_live = if state.live_source.as_ref().is_some_and(|l| l.id == id) {
+                state.live_source.take()
+            } else {
+                None
+            };
+            let dropped_pending = if state.live_source.is_none() {
+                state.pending_source.take()
+            } else {
+                None
+            };
+            if let Some(ref next) = dropped_pending {
+                let _ = next.reported.compare_exchange(
+                    REPORT_PENDING,
+                    REPORT_DISCONNECTED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+            let dropped_current = dropped_pending
+                .as_ref()
+                .is_some_and(|next| next.id == state.source);
+            if state.source == id || dropped_current {
+                state.source = 0;
+                self.set_connected(&mut state, false);
+            }
+            (failed_live, dropped_pending)
+        };
+        drop(failed_live);
+        drop(dropped_pending);
+        self.notify();
     }
 
     fn join_stopping_source(&self, old_id: u64, mut thread: Option<JoinHandle<()>>) {
@@ -1056,7 +1106,12 @@ impl DesktopState {
                             reported,
                             deadline: now + limit,
                         },
-                        _ => FeedAction::Return(state.view.connected),
+                        _ => {
+                            if live_stalled || sync_wait.is_some_and(|limit| limit.is_zero()) {
+                                self.set_connected(&mut state, false);
+                            }
+                            FeedAction::Return(state.view.connected)
+                        }
                     }
                 } else {
                     self.plan_feed_transition(
@@ -1190,7 +1245,7 @@ impl DesktopState {
             reported: Arc::clone(&reported),
             run: Box::new(run),
         };
-        match state.live_source.as_mut() {
+        let action = match state.live_source.as_mut() {
             None => {
                 *dropped_pending = state.pending_source.take();
                 state.live_source = Some(LiveSource {
@@ -1237,9 +1292,6 @@ impl DesktopState {
                             timed_out,
                         };
                         if sync_wait.is_none() || stalled {
-                            if stalled {
-                                self.set_connected(state, false);
-                            }
                             FeedAction::Return(false)
                         } else {
                             FeedAction::Wait {
@@ -1262,7 +1314,21 @@ impl DesktopState {
                     }
                 }
             }
+        };
+        // Synchronous transitions that enter `wait_for_source` keep `connected`
+        // across a successful scope switch so `epoch` does not advance on a
+        // spurious disconnect; failure and timeout paths clear it. Non-blocking
+        // transitions and immediate `Return` actions never enter
+        // `wait_for_source`, so clear `connected` now before returning.
+        let disconnect = match &action {
+            FeedAction::Return(_) => true,
+            FeedAction::Spawn { wait, .. } | FeedAction::StopAndJoin { wait, .. } => wait.is_none(),
+            FeedAction::Wait { .. } => false,
+        };
+        if disconnect {
+            self.set_connected(state, false);
         }
+        action
     }
 
     fn set_connected(&self, state: &mut State, connected: bool) {
@@ -2106,18 +2172,7 @@ mod tests {
         // in `a_read_cannot_redirect_the_feeder_while_activation_is_starting`).
         let dispatcher = Arc::clone(&machine.observe);
         let enqueue = |target: Window| {
-            let generation = dispatcher.watch_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-            let spawn = {
-                let mut q = unpoisoned(dispatcher.queue.lock());
-                q.pending = Some((feeder, target, generation));
-                if q.running {
-                    false
-                } else {
-                    q.running = true;
-                    true
-                }
-            };
-            if spawn {
+            if dispatcher.record_pending(feeder, target) {
                 let d = Arc::clone(&dispatcher);
                 thread::spawn(move || d.run_loop_with(|| true));
             }
@@ -2182,18 +2237,7 @@ mod tests {
         machine.install(feeder);
         let dispatcher = Arc::clone(&machine.observe);
         let enqueue = |target: Window| {
-            let generation = dispatcher.watch_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-            let spawn = {
-                let mut q = unpoisoned(dispatcher.queue.lock());
-                q.pending = Some((feeder, target, generation));
-                if q.running {
-                    false
-                } else {
-                    q.running = true;
-                    true
-                }
-            };
-            if spawn {
+            if dispatcher.record_pending(feeder, target) {
                 let d = Arc::clone(&dispatcher);
                 thread::spawn(move || d.run_loop_with(|| true));
             }
@@ -2214,6 +2258,313 @@ mod tests {
         assert!(
             !recorded.contains(&21),
             "stale pending observe_target must be cancelled: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn observe_target_switch_to_stalled_replacement_disconnects() {
+        struct Harness {
+            machine: &'static DesktopState,
+            entered_tx: mpsc::SyncSender<()>,
+            release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+            feed_returned_tx: mpsc::SyncSender<bool>,
+        }
+        static HARNESS: OnceLock<Harness> = OnceLock::new();
+
+        fn feeder(target: Window) {
+            let h = HARNESS.get().unwrap();
+            let result =
+                h.machine
+                    .feed("obs-switch", target.pid, Duration::from_secs(5), |ready| {
+                        let _ = HARNESS.get().unwrap().entered_tx.try_send(());
+                        if let Some(rx) = HARNESS.get().unwrap().release_rx.lock().unwrap().take() {
+                            let _ = rx.recv_timeout(Duration::from_secs(2));
+                        }
+                        let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+                        if ready.up(true, move || {
+                            let _ = stop_tx.try_send(());
+                        }) {
+                            let _ = stop_rx.recv();
+                        }
+                    });
+            let _ = h.feed_returned_tx.try_send(result);
+        }
+
+        let machine: &'static DesktopState = Box::leak(Box::default());
+        let wait = Duration::from_secs(5);
+        assert!(machine.feed("initial", 1, wait, |ready| {
+            let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+            if ready.up(true, move || {
+                let _ = stop_tx.try_send(());
+            }) {
+                let _ = stop_rx.recv();
+            }
+        }));
+        let before = machine.snapshot();
+        assert!(before.connected);
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let (feed_returned_tx, feed_returned_rx) = mpsc::sync_channel::<bool>(1);
+        assert!(HARNESS
+            .set(Harness {
+                machine,
+                entered_tx,
+                release_rx: Mutex::new(Some(release_rx)),
+                feed_returned_tx,
+            })
+            .is_ok());
+
+        let dispatcher = Arc::clone(&machine.observe);
+        assert!(dispatcher.record_pending(feeder, Window { pid: 2, id: 20 }));
+        let worker = thread::spawn(move || dispatcher.run_loop_with(|| true));
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("replacement source entered Starting");
+        assert!(
+            !feed_returned_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("non-blocking feed must return while replacement stalls"),
+            "non-blocking switch to stalled replacement must report false"
+        );
+
+        let stalled = machine.snapshot();
+        assert!(
+            !stalled.connected,
+            "connected must drop to false while replacement stalls in Starting"
+        );
+        assert!(stalled.epoch > before.epoch);
+        let saw_disconnect = machine
+            .lock()
+            .changes
+            .iter()
+            .any(|&(epoch, _, event)| epoch > before.epoch && event == Event::Disconnected);
+        assert!(saw_disconnect, "Event::Disconnected must be emitted");
+
+        // Once the stalled replacement finishes setup, it reconnects cleanly.
+        release_tx.send(()).unwrap();
+        assert!(machine
+            .until(Instant::now() + Duration::from_secs(2), |s| s
+                .connected
+                .then_some(()))
+            .is_some());
+        assert!(!machine.feed("stop", 999, Duration::from_secs(2), |_| {}));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn pending_source_live_stalled_expiry_clears_connected() {
+        let machine: &'static DesktopState = Box::leak(Box::default());
+        let wait = Duration::from_secs(5);
+        assert!(machine.feed("s1", 1, wait, |ready| {
+            let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+            if ready.up(true, move || {
+                let _ = stop_tx.try_send(());
+            }) {
+                let _ = stop_rx.recv();
+            }
+        }));
+        let before = machine.snapshot();
+        assert!(before.connected);
+
+        let (s2_entered_tx, s2_entered_rx) = mpsc::sync_channel::<()>(1);
+        let (s2_release_tx, s2_release_rx) = mpsc::sync_channel::<()>(1);
+        let t2 = thread::spawn(move || {
+            machine.feed("s2", 2, wait, move |ready| {
+                let _ = s2_entered_tx.try_send(());
+                let _ = s2_release_rx.recv_timeout(Duration::from_secs(5));
+                let _ = ready.up(true, || {});
+            })
+        });
+        s2_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("s2 entered Starting");
+
+        let t3 = thread::spawn(move || machine.feed("s3", 3, wait, |_| {}));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !machine
+            .lock()
+            .pending_source
+            .as_ref()
+            .is_some_and(|p| p.scope == 3)
+        {
+            assert!(Instant::now() < deadline, "s3 must be queued as pending");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(machine.snapshot().connected);
+
+        thread::sleep(Duration::from_millis(25));
+        assert!(!machine.feed("s3-short", 3, Duration::from_millis(10), |_| {}));
+        assert!(
+            !machine.snapshot().connected,
+            "expired pending_source live_stalled branch must clear connected"
+        );
+        let saw_disconnect = machine
+            .lock()
+            .changes
+            .iter()
+            .any(|&(epoch, _, event)| epoch > before.epoch && event == Event::Disconnected);
+        assert!(saw_disconnect, "Event::Disconnected must be emitted");
+
+        s2_release_tx.send(()).unwrap();
+        let _ = t2.join().unwrap();
+        let _ = t3.join().unwrap();
+    }
+
+    #[test]
+    fn acquired_cancels_pending_observe_without_isolation() {
+        let machine = DesktopState::default();
+        assert!(!machine.is_isolated());
+
+        {
+            let mut queue = unpoisoned(machine.observe.queue.lock());
+            queue.running = true;
+        }
+        fn noop(_: Window) {}
+        assert!(!machine
+            .observe
+            .record_pending(noop, Window { pid: 5, id: 9 }));
+        let epoch_before = machine.observe.watch_epoch.load(Ordering::Acquire);
+
+        super::super::loan::acquired_on(None);
+        super::super::loan::acquired_on(Some(&machine));
+        assert!(!machine.is_isolated());
+        assert!(machine.observe.watch_epoch.load(Ordering::Acquire) > epoch_before);
+        assert!(unpoisoned(machine.observe.queue.lock()).pending.is_none());
+
+        // If `acquired_on` runs right as `can_claim_lane` succeeds, `feeder` is skipped.
+        let called = Arc::new(AtomicBool::new(false));
+        static CALLED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+        let _ = CALLED.set(Arc::clone(&called));
+        fn record_call(_: Window) {
+            CALLED.get().unwrap().store(true, Ordering::Release);
+        }
+        assert!(!machine
+            .observe
+            .record_pending(record_call, Window { pid: 6, id: 10 }));
+        let dispatcher = Arc::clone(&machine.observe);
+        let machine_ref = &machine;
+        dispatcher.run_loop_with(|| {
+            super::super::loan::acquired_on(Some(machine_ref));
+            true
+        });
+        assert!(!called.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn source_end_drops_running_stop_outside_state_lock() {
+        struct LockCheckGuard {
+            machine: &'static DesktopState,
+            unlocked: Arc<AtomicBool>,
+            done_tx: mpsc::SyncSender<()>,
+        }
+        impl Drop for LockCheckGuard {
+            fn drop(&mut self) {
+                let is_unlocked = self.machine.state.try_lock().is_ok();
+                self.unlocked.store(is_unlocked, Ordering::Release);
+                let _ = self.done_tx.try_send(());
+            }
+        }
+
+        let machine: &'static DesktopState = Box::leak(Box::default());
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let guard = LockCheckGuard {
+            machine,
+            unlocked: Arc::clone(&unlocked),
+            done_tx,
+        };
+        assert!(
+            machine.feed("self-exit", 1, Duration::from_secs(5), move |ready| {
+                let _ = ready.up(true, move || {
+                    let _ = &guard;
+                });
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            })
+        );
+
+        release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stop closure dropped when SourceEnd ran");
+        assert!(
+            unlocked.load(Ordering::Acquire),
+            "SourceEnd::drop must drop SourcePhase::Running(stop) outside state lock"
+        );
+    }
+
+    #[test]
+    fn spawn_failure_clears_pending_source_without_stranding() {
+        struct DropUnlocked {
+            machine: &'static DesktopState,
+            unlocked: Arc<AtomicBool>,
+        }
+        impl Drop for DropUnlocked {
+            fn drop(&mut self) {
+                self.unlocked
+                    .store(self.machine.state.try_lock().is_ok(), Ordering::Release);
+            }
+        }
+
+        let machine: &'static DesktopState = Box::leak(Box::default());
+        let reported_live = Arc::new(AtomicU8::new(REPORT_PENDING));
+        let reported_pending = Arc::new(AtomicU8::new(REPORT_PENDING));
+        let pending_dropped_unlocked = Arc::new(AtomicBool::new(false));
+        let guard = DropUnlocked {
+            machine,
+            unlocked: Arc::clone(&pending_dropped_unlocked),
+        };
+        {
+            let mut state = machine.lock();
+            state.sources = 2;
+            state.source = 2;
+            machine.set_connected(&mut state, true);
+            state.live_source = Some(LiveSource {
+                id: 1,
+                scope: 10,
+                phase: SourcePhase::Starting {
+                    started_at: Instant::now(),
+                    timed_out: false,
+                },
+                reported: Arc::clone(&reported_live),
+                thread: None,
+            });
+            state.pending_source = Some(PendingSource {
+                name: "pending".into(),
+                id: 2,
+                scope: 20,
+                reported: Arc::clone(&reported_pending),
+                run: Box::new(move |_| {
+                    let _ = &guard;
+                }),
+            });
+        }
+        let before = machine.snapshot();
+        assert!(before.connected);
+
+        machine.fail_reserved_source(1, &reported_live);
+
+        {
+            let state = machine.lock();
+            assert!(state.live_source.is_none());
+            assert!(state.pending_source.is_none());
+            assert_eq!(state.source, 0);
+            assert!(!state.view.connected);
+            assert!(state
+                .changes
+                .iter()
+                .any(|&(epoch, _, event)| epoch > before.epoch && event == Event::Disconnected));
+        }
+        assert_eq!(reported_live.load(Ordering::Acquire), REPORT_DISCONNECTED);
+        assert_eq!(
+            reported_pending.load(Ordering::Acquire),
+            REPORT_DISCONNECTED
+        );
+        assert!(
+            pending_dropped_unlocked.load(Ordering::Acquire),
+            "pending source must be dropped outside state lock"
         );
     }
 

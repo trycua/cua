@@ -348,6 +348,7 @@ fn window_description_cache_generation() -> u64 {
 
 fn record_window_description(description: &WindowDescription, expected_generation: u64) {
     crate::capture::ensure_display_reconfiguration_callback();
+    crate::apps::ensure_frontmost_pid_observer();
     let now = Instant::now();
     lock_window_description_cache().insert_at(description.clone(), expected_generation, now);
 }
@@ -361,6 +362,7 @@ fn record_window_descriptions(
         return;
     }
     crate::capture::ensure_display_reconfiguration_callback();
+    crate::apps::ensure_frontmost_pid_observer();
     let now = Instant::now();
     lock_window_description_cache().insert_batch_at(
         descriptions,
@@ -1535,6 +1537,32 @@ fn should_retain_all_descriptions(options: u32, retain_all_descriptions: bool) -
     retain_all_descriptions && options == kCGWindowListExcludeDesktopElements
 }
 
+fn accumulate_cache_candidate(
+    description: &WindowDescription,
+    admitted: bool,
+    full_snapshot_ids: Option<&mut std::collections::HashSet<u32>>,
+    cache_on_screen: &mut Vec<WindowDescription>,
+    cache_off_screen: &mut Vec<WindowDescription>,
+    capacity: usize,
+) {
+    if !is_cacheable_description(description) {
+        return;
+    }
+    if let Some(seen) = full_snapshot_ids {
+        seen.insert(description.window_id);
+    }
+    if !admitted {
+        return;
+    }
+    if description.is_on_screen {
+        if cache_on_screen.len() < capacity {
+            cache_on_screen.push(description.clone());
+        }
+    } else if cache_on_screen.len() + cache_off_screen.len() < capacity {
+        cache_off_screen.push(description.clone());
+    }
+}
+
 fn enumerate_windows_inner(
     options: u32,
     layers: LayerFilter,
@@ -1584,22 +1612,16 @@ fn enumerate_windows_inner(
         let Some(description) = parse_description(*item) else {
             continue;
         };
-        if let Some(seen) = &mut full_snapshot_ids {
-            seen.insert(description.window_id);
-        }
         let admitted = layers.admits(&description)
             && pid_filter.is_none_or(|wanted| wanted == description.pid);
-        if admitted && is_cacheable_description(&description) {
-            if description.is_on_screen {
-                if cache_on_screen.len() < WINDOW_DESCRIPTION_CACHE_CAPACITY {
-                    cache_on_screen.push(description.clone());
-                }
-            } else if cache_on_screen.len() + cache_off_screen.len()
-                < WINDOW_DESCRIPTION_CACHE_CAPACITY
-            {
-                cache_off_screen.push(description.clone());
-            }
-        }
+        accumulate_cache_candidate(
+            &description,
+            admitted,
+            full_snapshot_ids.as_mut(),
+            &mut cache_on_screen,
+            &mut cache_off_screen,
+            WINDOW_DESCRIPTION_CACHE_CAPACITY,
+        );
         if let Some(all) = &mut all_descriptions {
             if admitted {
                 all.push(description.clone());
@@ -3927,6 +3949,65 @@ mod tests {
         assert!(cache.get_at(2, t0).is_some());
         assert!(cache.get_at(4, t0).is_none());
         assert!(cache.get_at(5, t0).is_some());
+    }
+
+    #[test]
+    fn full_snapshot_prunes_collapsed_and_negative_layer_cached_windows() {
+        let t0 = Instant::now();
+        let mut cache = WindowDescriptionCache::new(WINDOW_DESCRIPTION_CACHE_TTL, 16);
+        let gen0 = cache.generation();
+        cache.insert_batch_at(
+            vec![
+                sample_cached_desc(10, 42, 0, true),
+                sample_cached_desc(11, 42, 0, true),
+                sample_cached_desc(12, 42, 0, true),
+                sample_cached_desc(13, 42, 8, true),
+                sample_cached_desc(14, 42, 0, true),
+            ],
+            gen0,
+            t0,
+            None,
+        );
+
+        let mut collapsed_zero = sample_cached_desc(10, 42, 0, true);
+        collapsed_zero.bounds.width = 0.0;
+        collapsed_zero.bounds.height = 0.0;
+        let negative_layer = sample_cached_desc(11, 42, -1, true);
+        let still_valid = sample_cached_desc(12, 42, 0, true);
+        let unadmitted_cacheable = sample_cached_desc(13, 42, 8, true);
+
+        let mut seen = std::collections::HashSet::new();
+        let mut on_screen = Vec::new();
+        let mut off_screen = Vec::new();
+        for (desc, admitted) in [
+            (&collapsed_zero, true),
+            (&negative_layer, true),
+            (&still_valid, true),
+            (&unadmitted_cacheable, false),
+        ] {
+            accumulate_cache_candidate(
+                desc,
+                admitted,
+                Some(&mut seen),
+                &mut on_screen,
+                &mut off_screen,
+                16,
+            );
+        }
+        assert!(!seen.contains(&10));
+        assert!(!seen.contains(&11));
+        assert!(seen.contains(&12));
+        assert!(seen.contains(&13));
+
+        on_screen.extend(off_screen);
+        let gen1 = cache.generation();
+        cache.insert_batch_at(on_screen, gen1, t0 + Duration::from_millis(10), Some(&seen));
+
+        assert!(cache.get_at(10, t0 + Duration::from_millis(20)).is_none());
+        assert!(cache.get_at(11, t0 + Duration::from_millis(20)).is_none());
+        assert!(cache.get_at(12, t0 + Duration::from_millis(20)).is_some());
+        assert!(cache.get_at(13, t0 + Duration::from_millis(20)).is_some());
+        assert!(cache.get_at(14, t0 + Duration::from_millis(20)).is_none());
     }
 
     #[test]

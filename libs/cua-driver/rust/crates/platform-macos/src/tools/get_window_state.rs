@@ -180,14 +180,17 @@ fn preflight_timeout_error(
     let budget_ms = budget.as_millis().min(u128::from(u64::MAX)) as u64;
     let reason = if busy {
         format!(
-            "WindowServer was still busy with an earlier window ownership lookup after              {budget_ms} ms"
+            "WindowServer was still busy with an earlier window ownership lookup after \
+             {budget_ms} ms"
         )
     } else {
         format!(
-            "window ownership preflight for window_id {window_id} timed out waiting for              WindowServer after {budget_ms} ms"
+            "window ownership preflight for window_id {window_id} timed out waiting for \
+             WindowServer after {budget_ms} ms"
         )
     };
-    let suggestion = "WindowServer is temporarily busy; retry get_window_state shortly or                       call list_windows once it responds.";
+    let suggestion = "WindowServer is temporarily busy; retry get_window_state shortly or \
+                      call list_windows once it responds.";
     ToolResult::error(format!("{reason}. {suggestion}")).with_structured(serde_json::json!({
         "code": "windowserver_busy",
         "reason": "preflight_timed_out",
@@ -6413,5 +6416,29 @@ mod post_capture_facts_tests {
         assert_eq!(out1, result);
         assert_eq!(out2, result);
         assert_eq!(live_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn preflight_timeout_error_has_no_double_spaces() {
+        for busy in [true, false] {
+            let err =
+                preflight_timeout_error(PID, WID, std::time::Duration::from_millis(125), 125, busy);
+            let msg = err
+                .content
+                .iter()
+                .find_map(|part| match part {
+                    Content::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .expect("timeout error text");
+            assert!(!msg.contains("  "), "busy={busy} msg={msg:?}");
+            assert!(!msg.contains('\n'), "busy={busy} msg={msg:?}");
+            let structured = err.structured_content.expect("structured payload");
+            let suggestion = structured["suggestion"].as_str().expect("suggestion");
+            assert!(
+                !suggestion.contains("  "),
+                "busy={busy} suggestion={suggestion:?}"
+            );
+        }
     }
 }

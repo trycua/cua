@@ -60,7 +60,7 @@ impl OsBackend for Native {
             .await
     }
     async fn click(&self, input: Input<Self, Click>) -> ToolResult {
-        let _invalidate = crate::windows::InvalidateWindowCacheGuard::on_drop();
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         self.deliver_click(input).await
     }
     /// The focus click already read the focused element back.

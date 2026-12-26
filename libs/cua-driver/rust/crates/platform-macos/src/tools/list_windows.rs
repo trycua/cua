@@ -9,8 +9,8 @@ pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, ToolResult> {
     let pid_filter = filter.pid.map(|v| v as i32);
     let on_screen_only = filter.on_screen_only;
     let enumeration = match pid_filter {
-        Some(pid) => crate::windows::shared_pid_windows_with_space_snapshot(pid, on_screen_only),
-        None => crate::windows::shared_listed_windows_with_space_snapshot(on_screen_only),
+        Some(pid) => crate::windows::pid_windows_with_space_snapshot(pid, on_screen_only),
+        None => crate::windows::listed_windows_with_space_snapshot(on_screen_only),
     };
     windows_from_enumeration(filter.app, enumeration, crate::window_kind::classify)
 }

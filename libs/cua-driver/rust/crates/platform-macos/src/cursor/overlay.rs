@@ -371,6 +371,25 @@ fn cursor_paints_on_a_display(
             .any(|geometry| tiles_have_pixels(&[cursor_tile(std::iter::once(state), geometry)]))
 }
 
+/// Collect fallback cursors in reverse iteration order for a pending pinned
+/// show, skipping the current owner and avoiding per-cursor rasterization when
+/// at most one cursor exists.
+fn collect_fallback_candidates_with(
+    map: &RenderMap,
+    owner: Option<&CursorKey>,
+    mut paints: impl FnMut(&RenderState) -> bool,
+) -> Vec<(CursorKey, Option<u64>)> {
+    if map.cursors.len() <= 1 {
+        return Vec::new();
+    }
+    map.cursors
+        .iter()
+        .rev()
+        .filter(|(k, rs)| owner != Some(*k) && paints(rs))
+        .map(|(k, rs)| (k.clone(), rs.core.pinned_wid))
+        .collect()
+}
+
 /// The first painting cursor the overlay can be shown for: one pinned to a
 /// live target, or a standalone one.
 fn showable_pin(
@@ -1137,7 +1156,8 @@ unsafe fn rebuild_surfaces(
         };
         surfaces.push(surface);
     }
-    // Main queue is FIFO: pending old-layer presentations finish before disposal.
+    // `dispose_surface` cancels any coalesced pending update for each old layer
+    // before closing and releasing its window on the main queue.
     for surface in old {
         dispose_surface(surface);
     }
@@ -1502,12 +1522,9 @@ fn render_loop(
                 fallback_candidates = OVERLAY
                     .read(|map| {
                         let displays = || surfaces.iter().map(|s| s.geometry);
-                        map.cursors
-                            .iter()
-                            .rev()
-                            .filter(|(_, rs)| cursor_paints_on_a_display(rs, displays()))
-                            .map(|(k, rs)| (k.clone(), rs.core.pinned_wid))
-                            .collect()
+                        collect_fallback_candidates_with(map, owner.as_ref(), |rs| {
+                            cursor_paints_on_a_display(rs, displays())
+                        })
                     })
                     .unwrap_or_default();
             }
@@ -3532,5 +3549,42 @@ mod tests {
                 promoted: "sessC".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn fallback_candidates_skip_single_cursor_and_current_owner() {
+        // `RenderMap::new` starts with only the default cursor (len == 1).
+        let mut map = empty_map();
+        assert_eq!(map.cursors.len(), 1);
+        assert!(collect_fallback_candidates_with(&map, None, |_| {
+            panic!("default single-cursor map must not rasterize fallback candidates")
+        })
+        .is_empty());
+
+        map.cursors.clear();
+        assert!(collect_fallback_candidates_with(&map, None, |_| {
+            panic!("empty map must not rasterize fallback candidates")
+        })
+        .is_empty());
+
+        let owner_a = "sessA".to_owned();
+        placed(&mut map, "sessA").core.pinned_wid = Some(10);
+        assert_eq!(map.cursors.len(), 1);
+        for owner in [Some(&owner_a), None] {
+            assert!(collect_fallback_candidates_with(&map, owner, |_| {
+                panic!("single-cursor map must not rasterize fallback candidates")
+            })
+            .is_empty());
+        }
+
+        placed(&mut map, "sessB").core.pinned_wid = Some(20);
+        placed(&mut map, "sessC").core.pinned_wid = Some(30);
+        let mut checked = Vec::new();
+        let candidates = collect_fallback_candidates_with(&map, Some(&owner_a), |rs| {
+            checked.push(rs.core.pinned_wid);
+            rs.core.pinned_wid != Some(30)
+        });
+        assert_eq!(checked, vec![Some(30), Some(20)]);
+        assert_eq!(candidates, vec![("sessB".to_owned(), Some(20))]);
     }
 }

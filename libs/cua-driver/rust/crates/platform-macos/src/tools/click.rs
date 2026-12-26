@@ -982,7 +982,6 @@ impl super::backend::Native {
             let cursor_key = super::cursor_tools::resolve_cursor_key(call);
             show_press(&self.state, &cursor_key, (x, y), None);
         }
-        crate::windows::invalidate_window_description_cache();
         let deliver_started = std::time::Instant::now();
         let pointer = button_named(button).unwrap_or(PointerButton::Left);
         let prompt = call.prompt;
@@ -1356,7 +1355,6 @@ impl super::backend::Native {
             known_front,
             focus_without_raise,
         );
-        crate::windows::invalidate_window_description_cache();
         let deliver_started = std::time::Instant::now();
         let result = KEY_FOCUS
             .suppressed_with_front(

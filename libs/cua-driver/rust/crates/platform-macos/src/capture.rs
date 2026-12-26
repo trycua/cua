@@ -937,16 +937,31 @@ pub(crate) fn window_display_scale(info: &crate::windows::WindowDescription) -> 
     f64::from(f32::from_bits(identity.point_pixel_scale))
 }
 
-/// A capture plan can supply dimensions for a foreground pointer action
-/// only while the entire live identity still matches. No screen read, AX
-/// query or second window lookup on a warm hit.
+/// Cached snapshot dimensions for a window whose full live
+/// [`WindowCaptureIdentity`] still matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CachedWindowDimensions {
+    pub(crate) size: (u32, u32),
+    /// Whether the cached capture plan has produced at least one verified
+    /// snapshot frame.
+    pub(crate) verified_snapshot: bool,
+}
+
+/// A cached snapshot capture plan can supply dimensions only while the entire
+/// live identity still matches. Foreground pointer actions reuse it directly
+/// with no screen read, AX query, or second window lookup on a warm hit;
+/// background callers must also verify `verified_snapshot` along with consent,
+/// Screen Recording, parent-window, and panel guards (matching
+/// [`computed_window_size`]).
 pub(crate) fn cached_window_dimensions(
     info: &crate::windows::WindowDescription,
-) -> Option<(u32, u32)> {
+) -> Option<CachedWindowDimensions> {
     let mode = WindowCaptureMode::Snapshot;
     let plan = lock_window_plan_cache().get_cloned_at(&(info.window_id, mode), Instant::now())?;
-    (plan.identity == window_capture_identity(info, mode))
-        .then(|| (plan.config.width(), plan.config.height()))
+    (plan.identity == window_capture_identity(info, mode)).then(|| CachedWindowDimensions {
+        size: (plan.config.width(), plan.config.height()),
+        verified_snapshot: plan.verified_snapshot.load(Ordering::Relaxed),
+    })
 }
 
 const WINDOW_PLAN_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -2857,7 +2872,9 @@ fn cached_window_parent_with(
 /// windows_epoch)` cache without guessing from the window title, so titled
 /// AppKit/Chromium/Electron child and modal windows still get accurate
 /// parent checks (#9254).
-fn query_window_parent_cached(window: &crate::windows::WindowDescription) -> Option<Option<u32>> {
+pub(crate) fn query_window_parent_cached(
+    window: &crate::windows::WindowDescription,
+) -> Option<Option<u32>> {
     static CACHE: OnceLock<Mutex<HashMap<u32, CachedWindowParent>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let snap = cua_driver_core::desktop_state::desktop().snapshot();
@@ -4730,7 +4747,7 @@ fn screenshot_main_display_sck(
 
 /// Skip an implicit capture that would make macOS show its one-time
 /// direct-capture consent over the user's window (CUA-1792).
-fn refuse_without_direct_capture_consent() -> anyhow::Result<()> {
+pub(crate) fn refuse_without_direct_capture_consent() -> anyhow::Result<()> {
     check_capture_consent_with(
         crate::capture_consent::capture_blocked_reason,
         invalidate_capture_caches,

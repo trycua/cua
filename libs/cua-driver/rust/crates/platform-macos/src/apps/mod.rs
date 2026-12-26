@@ -1068,8 +1068,6 @@ const FRONTMOST_PID_INVALIDATION_NOTIFICATIONS: &[&str] = &[
     "NSWorkspaceDidActivateApplicationNotification",
     "NSWorkspaceDidDeactivateApplicationNotification",
     "NSWorkspaceDidHideApplicationNotification",
-    "NSWorkspaceDidUnhideApplicationNotification",
-    "NSWorkspaceDidLaunchApplicationNotification",
     "NSWorkspaceDidTerminateApplicationNotification",
     "NSWorkspaceSessionDidBecomeActiveNotification",
     "NSWorkspaceSessionDidResignActiveNotification",
@@ -1077,13 +1075,10 @@ const FRONTMOST_PID_INVALIDATION_NOTIFICATIONS: &[&str] = &[
 
 /// Subset of `FRONTMOST_PID_INVALIDATION_NOTIFICATIONS` that can alter window
 /// existence, visibility, or session ownership. Focus activate/deactivate alone
-/// never changes window PID ownership or bounds and therefore clears
-/// `frontmost_pid_cache` and cached window-list snapshots (z-order) while
-/// preserving per-window ownership entries.
+/// never changes window PID ownership or bounds and therefore only clears
+/// `frontmost_pid_cache`.
 const WORKSPACE_WINDOW_INVALIDATION_NOTIFICATIONS: &[&str] = &[
     "NSWorkspaceDidHideApplicationNotification",
-    "NSWorkspaceDidUnhideApplicationNotification",
-    "NSWorkspaceDidLaunchApplicationNotification",
     "NSWorkspaceDidTerminateApplicationNotification",
     "NSWorkspaceSessionDidBecomeActiveNotification",
     "NSWorkspaceSessionDidResignActiveNotification",
@@ -1151,7 +1146,6 @@ fn lock_frontmost_pid_cache(
 /// mutating input dispatch).
 pub(crate) fn invalidate_frontmost_pid_cache() {
     lock_frontmost_pid_cache(frontmost_pid_cache()).invalidate();
-    crate::windows::invalidate_window_list_snapshots();
 }
 
 pub(crate) fn handle_workspace_invalidation_notification(name: &str) {

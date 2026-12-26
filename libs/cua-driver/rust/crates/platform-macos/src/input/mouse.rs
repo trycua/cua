@@ -142,6 +142,12 @@ fn dispatch_mouse_event(route: PostRoute, pid: i32, event: &CGEvent) {
     }
     // A click is recorded after its last event, so its own events never wait.
     order::FAST_CLICK.settle();
+    if matches!(
+        event.get_type(),
+        CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown
+    ) {
+        order::forget_click((route != PostRoute::Hid).then_some(pid));
+    }
     if matches!(route, PostRoute::SkyLight | PostRoute::SkyLightAndPublic) {
         super::skylight::post_to_pid(pid, event.as_ptr().cast());
     }

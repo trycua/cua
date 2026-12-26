@@ -318,18 +318,6 @@ impl super::backend::Native {
             cursor_key.clone(),
             cursor_overlay::OverlayCommand::SetPressed(false),
         );
-        if matches!(
-            &result,
-            Ok(Ok((
-                BackgroundDrag::Gesture | BackgroundDrag::SessionDropped,
-                _
-            )))
-        ) {
-            self.state
-                .cursor_registry
-                .update_position(&cursor_key, to_sx, to_sy);
-        }
-
         apps::invalidate_frontmost_pid_cache();
         if let Some(focus) = focus {
             focus.restore().await;
@@ -349,6 +337,14 @@ impl super::backend::Native {
             }
             other => other.map(|result| result.map(|(outcome, _)| outcome)),
         };
+        if matches!(
+            &result,
+            Ok(Ok(BackgroundDrag::Gesture | BackgroundDrag::SessionDropped))
+        ) {
+            self.state
+                .cursor_registry
+                .update_position(&cursor_key, to_sx, to_sy);
+        }
 
         let changes = snapshot.detect_async().await;
         apps::invalidate_frontmost_pid_cache();

@@ -596,6 +596,13 @@ fn decide_background_window(
         ExactWindowTarget,
     };
     crate::input::order::FAST_CLICK.settle();
+    if matches!(
+        action,
+        cua_driver_core::background_input::BackgroundAction::AxSemantic
+            | cua_driver_core::background_input::BackgroundAction::WindowPointer
+    ) {
+        crate::input::order::forget_click(Some(pid));
+    }
     let target = ExactWindowTarget { pid, window_id };
     let mut source = LiveFactSource::for_action(pid, window_id, element_ptr, action, locked_input)
         .with_initial_window(initial_window);

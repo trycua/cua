@@ -57,6 +57,16 @@ pub(crate) fn note_click(pid: i32, window_id: u32, point: (f64, f64)) {
     presses.insert(pid, press);
 }
 
+/// Forget the last left click in `pid`, or in every app: a later click or
+/// accessibility action can move the focus elsewhere, so keys no longer wait
+/// for the field of that click.
+pub(crate) fn forget_click(pid: Option<i32>) {
+    let mut presses = PRESSES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(presses) = presses.as_mut() {
+        presses.retain(|app, _| pid.is_some_and(|pid| *app != pid));
+    }
+}
+
 /// The click that keys sent to `pid` follow.
 #[derive(Debug, PartialEq)]
 enum Follows {
@@ -253,6 +263,16 @@ mod tests {
         assert!(clicked(follows(-71, None, now())), "keys sent to the app");
         note_click(-71, 5, (1.0, 2.0));
         assert_eq!(follows(-71, Some(5), now() + RECENT), Follows::Nothing);
+    }
+
+    #[test]
+    fn a_later_action_in_the_app_ends_the_wait_for_the_field() {
+        note_click(-77, 5, (1.0, 2.0));
+        note_click(-78, 5, (1.0, 2.0));
+        forget_click(Some(-77));
+        let now = Instant::now();
+        assert_eq!(follows(-77, Some(5), now), Follows::Nothing);
+        assert_ne!(follows(-78, Some(5), now), Follows::Nothing);
     }
 
     #[test]

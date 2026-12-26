@@ -301,9 +301,10 @@ jobs:
     # aarch64 variant automatically and the glibc floor holds on both arches.
     # The C deps below all exist in bullseye, including libwayland-dev for the
     # native Wayland backend (#1910).
-    # libpipewire is not part of that floor. These binaries omit portal-capture,
-    # and builds that enable it load libpipewire-0.3 at runtime, so hosts
-    # without it (Ubuntu 20.04 ships none) still run every other tool.
+    # libpipewire is not part of that floor. portal-capture declares the ABI it
+    # uses in Rust, so it needs none of bullseye's PipeWire 0.3.19 headers, and
+    # loads libpipewire-0.3 at runtime, so hosts without it (Ubuntu 20.04 ships
+    # none) still run every other tool.
     container:
       image: debian:11
     steps:
@@ -327,10 +328,8 @@ jobs:
           Acquire::http::Timeout "30";
           Acquire::https::Timeout "30";
           EOF
-          # PipeWire ScreenCast capture remains Nix/modern-build only because
-          # bullseye's 0.3.19 headers are too old for libspa-sys 0.10. Portal
-          # RemoteDesktop/libei input is pure Rust plus libxkbcommon and ships
-          # in these portable release binaries.
+          # Portal RemoteDesktop/libei input is pure Rust plus libxkbcommon, and
+          # portal ScreenCast capture is pure Rust, so neither adds a package.
           PACKAGES="git ca-certificates curl python3 build-essential pkg-config libx11-dev libxi-dev libxtst-dev libxext-dev libwayland-dev libxkbcommon-dev"
           apt_retry() {
             n=0
@@ -401,7 +400,7 @@ jobs:
             rust-cua-driver-rs-linux-${{ matrix.arch }}-
       - name: Build (release)
         working-directory: libs/cua-driver/rust
-        run: cargo build --locked -p cua-driver -p cursor-theme-cli -p cua-driver-sdk --release --features cua-driver/portal-input --target ${{ matrix.target }}
+        run: cargo build --locked -p cua-driver -p cursor-theme-cli -p cua-driver-sdk --release --features cua-driver/portal-input,cua-driver/portal-capture --target ${{ matrix.target }}
       - name: Build Electron-compatible Node runtime
         working-directory: libs/cua-driver
         run: |
@@ -1455,7 +1454,7 @@ jobs:
       rebuild_of_released_source: ${{ inputs.channel != 'nightly' && inputs.rebuild_sha != '' }}
 
   # Compile the test and report binaries in parallel with packaging. Linux
-  # needs the shipping portal-input feature, absent from the installer smoke.
+  # needs the shipping portal features, absent from the installer smoke.
   build-browser-tests:
     name: release gate / standalone browser tests
     needs: release-attribution-preflight

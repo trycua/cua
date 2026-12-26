@@ -52,7 +52,7 @@ for arch in "$@"; do
         -w /src/libs/cua-driver/rust "$RUST_IMAGE" bash -euc '
             apt-get update -qq
             apt-get install -y -qq --no-install-recommends pkg-config libx11-dev libxi-dev libxtst-dev libxext-dev libwayland-dev libxkbcommon-dev >/dev/null
-            cargo build --locked --release -p cua-driver --features cua-driver/portal-input
+            cargo build --locked --release -p cua-driver --features cua-driver/portal-input,cua-driver/portal-capture
             install -m 0755 /target/release/cua-driver /out/cua-driver'
     ls -l "$out/cua-driver"
 done

@@ -53,11 +53,8 @@ pkgs.rustPlatform.buildRustPackage {
   # Using -p cua-driver ensures Cargo only resolves Linux dependencies.
   #
   # Enable both portal capabilities so the Nix build pulls the GNOME/KDE
-  # portal stack (PipeWire ScreenCast per-window capture + libei
-  # RemoteDesktop input). nixpkgs provides a recent enough
-  # PipeWire (>= 0.3.40 needed by libspa-sys) and libei, so this feature
-  # builds fine here. Release builds enable portal input as well; keeping
-  # capture explicit here validates both halves of the split feature contract.
+  # portal stack (PipeWire ScreenCast capture + libei RemoteDesktop input),
+  # as the release builds do.
   cargoBuildFlags = [ "-p" "cua-driver" "--features" "portal-input,portal-capture" ];
   cargoTestFlags = [ "-p" "cua-driver" "--features" "portal-input,portal-capture" ];
 
@@ -69,27 +66,18 @@ pkgs.rustPlatform.buildRustPackage {
   # The `x11` crate (raw Xlib FFI for MPX multi-cursor drags) needs
   # libX11/libXi/libXtst via pkg-config. The Wayland-parity work
   # (round 2/3 — wayland::portal_screencast / wayland::libei) adds:
-  #   pipewire-sys 0.10 -> needs libpipewire-0.3 + libspa headers via
-  #                   pkg-config + bindgen (clang); libpipewire is loaded at
+  #   PipeWire     -> its ABI is declared in Rust; libpipewire is loaded at
   #                   runtime, not linked
   #   reis 0.7     -> pure Rust libei binding, but the workspace pulls
   #                   libei-dev transitively through ashpd's tokio feature
   nativeBuildInputs = with pkgs; [
     pkg-config
-    # bindgen needs a libclang at build time for the libpipewire / libspa
-    # SPA pod codegen. rust-bindgen also picks up `stdbool.h` etc. from
-    # clang's resource dir, not glibc.
-    rustPlatform.bindgenHook
   ];
   buildInputs = with pkgs; [
     libx11
     libxi
     libxtst
     libxext
-    # Wayland-parity additions: PipeWire is needed by the portal
-    # ScreenCast capture path (wayland::portal_screencast). pipewire
-    # already pulls libspa transitively in nixpkgs.
-    pipewire
     # libei via reis — same as the ashpd RemoteDesktop+EIS flow.
     libei
     # reis links its keyboard support directly against libxkbcommon.

@@ -4471,9 +4471,10 @@ async fn collect_visited_bounded_opts<'a>(
             .await
             .is_some()
         {
-            match within_half_budget(
-                settled.get_or_try_init(|| settle_woken_chromium_tree(conn, &app, root)),
-            )
+            match within_half_budget(settled.done.get_or_try_init(|| {
+                let started = *settled.started.get_or_init(tokio::time::Instant::now);
+                settle_woken_chromium_tree(conn, &app, root, started)
+            }))
             .await
             {
                 Some(Ok(_)) => false,
@@ -4877,12 +4878,12 @@ async fn collect_visited_bounded_opts<'a>(
     // budget polling again on every call. Seeing a child of the document
     // is direct evidence of publication. A different frame cannot settle
     // this one, and a cut-short probe alone still leaves the cell empty.
-    if !settled.initialized()
+    if !settled.done.initialized()
         && visited
             .iter()
             .any(|v| v.in_web_doc && scoped_frame.is_none_or(|frame| v.frame_ordinal == frame))
     {
-        let _ = settled.set(());
+        let _ = settled.done.set(());
     }
     if truncation.is_none() && !huge_containers.is_empty() {
         for (count, at) in &huge_containers {
@@ -5447,8 +5448,9 @@ fn is_indexable_capabilities(
 
 // ── Public (sync) entry points ───────────────────────────────────────────────
 
-/// Longest wait for a woken Chromium tree to publish its page. A tab without
-/// content (about:blank) never does, and costs this once per process.
+/// How long a woken Chromium tree gets to publish its page, counted from the
+/// first walk that waited for it. A tab without content (about:blank) never
+/// does, and costs this once per window.
 const CHROMIUM_TREE_SETTLE: Duration = Duration::from_millis(500);
 const CHROMIUM_TREE_POLL: Duration = Duration::from_millis(25);
 
@@ -5473,13 +5475,14 @@ enum SettlePending {
 /// the window chrome. Every probe shares the settle deadline, so a slow
 /// accessibility service costs at most that, never the walk's budget.
 ///
-/// `Err` when the wait proved nothing because it got less than its full
-/// window or no answer; the caller retries it on its next walk. A page that
-/// stays empty for the full window (about:blank) is final.
+/// `Err` when the page has had less than [`CHROMIUM_TREE_SETTLE`] since
+/// `started` or gave no answer; the caller retries it on its next walk. A page
+/// still empty after that (about:blank) is final.
 async fn settle_woken_chromium_tree(
     conn: &AccessibilityConnection,
     app: &AccessibleProxy<'_>,
     root: &RawObjectRef,
+    started: tokio::time::Instant,
 ) -> std::result::Result<(), SettlePending> {
     let window = CHROMIUM_TREE_SETTLE.min(remaining_budget() / 2);
     let until = tokio::time::Instant::now() + window;
@@ -5490,24 +5493,39 @@ async fn settle_woken_chromium_tree(
                 Some(_) => return Ok(()),
                 None => return Err(SettlePending::ToolkitUnknown),
             }
-            loop {
-                match web_document_populated(conn, root).await {
-                    Some(true) => return Ok(()),
-                    Some(false) => {}
-                    None => return Err(SettlePending::Chromium),
-                }
-                if tokio::time::Instant::now() + CHROMIUM_TREE_POLL >= until {
-                    dlog!("woken Chromium tree published no web content in time; walking it as is");
-                    return if window < CHROMIUM_TREE_SETTLE {
-                        Err(SettlePending::Chromium)
-                    } else {
-                        Ok(())
-                    };
-                }
-                tokio::time::sleep(CHROMIUM_TREE_POLL).await;
-            }
+            poll_web_document(started, until, || web_document_populated(conn, root)).await
         })
         .await
+}
+
+/// Poll `populated` until it holds, `until` passes, or the page has had
+/// [`CHROMIUM_TREE_SETTLE`] since `started`. A default 1 s walk cannot wait
+/// that long itself, so its next walk ends the settle with one probe.
+async fn poll_web_document<F>(
+    started: tokio::time::Instant,
+    until: tokio::time::Instant,
+    mut populated: impl FnMut() -> F,
+) -> std::result::Result<(), SettlePending>
+where
+    F: std::future::Future<Output = Option<bool>>,
+{
+    let settled_at = started + CHROMIUM_TREE_SETTLE;
+    loop {
+        match populated().await {
+            Some(true) => return Ok(()),
+            Some(false) => {}
+            None => return Err(SettlePending::Chromium),
+        }
+        if tokio::time::Instant::now() + CHROMIUM_TREE_POLL >= settled_at.min(until) {
+            dlog!("woken Chromium tree published no web content in time; walking it as is");
+            return if until < settled_at {
+                Err(SettlePending::Chromium)
+            } else {
+                Ok(())
+            };
+        }
+        tokio::time::sleep(CHROMIUM_TREE_POLL).await;
+    }
 }
 
 /// Whether any web document under `root` has children, found with one
@@ -5612,9 +5630,15 @@ where
 /// The settle of one window or application root of a process, run once.
 type OnceKey = (u32, String, String);
 
-fn once_per(pid: u32, root: &RawObjectRef) -> std::sync::Arc<tokio::sync::OnceCell<()>> {
-    static ONCE: OnceLock<Mutex<HashMap<OnceKey, std::sync::Arc<tokio::sync::OnceCell<()>>>>> =
-        OnceLock::new();
+#[derive(Default)]
+struct Settle {
+    /// When a walk first waited for the page.
+    started: OnceLock<tokio::time::Instant>,
+    done: tokio::sync::OnceCell<()>,
+}
+
+fn once_per(pid: u32, root: &RawObjectRef) -> std::sync::Arc<Settle> {
+    static ONCE: OnceLock<Mutex<HashMap<OnceKey, std::sync::Arc<Settle>>>> = OnceLock::new();
     let key = (pid, root.name.clone(), root.path.clone());
     ONCE.get_or_init(Default::default)
         .lock()
@@ -15067,7 +15091,7 @@ mod budget_tests {
         };
         let pid = u32::MAX - 4;
         let owner = once_per(pid, &root);
-        let settling = owner.get_or_try_init(|| async {
+        let settling = owner.done.get_or_try_init(|| async {
             tokio::time::sleep(Duration::from_secs(5)).await;
             Ok::<(), ()>(())
         });
@@ -15076,7 +15100,8 @@ mod budget_tests {
             tokio::time::Instant::now() + Duration::from_millis(400),
             async {
                 let joined =
-                    within_half_budget(joiner.get_or_try_init(|| async { Ok::<(), ()>(()) })).await;
+                    within_half_budget(joiner.done.get_or_try_init(|| async { Ok::<(), ()>(()) }))
+                        .await;
                 (joined.is_none(), remaining_budget())
             },
         );
@@ -15098,11 +15123,12 @@ mod budget_tests {
         };
         let pid = u32::MAX - 2;
         once_per(pid, &window("/frame/1"))
+            .done
             .get_or_init(|| async {})
             .await;
-        assert!(once_per(pid, &window("/frame/1")).initialized());
+        assert!(once_per(pid, &window("/frame/1")).done.initialized());
         assert!(
-            !once_per(pid, &window("/frame/2")).initialized(),
+            !once_per(pid, &window("/frame/2")).done.initialized(),
             "a second window of a woken pid must still get its own settle"
         );
     }
@@ -15115,13 +15141,55 @@ mod budget_tests {
         };
         let pid = u32::MAX - 3;
         let _ = once_per(pid, &root)
+            .done
             .get_or_try_init(|| async { Err::<(), ()>(()) })
             .await;
-        assert!(!once_per(pid, &root).initialized());
+        assert!(!once_per(pid, &root).done.initialized());
         let _ = once_per(pid, &root)
+            .done
             .get_or_try_init(|| async { Ok::<(), ()>(()) })
             .await;
-        assert!(once_per(pid, &root).initialized());
+        assert!(once_per(pid, &root).done.initialized());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_page_gets_the_full_settle_across_walks_and_is_then_final() {
+        use tokio::time::Instant;
+        let started = Instant::now();
+        // A default 1 s walk waits just under half its budget and stays
+        // pending, even when its last probe is within one poll of the settle.
+        let cut_short = started + Duration::from_millis(490);
+        assert!(matches!(
+            poll_web_document(started, cut_short, || async { Some(false) }).await,
+            Err(SettlePending::Chromium)
+        ));
+        tokio::time::sleep_until(started + CHROMIUM_TREE_SETTLE).await;
+        let second = Instant::now();
+        let until = second + Duration::from_millis(450);
+        assert!(poll_web_document(started, until, || async { Some(false) })
+            .await
+            .is_ok());
+        assert_eq!(
+            second.elapsed(),
+            Duration::ZERO,
+            "the next walk waited again"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_page_published_late_in_the_settle_is_still_waited_for() {
+        let started = tokio::time::Instant::now();
+        let published = Duration::from_millis(425);
+        let until = started + CHROMIUM_TREE_SETTLE;
+        assert!(poll_web_document(started, until, || async {
+            Some(started.elapsed() >= published)
+        })
+        .await
+        .is_ok());
+        assert!(
+            started.elapsed() >= published,
+            "the walk started before the page"
+        );
     }
 
     #[test]

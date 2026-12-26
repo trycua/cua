@@ -7,12 +7,14 @@
 //! adapters supply mechanical save, focus and restore steps; X11 supplies
 //! activate and report steps.
 
+use std::cell::Cell;
 use std::time::Instant;
 
 use anyhow::Result;
 
 use crate::desktop::{Compositor, Desktop};
 use crate::input::{ForegroundOptions, ForegroundReport, Request};
+use crate::wayland::PointerButton;
 use cua_driver_core::desktop_state::foreground;
 use cua_driver_core::desktop_state::{DesktopMode, Window};
 use cua_driver_core::screen_lock::{admit, LockScope};
@@ -34,6 +36,9 @@ pub fn admit_lock(scope: LockScope, focused: Option<bool>) -> Result<()> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestoreMode {
     RestorePrevious,
+    /// The target is focused and confirmed as for `RestorePrevious`, and keeps
+    /// the focus once the body succeeded. A failed body gives it back.
+    KeepFocused,
     /// The body activates the target itself and leaves it focused.
     LeaveFocused,
 }
@@ -45,24 +50,38 @@ pub struct ForegroundPolicy {
     pub typing: RestoreMode,
     /// `press_key` with or without modifiers.
     pub key: RestoreMode,
-    /// `click`.
+    /// `click` with the left or middle button.
     pub click: RestoreMode,
+    /// `click` with the right button, which opens a context menu that giving
+    /// focus back would close. The X11 restore detects that menu and keeps the
+    /// target focused. A Wayland client cannot see another client's popups, so
+    /// there the button decides.
+    pub context_click: RestoreMode,
     /// Double clicks, `scroll` and `drag`.
     pub gesture: RestoreMode,
-    /// Right clicks and `set_value`, whose input opens a menu or popup that
-    /// giving focus back would close. The X11 restore detects that popup and
-    /// keeps the target focused; the Wayland adapters cannot.
+    /// `invoke_menu` and `set_value`, whose action opens a menu or popup that
+    /// giving focus back would close, as for `context_click`.
     pub menu: RestoreMode,
     /// The browser setup and consent flows, which act for the driver rather
     /// than the agent.
     pub setup: RestoreMode,
 }
 
+impl ForegroundPolicy {
+    /// What a click of the X11-numbered `button` does with the focus it took.
+    pub fn click_of(self, button: u8) -> RestoreMode {
+        match PointerButton::from(button) {
+            PointerButton::Right => self.context_click,
+            PointerButton::Left | PointerButton::Middle => self.click,
+        }
+    }
+}
+
 /// The one table of foreground restore rules. XWayland takes the X11 input
 /// routes, so it reads the X11 row. Pass a niri claim through
 /// [`Desktop::attested`] first.
 pub fn foreground_policy(desktop: Desktop) -> ForegroundPolicy {
-    use RestoreMode::{LeaveFocused as Leave, RestorePrevious as Restore};
+    use RestoreMode::{KeepFocused as Keep, LeaveFocused as Leave, RestorePrevious as Restore};
     // X11 detects popups at restore. Wayland leaves them focused. Only niri
     // can also give focus back after native Wayland gestures.
     let native = matches!(desktop, Desktop::Wayland(_));
@@ -70,6 +89,7 @@ pub fn foreground_policy(desktop: Desktop) -> ForegroundPolicy {
         typing: Restore,
         key: Restore,
         click: Restore,
+        context_click: if native { Keep } else { Restore },
         gesture: if native && desktop != Desktop::Wayland(Compositor::Niri) {
             Leave
         } else {
@@ -92,8 +112,9 @@ pub fn session_policy() -> ForegroundPolicy {
 /// verified toplevel on one live connection and restores any prior active
 /// toplevel afterwards. Global input is refused when no adapter can confirm
 /// it. On X11 [`with_x11_foreground`] activates the window and restores the
-/// prior focus afterwards. [`RestoreMode::LeaveFocused`] runs `body` as it is:
-/// it activates the target itself and leaves it focused.
+/// prior focus afterwards. [`RestoreMode::KeepFocused`] skips that restore once
+/// `body` succeeded. [`RestoreMode::LeaveFocused`] runs `body` as it is: it
+/// activates the target itself and leaves it focused.
 pub fn with_target_foreground<T>(
     req: Request<'_>,
     pid: u32,
@@ -103,6 +124,7 @@ pub fn with_target_foreground<T>(
 ) -> Result<T> {
     let req = Request {
         target: Some(Window { pid, id: window_id }),
+        keep_focus: mode == RestoreMode::KeepFocused,
         ..req
     };
     if let RestoreMode::LeaveFocused = mode {
@@ -134,7 +156,7 @@ pub fn with_target_foreground<T>(
 /// activation or the body failed, since focus may have moved either way,
 /// unless the body opened a menu: the target then keeps the focus and the
 /// report names the menu ([`ForegroundReport::menu_open`]).
-/// [`RestoreMode::LeaveFocused`] leaves the target active.
+/// The other modes leave the target active.
 pub fn with_x11_foreground<T>(
     req: Request<'_>,
     xid: u64,
@@ -192,7 +214,8 @@ pub fn with_x11_foreground<T>(
 }
 
 /// [`foreground::transaction`] for a Linux input request: it holds the desktop
-/// lane for the request's action, and the body's own requests borrow it.
+/// lane for the request's action, and the body's own requests borrow it. When
+/// the request keeps the focus, a body that succeeded skips `restore`.
 pub(crate) fn transaction<A, S, T>(
     req: Request<'_>,
     adapter: &mut A,
@@ -201,18 +224,27 @@ pub(crate) fn transaction<A, S, T>(
     body: impl FnOnce(Request<'_>) -> Result<T>,
     restore: impl FnOnce(&mut A, S, Instant) -> Result<()>,
 ) -> Result<T> {
+    let kept = Cell::new(false);
     foreground::transaction(
         || hold_transaction(req),
         adapter,
         save,
         focus,
         |lease| {
-            body(Request {
+            let value = body(Request {
                 transaction: lease.or(req.transaction),
+                keep_focus: false,
                 ..req
-            })
+            })?;
+            kept.set(req.keep_focus);
+            Ok(value)
         },
-        restore,
+        |adapter, saved, cleanup| {
+            if kept.get() {
+                return Ok(());
+            }
+            restore(adapter, saved, cleanup)
+        },
     )
 }
 
@@ -239,6 +271,63 @@ mod tests {
     }
 
     #[test]
+    fn a_native_wayland_right_click_keeps_the_focus_other_clicks_give_back() {
+        let compositors = [
+            Compositor::Injected,
+            Compositor::Hyprland,
+            Compositor::Niri,
+            Compositor::Other,
+        ];
+        let (left, middle, right) = (1, 2, 3);
+        for compositor in compositors {
+            let native = foreground_policy(Desktop::Wayland(compositor));
+            assert_eq!(native.click_of(right), RestoreMode::KeepFocused);
+            for desktop in [Desktop::XWayland(compositor), Desktop::X11] {
+                // The X11 restore looks for the menu itself.
+                let x11 = foreground_policy(desktop);
+                assert_eq!(x11.click_of(right), RestoreMode::RestorePrevious);
+            }
+            for button in [left, middle] {
+                assert_eq!(native.click_of(button), RestoreMode::RestorePrevious);
+            }
+        }
+    }
+
+    #[test]
+    fn a_kept_focus_is_given_back_only_when_the_body_failed() {
+        let run = |keep_focus, fails: bool| {
+            let mut events = Vec::new();
+            let sent = transaction(
+                Request {
+                    keep_focus,
+                    ..Request::default()
+                },
+                &mut events,
+                |_| Ok(Some("prior")),
+                |events, _| {
+                    events.push("focus");
+                    Ok(())
+                },
+                |req| {
+                    // A nested confirmation decides for itself.
+                    assert!(!req.keep_focus);
+                    anyhow::ensure!(!fails, "the press was refused");
+                    Ok(())
+                },
+                |events, _, _| {
+                    events.push("restore");
+                    Ok(())
+                },
+            );
+            assert_eq!(sent.is_err(), fails);
+            events
+        };
+        assert_eq!(run(true, false), ["focus"]);
+        assert_eq!(run(true, true), ["focus", "restore"]);
+        assert_eq!(run(false, false), ["focus", "restore"]);
+    }
+
+    #[test]
     fn x11_restores_every_action_and_wayland_all_but_menus_and_gestures_off_niri() {
         let compositors = [
             Compositor::Injected,
@@ -253,6 +342,7 @@ mod tests {
                 policy.typing,
                 policy.key,
                 policy.click,
+                policy.context_click,
                 policy.gesture,
                 policy.menu,
                 policy.setup,

@@ -515,6 +515,7 @@ class VM {
                 vncURL: vncInfo,
                 resolution: vmDirContext.config.display,
                 vmName: vmDirContext.name,
+                linuxClipboard: getOSType() == "linux" && hostDevices.clipboard,
                 copyFromGuest: { [weak self] in
                     guard let self else { throw ClipboardSyncError.unavailable }
                     try await self.copyClipboardFromGuest()

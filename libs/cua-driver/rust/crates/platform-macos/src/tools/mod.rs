@@ -583,10 +583,21 @@ pub(crate) struct BackgroundGateRefusal {
 pub(crate) struct PreGatheredAx {
     pub(crate) ax: crate::ax::exact_target::AxBackgroundFacts,
     pub(crate) focused_window: Option<crate::ax::exact_target::AxWindowId>,
+    pub(crate) count_competing_keyboard: bool,
     pub(crate) connected: bool,
     pub(crate) epoch: u64,
     pub(crate) windows_epoch: u64,
     pub(crate) started: std::time::Instant,
+}
+
+fn action_counts_competing_keyboard(
+    action: cua_driver_core::background_input::BackgroundAction,
+) -> bool {
+    use cua_driver_core::background_input::BackgroundAction;
+    matches!(
+        action,
+        BackgroundAction::InsertText | BackgroundAction::GenericKey
+    )
 }
 
 impl From<BackgroundGateRefusal> for cua_driver_core::protocol::ToolResult {
@@ -679,24 +690,35 @@ fn decide_background_window_with_ax(
     }
 }
 
+#[derive(Clone, Copy)]
+struct RetryWindowSnapshot {
+    connected: bool,
+    epoch: u64,
+    windows_epoch: u64,
+}
+
 /// Choose whether `LiveFactSource::gather` may reuse a prior
 /// `WindowDescription` instead of calling `describe_window`. On retries, reuse
 /// is allowed only while the desktop observer remained connected across both
-/// attempts, `windows_epoch` is unchanged, and the prior gather observed
-/// `WindowServerOwnership::SamePid`.
+/// attempts, both `epoch` (which advances on `Event::Configure` for
+/// `AXMoved`/`AXResized`) and `windows_epoch` are unchanged, and the prior
+/// gather observed `WindowServerOwnership::SamePid`.
 fn reusable_retry_window(
     initial_window: Option<crate::windows::WindowDescription>,
     prior_window: Option<&crate::windows::WindowDescription>,
     prior_same_pid: bool,
-    prior_windows_epoch: u64,
-    prior_connected: bool,
-    connected: bool,
-    windows_epoch: u64,
+    prior: RetryWindowSnapshot,
+    current: RetryWindowSnapshot,
 ) -> Option<crate::windows::WindowDescription> {
     if let Some(window) = initial_window {
         return Some(window);
     }
-    if connected && prior_connected && prior_same_pid && prior_windows_epoch == windows_epoch {
+    if current.connected
+        && prior.connected
+        && prior_same_pid
+        && prior.epoch == current.epoch
+        && prior.windows_epoch == current.windows_epoch
+    {
         return prior_window.cloned();
     }
     None
@@ -704,8 +726,9 @@ fn reusable_retry_window(
 
 #[cfg(test)]
 mod retry_window_tests {
-    use super::reusable_retry_window;
+    use super::{action_counts_competing_keyboard, reusable_retry_window, RetryWindowSnapshot};
     use crate::windows::{WindowBounds, WindowDescription};
+    use cua_driver_core::background_input::BackgroundAction;
 
     fn desc(window_id: u32, pid: i32) -> WindowDescription {
         WindowDescription {
@@ -725,16 +748,87 @@ mod retry_window_tests {
         }
     }
 
+    fn snap(connected: bool, epoch: u64, windows_epoch: u64) -> RetryWindowSnapshot {
+        RetryWindowSnapshot {
+            connected,
+            epoch,
+            windows_epoch,
+        }
+    }
+
     #[test]
     fn retry_reuses_prior_window_only_when_connected_same_pid_and_epoch_unchanged() {
         let prior = desc(10, 42);
         let initial = desc(10, 42);
-        assert!(reusable_retry_window(Some(initial), None, false, 0, false, false, 9).is_some());
-        assert!(reusable_retry_window(None, Some(&prior), true, 5, true, true, 5).is_some());
-        assert!(reusable_retry_window(None, Some(&prior), false, 5, true, true, 5).is_none());
-        assert!(reusable_retry_window(None, Some(&prior), true, 5, false, true, 5).is_none());
-        assert!(reusable_retry_window(None, Some(&prior), true, 5, true, false, 5).is_none());
-        assert!(reusable_retry_window(None, Some(&prior), true, 5, true, true, 6).is_none());
+        assert!(reusable_retry_window(
+            Some(initial),
+            None,
+            false,
+            snap(false, 0, 0),
+            snap(false, 1, 9)
+        )
+        .is_some());
+        assert!(reusable_retry_window(
+            None,
+            Some(&prior),
+            true,
+            snap(true, 3, 5),
+            snap(true, 3, 5)
+        )
+        .is_some());
+        assert!(reusable_retry_window(
+            None,
+            Some(&prior),
+            false,
+            snap(true, 3, 5),
+            snap(true, 3, 5)
+        )
+        .is_none());
+        assert!(reusable_retry_window(
+            None,
+            Some(&prior),
+            true,
+            snap(false, 3, 5),
+            snap(true, 3, 5)
+        )
+        .is_none());
+        assert!(reusable_retry_window(
+            None,
+            Some(&prior),
+            true,
+            snap(true, 3, 5),
+            snap(false, 3, 5)
+        )
+        .is_none());
+        assert!(reusable_retry_window(
+            None,
+            Some(&prior),
+            true,
+            snap(true, 3, 5),
+            snap(true, 4, 5)
+        )
+        .is_none());
+        assert!(reusable_retry_window(
+            None,
+            Some(&prior),
+            true,
+            snap(true, 3, 5),
+            snap(true, 3, 6)
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn competing_keyboard_flag_matches_keyboard_actions() {
+        assert!(action_counts_competing_keyboard(
+            BackgroundAction::InsertText
+        ));
+        assert!(action_counts_competing_keyboard(
+            BackgroundAction::GenericKey
+        ));
+        assert!(!action_counts_competing_keyboard(
+            BackgroundAction::WindowPointer
+        ));
     }
 }
 
@@ -804,12 +898,8 @@ impl LiveFactSource {
         action: cua_driver_core::background_input::BackgroundAction,
         locked_input: bool,
     ) -> Self {
-        use cua_driver_core::background_input::BackgroundAction;
         Self {
-            count_competing_keyboard: matches!(
-                action,
-                BackgroundAction::InsertText | BackgroundAction::GenericKey
-            ),
+            count_competing_keyboard: action_counts_competing_keyboard(action),
             count_locked_siblings: locked_input,
             ..Self::new(pid, window_id, element_ptr)
         }
@@ -843,10 +933,16 @@ impl cua_driver_core::background_retry::FactSource for LiveFactSource {
             self.initial_window.take(),
             self.last_window.as_ref(),
             self.last_window_same_pid,
-            self.last_windows_epoch,
-            self.last_connected,
-            snap.connected,
-            snap.windows_epoch,
+            RetryWindowSnapshot {
+                connected: self.last_connected,
+                epoch: self.last_epoch,
+                windows_epoch: self.last_windows_epoch,
+            },
+            RetryWindowSnapshot {
+                connected: snap.connected,
+                epoch: snap.epoch,
+                windows_epoch: snap.windows_epoch,
+            },
         );
         let (facts, window, focused_window) =
             crate::ax::exact_target::gather_background_facts_with_window(
@@ -1225,6 +1321,9 @@ pub(crate) async fn gate_background_window_with_ax(
     Result<BackgroundGateOutcome, BackgroundGateRefusal>,
     cua_driver_core::protocol::ToolResult,
 > {
+    let needs_competing_keyboard = action_counts_competing_keyboard(action);
+    let initial_ax = initial_ax
+        .filter(|pre| !locked_input && pre.count_competing_keyboard == needs_competing_keyboard);
     if element_ptr.is_none() && !locked_input {
         if let (Some(desc), Some(pre)) = (&initial_window, &initial_ax) {
             if desc.window_id == window_id {

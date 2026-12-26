@@ -796,7 +796,7 @@ pub(crate) fn gather_background_facts_for(
 
 /// AX-side portion of [`BackgroundTargetFacts`], gathered without querying
 /// `describe_window` so `aim_at_pixel` can overlap it with WindowServer's
-/// `px_frame` resolution via `tokio::join!`.
+/// `px_frame` resolution when window ownership is already cached.
 #[derive(Debug, Clone)]
 pub(crate) struct AxBackgroundFacts {
     pub(crate) ax_window_present: bool,
@@ -849,7 +849,7 @@ pub(crate) fn gather_ax_background_facts(
     count_locked_siblings: bool,
 ) -> (AxBackgroundFacts, Option<AxWindowId>) {
     super::responsiveness::install_default_messaging_timeout();
-    let app = Ax::app(pid);
+    let app = (pid > 0).then(|| Ax::app(pid)).flatten();
     let mut app_unresponsive = false;
     let mut records = Vec::new();
     let mut all_windows_read = false;

@@ -527,6 +527,7 @@ fn handle_raw_event(raw: RawAxEvent) {
                 .as_deref()
                 .and_then(|el| unsafe { bindings::copy_bool_attr(*el, "AXModal") });
             if ax_modal == Some(true) {
+                crate::cursor::overlay::request_repin();
                 Event::Modal(window)
             } else {
                 let window_id = id as u32;
@@ -551,6 +552,7 @@ fn handle_raw_event(raw: RawAxEvent) {
                     return;
                 }
                 if is_current_generation(raw.generation) {
+                    crate::cursor::overlay::request_repin();
                     desktop().notice(Event::Open(window), Some(rect));
                 }
                 return;
@@ -604,6 +606,7 @@ fn handle_raw_event(raw: RawAxEvent) {
         // or revoking an active focus loan.
         "AXSheetCreated" => {
             invalidate_cache_for_ax_notification("AXSheetCreated", id, false);
+            crate::cursor::overlay::request_repin();
             Event::WindowList
         }
         _ => return,

@@ -91,17 +91,21 @@ fn order_state() -> u64 {
     OVERLAY_ORDER.load(Ordering::Acquire) & 3
 }
 
-fn settle_show(request: Option<u64>, ordered: bool) {
+fn settle_show_in(order: &AtomicU64, request: Option<u64>, ordered: bool) {
     let Some(request) = request else {
         return;
     };
     let settled = if ordered { ORDERED_IN } else { ORDERED_OUT };
-    let _ = OVERLAY_ORDER.compare_exchange(
+    let _ = order.compare_exchange(
         (request << 2) | SHOW_REQUESTED,
         (request << 2) | settled,
         Ordering::AcqRel,
         Ordering::Acquire,
     );
+}
+
+fn settle_show(request: Option<u64>, ordered: bool) {
+    settle_show_in(&OVERLAY_ORDER, request, ordered);
 }
 
 /// Re-order the overlay above its pinned window. Call after raising a window
@@ -129,6 +133,10 @@ pub(crate) fn request_repin() {
 ///
 /// An activation of this process never moves another window over the overlay.
 fn repin_on_application_activation(activated_pid: i32, own_pid: i32) {
+    // `apps::ensure_frontmost_pid_observer` listens on its own serial
+    // `NSOperationQueue`; invalidate before waking the pin worker so a repin
+    // delivered first never reads the pre-activation frontmost pid.
+    crate::apps::invalidate_frontmost_pid_cache();
     if activated_pid != own_pid {
         request_repin();
     }
@@ -628,6 +636,14 @@ fn parked_wait_timeout(
         timeout = timeout.min(wait.max(MIN_PARKED_WAIT));
     }
     timeout
+}
+
+/// Whether a display refit request or reconfiguration generation bump is
+/// already queued, so `render_loop` must bypass `recv_timeout` instead of
+/// parking until `IDLE_PARKED_WAIT` after its `Wake` message was drained or
+/// dropped.
+fn has_pending_refit(refit_raised: bool, current_generation: u64, seen_generation: u64) -> bool {
+    refit_raised || current_generation != seen_generation
 }
 
 /// Whether `render_loop` should call `display_layout::active_layout` on this
@@ -1386,7 +1402,12 @@ fn render_loop(
         // pinned show is still waiting to settle) the fallback display check.
         let callback_active =
             display_callback_registered && crate::ax::main_thread::main_queue_available();
-        let (first_msg, hover_poll_tick) = if continuous_tick_needed {
+        let pending_refit = has_pending_refit(
+            OVERLAY.refit.is_raised(),
+            crate::capture::display_reconfig_generation(),
+            seen_display_generation,
+        );
+        let (first_msg, hover_poll_tick) = if continuous_tick_needed || pending_refit {
             (None, hover_poll_needed)
         } else {
             let poll_display = !callback_active
@@ -1539,7 +1560,7 @@ fn render_loop(
             if should_poll_hover {
                 drop(cursors);
                 let pointer = hardware_cursor_position();
-                last_hover_poll = Some(now);
+                last_hover_poll = Some(Instant::now());
                 cursors = OVERLAY.cursors();
                 let Some(map) = cursors.as_mut() else {
                     break;
@@ -2396,11 +2417,13 @@ impl<T> PinCoalescer<T> {
             .take()
     }
 
-    fn release_in_flight(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .in_flight = false;
+    /// Atomically release `in_flight` and take any queued pending item under
+    /// the same lock so a concurrent `enqueue` cannot slip between cancelling
+    /// pending work and clearing `in_flight`.
+    fn cancel_pending_and_release_in_flight(&self) -> Option<T> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight = false;
+        state.pending.take()
     }
 
     #[cfg(test)]
@@ -2552,23 +2575,61 @@ fn dispatch_apply_pin_on_main(payload: PinDispatchPayload, action: ResolvedPinAc
     }
 }
 
-fn run_pin_worker_loop() {
-    struct WorkerPanicGuard {
-        armed: bool,
-    }
-    impl Drop for WorkerPanicGuard {
-        fn drop(&mut self) {
-            if self.armed {
-                PIN_COALESCER.release_in_flight();
+/// On unwind out of `run_pin_worker_loop`, settle any in-flight show request as
+/// not ordered so `OVERLAY_ORDER` cannot remain stuck in `SHOW_REQUESTED`, then
+/// release `in_flight` or reschedule the worker if a newer pin arrived.
+struct WorkerPanicGuard<'a, T, S, R>
+where
+    S: FnMut(Option<u64>, bool),
+    R: FnMut(),
+{
+    armed: bool,
+    request: Option<u64>,
+    coalescer: &'a PinCoalescer<T>,
+    settle: S,
+    reschedule: R,
+}
+
+impl<T, S, R> Drop for WorkerPanicGuard<'_, T, S, R>
+where
+    S: FnMut(Option<u64>, bool),
+    R: FnMut(),
+{
+    fn drop(&mut self) {
+        if self.armed {
+            (self.settle)(self.request, false);
+            if self.coalescer.complete_or_reschedule() {
+                (self.reschedule)();
             }
         }
     }
+}
 
+fn run_pin_worker_thread(rx: std::sync::mpsc::Receiver<()>, mut run: impl FnMut()) {
+    while rx.recv().is_ok() {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut run)) {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic payload");
+            tracing::error!(panic = detail, "macOS cursor overlay: pin worker panicked");
+        }
+    }
+}
+
+fn run_pin_worker_loop() {
     loop {
         let Some(payload) = PIN_COALESCER.take_pending_or_finish() else {
             break;
         };
-        let mut panic_guard = WorkerPanicGuard { armed: true };
+        let mut panic_guard = WorkerPanicGuard {
+            armed: true,
+            request: payload.request,
+            coalescer: &PIN_COALESCER,
+            settle: settle_show,
+            reschedule: schedule_pin_worker,
+        };
         if !pin_payload_is_current(payload.surface_generation, payload.order_epoch) {
             settle_show(payload.request, false);
             panic_guard.armed = false;
@@ -2615,11 +2676,8 @@ fn schedule_pin_worker() {
         let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
         match std::thread::Builder::new()
             .name("cua-overlay-pin".into())
-            .spawn(move || {
-                while rx.recv().is_ok() {
-                    run_pin_worker_loop();
-                }
-            }) {
+            .spawn(move || run_pin_worker_thread(rx, run_pin_worker_loop))
+        {
             Ok(_) => Some(tx),
             Err(error) => {
                 tracing::warn!("macOS cursor overlay: failed to spawn pin worker: {error}");
@@ -2627,16 +2685,16 @@ fn schedule_pin_worker() {
             }
         }
     });
-    match tx {
-        Some(tx) => {
-            if let Err(std::sync::mpsc::TrySendError::Disconnected(())) = tx.try_send(()) {
-                cancel_pending_pin();
-                PIN_COALESCER.release_in_flight();
-            }
-        }
-        None => {
-            cancel_pending_pin();
-            PIN_COALESCER.release_in_flight();
+    let disconnected = match tx {
+        Some(tx) => matches!(
+            tx.try_send(()),
+            Err(std::sync::mpsc::TrySendError::Disconnected(()))
+        ),
+        None => true,
+    };
+    if disconnected {
+        if let Some(cancelled) = PIN_COALESCER.cancel_pending_and_release_in_flight() {
+            settle_show(cancelled.request, false);
         }
     }
 }
@@ -2806,9 +2864,14 @@ mod tests {
     fn another_apps_activation_requests_a_repin_and_our_own_does_not() {
         let _serial = REPIN_TEST_LOCK.lock().unwrap();
         take_repin_request();
+        let gen0 = crate::apps::frontmost_pid_cache_generation();
         repin_on_application_activation(100, 100);
+        let gen1 = crate::apps::frontmost_pid_cache_generation();
+        assert_ne!(gen1, gen0);
         assert!(!take_repin_request());
         repin_on_application_activation(200, 100);
+        let gen2 = crate::apps::frontmost_pid_cache_generation();
+        assert_ne!(gen2, gen1);
         assert!(take_repin_request());
     }
 
@@ -4434,5 +4497,168 @@ mod tests {
             t0 + Duration::from_millis(79)
         ));
         assert!(hover_poll_due(true, Some(t0), t0 + HOVER_POLL_INTERVAL));
+    }
+
+    #[test]
+    fn pin_coalescer_cancel_pending_and_release_in_flight_is_atomic() {
+        let coalescer: PinCoalescer<(u64, Option<u64>)> = PinCoalescer::new();
+        assert!(coalescer.enqueue((10, Some(1)), |_, next| next));
+        assert!(coalescer.is_in_flight());
+
+        assert_eq!(
+            coalescer.cancel_pending_and_release_in_flight(),
+            Some((10, Some(1)))
+        );
+        assert!(!coalescer.is_in_flight());
+        assert_eq!(coalescer.take_pending_or_finish(), None);
+        assert!(!coalescer.is_in_flight());
+
+        assert!(coalescer.enqueue((20, None), |_, next| next));
+        assert_eq!(coalescer.take_pending_or_finish(), Some((20, None)));
+        assert!(coalescer.is_in_flight());
+        assert_eq!(coalescer.cancel_pending_and_release_in_flight(), None);
+        assert!(!coalescer.is_in_flight());
+        assert!(coalescer.enqueue((30, Some(2)), |_, next| next));
+    }
+
+    #[test]
+    fn worker_panic_guard_settles_show_reschedules_pending_and_worker_survives() {
+        // 1. Armed panic with no pending work settles SHOW_REQUESTED -> ORDERED_OUT
+        //    and releases in_flight without rescheduling.
+        let coalescer: PinCoalescer<u64> = PinCoalescer::new();
+        let order = AtomicU64::new((7 << 2) | SHOW_REQUESTED);
+        assert!(coalescer.enqueue(1, |_, next| next));
+        assert_eq!(coalescer.take_pending_or_finish(), Some(1));
+        let reschedules = std::cell::Cell::new(0usize);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = WorkerPanicGuard {
+                armed: true,
+                request: Some(7),
+                coalescer: &coalescer,
+                settle: |req, ordered| settle_show_in(&order, req, ordered),
+                reschedule: || reschedules.set(reschedules.get() + 1),
+            };
+            panic!("boom without pending");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(order.load(Ordering::Acquire), (7 << 2) | ORDERED_OUT);
+        assert_eq!(reschedules.get(), 0);
+        assert!(!coalescer.is_in_flight());
+
+        // 2. Armed panic with a newer pending item settles the panicked request,
+        //    keeps in_flight set, and reschedules exactly once.
+        let order = AtomicU64::new((8 << 2) | SHOW_REQUESTED);
+        assert!(coalescer.enqueue(2, |_, next| next));
+        assert_eq!(coalescer.take_pending_or_finish(), Some(2));
+        assert!(!coalescer.enqueue(3, |_, next| next));
+        let reschedules = std::cell::Cell::new(0usize);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = WorkerPanicGuard {
+                armed: true,
+                request: Some(8),
+                coalescer: &coalescer,
+                settle: |req, ordered| settle_show_in(&order, req, ordered),
+                reschedule: || reschedules.set(reschedules.get() + 1),
+            };
+            panic!("boom with pending");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(order.load(Ordering::Acquire), (8 << 2) | ORDERED_OUT);
+        assert_eq!(reschedules.get(), 1);
+        assert!(coalescer.is_in_flight());
+        assert_eq!(coalescer.take_pending_or_finish(), Some(3));
+
+        // 3. Disarmed guard does not settle, reschedule, or release in_flight.
+        let order = AtomicU64::new((9 << 2) | SHOW_REQUESTED);
+        let reschedules = std::cell::Cell::new(0usize);
+        {
+            let mut guard = WorkerPanicGuard {
+                armed: true,
+                request: Some(9),
+                coalescer: &coalescer,
+                settle: |req, ordered| settle_show_in(&order, req, ordered),
+                reschedule: || reschedules.set(reschedules.get() + 1),
+            };
+            guard.armed = false;
+        }
+        assert_eq!(order.load(Ordering::Acquire), (9 << 2) | SHOW_REQUESTED);
+        assert_eq!(reschedules.get(), 0);
+        assert!(coalescer.is_in_flight());
+
+        // 4. `run_pin_worker_thread` catches a panic, stays alive, and runs the
+        //    rescheduled payload delivered on `sync_channel(1)`.
+        let worker_coalescer = Arc::new(PinCoalescer::<(u64, Option<u64>)>::new());
+        let worker_order = Arc::new(AtomicU64::new((11 << 2) | SHOW_REQUESTED));
+        let completed = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let mut tx_for_reschedule = Some(tx.clone());
+        let wc = Arc::clone(&worker_coalescer);
+        let wo = Arc::clone(&worker_order);
+        let done = Arc::clone(&completed);
+
+        assert!(worker_coalescer.enqueue((100, Some(11)), |_, next| next));
+        tx.try_send(()).expect("initial wake");
+        drop(tx);
+
+        let handle = std::thread::spawn(move || {
+            run_pin_worker_thread(rx, || {
+                while let Some((wid, req)) = wc.take_pending_or_finish() {
+                    let mut guard = WorkerPanicGuard {
+                        armed: true,
+                        request: req,
+                        coalescer: &wc,
+                        settle: |r, ordered| settle_show_in(&wo, r, ordered),
+                        reschedule: || {
+                            if let Some(ref sender) = tx_for_reschedule {
+                                let _ = sender.try_send(());
+                            }
+                        },
+                    };
+                    if wid == 100 {
+                        assert!(!wc.enqueue((200, Some(12)), |_, next| next));
+                        panic!("simulated worker panic");
+                    }
+                    assert_eq!(wo.load(Ordering::Acquire), (11 << 2) | ORDERED_OUT);
+                    wo.store((12 << 2) | SHOW_REQUESTED, Ordering::Release);
+                    settle_show_in(&wo, req, true);
+                    done.lock().unwrap().push(wid);
+                    guard.armed = false;
+                    drop(guard);
+                    tx_for_reschedule.take();
+                }
+            });
+        });
+        handle.join().expect("worker thread must survive panic");
+        assert_eq!(*completed.lock().unwrap(), vec![200]);
+        assert_eq!(worker_order.load(Ordering::Acquire), (12 << 2) | ORDERED_IN);
+        assert!(!worker_coalescer.is_in_flight());
+    }
+
+    #[test]
+    fn pending_refit_bypasses_idle_park_after_wake_drain() {
+        assert!(!has_pending_refit(false, 3, 3));
+        assert!(has_pending_refit(true, 3, 3));
+        assert!(has_pending_refit(false, 4, 3));
+
+        let refit = cursor_overlay::Request::default();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(4);
+        let seen_generation = 5u64;
+        assert!(!refit.take());
+        refit.raise();
+        tx.try_send(OverlayMsg::Wake).expect("queue wake");
+        let _drained: Vec<_> = rx.try_iter().collect();
+        assert!(rx.try_recv().is_err());
+
+        assert!(has_pending_refit(
+            refit.is_raised(),
+            seen_generation,
+            seen_generation
+        ));
+        assert!(refit.take());
+        assert!(!has_pending_refit(
+            refit.is_raised(),
+            seen_generation,
+            seen_generation
+        ));
     }
 }

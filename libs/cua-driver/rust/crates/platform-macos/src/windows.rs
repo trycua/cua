@@ -2507,7 +2507,7 @@ pub(crate) fn panel_key_recipient(pid: i32, window: u32) -> Option<i32> {
 
 type ProcessStartStamp = (u64, u64);
 
-const MAX_PANEL_SERVICE_CACHE_ENTRIES: usize = 256;
+const MAX_PANEL_SERVICE_CACHE_ENTRIES: usize = 2048;
 const PANEL_SERVICE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 struct CachedPanelService {
@@ -2548,9 +2548,17 @@ impl PanelServiceCache {
     fn remember(&mut self, pid: i32, stamp: ProcessStartStamp, is_panel: bool, now: Instant) {
         if !self.entries.contains_key(&pid) && self.entries.len() >= MAX_PANEL_SERVICE_CACHE_ENTRIES
         {
-            if let Some((&oldest, _)) = self.entries.iter().min_by_key(|(_, entry)| entry.last_used)
-            {
-                self.entries.remove(&oldest);
+            self.entries.retain(|_, entry| {
+                now.checked_duration_since(entry.fetched_at)
+                    .unwrap_or(Duration::ZERO)
+                    < PANEL_SERVICE_CACHE_TTL
+            });
+            if self.entries.len() >= MAX_PANEL_SERVICE_CACHE_ENTRIES {
+                if let Some((&oldest, _)) =
+                    self.entries.iter().min_by_key(|(_, entry)| entry.last_used)
+                {
+                    self.entries.remove(&oldest);
+                }
             }
         }
         self.clock = self.clock.wrapping_add(1);

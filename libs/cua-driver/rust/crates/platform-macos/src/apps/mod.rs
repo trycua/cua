@@ -1148,6 +1148,11 @@ pub(crate) fn invalidate_frontmost_pid_cache() {
     lock_frontmost_pid_cache(frontmost_pid_cache()).invalidate();
 }
 
+#[cfg(test)]
+pub(crate) fn frontmost_pid_cache_generation() -> u64 {
+    lock_frontmost_pid_cache(frontmost_pid_cache()).generation
+}
+
 pub(crate) fn handle_workspace_invalidation_notification(name: &str) {
     invalidate_frontmost_pid_cache();
     if WORKSPACE_WINDOW_INVALIDATION_NOTIFICATIONS.contains(&name) {

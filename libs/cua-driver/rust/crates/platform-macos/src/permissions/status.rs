@@ -49,6 +49,19 @@ impl AccessibilityScope {
             Self::None => "none",
         }
     }
+
+    /// Map this macOS Accessibility trust scope into the platform-neutral
+    /// refusal scope carried by `cua_driver_core::background_input`.
+    pub(crate) const fn to_denied_scope(
+        self,
+    ) -> cua_driver_core::background_input::AccessibilityDeniedScope {
+        use cua_driver_core::background_input::AccessibilityDeniedScope;
+        match self {
+            Self::AllApps => AccessibilityDeniedScope::AllApps,
+            Self::PerApp => AccessibilityDeniedScope::PerApp,
+            Self::None => AccessibilityDeniedScope::None,
+        }
+    }
 }
 
 /// Snapshot of which TCC grants are active for the current process.
@@ -412,6 +425,19 @@ mod tests {
                 scope
             );
         }
+        use cua_driver_core::background_input::AccessibilityDeniedScope;
+        assert_eq!(
+            AccessibilityScope::AllApps.to_denied_scope(),
+            AccessibilityDeniedScope::AllApps
+        );
+        assert_eq!(
+            AccessibilityScope::PerApp.to_denied_scope(),
+            AccessibilityDeniedScope::PerApp
+        );
+        assert_eq!(
+            AccessibilityScope::None.to_denied_scope(),
+            AccessibilityDeniedScope::None
+        );
     }
 
     fn parse_macos_major_minor(version: &str) -> Option<(u32, u32)> {

@@ -878,6 +878,7 @@ mod tests {
             screen_locked: false,
             locked_on_screen_siblings: None,
             app_unresponsive: false,
+            accessibility_denied: None,
         };
         let decision = decide_background_input(target, &facts, keyboard_fallback_action());
         if crate::input::skylight::is_focus_without_raise_available() {
@@ -922,6 +923,7 @@ mod tests {
             screen_locked: false,
             locked_on_screen_siblings: None,
             app_unresponsive: false,
+            accessibility_denied: None,
         };
         assert!(decide_background_input(
             target,

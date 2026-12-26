@@ -70,9 +70,9 @@ runtime-neutral agent boundary.
 
 ### Embedded Wayland sessions
 
-The embedded launcher passes `NIRI_SOCKET`, `SWAYSOCK` and
+The embedded launcher passes `NIRI_SOCKET`, `SWAYSOCK`, `UMBRIEL_SOCKET` and
 `HYPRLAND_INSTANCE_SIGNATURE` to the driver when present. With native Wayland
-enabled and no `NIRI_SOCKET`, the driver checks for niri's IPC socket in
+on (the default on Hyprland, GNOME, KDE, Sway, niri and the Cua compositors) and no `NIRI_SOCKET`, the driver checks for niri's IPC socket in
 `XDG_RUNTIME_DIR` using the display name and the process ID serving
 `WAYLAND_DISPLAY`. An explicit socket takes precedence. Before using niri or
 Hyprland IPC, the driver verifies that the IPC socket and `WAYLAND_DISPLAY`

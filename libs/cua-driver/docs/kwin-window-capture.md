@@ -100,7 +100,8 @@ interfaces with commas: KWin 6.3.6 doesn't honor a semicolon list.
 `org_kde_kwin_keystate` isn't for capture. It tells desktop typing whether Caps
 Lock is on, and KWin 6.3 to 6.5 offers it only to an entry that lists it.
 
-Enable the native Wayland backend with `CUA_DRIVER_RS_ENABLE_WAYLAND=1`. The
+The adapter needs the native Wayland backend, which is on by default on KDE and
+which `CUA_DRIVER_RS_ENABLE_WAYLAND=0` turns off. The
 capture interface must return `windowId` metadata; older implementations without
 that identity proof are refused. Native validation used KWin 6.3.6, 6.6.6, 6.7.4
 and 6.8.2.

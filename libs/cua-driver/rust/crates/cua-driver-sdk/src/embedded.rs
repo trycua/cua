@@ -1071,6 +1071,7 @@ pub(crate) fn allowed_environment_name(name: &str) -> bool {
                 | "WAYLAND_DISPLAY"
                 | "NIRI_SOCKET"
                 | "SWAYSOCK"
+                | "UMBRIEL_SOCKET"
                 | "HYPRLAND_INSTANCE_SIGNATURE"
                 | "CUA_DRIVER_RS_ENABLE_WAYLAND"
                 | "XDG_RUNTIME_DIR"
@@ -1695,6 +1696,7 @@ mod tests {
         for name in [
             "NIRI_SOCKET",
             "SWAYSOCK",
+            "UMBRIEL_SOCKET",
             "HYPRLAND_INSTANCE_SIGNATURE",
             "XDG_CURRENT_DESKTOP",
             "XDG_SESSION_DESKTOP",

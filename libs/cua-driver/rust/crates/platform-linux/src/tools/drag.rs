@@ -438,6 +438,7 @@ impl super::backend::Native {
                             pid,
                             (from_x, from_y),
                             (to_x, to_y),
+                            duration_ms,
                             steps,
                             button,
                         );

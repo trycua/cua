@@ -51,6 +51,7 @@ pub(super) async fn check_permissions(_args: Value) -> ToolResult {
          start at-spi-bus-launcher"
             .to_string()
     };
+    let wayland_enabled = crate::wayland::is_wayland();
     let status_text = format!(
         "X11 display: {}\nWayland: {}\nAT-SPI (D-Bus): {}\nXSendEvent injection: {}",
         if x11_ok {
@@ -58,17 +59,7 @@ pub(super) async fn check_permissions(_args: Value) -> ToolResult {
         } else {
             "❌ DISPLAY not set or X11 unavailable"
         },
-        match &wayland_display {
-            Some(s) if crate::desktop::wayland_opted_in() => format!(
-                "✅ native Wayland session (WAYLAND_DISPLAY={s}) — experimental backend ENABLED"
-            ),
-            Some(s) => format!(
-                "⚠️  native Wayland session (WAYLAND_DISPLAY={s}) — experimental backend OFF; \
-                 set {}=1 to enable it",
-                crate::wayland::ENABLE_WAYLAND_ENV
-            ),
-            None => "❌ not a Wayland session".to_string(),
-        },
+        wayland_status(wayland_display.as_deref(), wayland_enabled),
         atspi_status,
         if x11_ok {
             "✅ available"
@@ -77,5 +68,87 @@ pub(super) async fn check_permissions(_args: Value) -> ToolResult {
         }
     );
     ToolResult::text(status_text)
-        .with_structured(json!({ "x11": x11_ok, "wayland": wayland_display.is_some(), "wayland_enabled": crate::desktop::wayland_opted_in(), "atspi": atspi_ok, "dbus_session_bus_address": dbus_address, "xsend_event": x11_ok }))
+        .with_structured(json!({ "x11": x11_ok, "wayland": wayland_display.is_some(), "wayland_enabled": wayland_enabled, "atspi": atspi_ok, "dbus_session_bus_address": dbus_address, "xsend_event": x11_ok }))
+}
+
+/// The `Wayland:` line for this session's `WAYLAND_DISPLAY`, where `enabled`
+/// is whether the driver takes the native backend in it.
+fn wayland_status(wayland_display: Option<&str>, enabled: bool) -> String {
+    use crate::wayland::ENABLE_WAYLAND_ENV;
+    match wayland_display {
+        Some(s) if enabled => {
+            format!("✅ Wayland session (WAYLAND_DISPLAY={s}) — native backend ON")
+        }
+        Some(s) => format!(
+            "⚠️  Wayland session (WAYLAND_DISPLAY={s}) — native backend OFF, X11 routes through \
+             XWayland; set {ENABLE_WAYLAND_ENV}=1 to turn it on"
+        ),
+        None => "❌ not a Wayland session".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wayland_line_names_the_switch_only_while_the_backend_is_off() {
+        let on = wayland_status(Some("wayland-1"), true);
+        assert!(
+            on.contains("wayland-1") && on.contains("native backend ON"),
+            "{on}"
+        );
+        assert!(!on.contains(crate::wayland::ENABLE_WAYLAND_ENV), "{on}");
+        let off = wayland_status(Some("wayland-1"), false);
+        assert!(
+            off.contains("native backend OFF") && off.contains("CUA_DRIVER_RS_ENABLE_WAYLAND=1"),
+            "{off}"
+        );
+        assert_eq!(wayland_status(None, false), "❌ not a Wayland session");
+    }
+
+    /// `wayland_enabled` is the route this session takes, not the env var: the
+    /// compositor turns it on by default, and only a Wayland session has it.
+    #[tokio::test]
+    async fn wayland_enabled_reports_the_route_the_session_takes() {
+        const CHILD: &str = "CUA_TEST_CHECK_PERMISSIONS_WAYLAND";
+        if let Ok(expected) = std::env::var(CHILD) {
+            let result = check_permissions(json!({})).await;
+            let state = result.structured_content.unwrap();
+            assert_eq!(state["wayland_enabled"].to_string(), expected, "{state:?}");
+            return;
+        }
+        let sway = ("SWAYSOCK", "/run/cua-test/sway.sock");
+        let display = ("WAYLAND_DISPLAY", "/run/cua-test/wayland-1");
+        let switch = |value| (crate::wayland::ENABLE_WAYLAND_ENV, value);
+        for (session, enabled) in [
+            (&[display, sway][..], true),
+            (&[display, sway, switch("0")], false),
+            (&[display, ("XDG_CURRENT_DESKTOP", "labwc")], false),
+            (
+                &[display, ("XDG_CURRENT_DESKTOP", "labwc"), switch("1")],
+                true,
+            ),
+            (&[sway, switch("1")], false),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "tools::check_permissions::tests::wayland_enabled_reports_the_route_the_session_takes",
+                ])
+                .env_clear()
+                .envs(session.iter().copied())
+                .env(CHILD, enabled.to_string());
+            if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
+                child.env("LD_LIBRARY_PATH", path);
+            }
+            let result = child.output().unwrap();
+            assert!(result.status.success(), "{session:?}: {result:?}");
+            assert!(
+                String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{result:?}"
+            );
+        }
+    }
 }

@@ -19,7 +19,7 @@ metadata:
         description: Optional path to a cua-driver binary used by an embedding host.
       - name: CUA_DRIVER_RS_ENABLE_WAYLAND
         required: false
-        description: Set to 1 to enable the native Wayland backend.
+        description: Native Wayland is on by default on Hyprland, GNOME, KDE, Sway, niri and the Cua compositors. Set to 0 to turn it off, or to 1 to turn it on for any compositor.
       - name: CUA_DRIVER_RS_MCP_HTTP_PORT
         required: false
         description: Optional port for the local MCP HTTP endpoint.

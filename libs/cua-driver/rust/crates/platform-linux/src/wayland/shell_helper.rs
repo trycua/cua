@@ -77,13 +77,23 @@ pub fn available() -> bool {
 /// keeps a daemon started without `XDG_CURRENT_DESKTOP` from treating GNOME
 /// as a compositor with no Shell at all.
 pub fn gnome_shell_session() -> bool {
-    super::compositor_peer::declares_desktop("gnome")
-        || SessionShellProbe {
-            deadline: operation_deadline(CALL_CAP),
-            recheck_after_version_timeout: false,
-        }
-        .name_owner(COMPOSITOR_DEST)
-        .is_some()
+    super::compositor_peer::declares_desktop("gnome") || shell_owned(operation_deadline(CALL_CAP))
+}
+
+/// Whether `org.gnome.Shell` has an owner on the session bus. Not capped by
+/// the current action: [`crate::desktop`] keeps the answer for the life of
+/// the process, so an action short of time must not decide it.
+pub(crate) fn shell_on_bus() -> bool {
+    shell_owned(Instant::now() + CALL_CAP)
+}
+
+fn shell_owned(deadline: Instant) -> bool {
+    SessionShellProbe {
+        deadline,
+        recheck_after_version_timeout: false,
+    }
+    .name_owner(COMPOSITOR_DEST)
+    .is_some()
 }
 
 /// Whether the helper plays pose tracks ([`POSE_CURSOR_API_VERSION`]).

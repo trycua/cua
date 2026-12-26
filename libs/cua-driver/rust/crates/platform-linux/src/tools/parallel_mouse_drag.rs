@@ -86,6 +86,7 @@ fn run(
                 idx,
                 x_button: button,
                 path: local,
+                duration_ms: duration_ms(item),
                 steps: steps.unwrap_or(60),
             });
             continue;

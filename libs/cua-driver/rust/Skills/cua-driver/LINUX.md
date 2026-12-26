@@ -315,8 +315,11 @@ genuine background limitation, and `foreground` is the documented escalation.)
 
 ## Wayland
 
-Set `CUA_DRIVER_RS_ENABLE_WAYLAND=1` to enable native Wayland support. It
-must be in the daemon's own environment: an export in an interactive shell
+Native Wayland support is on by default on Hyprland and Omarchy, GNOME, KDE,
+Sway, niri and the Cua compositors. Other compositors take the X11 routes
+through XWayland. Set `CUA_DRIVER_RS_ENABLE_WAYLAND=0` to take those routes
+everywhere, or `=1` to use native Wayland on any compositor. The variable must
+be in the daemon's own environment: an export in an interactive shell
 does not reach a daemon that a user service started. The driver selects a
 backend from compositor capabilities:
 
@@ -588,8 +591,9 @@ If a tool call surprises you on Linux:
    "is there a bus"), the discovered `DBUS_SESSION_BUS_ADDRESS`, and
    `ffmpeg` availability (for recording).
 2. Check `XDG_SESSION_TYPE`: X11 still has toolkit-specific delivery limits; `wayland`
-   needs `CUA_DRIVER_RS_ENABLE_WAYLAND=1` for the native backend,
-   else XWayland.
+   uses the native backend on the compositors listed under _Wayland_ above,
+   else XWayland unless `CUA_DRIVER_RS_ENABLE_WAYLAND=1`. `doctor` names the
+   route in use.
 3. **Empty AT-SPI tree** (`get_window_state` returns `degraded:true`): in
    order of likelihood: (a) the daemon isn't on the desktop session bus
    (headless / container / `runuser` / root-against-user-session; see

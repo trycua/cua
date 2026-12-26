@@ -142,10 +142,13 @@ fn dispatch_mouse_event(route: PostRoute, pid: i32, event: &CGEvent) {
     }
     // A click is recorded after its last event, so its own events never wait.
     order::FAST_CLICK.settle();
-    if matches!(
+    let pressed = matches!(
         event.get_type(),
         CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown
-    ) {
+    );
+    // The off-screen primer presses nothing, and its click can still be refused.
+    let at = event.location();
+    if pressed && (at.x, at.y) != OFF_SCREEN {
         order::supersede_click((route != PostRoute::Hid).then_some(pid));
     }
     if matches!(route, PostRoute::SkyLight | PostRoute::SkyLightAndPublic) {
@@ -996,6 +999,9 @@ pub fn click_pid(
         strict_timer::wait(Duration::from_millis(step.delay_after_ms));
     }
     if let Some(distance) = unpaced {
+        // Gaps the host asked for count towards the distance.
+        let waited = steps.iter().map(|step| step.delay_after_ms).sum();
+        let distance = distance.saturating_sub(Duration::from_millis(waited));
         order::note_fast_click(pid, distance);
         // Keys that follow wait for the field this click focuses.
         if let Some(wid) = wid.filter(|_| button == PointerButton::Left) {

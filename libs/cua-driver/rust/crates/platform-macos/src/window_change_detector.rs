@@ -10,8 +10,11 @@
 //! lane, window title or background reader. A caller-scoped cursor in
 //! the registry selects a late event before the next action starts.
 
-use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex,
+};
 use std::time::{Duration, Instant};
 
 use cua_driver_core::{
@@ -45,6 +48,10 @@ impl From<&WindowInfo> for WindowEvent {
     }
 }
 
+/// Safety TTL for cached popup-absence snapshots while `DesktopState` is
+/// connected and neither `windows_epoch` nor `popup_generation` has changed.
+pub(crate) const KNOWN_POPUPS_TTL: Duration = Duration::from_secs(60);
+
 #[derive(Clone)]
 struct KnownWindows {
     epoch: u64,
@@ -52,20 +59,182 @@ struct KnownWindows {
     ids: HashSet<u32>,
 }
 
-/// Cached full-desktop layer-0 window-id set keyed by `windows_epoch`.
+#[derive(Clone)]
+struct KnownPopups {
+    windows_epoch: u64,
+    popup_generation: u64,
+    watched_pid: Option<i32>,
+    recorded_at: Instant,
+    /// On-screen popup/auxiliary candidate window ids (`is_own_popup_candidate`)
+    /// grouped by owning pid. A pid absent from this map had zero candidates on
+    /// the last full on-screen scan.
+    popup_windows_by_pid: HashMap<i32, Vec<u32>>,
+}
+
+/// Event-stream snapshot taken immediately before a full on-screen
+/// `CGWindowListCopyWindowInfo` scan so [`finish_popup_scan`] rejects stale
+/// results when any window, menu, popup, or observer transition raced the scan.
+#[derive(Clone, Copy)]
+pub(crate) struct PopupScanStamp {
+    connected: bool,
+    windows_epoch: u64,
+    popup_generation: u64,
+    watched_pid: Option<i32>,
+}
+
+#[derive(Default)]
+struct KnownWindowsState {
+    windows: Option<KnownWindows>,
+    /// Stored separately from `windows` so incremental `Open`/`Modal`/`Close`
+    /// replay in `ids_at` never advances the popup snapshot's `windows_epoch`.
+    popups: Option<KnownPopups>,
+}
+
+/// Cached full-desktop layer-0 window-id set and per-pid popup-candidate
+/// inventory, keyed by `windows_epoch`.
 ///
-/// Quiet event-driven samples clone this set without calling WindowServer,
-/// while incremental `Open`/`Modal`/`Close` events advance it from the desktop
-/// journal. When `needs_full_scan` fires (`Event::WindowList`,
+/// Quiet event-driven samples clone the layer-0 set without calling
+/// WindowServer, while incremental `Open`/`Modal`/`Close` events advance it
+/// from the desktop journal. When `needs_full_scan` fires (`Event::WindowList`,
 /// `Event::Disconnected`, journal wrap, or a zero-id `Open`/`Modal`), the
 /// detector diffs the live scan against this pre-action set instead of
 /// silently returning `Changes::no_change()`.
+///
+/// The popup-candidate inventory lets pre-click own-popup checks skip
+/// redundant full-session `CGWindowListCopyWindowInfo` scans only while the
+/// native observer is connected to the target pid, no menu is open, neither
+/// `windows_epoch` nor `popup_generation` changed since the last full
+/// on-screen scan, and the pid had zero other popup/auxiliary windows.
 #[derive(Default)]
-struct KnownWindowsCache(Mutex<Option<KnownWindows>>);
+pub(crate) struct KnownWindowsCache {
+    state: Mutex<KnownWindowsState>,
+    /// Lock-free generation bumped whenever an AX notification that may create
+    /// or reveal a popup/menu/sheet (`AXWindowCreated`, `AXMenuOpened`,
+    /// `AXSheetCreated`) fires — including passive popups suppressed from
+    /// `Event::Open` — or when the cache is cleared.
+    popup_generation: AtomicU64,
+}
 
 impl KnownWindowsCache {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(KnownWindowsState {
+                windows: None,
+                popups: None,
+            }),
+            popup_generation: AtomicU64::new(0),
+        }
+    }
+
     fn clear(&self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.popup_generation.fetch_add(1, Ordering::AcqRel);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.windows = None;
+        guard.popups = None;
+    }
+
+    /// Lock-free invalidation of the cached popup-candidate inventory (safe to
+    /// call from the `AXObserver` callback on the main thread without taking a
+    /// mutex).
+    pub(crate) fn invalidate_popups(&self) {
+        self.popup_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn begin_popup_scan_with(
+        &self,
+        state: &DesktopState,
+        watched_pid: Option<i32>,
+    ) -> PopupScanStamp {
+        let popup_generation = self.popup_generation.load(Ordering::Acquire);
+        let snap = state.snapshot();
+        PopupScanStamp {
+            connected: snap.connected,
+            windows_epoch: snap.windows_epoch,
+            popup_generation,
+            watched_pid,
+        }
+    }
+
+    pub(crate) fn finish_popup_scan_with(
+        &self,
+        state: &DesktopState,
+        stamp: PopupScanStamp,
+        watched_pid: Option<i32>,
+        windows: &[WindowDescription],
+        now: Instant,
+    ) {
+        if !stamp.connected || windows.is_empty() || watched_pid != stamp.watched_pid {
+            return;
+        }
+        let snap = state.snapshot();
+        let popup_generation = self.popup_generation.load(Ordering::Acquire);
+        if !snap.connected
+            || snap.windows_epoch != stamp.windows_epoch
+            || popup_generation != stamp.popup_generation
+        {
+            return;
+        }
+        let mut popup_windows_by_pid: HashMap<i32, Vec<u32>> = HashMap::new();
+        for window in windows {
+            if windows::is_own_popup_candidate(window) {
+                popup_windows_by_pid
+                    .entry(window.pid)
+                    .or_default()
+                    .push(window.window_id);
+            }
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.popups.as_ref().is_none_or(|prev| {
+            prev.windows_epoch <= snap.windows_epoch && prev.popup_generation <= popup_generation
+        }) {
+            guard.popups = Some(KnownPopups {
+                windows_epoch: snap.windows_epoch,
+                popup_generation,
+                watched_pid,
+                recorded_at: now,
+                popup_windows_by_pid,
+            });
+        }
+    }
+
+    /// Return `true` only when it is proven from a fresh, epoch-matched full
+    /// on-screen scan that `pid` has zero popup/auxiliary windows other than
+    /// `target_window_id`. Fails closed (`false`) on disconnect, observer pid
+    /// mismatch, open menu, cold/expired cache, epoch/generation mismatch, or
+    /// any known popup/auxiliary window for `pid`.
+    pub(crate) fn has_no_own_popup_with(
+        &self,
+        state: &DesktopState,
+        watched_pid: Option<i32>,
+        (pid, target_window_id): (i32, u32),
+        ttl: Duration,
+        now: Instant,
+    ) -> bool {
+        let snap = state.snapshot();
+        if !snap.connected || snap.menu.is_some() || watched_pid != Some(pid) {
+            return false;
+        }
+        let popup_generation = self.popup_generation.load(Ordering::Acquire);
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.popups.as_ref() else {
+            return false;
+        };
+        if entry.windows_epoch != snap.windows_epoch
+            || entry.popup_generation != popup_generation
+            || entry.watched_pid != Some(pid)
+        {
+            return false;
+        }
+        let age = now
+            .checked_duration_since(entry.recorded_at)
+            .unwrap_or(Duration::ZERO);
+        if age >= ttl {
+            return false;
+        }
+        entry
+            .popup_windows_by_pid
+            .get(&pid)
+            .is_none_or(|ids| ids.iter().all(|&id| id == target_window_id))
     }
 
     fn ids_at(
@@ -74,8 +243,8 @@ impl KnownWindowsCache {
         start_epoch: u64,
         start_windows_epoch: u64,
     ) -> Option<HashSet<u32>> {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.as_mut()?;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.windows.as_mut()?;
         if entry.windows_epoch == start_windows_epoch {
             if start_epoch > entry.epoch {
                 entry.epoch = start_epoch;
@@ -86,12 +255,14 @@ impl KnownWindowsCache {
             return None;
         }
         let Some((snap, events)) = state.window_lifecycle_since(entry.epoch) else {
-            *guard = None;
+            guard.windows = None;
+            guard.popups = None;
             return None;
         };
         if snap.windows_epoch != start_windows_epoch {
             if snap.windows_epoch < start_windows_epoch {
-                *guard = None;
+                guard.windows = None;
+                guard.popups = None;
             }
             return None;
         }
@@ -116,17 +287,19 @@ impl KnownWindowsCache {
         ids: &HashSet<u32>,
     ) {
         let snap = state.snapshot();
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !snap.connected {
-            *guard = None;
+            guard.windows = None;
+            guard.popups = None;
             return;
         }
         if snap.windows_epoch == expected_windows_epoch
             && guard
+                .windows
                 .as_ref()
                 .is_none_or(|prev| prev.windows_epoch <= snap.windows_epoch)
         {
-            *guard = Some(KnownWindows {
+            guard.windows = Some(KnownWindows {
                 epoch: snap.epoch,
                 windows_epoch: snap.windows_epoch,
                 ids: ids.clone(),
@@ -135,15 +308,53 @@ impl KnownWindowsCache {
     }
 }
 
-fn known_windows_cache() -> &'static KnownWindowsCache {
-    static CACHE: OnceLock<KnownWindowsCache> = OnceLock::new();
-    CACHE.get_or_init(KnownWindowsCache::default)
+pub(crate) fn shared_known_windows_cache() -> &'static KnownWindowsCache {
+    static CACHE: KnownWindowsCache = KnownWindowsCache::new();
+    &CACHE
 }
 
-/// Drop the cached pre-action layer-0 window-id set (for example when the AX
-/// observer switches to a different target process).
+fn known_windows_cache() -> &'static KnownWindowsCache {
+    shared_known_windows_cache()
+}
+
+/// Drop the cached pre-action layer-0 window-id set and popup inventory (for
+/// example when the AX observer switches to a different target process).
 pub(crate) fn invalidate_known_windows() {
     known_windows_cache().clear();
+}
+
+/// Invalidate the cached popup-candidate inventory without taking a mutex.
+pub(crate) fn invalidate_known_popups() {
+    known_windows_cache().invalidate_popups();
+}
+
+/// Capture an event-stream stamp immediately before `on_screen_descriptions()`.
+pub(crate) fn begin_popup_scan() -> PopupScanStamp {
+    known_windows_cache().begin_popup_scan_with(desktop(), crate::events::watched_pid())
+}
+
+/// Record popup candidates from a freshly captured full on-screen window list
+/// if no window, menu, popup, or observer transition raced the scan.
+pub(crate) fn finish_popup_scan(stamp: PopupScanStamp, windows: &[WindowDescription]) {
+    known_windows_cache().finish_popup_scan_with(
+        desktop(),
+        stamp,
+        crate::events::watched_pid(),
+        windows,
+        Instant::now(),
+    );
+}
+
+/// Whether the process-wide event-guarded popup cache proves `pid` has zero
+/// popup/auxiliary windows other than `target_window_id`.
+pub(crate) fn known_no_own_popup(pid: i32, target_window_id: u32) -> bool {
+    known_windows_cache().has_no_own_popup_with(
+        desktop(),
+        crate::events::watched_pid(),
+        (pid, target_window_id),
+        KNOWN_POPUPS_TTL,
+        Instant::now(),
+    )
 }
 
 /// Choose the report at capture time. A deferred call never has a
@@ -461,7 +672,12 @@ impl WindowChangeDetector {
             foreground_mode,
             previous,
             cache,
-            windows::on_screen_descriptions,
+            || {
+                let stamp = begin_popup_scan();
+                let list = windows::on_screen_descriptions();
+                finish_popup_scan(stamp, &list);
+                list
+            },
             windows::describe_window,
         );
         snapshot
@@ -633,7 +849,7 @@ impl Snapshot {
             timeout,
             plan,
             observe_host,
-            apps::frontmost_pid,
+            apps::frontmost_pid_fresh,
             windows::describe_window,
         )
     }
@@ -659,7 +875,7 @@ impl Snapshot {
             timeout,
             report,
             observe,
-            apps::frontmost_pid,
+            apps::frontmost_pid_fresh,
             windows::describe_window,
         )
     }
@@ -920,7 +1136,7 @@ fn host_windows() -> Vec<WindowInfo> {
 
 /// Sample visible layer-0 windows and the frontmost pid.
 fn observe_host() -> (Vec<WindowInfo>, Option<i32>) {
-    (host_windows(), apps::frontmost_pid())
+    (host_windows(), apps::frontmost_pid_fresh())
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -2020,5 +2236,140 @@ mod tests {
         state.publish(Event::Disconnected);
         assert!(dirty_disc.try_detect_quiet_with(&state).is_none());
         assert_eq!(dirty_disc.earlier.len(), 1);
+    }
+
+    #[test]
+    fn incremental_known_windows_replay_does_not_keep_popup_cache_fresh() {
+        use cua_driver_core::desktop_state::Event;
+
+        let state = DesktopState::default();
+        state.publish(Event::Connected);
+        let cache = KnownWindowsCache::default();
+        let t0 = Instant::now();
+
+        let seed = state.snapshot();
+        cache.record_if_unchanged(&state, seed.windows_epoch, &HashSet::from([10]));
+        let stamp = cache.begin_popup_scan_with(&state, Some(42));
+        cache.finish_popup_scan_with(
+            &state,
+            stamp,
+            Some(42),
+            &[desc(10, 42, 0, "App", "Main")],
+            t0,
+        );
+        assert!(cache.has_no_own_popup_with(&state, Some(42), (42, 10), KNOWN_POPUPS_TTL, t0));
+
+        // An incremental window open advances `windows_epoch`. Replaying it via
+        // `ids_at` updates `KnownWindows` without marking `KnownPopups` fresh.
+        state.publish(Event::Open(Window { pid: 42, id: 11 }));
+        let after = state.snapshot();
+        assert_eq!(
+            cache.ids_at(&state, after.epoch, after.windows_epoch),
+            Some(HashSet::from([10, 11]))
+        );
+        assert!(!cache.has_no_own_popup_with(&state, Some(42), (42, 10), KNOWN_POPUPS_TTL, t0));
+    }
+
+    #[test]
+    fn known_popups_cache_fails_closed_on_changes_disconnect_and_racing_scan() {
+        use cua_driver_core::desktop_state::Event;
+
+        let state = DesktopState::default();
+        let cache = KnownWindowsCache::default();
+        let t0 = Instant::now();
+        let main = desc(10, 42, 0, "App", "Main");
+        let untitled = desc(10, 42, 0, "App", "");
+        let popup = desc(20, 42, 101, "App", "Menu");
+
+        // Cold or disconnected fails closed and refuses to record.
+        assert!(!cache.has_no_own_popup_with(&state, Some(42), (42, 10), KNOWN_POPUPS_TTL, t0));
+        let disc_stamp = cache.begin_popup_scan_with(&state, Some(42));
+        cache.finish_popup_scan_with(
+            &state,
+            disc_stamp,
+            Some(42),
+            std::slice::from_ref(&main),
+            t0,
+        );
+        state.publish(Event::Connected);
+        assert!(!cache.has_no_own_popup_with(&state, Some(42), (42, 10), KNOWN_POPUPS_TTL, t0));
+
+        // Empty scan (e.g. null CGWindowListCopyWindowInfo) is never cached.
+        let empty_stamp = cache.begin_popup_scan_with(&state, Some(42));
+        cache.finish_popup_scan_with(&state, empty_stamp, Some(42), &[], t0);
+        assert!(!cache.has_no_own_popup_with(&state, Some(42), (42, 10), KNOWN_POPUPS_TTL, t0));
+
+        // Connected scan with only the titled target hits for that pid.
+        let stamp = cache.begin_popup_scan_with(&state, Some(42));
+        cache.finish_popup_scan_with(&state, stamp, Some(42), std::slice::from_ref(&main), t0);
+        assert!(cache.has_no_own_popup_with(&state, Some(42), (42, 10), KNOWN_POPUPS_TTL, t0));
+        // Wrong or missing watched pid fails closed.
+        assert!(!cache.has_no_own_popup_with(&state, Some(99), (42, 10), KNOWN_POPUPS_TTL, t0));
+        assert!(!cache.has_no_own_popup_with(&state, None, (42, 10), KNOWN_POPUPS_TTL, t0));
+        // Expiry fails closed.
+        assert!(!cache.has_no_own_popup_with(
+            &state,
+            Some(42),
+            (42, 10),
+            KNOWN_POPUPS_TTL,
+            t0 + KNOWN_POPUPS_TTL,
+        ));
+
+        // Lock-free popup invalidation (e.g. passive AXWindowCreated) fails closed.
+        cache.invalidate_popups();
+        assert!(!cache.has_no_own_popup_with(&state, Some(42), (42, 10), KNOWN_POPUPS_TTL, t0));
+
+        // Racing invalidation during a scan prevents caching the stale snapshot.
+        let racing = cache.begin_popup_scan_with(&state, Some(42));
+        cache.invalidate_popups();
+        cache.finish_popup_scan_with(&state, racing, Some(42), std::slice::from_ref(&main), t0);
+        assert!(!cache.has_no_own_popup_with(&state, Some(42), (42, 10), KNOWN_POPUPS_TTL, t0));
+
+        // Menu open bumps windows_epoch and sets `menu`; both fail closed.
+        let stamp = cache.begin_popup_scan_with(&state, Some(42));
+        cache.finish_popup_scan_with(&state, stamp, Some(42), std::slice::from_ref(&main), t0);
+        assert!(cache.has_no_own_popup_with(&state, Some(42), (42, 10), KNOWN_POPUPS_TTL, t0));
+        state.publish(Event::Menu(Window { pid: 42, id: 10 }, true));
+        assert!(!cache.has_no_own_popup_with(&state, Some(42), (42, 10), KNOWN_POPUPS_TTL, t0));
+        // Even a fresh scan while `menu` is still open fails closed until menu closes.
+        let menu_stamp = cache.begin_popup_scan_with(&state, Some(42));
+        cache.finish_popup_scan_with(
+            &state,
+            menu_stamp,
+            Some(42),
+            std::slice::from_ref(&main),
+            t0,
+        );
+        assert!(!cache.has_no_own_popup_with(&state, Some(42), (42, 10), KNOWN_POPUPS_TTL, t0));
+        state.publish(Event::Menu(Window { pid: 42, id: 10 }, false));
+        assert!(cache.has_no_own_popup_with(&state, Some(42), (42, 10), KNOWN_POPUPS_TTL, t0));
+
+        // Recording a popup candidate for pid fails closed even when epoch matches.
+        let stamp = cache.begin_popup_scan_with(&state, Some(42));
+        cache.finish_popup_scan_with(&state, stamp, Some(42), &[popup, main], t0);
+        assert!(!cache.has_no_own_popup_with(&state, Some(42), (42, 10), KNOWN_POPUPS_TTL, t0));
+
+        // An untitled target window is not treated as a popup over itself, but
+        // still fails closed when clicking a different window of the same pid.
+        let stamp = cache.begin_popup_scan_with(&state, Some(42));
+        cache.finish_popup_scan_with(&state, stamp, Some(42), &[untitled], t0);
+        assert!(cache.has_no_own_popup_with(&state, Some(42), (42, 10), KNOWN_POPUPS_TTL, t0));
+        assert!(!cache.has_no_own_popup_with(&state, Some(42), (42, 11), KNOWN_POPUPS_TTL, t0));
+
+        // Event::WindowList (AXSheetCreated) and Disconnect/Reconnect fail closed.
+        state.publish(Event::WindowList);
+        assert!(!cache.has_no_own_popup_with(&state, Some(42), (42, 10), KNOWN_POPUPS_TTL, t0));
+        let stamp = cache.begin_popup_scan_with(&state, Some(42));
+        cache.finish_popup_scan_with(
+            &state,
+            stamp,
+            Some(42),
+            &[desc(10, 42, 0, "App", "Main")],
+            t0,
+        );
+        state.publish(Event::Disconnected);
+        assert!(!cache.has_no_own_popup_with(&state, Some(42), (42, 10), KNOWN_POPUPS_TTL, t0));
+        state.publish(Event::Connected);
+        assert!(!cache.has_no_own_popup_with(&state, Some(42), (42, 10), KNOWN_POPUPS_TTL, t0));
     }
 }

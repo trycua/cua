@@ -442,7 +442,7 @@ impl super::backend::Native {
             .await
             .ok()
             .flatten();
-        let front_after = apps::frontmost_pid();
+        let front_after = apps::frontmost_pid_fresh();
         let restored_frontmost = prior_front.is_none() || front_after == prior_front;
         let restored_pointer = match (pointer_before, pointer_after) {
             (Some((bx, by)), Some((ax, ay))) => Some((bx - ax).hypot(by - ay) <= 1.0),

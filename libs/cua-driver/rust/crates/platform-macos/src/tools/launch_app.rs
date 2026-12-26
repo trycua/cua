@@ -295,7 +295,7 @@ async fn protect_launch(
     drop(lease);
     for _ in 0..5 {
         if !watch.is_armed()
-            || crate::apps::frontmost_pid() != Some(pid)
+            || crate::apps::frontmost_pid_fresh() != Some(pid)
             || !watch.may_undo(crate::hid_activity::user_switched_recently)
         {
             break;
@@ -303,7 +303,7 @@ async fn protect_launch(
         crate::apps::reactivate_app(prior);
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    let suppressed = crate::apps::frontmost_pid() != Some(pid);
+    let suppressed = crate::apps::frontmost_pid_fresh() != Some(pid);
     if slow && watch.is_armed() {
         tokio::spawn(async move {
             let _lease = crate::key_focus_guard::KEY_FOCUS.suppress(
@@ -319,7 +319,7 @@ async fn protect_launch(
                     period,
                     period,
                     Duration::from_secs(8),
-                    || crate::apps::frontmost_pid() == Some(pid),
+                    || crate::apps::frontmost_pid_fresh() == Some(pid),
                     crate::hid_activity::user_switched_recently,
                     || {
                         crate::apps::reactivate_app(prior);

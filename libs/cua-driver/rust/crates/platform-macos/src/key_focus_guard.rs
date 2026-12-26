@@ -122,8 +122,11 @@ impl KeyFocusNative for WindowServer {
         } else {
             NSApplicationActivationOptions(0)
         };
-        unsafe { NSRunningApplication::runningApplicationWithProcessIdentifier(pid) }
-            .is_some_and(|app| unsafe { app.activateWithOptions(options) })
+        let activated =
+            unsafe { NSRunningApplication::runningApplicationWithProcessIdentifier(pid) }
+                .is_some_and(|app| unsafe { app.activateWithOptions(options) });
+        crate::apps::invalidate_frontmost_pid_cache();
+        activated
     }
 
     fn raise(&self, pid: i32) -> bool {

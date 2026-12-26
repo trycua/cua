@@ -24,6 +24,7 @@ pub(crate) fn observe() {
         let queue = unsafe { NSOperationQueue::new() };
         unsafe { queue.setMaxConcurrentOperationCount(1) };
         let block = block2::RcBlock::new(|note: NonNull<NSNotification>| {
+            crate::apps::invalidate_frontmost_pid_cache();
             // SAFETY: AppKit lends the notification for the block's duration.
             if let Some(pid) = activated_pid(unsafe { note.as_ref() }) {
                 KEY_FOCUS.activated(pid);

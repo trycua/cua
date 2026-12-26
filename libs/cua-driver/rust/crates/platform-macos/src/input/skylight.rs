@@ -352,7 +352,9 @@ pub fn post_window_key_records(pid: pid_t, current: Option<u32>, target: u32) ->
     }
     ok &= post_records(pid, target, &[app_activation_record(target, true)]);
     std::thread::sleep(KEY_RECORD_SETTLE);
-    ok && post_records(pid, target, &make_key_window_records(target))
+    let primed = ok && post_records(pid, target, &make_key_window_records(target));
+    crate::apps::invalidate_frontmost_pid_cache();
+    primed
 }
 
 /// The window the key records defocus first: none when it is `target`, since a
@@ -752,7 +754,7 @@ impl ManagedDisplaySpaces {
 /// Safety TTL for cached managed-display Space metadata in case a process does
 /// not receive `NSWorkspaceActiveSpaceDidChangeNotification` or a Space is
 /// added without switching to it.
-const MANAGED_SPACE_CACHE_TTL: Duration = Duration::from_secs(5);
+const MANAGED_SPACE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 struct CachedManagedSpaces {
@@ -1335,14 +1337,18 @@ pub fn release_key_focus(theft_id: i32) -> i32 {
 /// Chromium's user-activation gate open. The user's front app receives nothing.
 pub fn activate_without_raise(pid: pid_t, wid: u32) -> bool {
     desktop().end_detached();
-    post_records(pid, wid, &[app_activation_record(wid, true)])
+    let ok = post_records(pid, wid, &[app_activation_record(wid, true)]);
+    crate::apps::invalidate_frontmost_pid_cache();
+    ok
 }
 
 /// Undo [`post_window_key_records`] for an app that was never frontmost: post
 /// only the defocus record (0x0d, 0x8a=2) for `wid` to `pid`, so the app
 /// stops believing it is active. The user's front app receives nothing.
 pub fn post_app_defocus_record(pid: pid_t, wid: u32) -> bool {
-    post_records(pid, wid, &[app_activation_record(wid, false)])
+    let ok = post_records(pid, wid, &[app_activation_record(wid, false)]);
+    crate::apps::invalidate_frontmost_pid_cache();
+    ok
 }
 
 /// Reverse [`activate_without_raise`] once a background click is delivered:
@@ -1355,15 +1361,18 @@ pub fn restore_focus_after_without_raise(
     target_pid: pid_t,
     target_wid: u32,
 ) -> bool {
+    crate::apps::invalidate_frontmost_pid_cache();
     let Some(previous_wid) = previous_key_wid.or_else(|| key_window_of_pid(previous_pid)) else {
         return false;
     };
     let defocused = post_app_defocus_record(target_pid, target_wid);
-    post_records(
+    let restored = post_records(
         previous_pid,
         previous_wid,
         &[app_activation_record(previous_wid, true)],
-    ) && defocused
+    ) && defocused;
+    crate::apps::invalidate_frontmost_pid_cache();
+    restored
 }
 
 /// Post `records` to the process that owns `wid` (`pid`), stopping at the
@@ -1543,7 +1552,9 @@ pub fn set_front_process_persistently(target_pid: pid_t, target_wid: u32) -> boo
     };
     // kCPSNoWindows = 0x400. Supplying the exact target window still makes
     // that window's process frontmost while avoiding a broad all-window raise.
-    unsafe { set(&psn, target_wid, 0x400) == 0 }
+    let ok = unsafe { set(&psn, target_wid, 0x400) == 0 };
+    crate::apps::invalidate_frontmost_pid_cache();
+    ok
 }
 
 /// Make one exact application window native-key and frontmost.
@@ -1570,7 +1581,9 @@ pub fn return_key_to(pid: pid_t, wid: u32) -> bool {
     // kCPSUserGenerated = 0x200. Unlike kCPSNoWindows, this permits AppKit to
     // establish the requested native key window before it validates NSMenu.
     let fronted = unsafe { set(&psn, wid, 0x200) } == 0;
-    fronted && post_records(pid, wid, &make_key_window_records(wid))
+    let ok = fronted && post_records(pid, wid, &make_key_window_records(wid));
+    crate::apps::invalidate_frontmost_pid_cache();
+    ok
 }
 
 /// Best-effort assistance for an already pid-addressed delivery. Without
@@ -1998,6 +2011,7 @@ fn with_activation_using_owner(
                 return Ok(());
             }
             let status = unsafe { set(&previous, prior.id as u32, 0x400) };
+            crate::apps::invalidate_frontmost_pid_cache();
             // `_SLPSSetFrontProcessWithOptions` moves the front process, not
             // AppKit's key window; restoring a sibling window of the same app
             // must explicitly make and raise the prior window key again.
@@ -2748,7 +2762,10 @@ mod key_prime_tests {
 
     #[test]
     fn managed_space_cache_hits_invalidates_expires_and_tracks_single_space() {
-        use super::{managed_spaces_snapshot_with, ManagedDisplaySpaces, ManagedSpaceCache};
+        use super::{
+            managed_spaces_snapshot_with, ManagedDisplaySpaces, ManagedSpaceCache,
+            MANAGED_SPACE_CACHE_TTL,
+        };
         use std::collections::HashMap;
         use std::sync::Mutex;
         use std::time::{Duration, Instant};
@@ -2779,7 +2796,8 @@ mod key_prime_tests {
         let t0 = Instant::now();
         let clock = Cell::new(t0);
         let fetches = Cell::new(0u32);
-        let ttl = Duration::from_secs(5);
+        let ttl = MANAGED_SPACE_CACHE_TTL;
+        assert_eq!(ttl, Duration::from_secs(60));
 
         // Empty (failed) parses are not cached.
         let _ = managed_spaces_snapshot_with(
@@ -2804,15 +2822,17 @@ mod key_prime_tests {
         assert!(m.all_displays_single_space);
         assert_eq!(fetches.get(), 2);
 
-        // Hit within TTL.
-        clock.set(t0 + Duration::from_secs(4));
-        let (sid2, _) = managed_spaces_snapshot_with(
-            &cache,
-            ttl,
-            || clock.get(),
-            || panic!("space cache must hit within TTL"),
-        );
-        assert_eq!(sid2, Some(1));
+        // Hit within TTL (including past the former 5 s boundary).
+        for elapsed in [4, 10, 59] {
+            clock.set(t0 + Duration::from_secs(elapsed));
+            let (sid2, _) = managed_spaces_snapshot_with(
+                &cache,
+                ttl,
+                || clock.get(),
+                || panic!("space cache must hit within TTL at {elapsed}s"),
+            );
+            assert_eq!(sid2, Some(1));
+        }
 
         // Explicit invalidation forces refetch and blocks stale concurrent writer.
         cache.lock().unwrap().invalidate();

@@ -829,6 +829,41 @@ pub(crate) fn key_scope_or_refusal(
 ///
 /// Reuses or populates a request-scoped on-screen snapshot so subsequent
 /// pre-action checks avoid repeating `CGWindowListCopyWindowInfo`.
+fn resolve_own_popup_with(
+    target: (i32, u32),
+    windows: &mut crate::windows::OnScreenWindows,
+    state: &cua_driver_core::desktop_state::DesktopState,
+    cache: &crate::window_change_detector::KnownWindowsCache,
+    watched_and_now: (impl Fn() -> Option<i32>, std::time::Instant),
+    capture: impl FnOnce() -> Vec<crate::windows::WindowDescription>,
+    find_cover: impl FnOnce(
+        &[crate::windows::WindowDescription],
+    ) -> Option<crate::windows::WindowDescription>,
+) -> Option<crate::windows::WindowDescription> {
+    let (watched_pid, now) = watched_and_now;
+    let before_watched = watched_pid();
+    if windows.as_deref().is_none()
+        && cache.has_no_own_popup_with(
+            state,
+            before_watched,
+            target,
+            crate::window_change_detector::KNOWN_POPUPS_TTL,
+            now,
+        )
+    {
+        return None;
+    }
+    let list = if windows.as_deref().is_some() {
+        windows.get_or_capture_with(capture)
+    } else {
+        let stamp = cache.begin_popup_scan_with(state, before_watched);
+        let captured = windows.get_or_capture_with(capture);
+        cache.finish_popup_scan_with(state, stamp, watched_pid(), captured, now);
+        captured
+    };
+    find_cover(list)
+}
+
 pub(crate) async fn refuse_point_under_own_popup_with_windows(
     pid: i32,
     window_id: u32,
@@ -836,13 +871,20 @@ pub(crate) async fn refuse_point_under_own_popup_with_windows(
     y: f64,
     mut windows: crate::windows::OnScreenWindows,
 ) -> Result<crate::windows::OnScreenWindows, cua_driver_core::protocol::ToolResult> {
+    if windows.as_deref().is_none()
+        && crate::window_change_detector::known_no_own_popup(pid, window_id)
+    {
+        return Ok(windows);
+    }
     let (cover, windows) = tokio::task::spawn_blocking(move || {
-        let cover = crate::windows::same_app_surface_over_in(
-            windows.get_or_capture(),
-            pid,
-            window_id,
-            x,
-            y,
+        let cover = resolve_own_popup_with(
+            (pid, window_id),
+            &mut windows,
+            cua_driver_core::desktop_state::desktop(),
+            crate::window_change_detector::shared_known_windows_cache(),
+            (crate::events::watched_pid, std::time::Instant::now()),
+            crate::windows::on_screen_descriptions,
+            |list| crate::windows::same_app_surface_over_in(list, pid, window_id, x, y),
         );
         (cover, windows)
     })
@@ -2626,5 +2668,209 @@ mod element_disabled_tests {
         let structured = result.structured_content.expect("structured");
         assert_eq!(structured["code"], "element_disabled");
         assert!(structured.get("escalation").is_none(), "{structured}");
+    }
+}
+
+#[cfg(test)]
+mod own_popup_cache_tests {
+    use super::resolve_own_popup_with;
+    use crate::window_change_detector::KnownWindowsCache;
+    use crate::windows::{OnScreenWindows, WindowBounds, WindowDescription};
+    use cua_driver_core::desktop_state::{DesktopState, Event, Window};
+    use std::time::Instant;
+
+    fn desc(window_id: u32, pid: i32, layer: i32, title: &str) -> WindowDescription {
+        WindowDescription {
+            window_id,
+            pid,
+            app_name: "App".to_owned(),
+            title: title.to_owned(),
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            layer,
+            is_on_screen: true,
+            alpha: 1.0,
+        }
+    }
+
+    #[test]
+    fn skips_live_scan_when_connected_and_steady_and_fails_closed_otherwise() {
+        let state = DesktopState::default();
+        let cache = KnownWindowsCache::default();
+        let now = Instant::now();
+        let main = desc(10, 42, 0, "Main");
+        let popup = desc(20, 42, 101, "Popup");
+        let mut captures = 0usize;
+
+        // Disconnected: scans live and does not cache.
+        let mut windows = OnScreenWindows::default();
+        assert!(resolve_own_popup_with(
+            (42, 10),
+            &mut windows,
+            &state,
+            &cache,
+            (|| Some(42), now),
+            || {
+                captures += 1;
+                vec![main.clone()]
+            },
+            |_| None,
+        )
+        .is_none());
+        assert_eq!(captures, 1);
+
+        // Connected, cold cache: scans once and records 0 popups for pid 42.
+        state.publish(Event::Connected);
+        let mut windows = OnScreenWindows::default();
+        assert!(resolve_own_popup_with(
+            (42, 10),
+            &mut windows,
+            &state,
+            &cache,
+            (|| Some(42), now),
+            || {
+                captures += 1;
+                vec![main.clone()]
+            },
+            |_| None,
+        )
+        .is_none());
+        assert_eq!(captures, 2);
+
+        // Connected, epoch unchanged, 0 popups: skips full scan completely.
+        let mut windows = OnScreenWindows::default();
+        assert!(resolve_own_popup_with(
+            (42, 10),
+            &mut windows,
+            &state,
+            &cache,
+            (|| Some(42), now),
+            || panic!("must skip CGWindowListCopyWindowInfo when popup cache is warm"),
+            |_| panic!("must not inspect windows on cache hit"),
+        )
+        .is_none());
+        assert!(windows.as_deref().is_none());
+
+        // Epoch bump via Event::WindowList forces a live scan.
+        state.publish(Event::WindowList);
+        let mut windows = OnScreenWindows::default();
+        assert!(resolve_own_popup_with(
+            (42, 10),
+            &mut windows,
+            &state,
+            &cache,
+            (|| Some(42), now),
+            || {
+                captures += 1;
+                vec![main.clone()]
+            },
+            |_| None,
+        )
+        .is_none());
+        assert_eq!(captures, 3);
+
+        // Epoch bump via Event::Menu(_, true) forces a live scan.
+        state.publish(Event::Menu(Window { pid: 42, id: 10 }, true));
+        let mut windows = OnScreenWindows::default();
+        assert!(resolve_own_popup_with(
+            (42, 10),
+            &mut windows,
+            &state,
+            &cache,
+            (|| Some(42), now),
+            || {
+                captures += 1;
+                vec![main.clone()]
+            },
+            |_| None,
+        )
+        .is_none());
+        assert_eq!(captures, 4);
+        state.publish(Event::Menu(Window { pid: 42, id: 10 }, false));
+
+        // Passive popup invalidation forces a live scan; when a popup is found,
+        // it is recorded so subsequent clicks keep scanning live until gone.
+        cache.invalidate_popups();
+        let mut windows = OnScreenWindows::default();
+        let found = resolve_own_popup_with(
+            (42, 10),
+            &mut windows,
+            &state,
+            &cache,
+            (|| Some(42), now),
+            || {
+                captures += 1;
+                vec![popup.clone(), main.clone()]
+            },
+            |list| Some(list[0].clone()),
+        );
+        assert_eq!(found.map(|w| w.window_id), Some(20));
+        assert_eq!(captures, 5);
+
+        // Next call still scans live because pid 42 had a popup recorded.
+        let mut windows = OnScreenWindows::default();
+        assert!(resolve_own_popup_with(
+            (42, 10),
+            &mut windows,
+            &state,
+            &cache,
+            (|| Some(42), now),
+            || {
+                captures += 1;
+                vec![main.clone()]
+            },
+            |_| None,
+        )
+        .is_none());
+        assert_eq!(captures, 6);
+
+        // Once the popup is gone, the subsequent click hits the cache again.
+        let mut windows = OnScreenWindows::default();
+        assert!(resolve_own_popup_with(
+            (42, 10),
+            &mut windows,
+            &state,
+            &cache,
+            (|| Some(42), now),
+            || panic!("must skip scan again after popup cleared"),
+            |_| panic!("must not inspect windows on cache hit"),
+        )
+        .is_none());
+
+        // Disconnect forces a live scan.
+        state.publish(Event::Disconnected);
+        let mut windows = OnScreenWindows::default();
+        assert!(resolve_own_popup_with(
+            (42, 10),
+            &mut windows,
+            &state,
+            &cache,
+            (|| Some(42), now),
+            || {
+                captures += 1;
+                vec![main.clone()]
+            },
+            |_| None,
+        )
+        .is_none());
+        assert_eq!(captures, 7);
+
+        // Pre-populated request-scoped `OnScreenWindows` is reused without calling `capture`.
+        let mut pre = OnScreenWindows::default();
+        let _ = pre.get_or_capture_with(|| vec![popup.clone(), main]);
+        let found = resolve_own_popup_with(
+            (42, 10),
+            &mut pre,
+            &state,
+            &cache,
+            (|| Some(42), now),
+            || panic!("must reuse already-captured OnScreenWindows"),
+            |list| Some(list[0].clone()),
+        );
+        assert_eq!(found.map(|w| w.window_id), Some(20));
     }
 }

@@ -31,6 +31,51 @@ body:
     validations:
       required: true
 
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      description: |
+        Choose the severity level matching the impact:
+        - `sev:1-critical`: Data loss, security issue, or total outage with no workaround
+        - `sev:2-high`: Major broken workflow affecting many users; workaround is painful or missing
+        - `sev:3-medium`: Non-critical broken behavior with an acceptable workaround
+        - `sev:4-low`: Minor polish, cosmetic issue, or edge case
+      options:
+        - "sev:1-critical — Data loss, security issue, or total outage with no workaround"
+        - "sev:2-high — Major broken workflow affecting many users; workaround is painful or missing"
+        - "sev:3-medium — Non-critical broken behavior with an acceptable workaround"
+        - "sev:4-low — Minor polish, cosmetic issue, or edge case"
+    validations:
+      required: true
+
+  - type: input
+    id: who_is_hurt
+    attributes:
+      label: Who is hurt
+      description: Which users, platforms, or workflows are impacted?
+      placeholder: "e.g., macOS Cua Driver users running Chromium automation"
+    validations:
+      required: true
+
+  - type: input
+    id: why_severity
+    attributes:
+      label: Why this severity
+      description: One-line rationale for the selected severity level.
+      placeholder: "e.g., Blocks all background clicks with no workaround"
+    validations:
+      required: true
+
+  - type: input
+    id: done_when
+    attributes:
+      label: Done when
+      description: Observable condition that proves this bug is fixed.
+      placeholder: "e.g., Regression test passes and command completes without error"
+    validations:
+      required: true
+
   - type: textarea
     id: summary
     attributes:

@@ -19,6 +19,7 @@ on:
       - ".github/workflows/ci-cua-sdk.yml"
       - ".github/actions/linux-rust-prep/**"
       - ".github/scripts/ci_reuse_pr_result.py"
+      - ".github/scripts/ci_cua_sdk_push_scope.py"
   merge_group:
   push:
     branches: [main]
@@ -31,6 +32,7 @@ on:
       - ".github/workflows/ci-cua-sdk.yml"
       - ".github/actions/linux-rust-prep/**"
       - ".github/scripts/ci_reuse_pr_result.py"
+      - ".github/scripts/ci_cua_sdk_push_scope.py"
   schedule:
     - cron: "41 18 * * *"
   workflow_dispatch:
@@ -90,6 +92,7 @@ jobs:
     outputs:
       reused: ${{ steps.reuse.outputs.reused }}
       pr_subset: ${{ steps.reuse.outputs.pr_subset }}
+      cua_changed: ${{ steps.cua_scope.outputs.cua_changed || 'true' }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -111,9 +114,20 @@ jobs:
             --stamp-job "reuse PR results" \
             --float node-22 --float uv --float python-standalone \
             --subset "pr_subset=rust (ubuntu-latest)|rust lint (ubuntu-latest)|rust lint (macos-26)|rust lint (windows-latest)|crates.io dry run|spaces e2e (ubuntu-latest)|bindings drift (ubuntu-latest)|kotlin compile|build SDK (linux, release)|build test fixtures (linux)|build cua and cua-spaces CLIs (linux)|python smoke (ubuntu-latest)|node smoke (ubuntu-latest)|browser (wasm32) build + smoke"
+      # On push to main, skip SDK-only jobs when nothing in libs/cua (or its
+      # embedded inputs and workflow/script files) changed since the last
+      # completed push@main run. Fails open to "true" on any error or timeout.
+      - id: cua_scope
+        name: Check whether libs/cua inputs changed
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/ci_cua_sdk_push_scope.py
 
   rust-lint:
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && !(github.event_name == 'push' && needs.reuse.outputs.cua_changed == 'false') && needs.quick.outputs.skip != 'true' }}
     name: rust lint (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     needs: [quick, reuse]
@@ -210,7 +224,7 @@ jobs:
   # macOS and Windows keep their platform linkers; swapping them is not safe
   # without a run on each OS.
   rust-linux-build:
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && !((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && needs.reuse.outputs.pr_subset == 'true') && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && !((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && needs.reuse.outputs.pr_subset == 'true') && !(github.event_name == 'push' && needs.reuse.outputs.cua_changed == 'false') && needs.quick.outputs.skip != 'true' }}
     name: rust linux build
     runs-on: ubuntu-latest
     needs: [quick, reuse]
@@ -268,7 +282,7 @@ jobs:
           retention-days: 1
 
   rust-linux:
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && !((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && needs.reuse.outputs.pr_subset == 'true') && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && !((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && needs.reuse.outputs.pr_subset == 'true') && !(github.event_name == 'push' && needs.reuse.outputs.cua_changed == 'false') && needs.quick.outputs.skip != 'true' }}
     name: rust linux shard ${{ matrix.shard }}/3
     runs-on: ubuntu-latest
     needs: [quick, reuse, rust-linux-build]
@@ -387,7 +401,7 @@ jobs:
   # The check that stood for the whole Linux leg before it was sharded
   # (named in the reuse subset above).
   rust-linux-result:
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && !((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && needs.reuse.outputs.pr_subset == 'true') && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && !((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && needs.reuse.outputs.pr_subset == 'true') && !(github.event_name == 'push' && needs.reuse.outputs.cua_changed == 'false') && needs.quick.outputs.skip != 'true' }}
     name: rust (ubuntu-latest)
     runs-on: ubuntu-latest
     needs: [quick, reuse, rust-linux]
@@ -426,7 +440,7 @@ jobs:
   # macOS and Windows legs (full runs only). The Linux leg is sharded: see
   # rust-linux and the `rust (ubuntu-latest)` job below.
   rust:
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')) && !(github.event_name == 'push' && needs.reuse.outputs.cua_changed == 'false') && needs.quick.outputs.skip != 'true' }}
     name: rust (${{ matrix.os }})
     # The matrix keeps the standard labels (they name the job); the larger
     # runners are mapped here.
@@ -543,7 +557,7 @@ jobs:
   # (a path dependency without a version, a file embedded from outside the
   # crate, a dependency on an unpublished crate).
   crates-dry-run:
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && needs.reuse.outputs.pr_subset != 'true' && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && needs.reuse.outputs.pr_subset != 'true' && !(github.event_name == 'push' && needs.reuse.outputs.cua_changed == 'false') && needs.quick.outputs.skip != 'true' }}
     name: crates.io dry run
     runs-on: ubuntu-latest
     needs: [quick, reuse]
@@ -606,7 +620,7 @@ jobs:
           RUST_MIN_STACK: "8388608"
 
   bindings:
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && !(github.event_name == 'push' && needs.reuse.outputs.cua_changed == 'false') && needs.quick.outputs.skip != 'true' }}
     name: bindings drift (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     needs: [quick, reuse]
@@ -653,7 +667,7 @@ jobs:
         run: libs/cua/scripts/check-cua-spaces-features.sh --locked
 
   kotlin:
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && needs.reuse.outputs.pr_subset != 'true' && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && !startsWith(github.head_ref, 'release-please--branches--') && needs.reuse.outputs.pr_subset != 'true' && !(github.event_name == 'push' && needs.reuse.outputs.cua_changed == 'false') && needs.quick.outputs.skip != 'true' }}
     # The generated binding must compile (an exported `close` once clashed
     # with AutoCloseable.close; uniffi.toml renames such methods).
     name: kotlin compile
@@ -868,12 +882,15 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: ./.github/actions/linux-rust-prep
       - name: Install protoc
+        if: runner.os != 'Linux'
         uses: ./.github/actions/setup-protoc
       - uses: dtolnay/rust-toolchain@1.97.1
+        if: runner.os != 'Linux'
       # On macOS the same family as the swift job (the same release cua-sdk
       # and fixtures), saved even when a step fails or times out.
       - uses: ./.github/actions/rust-cache
         id: cache
+        if: runner.os != 'Linux'
         with:
           workspaces: libs/cua
           shared-key: ${{ runner.os == 'macOS' && 'cua-sdk-swift' || '' }}

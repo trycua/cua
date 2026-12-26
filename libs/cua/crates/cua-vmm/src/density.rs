@@ -148,62 +148,7 @@ impl DensityConfig {
     }
 }
 
-/// How hard the OS is working to find memory.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Pressure {
-    #[default]
-    Normal,
-    /// Compressing or swapping (macOS `warn`; Linux PSI some > 10%).
-    Warn,
-    /// About to kill processes (macOS `critical`; Linux PSI full > 10%).
-    Critical,
-}
-
-impl Pressure {
-    /// `normal`, `warn` or `critical`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Pressure::Normal => "normal",
-            Pressure::Warn => "warn",
-            Pressure::Critical => "critical",
-        }
-    }
-    /// 0, 1 or 2 (the wire form).
-    pub fn level(self) -> u32 {
-        self as u32
-    }
-}
-
-/// Linux memory pressure from PSI (`/proc/pressure/memory` avg10, percent)
-/// and `MemAvailable`. PSI "full" also counts stalls on page-cache refaults:
-/// after a big build or copy it passes 10% with most memory still available.
-/// That is busy, not about to kill processes, so it is only critical while
-/// less than a tenth of memory is available too.
-pub fn linux_pressure(full: f64, some: f64, available_mb: u64, total_mb: u64) -> Pressure {
-    let scarce = available_mb.saturating_mul(10) < total_mb;
-    if full > 10.0 && scarce {
-        Pressure::Critical
-    } else if full > 10.0 || some > 10.0 {
-        Pressure::Warn
-    } else {
-        Pressure::Normal
-    }
-}
-
-/// The host's memory now.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HostMemory {
-    /// Physical memory (MiB).
-    pub total_mb: u64,
-    /// What new work can use (MiB): Linux `MemAvailable`; macOS
-    /// `kern.memorystatus_level` of physical memory (file cache and idle
-    /// memory the kernel can compress count as available; what
-    /// `memory_pressure` prints).
-    pub available_mb: u64,
-    /// Compressed memory, in physical MiB (macOS; Linux 0).
-    pub compressed_mb: u64,
-    pub pressure: Pressure,
-}
+pub use cua_home::memory::{HostMemory, Pressure, host_memory, linux_pressure};
 
 /// One running VM as measured.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -659,11 +604,6 @@ pub fn file_resident_mb(path: &Path) -> Option<u64> {
     imp::file_resident_bytes(path).map(|b| b >> 20)
 }
 
-/// This host's memory now.
-pub fn host_memory() -> Option<HostMemory> {
-    imp::host_memory()
-}
-
 /// Measures running VMs and the shared files they map: `vms` are
 /// `(name, pid, vcpus, memory_mb, shared_file)`; one whose process is gone
 /// is left out.
@@ -742,7 +682,6 @@ mod imp_unix {
 #[cfg(target_os = "macos")]
 mod imp {
     pub use super::imp_unix::file_resident_bytes;
-    use super::{HostMemory, Pressure};
 
     /// `phys_footprint`: dirty private and compressed pages, IOKit and
     /// Hypervisor.framework memory; clean file-backed pages (a snapshot
@@ -760,36 +699,6 @@ mod imp {
             )
         };
         (r == 0).then_some(ri.ri_phys_footprint)
-    }
-
-    /// The classic `vm_statistics64` (what every macOS fills).
-    #[repr(C)]
-    #[derive(Default)]
-    struct VmStats {
-        free_count: u32,
-        active_count: u32,
-        inactive_count: u32,
-        wire_count: u32,
-        zero_fill_count: u64,
-        reactivations: u64,
-        pageins: u64,
-        pageouts: u64,
-        faults: u64,
-        cow_faults: u64,
-        lookups: u64,
-        hits: u64,
-        purges: u64,
-        purgeable_count: u32,
-        speculative_count: u32,
-        decompressions: u64,
-        compressions: u64,
-        swapins: u64,
-        swapouts: u64,
-        compressor_page_count: u32,
-        throttled_count: u32,
-        external_page_count: u32,
-        internal_page_count: u32,
-        total_uncompressed_pages_in_compressor: u64,
     }
 
     fn sysctl_u64(name: &std::ffi::CStr) -> Option<u64> {
@@ -843,53 +752,10 @@ mod imp {
         }
         Some(super::HypervisorSlots { max, used })
     }
-
-    pub fn host_memory() -> Option<HostMemory> {
-        let total = sysctl_u64(c"hw.memsize")?;
-        let mut s = VmStats::default();
-        let mut count = (std::mem::size_of::<VmStats>() / std::mem::size_of::<i32>()) as u32;
-        // SAFETY: mach_host_self has no preconditions; `s` is a buffer of
-        // `count` integers, which host_statistics64 fills at most.
-        #[allow(deprecated)]
-        let r = unsafe {
-            libc::host_statistics64(
-                libc::mach_host_self(),
-                libc::HOST_VM_INFO64,
-                (&mut s as *mut VmStats).cast(),
-                &mut count,
-            )
-        };
-        if r != 0 {
-            return None;
-        }
-        // SAFETY: sysconf has no preconditions.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
-        let app = u64::from(s.internal_page_count).saturating_sub(u64::from(s.purgeable_count));
-        let used = (app + u64::from(s.wire_count) + u64::from(s.compressor_page_count)) * page;
-        // The kernel's own figure, the one its pressure levels follow (and
-        // `memory_pressure` prints): idle memory it can compress counts as
-        // available. Else physical memory less app, wired and compressed.
-        let available = match sysctl_u64(c"kern.memorystatus_level").filter(|l| *l <= 100) {
-            Some(level) => (total >> 20) * level / 100,
-            None => total.saturating_sub(used) >> 20,
-        };
-        let pressure = match sysctl_u64(c"kern.memorystatus_vm_pressure_level") {
-            Some(4) => Pressure::Critical,
-            Some(2) => Pressure::Warn,
-            _ => Pressure::Normal,
-        };
-        Some(HostMemory {
-            total_mb: total >> 20,
-            available_mb: available,
-            compressed_mb: (u64::from(s.compressor_page_count) * page) >> 20,
-            pressure,
-        })
-    }
 }
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::HostMemory;
     pub use super::imp_unix::file_resident_bytes;
 
     fn kb(text: &str, key: &str) -> Option<u64> {
@@ -922,47 +788,21 @@ mod imp {
         Some((kb(&t, "Anonymous:")? + kb(&t, "Swap:").unwrap_or(0)) * 1024)
     }
 
-    fn psi(text: &str, kind: &str) -> f64 {
-        text.lines()
-            .find(|l| l.starts_with(kind))
-            .and_then(|l| l.split_whitespace().find_map(|w| w.strip_prefix("avg10=")))
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0.0)
-    }
-
     /// KVM has no small fixed VM limit.
     pub fn hypervisor_slots() -> Option<super::HypervisorSlots> {
         None
     }
-
-    pub fn host_memory() -> Option<HostMemory> {
-        let t = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let total_mb = kb(&t, "MemTotal:")? / 1024;
-        let available_mb = kb(&t, "MemAvailable:")? / 1024;
-        let (full, some) = match std::fs::read_to_string("/proc/pressure/memory") {
-            Ok(p) => (psi(&p, "full"), psi(&p, "some")),
-            Err(_) => (0.0, 0.0),
-        };
-        Some(HostMemory {
-            total_mb,
-            available_mb,
-            compressed_mb: 0,
-            pressure: super::linux_pressure(full, some, available_mb, total_mb),
-        })
-    }
 }
 
-/// Windows: the host's memory (`GlobalMemoryStatusEx`) and a VM process's private
-/// bytes (`GetProcessMemoryInfo`), so admission and warm pools can see them.
+/// Windows: a VM process's private bytes (`GetProcessMemoryInfo`), so admission
+/// and warm pools can see them.
 #[cfg(windows)]
 mod imp {
-    use super::{HostMemory, Pressure};
     use std::path::Path;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::ProcessStatus::{
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
     };
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
     pub fn process_private_bytes(pid: u32) -> Option<u64> {
@@ -984,65 +824,18 @@ mod imp {
         None
     }
 
-    pub fn host_memory() -> Option<HostMemory> {
-        let m = host_memory_of(unsafe {
-            let mut s: MEMORYSTATUSEX = std::mem::zeroed();
-            s.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-            if GlobalMemoryStatusEx(&mut s) == 0 {
-                return None;
-            }
-            (s.ullTotalPhys >> 20, s.ullAvailPhys >> 20)
-        });
-        Some(m)
-    }
-
-    /// [`HostMemory`] from `(total, available)` MiB: less than 15% available
-    /// is a warning, less than 7% critical.
-    pub fn host_memory_of((total_mb, available_mb): (u64, u64)) -> HostMemory {
-        let pct = available_mb.saturating_mul(100) / total_mb.max(1);
-        HostMemory {
-            total_mb,
-            available_mb,
-            compressed_mb: 0,
-            pressure: if pct < 7 {
-                Pressure::Critical
-            } else if pct < 15 {
-                Pressure::Warn
-            } else {
-                Pressure::Normal
-            },
-        }
-    }
-
     pub fn hypervisor_slots() -> Option<super::HypervisorSlots> {
         None
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn windows_memory_pressure_follows_what_is_left() {
-            assert_eq!(host_memory_of((16_000, 8_000)).pressure, Pressure::Normal);
-            assert_eq!(host_memory_of((16_000, 1_900)).pressure, Pressure::Warn);
-            assert_eq!(host_memory_of((16_000, 800)).pressure, Pressure::Critical);
-            assert!(host_memory().is_some_and(|m| m.total_mb > 0));
-        }
     }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod imp {
-    use super::HostMemory;
     use std::path::Path;
     pub fn process_private_bytes(_: u32) -> Option<u64> {
         None
     }
     pub fn file_resident_bytes(_: &Path) -> Option<u64> {
-        None
-    }
-    pub fn host_memory() -> Option<HostMemory> {
         None
     }
     pub fn hypervisor_slots() -> Option<super::HypervisorSlots> {

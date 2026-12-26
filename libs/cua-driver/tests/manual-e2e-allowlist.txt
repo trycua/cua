@@ -54,3 +54,4 @@ installed_app_notepad_windows_test::background_key_chord_is_refused_without_typi
 # Run each test in a fresh process; exact commands and host limitation are in docs/test-harnesses-guide.md.
 platform-macos::native_layout_repairs_an_unwanted_mirror_set | Manual disposable macOS desktop: temporarily mirrors the physical screen to a virtual display to reproduce #9185; restores the captured layout on exit
 platform-macos::native_layout_multiple_displays_preserve_the_primary_and_cleanup | Manual disposable macOS desktop: creates two virtual displays and verifies independent placement, the unchanged primary screen, and cleanup
+platform-macos::native_layout_reuses_serial_after_teardown | Manual disposable macOS desktop: creates and removes live virtual displays to verify serial reuse at a different resolution; restores the captured layout on exit

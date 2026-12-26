@@ -15,7 +15,11 @@ use core_graphics::{
     geometry::CGPoint,
 };
 use cua_driver_core::interactive_input::PointerButton;
-use cua_driver_core::{desktop_state::Dispatch, pacing, security_prompt::PromptInput};
+use cua_driver_core::{
+    desktop_state::{check_abort, Dispatch},
+    pacing,
+    security_prompt::PromptInput,
+};
 use foreign_types::ForeignType;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -330,6 +334,7 @@ pub fn move_cursor_desktop(x: f64, y: f64) -> anyhow::Result<()> {
     // move a moment later is harmless when the first one landed.
     for _ in 0..2 {
         sleep(Duration::from_millis(15));
+        check_abort()?;
         post_pointer_moved(point)?;
     }
     Ok(())
@@ -995,8 +1000,53 @@ fn background_drag_plan(
 pub fn drag_background(
     pid: i32,
     drag: Drag<'_>,
+    observe: impl FnMut(f64, f64),
+    session_open: impl FnMut() -> bool,
+) -> anyhow::Result<BackgroundDragOutcome> {
+    drag_background_while(pid, drag, observe, session_open, &check_abort)
+}
+
+/// The button of a background drag. A drag that ends early lets go where it
+/// stands, never at the drop point.
+struct BackgroundButton<'a> {
+    gesture: &'a Gesture,
+    /// The last down or drag posted.
+    held: Option<PointerStep>,
+}
+
+impl BackgroundButton<'_> {
+    /// Post `step`, asking `admit` before it unless it is a release.
+    fn post(
+        &mut self,
+        step: PointerStep,
+        admit: &dyn Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if step.kind != PointerKind::Up {
+            admit()?;
+        }
+        self.gesture.post(&step)?;
+        self.held = matches!(step.kind, PointerKind::Down | PointerKind::Dragged).then_some(step);
+        Ok(())
+    }
+}
+
+impl Drop for BackgroundButton<'_> {
+    fn drop(&mut self) {
+        if let Some(last) = self.held {
+            let _ = self.gesture.post(&PointerStep {
+                kind: PointerKind::Up,
+                ..last
+            });
+        }
+    }
+}
+
+fn drag_background_while(
+    pid: i32,
+    drag: Drag<'_>,
     mut observe: impl FnMut(f64, f64),
     mut session_open: impl FnMut() -> bool,
+    admit: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<BackgroundDragOutcome> {
     let (from, to) = (drag.from.screen, drag.to.screen);
     let (wid, local) = drag.from.window.ok_or_else(|| {
@@ -1020,11 +1070,15 @@ pub fn drag_background(
         .expect("a drag has at least one step");
     let _invalidate_frontmost = InvalidateFrontmostOnDrop;
     let mut session: Option<bool> = None;
+    let mut button = BackgroundButton {
+        gesture: &gesture,
+        held: None,
+    };
     for step in plan {
         if session.is_some() && step.kind == PointerKind::Dragged {
             continue;
         }
-        gesture.post(&step)?;
+        button.post(step, admit)?;
         if !step.is_primer() && step.kind != PointerKind::Up {
             observe(step.point.0, step.point.1);
         }
@@ -1048,7 +1102,7 @@ pub fn drag_background(
             let deadline = Instant::now() + DRAG_SESSION_HOLD;
             let mut ended = false;
             while !ended && Instant::now() < deadline {
-                gesture.post(&drop_point)?;
+                button.post(drop_point, admit)?;
                 sleep(DRAG_SESSION_TICK);
                 ended = !session_open();
             }
@@ -2252,6 +2306,61 @@ mod tests {
             .iter()
             .all(|flags| *flags == 0x0002_0000));
         assert_eq!(observed, [(100.0, 100.0), (150.0, 100.0), (200.0, 100.0)]);
+    }
+
+    #[test]
+    fn a_stopped_background_drag_lets_go_where_it_stands() {
+        for (admitted, expected) in [
+            (0, None),
+            // Between the primer's down and its up.
+            (2, Some(("LeftMouseUp", (-1.0, -1.0)))),
+            (3, Some(("LeftMouseUp", (0.0, 0.0)))),
+            (5, Some(("LeftMouseUp", (50.0, 0.0)))),
+        ] {
+            let capture = Capture::start(true);
+            let asked = std::cell::Cell::new(0);
+            let result = drag_background_while(
+                42,
+                window_drag((0.0, 0.0), (100.0, 0.0), 4),
+                |_, _| {},
+                || false,
+                &|| {
+                    asked.set(asked.get() + 1);
+                    anyhow::ensure!(asked.get() <= admitted, "stopped");
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(asked.get(), admitted + 1, "nothing is asked for again");
+            let posted: Vec<_> = capture.posted().into_iter().map(|p| p.event).collect();
+            let downs = posted.iter().filter(|e| *e == "LeftMouseDown").count();
+            let ups = posted.iter().filter(|e| *e == "LeftMouseUp").count();
+            assert_eq!(downs, ups, "{posted:?}");
+            let mut events = posted.iter().map(String::as_str).zip(capture.locations());
+            assert_eq!(events.next_back(), expected);
+        }
+    }
+
+    #[test]
+    fn a_stopped_background_drag_no_longer_holds_the_drop_point() {
+        let capture = Capture::start(true);
+        let asked = std::cell::Cell::new(0);
+        let result = drag_background_while(
+            42,
+            window_drag((0.0, 0.0), (100.0, 0.0), 4),
+            |_, _| {},
+            || true,
+            // Move, primer down, down, first drag, one sample at the drop point.
+            &|| {
+                asked.set(asked.get() + 1);
+                anyhow::ensure!(asked.get() <= 5, "stopped");
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        let events = capture.posted();
+        assert_eq!(events.last().unwrap().event, "LeftMouseUp");
+        assert_eq!(events.len(), 7);
     }
 
     #[test]

@@ -35,6 +35,7 @@
 
 use crate::focus::focus_state;
 use crate::focus::held_app::{ActivationLease, AppActivation, NotActivated};
+use cua_driver_core::desktop_state::check_abort;
 use std::time::Duration;
 
 /// `NSEventTypeAppKitDefined`.
@@ -76,6 +77,9 @@ pub fn hold_active(pid: i32, window_id: u32) -> Result<ActivationLease, String> 
                  (AXFrontmost stayed false), so no input was sent: its toolkit would have raised \
                  the app instead"
             ),
+            NotActivated::Stopped => {
+                "the person stopped the agent, so no input was sent".to_owned()
+            }
         })
 }
 
@@ -217,9 +221,29 @@ pub fn click(
     window_height: f64,
     count: usize,
 ) -> anyhow::Result<()> {
-    for event in click_plan(local, window_height, count) {
-        post_ns_mouse_event(pid, window_id, screen, event)?;
-        std::thread::sleep(EVENT_GAP);
+    play(
+        click_plan(local, window_height, count),
+        check_abort,
+        |event| {
+            post_ns_mouse_event(pid, window_id, screen, event)?;
+            std::thread::sleep(EVENT_GAP);
+            Ok(())
+        },
+    )
+}
+
+/// Post a click's events, asking `admit` before each one but a release: a
+/// button that went down comes up, whatever happened since.
+fn play(
+    plan: Vec<PlannedMouseEvent>,
+    admit: impl Fn() -> anyhow::Result<()>,
+    mut post: impl FnMut(PlannedMouseEvent) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    for event in plan {
+        if event.kind != MouseKind::LeftUp {
+            admit()?;
+        }
+        post(event)?;
     }
     Ok(())
 }
@@ -329,5 +353,25 @@ mod tests {
             ((12.0, 30.0), (12.0, 170.0))
         );
         assert_eq!((last.click_count, last.pressure), (0, 0.0));
+    }
+
+    #[test]
+    fn a_stopped_click_still_lets_go_of_the_button() {
+        let posted = std::cell::RefCell::new(Vec::new());
+        let result = play(
+            click_plan((1.0, 1.0), 10.0, 2),
+            || {
+                let down = posted.borrow().last() == Some(&MouseKind::LeftDown);
+                anyhow::ensure!(!down && posted.borrow().len() < 3, "stopped");
+                Ok(())
+            },
+            |event| {
+                posted.borrow_mut().push(event.kind);
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        use MouseKind::{LeftDown, LeftUp, Moved};
+        assert_eq!(*posted.borrow(), [Moved, LeftDown, LeftUp]);
     }
 }

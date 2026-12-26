@@ -32,7 +32,7 @@
 //! variants of MoveTo / ClickPulse — see the wrapper around
 //! `apply_command_base` below.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::ptr::NonNull;
@@ -261,10 +261,12 @@ fn paint_state_may_show_pixels(state: u64, now_ms: u64) -> bool {
         encoded => {
             let cleared_ms = encoded - 1;
             let grace_ms = u64::try_from(OVERLAY_CLEAR_GRACE.as_millis()).unwrap_or(u64::MAX);
-            // Fail closed if a caller supplies an earlier timestamp.
+            // Fail closed if a caller supplies an earlier timestamp. Use `<=`
+            // so up to 0.999 ms of floor-truncation in `paint_now_ms()` never
+            // shortens the clear-grace window below `OVERLAY_CLEAR_GRACE`.
             now_ms
                 .checked_sub(cleared_ms)
-                .is_none_or(|elapsed| elapsed < grace_ms)
+                .is_none_or(|elapsed| elapsed <= grace_ms)
         }
     }
 }
@@ -667,18 +669,22 @@ fn is_window_off_current_space(wid: u32) -> bool {
 }
 
 /// Final surviving `(batch_index, wid)` of `OverlayCommand::PinAbove` for each
-/// cursor key in `batch`. Earlier pins superseded by a later `PinAbove`,
-/// `Unpin`, or non-default `Remove` are omitted, as are pins arriving after a
-/// `Remove` without an intervening `Revive` (which `RenderMap` will drop).
-fn collect_final_pin_targets(batch: &[MacOverlayMsg]) -> HashMap<CursorKey, (usize, u64)> {
+/// cursor key in `batch`, updating `ended` in place to mirror `RenderMap::ended`
+/// across ticks. Earlier pins superseded by a later `PinAbove`, `Unpin`, or
+/// non-default `Remove` are omitted, as are pins for keys already ended in a
+/// prior or current batch without an intervening `Revive` (which `RenderMap`
+/// will drop).
+fn collect_final_pin_targets(
+    batch: &[MacOverlayMsg],
+    ended: &mut HashSet<CursorKey>,
+) -> HashMap<CursorKey, (usize, u64)> {
     let mut final_pins = HashMap::new();
-    let mut removed = std::collections::HashSet::<CursorKey>::new();
     for (idx, msg) in batch.iter().enumerate() {
         match msg {
             MacOverlayMsg::Base(OverlayMsg::Cmd(KeyedOverlayCommand {
                 key,
                 cmd: OverlayCommand::PinAbove(wid),
-            })) if !key.is_empty() && !removed.contains(key) => {
+            })) if !key.is_empty() && !ended.contains(key) => {
                 final_pins.insert(key.clone(), (idx, *wid));
             }
             MacOverlayMsg::Base(OverlayMsg::Cmd(KeyedOverlayCommand {
@@ -691,12 +697,12 @@ fn collect_final_pin_targets(batch: &[MacOverlayMsg]) -> HashMap<CursorKey, (usi
                 if !key.is_empty() && key != DEFAULT_CURSOR_KEY =>
             {
                 final_pins.remove(key);
-                removed.insert(key.clone());
+                ended.insert(key.clone());
             }
             MacOverlayMsg::Base(OverlayMsg::Revive(key))
                 if !key.is_empty() && key != DEFAULT_CURSOR_KEY =>
             {
-                removed.remove(key);
+                ended.remove(key);
             }
             _ => {}
         }
@@ -1608,6 +1614,10 @@ fn render_loop(
     // What an overlay without a cursor to follow stays above.
     let mut last_pinned: Option<u64> = None;
     let mut owner: Option<CursorKey> = None;
+    // Render-thread mirror of `RenderMap::ended` so cross-tick late `PinAbove`
+    // messages for tombstoned keys skip off-lock Space probes without locking
+    // `OVERLAY.map`.
+    let mut ended_keys: HashSet<CursorKey> = HashSet::new();
     let promoted_owner: PromotedOwner = Arc::new(Mutex::new(None));
     let mut last_display_check = Instant::now();
     let mut display_check_failed = false;
@@ -1721,7 +1731,7 @@ fn render_loop(
         // `OVERLAY.cursors()` so WindowServer/Space IPC never blocks callers
         // that acquire `OVERLAY.map`.
         let batch: Vec<MacOverlayMsg> = first_msg.into_iter().chain(rx.try_iter()).collect();
-        let final_pins = collect_final_pin_targets(&batch);
+        let final_pins = collect_final_pin_targets(&batch, &mut ended_keys);
         let resolved_off_workspace =
             resolve_pin_targets_off_workspace(&final_pins, is_window_off_current_space);
         let (
@@ -1769,6 +1779,7 @@ fn render_loop(
                             last_key = Some(key.clone());
                         }
                     }
+                    debug_assert_eq!(ended_keys, map.ended);
                     // Tick every cursor while a continuous animation/fade is in
                     // progress, or at dt = 0 right after a dirty command so a
                     // just-created path/click starts without waiting a frame.
@@ -5016,7 +5027,8 @@ mod tests {
             pin("", 70),
         ];
 
-        let final_pins = collect_final_pin_targets(&batch);
+        let mut ended = HashSet::new();
+        let final_pins = collect_final_pin_targets(&batch, &mut ended);
         assert_eq!(final_pins.len(), 4);
         assert_eq!(final_pins.get("a"), Some(&(1, 20)));
         assert_eq!(final_pins.get("b"), Some(&(2, 20)));
@@ -5033,6 +5045,87 @@ mod tests {
         assert_eq!(resolved.get(&20), Some(&true));
         assert_eq!(resolved.get(&51), Some(&false));
         assert_eq!(resolved.get(&60), Some(&false));
+        assert_eq!(ended, HashSet::from([String::from("removed")]));
+    }
+
+    #[test]
+    fn collect_final_pin_targets_skips_cross_tick_ended_keys_until_revived() {
+        let pin = |key: &str, wid: u64| {
+            MacOverlayMsg::Base(OverlayMsg::Cmd(KeyedOverlayCommand {
+                key: key.into(),
+                cmd: OverlayCommand::PinAbove(wid),
+            }))
+        };
+        let mut map = RenderMap::new(CursorConfig::default(), MacScreen::default());
+        let mut ended = HashSet::new();
+
+        // Tick 1: remove a session key (and verify guarded keys are not tombstoned).
+        let tick1 = vec![
+            pin("sess", 10),
+            MacOverlayMsg::Base(OverlayMsg::Remove("sess".into())),
+            MacOverlayMsg::Base(OverlayMsg::Remove(DEFAULT_CURSOR_KEY.into())),
+            MacOverlayMsg::Base(OverlayMsg::Remove(String::new())),
+        ];
+        let pins1 = collect_final_pin_targets(&tick1, &mut ended);
+        assert!(pins1.is_empty());
+        assert_eq!(ended, HashSet::from([String::from("sess")]));
+        let resolved1 = resolve_pin_targets_off_workspace(&pins1, |_| {
+            panic!("tick 1 has no surviving pins to resolve")
+        });
+        for (idx, msg) in tick1.into_iter().enumerate() {
+            apply_mac_overlay_msg(&mut map, idx, msg, &pins1, &resolved1);
+        }
+        assert_eq!(ended, map.ended);
+
+        // Tick 2: late PinAbove for the previously ended key skips off-lock resolution,
+        // while the guarded default key still resolves.
+        let tick2 = vec![pin("sess", 11), pin(DEFAULT_CURSOR_KEY, 12)];
+        let pins2 = collect_final_pin_targets(&tick2, &mut ended);
+        assert_eq!(pins2.len(), 1);
+        assert_eq!(pins2.get(DEFAULT_CURSOR_KEY), Some(&(1, 12)));
+        let mut probed2 = Vec::new();
+        let resolved2 = resolve_pin_targets_off_workspace(&pins2, |wid| {
+            probed2.push(wid);
+            false
+        });
+        assert_eq!(probed2, vec![12]);
+        let outcomes2: Vec<_> = tick2
+            .into_iter()
+            .enumerate()
+            .map(|(idx, msg)| apply_mac_overlay_msg(&mut map, idx, msg, &pins2, &resolved2))
+            .collect();
+        assert_eq!(outcomes2[0], MsgOutcome::Dropped("sess".into()));
+        assert!(!map.cursors.contains_key("sess"));
+        assert_eq!(map.cursors[DEFAULT_CURSOR_KEY].core.pinned_wid, Some(12));
+        assert_eq!(ended, map.ended);
+
+        // Tick 3: pin before Revive is skipped; pin after Revive resolves and applies.
+        let tick3 = vec![
+            pin("sess", 13),
+            MacOverlayMsg::Base(OverlayMsg::Revive("sess".into())),
+            pin("sess", 14),
+        ];
+        let pins3 = collect_final_pin_targets(&tick3, &mut ended);
+        assert_eq!(pins3.len(), 1);
+        assert_eq!(pins3.get("sess"), Some(&(2, 14)));
+        let mut probed3 = Vec::new();
+        let resolved3 = resolve_pin_targets_off_workspace(&pins3, |wid| {
+            probed3.push(wid);
+            wid == 14
+        });
+        assert_eq!(probed3, vec![14]);
+        for (idx, msg) in tick3.into_iter().enumerate() {
+            apply_mac_overlay_msg(&mut map, idx, msg, &pins3, &resolved3);
+        }
+        assert_eq!(map.cursors["sess"].core.pinned_wid, Some(14));
+        assert!(map.cursors["sess"].core.pinned_target_off_workspace);
+        assert!(ended.is_empty());
+        assert_eq!(ended, map.ended);
+
+        // Tick 4: subsequent tick after Revive keeps resolving normally.
+        let tick4 = vec![pin("sess", 15)];
+        let pins4 = collect_final_pin_targets(&tick4, &mut ended);
+        assert_eq!(pins4.get("sess"), Some(&(0, 15)));
     }
 
     #[test]
@@ -5070,7 +5163,8 @@ mod tests {
                 target: Some([1000.0, 0.0, 20.0, 20.0]),
             },
         ];
-        let final_pins = collect_final_pin_targets(&batch);
+        let mut ended = HashSet::new();
+        let final_pins = collect_final_pin_targets(&batch, &mut ended);
         let resolved = HashMap::from([(42u64, true)]);
         for (idx, msg) in batch.into_iter().enumerate() {
             let outcome = apply_mac_overlay_msg(&mut map, idx, msg, &final_pins, &resolved);
@@ -5135,7 +5229,8 @@ mod tests {
                 cmd: OverlayCommand::PinAbove(20),
             })),
         ];
-        let final_pins = collect_final_pin_targets(&batch);
+        let mut ended = HashSet::new();
+        let final_pins = collect_final_pin_targets(&batch, &mut ended);
         let resolved = HashMap::from([(20u64, true)]);
         for (idx, msg) in batch.into_iter().enumerate() {
             apply_mac_overlay_msg(&mut map, idx, msg, &final_pins, &resolved);
@@ -5148,7 +5243,7 @@ mod tests {
             key: "sess".into(),
             cmd: OverlayCommand::PinAbove(30),
         }))];
-        let final_pins2 = collect_final_pin_targets(&batch2);
+        let final_pins2 = collect_final_pin_targets(&batch2, &mut ended);
         let resolved2 = HashMap::from([(30u64, false)]);
         apply_mac_overlay_msg(
             &mut map,
@@ -5166,7 +5261,7 @@ mod tests {
             key: "ended".into(),
             cmd: OverlayCommand::PinAbove(40),
         }))];
-        let final_pins3 = collect_final_pin_targets(&batch3);
+        let final_pins3 = collect_final_pin_targets(&batch3, &mut HashSet::new());
         let resolved3 = HashMap::from([(40u64, true)]);
         let outcome = apply_mac_overlay_msg(
             &mut map,
@@ -5189,11 +5284,21 @@ mod tests {
             u64::MAX
         ));
 
+        let cleared_at_0 = encode_paint_clear_ms(0);
+        assert_eq!(cleared_at_0, 1);
+        assert_ne!(cleared_at_0, PAINT_STATE_CLEAN);
+        assert_ne!(cleared_at_0, PAINT_STATE_ALWAYS_EXCLUDE);
+        assert!(paint_state_may_show_pixels(cleared_at_0, 0));
+        assert!(paint_state_may_show_pixels(cleared_at_0, 250));
+        assert!(!paint_state_may_show_pixels(cleared_at_0, 251));
+
         let cleared_at_1000 = encode_paint_clear_ms(1000);
         assert!(paint_state_may_show_pixels(cleared_at_1000, 999));
         assert!(paint_state_may_show_pixels(cleared_at_1000, 1000));
         assert!(paint_state_may_show_pixels(cleared_at_1000, 1249));
-        assert!(!paint_state_may_show_pixels(cleared_at_1000, 1250));
+        // Inclusive boundary guards against up to 0.999 ms floor-truncation.
+        assert!(paint_state_may_show_pixels(cleared_at_1000, 1250));
+        assert!(!paint_state_may_show_pixels(cleared_at_1000, 1251));
         assert!(!paint_state_may_show_pixels(cleared_at_1000, 5000));
 
         // Saturation never collides with `PAINT_STATE_ALWAYS_EXCLUDE`.

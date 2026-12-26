@@ -2071,30 +2071,72 @@ pub(crate) fn window_sharing_indicator_ids() -> std::collections::HashSet<u32> {
     })
 }
 
-fn theme_widget_service_cache() -> &'static Mutex<crate::apps::ProcessMetadataCache<bool>> {
-    static CACHE: OnceLock<Mutex<crate::apps::ProcessMetadataCache<bool>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(crate::apps::ProcessMetadataCache::new()))
+const XPC_PROXY_PATH: &str = "/usr/libexec/xpcproxy";
+
+fn classify_theme_widget_service_path(path: &str) -> Option<bool> {
+    // XPC helpers spawned through `xpcproxy` retain the same PID and start
+    // stamp across `POSIX_SPAWN_SETEXEC`, so treat `xpcproxy` as inconclusive
+    // and never cache it as a negative result.
+    if path == XPC_PROXY_PATH || path.ends_with("/xpcproxy") {
+        return None;
+    }
+    Some(path == THEME_WIDGET_SERVICE_PATH)
+}
+
+/// Bounded `(pid, start_stamp)` cache for `ThemeWidgetControlViewService`
+/// classification, reusing `PanelServiceCache` (`MAX_PANEL_SERVICE_CACHE_ENTRIES`
+/// = 2048, `PANEL_SERVICE_CACHE_TTL` = 60 s) so full-UID scans do not thrash
+/// and negative entries expire cleanly.
+fn theme_widget_service_cache() -> &'static Mutex<PanelServiceCache> {
+    static CACHE: OnceLock<Mutex<PanelServiceCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PanelServiceCache::new()))
 }
 
 fn is_theme_widget_service_with(
-    cache: &Mutex<crate::apps::ProcessMetadataCache<bool>>,
+    cache: &Mutex<PanelServiceCache>,
     pid: i32,
+    now: Instant,
     read_stamp: impl Fn(i32) -> Option<ProcessStartStamp>,
     executable_path: impl FnOnce(i32) -> Option<String>,
 ) -> bool {
     if pid <= 0 {
         return false;
     }
-    crate::apps::ProcessMetadataCache::get_or_probe(cache, pid, read_stamp, |pid| {
-        Some(executable_path(pid)? == THEME_WIDGET_SERVICE_PATH)
-    })
-    .unwrap_or(false)
+    let Some(stamp) = read_stamp(pid) else {
+        return executable_path(pid)
+            .as_deref()
+            .and_then(classify_theme_widget_service_path)
+            .unwrap_or(false);
+    };
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lookup(pid, stamp, now)
+    {
+        return hit;
+    }
+    let Some(is_service) = executable_path(pid)
+        .as_deref()
+        .and_then(classify_theme_widget_service_path)
+    else {
+        return false;
+    };
+    // Re-read the start stamp after probing so PID reuse during `proc_pidpath`
+    // cannot poison the cache for the replacement process.
+    if read_stamp(pid) == Some(stamp) {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remember(pid, stamp, is_service, now);
+    }
+    is_service
 }
 
 fn is_theme_widget_service(pid: i32) -> bool {
     is_theme_widget_service_with(
         theme_widget_service_cache(),
         pid,
+        Instant::now(),
         crate::ax::enablement::process_start_stamp,
         executable_for_pid,
     )
@@ -3180,6 +3222,7 @@ impl PanelServiceCache {
                 .unwrap_or(Duration::ZERO)
                 >= PANEL_SERVICE_CACHE_TTL
         {
+            self.entries.remove(&pid);
             return None;
         }
         self.clock = self.clock.wrapping_add(1);
@@ -6508,20 +6551,23 @@ mod tests {
 
         // Cache stores positive and negative entries, skips inconclusive None,
         // and invalidates when the process start stamp changes.
-        let cache = Mutex::new(crate::apps::ProcessMetadataCache::<bool>::new());
+        let cache = Mutex::new(PanelServiceCache::new());
+        let t0 = Instant::now();
         let stamp_a = std::cell::Cell::new(Some((100u64, 1u64)));
         let mut probes = 0;
 
         assert!(!is_theme_widget_service_with(
             &cache,
             0,
-            |_| stamp_a.get(),
-            |_| { panic!("non-positive PID must not probe") }
+            t0,
+            |_| panic!("non-positive PID must not read stamp"),
+            |_| panic!("non-positive PID must not probe"),
         ));
 
         assert!(is_theme_widget_service_with(
             &cache,
             42,
+            t0,
             |_| stamp_a.get(),
             |_| {
                 probes += 1;
@@ -6531,6 +6577,7 @@ mod tests {
         assert!(is_theme_widget_service_with(
             &cache,
             42,
+            t0 + Duration::from_secs(30),
             |_| stamp_a.get(),
             |_| {
                 probes += 1;
@@ -6544,6 +6591,7 @@ mod tests {
         assert!(!is_theme_widget_service_with(
             &cache,
             42,
+            t0 + Duration::from_secs(31),
             |_| stamp_a.get(),
             |_| {
                 probes += 1;
@@ -6553,6 +6601,7 @@ mod tests {
         assert!(!is_theme_widget_service_with(
             &cache,
             42,
+            t0 + Duration::from_secs(60),
             |_| stamp_a.get(),
             |_| {
                 probes += 1;
@@ -6565,6 +6614,7 @@ mod tests {
         assert!(!is_theme_widget_service_with(
             &cache,
             43,
+            t0,
             |_| Some((300, 3)),
             |_| {
                 probes += 1;
@@ -6574,6 +6624,7 @@ mod tests {
         assert!(is_theme_widget_service_with(
             &cache,
             43,
+            t0,
             |_| Some((300, 3)),
             |_| {
                 probes += 1;
@@ -6581,6 +6632,184 @@ mod tests {
             }
         ));
         assert_eq!(probes, 4);
+
+        // Missing start stamp bypasses the cache without storing.
+        assert!(is_theme_widget_service_with(
+            &cache,
+            44,
+            t0,
+            |_| None,
+            |_| {
+                probes += 1;
+                Some(THEME_WIDGET_SERVICE_PATH.into())
+            }
+        ));
+        assert!(!is_theme_widget_service_with(
+            &cache,
+            44,
+            t0,
+            |_| Some((400, 4)),
+            |_| {
+                probes += 1;
+                Some("/usr/bin/true".into())
+            }
+        ));
+        assert_eq!(probes, 6);
+
+        // Mid-probe start stamp change (PID reuse during probe) must not poison cache.
+        let stamp_reads = std::cell::Cell::new(0);
+        assert!(!is_theme_widget_service_with(
+            &cache,
+            45,
+            t0,
+            |_| {
+                let n = stamp_reads.get() + 1;
+                stamp_reads.set(n);
+                if n == 1 {
+                    Some((500, 1))
+                } else {
+                    Some((500, 2))
+                }
+            },
+            |_| {
+                probes += 1;
+                Some("/usr/bin/true".into())
+            }
+        ));
+        assert!(is_theme_widget_service_with(
+            &cache,
+            45,
+            t0,
+            |_| Some((500, 1)),
+            |_| {
+                probes += 1;
+                Some(THEME_WIDGET_SERVICE_PATH.into())
+            }
+        ));
+        assert_eq!(probes, 8, "mid-probe stamp mismatch must skip caching");
+    }
+
+    #[test]
+    fn theme_widget_service_cache_skips_xpcproxy_expires_ttl_and_holds_large_uid_scans() {
+        let cache = Mutex::new(PanelServiceCache::new());
+        let t0 = Instant::now();
+        let mut probes = 0;
+
+        // (a) `/usr/libexec/xpcproxy` (and other `.../xpcproxy` paths) are
+        // inconclusive and must not be cached as `false` before `exec`.
+        for proxy_path in [XPC_PROXY_PATH, "/System/Library/xpcproxy"] {
+            assert!(!is_theme_widget_service_with(
+                &cache,
+                50,
+                t0,
+                |_| Some((10, 1)),
+                |_| {
+                    probes += 1;
+                    Some(proxy_path.into())
+                }
+            ));
+        }
+        assert!(is_theme_widget_service_with(
+            &cache,
+            50,
+            t0 + Duration::from_millis(5),
+            |_| Some((10, 1)),
+            |_| {
+                probes += 1;
+                Some(THEME_WIDGET_SERVICE_PATH.into())
+            }
+        ));
+        assert_eq!(probes, 3, "xpcproxy must not cache negative result");
+
+        // Unrelated suffix like `myxpcproxy` is still cached as negative.
+        assert!(!is_theme_widget_service_with(
+            &cache,
+            51,
+            t0,
+            |_| Some((11, 1)),
+            |_| {
+                probes += 1;
+                Some("/usr/bin/myxpcproxy".into())
+            }
+        ));
+        assert!(!is_theme_widget_service_with(
+            &cache,
+            51,
+            t0 + Duration::from_secs(10),
+            |_| Some((11, 1)),
+            |_| panic!("non-xpcproxy binary must stay cached"),
+        ));
+        assert_eq!(probes, 4);
+
+        // (b) Negative `false` entry hits just before 60 s and expires at 60 s TTL.
+        assert!(!is_theme_widget_service_with(
+            &cache,
+            51,
+            t0 + PANEL_SERVICE_CACHE_TTL - Duration::from_secs(1),
+            |_| Some((11, 1)),
+            |_| panic!("negative entry must still hit before 60 s TTL"),
+        ));
+        assert!(is_theme_widget_service_with(
+            &cache,
+            51,
+            t0 + PANEL_SERVICE_CACHE_TTL,
+            |_| Some((11, 1)),
+            |_| {
+                probes += 1;
+                Some(THEME_WIDGET_SERVICE_PATH.into())
+            }
+        ));
+        assert_eq!(probes, 5, "negative entry must re-probe at 60 s TTL");
+
+        // (c) Capacity holds > 128 distinct PIDs (up to 2048) without thrashing.
+        let large_cache = Mutex::new(PanelServiceCache::new());
+        let mut large_probes = 0;
+        let scan_count = 256i32;
+        assert!(scan_count > 128);
+        for pid in 1000..(1000 + scan_count) {
+            assert!(!is_theme_widget_service_with(
+                &large_cache,
+                pid,
+                t0,
+                |p| Some((1, p as u64)),
+                |_| {
+                    large_probes += 1;
+                    Some("/usr/bin/true".into())
+                }
+            ));
+        }
+        assert_eq!(large_probes, scan_count);
+        for pid in 1000..(1000 + scan_count) {
+            assert!(!is_theme_widget_service_with(
+                &large_cache,
+                pid,
+                t0 + Duration::from_secs(30),
+                |p| Some((1, p as u64)),
+                |_| panic!("PID {pid} must remain cached across >128-process scan"),
+            ));
+        }
+        assert_eq!(large_probes, scan_count);
+
+        // Full capacity matches `MAX_PANEL_SERVICE_CACHE_ENTRIES` (2048).
+        let full_cache = Mutex::new(PanelServiceCache::new());
+        for pid in 1..=(MAX_PANEL_SERVICE_CACHE_ENTRIES as i32) {
+            assert!(!is_theme_widget_service_with(
+                &full_cache,
+                pid,
+                t0,
+                |p| Some((1, p as u64)),
+                |_| Some("/usr/bin/true".into()),
+            ));
+        }
+        for pid in 1..=(MAX_PANEL_SERVICE_CACHE_ENTRIES as i32) {
+            assert!(!is_theme_widget_service_with(
+                &full_cache,
+                pid,
+                t0 + Duration::from_secs(30),
+                |p| Some((1, p as u64)),
+                |_| panic!("PID {pid} must remain cached up to 2048 entries"),
+            ));
+        }
     }
 
     #[test]

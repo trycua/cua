@@ -26,6 +26,16 @@ impl<T> Outcome<T> {
         result.transpose().map_or(Self::NotApplicable, Self::from)
     }
 
+    /// `run` when the route `applies` to this session, whose answer is final.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn when(applies: bool, run: impl FnOnce() -> anyhow::Result<T>) -> Self {
+        if applies {
+            run().into()
+        } else {
+            Self::NotApplicable
+        }
+    }
+
     pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> Outcome<U> {
         match self {
             Self::Done(value) => Outcome::Done(f(value)),

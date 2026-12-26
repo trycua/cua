@@ -7,15 +7,20 @@
 use super::compositor::{owner, WaylandCompositor};
 use super::geometry::logical_output_size;
 use super::primary_seat;
+use crate::wlr_foreign_toplevel::LiveToplevel;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_callback::WlCallback;
 use wayland_client::protocol::wl_output::WlOutput;
+use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
-use wayland_client::protocol::{wl_output, wl_registry, wl_shm};
-use wayland_client::{event_created_child, Connection, Dispatch, Proxy as _, QueueHandle, WEnum};
+use wayland_client::protocol::{wl_output, wl_shm};
+use wayland_client::{
+    event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
+};
 use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::{
     self as ftl_handle, ZwlrForeignToplevelHandleV1,
 };
@@ -29,14 +34,6 @@ use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::Z
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
-#[derive(Default)]
-pub(super) struct Toplevel {
-    pub(super) title: String,
-    pub(super) app_id: String,
-    pub(super) closed: bool,
-    pub(super) activated: bool,
-}
-
 /// Per-capture in-flight state populated by the screencopy frame Dispatch.
 #[derive(Default)]
 pub(super) struct CaptureState {
@@ -49,7 +46,7 @@ pub(super) struct CaptureState {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) manager: Option<ZwlrForeignToplevelManagerV1>,
-    pub(super) toplevels: HashMap<u32, Toplevel>,
+    pub(super) toplevels: HashMap<u32, LiveToplevel>,
     // Live handles + a seat, kept so `click` can `activate` a target toplevel by
     // its window_id (foreign-toplevel protocol id) — the focus-based input model.
     pub(super) handles: HashMap<u32, ZwlrForeignToplevelHandleV1>,
@@ -73,18 +70,245 @@ pub(super) struct State {
     pub(super) scrcopy_manager: Option<ZwlrScreencopyManagerV1>,
     pub(super) shm: Option<WlShm>,
     pub(super) capture: CaptureState,
+    // Advertised staging capture globals. The health report only needs their
+    // presence, so they are not bound.
+    ext_image_copy_capture: bool,
+    ext_output_image_capture_source: bool,
 }
 
-wayland_client::delegate_dispatch!(State: [WlCallback: Answered] => Answered);
+client_state!(State, seats);
+
+// ── One client: its globals, state and round trips ───────────────────────────
+
+/// One global the compositor advertised, for a client's state to bind.
+pub(super) struct Global<'a, S: 'static> {
+    registry: &'a WlRegistry,
+    pub(super) name: u32,
+    pub(super) interface: &'a str,
+    version: u32,
+    pub(super) qh: &'a QueueHandle<S>,
+}
+
+impl<S: 'static> Global<'_, S> {
+    /// Bind this global when it is an `I`, at `max` or the advertised version.
+    pub(super) fn bind<I: Proxy + 'static>(&self, max: u32) -> Option<I>
+    where
+        S: Dispatch<I, ()>,
+    {
+        self.bind_with(max, ())
+    }
+
+    /// [`Global::bind`] with `data` for the object's events.
+    pub(super) fn bind_with<I, U>(&self, max: u32, data: U) -> Option<I>
+    where
+        I: Proxy + 'static,
+        U: Send + Sync + 'static,
+        S: Dispatch<I, U>,
+    {
+        (self.interface == I::interface().name).then(|| {
+            self.registry
+                .bind(self.name, self.version.min(max), self.qh, data)
+        })
+    }
+
+    /// Keep this global in `slot` when it is an `I`.
+    pub(super) fn bind_to<I: Proxy + 'static>(&self, slot: &mut Option<I>, max: u32)
+    where
+        S: Dispatch<I, ()>,
+    {
+        if let Some(object) = self.bind(max) {
+            *slot = Some(object);
+        }
+    }
+
+    pub(super) fn version(&self) -> u32 {
+        self.version
+    }
+}
+
+/// A client's state, told of each global as the compositor announces it.
+pub(super) trait Globals: Sized + 'static {
+    fn global(&mut self, global: Global<'_, Self>);
+    fn removed(&mut self, _name: u32) {}
+}
+
+/// Hands registry events to [`Globals`]; [`client_state`] delegates to it.
+pub(super) struct Registry;
+
+impl<S: Globals + Dispatch<WlRegistry, ()>> Dispatch<WlRegistry, (), S> for Registry {
+    fn event(
+        state: &mut S,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<S>,
+    ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => state.global(Global {
+                registry,
+                name,
+                interface: &interface,
+                version,
+                qh,
+            }),
+            wl_registry::Event::GlobalRemove { name } => state.removed(name),
+            _ => {}
+        }
+    }
+}
+
+/// Make a [`Globals`] type the state of a [`Client`]. Named with its `seats`
+/// field, it also collects the seats' names.
+macro_rules! client_state {
+    ($state:ty) => {
+        wayland_client::delegate_dispatch!($state: [
+            wayland_client::protocol::wl_registry::WlRegistry: ()
+        ] => $crate::wayland::connection::Registry);
+        wayland_client::delegate_dispatch!($state: [
+            wayland_client::protocol::wl_callback::WlCallback: $crate::wayland::connection::Answered
+        ] => $crate::wayland::connection::Answered);
+    };
+    ($state:ty, $seats:ident) => {
+        $crate::wayland::connection::client_state!($state);
+        impl wayland_client::Dispatch<wayland_client::protocol::wl_seat::WlSeat, ()> for $state {
+            fn event(
+                state: &mut Self,
+                seat: &wayland_client::protocol::wl_seat::WlSeat,
+                event: wayland_client::protocol::wl_seat::Event,
+                _: &(),
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+                if let wayland_client::protocol::wl_seat::Event::Name { name } = event {
+                    state.$seats.name(seat, name);
+                }
+            }
+        }
+    };
+}
+pub(super) use client_state;
+
+/// Objects whose events a client's state has no use for.
+macro_rules! ignore_events {
+    ($state:ty: $($interface:ty),+ $(,)?) => {
+        $(wayland_client::delegate_noop!($state: ignore $interface);)+
+    };
+}
+pub(super) use ignore_events;
+
+/// A Wayland client: its connection, event queue and state.
+pub(super) struct Client<S: 'static> {
+    pub(super) connection: Connection,
+    pub(super) queue: EventQueue<S>,
+    pub(super) state: S,
+}
+
+impl<S> Client<S>
+where
+    S: Dispatch<WlRegistry, ()> + Dispatch<WlCallback, Answered> + 'static,
+{
+    /// `state` once the compositor has announced its globals.
+    pub(super) fn open(
+        connection: Connection,
+        state: S,
+        deadline: Option<Instant>,
+    ) -> anyhow::Result<Self> {
+        let mut client = Self::new(connection, state);
+        client.roundtrip(deadline)?;
+        Ok(client)
+    }
+
+    /// A client whose registry is requested but not yet read.
+    pub(super) fn new(connection: Connection, state: S) -> Self {
+        let queue = connection.new_event_queue();
+        connection.display().get_registry(&queue.handle(), ());
+        Self {
+            connection,
+            queue,
+            state,
+        }
+    }
+
+    pub(super) fn qh(&self) -> QueueHandle<S> {
+        self.queue.handle()
+    }
+
+    /// Wait until the compositor has answered every request sent so far.
+    ///
+    /// A `deadline` bounds the wait, by [`ATTESTED_ROUNDTRIP_TIMEOUT`] at most;
+    /// attested connections pass one. `EventQueue::roundtrip`, used without,
+    /// blocks until the compositor answers, so a stalled one would hang the
+    /// call and leave a pressed button held.
+    pub(super) fn roundtrip(&mut self, deadline: Option<Instant>) -> anyhow::Result<()> {
+        let Some(deadline) = deadline else {
+            self.queue.roundtrip(&mut self.state)?;
+            return Ok(());
+        };
+        let deadline = deadline.min(Instant::now() + ATTESTED_ROUNDTRIP_TIMEOUT);
+        let answered = self.sync();
+        if !poll_until(&mut self.queue, &mut self.state, deadline, |_| {
+            answered.is_set()
+        })? {
+            return Err(RoundTripTimedOut.into());
+        }
+        Ok(())
+    }
+
+    /// `count` round trips: an object bound in one sends its state in the next.
+    pub(super) fn roundtrips(
+        &mut self,
+        count: u32,
+        deadline: Option<Instant>,
+    ) -> anyhow::Result<()> {
+        (0..count).try_for_each(|_| self.roundtrip(deadline))
+    }
+
+    /// Dispatch events until `done(state)`, or fail naming `what` at `deadline`.
+    pub(super) fn dispatch_until(
+        &mut self,
+        what: &str,
+        deadline: Instant,
+        done: impl Fn(&S) -> bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            poll_until(&mut self.queue, &mut self.state, deadline, done)?,
+            "wayland capture timed out waiting for {what}"
+        );
+        Ok(())
+    }
+
+    /// [`Client::dispatch_until`], counting only what the compositor reports
+    /// once it has read every request sent so far.
+    pub(super) fn sync_until(
+        &mut self,
+        what: &str,
+        deadline: Instant,
+        done: impl Fn(&S) -> bool,
+    ) -> anyhow::Result<()> {
+        let answered = self.sync();
+        self.dispatch_until(what, deadline, |state| answered.is_set() && done(state))
+    }
+
+    fn sync(&self) -> Answered {
+        let answered = Answered::default();
+        self.connection.display().sync(&self.qh(), answered.clone());
+        answered
+    }
+}
 
 // ── Bounded waits on an attested connection ──────────────────────────────────
 
 /// How long one round trip with an attested compositor may take.
-const ATTESTED_ROUNDTRIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+const ATTESTED_ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// An attested pointer action's deadline when its worker serves no tool call
 /// with one (see [`crate::input::action`]).
-pub(super) const ATTESTED_POINTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+pub(super) const ATTESTED_POINTER_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// The connection may still be usable after a timeout.
 #[derive(Debug)]
@@ -98,9 +322,15 @@ impl std::fmt::Display for RoundTripTimedOut {
 
 impl std::error::Error for RoundTripTimedOut {}
 
-/// Set when the `wl_display.sync` of a [`bounded_roundtrip`] is answered.
+/// Set when the `wl_display.sync` it was sent with is answered.
 #[derive(Clone, Default)]
 pub(super) struct Answered(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Answered {
+    fn is_set(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
 
 impl<D: Dispatch<WlCallback, Answered>> Dispatch<WlCallback, Answered, D> for Answered {
     fn event(
@@ -115,27 +345,13 @@ impl<D: Dispatch<WlCallback, Answered>> Dispatch<WlCallback, Answered, D> for An
     }
 }
 
-/// Dispatch events until `done(state)` or the deadline expires. Equivalent to
-/// `blocking_dispatch` but with a hard timeout, so a compositor that never
-/// answers (or a damage-gated copy) cannot wedge the recording hook path.
-pub(super) fn dispatch_until<S: 'static>(
+/// Dispatch events until `done(state)`, or answer `false` at `deadline`.
+/// Equivalent to `blocking_dispatch` but with a hard timeout, so a compositor
+/// that never answers (or a damage-gated copy) cannot wedge the caller.
+fn poll_until<S: 'static>(
     queue: &mut wayland_client::EventQueue<S>,
     state: &mut S,
-    deadline: std::time::Instant,
-    what: &str,
-    done: impl Fn(&S) -> bool,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        poll_until(queue, state, deadline, done)?,
-        "wayland capture timed out waiting for {what}"
-    );
-    Ok(())
-}
-
-pub(super) fn poll_until<S: 'static>(
-    queue: &mut wayland_client::EventQueue<S>,
-    state: &mut S,
-    deadline: std::time::Instant,
+    deadline: Instant,
     done: impl Fn(&S) -> bool,
 ) -> anyhow::Result<bool> {
     use anyhow::Context as _;
@@ -147,7 +363,7 @@ pub(super) fn poll_until<S: 'static>(
         if done(state) {
             return Ok(true);
         }
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Ok(false);
         }
@@ -184,44 +400,6 @@ pub(super) fn poll_until<S: 'static>(
     }
 }
 
-/// Send `wl_display.sync` and dispatch until it is answered or `deadline`
-/// (at most [`ATTESTED_ROUNDTRIP_TIMEOUT`] away) passes. `EventQueue::roundtrip`
-/// blocks until the compositor answers, so a stalled one would hang the
-/// call and leave a pressed button held.
-pub(super) fn bounded_roundtrip<D>(
-    connection: &Connection,
-    queue: &mut wayland_client::EventQueue<D>,
-    state: &mut D,
-    deadline: std::time::Instant,
-) -> anyhow::Result<()>
-where
-    D: Dispatch<WlCallback, Answered> + 'static,
-{
-    let deadline = deadline.min(std::time::Instant::now() + ATTESTED_ROUNDTRIP_TIMEOUT);
-    let answered = Answered::default();
-    connection.display().sync(&queue.handle(), answered.clone());
-    if !poll_until(queue, state, deadline, |_| {
-        answered.0.load(std::sync::atomic::Ordering::Acquire)
-    })? {
-        return Err(RoundTripTimedOut.into());
-    }
-    Ok(())
-}
-
-/// A round trip bounded by `deadline` on an attested connection; elsewhere
-/// the blocking one.
-pub(super) fn sync_by<S: Dispatch<WlCallback, Answered> + 'static>(
-    connection: &Connection,
-    queue: &mut wayland_client::EventQueue<S>,
-    state: &mut S,
-    deadline: Option<std::time::Instant>,
-) -> anyhow::Result<()> {
-    match deadline {
-        Some(deadline) => bounded_roundtrip(connection, queue, state, deadline),
-        None => queue.roundtrip(state).map(drop).map_err(Into::into),
-    }
-}
-
 /// The session's compositor when it attests its connections.
 pub(super) fn attested() -> Option<&'static dyn WaylandCompositor> {
     owner().filter(|owner| owner.attests_connections().is_some())
@@ -239,69 +417,22 @@ pub(super) fn wayland_connection(
     }
 }
 
-impl Dispatch<wl_registry::WlRegistry, ()> for State {
-    fn event(
-        state: &mut Self,
-        registry: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            if interface == ZwlrForeignToplevelManagerV1::interface().name {
-                let v = version.min(3);
-                state.manager =
-                    Some(registry.bind::<ZwlrForeignToplevelManagerV1, _, _>(name, v, qh, ()));
-            } else if interface == WlSeat::interface().name {
-                let v = version.min(7);
-                state
-                    .seats
-                    .add(registry.bind::<WlSeat, _, _>(name, v, qh, ()));
-            } else if interface == ZwlrVirtualPointerManagerV1::interface().name {
-                state.vptr_manager = Some(registry.bind::<ZwlrVirtualPointerManagerV1, _, _>(
-                    name,
-                    version.min(2),
-                    qh,
-                    (),
-                ));
-            } else if interface == WlOutput::interface().name {
-                let out = registry.bind::<WlOutput, _, _>(name, version.min(4), qh, ());
-                state.outputs.push((out.clone(), None));
-                if state.output.is_none() {
-                    state.output = Some(out);
-                }
-            } else if interface == ZwlrScreencopyManagerV1::interface().name {
-                state.scrcopy_manager = Some(registry.bind::<ZwlrScreencopyManagerV1, _, _>(
-                    name,
-                    version.min(3),
-                    qh,
-                    (),
-                ));
-            } else if interface == WlShm::interface().name {
-                state.shm = Some(registry.bind::<WlShm, _, _>(name, version.min(1), qh, ()));
-            }
+impl Globals for State {
+    fn global(&mut self, global: Global<'_, Self>) {
+        global.bind_to(&mut self.manager, 3);
+        global.bind_to(&mut self.vptr_manager, 2);
+        global.bind_to(&mut self.scrcopy_manager, 3);
+        global.bind_to(&mut self.shm, 1);
+        if let Some(seat) = global.bind(7) {
+            self.seats.add(seat);
         }
-    }
-}
-
-impl Dispatch<WlSeat, ()> for State {
-    fn event(
-        state: &mut Self,
-        seat: &WlSeat,
-        event: wayland_client::protocol::wl_seat::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let wayland_client::protocol::wl_seat::Event::Name { name } = event {
-            state.seats.name(seat, name);
+        if let Some(output) = global.bind::<WlOutput>(4) {
+            self.outputs.push((output.clone(), None));
+            self.output.get_or_insert(output);
         }
+        self.ext_image_copy_capture |= global.interface == "ext_image_copy_capture_manager_v1";
+        self.ext_output_image_capture_source |=
+            global.interface == "ext_output_image_capture_source_manager_v1";
     }
 }
 
@@ -368,17 +499,8 @@ impl Dispatch<WlOutput, ()> for State {
     }
 }
 
-wayland_client::delegate_noop!(State: ignore ZwlrVirtualPointerManagerV1);
-
-wayland_client::delegate_noop!(State: ignore ZwlrVirtualPointerV1);
-
-wayland_client::delegate_noop!(State: ignore WlShm);
-
-wayland_client::delegate_noop!(State: ignore WlShmPool);
-
-wayland_client::delegate_noop!(State: ignore WlBuffer);
-
-wayland_client::delegate_noop!(State: ignore ZwlrScreencopyManagerV1);
+ignore_events!(State: ZwlrVirtualPointerManagerV1, ZwlrVirtualPointerV1, WlShm, WlShmPool,
+    WlBuffer, ZwlrScreencopyManagerV1);
 
 impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
     fn event(
@@ -448,6 +570,7 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for State {
         let id = handle.id().protocol_id();
         state.handles.entry(id).or_insert_with(|| handle.clone());
         let tl = state.toplevels.entry(id).or_default();
+        tl.protocol_id = id;
         match event {
             ftl_handle::Event::Title { title } => tl.title = title,
             ftl_handle::Event::AppId { app_id } => tl.app_id = app_id,
@@ -468,7 +591,14 @@ fn foreign_toplevel_state_is_activated(state: &[u8]) -> bool {
 
 #[derive(Debug, thiserror::Error)]
 #[error("compositor does not expose {0}")]
-pub(super) struct ProtocolUnsupported(pub(super) &'static str);
+pub(super) struct ProtocolUnsupported(&'static str);
+
+/// The bound `global`, or [`ProtocolUnsupported`].
+pub(super) fn exposed<I: Proxy>(global: &Option<I>) -> Result<I, ProtocolUnsupported> {
+    global
+        .clone()
+        .ok_or(ProtocolUnsupported(I::interface().name))
+}
 
 /// Snapshot of which wlroots manager globals the running compositor advertises.
 /// Used by the `health_report` Wayland backend probe to distinguish a working
@@ -492,71 +622,15 @@ pub struct WaylandManagers {
 /// when we can't even open a Wayland connection — a successful connect with
 /// no managers still resolves to an all-false snapshot.
 pub fn probe_managers() -> anyhow::Result<WaylandManagers> {
-    let conn = Connection::connect_to_env()?;
-    let mut queue = conn.new_event_queue::<State>();
-    let qh = queue.handle();
-    conn.display().get_registry(&qh, ());
-    let mut state = State::default();
-    queue.roundtrip(&mut state)?;
-    // Reuse the existing State for wlroots managers, then do a parallel
-    // probe for staging ext-image-copy-capture interfaces by walking the
-    // raw registry events (no binding required — we only need presence).
-    let ext_probe = probe_ext_interfaces().unwrap_or_default();
+    let state = Client::open(Connection::connect_to_env()?, State::default(), None)?.state;
     Ok(WaylandManagers {
         foreign_toplevel: state.manager.is_some(),
         screencopy: state.scrcopy_manager.is_some(),
         virtual_pointer: state.vptr_manager.is_some(),
         wl_shm: state.shm.is_some(),
-        ext_image_copy_capture: ext_probe.image_copy_capture,
-        ext_output_image_capture_source: ext_probe.output_image_capture_source,
+        ext_image_copy_capture: state.ext_image_copy_capture,
+        ext_output_image_capture_source: state.ext_output_image_capture_source,
     })
-}
-
-#[derive(Default, Clone, Copy, Debug)]
-struct ExtInterfaceProbe {
-    image_copy_capture: bool,
-    output_image_capture_source: bool,
-}
-
-/// Probe registry for `ext-image-copy-capture-v1` + companion source manager
-/// presence without binding them. Cheap (one roundtrip) and side-effect
-/// free.
-fn probe_ext_interfaces() -> anyhow::Result<ExtInterfaceProbe> {
-    let conn = Connection::connect_to_env()?;
-    let mut queue = conn.new_event_queue::<ExtProbeState>();
-    let qh = queue.handle();
-    conn.display().get_registry(&qh, ());
-    let mut state = ExtProbeState::default();
-    queue.roundtrip(&mut state)?;
-    Ok(state.probe)
-}
-
-#[derive(Default)]
-struct ExtProbeState {
-    probe: ExtInterfaceProbe,
-}
-
-impl Dispatch<wl_registry::WlRegistry, ()> for ExtProbeState {
-    fn event(
-        state: &mut Self,
-        _: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let wl_registry::Event::Global { interface, .. } = event {
-            match interface.as_str() {
-                "ext_image_copy_capture_manager_v1" => {
-                    state.probe.image_copy_capture = true;
-                }
-                "ext_output_image_capture_source_manager_v1" => {
-                    state.probe.output_image_capture_source = true;
-                }
-                _ => {}
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -568,21 +642,16 @@ mod tests {
         // A compositor end that reads nothing and answers nothing.
         let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
         let connection = wayland_client::Connection::from_socket(client).unwrap();
-        let mut queue = connection.new_event_queue::<super::State>();
-        let mut state = super::State::default();
-        let started = std::time::Instant::now();
-        let stalled = super::bounded_roundtrip(
-            &connection,
-            &mut queue,
-            &mut state,
-            started + std::time::Duration::from_millis(200),
-        )
-        .unwrap_err();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(200);
+        let stalled = Client::open(connection, State::default(), Some(deadline))
+            .err()
+            .unwrap();
         assert_eq!(
             stalled.to_string(),
             "niri did not answer a Wayland round trip in time"
         );
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

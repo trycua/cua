@@ -234,6 +234,10 @@ pub(crate) fn strip_desktop_suffix(value: &str) -> &str {
     }
 }
 
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
 /// Normalize an executable basename: strip trailing ` (deleted)` and NixOS's
 /// `.name-wrapped` wrapper convention.
 pub(crate) fn normalize_exe_name(name: &str) -> &str {
@@ -539,7 +543,7 @@ pub(crate) fn parse_environ_hint(raw: &[u8], pid: u32) -> ProcessEnvHint {
 
     if gio_pid == Some(pid) {
         if let Some(file) = gio_file {
-            let base = file.rsplit('/').next().unwrap_or(&file);
+            let base = basename(&file);
             let id = strip_desktop_suffix(base);
             if !id.is_empty() {
                 hint.gio_desktop_id = Some(id.to_owned());
@@ -737,7 +741,7 @@ pub(crate) fn parse_desktop_exec(exec_raw: &str) -> ParsedDesktopExec {
 
     // Skip leading `env [FLAGS] [KEY=VAL ...]`.
     while i < tokens.len() {
-        let base = tokens[i].rsplit('/').next().unwrap_or(&tokens[i]);
+        let base = basename(&tokens[i]);
         if base == "env" {
             i += 1;
             while i < tokens.len() {
@@ -764,7 +768,7 @@ pub(crate) fn parse_desktop_exec(exec_raw: &str) -> ParsedDesktopExec {
     let Some(program) = tokens.get(i) else {
         return ParsedDesktopExec::default();
     };
-    let prog_base = normalize_exe_name(program.rsplit('/').next().unwrap_or(program));
+    let prog_base = normalize_exe_name(basename(program));
     let rest: Vec<&str> = tokens[i + 1..].iter().map(String::as_str).collect();
 
     if prog_base == "flatpak" && rest.first().copied() == Some("run") {
@@ -777,7 +781,7 @@ pub(crate) fn parse_desktop_exec(exec_raw: &str) -> ParsedDesktopExec {
                 arg.strip_prefix("--command=")
             };
             if let Some(cmd) = command {
-                let base = normalize_exe_name(cmd.rsplit('/').next().unwrap_or(cmd));
+                let base = normalize_exe_name(basename(cmd));
                 if !base.is_empty() && runtime(&base.to_ascii_lowercase()).is_none() {
                     out.exec_path = normalize_abs_path(cmd);
                     out.exec_basename = Some(base.to_owned());
@@ -992,60 +996,53 @@ fn chromium_brand_from_process(
     exe_name: Option<&str>,
     exe_path: Option<&str>,
 ) -> Option<ChromiumBrand> {
-    let exe = exe_name.map(|n| normalize_exe_name(n).to_ascii_lowercase());
-    let path_lower = exe_path.map(str::to_ascii_lowercase);
-    if let Some(ref p) = path_lower {
-        if p.contains("/google/chrome") {
-            return Some(ChromiumBrand::GoogleChrome);
-        }
-        if p.contains("/brave.com/brave") || p.contains("/brave-browser") {
-            return Some(ChromiumBrand::Brave);
-        }
-        if p.contains("/microsoft/msedge") || p.contains("/microsoft-edge") {
-            return Some(ChromiumBrand::Edge);
-        }
-        if p.contains("/vivaldi") {
-            return Some(ChromiumBrand::Vivaldi);
-        }
-        if p.contains("/opera") {
-            return Some(ChromiumBrand::Opera);
-        }
-        if p.contains("/chromium") {
-            return Some(ChromiumBrand::Chromium);
-        }
+    use ChromiumBrand::*;
+    let path = exe_path.map(str::to_ascii_lowercase).unwrap_or_default();
+    let by_path = [
+        ("/google/chrome", GoogleChrome),
+        ("/brave.com/brave", Brave),
+        ("/brave-browser", Brave),
+        ("/microsoft/msedge", Edge),
+        ("/microsoft-edge", Edge),
+        ("/vivaldi", Vivaldi),
+        ("/opera", Opera),
+        ("/chromium", Chromium),
+    ];
+    if let Some((_, brand)) = by_path.into_iter().find(|(part, _)| path.contains(part)) {
+        return Some(brand);
     }
-    match exe.as_deref()? {
-        "google-chrome"
-        | "google-chrome-stable"
-        | "google-chrome-beta"
-        | "google-chrome-unstable" => Some(ChromiumBrand::GoogleChrome),
-        "chromium" | "chromium-browser" | "chromium-freeworld" | "chromium-bin" => {
-            Some(ChromiumBrand::Chromium)
-        }
-        "chrome" => Some(ChromiumBrand::ChromeOrChromium),
-        "brave" | "brave-browser" => Some(ChromiumBrand::Brave),
-        "msedge" | "microsoft-edge" => Some(ChromiumBrand::Edge),
-        "vivaldi" | "vivaldi-bin" => Some(ChromiumBrand::Vivaldi),
-        "opera" => Some(ChromiumBrand::Opera),
-        _ => None,
-    }
+    Some(
+        match normalize_exe_name(exe_name?).to_ascii_lowercase().as_str() {
+            "google-chrome"
+            | "google-chrome-stable"
+            | "google-chrome-beta"
+            | "google-chrome-unstable" => GoogleChrome,
+            "chromium" | "chromium-browser" | "chromium-freeworld" | "chromium-bin" => Chromium,
+            "chrome" => ChromeOrChromium,
+            "brave" | "brave-browser" => Brave,
+            "msedge" | "microsoft-edge" => Edge,
+            "vivaldi" | "vivaldi-bin" => Vivaldi,
+            "opera" => Opera,
+            _ => return None,
+        },
+    )
 }
 
 fn chromium_brand_from_atspi(app_name: &str, exe_name: Option<&str>) -> Option<ChromiumBrand> {
+    use ChromiumBrand::*;
     if let Some(brand) = chromium_brand_from_process(exe_name, None) {
         return Some(brand);
     }
-    let lower = app_name.trim().to_ascii_lowercase();
-    match lower.as_str() {
-        "google chrome" | "google-chrome" => Some(ChromiumBrand::GoogleChrome),
-        "chromium" | "chromium-browser" | "chromium web browser" => Some(ChromiumBrand::Chromium),
-        "chrome" => Some(ChromiumBrand::ChromeOrChromium),
-        "brave" | "brave browser" | "brave-browser" => Some(ChromiumBrand::Brave),
-        "microsoft edge" | "microsoft-edge" | "msedge" => Some(ChromiumBrand::Edge),
-        "vivaldi" | "vivaldi-stable" => Some(ChromiumBrand::Vivaldi),
-        "opera" => Some(ChromiumBrand::Opera),
-        _ => None,
-    }
+    Some(match app_name.trim().to_ascii_lowercase().as_str() {
+        "google chrome" | "google-chrome" => GoogleChrome,
+        "chromium" | "chromium-browser" | "chromium web browser" => Chromium,
+        "chrome" => ChromeOrChromium,
+        "brave" | "brave browser" | "brave-browser" => Brave,
+        "microsoft edge" | "microsoft-edge" | "msedge" => Edge,
+        "vivaldi" | "vivaldi-stable" => Vivaldi,
+        "opera" => Opera,
+        _ => return None,
+    })
 }
 
 fn camel_to_kebab(input: &str) -> String {
@@ -1112,21 +1109,25 @@ fn strip_bin_suffix(name: &str) -> &str {
         .unwrap_or(name)
 }
 
-fn is_libreoffice_key(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower == "libreoffice"
-        || lower.starts_with("libreoffice-")
-        || lower == "org.libreoffice.libreoffice"
+fn is_libreoffice_key(lower: &str) -> bool {
+    lower.starts_with("libreoffice-")
         || matches!(
-            lower.as_str(),
-            "soffice" | "lowriter" | "localc" | "loimpress" | "lodraw" | "lomath" | "lobase"
+            lower,
+            "libreoffice"
+                | "org.libreoffice.libreoffice"
+                | "soffice"
+                | "lowriter"
+                | "localc"
+                | "loimpress"
+                | "lodraw"
+                | "lomath"
+                | "lobase"
         )
 }
 
-fn is_firefox_key(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
+fn is_firefox_key(lower: &str) -> bool {
     matches!(
-        lower.as_str(),
+        lower,
         "firefox"
             | "firefox-esr"
             | "firefox-bin"
@@ -1402,13 +1403,16 @@ fn atspi_matches_app(window: &AtspiCandidate<'_>, keys: &AppIdentityKeys) -> boo
         })
 }
 
+/// The only item, `None` when there are none or several.
+pub(crate) fn sole<T>(items: impl IntoIterator<Item = T>) -> Option<T> {
+    let mut items = items.into_iter();
+    let first = items.next()?;
+    items.next().is_none().then_some(first)
+}
+
 fn unique_index<T>(items: &[T], claimed: &[bool], predicate: impl Fn(&T) -> bool) -> Option<usize> {
-    let mut matches = items
-        .iter()
-        .enumerate()
-        .filter(|(index, item)| !claimed[*index] && predicate(item));
-    let (index, _) = matches.next()?;
-    matches.next().is_none().then_some(index)
+    let free = items.iter().enumerate().filter(|(i, _)| !claimed[*i]);
+    sole(free.filter(|(_, item)| predicate(item))).map(|(index, _)| index)
 }
 
 fn sole_unclaimed<T>(
@@ -1416,9 +1420,9 @@ fn sole_unclaimed<T>(
     claimed: &[bool],
     mut predicate: impl FnMut(&T) -> bool,
 ) -> Option<usize> {
-    let mut matches = items.iter().enumerate().filter(|(_, item)| predicate(item));
-    let (index, _) = matches.next()?;
-    (matches.next().is_none() && !claimed[index]).then_some(index)
+    sole(items.iter().enumerate().filter(|(_, item)| predicate(item)))
+        .map(|(index, _)| index)
+        .filter(|&index| !claimed[index])
 }
 
 /// Step 1: exact AT-SPI title / `app_id == app_name` pairing, preserving the
@@ -1432,37 +1436,20 @@ pub(crate) fn match_atspi_exact(
     let mut claimed = vec![false; atspi.len()];
     let mut matched = vec![None; toplevels.len()];
 
-    let unique_title: Vec<bool> = toplevels
-        .iter()
-        .map(|tl| {
-            toplevels
-                .iter()
-                .filter(|other| other.title == tl.title)
-                .count()
-                == 1
-        })
-        .collect();
-    let unique_app_id: Vec<bool> = toplevels
-        .iter()
-        .map(|tl| {
-            toplevels
-                .iter()
-                .filter(|other| other.app_id == tl.app_id)
-                .count()
-                == 1
-        })
-        .collect();
+    let alone = |same: &dyn Fn(&ToplevelInput<'_>) -> bool| {
+        toplevels.iter().filter(|other| same(other)).count() == 1
+    };
 
     for (position, tl) in toplevels.iter().enumerate() {
         let title_matches = |w: &AtspiCandidate<'_>| !tl.title.is_empty() && w.title == tl.title;
         let app_id_matches =
             |w: &AtspiCandidate<'_>| !tl.app_id.is_empty() && w.app_name == tl.app_id;
         let found = if unambiguous {
-            unique_title[position]
+            alone(&|other| other.title == tl.title)
                 .then(|| sole_unclaimed(atspi, &claimed, title_matches))
                 .flatten()
                 .or_else(|| {
-                    unique_app_id[position]
+                    alone(&|other| other.app_id == tl.app_id)
                         .then(|| sole_unclaimed(atspi, &claimed, app_id_matches))
                         .flatten()
                 })
@@ -1495,9 +1482,7 @@ fn wayland_display_matches(proc_val: &str, session_val: &str) -> bool {
         return true;
     }
     if !p.starts_with('/') || !s.starts_with('/') {
-        let pb = p.rsplit('/').next().unwrap_or(p);
-        let sb = s.rsplit('/').next().unwrap_or(s);
-        return pb == sb;
+        return basename(p) == basename(s);
     }
     false
 }
@@ -1525,6 +1510,16 @@ enum EnvCompat {
     /// checking XWayland), or a Flatpak when a nested non-default Wayland
     /// session coexists with an outer session.
     Conflict,
+}
+
+impl EnvCompat {
+    fn explicit(matches: bool) -> Self {
+        if matches {
+            Self::ExplicitMatch
+        } else {
+            Self::Conflict
+        }
+    }
 }
 
 fn check_env_compat(
@@ -1561,18 +1556,12 @@ fn check_env_compat(
     }
     if let (Some(want), Some(have)) = (session.wayland_display, env.wayland_display.as_deref()) {
         if !env.has_wayland_socket {
-            if wayland_display_matches(have, want) {
-                return EnvCompat::ExplicitMatch;
-            }
-            return EnvCompat::Conflict;
+            return EnvCompat::explicit(wayland_display_matches(have, want));
         }
     }
     if check_x11_display {
         if let (Some(want), Some(have)) = (session.display, env.display.as_deref()) {
-            if display_matches(have, want) {
-                return EnvCompat::ExplicitMatch;
-            }
-            return EnvCompat::Conflict;
+            return EnvCompat::explicit(display_matches(have, want));
         }
     }
     EnvCompat::Compatible
@@ -1663,12 +1652,10 @@ fn matching_process(
     {
         return None;
     }
-    let mut pinned = best.iter().filter_map(|(p, _)| {
+    sole(best.iter().filter_map(|(p, _)| {
         let id = p.env(env_of)?.gio_desktop_id.as_ref()?.to_ascii_lowercase();
         keys.matches_id(&id).then_some(p.proc.pid)
-    });
-    let pid = pinned.next()?;
-    pinned.next().is_none().then_some(pid)
+    }))
 }
 
 fn toplevel_group_count(
@@ -1709,29 +1696,19 @@ pub(crate) fn correlate_unmatched(
     mut env_of: impl FnMut(u32) -> Option<ProcessEnvHint>,
     mut has_socket_fd: impl FnMut(u32) -> bool,
 ) -> ExactAtspiResult {
+    let named = |tl: &ToplevelInput<'_>| !tl.app_id.trim().is_empty();
+    let open = |(tl, matched): (_, &Option<_>)| matched.is_none() && named(tl);
+    if !complete || !toplevels.iter().zip(&exact.matched).any(open) {
+        return exact;
+    }
     let ExactAtspiResult {
         mut matched,
         mut claimed_atspi,
     } = exact;
 
-    if !complete
-        || !matched
-            .iter()
-            .enumerate()
-            .any(|(i, m)| m.is_none() && !toplevels[i].app_id.trim().is_empty())
-    {
-        return ExactAtspiResult {
-            matched,
-            claimed_atspi,
-        };
-    }
-
     let keys_by_toplevel: Vec<Option<AppIdentityKeys>> = toplevels
         .iter()
-        .map(|tl| {
-            (!tl.app_id.trim().is_empty())
-                .then(|| AppIdentityKeys::from_app_id(tl.app_id, desktop_entries))
-        })
+        .map(|tl| named(tl).then(|| AppIdentityKeys::from_app_id(tl.app_id, desktop_entries)))
         .collect();
 
     // Filter processes once to live, same-UID, non-self thread-group leaders
@@ -1757,12 +1734,21 @@ pub(crate) fn correlate_unmatched(
             .is_some_and(|p| p.in_session(session, &mut env_of, false))
     };
 
+    // The keys of toplevel `i`, for the steps that may still match it.
+    let unmatched_keys = |matched: &[Option<ToplevelMatch>], i: usize| {
+        matched[i]
+            .is_none()
+            .then(|| keys_by_toplevel[i].as_ref())
+            .flatten()
+    };
+    // Those keys, when no other toplevel may belong to the same application.
+    let sole_keys = |matched: &[Option<ToplevelMatch>], i: usize| {
+        unmatched_keys(matched, i).filter(|keys| toplevel_group_count(keys, &keys_by_toplevel) == 1)
+    };
+
     // ── Step 2a: Globally unique Chromium / PWA title + brand AT-SPI match ───
     for (i, tl) in toplevels.iter().enumerate() {
-        if matched[i].is_some() || tl.title.is_empty() {
-            continue;
-        }
-        let Some(ref keys) = keys_by_toplevel[i] else {
+        let Some(keys) = unmatched_keys(&matched, i).filter(|_| !tl.title.is_empty()) else {
             continue;
         };
         let Some(brand) = keys.chromium_brand else {
@@ -1770,14 +1756,11 @@ pub(crate) fn correlate_unmatched(
         };
         let pair_ok =
             |tl_cand: &ToplevelInput<'_>, keys_cand: &AppIdentityKeys, w: &AtspiCandidate<'_>| {
-                let Some(cand_brand) = keys_cand.chromium_brand else {
-                    return false;
-                };
-                let Some(w_brand) = chromium_brand_from_atspi(w.app_name, w.exe_name) else {
-                    return false;
-                };
                 w.pid.is_some_and(|p| p != 0)
-                    && cand_brand.compatible(w_brand)
+                    && keys_cand
+                        .chromium_brand
+                        .zip(chromium_brand_from_atspi(w.app_name, w.exe_name))
+                        .is_some_and(|(want, have)| want.compatible(have))
                     && (chromium_title_matches(w.title, tl_cand.title)
                         || (keys_cand.is_pwa && web_app_title_matches(w.title, tl_cand.title)))
             };
@@ -1804,16 +1787,10 @@ pub(crate) fn correlate_unmatched(
     }
 
     // ── Step 2b: Globally unique normalized app-identity AT-SPI match ────────
-    for (i, _) in toplevels.iter().enumerate() {
-        if matched[i].is_some() {
-            continue;
-        }
-        let Some(ref keys) = keys_by_toplevel[i] else {
+    for i in 0..toplevels.len() {
+        let Some(keys) = sole_keys(&matched, i) else {
             continue;
         };
-        if toplevel_group_count(keys, &keys_by_toplevel) != 1 {
-            continue;
-        }
         let Some(a_idx) = sole_unclaimed(atspi, &claimed_atspi, |w| {
             atspi_matches_app(w, keys) && in_session(w.pid)
         }) else {
@@ -1838,7 +1815,7 @@ pub(crate) fn correlate_unmatched(
     if !x11.is_empty() {
         let mut claimed_x11 = vec![false; x11.len()];
         for (i, tl) in toplevels.iter().enumerate() {
-            if matched[i].is_some() || tl.title.is_empty() || tl.app_id.trim().is_empty() {
+            if matched[i].is_some() || tl.title.is_empty() || !named(tl) {
                 continue;
             }
             let native_count = toplevels
@@ -1882,16 +1859,10 @@ pub(crate) fn correlate_unmatched(
 
     // ── Step 4: Systemd user unit + /proc executable / desktop-entry match ───
     let mut picks = HashMap::new();
-    for (i, _) in toplevels.iter().enumerate() {
-        if matched[i].is_some() {
-            continue;
-        }
-        let Some(ref keys) = keys_by_toplevel[i] else {
+    for i in 0..toplevels.len() {
+        let Some(keys) = sole_keys(&matched, i) else {
             continue;
         };
-        if toplevel_group_count(keys, &keys_by_toplevel) != 1 {
-            continue;
-        }
 
         // If AT-SPI already reports windows for multiple distinct PIDs matching
         // this app, stay fail-closed.
@@ -1908,13 +1879,7 @@ pub(crate) fn correlate_unmatched(
         else {
             continue;
         };
-        if prior_pids.contains(&pid) {
-            continue;
-        }
-        if atspi_matching_pids
-            .iter()
-            .any(|&atspi_pid| atspi_pid != pid)
-        {
+        if prior_pids.contains(&pid) || atspi_matching_pids.iter().any(|&other| other != pid) {
             continue;
         }
         // A PID selected by multiple windows is ambiguous for all of them.
@@ -1976,27 +1941,17 @@ pub(crate) fn umbriel_window_pid_ownership(
     mut instance_of: impl FnMut(u32) -> Option<u64>,
     mut is_live: impl FnMut(u32) -> bool,
 ) -> PidOwnership {
-    let Some(owner_pid) = snapshot_owner_pid else {
-        return PidOwnership::Mismatch { owner_pid: None };
-    };
-    if pid == 0 || owner_pid == 0 {
-        return PidOwnership::Mismatch { owner_pid: None };
-    }
-    if owner_pid == pid {
-        if !is_live(pid) {
-            return PidOwnership::Mismatch { owner_pid: None };
-        }
-        let Some(current_instance) = instance_of(pid) else {
-            return PidOwnership::Mismatch { owner_pid: None };
+    let owner = snapshot_owner_pid.filter(|&owner| pid != 0 && owner != 0 && is_live(owner));
+    if let Some(other) = owner.filter(|&owner| owner != pid) {
+        return PidOwnership::Mismatch {
+            owner_pid: Some(other),
         };
-        if recorded_instance.is_some_and(|recorded| recorded != current_instance) {
-            return PidOwnership::Mismatch { owner_pid: None };
-        }
+    }
+    let same_instance = owner
+        .and_then(&mut instance_of)
+        .is_some_and(|current| recorded_instance.is_none_or(|recorded| recorded == current));
+    if same_instance {
         PidOwnership::Verified
-    } else if is_live(owner_pid) {
-        PidOwnership::Mismatch {
-            owner_pid: Some(owner_pid),
-        }
     } else {
         PidOwnership::Mismatch { owner_pid: None }
     }

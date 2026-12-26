@@ -10,11 +10,10 @@
 
 use std::time::{Duration, Instant};
 
-use wayland_client::protocol::{wl_callback::WlCallback, wl_registry};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 
 use self::protocol::org_kde_kwin_keystate::{Event, Key, OrgKdeKwinKeystate, State as KeyState};
-use super::connection::Answered;
+use super::connection::{client_state, Client, Global, Globals};
 
 mod protocol {
     use wayland_client;
@@ -48,40 +47,23 @@ pub(super) fn lock_keys() -> Option<LockKeys> {
     const ANSWER_WITHIN: Duration = Duration::from_millis(250);
     let deadline = Instant::now() + ANSWER_WITHIN;
     let connection = Connection::connect_to_env().ok()?;
-    let mut queue = connection.new_event_queue();
-    connection.display().get_registry(&queue.handle(), ());
-    let mut state = State::default();
-    super::connection::bounded_roundtrip(&connection, &mut queue, &mut state, deadline).ok()?;
-    let keystate = state.keystate.clone()?;
+    let mut client = Client::open(connection, State::default(), Some(deadline)).ok()?;
+    let keystate = client.state.keystate.clone()?;
     if keystate.version() < MODIFIERS_SINCE {
         return None;
     }
     keystate.fetchStates();
-    super::connection::bounded_roundtrip(&connection, &mut queue, &mut state, deadline).ok()?;
-    Some(state.locks)
+    client.roundtrip(Some(deadline)).ok()?;
+    Some(client.state.locks)
 }
 
-impl Dispatch<wl_registry::WlRegistry, ()> for State {
-    fn event(
-        state: &mut Self,
-        registry: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            if interface == OrgKdeKwinKeystate::interface().name {
-                state.keystate = Some(registry.bind(name, version.min(MODIFIERS_SINCE), qh, ()));
-            }
-        }
+impl Globals for State {
+    fn global(&mut self, global: Global<'_, Self>) {
+        global.bind_to(&mut self.keystate, MODIFIERS_SINCE);
     }
 }
+
+client_state!(State);
 
 impl Dispatch<OrgKdeKwinKeystate, ()> for State {
     fn event(
@@ -121,8 +103,6 @@ impl LockKeys {
 
 /// The version that reports Shift, Ctrl, Alt, Meta and AltGr, and held keys.
 const MODIFIERS_SINCE: u32 = 5;
-
-wayland_client::delegate_dispatch!(State: [WlCallback: Answered] => Answered);
 
 #[cfg(test)]
 mod tests {

@@ -29,17 +29,17 @@
 use cua_driver_core::image_utils::RgbaFrame;
 use std::time::Duration;
 
+use super::connection::{client_state, exposed, ignore_events, Client, Global, Globals};
+
 use wayland_client::{
     event_created_child,
     protocol::{
         wl_buffer::WlBuffer,
-        wl_callback::WlCallback,
         wl_output::WlOutput,
-        wl_registry,
         wl_shm::{self, WlShm},
         wl_shm_pool::WlShmPool,
     },
-    Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+    Connection, Dispatch, Proxy, QueueHandle,
 };
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
     ext_foreign_toplevel_handle_v1::{self, ExtForeignToplevelHandleV1},
@@ -117,26 +117,17 @@ impl FrameOutcome {
 /// Capture the first `wl_output`. The dispatcher can try the portal when
 /// the compositor does not expose this protocol.
 pub(super) fn capture_output() -> anyhow::Result<RgbaFrame> {
-    let conn = Connection::connect_to_env()?;
-    let mut queue = conn.new_event_queue::<CapState>();
-    let qh = queue.handle();
-    conn.display().get_registry(&qh, ());
+    let mut client = Client::open(Connection::connect_to_env()?, CapState::default(), None)?;
+    client.roundtrips(3, None)?;
 
-    let mut state = CapState::default();
-    queue.roundtrip(&mut state)?;
-    for _ in 0..3 {
-        queue.roundtrip(&mut state)?;
-    }
-
-    let output = state
+    let output = client
+        .state
         .output
         .clone()
         .ok_or_else(|| anyhow::anyhow!("compositor exposed no wl_output"))?;
-    let source_mgr = state.source_mgr.clone().ok_or_else(|| {
-        anyhow::anyhow!("compositor does not expose ext_output_image_capture_source_manager_v1")
-    })?;
-    let source: ExtImageCaptureSourceV1 = source_mgr.create_source(&output, &qh, ());
-    copy_source(&conn, &mut queue, &mut state, source, None)?.into_rgba()
+    let source_mgr = exposed(&client.state.source_mgr)?;
+    let source: ExtImageCaptureSourceV1 = source_mgr.create_source(&output, &client.qh(), ());
+    copy_source(&mut client, source, None)?.into_rgba()
 }
 
 /// Capture the toplevel whose `ext_foreign_toplevel_handle_v1` carries
@@ -154,52 +145,33 @@ pub(super) fn screenshot_toplevel_on(
     identifier: &str,
     deadline: Option<std::time::Instant>,
 ) -> anyhow::Result<RgbaFrame> {
-    let mut queue = conn.new_event_queue::<CapState>();
-    let qh = queue.handle();
-    conn.display().get_registry(&qh, ());
-
-    let mut state = CapState {
+    let state = CapState {
         toplevel_capture: true,
         ..CapState::default()
     };
-    super::connection::sync_by(&conn, &mut queue, &mut state, deadline)?;
-    if state.toplevel_list.is_none() {
-        anyhow::bail!("compositor does not expose ext_foreign_toplevel_list_v1");
-    }
-    let source_mgr = state.toplevel_source_mgr.clone().ok_or_else(|| {
-        anyhow::anyhow!(
-            "compositor does not expose ext_foreign_toplevel_image_capture_source_manager_v1"
-        )
-    })?;
-    for _ in 0..3 {
-        super::connection::sync_by(&conn, &mut queue, &mut state, deadline)?;
-    }
+    let mut client = Client::open(conn, state, deadline)?;
+    exposed(&client.state.toplevel_list)?;
+    let source_mgr = exposed(&client.state.toplevel_source_mgr)?;
+    client.roundtrips(3, deadline)?;
 
-    let handle = state
+    let handle = client
+        .state
         .toplevels
         .iter()
         .find_map(|(handle, known)| (known == identifier).then(|| handle.clone()))
         .ok_or_else(|| anyhow::anyhow!("the compositor no longer lists toplevel {identifier:?}"))?;
-    let source: ExtImageCaptureSourceV1 = source_mgr.create_source(&handle, &qh, ());
-    copy_source(&conn, &mut queue, &mut state, source, deadline)?.into_rgba()
+    let source: ExtImageCaptureSourceV1 = source_mgr.create_source(&handle, &client.qh(), ());
+    copy_source(&mut client, source, deadline)?.into_rgba()
 }
 
-/// One round trip, bounded by `deadline` when there is one.
 fn copy_source(
-    conn: &Connection,
-    queue: &mut EventQueue<CapState>,
-    state: &mut CapState,
+    client: &mut Client<CapState>,
     source: ExtImageCaptureSourceV1,
     deadline: Option<std::time::Instant>,
 ) -> anyhow::Result<super::shm::RawFrame> {
-    let qh = queue.handle();
-    let copy_mgr = state.copy_mgr.clone().ok_or_else(|| {
-        anyhow::anyhow!("compositor does not expose ext_image_copy_capture_manager_v1")
-    })?;
-    let shm = state
-        .shm
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("compositor does not expose wl_shm"))?;
+    let qh = client.qh();
+    let copy_mgr = exposed(&client.state.copy_mgr)?;
+    let shm = exposed(&client.state.shm)?;
 
     let session: ExtImageCopyCaptureSessionV1 = copy_mgr.create_session(
         &source,
@@ -214,14 +186,16 @@ fn copy_source(
         deadline.map_or(until, |deadline| deadline.min(until))
     };
     let specs_by = within(Duration::from_secs(3));
-    while !state.done && !state.stopped && std::time::Instant::now() < specs_by {
-        super::connection::sync_by(conn, queue, state, deadline)?;
+    while !client.state.done && !client.state.stopped && std::time::Instant::now() < specs_by {
+        client.roundtrip(deadline)?;
+        let state = &mut client.state;
         if state.width > 0 && state.height > 0 && state.fmt.is_some() {
             // Some compositors don't emit `done` explicitly — proceed once
             // we have geometry + format.
             state.done = true;
         }
     }
+    let state = &client.state;
     if state.stopped {
         anyhow::bail!("ext-image-copy-capture session stopped before reporting buffer specs");
     }
@@ -249,88 +223,37 @@ fn copy_source(
     frame.attach_buffer(&buffer.object);
     frame.capture();
     let frame_by = within(Duration::from_secs(5));
-    super::connection::dispatch_until(
-        queue,
-        state,
-        frame_by,
-        "ext-image-copy-capture frame",
-        |s| s.frame != FrameOutcome::Pending || s.stopped,
-    )?;
+    client.dispatch_until("ext-image-copy-capture frame", frame_by, |s| {
+        s.frame != FrameOutcome::Pending || s.stopped
+    })?;
     frame.destroy();
     session.destroy();
     source.destroy();
-    state.frame.finish(state.stopped)?;
+    client.state.frame.finish(client.state.stopped)?;
     buffer.read(false)
 }
 
-wayland_client::delegate_dispatch!(CapState: [WlCallback: super::connection::Answered] => super::connection::Answered);
-
-impl Dispatch<wl_registry::WlRegistry, ()> for CapState {
-    fn event(
-        state: &mut Self,
-        registry: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            match interface.as_str() {
-                "wl_output" if !state.toplevel_capture => {
-                    if state.output.is_none() {
-                        state.output =
-                            Some(registry.bind::<WlOutput, _, _>(name, version.min(4), qh, ()));
-                    }
-                }
-                "wl_shm" => {
-                    state.shm = Some(registry.bind::<WlShm, _, _>(name, 1, qh, ()));
-                }
-                "ext_foreign_toplevel_list_v1" if state.toplevel_capture => {
-                    state.toplevel_list =
-                        Some(registry.bind::<ExtForeignToplevelListV1, _, _>(name, 1, qh, ()));
-                }
-                "ext_foreign_toplevel_image_capture_source_manager_v1"
-                    if state.toplevel_capture =>
-                {
-                    state.toplevel_source_mgr = Some(
-                        registry.bind::<ExtForeignToplevelImageCaptureSourceManagerV1, _, _>(
-                            name,
-                            1,
-                            qh,
-                            (),
-                        ),
-                    );
-                }
-                "ext_output_image_capture_source_manager_v1" if !state.toplevel_capture => {
-                    state.source_mgr =
-                        Some(registry.bind::<ExtOutputImageCaptureSourceManagerV1, _, _>(
-                            name,
-                            1,
-                            qh,
-                            (),
-                        ));
-                }
-                "ext_image_copy_capture_manager_v1" => {
-                    state.copy_mgr =
-                        Some(registry.bind::<ExtImageCopyCaptureManagerV1, _, _>(name, 1, qh, ()));
-                }
-                _ => {}
+impl Globals for CapState {
+    fn global(&mut self, global: Global<'_, Self>) {
+        global.bind_to(&mut self.shm, 1);
+        global.bind_to(&mut self.copy_mgr, 1);
+        if self.toplevel_capture {
+            global.bind_to(&mut self.toplevel_list, 1);
+            global.bind_to(&mut self.toplevel_source_mgr, 1);
+        } else {
+            global.bind_to(&mut self.source_mgr, 1);
+            if self.output.is_none() {
+                self.output = global.bind(4);
             }
         }
     }
 }
 
-wayland_client::delegate_noop!(CapState: ignore WlOutput);
-wayland_client::delegate_noop!(CapState: ignore WlShm);
-wayland_client::delegate_noop!(CapState: ignore WlShmPool);
-wayland_client::delegate_noop!(CapState: ignore WlBuffer);
-wayland_client::delegate_noop!(CapState: ignore ExtOutputImageCaptureSourceManagerV1);
-wayland_client::delegate_noop!(CapState: ignore ExtForeignToplevelImageCaptureSourceManagerV1);
+client_state!(CapState);
+ignore_events!(CapState: WlOutput, WlShm, WlShmPool, WlBuffer, ExtImageCaptureSourceV1,
+    ExtOutputImageCaptureSourceManagerV1, ExtForeignToplevelImageCaptureSourceManagerV1,
+    ExtImageCopyCaptureManagerV1);
+
 impl Dispatch<ExtForeignToplevelListV1, ()> for CapState {
     fn event(
         _: &mut Self,
@@ -367,8 +290,6 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for CapState {
         }
     }
 }
-wayland_client::delegate_noop!(CapState: ignore ExtImageCaptureSourceV1);
-wayland_client::delegate_noop!(CapState: ignore ExtImageCopyCaptureManagerV1);
 impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for CapState {
     fn event(
         state: &mut Self,

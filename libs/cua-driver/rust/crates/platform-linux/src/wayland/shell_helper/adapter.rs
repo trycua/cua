@@ -29,20 +29,18 @@ impl WaylandCompositor for Adapter {
     }
 
     fn window_pid(&self, id: u64) -> Outcome<Option<u32>> {
-        if !available() {
-            return Outcome::NotApplicable;
-        }
-        let windows = list_windows(None).unwrap_or_default();
-        let window = windows.into_iter().find(|window| window.xid == id);
-        Outcome::Done(window.and_then(|window| window.pid))
+        Outcome::when(available(), || {
+            let windows = list_windows(None).unwrap_or_default();
+            let window = windows.into_iter().find(|window| window.xid == id);
+            Ok(window.and_then(|window| window.pid))
+        })
     }
 
     fn focused_pid(&self) -> Outcome<Option<u32>> {
-        if !available() {
-            return Outcome::NotApplicable;
-        }
-        let focus = trusted_focus(operation_deadline(FOCUSED_PID_CAP));
-        Outcome::Done(focus.ok().flatten().and_then(|(pid, _)| pid))
+        Outcome::when(available(), || {
+            let focus = trusted_focus(operation_deadline(FOCUSED_PID_CAP));
+            Ok(focus.ok().flatten().and_then(|(pid, _)| pid))
+        })
     }
 
     fn activate(&self, req: Request<'_>, id: u64, _pid: Option<u32>) -> Outcome<()> {

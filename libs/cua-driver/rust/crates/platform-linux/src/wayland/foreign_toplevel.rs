@@ -7,45 +7,38 @@
 use super::capture::{capture_output, oriented_output, surface_identity_unproven};
 use super::compositor::{Body, Focused, Listing, WaylandCompositor, FOCUS_CONFIRM_CAP};
 use super::compositor_peer::session;
-use super::connection::{bounded_roundtrip, ProtocolUnsupported, RoundTripTimedOut, State};
+use super::connection::{exposed, Client, ProtocolUnsupported, RoundTripTimedOut, State};
 use super::cua_compositor::is_inject_mode;
 use super::geometry::{crop_to_rect, Rect};
 use super::identity::windows as ids;
-use super::identity::{identity_for, remember_identity};
-use super::identity::{listed_pid_ownership, remember_listed_windows};
+use super::identity::{
+    identity_for, listed_pid_ownership, remember_listed_windows, ToplevelIdentity,
+};
 use super::windows::{
-    enrich_native_windows, fallback_windows, foreign_windows, undecorated_native_title,
-    wayland_atspi_windows,
+    decorated_native_title, enrich_native_windows, fallback_windows, foreign_windows,
+    undecorated_native_title, wayland_atspi_windows, window_info,
 };
 use super::{ext_toplevel, window_tree};
 use crate::capture::pixels;
 use crate::input::Request;
 use crate::routes::{Backend, Outcome};
-use crate::wlr_foreign_toplevel::SavePlan;
+use crate::wlr_foreign_toplevel::{active_summary, LiveToplevel, SavePlan};
 use crate::x11::WindowInfo;
 use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
-use std::collections::HashSet;
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{Connection, Proxy as _};
 use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1;
 
 pub(super) fn matching_handle(state: &State, id: u64) -> Option<ZwlrForeignToplevelHandleV1> {
-    if let Some(identity) = identity_for(id) {
-        let by_title = state.toplevels.iter().find_map(|(protocol_id, toplevel)| {
-            (!identity.title.is_empty() && toplevel.title == identity.title)
-                .then(|| state.handles.get(protocol_id).cloned())
-                .flatten()
-        });
-        return by_title.or_else(|| {
-            state.toplevels.iter().find_map(|(protocol_id, toplevel)| {
-                (!identity.app_id.is_empty() && toplevel.app_id == identity.app_id)
-                    .then(|| state.handles.get(protocol_id).cloned())
-                    .flatten()
-            })
-        });
-    }
-
-    let protocol_id = u32::try_from(id).ok()?;
+    let protocol_id = match identity_for(id) {
+        Some(identity) => {
+            let toplevels = state.toplevels.values();
+            identity
+                .find(toplevels, |tl| (&tl.title, &tl.app_id), false)?
+                .protocol_id
+        }
+        None => u32::try_from(id).ok()?,
+    };
     state.handles.get(&protocol_id).cloned()
 }
 
@@ -60,128 +53,68 @@ pub(super) fn matching_handle(state: &State, id: u64) -> Option<ZwlrForeignTople
 pub(super) fn list_windows_with_sway(
     sway_windows: &[window_tree::Window],
 ) -> anyhow::Result<Vec<WindowInfo>> {
-    let conn = Connection::connect_to_env()?;
-    let mut queue = conn.new_event_queue::<State>();
-    let qh = queue.handle();
-    conn.display().get_registry(&qh, ());
-
-    let mut state = State::default();
-    queue.roundtrip(&mut state)?; // registry globals -> bind manager
-    if state.manager.is_none() {
-        return Err(ProtocolUnsupported("zwlr_foreign_toplevel_manager_v1").into());
-    }
+    let mut client = Client::open(Connection::connect_to_env()?, State::default(), None)?;
+    exposed(&client.state.manager)?;
     // Manager emits a `toplevel` per window; each handle then emits title/app_id
     // and a `done`. A few roundtrips drain the initial enumeration.
-    for _ in 0..4 {
-        queue.roundtrip(&mut state)?;
-    }
-
-    let mut used_sway_ids = HashSet::new();
-    let mut out = Vec::new();
-    for (id, tl) in &state.toplevels {
-        if tl.closed {
-            continue;
-        }
-        let title = if tl.app_id.is_empty() {
-            tl.title.clone()
-        } else {
-            format!("{} [{}]", tl.title, tl.app_id)
+    client.roundtrips(4, None)?;
+    let mut unclaimed: Vec<_> = sway_windows.iter().collect();
+    let listed = open_toplevels(&client.state).map(|tl| {
+        let identity = ToplevelIdentity {
+            title: tl.title.clone(),
+            app_id: tl.app_id.clone(),
         };
-        let sway = sway_windows
-            .iter()
-            .find(|window| {
-                !used_sway_ids.contains(&window.id)
-                    && !tl.title.is_empty()
-                    && window.title == tl.title
-            })
-            .or_else(|| {
-                sway_windows.iter().find(|window| {
-                    !used_sway_ids.contains(&window.id)
-                        && !tl.app_id.is_empty()
-                        && window.app_id == tl.app_id
-                })
-            });
-        let stable_id = sway.map(|window| window.id).unwrap_or(*id as u64);
-        if let Some(window) = sway {
-            used_sway_ids.insert(window.id);
-        }
-        if sway.is_none() {
-            remember_identity(stable_id, tl);
-        }
-        out.push(WindowInfo {
-            xid: stable_id,
-            pid: sway.map(|window| window.pid),
-            app_name: tl.app_id.clone(),
-            title,
-            is_on_screen: sway.map(|window| window.visible).unwrap_or(true),
-            z_index: None,
-            x: sway.map(|window| window.x).unwrap_or(0),
-            y: sway.map(|window| window.y).unwrap_or(0),
-            width: sway.map(|window| window.width).unwrap_or(0),
-            height: sway.map(|window| window.height).unwrap_or(0),
-        });
-    }
-    Ok(out)
-}
-
-fn wlr_roundtrip(
-    connection: &Connection,
-    queue: &mut wayland_client::EventQueue<State>,
-    state: &mut State,
-    deadline: std::time::Instant,
-) -> anyhow::Result<()> {
-    bounded_roundtrip(connection, queue, state, deadline).map_err(|error| {
-        if error.is::<RoundTripTimedOut>() {
-            anyhow::anyhow!(
-                "foreground_unavailable: Wayland compositor did not answer a round trip in time"
-            )
-        } else {
-            anyhow::anyhow!("foreground_unavailable: {error:#}")
-        }
-    })
-}
-
-fn snapshot_toplevels(state: &State) -> Vec<crate::wlr_foreign_toplevel::LiveToplevel> {
-    state
-        .toplevels
-        .iter()
-        .map(
-            |(&protocol_id, tl)| crate::wlr_foreign_toplevel::LiveToplevel {
-                protocol_id,
-                title: tl.title.clone(),
-                app_id: tl.app_id.clone(),
-                activated: tl.activated,
-                closed: tl.closed,
-            },
+        let sway = identity.find(
+            unclaimed.iter().copied(),
+            |window| (&window.title, &window.app_id),
+            false,
+        );
+        let Some(sway) = sway else {
+            ids().name(u64::from(tl.protocol_id), &tl.title, &tl.app_id);
+            return unplaced(tl);
+        };
+        unclaimed.retain(|window| window.id != sway.id);
+        window_info(
+            sway.id,
+            Some(sway.pid),
+            tl.app_id.clone(),
+            decorated_native_title(tl),
+            sway.visible,
+            sway.bounds(),
         )
-        .collect()
+    });
+    Ok(listed.collect())
 }
 
-fn wlr_windows_from_state(state: &State) -> Vec<WindowInfo> {
-    let mut out = Vec::new();
-    for (&id, tl) in &state.toplevels {
-        if tl.closed {
-            continue;
-        }
-        let title = if tl.app_id.is_empty() {
-            tl.title.clone()
-        } else {
-            format!("{} [{}]", tl.title, tl.app_id)
-        };
-        out.push(WindowInfo {
-            xid: u64::from(id),
-            pid: None,
-            app_name: tl.app_id.clone(),
-            title,
-            is_on_screen: true,
-            z_index: None,
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-        });
+fn open_toplevels(state: &State) -> impl Iterator<Item = &LiveToplevel> {
+    state.toplevels.values().filter(|toplevel| !toplevel.closed)
+}
+
+/// A toplevel as the protocol alone describes it: no process and no place.
+fn unplaced(tl: &LiveToplevel) -> WindowInfo {
+    window_info(
+        u64::from(tl.protocol_id),
+        None,
+        tl.app_id.clone(),
+        decorated_native_title(tl),
+        true,
+        Default::default(),
+    )
+}
+
+/// Why a round trip of a foreground transaction failed.
+fn unanswered(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<RoundTripTimedOut>() {
+        anyhow::anyhow!(
+            "foreground_unavailable: Wayland compositor did not answer a round trip in time"
+        )
+    } else {
+        anyhow::anyhow!("foreground_unavailable: {error:#}")
     }
-    out
+}
+
+fn snapshot_toplevels(state: &State) -> Vec<LiveToplevel> {
+    state.toplevels.values().cloned().collect()
 }
 
 fn cached_wlr_identity(id: u64) -> Option<crate::wlr_foreign_toplevel::TargetIdentity> {
@@ -212,7 +145,11 @@ fn atspi_wlr_identity(
 }
 
 fn refresh_wlr_registry(state: &State, window_id: u64, atspi_windows: &[WindowInfo]) {
-    let mut enriched = enrich_native_windows(wlr_windows_from_state(state), atspi_windows, false);
+    let mut enriched = enrich_native_windows(
+        open_toplevels(state).map(unplaced).collect(),
+        atspi_windows,
+        false,
+    );
     if !is_inject_mode()
         && enriched
             .iter()
@@ -274,9 +211,7 @@ enum ConfirmOutcome {
 /// for both the target and previously active toplevels valid from save through
 /// restore without relying on cross-connection title lookups.
 pub(crate) struct ForeignToplevelSession {
-    conn: Connection,
-    queue: wayland_client::EventQueue<State>,
-    state: State,
+    client: Client<State>,
     seat: WlSeat,
     target_protocol_id: u32,
     target_pid: u32,
@@ -307,18 +242,13 @@ impl ForeignToplevelSession {
                  {window_id} for pid {pid}: {error}; no input was sent"
             )
         })?;
-        let mut queue = conn.new_event_queue::<State>();
-        let qh = queue.handle();
-        conn.display().get_registry(&qh, ());
-        let mut state = State::default();
-        wlr_roundtrip(&conn, &mut queue, &mut state, deadline)?;
-        if state.manager.is_none() {
+        let deadline = Some(deadline);
+        let mut client = Client::open(conn, State::default(), deadline).map_err(unanswered)?;
+        if client.state.manager.is_none() {
             return Ok(None);
         }
-        for _ in 0..4 {
-            wlr_roundtrip(&conn, &mut queue, &mut state, deadline)?;
-        }
-        let Some(seat) = state.seats.selected() else {
+        client.roundtrips(4, deadline).map_err(unanswered)?;
+        let Some(seat) = client.state.seats.selected() else {
             anyhow::bail!(
                 "foreground_unavailable: Wayland compositor exposed \
                  zwlr_foreign_toplevel_manager_v1 but no wl_seat to activate window {window_id} \
@@ -334,7 +264,7 @@ impl ForeignToplevelSession {
             && (ownership == PidOwnership::Unknown || identity.is_none())
         {
             let fetched_atspi = wayland_atspi_windows(None);
-            refresh_wlr_registry(&state, window_id, &fetched_atspi);
+            refresh_wlr_registry(&client.state, window_id, &fetched_atspi);
             ownership = listed_pid_ownership(pid, window_id);
             identity = cached_wlr_identity(window_id);
             atspi_windows = Some(fetched_atspi);
@@ -345,14 +275,12 @@ impl ForeignToplevelSession {
             let fetched = atspi_windows.get_or_insert_with(|| wayland_atspi_windows(None));
             identity = atspi_wlr_identity(pid, window_id, fetched);
         }
-        let snapshot = snapshot_toplevels(&state);
+        let snapshot = snapshot_toplevels(&client.state);
         let target_protocol_id = resolve_target(window_id, identity.as_ref(), &snapshot)
             .map_err(|error| anyhow::Error::msg(format_resolve_error(pid, window_id, error)))?;
 
         Ok(Some(Self {
-            conn,
-            queue,
-            state,
+            client,
             seat,
             target_protocol_id,
             target_pid: pid,
@@ -368,8 +296,8 @@ impl ForeignToplevelSession {
         deadline: std::time::Instant,
     ) -> anyhow::Result<crate::wlr_foreign_toplevel::SavePlan> {
         use crate::wlr_foreign_toplevel::{format_resolve_error, plan_save};
-        wlr_roundtrip(&self.conn, &mut self.queue, &mut self.state, deadline)?;
-        let snapshot = snapshot_toplevels(&self.state);
+        self.roundtrip(deadline)?;
+        let snapshot = snapshot_toplevels(&self.client.state);
         plan_save(self.target_protocol_id, &snapshot).map_err(|error| {
             anyhow::Error::msg(format_resolve_error(
                 self.target_pid,
@@ -398,8 +326,7 @@ impl ForeignToplevelSession {
                  no input was sent"
             ),
             ConfirmOutcome::TimedOut => {
-                let active =
-                    crate::wlr_foreign_toplevel::active_summary(&snapshot_toplevels(&self.state));
+                let active = active_summary(&snapshot_toplevels(&self.client.state));
                 anyhow::bail!(
                     "foreground_unavailable: Wayland compositor did not confirm activation of \
                      {label} (active: {active}); no input was sent"
@@ -419,8 +346,8 @@ impl ForeignToplevelSession {
         let Some(prior_id) = prior else {
             return Ok(());
         };
-        wlr_roundtrip(&self.conn, &mut self.queue, &mut self.state, deadline)?;
-        let snapshot = snapshot_toplevels(&self.state);
+        self.roundtrip(deadline)?;
+        let snapshot = snapshot_toplevels(&self.client.state);
         let RestorePlan::Activate(id) =
             plan_restore(self.target_protocol_id, Some(prior_id), &snapshot)
         else {
@@ -430,13 +357,16 @@ impl ForeignToplevelSession {
         match self.activate_and_confirm(id, deadline, &label, "")? {
             ConfirmOutcome::Confirmed | ConfirmOutcome::Closed => Ok(()),
             ConfirmOutcome::TimedOut => {
-                let active =
-                    crate::wlr_foreign_toplevel::active_summary(&snapshot_toplevels(&self.state));
+                let active = active_summary(&snapshot_toplevels(&self.client.state));
                 anyhow::bail!(
                     "Wayland compositor did not confirm activation of {label} (active: {active})"
                 );
             }
         }
+    }
+
+    fn roundtrip(&mut self, deadline: std::time::Instant) -> anyhow::Result<()> {
+        self.client.roundtrip(Some(deadline)).map_err(unanswered)
     }
 
     fn activate_and_confirm(
@@ -447,7 +377,7 @@ impl ForeignToplevelSession {
         suffix: &str,
     ) -> anyhow::Result<ConfirmOutcome> {
         use crate::wlr_foreign_toplevel::{check_activation, ActivationState};
-        let Some(handle) = self.state.handles.get(&protocol_id).cloned() else {
+        let Some(handle) = self.client.state.handles.get(&protocol_id).cloned() else {
             return Ok(ConfirmOutcome::Closed);
         };
         if std::time::Instant::now() >= deadline {
@@ -460,8 +390,8 @@ impl ForeignToplevelSession {
         let confirmed = cua_driver_core::desktop_state::foreground::confirm(
             deadline,
             |limit| -> anyhow::Result<bool> {
-                wlr_roundtrip(&self.conn, &mut self.queue, &mut self.state, limit)?;
-                let snapshot = snapshot_toplevels(&self.state);
+                self.roundtrip(limit)?;
+                let snapshot = snapshot_toplevels(&self.client.state);
                 match check_activation(protocol_id, &snapshot) {
                     ActivationState::Confirmed => Ok(true),
                     ActivationState::Pending => Ok(false),
@@ -549,26 +479,21 @@ impl WaylandCompositor for Adapter {
 /// say so. `false` when the protocol, a seat or the toplevel is missing, or
 /// the activation was not confirmed.
 fn activate(req: Request<'_>, id: u64) -> anyhow::Result<bool> {
-    let conn = Connection::connect_to_env()?;
-    let mut queue = conn.new_event_queue::<State>();
-    let qh = queue.handle();
-    conn.display().get_registry(&qh, ());
-    let mut state = State::default();
-    for _ in 0..5 {
-        queue.roundtrip(&mut state)?;
-    }
+    let mut client = Client::open(Connection::connect_to_env()?, State::default(), None)?;
+    client.roundtrips(4, None)?;
     let (Some(_), Some(seat), Some(handle)) = (
-        state.manager.as_ref(),
-        state.seats.selected(),
-        matching_handle(&state, id),
+        client.state.manager.as_ref(),
+        client.state.seats.selected(),
+        matching_handle(&client.state, id),
     ) else {
         return Ok(false);
     };
     let protocol_id = handle.id().protocol_id();
     handle.activate(&seat);
     cua_driver_core::desktop_state::foreground::confirm(req.deadline(FOCUS_CONFIRM_CAP), |_| {
-        queue.roundtrip(&mut state)?;
-        Ok(state
+        client.roundtrip(None)?;
+        Ok(client
+            .state
             .toplevels
             .get(&protocol_id)
             .is_some_and(|toplevel| toplevel.activated))
@@ -603,25 +528,23 @@ fn generic_windows(pid: Option<u32>) -> anyhow::Result<Vec<WindowInfo>> {
     }
 }
 
-fn attested_crop(
-    xid: u64,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-    visible: bool,
-) -> anyhow::Result<Rect> {
-    if !visible {
-        return Err(surface_identity_unproven(
-            xid,
+/// Resolve a crop only from compositor-owned metadata that also proves the
+/// surface is present on the currently rendered workspace. X11 geometry and
+/// AT-SPI bounds are intentionally insufficient: an off-workspace XWayland
+/// window retains both while the output contains another application's pixels.
+fn attested_window_crop(xid: u64) -> anyhow::Result<Rect> {
+    let unproven = |reason| Err(surface_identity_unproven(xid, reason));
+    let Some(window) = window_tree::by_id(xid) else {
+        return unproven("no compositor-attested window geometry is available");
+    };
+    if !window.visible {
+        return unproven(
             "the compositor reports the surface is not visible on the active workspace",
-        ));
+        );
     }
+    let (x, y, width, height) = window.bounds();
     if width == 0 || height == 0 {
-        return Err(surface_identity_unproven(
-            xid,
-            "the compositor reports empty surface geometry",
-        ));
+        return unproven("the compositor reports empty surface geometry");
     }
     Ok(Rect {
         x,
@@ -629,27 +552,6 @@ fn attested_crop(
         width,
         height,
     })
-}
-
-/// Resolve a crop only from compositor-owned metadata that also proves the
-/// surface is present on the currently rendered workspace. X11 geometry and
-/// AT-SPI bounds are intentionally insufficient: an off-workspace XWayland
-/// window retains both while the output contains another application's pixels.
-fn attested_window_crop(xid: u64) -> anyhow::Result<Rect> {
-    if let Some(window) = window_tree::by_id(xid) {
-        return attested_crop(
-            xid,
-            window.x,
-            window.y,
-            window.width,
-            window.height,
-            window.visible,
-        );
-    }
-    Err(surface_identity_unproven(
-        xid,
-        "no compositor-attested window geometry is available",
-    ))
 }
 
 /// Crop the display capture to the window's compositor-attested geometry,
@@ -670,7 +572,6 @@ fn crop_attested_window(
 #[cfg(test)]
 mod tests {
     use super::super::capture::is_surface_identity_unproven;
-    use super::super::connection::Toplevel;
     use super::super::identity::window_was_listed_for_pid;
     use super::*;
 
@@ -679,19 +580,12 @@ mod tests {
         let protocol_id = 0xff00_6711_u32;
         let window_id = u64::from(protocol_id);
         let pid = std::process::id();
-        remember_identity(
-            window_id,
-            &Toplevel {
-                title: "New Tab".into(),
-                app_id: "chromium".into(),
-                closed: false,
-                activated: false,
-            },
-        );
+        ids().name(window_id, "New Tab", "chromium");
         let mut state = State::default();
         state.toplevels.insert(
             protocol_id,
-            Toplevel {
+            LiveToplevel {
+                protocol_id,
                 title: "bash".into(),
                 app_id: "foot".into(),
                 closed: false,

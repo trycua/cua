@@ -36,6 +36,8 @@ mod transport;
 pub(super) use adapter::Adapter;
 use std::time::{Duration, Instant};
 
+use super::compositor_peer::{current_uid, parse_first_u32, parse_quoted_string};
+use crate::foreign_toplevel_pid::sole;
 use crate::x11::WindowInfo;
 use cua_driver_core::desktop_state::foreground::operation_deadline;
 
@@ -75,16 +77,13 @@ pub fn available() -> bool {
 /// keeps a daemon started without `XDG_CURRENT_DESKTOP` from treating GNOME
 /// as a compositor with no Shell at all.
 pub fn gnome_shell_session() -> bool {
-    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktops| {
-        desktops
-            .split(':')
-            .any(|desktop| desktop.eq_ignore_ascii_case("gnome"))
-    }) || SessionShellProbe {
-        deadline: operation_deadline(CALL_CAP),
-        recheck_after_version_timeout: false,
-    }
-    .name_owner(COMPOSITOR_DEST)
-    .is_some()
+    super::compositor_peer::declares_desktop("gnome")
+        || SessionShellProbe {
+            deadline: operation_deadline(CALL_CAP),
+            recheck_after_version_timeout: false,
+        }
+        .name_owner(COMPOSITOR_DEST)
+        .is_some()
 }
 
 /// Whether the helper plays pose tracks ([`POSE_CURSOR_API_VERSION`]).
@@ -290,29 +289,6 @@ impl ShellOwnerProbe for SessionShellProbe {
 /// reports no version rather than looking like no helper.
 fn version_call_deadline(now: Instant, deadline: Instant) -> Instant {
     now + deadline.saturating_duration_since(now) / 2
-}
-
-fn parse_quoted_string(raw: &str) -> Option<String> {
-    let start = raw.find('\'')? + 1;
-    let end = raw[start..].find('\'')? + start;
-    (end > start).then(|| raw[start..end].to_owned())
-}
-
-fn parse_first_u32(raw: &str) -> Option<u32> {
-    // `gdbus call` renders typed scalars as `(uint32 6079,)`. Searching the
-    // whole string would incorrectly return the `32` in the type annotation.
-    let payload = raw.split_once("uint32").map_or(raw, |(_, payload)| payload);
-    payload
-        .split(|character: char| !character.is_ascii_digit())
-        .find(|part| !part.is_empty())?
-        .parse()
-        .ok()
-}
-
-fn current_uid() -> u32 {
-    std::fs::metadata("/proc/self")
-        .map(|meta| meta.uid())
-        .unwrap_or(u32::MAX)
 }
 
 fn is_trusted_gnome_shell(pid: u32) -> bool {
@@ -552,11 +528,8 @@ fn parse_window_origin(raw: &str, pid: u32, window_id: u64) -> Option<(i32, i32)
 /// The one window matching `window_id`, or the only window when no ID is
 /// given. A duplicated ID is not authoritative.
 fn select_window(windows: Vec<WindowInfo>, window_id: Option<u64>) -> Option<WindowInfo> {
-    let mut matches = windows
-        .into_iter()
-        .filter(|window| window_id.is_none_or(|wanted| window.xid == wanted));
-    let window = matches.next()?;
-    matches.next().is_none().then_some(window)
+    let wanted = |window: &WindowInfo| window_id.is_none_or(|id| window.xid == id);
+    sole(windows.into_iter().filter(wanted))
 }
 
 /// Fallible GNOME Shell window enumeration via the verified WinRects helper.
@@ -601,10 +574,8 @@ fn shell_sequence_id(window_id: u64) -> Option<u32> {
 
 /// Fresh focus readback for one exact window ID.
 fn exact_window_focused(windows: &[ShellWindow], window_id: u32) -> bool {
-    let mut matches = windows
-        .iter()
-        .filter(|window| window.info.xid == u64::from(window_id));
-    matches.next().is_some_and(|window| window.focused) && matches.next().is_none()
+    let named = |window: &&ShellWindow| window.info.xid == u64::from(window_id);
+    sole(windows.iter().filter(named)).is_some_and(|window| window.focused)
 }
 
 /// Enumerate exact browser-window ids for one process through the verified
@@ -709,86 +680,61 @@ fn parse_windows(raw: &str, filter_pid: Option<u32>) -> Option<Vec<WindowInfo>> 
 
 fn parse_shell_windows(raw: &str, filter_pid: Option<u32>) -> Option<Vec<ShellWindow>> {
     let windows: Vec<serde_json::Value> = serde_json::from_str(raw).ok()?;
+    let window = |window| shell_window(&window, filter_pid);
+    Some(windows.into_iter().filter_map(window).collect())
+}
 
-    Some(
-        windows
-            .into_iter()
-            .filter_map(|window| {
-                let pid = u32::try_from(window.get("pid")?.as_u64()?).ok()?;
-                if filter_pid.is_some_and(|wanted| wanted != pid) {
-                    return None;
-                }
-                let id = window.get("id")?.as_u64()?.max(1);
-                let x = i32::try_from(window.get("x")?.as_i64()?).ok()?;
-                let y = i32::try_from(window.get("y")?.as_i64()?).ok()?;
-                let width = u32::try_from(window.get("w")?.as_u64()?).ok()?;
-                let height = u32::try_from(window.get("h")?.as_u64()?).ok()?;
-                let visible = window
-                    .get("visible")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(width > 0 && height > 0);
-                let minimized = window
-                    .get("minimized")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let title = window
-                    .get("title")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let z_index = window
-                    .get("stacking")
-                    .and_then(serde_json::Value::as_u64)
-                    .and_then(|value| usize::try_from(value).ok());
+/// One window of a `GetRects` reply. `None` for a window of another process
+/// than `filter_pid`, or one without a usable identity and frame.
+fn shell_window(window: &serde_json::Value, filter_pid: Option<u32>) -> Option<ShellWindow> {
+    let unsigned = |field: &str| window.get(field)?.as_u64();
+    let size = |field: &str| u32::try_from(unsigned(field)?).ok();
+    let position = |field: &str| i32::try_from(window.get(field)?.as_i64()?).ok();
+    let flag = |field: &str| window.get(field)?.as_bool();
 
-                Some(ShellWindow {
-                    info: WindowInfo {
-                        xid: id,
-                        pid: Some(pid),
-                        app_name: title.clone(),
-                        title,
-                        is_on_screen: visible && !minimized && width > 0 && height > 0,
-                        z_index,
-                        x,
-                        y,
-                        width,
-                        height,
-                    },
-                    focused: window
-                        .get("focused")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false),
-                })
-            })
-            .collect(),
-    )
+    let pid = size("pid").filter(|&pid| filter_pid.is_none_or(|wanted| wanted == pid))?;
+    let (width, height) = (size("w")?, size("h")?);
+    let sized = width > 0 && height > 0;
+    let title = window.get("title").and_then(serde_json::Value::as_str);
+    let title = title.unwrap_or_default().to_owned();
+    Some(ShellWindow {
+        info: WindowInfo {
+            xid: unsigned("id")?.max(1),
+            pid: Some(pid),
+            app_name: title.clone(),
+            title,
+            is_on_screen: sized
+                && flag("visible").unwrap_or(true)
+                && !flag("minimized").unwrap_or(false),
+            z_index: unsigned("stacking").and_then(|value| usize::try_from(value).ok()),
+            x: position("x")?,
+            y: position("y")?,
+            width,
+            height,
+        },
+        focused: flag("focused").unwrap_or(false),
+    })
+}
+
+/// Send one cursor command. Best effort: a helper that is gone or refuses
+/// leaves only the drawn cursor behind.
+fn cursor(method: &str, args: &[String]) -> bool {
+    gdbus_call(method, args, operation_deadline(CALL_CAP)).is_some()
 }
 
 /// Glide the agent cursor to screen `(x, y)`.
 pub fn move_cursor(x: i32, y: i32) {
-    let _ = gdbus_call(
-        "MoveCursor",
-        &[x.to_string(), y.to_string()],
-        operation_deadline(CALL_CAP),
-    );
+    cursor("MoveCursor", &[x.to_string(), y.to_string()]);
 }
 
 /// Snap + pulse the agent cursor at screen `(x, y)` (a click indicator).
 pub fn click_pulse(x: i32, y: i32) {
-    let _ = gdbus_call(
-        "ClickPulse",
-        &[x.to_string(), y.to_string()],
-        operation_deadline(CALL_CAP),
-    );
+    cursor("ClickPulse", &[x.to_string(), y.to_string()]);
 }
 
 /// Set the stable session-specific fill color for the compositor cursor.
 pub fn set_cursor_color(fill_color: &str) {
-    let _ = gdbus_call(
-        "SetCursorColor",
-        &[fill_color.to_owned()],
-        operation_deadline(CALL_CAP),
-    );
+    cursor("SetCursorColor", &[fill_color.to_owned()]);
 }
 
 /// Update the compositor-owned cursor's semantic action state.
@@ -796,50 +742,33 @@ pub fn set_cursor_color(fill_color: &str) {
 /// Callers gate this method on helper v8 so an older helper cannot silently
 /// render the retired cursor artwork.
 pub fn set_cursor_state(action: &str, delivery: &str, target: &str, active: bool) {
-    let _ = gdbus_call(
+    let active = active.to_string();
+    cursor(
         "SetCursorState",
-        &[
-            action.to_owned(),
-            delivery.to_owned(),
-            target.to_owned(),
-            active.to_string(),
-        ],
-        operation_deadline(CALL_CAP),
+        &[action, delivery, target, &active].map(str::to_owned),
     );
 }
 
 /// Set the resting float and halo the compositor cursor paints
 /// ([`cursor_overlay::pose_stream::PoseLook::to_json`]). Helper API 11.
 pub fn set_cursor_look(look_json: &str) {
-    let _ = gdbus_call(
-        "SetCursorLook",
-        &[look_json.to_owned()],
-        operation_deadline(CALL_CAP),
-    );
+    cursor("SetCursorLook", &[look_json.to_owned()]);
 }
 
 /// Play a planned move on the compositor cursor
 /// ([`cursor_overlay::pose_stream::PoseTrack::to_json`]). Helper API 11.
 pub fn play_cursor_path(track_json: &str) {
-    let _ = gdbus_call(
-        "PlayCursorPath",
-        &[track_json.to_owned()],
-        operation_deadline(CALL_CAP),
-    );
+    cursor("PlayCursorPath", &[track_json.to_owned()]);
 }
 
 /// Set the renderer-visible public session label for the compositor cursor.
 pub fn set_session_label(label: &str) {
-    let _ = gdbus_call(
-        "SetSessionLabel",
-        &[label.to_owned()],
-        operation_deadline(CALL_CAP),
-    );
+    cursor("SetSessionLabel", &[label.to_owned()]);
 }
 
 /// Hide the agent cursor. Returns whether the verified helper accepted the call.
 pub fn hide_cursor() -> bool {
-    gdbus_call("HideCursor", &[], operation_deadline(CALL_CAP)).is_some()
+    cursor("HideCursor", &[])
 }
 
 #[cfg(test)]

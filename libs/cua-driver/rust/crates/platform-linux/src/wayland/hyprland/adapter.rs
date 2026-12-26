@@ -20,16 +20,11 @@ impl WaylandCompositor for Adapter {
     }
 
     fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
-        if !is_session() {
-            return Outcome::NotApplicable;
-        }
-        list_windows()
-            .context("Hyprland window enumeration unavailable")
-            .map(|windows| {
-                let windows = windows.into_iter().map(listed).collect();
-                (apply_pid_filter(windows, pid), None)
-            })
-            .into()
+        Outcome::when(is_session(), || {
+            let windows = list_windows().context("Hyprland window enumeration unavailable")?;
+            let windows = windows.into_iter().map(listed).collect();
+            Ok((apply_pid_filter(windows, pid), None))
+        })
     }
 
     /// No title, app-id, X11 or other compositor match may stand in for an
@@ -39,17 +34,13 @@ impl WaylandCompositor for Adapter {
     }
 
     fn window_pid(&self, id: u64) -> Outcome<Option<u32>> {
-        if !is_session() {
-            return Outcome::NotApplicable;
-        }
-        Outcome::Done(window_for_address(id).map(|window| window.pid))
+        Outcome::when(is_session(), || {
+            Ok(window_for_address(id).map(|window| window.pid))
+        })
     }
 
     fn focused_pid(&self) -> Outcome<Option<u32>> {
-        if !is_session() {
-            return Outcome::NotApplicable;
-        }
-        Outcome::Done(active_window_pid().ok().flatten())
+        Outcome::when(is_session(), || Ok(active_window_pid().ok().flatten()))
     }
 
     fn window_in_use(&self, pid: u32) -> Outcome<Option<u64>> {
@@ -60,15 +51,13 @@ impl WaylandCompositor for Adapter {
     /// title-matching route. This observation-only adapter can attest an
     /// already-active target, but cannot switch focus to a different one.
     fn activate(&self, _req: Request<'_>, id: u64, pid: Option<u32>) -> Outcome<()> {
-        if !self.detect() {
-            return Outcome::NotApplicable;
-        }
-        target_is_active(id, pid)
-            .and_then(|active| {
-                anyhow::ensure!(active, "foreground_unavailable: exact-address Hyprland activation is not implemented; refusing title-based activation");
-                Ok(())
-            })
-            .into()
+        Outcome::when(self.detect(), || {
+            anyhow::ensure!(
+                target_is_active(id, pid)?,
+                "foreground_unavailable: exact-address Hyprland activation is not implemented; refusing title-based activation"
+            );
+            Ok(())
+        })
     }
 
     fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
@@ -104,7 +93,7 @@ impl WaylandCompositor for Adapter {
     }
 
     fn capture_layout(&self) -> Result<(DesktopFrame, bool)> {
-        desktop_capture_plan().map(|plan| (plan.frame, plan.composite))
+        desktop_capture_plan(&query::<Vec<_>>("j/monitors")?)
     }
 
     fn screen_report(&self) -> Result<(DesktopFrame, serde_json::Value)> {

@@ -215,10 +215,6 @@ impl RawFrame {
     }
 }
 
-pub fn frame_to_rgba8(frame: &RawFrame) -> Result<Vec<u8>> {
-    Ok(frame.clone().into_rgba()?.rgba)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_to_rgba8_swaps_bgr_and_forces_alpha() {
+    fn into_rgba_swaps_bgr_and_forces_alpha() {
         let frame = RawFrame {
             width: 1,
             height: 1,
@@ -253,7 +249,7 @@ mod tests {
             data: vec![0x10, 0x20, 0x30, 0x00], // B,G,R,X
         };
         assert_eq!(
-            frame_to_rgba8(&frame).unwrap(),
+            frame.into_rgba().unwrap().rgba,
             vec![0x30, 0x20, 0x10, 0xFF]
         );
 
@@ -264,7 +260,7 @@ mod tests {
             data: vec![0x10, 0x20, 0x30, 0x77], // already R,G,B,A
         };
         assert_eq!(
-            frame_to_rgba8(&frame).unwrap(),
+            frame.into_rgba().unwrap().rgba,
             vec![0x10, 0x20, 0x30, 0x77]
         );
     }

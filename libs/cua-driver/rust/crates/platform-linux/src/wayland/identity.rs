@@ -6,7 +6,6 @@
 //! Native numeric IDs pass through unchanged. No compositor or process I/O
 //! runs under this lock.
 
-use super::connection::Toplevel;
 use super::window_tree;
 use crate::proc_fs::process_instance_id;
 use crate::routes::Backend;
@@ -271,8 +270,24 @@ pub(super) struct ToplevelIdentity {
     pub(super) app_id: String,
 }
 
-pub(super) fn remember_identity(id: u64, toplevel: &Toplevel) {
-    windows().name(id, &toplevel.title, &toplevel.app_id);
+impl ToplevelIdentity {
+    /// The first window with this title, else the first with this app id; with
+    /// `sole`, only when no other window shares that title or app id. An empty
+    /// one names no window. `names` reads a window's title and app id.
+    pub(super) fn find<'a, T>(
+        &self,
+        windows: impl Iterator<Item = &'a T> + Clone,
+        names: fn(&T) -> (&str, &str),
+        sole: bool,
+    ) -> Option<&'a T> {
+        let pick = |named: &dyn Fn(&T) -> bool| {
+            let mut matches = windows.clone().filter(|window| named(window));
+            let first = matches.next()?;
+            (!sole || matches.next().is_none()).then_some(first)
+        };
+        pick(&|window| !self.title.is_empty() && names(window).0 == self.title)
+            .or_else(|| pick(&|window| !self.app_id.is_empty() && names(window).1 == self.app_id))
+    }
 }
 
 pub(super) fn identity_for(id: u64) -> Option<ToplevelIdentity> {

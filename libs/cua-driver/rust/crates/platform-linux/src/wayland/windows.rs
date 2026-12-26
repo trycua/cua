@@ -12,7 +12,11 @@ use super::identity::identity_for;
 use super::identity::remember_listed_windows;
 use super::identity::windows as ids;
 use super::{compositor_peer, ext_toplevel, hyprland, is_wayland, kwin, sway_ipc, window_tree};
+use crate::foreign_toplevel_pid::{
+    match_atspi_exact, AtspiCandidate, ToplevelInput, ToplevelMatch,
+};
 use crate::routes::{Backend, Outcome, LISTING_ROUTES, WINDOW_PID_ROUTES};
+use crate::wlr_foreign_toplevel::LiveToplevel;
 use crate::x11::WindowInfo;
 use anyhow::Context as _;
 use std::collections::HashSet;
@@ -37,12 +41,6 @@ pub fn window_local_to_output(window_id: u64, x: i32, y: i32) -> anyhow::Result<
     }
 }
 
-/// The single match, `None` when none or several match.
-fn only<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
-    let first = matches.next()?;
-    matches.next().is_none().then_some(first)
-}
-
 /// Resolve geometry through stable title/app identity when a foreign-toplevel
 /// object ID came from an earlier Wayland connection. Protocol object IDs are
 /// connection-local, so direct equality is only a fast path.
@@ -51,43 +49,28 @@ pub fn window_geometry(window_id: u64) -> Option<Bounds> {
         return bounds;
     }
     if let Some(window) = window_tree::by_id(window_id) {
-        return Some((window.x, window.y, window.width, window.height));
+        return Some(window.bounds());
     }
 
     let identity = identity_for(window_id);
     if let Some(identity) = identity.as_ref() {
         let windows = sway_ipc::list_windows().unwrap_or_default();
-        let window =
-            only(
-                windows
-                    .iter()
-                    .filter(|window| !identity.title.is_empty() && window.title == identity.title),
-            )
-            .or_else(|| {
-                only(windows.iter().filter(|window| {
-                    !identity.app_id.is_empty() && window.app_id == identity.app_id
-                }))
-            });
+        let window = identity.find(windows.iter(), |w| (&w.title, &w.app_id), true);
         if let Some(window) = window {
-            return Some((window.x, window.y, window.width, window.height));
+            return Some(window.bounds());
         }
     }
 
     let mut windows = list_windows_dispatch(None);
     windows.retain(|window| window.width > 0 && window.height > 0);
     let listed = windows.iter().find(|window| window.xid == window_id);
-    let window =
-        listed.or_else(|| {
-            let identity = identity.as_ref()?;
-            only(windows.iter().filter(|window| {
-                !identity.title.is_empty() && undecorated_native_title(window) == identity.title
-            }))
-            .or_else(|| {
-                only(windows.iter().filter(|window| {
-                    !identity.app_id.is_empty() && window.app_name == identity.app_id
-                }))
-            })
-        })?;
+    let window = listed.or_else(|| {
+        identity.as_ref()?.find(
+            windows.iter(),
+            |window| (undecorated_native_title(window), &window.app_name),
+            true,
+        )
+    })?;
     Some((window.x, window.y, window.width, window.height))
 }
 
@@ -156,10 +139,8 @@ fn reconcile_wayland_atspi_windows(mut windows: Vec<WindowInfo>) -> Vec<WindowIn
     }
     if is_inject_mode() {
         for window in &mut windows {
-            if let Some(pid) = window.pid {
-                if let Some(geometry) = inject_geometry(pid) {
-                    apply_inject_geometry(window, geometry);
-                }
+            if let Some(geometry) = window.pid.and_then(inject_geometry) {
+                apply_inject_geometry(window, geometry);
             }
         }
     }
@@ -434,35 +415,15 @@ pub(super) fn enrich_native_windows(
     atspi: &[WindowInfo],
     adopt_atspi_ids: bool,
 ) -> Vec<WindowInfo> {
-    let mut claimed = std::collections::HashSet::new();
-    for window in &mut native {
-        if window.pid.is_some() {
+    let mut unowned: Vec<_> = native.iter_mut().filter(|w| w.pid.is_none()).collect();
+    let toplevels: Vec<_> = unowned.iter().map(|w| native_toplevel(w)).collect();
+    let found = match_atspi_exact(&toplevels, &atspi_candidates(atspi), false).matched;
+    for (window, found) in unowned.iter_mut().zip(found) {
+        let Some(ToplevelMatch::Atspi(index)) = found else {
             continue;
-        }
-        let native_title = undecorated_native_title(window);
-        let title_match = atspi.iter().enumerate().find_map(|(index, candidate)| {
-            (!claimed.contains(&index)
-                && !native_title.is_empty()
-                && candidate.title == native_title)
-                .then_some(index)
-        });
-        let app_match = title_match.or_else(|| {
-            let matches = atspi
-                .iter()
-                .enumerate()
-                .filter(|(index, candidate)| {
-                    !claimed.contains(index)
-                        && !window.app_name.is_empty()
-                        && candidate.app_name == window.app_name
-                })
-                .map(|(index, _)| index)
-                .collect::<Vec<_>>();
-            (matches.len() == 1).then(|| matches[0])
-        });
-        let Some(index) = app_match else { continue };
-        claimed.insert(index);
+        };
         let candidate = &atspi[index];
-        window.pid = candidate.pid;
+        adopt_accessible(window, candidate);
         if adopt_atspi_ids {
             window.xid = candidate.xid;
             ids().name(
@@ -470,23 +431,53 @@ pub(super) fn enrich_native_windows(
                 undecorated_native_title(window),
                 &window.app_name,
             );
-        }
-        if window.width == 0 || window.height == 0 {
-            window.x = candidate.x;
-            window.y = candidate.y;
-            window.width = candidate.width;
-            window.height = candidate.height;
-        }
-        if adopt_atspi_ids {
-            if let Some(pid) = candidate.pid {
-                if let Some(geometry) = inject_geometry(pid) {
-                    apply_inject_geometry(window, geometry);
-                }
+            if let Some(geometry) = candidate.pid.and_then(inject_geometry) {
+                apply_inject_geometry(window, geometry);
             }
         }
-        window.is_on_screen = candidate.is_on_screen;
     }
     native
+}
+
+/// Give `window` the process and visibility of the accessible window it was
+/// matched to, and its place when the compositor reported none.
+pub(super) fn adopt_accessible(window: &mut WindowInfo, accessible: &WindowInfo) {
+    window.pid = accessible.pid;
+    window.is_on_screen = accessible.is_on_screen;
+    if window.width == 0 || window.height == 0 {
+        window.x = accessible.x;
+        window.y = accessible.y;
+        window.width = accessible.width;
+        window.height = accessible.height;
+    }
+}
+
+pub(super) fn atspi_candidates(windows: &[WindowInfo]) -> Vec<AtspiCandidate<'_>> {
+    windows
+        .iter()
+        .map(|window| AtspiCandidate {
+            pid: window.pid,
+            app_name: &window.app_name,
+            title: &window.title,
+            exe_name: None,
+        })
+        .collect()
+}
+
+/// A listed window as the toplevel its compositor named.
+pub(super) fn native_toplevel(window: &WindowInfo) -> ToplevelInput<'_> {
+    ToplevelInput {
+        app_id: &window.app_name,
+        title: undecorated_native_title(window),
+    }
+}
+
+/// The app id folded into the title, so a caller can match on either.
+pub(super) fn decorated_native_title(toplevel: &LiveToplevel) -> String {
+    if toplevel.app_id.is_empty() {
+        return toplevel.title.clone();
+    }
+    format!("{} [{}]", toplevel.title, toplevel.app_id)
 }
 
 pub(super) fn undecorated_native_title(window: &WindowInfo) -> &str {
@@ -501,11 +492,7 @@ pub(super) fn undecorated_native_title(window: &WindowInfo) -> &str {
 /// request. Ext records whose AT-SPI merge left pid unknown must not suppress
 /// the later AT-SPI and X11 fallback providers.
 fn native_windows_for_pid(windows: Vec<WindowInfo>, pid: u32) -> Option<Vec<WindowInfo>> {
-    let matching: Vec<_> = windows
-        .into_iter()
-        .filter(|window| window.pid == Some(pid))
-        .collect();
-    (!matching.is_empty()).then_some(matching)
+    Some(apply_pid_filter(windows, Some(pid))).filter(|matching| !matching.is_empty())
 }
 
 #[cfg(test)]

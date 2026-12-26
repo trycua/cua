@@ -17,10 +17,10 @@
 //! discovery.
 
 use std::collections::HashSet;
-use std::os::unix::fs::MetadataExt;
 use std::process::Command;
 use std::time::Duration;
 
+use super::compositor_peer::{current_uid, parse_first_u32, parse_quoted_string};
 use crate::x11::WindowInfo;
 
 const DEST: &str = "org.cua.KWinTarget";
@@ -133,32 +133,20 @@ fn helper_owner_from(oldest: u32) -> Option<String> {
 
 /// The bus name and protocol of the helper KWin itself has loaded.
 fn loaded() -> Option<(String, u32)> {
-    let owner_raw = dbus_call("GetNameOwner", &[DEST.to_owned()]);
-    let owner = parse_quoted_string(&owner_raw?)?;
+    let owner = parse_quoted_string(&dbus_call("GetNameOwner", &[DEST.to_owned()])?)?;
     if !owner.starts_with(':') {
         return None;
     }
 
-    let pid_raw = gdbus_call_to(
-        DBUS_DEST,
-        DBUS_PATH,
-        &format!("{DBUS_IFACE}.GetConnectionUnixProcessID"),
-        std::slice::from_ref(&owner),
-    );
-    let uid_raw = gdbus_call_to(
-        DBUS_DEST,
-        DBUS_PATH,
-        &format!("{DBUS_IFACE}.GetConnectionUnixUser"),
-        std::slice::from_ref(&owner),
-    );
-    let pid = parse_first_u32(&pid_raw?)?;
-    let uid = parse_first_u32(&uid_raw?)?;
+    let scalar = |method: &str| parse_first_u32(&dbus_call(method, std::slice::from_ref(&owner))?);
+    let pid = scalar("GetConnectionUnixProcessID")?;
+    let uid = scalar("GetConnectionUnixUser")?;
     if uid != current_uid() || !is_trusted_kwin(pid, &owner) {
         return None;
     }
 
-    let version_raw = call_to(&owner, "GetVersion", &[]);
-    let version = parse_first_u32(&version_raw?)?;
+    let version = format!("{IFACE}.GetVersion");
+    let version = parse_first_u32(&gdbus_call_to(&owner, PATH, &version, &[])?)?;
     Some((owner, version))
 }
 
@@ -295,22 +283,12 @@ fn write_autostart(on: bool) {
     } else {
         command.arg("--delete");
     }
-    let _ = command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    let _ = super::silent(&mut command).status();
 }
 
 /// Whether `kwinrc` tells KWin to load the helper when it starts.
 fn autostarts() -> bool {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|dir| !dir.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
-        });
-    config
+    super::xdg_home("XDG_CONFIG_HOME", ".config")
         .and_then(|dir| std::fs::read_to_string(dir.join("kwinrc")).ok())
         .is_some_and(|text| autostart_set(&text))
 }
@@ -443,39 +421,54 @@ pub(crate) struct GateHandle {
 
 impl GateHandle {
     pub(crate) fn focus(&self, uuid: &str, timeout: Duration) -> anyhow::Result<Focus> {
-        let timeout = timeout.min(CALL_TIMEOUT);
-        if timeout.is_zero() {
-            anyhow::bail!("the KWin helper did not answer GetFocus");
-        }
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-        self.commands
-            .send(GateCommand::Focus {
-                uuid: uuid.to_owned(),
-                timeout,
-                reply: reply_tx,
-            })
-            .map_err(|_| anyhow::anyhow!("the KWin input gate worker exited"))?;
-        reply_rx
-            .recv_timeout(timeout.saturating_add(CALL_TIMEOUT))
-            .map_err(|_| anyhow::anyhow!("the KWin helper did not answer GetFocus"))?
+        let uuid = uuid.to_owned();
+        self.ask("GetFocus", timeout, |timeout, reply| GateCommand::Focus {
+            uuid,
+            timeout,
+            reply,
+        })
     }
 
     pub(crate) fn counts(&self, timeout: Duration) -> anyhow::Result<GateCounts> {
+        self.ask("GetInputGate", timeout, |timeout, reply| {
+            GateCommand::Counts { timeout, reply }
+        })
+    }
+
+    /// Have the gate's worker run `method`, which gets at most `timeout`.
+    fn ask<T>(
+        &self,
+        method: &str,
+        timeout: Duration,
+        command: impl FnOnce(Duration, std::sync::mpsc::Sender<anyhow::Result<T>>) -> GateCommand,
+    ) -> anyhow::Result<T> {
         let timeout = timeout.min(CALL_TIMEOUT);
         if timeout.is_zero() {
-            anyhow::bail!("the KWin helper did not answer GetInputGate");
+            return Err(unanswered(method));
         }
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let (reply, answer) = std::sync::mpsc::channel();
         self.commands
-            .send(GateCommand::Counts {
-                timeout,
-                reply: reply_tx,
-            })
+            .send(command(timeout, reply))
             .map_err(|_| anyhow::anyhow!("the KWin input gate worker exited"))?;
-        reply_rx
+        answer
             .recv_timeout(timeout.saturating_add(CALL_TIMEOUT))
-            .map_err(|_| anyhow::anyhow!("the KWin helper did not answer GetInputGate"))?
+            .map_err(|_| unanswered(method))?
     }
+}
+
+fn unanswered(method: &str) -> anyhow::Error {
+    anyhow::anyhow!("the KWin helper did not answer {method}")
+}
+
+/// The answer of `call`, a helper `method`, within `timeout`.
+async fn answered<T>(
+    method: &str,
+    timeout: Duration,
+    call: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::time::timeout(timeout, call)
+        .await
+        .unwrap_or_else(|_| Err(unanswered(method)))
 }
 
 async fn query_counts(
@@ -487,13 +480,7 @@ async fn query_counts(
         let raw: String = proxy.call("GetInputGate", &(id,)).await?;
         parse_counts(&raw)
     };
-    tokio::time::timeout(timeout.min(CALL_TIMEOUT), call)
-        .await
-        .unwrap_or_else(|_| {
-            Err(anyhow::anyhow!(
-                "the KWin helper did not answer GetInputGate"
-            ))
-        })
+    answered("GetInputGate", timeout.min(CALL_TIMEOUT), call).await
 }
 
 async fn drain_counts(proxy: &zbus::Proxy<'_>, id: u64, expected: u64, budget: Duration) {
@@ -548,16 +535,10 @@ impl InputGate {
                 let id = parse_arm(&raw)?;
                 anyhow::Ok((connection, proxy, id))
             };
-            let (connection, proxy, id) = match tokio::time::timeout(CALL_TIMEOUT, armed).await {
-                Ok(Ok(armed)) => armed,
-                Ok(Err(error)) => {
+            let (connection, proxy, id) = match answered("ArmInput", CALL_TIMEOUT, armed).await {
+                Ok(armed) => armed,
+                Err(error) => {
                     let _ = armed_tx.send(Err(error));
-                    return;
-                }
-                Err(_) => {
-                    let _ = armed_tx.send(Err(anyhow::anyhow!(
-                        "the KWin helper did not answer ArmInput"
-                    )));
                     return;
                 }
             };
@@ -577,13 +558,7 @@ impl InputGate {
                             let raw: String = proxy.call("GetFocus", &(uuid,)).await?;
                             parse_focus(&raw)
                         };
-                        let result =
-                            tokio::time::timeout(timeout, call)
-                                .await
-                                .unwrap_or_else(|_| {
-                                    Err(anyhow::anyhow!("the KWin helper did not answer GetFocus"))
-                                });
-                        let _ = reply.send(result);
+                        let _ = reply.send(answered("GetFocus", timeout, call).await);
                     }
                     GateCommand::Counts { timeout, reply } => {
                         let _ = reply.send(query_counts(&proxy, id, timeout).await);
@@ -603,19 +578,12 @@ impl InputGate {
                 let raw: String = proxy.call("DisarmInput", &(id,)).await?;
                 parse_counts(&raw)
             };
-            let counts = tokio::time::timeout(CALL_TIMEOUT, disarmed)
-                .await
-                .unwrap_or_else(|_| {
-                    Err(anyhow::anyhow!(
-                        "the KWin helper did not answer DisarmInput"
-                    ))
-                });
-            let _ = report_tx.send(counts);
+            let _ = report_tx.send(answered("DisarmInput", CALL_TIMEOUT, disarmed).await);
             drop(connection);
         });
         armed_rx
             .recv_timeout(CALL_TIMEOUT * 2)
-            .map_err(|_| anyhow::anyhow!("the KWin helper did not answer ArmInput"))??;
+            .map_err(|_| unanswered("ArmInput"))??;
         Ok(Self {
             commands: Some(commands),
             report,
@@ -648,7 +616,7 @@ impl InputGate {
         }
         self.report
             .recv_timeout(drain_budget.saturating_add(CALL_TIMEOUT * 2))
-            .map_err(|_| anyhow::anyhow!("the KWin helper did not answer DisarmInput"))?
+            .map_err(|_| unanswered("DisarmInput"))?
     }
 }
 
@@ -664,12 +632,17 @@ impl Drop for InputGate {
     }
 }
 
-fn parse_arm(raw: &str) -> anyhow::Result<u64> {
+/// The helper's JSON reply, or its refusal behind `refused`.
+fn parse_reply(raw: &str, refused: &str) -> anyhow::Result<serde_json::Value> {
     let reply: serde_json::Value = serde_json::from_str(raw)?;
-    if let Some(error) = reply.get("error").and_then(serde_json::Value::as_str) {
-        anyhow::bail!("the KWin helper refused the input gate: {error}");
+    match reply.get("error").and_then(serde_json::Value::as_str) {
+        Some(error) => anyhow::bail!("{refused}: {error}"),
+        None => Ok(reply),
     }
-    reply
+}
+
+fn parse_arm(raw: &str) -> anyhow::Result<u64> {
+    parse_reply(raw, "the KWin helper refused the input gate")?
         .get("arm")
         .and_then(serde_json::Value::as_u64)
         .filter(|id| *id > 0)
@@ -688,10 +661,7 @@ fn parse_close(raw: &str) -> anyhow::Result<()> {
 }
 
 fn parse_counts(raw: &str) -> anyhow::Result<GateCounts> {
-    let reply: serde_json::Value = serde_json::from_str(raw)?;
-    if let Some(error) = reply.get("error").and_then(serde_json::Value::as_str) {
-        anyhow::bail!("the KWin input gate did not report: {error}");
-    }
+    let reply = parse_reply(raw, "the KWin input gate did not report")?;
     Ok(serde_json::from_value(reply)?)
 }
 
@@ -722,19 +692,15 @@ pub fn parse_snapshot(raw: &str) -> Option<Vec<KwinWindow>> {
                 }
             }
 
+            let text = |key: &str| {
+                let text = value.get(key).and_then(serde_json::Value::as_str);
+                text.unwrap_or_default().to_owned()
+            };
             Some(KwinWindow {
                 token,
                 pid: u32::try_from(value.get("pid")?.as_u64()?).ok()?,
-                title: value
-                    .get("title")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                app_name: value
-                    .get("app_id")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
+                title: text("title"),
+                app_name: text("app_id"),
                 x: json_i32(&value, "x")?,
                 y: json_i32(&value, "y")?,
                 width: json_u32(&value, "w")?,
@@ -773,10 +739,6 @@ fn dbus_call(method: &str, args: &[String]) -> Option<String> {
     )
 }
 
-fn call_to(owner: &str, method: &str, args: &[String]) -> Option<String> {
-    gdbus_call_to(owner, PATH, &format!("{IFACE}.{method}"), args)
-}
-
 fn gdbus_call_to(
     destination: &str,
     object_path: &str,
@@ -785,14 +747,8 @@ fn gdbus_call_to(
 ) -> Option<String> {
     let mut command = Command::new("gdbus");
     command
-        .arg("call")
-        .arg("--session")
-        .arg("--dest")
-        .arg(destination)
-        .arg("--object-path")
-        .arg(object_path)
-        .arg("--method")
-        .arg(method)
+        .args(["call", "--session", "--dest", destination])
+        .args(["--object-path", object_path, "--method", method])
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -815,27 +771,6 @@ fn wait_timeout(mut child: std::process::Child, timeout: Duration) -> Option<Str
         cua_driver_core::process::wait_or_kill(&mut child, deadline, Duration::from_millis(10));
     let answer = reader.join().ok().flatten();
     exited.ok()??.success().then_some(answer)?
-}
-
-fn parse_quoted_string(raw: &str) -> Option<String> {
-    let start = raw.find('\'')? + 1;
-    let end = raw[start..].find('\'')? + start;
-    (end > start).then(|| raw[start..end].to_owned())
-}
-
-fn parse_first_u32(raw: &str) -> Option<u32> {
-    let payload = raw.split_once("uint32").map_or(raw, |(_, payload)| payload);
-    payload
-        .split(|character: char| !character.is_ascii_digit())
-        .find(|part| !part.is_empty())?
-        .parse()
-        .ok()
-}
-
-pub(super) fn current_uid() -> u32 {
-    std::fs::metadata(format!("/proc/{}", std::process::id()))
-        .map(|meta| meta.uid())
-        .unwrap_or(u32::MAX)
 }
 
 fn is_trusted_kwin(pid: u32, helper_owner: &str) -> bool {

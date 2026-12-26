@@ -16,9 +16,8 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-use super::compositor::{
-    tree_transaction, Body, Focused, Listing, WaylandCompositor, FOCUSED_PID_CAP,
-};
+use super::compositor::{focused_pid, tree_transaction, Body, Focused, Listing, WaylandCompositor};
+use super::compositor_peer::declares_desktop;
 use super::foreign_toplevel::list_windows_with_sway;
 use super::windows::foreign_windows;
 use crate::input::Request;
@@ -68,7 +67,7 @@ fn read_reply(stream: &mut impl Read, kind: u32) -> Result<Vec<u8>> {
 fn request(kind: u32, payload: &[u8], deadline: Instant) -> Result<Vec<u8>> {
     let path = std::env::var_os("SWAYSOCK").context("missing SWAYSOCK")?;
     let ipc = Sway.connect(std::path::Path::new(&path), deadline);
-    let mut stream = Sway.checked(ipc, is_sway_desktop(), deadline)?;
+    let mut stream = Sway.checked(ipc, declares_desktop("sway"), deadline)?;
     stream.set_write_timeout(Some(Sway.remaining(deadline)?))?;
     stream.write_all(&frame(kind, payload))?;
     stream.set_read_timeout(Some(Sway.remaining(deadline)?))?;
@@ -139,7 +138,7 @@ fn default_visible() -> bool {
     true
 }
 
-use super::window_tree::{Surface, Window};
+use super::window_tree::{self, Surface, Window};
 
 fn collect(node: &Node, windows: &mut Vec<Window>) {
     if let Some(pid) = node.pid {
@@ -194,14 +193,6 @@ fn parse_tree(bytes: &[u8]) -> Option<Vec<Window>> {
     Some(windows)
 }
 
-fn is_sway_desktop() -> bool {
-    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktops| {
-        desktops
-            .split(':')
-            .any(|desktop| desktop.trim().eq_ignore_ascii_case("sway"))
-    })
-}
-
 /// Query Sway's IPC window tree when `SWAYSOCK` is set and belongs to this
 /// session's compositor.
 ///
@@ -233,10 +224,7 @@ pub fn list_windows() -> Option<Vec<Window>> {
 /// The focused container's PID and id by `deadline`, `None` when no window
 /// has focus.
 pub fn focused(deadline: Instant) -> Result<Option<(u32, u64)>> {
-    Ok(tree(deadline)?
-        .into_iter()
-        .find(|window| window.focused)
-        .map(|window| (window.pid, window.id)))
+    Ok(window_tree::focused(&tree(deadline)?))
 }
 
 /// Focus exact container `id` of `pid` and read the focus back by
@@ -280,19 +268,14 @@ impl WaylandCompositor for Adapter {
     }
 
     fn window_pid(&self, id: u64) -> Outcome<Option<u32>> {
-        if !configured() {
-            return Outcome::NotApplicable;
-        }
-        let windows = list_windows().unwrap_or_default();
-        Outcome::Done(windows.iter().find(|w| w.id == id).map(|w| w.pid))
+        Outcome::when(configured(), || {
+            let windows = list_windows().unwrap_or_default();
+            Ok(windows.iter().find(|w| w.id == id).map(|w| w.pid))
+        })
     }
 
     fn focused_pid(&self) -> Outcome<Option<u32>> {
-        if !configured() {
-            return Outcome::NotApplicable;
-        }
-        let focused = focused(operation_deadline(FOCUSED_PID_CAP));
-        Outcome::Done(focused.ok().flatten().map(|(pid, _)| pid))
+        Outcome::when(configured(), || Ok(focused_pid(focused)))
     }
 
     fn with_focus(

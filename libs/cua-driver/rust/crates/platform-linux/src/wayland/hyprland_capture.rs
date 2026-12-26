@@ -22,19 +22,18 @@
 //! the compositor reports a *successful* capture containing a black
 //! "permission denied" frame — there is no failed event to detect.
 
-pub use super::shm::{frame_to_rgba8, RawFrame};
-use super::{connection::dispatch_until, shm::Buffer};
+use super::connection::{client_state, ignore_events, Client, Global, Globals};
+use super::shm::Buffer;
+pub use super::shm::RawFrame;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use wayland_client::protocol::{
     wl_buffer::WlBuffer,
-    wl_callback::{self, WlCallback},
-    wl_registry,
     wl_shm::{self, WlShm},
     wl_shm_pool::WlShmPool,
 };
-use wayland_client::{delegate_noop, Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 // ---------------------------------------------------------------------------
 // Generated bindings for hyprland-toplevel-export-v1 (vendored XML).
 //
@@ -75,7 +74,6 @@ const CAPTURE_DEADLINE: Duration = Duration::from_secs(4);
 struct CaptureState {
     shm: Option<WlShm>,
     manager: Option<HyprlandToplevelExportManagerV1>,
-    registry_done: bool,
     /// (format, width, height, stride) from the frame's `buffer` event.
     shm_params: Option<(wl_shm::Format, u32, u32, u32)>,
     buffer_done: bool,
@@ -84,44 +82,14 @@ struct CaptureState {
     failed: bool,
 }
 
-impl Dispatch<wl_registry::WlRegistry, ()> for CaptureState {
-    fn event(
-        state: &mut Self,
-        registry: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _data: &(),
-        _conn: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            if interface == WlShm::interface().name {
-                state.shm = Some(registry.bind(name, version.min(1), qh, ()));
-            } else if interface == HyprlandToplevelExportManagerV1::interface().name {
-                state.manager = Some(registry.bind(name, version.min(2), qh, ()));
-            }
-        }
+impl Globals for CaptureState {
+    fn global(&mut self, global: Global<'_, Self>) {
+        global.bind_to(&mut self.shm, 1);
+        global.bind_to(&mut self.manager, 2);
     }
 }
 
-impl Dispatch<WlCallback, ()> for CaptureState {
-    fn event(
-        state: &mut Self,
-        _: &WlCallback,
-        event: wl_callback::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let wl_callback::Event::Done { .. } = event {
-            state.registry_done = true;
-        }
-    }
-}
+client_state!(CaptureState);
 
 impl Dispatch<HyprlandToplevelExportFrameV1, ()> for CaptureState {
     fn event(
@@ -157,10 +125,7 @@ impl Dispatch<HyprlandToplevelExportFrameV1, ()> for CaptureState {
     }
 }
 
-delegate_noop!(CaptureState: ignore WlShm); // advertises `format` events
-delegate_noop!(CaptureState: WlShmPool); // no events
-delegate_noop!(CaptureState: ignore WlBuffer); // `release` event
-delegate_noop!(CaptureState: HyprlandToplevelExportManagerV1); // no events
+ignore_events!(CaptureState: WlShm, WlShmPool, WlBuffer, HyprlandToplevelExportManagerV1);
 
 /// The hyprland-toplevel-export protocol handle for a `hyprctl clients`
 /// window address: the low 32 bits of the (64-bit) address.
@@ -182,21 +147,17 @@ pub fn toplevel_handle(address: u64) -> u32 {
 pub fn capture_toplevel_frame(address: u64, overlay_cursor: bool) -> Result<RawFrame> {
     let conn = super::hyprland::wayland_connection()?;
     super::hyprland::verify_capture_peer(&conn)?;
-    let mut queue = conn.new_event_queue::<CaptureState>();
-    let qh = queue.handle();
-    let mut state = CaptureState::default();
+    let mut client = Client::new(conn, CaptureState::default());
     let deadline = Instant::now() + CAPTURE_DEADLINE;
-    let _registry = conn.display().get_registry(&qh, ());
-    conn.display().sync(&qh, ());
-    dispatch_until(
-        &mut queue,
-        &mut state,
-        deadline,
-        "registry enumeration",
-        |s| s.registry_done,
-    )?;
-    let shm = state.shm.clone().context("compositor lacks wl_shm")?;
-    let manager = state
+    client.sync_until("registry enumeration", deadline, |_| true)?;
+    let qh = client.qh();
+    let shm = client
+        .state
+        .shm
+        .clone()
+        .context("compositor lacks wl_shm")?;
+    let manager = client
+        .state
         .manager
         .clone()
         .context("compositor lacks Hyprland toplevel export")?;
@@ -204,18 +165,14 @@ pub fn capture_toplevel_frame(address: u64, overlay_cursor: bool) -> Result<RawF
     let frame = manager.capture_toplevel(overlay_cursor as i32, handle, &qh, ());
 
     // Phase 1: buffer params (buffer → buffer_done).
-    dispatch_until(
-        &mut queue,
-        &mut state,
-        deadline,
-        "toplevel buffer params",
-        |s| s.buffer_done || s.failed,
-    )?;
-    if state.failed {
+    client.dispatch_until("toplevel buffer params", deadline, |s| {
+        s.buffer_done || s.failed
+    })?;
+    if client.state.failed {
         frame.destroy();
         bail!("toplevel export failed for window 0x{address:x} (handle 0x{handle:08x})");
     }
-    let Some(params) = state.shm_params else {
+    let Some(params) = client.state.shm_params else {
         frame.destroy();
         bail!("compositor offered no wl_shm buffer params");
     };
@@ -224,20 +181,15 @@ pub fn capture_toplevel_frame(address: u64, overlay_cursor: bool) -> Result<RawF
     // damage and hangs forever on an idle window.
     let shm_buf = Buffer::create(&shm, &qh, params)?;
     frame.copy(&shm_buf.object, 1);
-    let copy_result = dispatch_until(
-        &mut queue,
-        &mut state,
-        deadline,
-        "toplevel frame copy",
-        |s| s.ready || s.failed,
-    );
+    let copy_result =
+        client.dispatch_until("toplevel frame copy", deadline, |s| s.ready || s.failed);
 
     frame.destroy();
     copy_result?;
-    if state.failed {
+    if client.state.failed {
         bail!("toplevel export copy failed for window 0x{address:x}");
     }
-    shm_buf.read(state.y_invert)
+    shm_buf.read(client.state.y_invert)
 }
 
 #[cfg(test)]

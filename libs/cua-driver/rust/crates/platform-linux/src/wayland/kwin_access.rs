@@ -217,6 +217,15 @@ pub enum Entry {
 }
 
 impl Status {
+    /// Asks the portal only when the switch leaves the answer to it.
+    fn new(setting: Setting, entry: Entry, portal_denies: impl FnOnce() -> bool) -> Self {
+        Self {
+            setting,
+            kept_off: setting == Setting::On && portal_denies(),
+            entry,
+        }
+    }
+
     /// Whether the KWin adapter runs: the same answer as [`allowed`].
     pub fn on(&self) -> bool {
         self.setting != Setting::Off && !self.kept_off
@@ -256,14 +265,7 @@ pub fn kwin_version() -> Option<((u32, u32), String)> {
 }
 
 pub fn status() -> Status {
-    let setting = Setting::saved();
-    let kept_off = setting == Setting::On && portal_denies_screenshots();
-    let entry = entry_status();
-    Status {
-        setting,
-        kept_off,
-        entry,
-    }
+    Status::new(Setting::saved(), entry_status(), portal_denies_screenshots)
 }
 
 /// KWin `(major, minor)` release paired with its full reported version string.
@@ -311,15 +313,7 @@ fn doctor_status_with(
     if !confirmed && version.is_none() {
         return None;
     }
-    let kept_off = setting == Setting::On && portal_denies();
-    Some((
-        Status {
-            setting,
-            kept_off,
-            entry,
-        },
-        version,
-    ))
+    Some((Status::new(setting, entry, portal_denies), version))
 }
 
 /// Remediation hint after KWin withheld `org_kde_plasma_window_management`
@@ -481,10 +475,7 @@ fn exec_program<'a>(fields: &HashMap<&str, &'a str>) -> Option<&'a str> {
 }
 
 fn desktop_entry_path() -> Option<PathBuf> {
-    std::env::var_os("XDG_DATA_HOME")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+    super::xdg_home("XDG_DATA_HOME", ".local/share")
         .map(|data| data.join("applications").join(DESKTOP_ENTRY))
 }
 
@@ -504,12 +495,8 @@ pub(crate) fn desktop_entry(exe: &Path) -> anyhow::Result<String> {
 
 /// KWin reads desktop entries through KSycoca; rebuild it so a change applies now.
 fn refresh_service_cache() {
-    let Ok(mut child) = std::process::Command::new("kbuildsycoca6")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
+    let mut command = std::process::Command::new("kbuildsycoca6");
+    let Ok(mut child) = super::silent(&mut command).spawn() else {
         return;
     };
     let deadline = Instant::now() + Duration::from_secs(30);

@@ -1586,6 +1586,24 @@ pub unsafe fn copy_ax_windows_including_or_error(
     )
 }
 
+/// Cached `_AXUIElementGetWindow` result for an `AXWindows` entry: `Some(id)`
+/// reuses a prior read (including `Some(None)` for an unmappable element);
+/// `None` requests a fresh lookup.
+pub(crate) type CachedAxWindowId = Option<Option<u32>>;
+
+/// Pre-fetched `AXWindows` list paired with optional cached window ids.
+pub(crate) type ListedAxWindows = Result<Vec<(Ax, CachedAxWindowId)>, AXError>;
+
+/// Result of [`copy_ax_window_union_from_listed`]: deduplicated `(element,
+/// cached_window_id)` pairs (avoiding a second `_AXUIElementGetWindow` IPC),
+/// completeness flag, and `AXFocusedWindow` if `referenced_windows` already
+/// read it.
+pub(crate) struct AxWindowUnion {
+    pub(crate) windows: Vec<(Ax, Option<u32>)>,
+    pub(crate) complete: bool,
+    pub(crate) focused_window: Option<Ax>,
+}
+
 /// Every `AXWindow` of `pid`'s application: `AXWindows` ∪ `AXChildren` ∪
 /// `AXFocusedWindow` ∪ `AXMainWindow` ∪ the focused element's `AXWindow`,
 /// deduplicated by CGWindowID. When `requested` is given and none of those
@@ -1612,11 +1630,45 @@ pub unsafe fn copy_ax_window_union(
     pid: i32,
     requested: Option<u32>,
 ) -> (Vec<Ax>, bool) {
+    let listed = copy_ax_windows_or_error(app)
+        .map(|windows| windows.into_iter().map(|window| (window, None)).collect());
+    let union = copy_ax_window_union_from_listed(pid, listed, requested);
+    (
+        union
+            .windows
+            .into_iter()
+            .map(|(window, _)| window)
+            .collect(),
+        union.complete,
+    )
+}
+
+/// [`copy_ax_window_union`] starting from an already-fetched `AXWindows` read
+/// whose elements may carry cached `Option<Option<u32>>` window ids (`Some(id)`
+/// reuses a prior `_AXUIElementGetWindow` result including `Some(None)`; `None`
+/// queries `_AXUIElementGetWindow` once).
+/// Reuses the single `AXFocusedWindow` read performed while scanning
+/// `referenced_windows` so callers do not issue a duplicate IPC.
+///
+/// # Safety
+///
+/// Every element in `listed` must be a valid `AXUIElementRef` belonging to `pid`.
+pub(crate) unsafe fn copy_ax_window_union_from_listed(
+    pid: i32,
+    listed: ListedAxWindows,
+    requested: Option<u32>,
+) -> AxWindowUnion {
     let mut complete = true;
-    let listed = match copy_ax_windows_or_error(app) {
+    let listed = match listed {
         Ok(windows) => windows,
         // Accessibility is off for this process: every other read fails too.
-        Err(error) if error == kAXErrorAPIDisabled => return (Vec::new(), false),
+        Err(error) if error == kAXErrorAPIDisabled => {
+            return AxWindowUnion {
+                windows: Vec::new(),
+                complete: false,
+                focused_window: None,
+            };
+        }
         Err(_) => {
             complete = false;
             Vec::new()
@@ -1645,7 +1697,7 @@ pub unsafe fn copy_ax_window_union(
         }
         id
     };
-    let windows = union_ax_windows(
+    let windows = union_ax_windows_with_ids(
         listed,
         exposed,
         |window| ax_get_window_id(**window),
@@ -1659,8 +1711,23 @@ pub unsafe fn copy_ax_window_union(
             .flatten()
         },
     );
-    let complete = complete && reader.is_some_and(|reader| !reader.cut_short.get());
-    (windows, complete)
+    let (complete, focused_window) = match reader {
+        Some(reader) => {
+            let complete = complete && !reader.cut_short.get();
+            let focused = reader.focused_window.into_inner();
+            if let Some(ref fw) = focused {
+                // Restore default messaging timeout after deadline-capped read.
+                fw.set_timeout(0.0);
+            }
+            (complete, focused)
+        }
+        None => (false, None),
+    };
+    AxWindowUnion {
+        windows,
+        complete,
+        focused_window,
+    }
 }
 
 /// Reads of one application's window references that share a deadline, through
@@ -1671,6 +1738,8 @@ struct AppReader {
     deadline: std::time::Instant,
     /// The deadline or a timeout kept some read from answering.
     cut_short: std::cell::Cell<bool>,
+    /// Retained copy of `AXFocusedWindow` if read by [`Self::referenced_windows`].
+    focused_window: std::cell::RefCell<Option<Ax>>,
 }
 
 impl AppReader {
@@ -1679,6 +1748,7 @@ impl AppReader {
             app: Ax::app(pid)?,
             deadline,
             cut_short: false.into(),
+            focused_window: std::cell::RefCell::new(None),
         })
     }
 
@@ -1718,9 +1788,52 @@ impl AppReader {
         };
         ["AXFocusedWindow", "AXMainWindow"]
             .into_iter()
-            .filter_map(move |attribute| self.element(&self.app, attribute))
+            .filter_map(move |attribute| {
+                let element = self.element(&self.app, attribute)?;
+                if attribute == "AXFocusedWindow" {
+                    *self.focused_window.borrow_mut() = Some(element.clone());
+                }
+                Some(element)
+            })
             .chain(std::iter::once_with(focused_element_window).flatten())
     }
+}
+
+/// The window set of [`copy_ax_window_union`]: every `listed` element (an
+/// `AXWindows` entry, optionally carrying a pre-resolved `Option<u32>`
+/// CGWindowID) and every `exposed` element `exposed_window_id` maps, keeping
+/// the first element of each CGWindowID alongside its resolved id.
+/// `probe_off_space` runs only when `requested` is given and still missing;
+/// it decides itself whether the window qualifies for the costly probe.
+pub(crate) fn union_ax_windows_with_ids<E>(
+    listed: Vec<(E, CachedAxWindowId)>,
+    exposed: impl Iterator<Item = E>,
+    listed_window_id: impl Fn(&E) -> Option<u32>,
+    exposed_window_id: impl Fn(&E) -> Option<u32>,
+    requested: Option<u32>,
+    probe_off_space: impl FnOnce(u32) -> Option<E>,
+) -> Vec<(E, Option<u32>)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut windows = Vec::new();
+    for (window, cached_id) in listed {
+        let id = cached_id.unwrap_or_else(|| listed_window_id(&window));
+        if id.is_none_or(|id| seen.insert(id)) {
+            windows.push((window, id));
+        }
+    }
+    for window in exposed {
+        if let Some(id) = exposed_window_id(&window) {
+            if seen.insert(id) {
+                windows.push((window, Some(id)));
+            }
+        }
+    }
+    if let Some(requested) = requested.filter(|id| !seen.contains(id)) {
+        if let Some(probed) = probe_off_space(requested) {
+            windows.push((probed, Some(requested)));
+        }
+    }
+    windows
 }
 
 /// The window set of [`copy_ax_window_union`]: every `listed` element (an
@@ -1728,6 +1841,7 @@ impl AppReader {
 /// keeping the first element of each CGWindowID.
 /// `probe_off_space` runs only when `requested` is given and still missing;
 /// it decides itself whether the window qualifies for the costly probe.
+#[cfg(test)]
 pub(crate) fn union_ax_windows<E>(
     listed: Vec<E>,
     exposed: impl Iterator<Item = E>,
@@ -1736,22 +1850,17 @@ pub(crate) fn union_ax_windows<E>(
     requested: Option<u32>,
     probe_off_space: impl FnOnce(u32) -> Option<E>,
 ) -> Vec<E> {
-    let mut seen = std::collections::HashSet::new();
-    let mut windows = Vec::new();
-    for window in listed {
-        if listed_window_id(&window).is_none_or(|id| seen.insert(id)) {
-            windows.push(window);
-        }
-    }
-    for window in exposed {
-        if exposed_window_id(&window).is_some_and(|id| seen.insert(id)) {
-            windows.push(window);
-        }
-    }
-    if let Some(requested) = requested.filter(|id| !seen.contains(id)) {
-        windows.extend(probe_off_space(requested));
-    }
-    windows
+    union_ax_windows_with_ids(
+        listed.into_iter().map(|window| (window, None)).collect(),
+        exposed,
+        listed_window_id,
+        exposed_window_id,
+        requested,
+        probe_off_space,
+    )
+    .into_iter()
+    .map(|(window, _)| window)
+    .collect()
 }
 
 /// The requested window when `AXWindows` did not list it.

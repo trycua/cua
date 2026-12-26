@@ -1298,6 +1298,17 @@ impl ActionWindowSnapshot {
         self.cached_focused_window_at(snap.connected, snap.epoch)
     }
 
+    /// Like [`Self::cached_focused_window`], returning the `DesktopState::epoch`
+    /// it was observed at so blocking callers can re-validate it after hopping
+    /// onto a worker thread.
+    pub(crate) fn cached_focused_window_with_epoch(
+        &self,
+    ) -> Option<(crate::ax::exact_target::AxWindowId, u64)> {
+        let snap = cua_driver_core::desktop_state::desktop().snapshot();
+        self.cached_focused_window_at(snap.connected, snap.epoch)
+            .map(|window| (window, snap.epoch))
+    }
+
     pub(crate) fn cached_focused_window_at(
         &self,
         connected: bool,
@@ -2494,12 +2505,130 @@ pub(crate) fn panel_key_recipient(pid: i32, window: u32) -> Option<i32> {
     })
 }
 
-/// Whether `pid` is AppKit's Open and Save Panel Service.
+type ProcessStartStamp = (u64, u64);
+
+const MAX_PANEL_SERVICE_CACHE_ENTRIES: usize = 2048;
+const PANEL_SERVICE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+struct CachedPanelService {
+    stamp: ProcessStartStamp,
+    is_panel: bool,
+    fetched_at: Instant,
+    last_used: u64,
+}
+
+struct PanelServiceCache {
+    clock: u64,
+    entries: HashMap<i32, CachedPanelService>,
+}
+
+impl PanelServiceCache {
+    fn new() -> Self {
+        Self {
+            clock: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn lookup(&mut self, pid: i32, stamp: ProcessStartStamp, now: Instant) -> Option<bool> {
+        let entry = self.entries.get_mut(&pid)?;
+        if entry.stamp != stamp
+            || now
+                .checked_duration_since(entry.fetched_at)
+                .unwrap_or(Duration::ZERO)
+                >= PANEL_SERVICE_CACHE_TTL
+        {
+            return None;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        Some(entry.is_panel)
+    }
+
+    fn remember(&mut self, pid: i32, stamp: ProcessStartStamp, is_panel: bool, now: Instant) {
+        if !self.entries.contains_key(&pid) && self.entries.len() >= MAX_PANEL_SERVICE_CACHE_ENTRIES
+        {
+            self.entries.retain(|_, entry| {
+                now.checked_duration_since(entry.fetched_at)
+                    .unwrap_or(Duration::ZERO)
+                    < PANEL_SERVICE_CACHE_TTL
+            });
+            if self.entries.len() >= MAX_PANEL_SERVICE_CACHE_ENTRIES {
+                if let Some((&oldest, _)) =
+                    self.entries.iter().min_by_key(|(_, entry)| entry.last_used)
+                {
+                    self.entries.remove(&oldest);
+                }
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(
+            pid,
+            CachedPanelService {
+                stamp,
+                is_panel,
+                fetched_at: now,
+                last_used: self.clock,
+            },
+        );
+    }
+}
+
+fn panel_service_cache() -> &'static Mutex<PanelServiceCache> {
+    static CACHE: OnceLock<Mutex<PanelServiceCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PanelServiceCache::new()))
+}
+
+fn path_is_open_save_panel_service(path: &str) -> bool {
+    path.starts_with("/System/Library/")
+        && path.contains("/com.apple.appkit.xpc.openAndSavePanelService.xpc/")
+}
+
+fn is_open_save_panel_service_with(
+    cache: &Mutex<PanelServiceCache>,
+    pid: i32,
+    now: Instant,
+    get_stamp: impl FnOnce(i32) -> Option<ProcessStartStamp>,
+    executable_path: impl FnOnce(i32) -> Option<String>,
+) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let stamp = get_stamp(pid);
+    if let Some(stamp) = stamp {
+        if let Some(hit) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup(pid, stamp, now)
+        {
+            return hit;
+        }
+    }
+    let Some(path) = executable_path(pid) else {
+        return false;
+    };
+    let is_panel = path_is_open_save_panel_service(&path);
+    if let Some(stamp) = stamp {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remember(pid, stamp, is_panel, now);
+    }
+    is_panel
+}
+
+/// Whether `pid` is AppKit's Open and Save Panel Service. Cached by
+/// `(pid, kernel start stamp)` with bounded LRU eviction and a 60 s TTL so
+/// PID reuse invalidates immediately without calling `proc_pidpath` on every
+/// process for every click.
 fn is_open_save_panel_service(pid: i32) -> bool {
-    executable_for_pid(pid).is_some_and(|path| {
-        path.starts_with("/System/Library/")
-            && path.contains("/com.apple.appkit.xpc.openAndSavePanelService.xpc/")
-    })
+    is_open_save_panel_service_with(
+        panel_service_cache(),
+        pid,
+        Instant::now(),
+        crate::ax::enablement::process_start_stamp,
+        executable_for_pid,
+    )
 }
 
 /// Return `true` when any process running as the current effective UID is
@@ -3710,6 +3839,85 @@ mod tests {
             ..target
         };
         assert!(is_open_save_panel_in(&[], &owned, service));
+    }
+
+    #[test]
+    fn panel_service_cache_hits_and_invalidates_on_pid_reuse_ttl_and_capacity() {
+        let cache = Mutex::new(PanelServiceCache::new());
+        let t0 = Instant::now();
+        let panel_path = "/System/Library/Frameworks/AppKit.framework/Versions/C/XPCServices/\
+             com.apple.appkit.xpc.openAndSavePanelService.xpc/Contents/MacOS/\
+             com.apple.appkit.xpc.openAndSavePanelService";
+        let safari_path = "/Applications/Safari.app/Contents/MacOS/Safari";
+
+        assert!(!is_open_save_panel_service_with(
+            &cache,
+            0,
+            t0,
+            |_| panic!("pid <= 0 must not query stamp"),
+            |_| panic!("pid <= 0 must not query path"),
+        ));
+        assert!(!is_open_save_panel_service_with(
+            &cache,
+            100,
+            t0,
+            |_| Some((1, 2)),
+            |_| Some(safari_path.to_owned()),
+        ));
+        // Same (pid, stamp) within TTL returns cached negative result.
+        assert!(!is_open_save_panel_service_with(
+            &cache,
+            100,
+            t0 + Duration::from_secs(30),
+            |_| Some((1, 2)),
+            |_| panic!("cached negative panel service result must hit"),
+        ));
+        // PID reuse (different start stamp) invalidates immediately.
+        assert!(is_open_save_panel_service_with(
+            &cache,
+            100,
+            t0 + Duration::from_secs(31),
+            |_| Some((1, 3)),
+            |_| Some(panel_path.to_owned()),
+        ));
+        assert!(is_open_save_panel_service_with(
+            &cache,
+            100,
+            t0 + Duration::from_secs(60),
+            |_| Some((1, 3)),
+            |_| panic!("cached positive panel service result must hit"),
+        ));
+        // TTL expiry refreshes even when stamp is unchanged.
+        assert!(!is_open_save_panel_service_with(
+            &cache,
+            100,
+            t0 + Duration::from_secs(91),
+            |_| Some((1, 3)),
+            |_| Some(safari_path.to_owned()),
+        ));
+        // Missing executable path is not cached.
+        assert!(!is_open_save_panel_service_with(
+            &cache,
+            101,
+            t0,
+            |_| Some((9, 9)),
+            |_| None,
+        ));
+        assert!(is_open_save_panel_service_with(
+            &cache,
+            101,
+            t0,
+            |_| Some((9, 9)),
+            |_| Some(panel_path.to_owned()),
+        ));
+        // LRU capacity eviction keeps cache bounded.
+        let mut guard = cache.lock().unwrap();
+        guard.entries.clear();
+        for pid in 1..=(MAX_PANEL_SERVICE_CACHE_ENTRIES as i32 + 1) {
+            guard.remember(pid, (1, pid as u64), false, t0);
+        }
+        assert_eq!(guard.entries.len(), MAX_PANEL_SERVICE_CACHE_ENTRIES);
+        assert!(!guard.entries.contains_key(&1));
     }
 
     #[test]

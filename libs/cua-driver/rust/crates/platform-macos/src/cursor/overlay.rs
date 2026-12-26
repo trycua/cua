@@ -62,25 +62,50 @@ static WINDOW_IDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// retries. A callback from an older request cannot settle a newer one, and
 /// a repin never settles a show.
 static OVERLAY_ORDER: AtomicU64 = AtomicU64::new(ORDERED_OUT);
+/// Monotonic counter bumped on `_dispatch_main_q` whenever overlay surfaces
+/// are replaced or disposed, so an off-main-queue pin callback can never
+/// dereference a freed `NSWindow`.
+static SURFACE_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Monotonic counter bumped whenever the overlay is hidden, rebuilt, or raised
+/// unpinned, so an older in-flight pin cannot re-order the overlay back in.
+static OVERLAY_ORDER_EPOCH: AtomicU64 = AtomicU64::new(0);
 const ORDERED_OUT: u64 = 0;
 const SHOW_REQUESTED: u64 = 1;
 const ORDERED_IN: u64 = 2;
+
+fn advance_order_epoch() -> u64 {
+    OVERLAY_ORDER_EPOCH
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1)
+}
+
+/// Wake the overlay render loop after a CoreGraphics display reconfiguration so
+/// it checks `display_layout::active_layout` without 4 Hz polling. Safe to call
+/// from `CGDisplayRegisterReconfigurationCallback` (no CoreGraphics calls, no
+/// blocking).
+pub(crate) fn notify_display_reconfiguration() {
+    OVERLAY.ask(&OVERLAY.refit);
+}
 
 fn order_state() -> u64 {
     OVERLAY_ORDER.load(Ordering::Acquire) & 3
 }
 
-fn settle_show(request: Option<u64>, ordered: bool) {
+fn settle_show_in(order: &AtomicU64, request: Option<u64>, ordered: bool) {
     let Some(request) = request else {
         return;
     };
     let settled = if ordered { ORDERED_IN } else { ORDERED_OUT };
-    let _ = OVERLAY_ORDER.compare_exchange(
+    let _ = order.compare_exchange(
         (request << 2) | SHOW_REQUESTED,
         (request << 2) | settled,
         Ordering::AcqRel,
         Ordering::Acquire,
     );
+}
+
+fn settle_show(request: Option<u64>, ordered: bool) {
+    settle_show_in(&OVERLAY_ORDER, request, ordered);
 }
 
 /// Re-order the overlay above its pinned window. Call after raising a window
@@ -108,6 +133,10 @@ pub(crate) fn request_repin() {
 ///
 /// An activation of this process never moves another window over the overlay.
 fn repin_on_application_activation(activated_pid: i32, own_pid: i32) {
+    // `apps::ensure_frontmost_pid_observer` listens on its own serial
+    // `NSOperationQueue`; invalidate before waking the pin worker so a repin
+    // delivered first never reads the pre-activation frontmost pid.
+    crate::apps::invalidate_frontmost_pid_cache();
     if activated_pid != own_pid {
         request_repin();
     }
@@ -359,6 +388,10 @@ fn win_ptrs(surfaces: &[DisplaySurface]) -> Vec<usize> {
     surfaces.iter().map(|s| s.win_ptr).collect()
 }
 
+fn overlay_window_ids(surfaces: &[DisplaySurface]) -> Vec<u32> {
+    surfaces.iter().map(|s| s.window_id).collect()
+}
+
 /// Whether this cursor alone puts pixels on one of these displays, composed
 /// exactly as the overlay composes it, so showing the overlay for it is
 /// visible.
@@ -544,6 +577,7 @@ impl RenderEntry for RenderState {
 }
 
 const DISPLAY_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+const IDLE_PARKED_WAIT: Duration = Duration::from_secs(60);
 const HOVER_POLL_INTERVAL: Duration = Duration::from_millis(80);
 const MIN_PARKED_WAIT: Duration = Duration::from_millis(1);
 /// Maximum cached tile bytes per display for a stationary looping custom theme.
@@ -586,11 +620,14 @@ fn parked_wait_timeout(
     hover_poll_needed: bool,
     idle_fade_wait: Option<Duration>,
     theme_frame_wait: Option<Duration>,
+    poll_display: bool,
 ) -> Duration {
     let mut timeout = if hover_poll_needed {
         HOVER_POLL_INTERVAL
-    } else {
+    } else if poll_display {
         DISPLAY_CHECK_INTERVAL
+    } else {
+        IDLE_PARKED_WAIT
     };
     if let Some(wait) = idle_fade_wait {
         timeout = timeout.min(wait.max(MIN_PARKED_WAIT));
@@ -599,6 +636,62 @@ fn parked_wait_timeout(
         timeout = timeout.min(wait.max(MIN_PARKED_WAIT));
     }
     timeout
+}
+
+/// Whether a display refit request or reconfiguration generation bump is
+/// already queued, so `render_loop` must bypass `recv_timeout` instead of
+/// parking until `IDLE_PARKED_WAIT` after its `Wake` message was drained or
+/// dropped.
+fn has_pending_refit(refit_raised: bool, current_generation: u64, seen_generation: u64) -> bool {
+    refit_raised || current_generation != seen_generation
+}
+
+/// Whether `render_loop` should call `display_layout::active_layout` on this
+/// wake. When the display reconfiguration callback is active and surfaces are
+/// populated, only a generation bump or explicit refit triggers a `CGDisplay`
+/// query; otherwise fall back to `DISPLAY_CHECK_INTERVAL` polling.
+fn should_check_display_layout(
+    current_generation: u64,
+    seen_generation: u64,
+    refit_requested: bool,
+    fallback_needed: bool,
+    callback_active: bool,
+    elapsed_since_check: Duration,
+) -> bool {
+    if current_generation != seen_generation || refit_requested {
+        return true;
+    }
+    if !callback_active || fallback_needed {
+        return elapsed_since_check >= DISPLAY_CHECK_INTERVAL;
+    }
+    false
+}
+
+/// Whether `hardware_cursor_position()` should be polled on this tick, capping
+/// HID queries at `HOVER_POLL_INTERVAL` (12.5 Hz) even during 60 fps ticks.
+fn hover_poll_due(hover_poll_needed: bool, last_hover_poll: Option<Instant>, now: Instant) -> bool {
+    hover_poll_needed
+        && last_hover_poll
+            .is_none_or(|last| now.saturating_duration_since(last) >= HOVER_POLL_INTERVAL)
+}
+
+/// Whether `render_loop` should evaluate `pin.due(...)` on this tick. Once the
+/// overlay is ordered in and `pinned_wid` is unchanged, continuous 60 fps ticks
+/// (such as resting cursor float) do not trigger periodic repinning; only a
+/// message, display refit, or explicit repin signal does.
+fn should_check_pin(
+    had_msg: bool,
+    refit: bool,
+    repin_raised: bool,
+    ordered_in: bool,
+    pinned_wid: Option<u64>,
+    previous_pinned: Option<u64>,
+    continuous_tick_needed: bool,
+) -> bool {
+    if had_msg || refit || repin_raised || pinned_wid != previous_pinned {
+        return true;
+    }
+    !ordered_in && continuous_tick_needed
 }
 
 /// Advance wall-clock timers that progress while the render loop is parked.
@@ -1156,8 +1249,12 @@ unsafe fn rebuild_surfaces(
         };
         surfaces.push(surface);
     }
-    // `dispose_surface` cancels any coalesced pending update for each old layer
-    // before closing and releasing its window on the main queue.
+    // Bump the surface generation and drop any pending pin request before
+    // disposing old windows so a pin resolved off the main queue cannot touch
+    // a released `NSWindow`. `dispose_surface` also cancels any coalesced
+    // pending layer update before closing and releasing its window.
+    SURFACE_GENERATION.fetch_add(1, Ordering::AcqRel);
+    cancel_pending_pin();
     for surface in old {
         dispose_surface(surface);
     }
@@ -1202,6 +1299,11 @@ unsafe fn run_appkit(rx: std::sync::mpsc::Receiver<OverlayMsg>) {
     // Finish launching without presenting a UI (needed for NSApp.run())
     let _: () = msg_send![app, finishLaunching];
 
+    // Register the display reconfiguration callback and sample its generation
+    // before reading the initial layout so no reconfiguration between them can
+    // be missed once `render_loop` stops polling at 4 Hz.
+    let display_callback_registered = crate::capture::ensure_display_reconfiguration_callback();
+    let initial_display_generation = crate::capture::display_reconfig_generation();
     let Ok(layout) = super::display_layout::active_layout(0) else {
         tracing::warn!("macOS cursor overlay: no active display layout; overlay disabled");
         OVERLAY
@@ -1222,10 +1324,18 @@ unsafe fn run_appkit(rx: std::sync::mpsc::Receiver<OverlayMsg>) {
             }
             let _guard = MacRenderLoopGuard;
             OVERLAY.state.mark_running();
-            render_loop(surfaces, layout, rx);
+            render_loop(
+                surfaces,
+                layout,
+                rx,
+                display_callback_registered,
+                initial_display_generation,
+            );
         });
     if let Err(error) = spawn_result {
         tracing::error!("macOS cursor overlay: failed to spawn render loop thread: {error}");
+        SURFACE_GENERATION.fetch_add(1, Ordering::AcqRel);
+        cancel_pending_pin();
         for surface in fallback_surfaces {
             dispose_surface(surface);
         }
@@ -1252,6 +1362,8 @@ fn render_loop(
     mut surfaces: Vec<DisplaySurface>,
     mut layout: DisplayLayout,
     rx: std::sync::mpsc::Receiver<OverlayMsg>,
+    display_callback_registered: bool,
+    mut seen_display_generation: u64,
 ) {
     let target_frame_ms = Duration::from_millis(16); // ~60 fps while pixels change continuously
     let mut last_tick = Instant::now();
@@ -1262,6 +1374,8 @@ fn render_loop(
     // OVERLAY_ORDER, and differs while a show waits for its pin target.
     let mut painted = false;
     OVERLAY_ORDER.store(ORDERED_OUT, Ordering::Release);
+    let mut surface_generation = SURFACE_GENERATION.load(Ordering::Acquire);
+    let mut order_epoch = advance_order_epoch();
     let mut show_request: u64 = 0;
     // Whether an order-in was dispatched since the last order-out. A rejected
     // show can still order the windows in from a callback queued before it,
@@ -1269,6 +1383,7 @@ fn render_loop(
     let mut may_be_ordered_in = false;
     let mut continuous_tick_needed = false;
     let mut hover_poll_needed = false;
+    let mut last_hover_poll: Option<Instant> = None;
     let mut idle_fade_wait: Option<Duration> = None;
     let mut theme_frame_wait: Option<Duration> = None;
     let mut pin = PinSlot::default();
@@ -1277,15 +1392,42 @@ fn render_loop(
     let mut owner: Option<CursorKey> = None;
     let promoted_owner: PromotedOwner = Arc::new(Mutex::new(None));
     let mut last_display_check = Instant::now();
+    let mut display_check_failed = false;
 
     loop {
         // When no cursor needs continuous 60 fps updates, park on
-        // `recv_timeout` bounded by the earliest display check, hover poll,
-        // idle-hide deadline, or distinct resting-theme frame transition.
-        let (first_msg, hover_poll_tick) = if continuous_tick_needed {
+        // `recv_timeout` bounded by the earliest hover poll, idle-hide
+        // deadline, distinct resting-theme frame transition, or (only when the
+        // reconfiguration callback is unavailable, surfaces are empty, or a
+        // pinned show is still waiting to settle) the fallback display check.
+        let callback_active =
+            display_callback_registered && crate::ax::main_thread::main_queue_available();
+        let pending_refit = has_pending_refit(
+            OVERLAY.refit.is_raised(),
+            crate::capture::display_reconfig_generation(),
+            seen_display_generation,
+        );
+        let (first_msg, hover_poll_tick) = if continuous_tick_needed || pending_refit {
             (None, hover_poll_needed)
         } else {
-            let timeout = parked_wait_timeout(hover_poll_needed, idle_fade_wait, theme_frame_wait);
+            let poll_display = !callback_active
+                || surfaces.is_empty()
+                || display_check_failed
+                || (painted && order_state() != ORDERED_IN);
+            let mut timeout = parked_wait_timeout(
+                hover_poll_needed,
+                idle_fade_wait,
+                theme_frame_wait,
+                poll_display,
+            );
+            if hover_poll_needed {
+                if let Some(last) = last_hover_poll {
+                    let remaining = HOVER_POLL_INTERVAL
+                        .saturating_sub(last.elapsed())
+                        .max(MIN_PARKED_WAIT);
+                    timeout = timeout.min(remaining);
+                }
+            }
             match rx.recv_timeout(timeout) {
                 Ok(msg) => (Some(msg), hover_poll_needed),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (None, hover_poll_needed),
@@ -1297,36 +1439,64 @@ fn render_loop(
         let elapsed_dt = now.duration_since(last_tick).as_secs_f64();
         last_tick = now;
 
+        let callback_active =
+            display_callback_registered && crate::ax::main_thread::main_queue_available();
+        let refit_requested = OVERLAY.refit.take();
+        let current_display_generation = crate::capture::display_reconfig_generation();
         let mut refit = false;
         let mut display_checked = false;
-        if last_display_check.elapsed() >= DISPLAY_CHECK_INTERVAL {
+        if should_check_display_layout(
+            current_display_generation,
+            seen_display_generation,
+            refit_requested,
+            surfaces.is_empty() || display_check_failed,
+            callback_active,
+            now.saturating_duration_since(last_display_check),
+        ) {
             last_display_check = now;
             display_checked = true;
-            if let Ok(reading) = super::display_layout::active_layout(layout.generation) {
-                if surfaces.is_empty() || reading != layout {
-                    let previous: Vec<usize> = surfaces.iter().map(|s| s.win_ptr).collect();
-                    surfaces = on_appkit(move || unsafe { rebuild_surfaces(&reading, surfaces) });
-                    if let Some(applied) = OVERLAY.read(|map| map.platform.layout.clone()) {
-                        layout = applied;
+            match super::display_layout::active_layout(layout.generation) {
+                Ok(reading) => {
+                    seen_display_generation = current_display_generation;
+                    display_check_failed = false;
+                    if surfaces.is_empty() || reading != layout {
+                        let previous: Vec<usize> = surfaces.iter().map(|s| s.win_ptr).collect();
+                        surfaces =
+                            on_appkit(move || unsafe { rebuild_surfaces(&reading, surfaces) });
+                        if let Some(applied) = OVERLAY.read(|map| map.platform.layout.clone()) {
+                            layout = applied;
+                        }
+                        refit = true;
+                        // Replacement surfaces start ordered out with fresh empty
+                        // layers; a failed rebuild keeps the old ones as they were.
+                        if surfaces.iter().map(|s| s.win_ptr).ne(previous) {
+                            surface_generation = SURFACE_GENERATION.load(Ordering::Acquire);
+                            order_epoch = advance_order_epoch();
+                            cancel_pending_pin();
+                            OVERLAY_ORDER.store(ORDERED_OUT, Ordering::Release);
+                            may_be_ordered_in = false;
+                            caches.clear();
+                            caches.resize_with(surfaces.len(), SurfaceRenderCache::default);
+                            painted = false;
+                        }
                     }
-                    refit = true;
-                    // Replacement surfaces start ordered out with fresh empty
-                    // layers; a failed rebuild keeps the old ones as they were.
-                    if surfaces.iter().map(|s| s.win_ptr).ne(previous) {
-                        OVERLAY_ORDER.store(ORDERED_OUT, Ordering::Release);
-                        may_be_ordered_in = false;
-                        caches.clear();
-                        caches.resize_with(surfaces.len(), SurfaceRenderCache::default);
-                        painted = false;
-                    }
+                }
+                Err(_) => {
+                    // Advance seen generation so transient failures retry on
+                    // `DISPLAY_CHECK_INTERVAL` instead of every 16 ms frame,
+                    // while a subsequent reconfiguration still wakes at once.
+                    seen_display_generation = current_display_generation;
+                    display_check_failed = true;
                 }
             }
         }
 
-        // ── Phase 1: drain + tick all cursors (one lock acquisition) ──────
+        // ── Phase 1: drain + tick all cursors ────────────────────────────
         // `pinned_wid` follows the most-recently-updated cursor: a single
         // NSWindow can occupy only one z-band, so the last-active cursor's
-        // target wins.
+        // target wins. `hardware_cursor_position()` runs strictly outside the
+        // `OVERLAY.cursors()` mutex and at most once per `HOVER_POLL_INTERVAL`
+        // so tool calls animating/pressing the cursor never stall on HID IPC.
         let had_theme_wait = theme_frame_wait.is_some();
         let (
             pinned_wid,
@@ -1340,7 +1510,11 @@ fn render_loop(
             next_theme_frame_wait,
         ) = {
             let mut cursors = OVERLAY.cursors();
-            match cursors.as_mut() {
+            let mut last_key: Option<CursorKey> = None;
+            let mut had_msg = false;
+            let mut had_dirty_msg = false;
+            let mut hover_changed = false;
+            let should_poll_hover = match cursors.as_mut() {
                 Some(map) => {
                     if !continuous_tick_needed {
                         // Advance cadence, idle-hide countdown (clamped to
@@ -1351,9 +1525,6 @@ fn render_loop(
                     }
                     // Drain via get-or-create; track the last-touched key so we
                     // can read its pinned_wid after ticking.
-                    let mut last_key: Option<CursorKey> = None;
-                    let mut had_msg = false;
-                    let mut had_dirty_msg = false;
                     for msg in first_msg.into_iter().chain(rx.try_iter()) {
                         had_msg = true;
                         let outcome = map.apply_msg(msg);
@@ -1370,87 +1541,98 @@ fn render_loop(
                     } else if had_dirty_msg {
                         map.tick_all(0.0);
                     }
-                    let pointer = if hover_poll_tick
-                        || map
-                            .cursors
-                            .values()
-                            .any(|rs| rs.core.session_badge_needs_hover_poll())
-                    {
-                        hardware_cursor_position()
-                    } else {
-                        None
-                    };
-                    let mut hover_changed = false;
-                    if pointer.is_some() || hover_poll_tick {
-                        for rs in map.cursors.values_mut() {
-                            hover_changed |= rs.core.update_session_badge_hover(pointer);
-                        }
-                    }
-                    if last_key.is_none() && !refit {
-                        if let Some((req, key)) = promoted_owner
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .take()
-                        {
-                            if req == show_request && map.cursors.contains_key(&key) {
-                                owner = Some(key);
-                            }
-                        }
-                    } else {
-                        promoted_owner
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .take();
-                    }
-                    let previous_owner = owner.take();
-                    let displays: Vec<SurfaceGeometry> =
-                        surfaces.iter().map(|s| s.geometry).collect();
-                    owner = pin_owner(map, previous_owner.clone(), last_key.as_ref(), &displays);
-                    // A handoff from an ended session counts as a touch of
-                    // the survivor, so a standalone one is raised.
-                    let touched = last_key
-                        .clone()
-                        .filter(|k| map.cursors.contains_key(k))
-                        .or_else(|| owner.clone().filter(|k| Some(k) != previous_owner.as_ref()));
-                    let pinned = owner
-                        .as_ref()
-                        .and_then(|k| map.cursors.get(k))
-                        .map(|rs| rs.core.pinned_wid)
-                        .unwrap_or(last_pinned);
-                    let raise_unpinned = touched
-                        .as_ref()
-                        .and_then(|k| map.cursors.get(k))
-                        .is_some_and(|rs| rs.core.is_shown())
-                        && pinned.is_none();
-                    let next_continuous_tick_needed = map_needs_continuous_tick(map);
-                    let next_theme_frame_wait = if next_continuous_tick_needed {
-                        None
-                    } else {
-                        map_next_theme_frame_wait(map)
-                    };
-                    let next_idle_fade_wait = if next_continuous_tick_needed {
-                        None
-                    } else {
-                        map.idle_fade_wait()
-                    };
-                    let next_hover_poll_needed = map
+                    let wants_hover_poll = map
                         .cursors
                         .values()
                         .any(|rs| rs.core.session_badge_needs_hover_poll());
-                    (
-                        pinned,
-                        raise_unpinned,
-                        had_msg,
-                        had_dirty_msg,
-                        hover_changed,
-                        next_continuous_tick_needed,
-                        next_hover_poll_needed,
-                        next_idle_fade_wait,
-                        next_theme_frame_wait,
-                    )
+                    if !wants_hover_poll {
+                        last_hover_poll = None;
+                        if hover_poll_tick {
+                            for rs in map.cursors.values_mut() {
+                                hover_changed |= rs.core.update_session_badge_hover(None);
+                            }
+                        }
+                    }
+                    hover_poll_due(wants_hover_poll, last_hover_poll, now)
                 }
                 None => break,
+            };
+            if should_poll_hover {
+                drop(cursors);
+                let pointer = hardware_cursor_position();
+                last_hover_poll = Some(Instant::now());
+                cursors = OVERLAY.cursors();
+                let Some(map) = cursors.as_mut() else {
+                    break;
+                };
+                for rs in map.cursors.values_mut() {
+                    hover_changed |= rs.core.update_session_badge_hover(pointer);
+                }
             }
+            let Some(map) = cursors.as_mut() else {
+                break;
+            };
+            if last_key.is_none() && !refit {
+                if let Some((req, key)) = promoted_owner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    if req == show_request && map.cursors.contains_key(&key) {
+                        owner = Some(key);
+                    }
+                }
+            } else {
+                promoted_owner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+            }
+            let previous_owner = owner.take();
+            let displays: Vec<SurfaceGeometry> = surfaces.iter().map(|s| s.geometry).collect();
+            owner = pin_owner(map, previous_owner.clone(), last_key.as_ref(), &displays);
+            // A handoff from an ended session counts as a touch of
+            // the survivor, so a standalone one is raised.
+            let touched = last_key
+                .clone()
+                .filter(|k| map.cursors.contains_key(k))
+                .or_else(|| owner.clone().filter(|k| Some(k) != previous_owner.as_ref()));
+            let pinned = owner
+                .as_ref()
+                .and_then(|k| map.cursors.get(k))
+                .map(|rs| rs.core.pinned_wid)
+                .unwrap_or(last_pinned);
+            let raise_unpinned = touched
+                .as_ref()
+                .and_then(|k| map.cursors.get(k))
+                .is_some_and(|rs| rs.core.is_shown())
+                && pinned.is_none();
+            let next_continuous_tick_needed = map_needs_continuous_tick(map);
+            let next_theme_frame_wait = if next_continuous_tick_needed {
+                None
+            } else {
+                map_next_theme_frame_wait(map)
+            };
+            let next_idle_fade_wait = if next_continuous_tick_needed {
+                None
+            } else {
+                map.idle_fade_wait()
+            };
+            let next_hover_poll_needed = map
+                .cursors
+                .values()
+                .any(|rs| rs.core.session_badge_needs_hover_poll());
+            (
+                pinned,
+                raise_unpinned,
+                had_msg,
+                had_dirty_msg,
+                hover_changed,
+                next_continuous_tick_needed,
+                next_hover_poll_needed,
+                next_idle_fade_wait,
+                next_theme_frame_wait,
+            )
         };
 
         // ── Phase 2: composite changed tiles per display ─────────────────
@@ -1504,6 +1686,8 @@ fn render_loop(
 
         let ordered_in = order_state() != ORDERED_OUT;
         if (ordered_in || may_be_ordered_in) && !has_pixels {
+            order_epoch = advance_order_epoch();
+            cancel_pending_pin();
             OVERLAY_ORDER.store(ORDERED_OUT, Ordering::Release);
             may_be_ordered_in = false;
             dispatch_visibility(win_ptrs(&surfaces), false, None);
@@ -1515,9 +1699,9 @@ fn render_loop(
         if show_pending {
             show_request += 1;
             OVERLAY_ORDER.store((show_request << 2) | SHOW_REQUESTED, Ordering::Release);
-            // If the owner's target closed, `reorder_cb` promotes another
+            // If the owner's target closed, the pin worker promotes another
             // painting cursor whose target is live (or a standalone one) using
-            // the single authoritative live stack read on the main queue.
+            // its single live stack read off the main queue.
             if pinned_wid.is_some() {
                 fallback_candidates = OVERLAY
                     .read(|map| {
@@ -1530,11 +1714,22 @@ fn render_loop(
             }
         }
 
+        let previous_pinned = last_pinned;
         last_pinned = pinned_wid;
         // Hidden frames leave the slot alone, so a target taken before the
-        // cursor reaches a display is still new once it shows. When quiescent,
-        // the order is left unchanged until the next command wakes the loop.
-        let wanted = continuous_tick_needed || had_msg || refit || OVERLAY.repin.is_raised();
+        // cursor reaches a display is still new once it shows. Once ordered in
+        // with an unchanged pin target, repinning is purely event-driven: only
+        // incoming commands, display refits, or explicit repin signals (e.g.
+        // app activation / `AXFocusedWindowChanged`) re-check the stack.
+        let wanted = should_check_pin(
+            had_msg,
+            refit,
+            OVERLAY.repin.is_raised(),
+            ordered_in,
+            pinned_wid,
+            previous_pinned,
+            continuous_tick_needed,
+        );
         if show_pending || (has_pixels && wanted) {
             let request = show_pending.then_some(show_request);
             let now_needed = OVERLAY.repin.take() || show_pending || refit;
@@ -1544,6 +1739,9 @@ fn render_loop(
             if due && pinned_wid.is_some() {
                 MacZOrderEnforcer {
                     win_ptrs: win_ptrs(&surfaces),
+                    overlay_window_ids: overlay_window_ids(&surfaces),
+                    surface_generation,
+                    order_epoch,
                     request,
                     fallback_candidates,
                     promoted_owner: show_pending.then(|| Arc::clone(&promoted_owner)),
@@ -1555,6 +1753,8 @@ fn render_loop(
                 // Raise the normal-level, click-through overlay without
                 // activating the driver so a later foreground application
                 // cannot cover a standalone session cursor.
+                order_epoch = advance_order_epoch();
+                cancel_pending_pin();
                 dispatch_visibility(win_ptrs(&surfaces), true, request);
                 may_be_ordered_in = true;
             }
@@ -1949,13 +2149,6 @@ fn plan_pin_order(
     })
 }
 
-fn stack_without_overlays() -> Vec<crate::windows::WindowInfo> {
-    let overlays = WINDOW_IDS.lock().unwrap().clone();
-    let mut windows = crate::windows::visible_windows_without_spaces();
-    windows.retain(|window| !overlays.contains(&window.window_id));
-    windows
-}
-
 type PromotedOwner = Arc<Mutex<Option<(u64, CursorKey)>>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1964,10 +2157,86 @@ enum ResolvedPinAction {
         order: PinOrder,
         promoted: Option<CursorKey>,
     },
+    /// Every overlay window is already ordered in at the exact target stacking
+    /// slot with no intervening non-overlay window; skip AppKit ordering calls.
+    AlreadyOrdered {
+        promoted: Option<CursorKey>,
+    },
     RaiseUnpinned {
         promoted: CursorKey,
     },
     Skip,
+}
+
+/// Whether every overlay window is already on screen at layer 0 in the exact
+/// slot required by `order`, with no non-overlay layer-0 window between it and
+/// the anchor/target.
+fn is_already_ordered_for_pin(
+    order: PinOrder,
+    overlay_window_ids: &[u32],
+    all_windows: &[crate::windows::WindowInfo],
+) -> bool {
+    if overlay_window_ids.is_empty() {
+        return false;
+    }
+    let Some(overlay_zs) = overlay_window_ids
+        .iter()
+        .map(|&oid| {
+            all_windows
+                .iter()
+                .find(|w| w.window_id == oid && w.is_on_screen && w.layer == 0)
+                .and_then(|w| w.z_index)
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    match order {
+        PinOrder::Above { target_wid, .. } => {
+            let Some(target_z) = all_windows
+                .iter()
+                .find(|w| u64::from(w.window_id) == target_wid && w.is_on_screen && w.layer == 0)
+                .and_then(|w| w.z_index)
+            else {
+                return false;
+            };
+            let Some(&max_overlay_z) = overlay_zs.iter().max() else {
+                return false;
+            };
+            if !overlay_zs.iter().all(|&oz| oz > target_z) {
+                return false;
+            }
+            !all_windows.iter().any(|w| {
+                w.is_on_screen
+                    && w.layer == 0
+                    && !overlay_window_ids.contains(&w.window_id)
+                    && w.z_index
+                        .is_some_and(|wz| target_z < wz && wz < max_overlay_z)
+            })
+        }
+        PinOrder::Below { anchor_wid } => {
+            let Some(anchor_z) = all_windows
+                .iter()
+                .find(|w| u64::from(w.window_id) == anchor_wid && w.is_on_screen && w.layer == 0)
+                .and_then(|w| w.z_index)
+            else {
+                return false;
+            };
+            let Some(&min_overlay_z) = overlay_zs.iter().min() else {
+                return false;
+            };
+            if !overlay_zs.iter().all(|&oz| oz < anchor_z) {
+                return false;
+            }
+            !all_windows.iter().any(|w| {
+                w.is_on_screen
+                    && w.layer == 0
+                    && !overlay_window_ids.contains(&w.window_id)
+                    && w.z_index
+                        .is_some_and(|wz| min_overlay_z < wz && wz < anchor_z)
+            })
+        }
+    }
 }
 
 /// Resolve the ordering action for `target_wid` (or the first live/standalone
@@ -2009,6 +2278,38 @@ fn resolve_pin_with_stack(
     ResolvedPinAction::Skip
 }
 
+/// Resolve a pin action against the unfiltered layer-0 stack (including the
+/// overlay's own windows) in one lookup, returning
+/// [`ResolvedPinAction::AlreadyOrdered`] when `already_ordered_in` is true and
+/// every overlay window already sits in the desired slot.
+fn resolve_pin_with_overlay_stack(
+    target_wid: u64,
+    fallback_candidates: &[(CursorKey, Option<u64>)],
+    overlay_window_ids: &[u32],
+    already_ordered_in: bool,
+    fetch_all_stack: impl FnOnce() -> Vec<crate::windows::WindowInfo>,
+    frontmost: impl FnOnce() -> Option<i32>,
+) -> ResolvedPinAction {
+    if target_wid == 0 && fallback_candidates.is_empty() {
+        return ResolvedPinAction::Skip;
+    }
+    let all_windows = fetch_all_stack();
+    let non_overlay: Vec<crate::windows::WindowInfo> = all_windows
+        .iter()
+        .filter(|w| !overlay_window_ids.contains(&w.window_id))
+        .cloned()
+        .collect();
+    match resolve_pin_with_stack(target_wid, fallback_candidates, || non_overlay, frontmost) {
+        ResolvedPinAction::Order { order, promoted }
+            if already_ordered_in
+                && is_already_ordered_for_pin(order, overlay_window_ids, &all_windows) =>
+        {
+            ResolvedPinAction::AlreadyOrdered { promoted }
+        }
+        other => other,
+    }
+}
+
 fn record_promoted_owner(
     promoted_owner: Option<&PromotedOwner>,
     request: Option<u64>,
@@ -2024,28 +2325,152 @@ fn record_promoted_owner(
 
 struct PinDispatchPayload {
     win_ptrs: Vec<usize>,
+    overlay_window_ids: Vec<u32>,
+    surface_generation: u64,
+    order_epoch: u64,
     target_wid: u64,
     request: Option<u64>,
     fallback_candidates: Vec<(CursorKey, Option<u64>)>,
     promoted_owner: Option<PromotedOwner>,
 }
 
-/// Order every overlay window above `target_wid` in one main-queue
-/// operation, so a show settles once for all displays.
-fn dispatch_pin_above(
-    win_ptrs: Vec<usize>,
-    target_wid: u64,
-    request: Option<u64>,
-    fallback_candidates: Vec<(CursorKey, Option<u64>)>,
-    promoted_owner: Option<PromotedOwner>,
-) {
-    use std::ffi::c_void;
+/// Merge a newer pin payload over an unstarted pending one without dropping a
+/// pending `show_pending` request (or its fallback/promotion metadata) from the
+/// same `order_epoch`, while always adopting the newest target and window list.
+fn merge_pin_payload(prev: PinDispatchPayload, mut next: PinDispatchPayload) -> PinDispatchPayload {
+    if prev.order_epoch == next.order_epoch && next.request.is_none() && prev.request.is_some() {
+        next.request = prev.request;
+        if next.promoted_owner.is_none() {
+            next.promoted_owner = prev.promoted_owner;
+        }
+        if next.fallback_candidates.is_empty() {
+            next.fallback_candidates = prev.fallback_candidates;
+        }
+    }
+    next
+}
 
-    if target_wid == 0 && fallback_candidates.is_empty() {
-        settle_show(request, false);
-        return;
+struct PinCoalescerState<T> {
+    in_flight: bool,
+    pending: Option<T>,
+}
+
+/// Coalesces pin requests so at most one pin operation (off-main-queue stack
+/// resolution plus optional main-queue AppKit ordering) is in flight at a time.
+/// Mirrors [`LayerCommitCoalescer`].
+struct PinCoalescer<T> {
+    state: Mutex<PinCoalescerState<T>>,
+}
+
+impl<T> PinCoalescer<T> {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(PinCoalescerState {
+                in_flight: false,
+                pending: None,
+            }),
+        }
     }
 
+    /// Store `item`, merging over any unstarted pending item via `merge`, and
+    /// return `true` when the caller must wake the sole in-flight worker.
+    fn enqueue(&self, item: T, merge: impl FnOnce(T, T) -> T) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending = Some(match state.pending.take() {
+            Some(prev) => merge(prev, item),
+            None => item,
+        });
+        if state.in_flight {
+            false
+        } else {
+            state.in_flight = true;
+            true
+        }
+    }
+
+    fn take_pending_or_finish(&self) -> Option<T> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match state.pending.take() {
+            Some(item) => Some(item),
+            None => {
+                state.in_flight = false;
+                None
+            }
+        }
+    }
+
+    fn complete_or_reschedule(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.pending.is_some() {
+            true
+        } else {
+            state.in_flight = false;
+            false
+        }
+    }
+
+    fn cancel_pending(&self) -> Option<T> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .take()
+    }
+
+    /// Atomically release `in_flight` and take any queued pending item under
+    /// the same lock so a concurrent `enqueue` cannot slip between cancelling
+    /// pending work and clearing `in_flight`.
+    fn cancel_pending_and_release_in_flight(&self) -> Option<T> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight = false;
+        state.pending.take()
+    }
+
+    #[cfg(test)]
+    fn is_in_flight(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+    }
+}
+
+static PIN_COALESCER: PinCoalescer<PinDispatchPayload> = PinCoalescer::new();
+
+fn cancel_pending_pin() {
+    if let Some(cancelled) = PIN_COALESCER.cancel_pending() {
+        settle_show(cancelled.request, false);
+    }
+}
+
+fn pin_payload_is_current(surface_generation: u64, order_epoch: u64) -> bool {
+    surface_generation == SURFACE_GENERATION.load(Ordering::Acquire)
+        && order_epoch == OVERLAY_ORDER_EPOCH.load(Ordering::Acquire)
+}
+
+/// Releases the sole in-flight pin slot (or wakes the worker if a newer pin
+/// arrived while AppKit ordering ran) when dropped on `_dispatch_main_q`.
+struct PinFlightGuard;
+
+impl Drop for PinFlightGuard {
+    fn drop(&mut self) {
+        if PIN_COALESCER.complete_or_reschedule() {
+            schedule_pin_worker();
+        }
+    }
+}
+
+struct MainPinApply {
+    win_ptrs: Vec<usize>,
+    surface_generation: u64,
+    order_epoch: u64,
+    request: Option<u64>,
+    promoted_owner: Option<PromotedOwner>,
+    action: ResolvedPinAction,
+    _flight: PinFlightGuard,
+}
+
+fn dispatch_apply_pin_on_main(payload: PinDispatchPayload, action: ResolvedPinAction) {
     #[link(name = "System", kind = "framework")]
     extern "C" {
         static _dispatch_main_q: u8;
@@ -2056,24 +2481,27 @@ fn dispatch_pin_above(
         );
     }
 
-    unsafe extern "C" fn reorder_cb(ctx: *mut c_void) {
-        let PinDispatchPayload {
+    unsafe extern "C" fn apply_pin_cb(ctx: *mut c_void) {
+        let MainPinApply {
             win_ptrs,
-            target_wid,
+            surface_generation,
+            order_epoch,
             request,
-            fallback_candidates,
             promoted_owner,
-        } = *Box::from_raw(ctx as *mut PinDispatchPayload);
-        // Perform the single authoritative live stack check on the main queue:
-        // AppKit orders a window relative to an unknown window number above
-        // every window of its level, and the target or frontmost anchor can
-        // change between the render thread and this callback.
-        match resolve_pin_with_stack(
-            target_wid,
-            &fallback_candidates,
-            stack_without_overlays,
-            crate::apps::frontmost_pid,
-        ) {
+            action,
+            _flight,
+        } = *Box::from_raw(ctx as *mut MainPinApply);
+
+        // Serialized on `_dispatch_main_q` with `rebuild_surfaces` and
+        // visibility transitions: never touch disposed `NSWindow` pointers or
+        // re-order a hidden/re-raised overlay back in.
+        if !pin_payload_is_current(surface_generation, order_epoch) || order_state() == ORDERED_OUT
+        {
+            settle_show(request, false);
+            return;
+        }
+
+        match action {
             ResolvedPinAction::Order { order, promoted } => {
                 for win_ptr in win_ptrs {
                     let win = win_ptr as *mut objc2::runtime::AnyObject;
@@ -2092,8 +2520,9 @@ fn dispatch_pin_above(
                             // already-frontmost cross-process target even after the relative
                             // ordering request. `orderFrontRegardless` does not activate the
                             // driver app. Use it only when the exact target is already the
-                            // frontmost visible normal window, so background browser actions
-                            // do not put the overlay above the user's foreground app.
+                            // frontmost visible normal window (and the overlay was not already
+                            // immediately above it), so background actions do not put the
+                            // overlay above the user's foreground app.
                             if raise_front {
                                 let _: () = objc2::msg_send![win, orderFrontRegardless];
                             }
@@ -2117,26 +2546,170 @@ fn dispatch_pin_above(
                 record_promoted_owner(promoted_owner.as_ref(), request, Some(promoted));
                 settle_show(request, true);
             }
+            ResolvedPinAction::AlreadyOrdered { promoted } => {
+                record_promoted_owner(promoted_owner.as_ref(), request, promoted);
+                settle_show(request, true);
+            }
             ResolvedPinAction::Skip => {
                 settle_show(request, false);
             }
         }
     }
 
-    let payload = Box::new(PinDispatchPayload {
-        win_ptrs,
-        target_wid,
-        request,
-        fallback_candidates,
-        promoted_owner,
+    let apply = Box::new(MainPinApply {
+        win_ptrs: payload.win_ptrs,
+        surface_generation: payload.surface_generation,
+        order_epoch: payload.order_epoch,
+        request: payload.request,
+        promoted_owner: payload.promoted_owner,
+        action,
+        _flight: PinFlightGuard,
     });
     unsafe {
         let main_queue = &raw const _dispatch_main_q as *const c_void;
         dispatch_async_f(
             main_queue,
-            Box::into_raw(payload) as *mut c_void,
-            reorder_cb,
+            Box::into_raw(apply) as *mut c_void,
+            apply_pin_cb,
         );
+    }
+}
+
+/// On unwind out of `run_pin_worker_loop`, settle any in-flight show request as
+/// not ordered so `OVERLAY_ORDER` cannot remain stuck in `SHOW_REQUESTED`, then
+/// release `in_flight` or reschedule the worker if a newer pin arrived.
+struct WorkerPanicGuard<'a, T, S, R>
+where
+    S: FnMut(Option<u64>, bool),
+    R: FnMut(),
+{
+    armed: bool,
+    request: Option<u64>,
+    coalescer: &'a PinCoalescer<T>,
+    settle: S,
+    reschedule: R,
+}
+
+impl<T, S, R> Drop for WorkerPanicGuard<'_, T, S, R>
+where
+    S: FnMut(Option<u64>, bool),
+    R: FnMut(),
+{
+    fn drop(&mut self) {
+        if self.armed {
+            (self.settle)(self.request, false);
+            if self.coalescer.complete_or_reschedule() {
+                (self.reschedule)();
+            }
+        }
+    }
+}
+
+fn run_pin_worker_thread(rx: std::sync::mpsc::Receiver<()>, mut run: impl FnMut()) {
+    while rx.recv().is_ok() {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut run)) {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic payload");
+            tracing::error!(panic = detail, "macOS cursor overlay: pin worker panicked");
+        }
+    }
+}
+
+fn run_pin_worker_loop() {
+    loop {
+        let Some(payload) = PIN_COALESCER.take_pending_or_finish() else {
+            break;
+        };
+        let mut panic_guard = WorkerPanicGuard {
+            armed: true,
+            request: payload.request,
+            coalescer: &PIN_COALESCER,
+            settle: settle_show,
+            reschedule: schedule_pin_worker,
+        };
+        if !pin_payload_is_current(payload.surface_generation, payload.order_epoch) {
+            settle_show(payload.request, false);
+            panic_guard.armed = false;
+            continue;
+        }
+        let already_ordered_in = payload.request.is_none() && order_state() == ORDERED_IN;
+        let action = resolve_pin_with_overlay_stack(
+            payload.target_wid,
+            &payload.fallback_candidates,
+            &payload.overlay_window_ids,
+            already_ordered_in,
+            crate::windows::visible_windows_without_spaces,
+            crate::apps::frontmost_pid,
+        );
+        match action {
+            ResolvedPinAction::Order { .. } | ResolvedPinAction::RaiseUnpinned { .. } => {
+                if !pin_payload_is_current(payload.surface_generation, payload.order_epoch) {
+                    settle_show(payload.request, false);
+                    panic_guard.armed = false;
+                    continue;
+                }
+                // Transfer `in_flight` ownership to `MainPinApply._flight` on `_dispatch_main_q`.
+                panic_guard.armed = false;
+                dispatch_apply_pin_on_main(payload, action);
+                break;
+            }
+            ResolvedPinAction::AlreadyOrdered { promoted } => {
+                record_promoted_owner(payload.promoted_owner.as_ref(), payload.request, promoted);
+                settle_show(payload.request, true);
+                panic_guard.armed = false;
+            }
+            ResolvedPinAction::Skip => {
+                settle_show(payload.request, false);
+                panic_guard.armed = false;
+            }
+        }
+    }
+}
+
+fn schedule_pin_worker() {
+    static WORKER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<()>>> =
+        std::sync::OnceLock::new();
+    let tx = WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        match std::thread::Builder::new()
+            .name("cua-overlay-pin".into())
+            .spawn(move || run_pin_worker_thread(rx, run_pin_worker_loop))
+        {
+            Ok(_) => Some(tx),
+            Err(error) => {
+                tracing::warn!("macOS cursor overlay: failed to spawn pin worker: {error}");
+                None
+            }
+        }
+    });
+    let disconnected = match tx {
+        Some(tx) => matches!(
+            tx.try_send(()),
+            Err(std::sync::mpsc::TrySendError::Disconnected(()))
+        ),
+        None => true,
+    };
+    if disconnected {
+        if let Some(cancelled) = PIN_COALESCER.cancel_pending_and_release_in_flight() {
+            settle_show(cancelled.request, false);
+        }
+    }
+}
+
+/// Order every overlay window above `target_wid` via a single-flight coalesced
+/// worker (resolving WindowServer stacking off `_dispatch_main_q`) followed by
+/// a single main-queue AppKit ordering step when the overlay is not already in
+/// the exact target slot.
+fn dispatch_pin_above(payload: PinDispatchPayload) {
+    if payload.target_wid == 0 && payload.fallback_candidates.is_empty() {
+        settle_show(payload.request, false);
+        return;
+    }
+    if PIN_COALESCER.enqueue(payload, merge_pin_payload) {
+        schedule_pin_worker();
     }
 }
 
@@ -2144,15 +2717,19 @@ fn dispatch_pin_above(
 
 /// macOS implementation of [`cursor_overlay::ZOrderEnforcer`].
 ///
-/// Holds the NSWindow pointer as a `usize` and dispatches the
-/// `orderWindow:relativeTo:` call to the main queue (AppKit must run on
-/// the main thread).
+/// Holds the NSWindow pointer as a `usize`, coalesces stacking resolution on a
+/// bounded background worker, and dispatches only the resolved
+/// `orderWindow:relativeTo:` call to the main queue (AppKit must run on the
+/// main thread).
 ///
 /// `target = None` is treated as a no-op here. Direct unpinned cursor commands
 /// raise the overlay once in the render loop, while this enforcer remains
 /// responsible only for target-relative ordering.
 struct MacZOrderEnforcer {
     win_ptrs: Vec<usize>,
+    overlay_window_ids: Vec<u32>,
+    surface_generation: u64,
+    order_epoch: u64,
     /// The show request this ordering settles; `None` for a repin.
     request: Option<u64>,
     fallback_candidates: Vec<(CursorKey, Option<u64>)>,
@@ -2162,13 +2739,16 @@ struct MacZOrderEnforcer {
 impl ZOrderEnforcer for MacZOrderEnforcer {
     fn reassert(&self, target: Option<u64>) {
         if let Some(wid) = target {
-            dispatch_pin_above(
-                self.win_ptrs.clone(),
-                wid,
-                self.request,
-                self.fallback_candidates.clone(),
-                self.promoted_owner.clone(),
-            );
+            dispatch_pin_above(PinDispatchPayload {
+                win_ptrs: self.win_ptrs.clone(),
+                overlay_window_ids: self.overlay_window_ids.clone(),
+                surface_generation: self.surface_generation,
+                order_epoch: self.order_epoch,
+                target_wid: wid,
+                request: self.request,
+                fallback_candidates: self.fallback_candidates.clone(),
+                promoted_owner: self.promoted_owner.clone(),
+            });
         }
         // target = None → no-op; see struct doc comment.
     }
@@ -2284,9 +2864,14 @@ mod tests {
     fn another_apps_activation_requests_a_repin_and_our_own_does_not() {
         let _serial = REPIN_TEST_LOCK.lock().unwrap();
         take_repin_request();
+        let gen0 = crate::apps::frontmost_pid_cache_generation();
         repin_on_application_activation(100, 100);
+        let gen1 = crate::apps::frontmost_pid_cache_generation();
+        assert_ne!(gen1, gen0);
         assert!(!take_repin_request());
         repin_on_application_activation(200, 100);
+        let gen2 = crate::apps::frontmost_pid_cache_generation();
+        assert_ne!(gen2, gen1);
         assert!(take_repin_request());
     }
 
@@ -3148,11 +3733,15 @@ mod tests {
         assert!(!map_needs_continuous_tick(&map));
         assert_eq!(map_next_theme_frame_wait(&map), None);
         assert_eq!(
-            parked_wait_timeout(false, map.idle_fade_wait(), None),
+            parked_wait_timeout(false, map.idle_fade_wait(), None, true),
             DISPLAY_CHECK_INTERVAL
         );
         assert_eq!(
-            parked_wait_timeout(true, map.idle_fade_wait(), None),
+            parked_wait_timeout(false, map.idle_fade_wait(), None, false),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            parked_wait_timeout(true, map.idle_fade_wait(), None, true),
             HOVER_POLL_INTERVAL
         );
 
@@ -3369,7 +3958,8 @@ mod tests {
             parked_wait_timeout(
                 false,
                 Some(Duration::from_secs(10)),
-                Some(Duration::from_millis(33))
+                Some(Duration::from_millis(33)),
+                true,
             ),
             Duration::from_millis(33)
         );
@@ -3377,13 +3967,18 @@ mod tests {
             parked_wait_timeout(
                 true,
                 Some(Duration::from_millis(120)),
-                Some(Duration::from_millis(500))
+                Some(Duration::from_millis(500)),
+                true,
             ),
             HOVER_POLL_INTERVAL
         );
         assert_eq!(
-            parked_wait_timeout(false, Some(Duration::ZERO), None),
+            parked_wait_timeout(false, Some(Duration::ZERO), None, true),
             MIN_PARKED_WAIT
+        );
+        assert_eq!(
+            parked_wait_timeout(false, None, None, false),
+            IDLE_PARKED_WAIT
         );
     }
 
@@ -3586,5 +4181,484 @@ mod tests {
         });
         assert_eq!(checked, vec![Some(30), Some(20)]);
         assert_eq!(candidates, vec![("sessB".to_owned(), Some(20))]);
+    }
+
+    #[test]
+    fn pin_coalescer_keeps_single_in_flight_and_preserves_show_request_and_final_target() {
+        let make_payload =
+            |target_wid, request, order_epoch, fallbacks: Vec<&str>| PinDispatchPayload {
+                win_ptrs: vec![0x1000],
+                overlay_window_ids: vec![500],
+                surface_generation: 1,
+                order_epoch,
+                target_wid,
+                request,
+                fallback_candidates: fallbacks
+                    .into_iter()
+                    .map(|k| (k.to_owned(), Some(99)))
+                    .collect(),
+                promoted_owner: request.map(|_| Arc::new(Mutex::new(None))),
+            };
+
+        let coalescer: PinCoalescer<PinDispatchPayload> = PinCoalescer::new();
+        assert!(!coalescer.is_in_flight());
+
+        // A show request followed by repins targeting newer windows keeps one
+        // worker slot, adopts the final target, and preserves `request` +
+        // fallback metadata.
+        assert!(coalescer.enqueue(
+            make_payload(10, Some(7), 1, vec!["sessB"]),
+            merge_pin_payload
+        ));
+        assert!(coalescer.is_in_flight());
+        assert!(!coalescer.enqueue(make_payload(20, None, 1, vec![]), merge_pin_payload));
+        assert!(!coalescer.enqueue(make_payload(30, None, 1, vec![]), merge_pin_payload));
+
+        let taken = coalescer.take_pending_or_finish().expect("pending payload");
+        assert_eq!(taken.target_wid, 30);
+        assert_eq!(taken.request, Some(7));
+        assert_eq!(taken.fallback_candidates.len(), 1);
+        assert!(taken.promoted_owner.is_some());
+        assert!(coalescer.is_in_flight());
+
+        // Arrival while in flight schedules one follow-up on completion.
+        assert!(!coalescer.enqueue(make_payload(40, None, 1, vec![]), merge_pin_payload));
+        assert!(coalescer.complete_or_reschedule());
+        let next = coalescer
+            .take_pending_or_finish()
+            .expect("follow-up payload");
+        assert_eq!(next.target_wid, 40);
+        assert_eq!(next.request, None);
+        assert!(!coalescer.complete_or_reschedule());
+        assert!(!coalescer.is_in_flight());
+
+        // A newer order epoch (e.g. hide + re-show) drops the stale request.
+        assert!(coalescer.enqueue(
+            make_payload(10, Some(8), 2, vec!["sessB"]),
+            merge_pin_payload
+        ));
+        assert!(!coalescer.enqueue(make_payload(50, None, 3, vec![]), merge_pin_payload));
+        let epoch_crossed = coalescer.take_pending_or_finish().expect("epoch payload");
+        assert_eq!(epoch_crossed.target_wid, 50);
+        assert_eq!(epoch_crossed.request, None);
+        assert!(epoch_crossed.fallback_candidates.is_empty());
+
+        // Cancelling clears pending without dropping in_flight until drained.
+        assert!(!coalescer.enqueue(make_payload(60, Some(9), 3, vec![]), merge_pin_payload));
+        let cancelled = coalescer.cancel_pending().expect("cancelled payload");
+        assert_eq!(cancelled.request, Some(9));
+        assert!(coalescer.is_in_flight());
+        assert!(coalescer.take_pending_or_finish().is_none());
+        assert!(!coalescer.is_in_flight());
+    }
+
+    #[test]
+    fn resolve_pin_with_overlay_stack_skips_when_already_immediately_above_target() {
+        let overlay_ids = [500u32];
+        // Frontmost target at z=10, overlay immediately above at z=11: skip
+        // both `orderWindow:relativeTo:` and `orderFrontRegardless` when
+        // already ordered in.
+        let ordered_above = vec![window(10, 42, 10), window(500, 1, 11)];
+        let action = resolve_pin_with_overlay_stack(
+            10,
+            &[],
+            &overlay_ids,
+            true,
+            || ordered_above.clone(),
+            || Some(42),
+        );
+        assert_eq!(action, ResolvedPinAction::AlreadyOrdered { promoted: None });
+
+        // Initial show (`already_ordered_in == false`) still orders in.
+        let initial = resolve_pin_with_overlay_stack(
+            10,
+            &[],
+            &overlay_ids,
+            false,
+            || ordered_above,
+            || Some(42),
+        );
+        assert_eq!(
+            initial,
+            ResolvedPinAction::Order {
+                order: PinOrder::Above {
+                    target_wid: 10,
+                    raise_front: true,
+                },
+                promoted: None,
+            }
+        );
+
+        // Intervening non-overlay window between target and overlay must reorder.
+        let intervening = vec![window(10, 42, 10), window(20, 99, 11), window(500, 1, 12)];
+        assert!(matches!(
+            resolve_pin_with_overlay_stack(
+                10,
+                &[],
+                &overlay_ids,
+                true,
+                || intervening,
+                || Some(99)
+            ),
+            ResolvedPinAction::Order {
+                order: PinOrder::Above {
+                    target_wid: 10,
+                    raise_front: false,
+                },
+                promoted: None,
+            }
+        ));
+
+        // Overlay behind target must reorder.
+        let behind = vec![window(500, 1, 9), window(10, 42, 10)];
+        assert!(matches!(
+            resolve_pin_with_overlay_stack(10, &[], &overlay_ids, true, || behind, || Some(42)),
+            ResolvedPinAction::Order { .. }
+        ));
+
+        // Multi-display: two overlays adjacent above target both skip; a
+        // missing second overlay forces reorder.
+        let dual_ok = vec![window(10, 42, 10), window(500, 1, 11), window(501, 1, 12)];
+        assert_eq!(
+            resolve_pin_with_overlay_stack(10, &[], &[500, 501], true, || dual_ok, || Some(42)),
+            ResolvedPinAction::AlreadyOrdered { promoted: None }
+        );
+        let dual_missing = vec![window(10, 42, 10), window(500, 1, 11)];
+        assert!(matches!(
+            resolve_pin_with_overlay_stack(
+                10,
+                &[],
+                &[500, 501],
+                true,
+                || dual_missing,
+                || Some(42),
+            ),
+            ResolvedPinAction::Order { .. }
+        ));
+
+        // `PinOrder::Below` skips when immediately below anchor and reorders otherwise.
+        let below_ok = vec![window(500, 1, 19), window(11, 99, 20), window(10, 42, 30)];
+        assert_eq!(
+            resolve_pin_with_overlay_stack(10, &[], &overlay_ids, true, || below_ok, || Some(99)),
+            ResolvedPinAction::AlreadyOrdered { promoted: None }
+        );
+        let below_gap = vec![
+            window(500, 1, 18),
+            window(12, 77, 19),
+            window(11, 99, 20),
+            window(10, 42, 30),
+        ];
+        assert!(matches!(
+            resolve_pin_with_overlay_stack(10, &[], &overlay_ids, true, || below_gap, || Some(99)),
+            ResolvedPinAction::Order {
+                order: PinOrder::Below { anchor_wid: 11 },
+                promoted: None,
+            }
+        ));
+    }
+
+    #[test]
+    fn event_driven_repin_predicate_ignores_continuous_float_when_ordered_in() {
+        // Resting float while ordered in with unchanged target stays false.
+        assert!(!should_check_pin(
+            false,
+            false,
+            false,
+            true,
+            Some(10),
+            Some(10),
+            true
+        ));
+        // Any event (message, refit, repin signal, or target change) flips true.
+        assert!(should_check_pin(
+            true,
+            false,
+            false,
+            true,
+            Some(10),
+            Some(10),
+            false
+        ));
+        assert!(should_check_pin(
+            false,
+            true,
+            false,
+            true,
+            Some(10),
+            Some(10),
+            false
+        ));
+        assert!(should_check_pin(
+            false,
+            false,
+            true,
+            true,
+            Some(10),
+            Some(10),
+            false
+        ));
+        assert!(should_check_pin(
+            false,
+            false,
+            false,
+            true,
+            Some(11),
+            Some(10),
+            false
+        ));
+        // Not yet ordered in during continuous ticks still checks.
+        assert!(should_check_pin(
+            false,
+            false,
+            false,
+            false,
+            Some(10),
+            Some(10),
+            true
+        ));
+    }
+
+    #[test]
+    fn display_layout_check_skips_when_reconfig_generation_is_unchanged() {
+        // Callback active, surfaces present, generation unchanged -> never poll.
+        assert!(!should_check_display_layout(
+            3,
+            3,
+            false,
+            false,
+            true,
+            Duration::from_secs(60),
+        ));
+        // Generation bump or explicit refit checks immediately.
+        assert!(should_check_display_layout(
+            4,
+            3,
+            false,
+            false,
+            true,
+            Duration::ZERO
+        ));
+        assert!(should_check_display_layout(
+            3,
+            3,
+            true,
+            false,
+            true,
+            Duration::ZERO
+        ));
+        // Callback unavailable or empty surfaces falls back to DISPLAY_CHECK_INTERVAL.
+        assert!(!should_check_display_layout(
+            3,
+            3,
+            false,
+            false,
+            false,
+            Duration::from_millis(100),
+        ));
+        assert!(should_check_display_layout(
+            3,
+            3,
+            false,
+            false,
+            false,
+            DISPLAY_CHECK_INTERVAL,
+        ));
+        assert!(!should_check_display_layout(
+            3,
+            3,
+            false,
+            true,
+            true,
+            Duration::from_millis(100),
+        ));
+        assert!(should_check_display_layout(
+            3,
+            3,
+            false,
+            true,
+            true,
+            DISPLAY_CHECK_INTERVAL,
+        ));
+    }
+
+    #[test]
+    fn hover_poll_is_throttled_to_interval() {
+        let t0 = Instant::now();
+        assert!(!hover_poll_due(false, None, t0));
+        assert!(hover_poll_due(true, None, t0));
+        assert!(!hover_poll_due(
+            true,
+            Some(t0),
+            t0 + Duration::from_millis(16)
+        ));
+        assert!(!hover_poll_due(
+            true,
+            Some(t0),
+            t0 + Duration::from_millis(79)
+        ));
+        assert!(hover_poll_due(true, Some(t0), t0 + HOVER_POLL_INTERVAL));
+    }
+
+    #[test]
+    fn pin_coalescer_cancel_pending_and_release_in_flight_is_atomic() {
+        let coalescer: PinCoalescer<(u64, Option<u64>)> = PinCoalescer::new();
+        assert!(coalescer.enqueue((10, Some(1)), |_, next| next));
+        assert!(coalescer.is_in_flight());
+
+        assert_eq!(
+            coalescer.cancel_pending_and_release_in_flight(),
+            Some((10, Some(1)))
+        );
+        assert!(!coalescer.is_in_flight());
+        assert_eq!(coalescer.take_pending_or_finish(), None);
+        assert!(!coalescer.is_in_flight());
+
+        assert!(coalescer.enqueue((20, None), |_, next| next));
+        assert_eq!(coalescer.take_pending_or_finish(), Some((20, None)));
+        assert!(coalescer.is_in_flight());
+        assert_eq!(coalescer.cancel_pending_and_release_in_flight(), None);
+        assert!(!coalescer.is_in_flight());
+        assert!(coalescer.enqueue((30, Some(2)), |_, next| next));
+    }
+
+    #[test]
+    fn worker_panic_guard_settles_show_reschedules_pending_and_worker_survives() {
+        // 1. Armed panic with no pending work settles SHOW_REQUESTED -> ORDERED_OUT
+        //    and releases in_flight without rescheduling.
+        let coalescer: PinCoalescer<u64> = PinCoalescer::new();
+        let order = AtomicU64::new((7 << 2) | SHOW_REQUESTED);
+        assert!(coalescer.enqueue(1, |_, next| next));
+        assert_eq!(coalescer.take_pending_or_finish(), Some(1));
+        let reschedules = std::cell::Cell::new(0usize);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = WorkerPanicGuard {
+                armed: true,
+                request: Some(7),
+                coalescer: &coalescer,
+                settle: |req, ordered| settle_show_in(&order, req, ordered),
+                reschedule: || reschedules.set(reschedules.get() + 1),
+            };
+            panic!("boom without pending");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(order.load(Ordering::Acquire), (7 << 2) | ORDERED_OUT);
+        assert_eq!(reschedules.get(), 0);
+        assert!(!coalescer.is_in_flight());
+
+        // 2. Armed panic with a newer pending item settles the panicked request,
+        //    keeps in_flight set, and reschedules exactly once.
+        let order = AtomicU64::new((8 << 2) | SHOW_REQUESTED);
+        assert!(coalescer.enqueue(2, |_, next| next));
+        assert_eq!(coalescer.take_pending_or_finish(), Some(2));
+        assert!(!coalescer.enqueue(3, |_, next| next));
+        let reschedules = std::cell::Cell::new(0usize);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = WorkerPanicGuard {
+                armed: true,
+                request: Some(8),
+                coalescer: &coalescer,
+                settle: |req, ordered| settle_show_in(&order, req, ordered),
+                reschedule: || reschedules.set(reschedules.get() + 1),
+            };
+            panic!("boom with pending");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(order.load(Ordering::Acquire), (8 << 2) | ORDERED_OUT);
+        assert_eq!(reschedules.get(), 1);
+        assert!(coalescer.is_in_flight());
+        assert_eq!(coalescer.take_pending_or_finish(), Some(3));
+
+        // 3. Disarmed guard does not settle, reschedule, or release in_flight.
+        let order = AtomicU64::new((9 << 2) | SHOW_REQUESTED);
+        let reschedules = std::cell::Cell::new(0usize);
+        {
+            let mut guard = WorkerPanicGuard {
+                armed: true,
+                request: Some(9),
+                coalescer: &coalescer,
+                settle: |req, ordered| settle_show_in(&order, req, ordered),
+                reschedule: || reschedules.set(reschedules.get() + 1),
+            };
+            guard.armed = false;
+        }
+        assert_eq!(order.load(Ordering::Acquire), (9 << 2) | SHOW_REQUESTED);
+        assert_eq!(reschedules.get(), 0);
+        assert!(coalescer.is_in_flight());
+
+        // 4. `run_pin_worker_thread` catches a panic, stays alive, and runs the
+        //    rescheduled payload delivered on `sync_channel(1)`.
+        let worker_coalescer = Arc::new(PinCoalescer::<(u64, Option<u64>)>::new());
+        let worker_order = Arc::new(AtomicU64::new((11 << 2) | SHOW_REQUESTED));
+        let completed = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let mut tx_for_reschedule = Some(tx.clone());
+        let wc = Arc::clone(&worker_coalescer);
+        let wo = Arc::clone(&worker_order);
+        let done = Arc::clone(&completed);
+
+        assert!(worker_coalescer.enqueue((100, Some(11)), |_, next| next));
+        tx.try_send(()).expect("initial wake");
+        drop(tx);
+
+        let handle = std::thread::spawn(move || {
+            run_pin_worker_thread(rx, || {
+                while let Some((wid, req)) = wc.take_pending_or_finish() {
+                    let mut guard = WorkerPanicGuard {
+                        armed: true,
+                        request: req,
+                        coalescer: &wc,
+                        settle: |r, ordered| settle_show_in(&wo, r, ordered),
+                        reschedule: || {
+                            if let Some(ref sender) = tx_for_reschedule {
+                                let _ = sender.try_send(());
+                            }
+                        },
+                    };
+                    if wid == 100 {
+                        assert!(!wc.enqueue((200, Some(12)), |_, next| next));
+                        panic!("simulated worker panic");
+                    }
+                    assert_eq!(wo.load(Ordering::Acquire), (11 << 2) | ORDERED_OUT);
+                    wo.store((12 << 2) | SHOW_REQUESTED, Ordering::Release);
+                    settle_show_in(&wo, req, true);
+                    done.lock().unwrap().push(wid);
+                    guard.armed = false;
+                    drop(guard);
+                    tx_for_reschedule.take();
+                }
+            });
+        });
+        handle.join().expect("worker thread must survive panic");
+        assert_eq!(*completed.lock().unwrap(), vec![200]);
+        assert_eq!(worker_order.load(Ordering::Acquire), (12 << 2) | ORDERED_IN);
+        assert!(!worker_coalescer.is_in_flight());
+    }
+
+    #[test]
+    fn pending_refit_bypasses_idle_park_after_wake_drain() {
+        assert!(!has_pending_refit(false, 3, 3));
+        assert!(has_pending_refit(true, 3, 3));
+        assert!(has_pending_refit(false, 4, 3));
+
+        let refit = cursor_overlay::Request::default();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(4);
+        let seen_generation = 5u64;
+        assert!(!refit.take());
+        refit.raise();
+        tx.try_send(OverlayMsg::Wake).expect("queue wake");
+        let _drained: Vec<_> = rx.try_iter().collect();
+        assert!(rx.try_recv().is_err());
+
+        assert!(has_pending_refit(
+            refit.is_raised(),
+            seen_generation,
+            seen_generation
+        ));
+        assert!(refit.take());
+        assert!(!has_pending_refit(
+            refit.is_raised(),
+            seen_generation,
+            seen_generation
+        ));
     }
 }

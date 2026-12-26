@@ -554,6 +554,8 @@ pub(crate) struct BackgroundGateOutcome {
     pub(crate) under_lock: bool,
     /// True when the gate retried at least once (i.e. paused between gathers).
     pub(crate) retried: bool,
+    /// Total gathers performed, including the initial attempt.
+    pub(crate) gathers: u32,
     /// The target `WindowDescription` observed by the final gather attempt.
     pub(crate) window: Option<crate::windows::WindowDescription>,
     /// The target app's `AXFocusedWindow` observed by the final gather attempt.
@@ -571,6 +573,31 @@ pub(crate) struct BackgroundGateRefusal {
     target: cua_driver_core::background_input::ExactWindowTarget,
     pub(crate) refusal: cua_driver_core::background_input::BackgroundRefusal,
     pub(crate) facts: cua_driver_core::background_input::BackgroundTargetFacts,
+    /// Total gathers performed, including the initial attempt.
+    pub(crate) gathers: u32,
+}
+
+/// AX-side background facts gathered concurrently with `px_frame` resolution
+/// (see `tools::click::Native::aim_at_pixel`) so attempt 1 does not repeat AX
+/// IPCs or pay a second `spawn_blocking` hop when already admitted.
+pub(crate) struct PreGatheredAx {
+    pub(crate) ax: crate::ax::exact_target::AxBackgroundFacts,
+    pub(crate) focused_window: Option<crate::ax::exact_target::AxWindowId>,
+    pub(crate) count_competing_keyboard: bool,
+    pub(crate) connected: bool,
+    pub(crate) epoch: u64,
+    pub(crate) windows_epoch: u64,
+    pub(crate) started: std::time::Instant,
+}
+
+fn action_counts_competing_keyboard(
+    action: cua_driver_core::background_input::BackgroundAction,
+) -> bool {
+    use cua_driver_core::background_input::BackgroundAction;
+    matches!(
+        action,
+        BackgroundAction::InsertText | BackgroundAction::GenericKey
+    )
 }
 
 impl From<BackgroundGateRefusal> for cua_driver_core::protocol::ToolResult {
@@ -591,13 +618,34 @@ fn decide_background_window(
     locked_input: bool,
     initial_window: Option<crate::windows::WindowDescription>,
 ) -> Result<BackgroundGateOutcome, BackgroundGateRefusal> {
+    decide_background_window_with_ax(
+        pid,
+        window_id,
+        element_ptr,
+        action,
+        locked_input,
+        initial_window,
+        None,
+    )
+}
+
+fn decide_background_window_with_ax(
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    action: cua_driver_core::background_input::BackgroundAction,
+    locked_input: bool,
+    initial_window: Option<crate::windows::WindowDescription>,
+    initial_ax: Option<PreGatheredAx>,
+) -> Result<BackgroundGateOutcome, BackgroundGateRefusal> {
     use cua_driver_core::background_input::{
         decide_background_input_under_lock, BackgroundInputDecision, ElementAncestry,
         ExactWindowTarget,
     };
     let target = ExactWindowTarget { pid, window_id };
     let mut source = LiveFactSource::for_action(pid, window_id, element_ptr, action, locked_input)
-        .with_initial_window(initial_window);
+        .with_initial_window(initial_window)
+        .with_initial_ax(initial_ax);
     let (facts, decision, report) = cua_driver_core::background_retry::decide_with_retry(
         &mut source,
         cua_driver_core::background_retry::RetryPolicy::DEFAULT,
@@ -626,6 +674,7 @@ fn decide_background_window(
         BackgroundInputDecision::Execute { .. } => Ok(BackgroundGateOutcome {
             under_lock,
             retried: report.gathers > 1,
+            gathers: report.gathers,
             window: source.last_window.take(),
             focused_window: source.last_focused_window.take(),
             gate_epoch: source.last_epoch,
@@ -636,7 +685,150 @@ fn decide_background_window(
             target,
             refusal,
             facts,
+            gathers: report.gathers,
         }),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RetryWindowSnapshot {
+    connected: bool,
+    epoch: u64,
+    windows_epoch: u64,
+}
+
+/// Choose whether `LiveFactSource::gather` may reuse a prior
+/// `WindowDescription` instead of calling `describe_window`. On retries, reuse
+/// is allowed only while the desktop observer remained connected across both
+/// attempts, both `epoch` (which advances on `Event::Configure` for
+/// `AXMoved`/`AXResized`) and `windows_epoch` are unchanged, and the prior
+/// gather observed `WindowServerOwnership::SamePid`.
+fn reusable_retry_window(
+    initial_window: Option<crate::windows::WindowDescription>,
+    prior_window: Option<&crate::windows::WindowDescription>,
+    prior_same_pid: bool,
+    prior: RetryWindowSnapshot,
+    current: RetryWindowSnapshot,
+) -> Option<crate::windows::WindowDescription> {
+    if let Some(window) = initial_window {
+        return Some(window);
+    }
+    if current.connected
+        && prior.connected
+        && prior_same_pid
+        && prior.epoch == current.epoch
+        && prior.windows_epoch == current.windows_epoch
+    {
+        return prior_window.cloned();
+    }
+    None
+}
+
+#[cfg(test)]
+mod retry_window_tests {
+    use super::{action_counts_competing_keyboard, reusable_retry_window, RetryWindowSnapshot};
+    use crate::windows::{WindowBounds, WindowDescription};
+    use cua_driver_core::background_input::BackgroundAction;
+
+    fn desc(window_id: u32, pid: i32) -> WindowDescription {
+        WindowDescription {
+            window_id,
+            pid,
+            app_name: "App".into(),
+            title: "Main".into(),
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        }
+    }
+
+    fn snap(connected: bool, epoch: u64, windows_epoch: u64) -> RetryWindowSnapshot {
+        RetryWindowSnapshot {
+            connected,
+            epoch,
+            windows_epoch,
+        }
+    }
+
+    #[test]
+    fn retry_reuses_prior_window_only_when_connected_same_pid_and_epoch_unchanged() {
+        let prior = desc(10, 42);
+        let initial = desc(10, 42);
+        assert!(reusable_retry_window(
+            Some(initial),
+            None,
+            false,
+            snap(false, 0, 0),
+            snap(false, 1, 9)
+        )
+        .is_some());
+        assert!(reusable_retry_window(
+            None,
+            Some(&prior),
+            true,
+            snap(true, 3, 5),
+            snap(true, 3, 5)
+        )
+        .is_some());
+        assert!(reusable_retry_window(
+            None,
+            Some(&prior),
+            false,
+            snap(true, 3, 5),
+            snap(true, 3, 5)
+        )
+        .is_none());
+        assert!(reusable_retry_window(
+            None,
+            Some(&prior),
+            true,
+            snap(false, 3, 5),
+            snap(true, 3, 5)
+        )
+        .is_none());
+        assert!(reusable_retry_window(
+            None,
+            Some(&prior),
+            true,
+            snap(true, 3, 5),
+            snap(false, 3, 5)
+        )
+        .is_none());
+        assert!(reusable_retry_window(
+            None,
+            Some(&prior),
+            true,
+            snap(true, 3, 5),
+            snap(true, 4, 5)
+        )
+        .is_none());
+        assert!(reusable_retry_window(
+            None,
+            Some(&prior),
+            true,
+            snap(true, 3, 5),
+            snap(true, 3, 6)
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn competing_keyboard_flag_matches_keyboard_actions() {
+        assert!(action_counts_competing_keyboard(
+            BackgroundAction::InsertText
+        ));
+        assert!(action_counts_competing_keyboard(
+            BackgroundAction::GenericKey
+        ));
+        assert!(!action_counts_competing_keyboard(
+            BackgroundAction::WindowPointer
+        ));
     }
 }
 
@@ -651,13 +843,16 @@ pub(crate) struct LiveFactSource {
     count_competing_keyboard: bool,
     count_locked_siblings: bool,
     started: std::time::Instant,
-    /// Optional `WindowDescription` reused only on the first gather attempt;
-    /// any subsequent retry reads fresh from WindowServer.
+    /// Optional `WindowDescription` reused on the first gather attempt.
     initial_window: Option<crate::windows::WindowDescription>,
+    /// Optional AX-side facts gathered concurrently for the first attempt.
+    initial_ax: Option<PreGatheredAx>,
     last_window: Option<crate::windows::WindowDescription>,
     last_focused_window: Option<crate::ax::exact_target::AxWindowId>,
     last_epoch: u64,
     last_windows_epoch: u64,
+    last_connected: bool,
+    last_window_same_pid: bool,
 }
 
 impl LiveFactSource {
@@ -670,10 +865,13 @@ impl LiveFactSource {
             count_locked_siblings: true,
             started: std::time::Instant::now(),
             initial_window: None,
+            initial_ax: None,
             last_window: None,
             last_focused_window: None,
             last_epoch: 0,
             last_windows_epoch: 0,
+            last_connected: false,
+            last_window_same_pid: false,
         }
     }
 
@@ -685,6 +883,14 @@ impl LiveFactSource {
         self
     }
 
+    fn with_initial_ax(mut self, initial_ax: Option<PreGatheredAx>) -> Self {
+        if let Some(ref pre) = initial_ax {
+            self.started = pre.started;
+        }
+        self.initial_ax = initial_ax;
+        self
+    }
+
     fn for_action(
         pid: i32,
         window_id: u32,
@@ -692,12 +898,8 @@ impl LiveFactSource {
         action: cua_driver_core::background_input::BackgroundAction,
         locked_input: bool,
     ) -> Self {
-        use cua_driver_core::background_input::BackgroundAction;
         Self {
-            count_competing_keyboard: matches!(
-                action,
-                BackgroundAction::InsertText | BackgroundAction::GenericKey
-            ),
+            count_competing_keyboard: action_counts_competing_keyboard(action),
             count_locked_siblings: locked_input,
             ..Self::new(pid, window_id, element_ptr)
         }
@@ -706,7 +908,42 @@ impl LiveFactSource {
 
 impl cua_driver_core::background_retry::FactSource for LiveFactSource {
     fn gather(&mut self) -> cua_driver_core::background_input::BackgroundTargetFacts {
+        use cua_driver_core::background_input::WindowServerOwnership;
+        if let Some(pre) = self.initial_ax.take() {
+            let window = self
+                .initial_window
+                .take()
+                .filter(|w| w.window_id == self.window_id)
+                .or_else(|| crate::windows::describe_window(self.window_id));
+            let facts = crate::ax::exact_target::assemble_background_facts(
+                self.pid,
+                window.as_ref(),
+                pre.ax,
+            );
+            self.last_window = window;
+            self.last_focused_window = pre.focused_window;
+            self.last_epoch = pre.epoch;
+            self.last_windows_epoch = pre.windows_epoch;
+            self.last_connected = pre.connected;
+            self.last_window_same_pid = facts.window_server == WindowServerOwnership::SamePid;
+            return facts;
+        }
         let snap = cua_driver_core::desktop_state::desktop().snapshot();
+        let reused_window = reusable_retry_window(
+            self.initial_window.take(),
+            self.last_window.as_ref(),
+            self.last_window_same_pid,
+            RetryWindowSnapshot {
+                connected: self.last_connected,
+                epoch: self.last_epoch,
+                windows_epoch: self.last_windows_epoch,
+            },
+            RetryWindowSnapshot {
+                connected: snap.connected,
+                epoch: snap.epoch,
+                windows_epoch: snap.windows_epoch,
+            },
+        );
         let (facts, window, focused_window) =
             crate::ax::exact_target::gather_background_facts_with_window(
                 self.pid,
@@ -714,12 +951,14 @@ impl cua_driver_core::background_retry::FactSource for LiveFactSource {
                 self.element_ptr,
                 self.count_competing_keyboard,
                 self.count_locked_siblings,
-                self.initial_window.take(),
+                reused_window,
             );
         self.last_window = window;
         self.last_focused_window = focused_window;
         self.last_epoch = snap.epoch;
         self.last_windows_epoch = snap.windows_epoch;
+        self.last_connected = snap.connected;
+        self.last_window_same_pid = facts.window_server == WindowServerOwnership::SamePid;
         facts
     }
     fn elapsed(&mut self) -> std::time::Duration {
@@ -784,6 +1023,14 @@ pub(crate) fn key_scope(
     pid: i32,
     window_id: Option<u32>,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, String> {
+    key_scope_with_focused(pid, window_id, None)
+}
+
+fn key_scope_with_focused(
+    pid: i32,
+    window_id: Option<u32>,
+    cached_focused: Option<(crate::ax::exact_target::AxWindowId, u64)>,
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, String> {
     match window_id {
         Some(wid) if crate::input::skylight::is_focus_without_raise_available() => {
             // GTK 3 on Quartz routes keys through the window of the event
@@ -794,8 +1041,19 @@ pub(crate) fn key_scope(
                 == Some(crate::input::pointer_toolkit::PointerReadingToolkit::GdkQuartz))
             .then(|| crate::input::appkit_activation::hold_active(pid, wid))
             .transpose()?;
-            let mut scope =
-                crate::input::skylight::enter_exact_window_key(pid as libc::pid_t, wid)?;
+            let initial_focused = if activation.is_some() {
+                None
+            } else {
+                cached_focused.and_then(|(window, epoch)| {
+                    let snap = cua_driver_core::desktop_state::desktop().snapshot();
+                    (snap.connected && snap.epoch == epoch).then_some(window)
+                })
+            };
+            let mut scope = crate::input::skylight::enter_exact_window_key_with_focused(
+                pid as libc::pid_t,
+                wid,
+                initial_focused,
+            )?;
             if let Some(lease) = activation {
                 scope.hold_activation(lease);
             }
@@ -813,10 +1071,26 @@ pub(crate) async fn acquire_key_scope(
     window_id: Option<u32>,
     foreground: bool,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
+    acquire_key_scope_with_focused(pid, window_id, foreground, None).await
+}
+
+/// Like [`acquire_key_scope`], reusing `cached_focused` on the initial
+/// `AXFocusedWindow` read when the desktop observer stays connected at the same
+/// epoch.
+pub(crate) async fn acquire_key_scope_with_focused(
+    pid: i32,
+    window_id: Option<u32>,
+    foreground: bool,
+    cached_focused: Option<(crate::ax::exact_target::AxWindowId, u64)>,
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
     let Some(wid) = window_id.filter(|_| !foreground) else {
         return Ok(None);
     };
-    match tokio::task::spawn_blocking(move || key_scope_or_refusal(pid, wid)).await {
+    match tokio::task::spawn_blocking(move || {
+        key_scope_or_refusal_with_focused(pid, wid, cached_focused)
+    })
+    .await
+    {
         Ok(scope) => scope,
         Err(error) => Err(cua_driver_core::protocol::ToolResult::error(format!(
             "Could not prepare the key window for pid {pid}: {error}"
@@ -830,7 +1104,15 @@ pub(crate) fn key_scope_or_refusal(
     pid: i32,
     wid: u32,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
-    match key_scope(pid, Some(wid)) {
+    key_scope_or_refusal_with_focused(pid, wid, None)
+}
+
+fn key_scope_or_refusal_with_focused(
+    pid: i32,
+    wid: u32,
+    cached_focused: Option<(crate::ax::exact_target::AxWindowId, u64)>,
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
+    match key_scope_with_focused(pid, Some(wid), cached_focused) {
         Ok(scope) => Ok(scope),
         Err(_) if crate::input::skylight::windowserver_connection_invalid() => {
             Err(windowserver_connection_refusal(pid, Some(wid)))
@@ -1015,16 +1297,74 @@ pub(crate) async fn gate_background_window(
     Result<BackgroundGateOutcome, BackgroundGateRefusal>,
     cua_driver_core::protocol::ToolResult,
 > {
+    gate_background_window_with_ax(
+        pid,
+        window_id,
+        element_ptr,
+        action,
+        locked_input,
+        initial_window,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn gate_background_window_with_ax(
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    action: cua_driver_core::background_input::BackgroundAction,
+    locked_input: bool,
+    initial_window: Option<crate::windows::WindowDescription>,
+    initial_ax: Option<PreGatheredAx>,
+) -> Result<
+    Result<BackgroundGateOutcome, BackgroundGateRefusal>,
+    cua_driver_core::protocol::ToolResult,
+> {
+    let needs_competing_keyboard = action_counts_competing_keyboard(action);
+    let initial_ax = initial_ax
+        .filter(|pre| !locked_input && pre.count_competing_keyboard == needs_competing_keyboard);
+    if element_ptr.is_none() && !locked_input {
+        if let (Some(desc), Some(pre)) = (&initial_window, &initial_ax) {
+            if desc.window_id == window_id {
+                use cua_driver_core::background_input::{
+                    decide_background_input, BackgroundInputDecision, ExactWindowTarget,
+                };
+                let facts = crate::ax::exact_target::assemble_background_facts(
+                    pid,
+                    Some(desc),
+                    pre.ax.clone(),
+                );
+                let target = ExactWindowTarget { pid, window_id };
+                if matches!(
+                    decide_background_input(target, &facts, action),
+                    BackgroundInputDecision::Execute { .. }
+                ) {
+                    return Ok(Ok(BackgroundGateOutcome {
+                        under_lock: false,
+                        retried: false,
+                        gathers: 1,
+                        window: initial_window,
+                        focused_window: pre.focused_window,
+                        gate_epoch: pre.epoch,
+                        gate_windows_epoch: pre.windows_epoch,
+                        facts,
+                    }));
+                }
+            }
+        }
+    }
     let element_guard =
         element_ptr.map(|ptr| unsafe { crate::ax::snapshot::RetainedElement::retain(ptr) });
     tokio::task::spawn_blocking(move || {
-        decide_background_window(
+        decide_background_window_with_ax(
             pid,
             window_id,
             element_guard.as_ref().map(|guard| guard.as_ptr()),
             action,
             locked_input,
             initial_window,
+            initial_ax,
         )
     })
     .await
@@ -1046,9 +1386,52 @@ pub(crate) async fn gate_from_snapshot(
     action: cua_driver_core::background_input::BackgroundAction,
     locked_input: bool,
 ) -> Result<bool, cua_driver_core::protocol::ToolResult> {
+    let mut gathers = 0u32;
+    gate_from_snapshot_with_ax(
+        snapshot,
+        pid,
+        window_id,
+        element_ptr,
+        action,
+        locked_input,
+        None,
+        &mut gathers,
+    )
+    .await
+}
+
+/// Like [`gate_from_snapshot`], optionally reusing AX facts gathered
+/// concurrently with `px_frame` and recording the total gather count into
+/// `gathers_out` on both admission and refusal.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn gate_from_snapshot_with_ax(
+    snapshot: &mut crate::windows::ActionWindowSnapshot,
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    action: cua_driver_core::background_input::BackgroundAction,
+    locked_input: bool,
+    initial_ax: Option<PreGatheredAx>,
+    gathers_out: &mut u32,
+) -> Result<bool, cua_driver_core::protocol::ToolResult> {
     let window = snapshot.cached_window_description(window_id).cloned();
-    let gate = gate_background_window(pid, window_id, element_ptr, action, locked_input, window);
-    let outcome = gate.await??;
+    let gate = gate_background_window_with_ax(
+        pid,
+        window_id,
+        element_ptr,
+        action,
+        locked_input,
+        window,
+        initial_ax,
+    );
+    let outcome = match gate.await? {
+        Ok(outcome) => outcome,
+        Err(refusal) => {
+            *gathers_out = refusal.gathers;
+            return Err(refusal.into());
+        }
+    };
+    *gathers_out = outcome.gathers;
     if outcome.retried {
         snapshot.invalidate_after_mutation();
     }

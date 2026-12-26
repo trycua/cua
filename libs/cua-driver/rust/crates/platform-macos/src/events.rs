@@ -365,15 +365,25 @@ fn invalidate_cache_for_ax_notification(name: &str, window_id: u64, is_non_windo
             if is_non_window_role {
                 return;
             }
+            let invalidates_parent = matches!(name, "AXUIElementDestroyed" | "AXWindowCreated");
             if let Ok(wid) = u32::try_from(window_id) {
                 if wid != 0 {
                     crate::windows::invalidate_window_description(wid);
+                    if invalidates_parent {
+                        crate::capture::invalidate_window_parent(wid);
+                    }
                 } else {
                     crate::windows::invalidate_window_description_cache();
+                    if invalidates_parent {
+                        crate::capture::invalidate_window_parent_cache();
+                    }
                 }
             }
         }
-        "AXSheetCreated" => crate::windows::invalidate_window_description_cache(),
+        "AXSheetCreated" => {
+            crate::windows::invalidate_window_description_cache();
+            crate::capture::invalidate_window_parent_cache();
+        }
         _ => {}
     }
 }
@@ -478,13 +488,20 @@ fn handle_raw_event(raw: RawAxEvent) {
             } else {
                 id
             };
+            if should_ignore_overlay_ax_event(pid, id, crate::cursor::overlay::is_overlay_window) {
+                return;
+            }
+            crate::cursor::overlay::request_repin();
             Event::Focus(Window { pid, id })
         }
         "AXApplicationActivated" | "AXApplicationDeactivated" => {
             crate::apps::invalidate_frontmost_pid_cache();
             Event::Configure(Window { pid, id: 0 })
         }
-        "AXFocusedWindowChanged" => Event::Configure(Window { pid, id: 0 }),
+        "AXFocusedWindowChanged" => {
+            crate::cursor::overlay::request_repin();
+            Event::Configure(Window { pid, id: 0 })
+        }
         // `_AXUIElementGetWindow` maps child controls (e.g. DOM text nodes
         // reflowing while typing in Electron) to their enclosing window id,
         // and Chromium can emit spurious AXMoved/AXResized notifications on
@@ -510,6 +527,7 @@ fn handle_raw_event(raw: RawAxEvent) {
                 .as_deref()
                 .and_then(|el| unsafe { bindings::copy_bool_attr(*el, "AXModal") });
             if ax_modal == Some(true) {
+                crate::cursor::overlay::request_repin();
                 Event::Modal(window)
             } else {
                 let window_id = id as u32;
@@ -534,6 +552,7 @@ fn handle_raw_event(raw: RawAxEvent) {
                     return;
                 }
                 if is_current_generation(raw.generation) {
+                    crate::cursor::overlay::request_repin();
                     desktop().notice(Event::Open(window), Some(rect));
                 }
                 return;
@@ -587,6 +606,7 @@ fn handle_raw_event(raw: RawAxEvent) {
         // or revoking an active focus loan.
         "AXSheetCreated" => {
             invalidate_cache_for_ax_notification("AXSheetCreated", id, false);
+            crate::cursor::overlay::request_repin();
             Event::WindowList
         }
         _ => return,

@@ -3,9 +3,7 @@
 
 //! Steps that the macOS action tools share.
 
-use cua_driver_core::desktop_state::{
-    desktop, spawn_blocking, DesktopMode, DesktopSnapshot, UndoWatch,
-};
+use cua_driver_core::desktop_state::{spawn_blocking, UndoWatch};
 use cua_driver_core::pacing::poll_until;
 use cua_driver_core::protocol::ToolResult;
 
@@ -37,28 +35,6 @@ pub(super) async fn run_input<T: Send + 'static>(
         })
 }
 
-/// Whether `frontmost_pid_cache` must be cleared after a guarded step.
-///
-/// Quiet background actions rely on the `NSWorkspace` observer and its safety
-/// TTL (plus explicit invalidations on driver-initiated focus mutations). Any
-/// action allowed to front its target, any `DesktopState` disconnect, any
-/// `focus_epoch` advance, or any observed foreground/window change clears the
-/// cache immediately.
-fn should_invalidate_frontmost(
-    suppressed_pid: Option<i32>,
-    foreground_mode: bool,
-    before: DesktopSnapshot,
-    after: DesktopSnapshot,
-    changes: Option<&Changes>,
-) -> bool {
-    suppressed_pid.is_none()
-        || foreground_mode
-        || !before.connected
-        || !after.connected
-        || after.focus_epoch != before.focus_epoch
-        || changes.is_some_and(|c| c.needs_restore() || c.earlier_foreground_changed)
-}
-
 /// Runs one blocking action while the user's app, `prior_front`, keeps the
 /// keyboard, and reports the windows the action changed. `suppressed_pid` is
 /// the app whose self-activation is undone, `None` when the action may front
@@ -70,8 +46,6 @@ pub(super) async fn run_guarded<T: Send + 'static>(
     windows: &mut OnScreenWindows,
     action: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> (anyhow::Result<T>, Changes) {
-    let before = desktop().snapshot();
-    let foreground_mode = DesktopMode::foreground();
     let snapshot = WindowChangeDetector::snapshot_with_windows(prior_front, windows);
     let stack = windows.as_deref().map(stacked);
     let result = KEY_FOCUS
@@ -80,21 +54,9 @@ pub(super) async fn run_guarded<T: Send + 'static>(
         })
         .await
         .unwrap_or_else(|error| Err(anyhow::anyhow!("task error: {error}")));
-    let after_action = desktop().snapshot();
-    if should_invalidate_frontmost(suppressed_pid, foreground_mode, before, after_action, None) {
-        apps::invalidate_frontmost_pid_cache();
-    }
+    apps::invalidate_frontmost_pid_cache();
     let changes = snapshot.detect_async().await;
-    let after_detect = desktop().snapshot();
-    if should_invalidate_frontmost(
-        suppressed_pid,
-        foreground_mode,
-        after_action,
-        after_detect,
-        Some(&changes),
-    ) {
-        apps::invalidate_frontmost_pid_cache();
-    }
+    apps::invalidate_frontmost_pid_cache();
     (result, changes)
 }
 
@@ -268,11 +230,7 @@ fn user_focus_needs_restore(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        should_invalidate_frontmost, should_pin_overlay_after_enter, user_focus_needs_restore,
-    };
-    use crate::window_change_detector::{Changes, WindowEvent};
-    use cua_driver_core::desktop_state::DesktopSnapshot;
+    use super::{should_pin_overlay_after_enter, user_focus_needs_restore};
 
     /// Bench v2: re-posting the focus record to a user window that stayed key
     /// re-activated the user's app after every background pixel click.
@@ -294,119 +252,5 @@ mod tests {
         assert!(!should_pin_overlay_after_enter(42, Some(7), false));
         assert!(should_pin_overlay_after_enter(42, None, true));
         assert!(should_pin_overlay_after_enter(42, Some(7), true));
-    }
-
-    #[test]
-    fn guarded_action_invalidates_frontmost_only_when_focus_may_have_moved() {
-        let snap = |connected, focus_epoch| DesktopSnapshot {
-            connected,
-            focus_epoch,
-            ..DesktopSnapshot::default()
-        };
-        let quiet = snap(true, 10);
-        let no_change = Changes::no_change();
-        let deferred = Changes::deferred();
-
-        // Quiet connected background steps keep the cached frontmost pid.
-        assert!(!should_invalidate_frontmost(
-            Some(42),
-            false,
-            quiet,
-            quiet,
-            None
-        ));
-        assert!(!should_invalidate_frontmost(
-            Some(42),
-            false,
-            quiet,
-            quiet,
-            Some(&no_change)
-        ));
-        assert!(!should_invalidate_frontmost(
-            Some(42),
-            false,
-            quiet,
-            quiet,
-            Some(&deferred)
-        ));
-
-        // Actions allowed to front, foreground mode, disconnects, and epoch changes invalidate.
-        assert!(should_invalidate_frontmost(
-            None,
-            false,
-            quiet,
-            quiet,
-            Some(&no_change)
-        ));
-        assert!(should_invalidate_frontmost(
-            Some(42),
-            true,
-            quiet,
-            quiet,
-            Some(&no_change)
-        ));
-        assert!(should_invalidate_frontmost(
-            Some(42),
-            false,
-            snap(false, 10),
-            quiet,
-            Some(&no_change)
-        ));
-        assert!(should_invalidate_frontmost(
-            Some(42),
-            false,
-            quiet,
-            snap(false, 10),
-            Some(&no_change)
-        ));
-        assert!(should_invalidate_frontmost(
-            Some(42),
-            false,
-            quiet,
-            snap(true, 11),
-            Some(&no_change)
-        ));
-
-        // Observed foreground or window changes invalidate.
-        let fg_changed = Changes {
-            foreground_changed: true,
-            ..Changes::no_change()
-        };
-        assert!(should_invalidate_frontmost(
-            Some(42),
-            false,
-            quiet,
-            quiet,
-            Some(&fg_changed)
-        ));
-
-        let earlier_fg = Changes {
-            earlier_foreground_changed: true,
-            ..Changes::no_change()
-        };
-        assert!(should_invalidate_frontmost(
-            Some(42),
-            false,
-            quiet,
-            quiet,
-            Some(&earlier_fg)
-        ));
-
-        let new_window = Changes {
-            new_windows: vec![WindowEvent {
-                window_id: 7,
-                pid: 42,
-                app_name: "App".to_owned(),
-                title: "Dialog".to_owned(),
-            }],
-            ..Changes::no_change()
-        };
-        assert!(should_invalidate_frontmost(
-            Some(42),
-            false,
-            quiet,
-            quiet,
-            Some(&new_window)
-        ));
     }
 }

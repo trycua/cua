@@ -1143,7 +1143,7 @@ fn lock_frontmost_pid_cache(
 /// Immediately invalidate the cached frontmost process pid (called on
 /// `NSWorkspace` activation/deactivation/hide/terminate/session notifications,
 /// AX activation events, driver-initiated focus or activation changes, and
-/// focus-mutating or foreground input dispatch).
+/// mutating input dispatch).
 pub(crate) fn invalidate_frontmost_pid_cache() {
     lock_frontmost_pid_cache(frontmost_pid_cache()).invalidate();
 }

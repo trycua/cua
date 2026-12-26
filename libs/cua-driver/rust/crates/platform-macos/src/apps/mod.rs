@@ -1135,6 +1135,7 @@ fn lock_frontmost_pid_cache(
 /// mutating input dispatch).
 pub(crate) fn invalidate_frontmost_pid_cache() {
     lock_frontmost_pid_cache(frontmost_pid_cache()).invalidate();
+    crate::windows::invalidate_window_description_cache();
 }
 
 fn install_frontmost_pid_observer() {

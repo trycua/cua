@@ -764,6 +764,7 @@ fn invalidate_active_display_cache() {
     lock_active_display_cache(active_display_cache()).invalidate();
     invalidate_shareable_content_cache();
     crate::input::skylight::invalidate_space_cache();
+    crate::windows::invalidate_window_description_cache();
 }
 
 unsafe extern "C" fn display_reconfiguration_callback(

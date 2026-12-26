@@ -843,6 +843,25 @@ fn lock_managed_space_cache(
 /// session activation).
 pub(crate) fn invalidate_space_cache() {
     lock_managed_space_cache(managed_space_cache()).invalidate();
+    crate::windows::invalidate_window_description_cache();
+}
+
+fn cached_all_displays_single_space_at(
+    cache: &Mutex<ManagedSpaceCache>,
+    ttl: Duration,
+    now: Instant,
+) -> bool {
+    let guard = lock_managed_space_cache(cache);
+    if !guard.observer_installed {
+        return false;
+    }
+    let Some(entry) = guard.entry.as_ref() else {
+        return false;
+    };
+    let age = now
+        .checked_duration_since(entry.fetched_at)
+        .unwrap_or(Duration::ZERO);
+    age < ttl && entry.managed.all_displays_single_space
 }
 
 fn install_active_space_observers_with(
@@ -1162,6 +1181,35 @@ impl SpaceQuery {
 
     pub(crate) fn current_space_id(&self) -> Option<u64> {
         self.current_space_id
+    }
+
+    /// Return `true` when the event-invalidated managed-display Space cache is
+    /// already warm (within `MANAGED_SPACE_CACHE_TTL` with observers installed)
+    /// and reports that every managed display has exactly one Space.
+    ///
+    /// Performs zero WindowServer, SkyLight, or AppKit calls.
+    pub(crate) fn cached_all_displays_single_space() -> bool {
+        cached_all_displays_single_space_at(
+            managed_space_cache(),
+            MANAGED_SPACE_CACHE_TTL,
+            Instant::now(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_single_space_cache_for_test(single_space: bool) {
+        let mut guard = lock_managed_space_cache(managed_space_cache());
+        guard.observer_installed = true;
+        guard.generation = guard.generation.wrapping_add(1);
+        let mut managed = ManagedDisplaySpaces::default();
+        managed.display_current_space.insert("Main".into(), 1);
+        managed.space_to_display_current_space.insert(1, 1);
+        managed.all_displays_single_space = single_space;
+        guard.entry = Some(CachedManagedSpaces {
+            fetched_at: Instant::now(),
+            current_space_id: Some(1),
+            managed: Arc::new(managed),
+        });
     }
 
     /// True when every managed display has exactly one Space and it matches

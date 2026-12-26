@@ -53,29 +53,38 @@ impl OsBackend for Native {
         &crate::browser::MacOsBrowserPlatform
     }
     async fn cursor(&self, command: CursorCommand) -> ToolResult {
+        let _invalidate = matches!(command, CursorCommand::Set { .. })
+            .then(crate::windows::InvalidateWindowCacheGuard::new);
         super::cursor_tools::controls(&self.state)
             .apply(command)
             .await
     }
     async fn click(&self, input: Input<Self, Click>) -> ToolResult {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         self.deliver_click(input).await
     }
     async fn hover(&self, hover: Hover) -> ToolResult {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         self.move_pointer(hover).await
     }
     async fn press_key(&self, input: Input<Self, Key>) -> ToolResult {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         self.deliver_press_key(input).await
     }
     async fn type_text(&self, input: Input<Self, Text>) -> ToolResult {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         self.deliver_type_text(input).await
     }
     async fn scroll(&self, input: Input<Self, Scroll>) -> ToolResult {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         self.deliver_scroll(input).await
     }
     async fn drag(&self, drag: Drag) -> ToolResult {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         self.deliver_drag(drag).await
     }
     async fn set_value(&self, input: Input<Self, String>) -> ToolResult {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         self.deliver_set_value(input).await
     }
     const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits =
@@ -108,6 +117,7 @@ impl OsBackend for Native {
         super::list_windows::windows(filter)
     }
     async fn activate(&self, target: ActivateWindow) -> ToolResult {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         self.bring_to_front(target).await
     }
     fn applications(&self) -> AppList {
@@ -131,15 +141,19 @@ impl OsBackend for Native {
             .collect()
     }
     async fn launch(&self, launch: Launch) -> ToolResult {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         super::launch_app::launch(launch).await
     }
     async fn kill(&self, pid: u32) -> ToolResult {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         super::kill_app::kill(pid).await
     }
     fn set_frame(&self, input: SetWindowFrameInput) -> Result<FrameReadback, String> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         super::set_window_frame::set_frame(input)
     }
     async fn menu(&self, menu: Menu) -> ToolResult {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         super::invoke_menu::menu(menu).await
     }
     fn default_window(&self, pid: u32) -> Option<u64> {

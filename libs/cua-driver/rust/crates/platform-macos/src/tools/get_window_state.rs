@@ -41,6 +41,171 @@ const POST_CAPTURE_PROBE_BUDGET: std::time::Duration = std::time::Duration::from
 const BACKGROUND_FACTS_REMOTE_TOKEN_CAP: std::time::Duration =
     std::time::Duration::from_millis(300);
 
+/// Hard ceiling on a single cache-miss `preflight_window_owner` lookup.
+/// Reuses the default `capture_timeout_ms` so a large caller-supplied timeout
+/// cannot stall preflight indefinitely behind WindowServer.
+const MAX_PREFLIGHT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(cua_driver_core::tool_schema::CAPTURE_TIMEOUT_MS_DEFAULT);
+
+fn preflight_timeout_budget(
+    should_capture: bool,
+    want_tree: bool,
+    timeout_ms: u64,
+    capture_timeout_ms: u64,
+) -> std::time::Duration {
+    let raw_ms = match (should_capture, want_tree) {
+        (true, _) => capture_timeout_ms,
+        (false, true) => timeout_ms,
+        (false, false) => timeout_ms.min(capture_timeout_ms),
+    };
+    std::time::Duration::from_millis(raw_ms).min(MAX_PREFLIGHT_TIMEOUT)
+}
+
+type PreflightResult = (
+    crate::windows::WindowOwner,
+    Option<bool>,
+    Option<crate::windows::WindowDescription>,
+);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreflightError {
+    TimedOut { busy: bool },
+    Failed(String),
+}
+
+/// Single-flight gate for blocking cache-miss `preflight_window_owner` workers.
+/// Keeps at most one dedicated thread blocked inside WindowServer so stalled
+/// callers cannot pile up threads or starve Tokio's blocking pool.
+fn preflight_gate() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static GATE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    GATE.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+}
+
+async fn run_preflight_with_gate<C, L>(
+    gate: &std::sync::Arc<tokio::sync::Semaphore>,
+    budget: std::time::Duration,
+    try_cached: C,
+    live_lookup: L,
+) -> Result<(PreflightResult, bool), PreflightError>
+where
+    C: Fn() -> Option<PreflightResult>,
+    L: FnOnce() -> PreflightResult + Send + 'static,
+{
+    if let Some(hit) = try_cached() {
+        return Ok((hit, true));
+    }
+    if budget.is_zero() {
+        return Err(PreflightError::TimedOut {
+            busy: gate.available_permits() == 0,
+        });
+    }
+    let deadline = std::time::Instant::now() + budget;
+    let permit =
+        match tokio::time::timeout(budget, std::sync::Arc::clone(gate).acquire_owned()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => return Err(PreflightError::Failed("preflight gate closed".into())),
+            Err(_) => return Err(PreflightError::TimedOut { busy: true }),
+        };
+    // Re-check the cache after acquiring the gate: a prior in-flight lookup
+    // for the same window may have just populated it.
+    if let Some(hit) = try_cached() {
+        return Ok((hit, true));
+    }
+    let Some(remaining) = remaining_until(deadline) else {
+        return Err(PreflightError::TimedOut { busy: true });
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if let Err(error) = std::thread::Builder::new()
+        .name("cua-window-preflight".into())
+        .spawn(move || {
+            // Reverse declaration order drops `permit` before `tx` on unwind so
+            // the next waiter sees the gate open immediately.
+            let tx = tx;
+            let permit = permit;
+            let result = live_lookup();
+            drop(permit);
+            let _ = tx.send(result);
+        })
+    {
+        return Err(PreflightError::Failed(format!(
+            "could not spawn preflight worker: {error}"
+        )));
+    }
+    match tokio::time::timeout(remaining, rx).await {
+        Ok(Ok(result)) => Ok((result, false)),
+        Ok(Err(_)) => Err(PreflightError::Failed(
+            "preflight worker exited without a result".into(),
+        )),
+        Err(_) => Err(PreflightError::TimedOut { busy: false }),
+    }
+}
+
+async fn preflight_window_owner_bounded(
+    pid: i32,
+    window_id: u32,
+    budget: std::time::Duration,
+) -> Result<(PreflightResult, bool), PreflightError> {
+    run_preflight_with_gate(
+        preflight_gate(),
+        budget,
+        move || crate::windows::try_cached_preflight_window_owner(pid, window_id),
+        move || crate::windows::preflight_window_owner_live(pid, window_id),
+    )
+    .await
+}
+
+async fn preflight_window_owner_live_bounded(
+    pid: i32,
+    window_id: u32,
+    budget: std::time::Duration,
+) -> Result<PreflightResult, PreflightError> {
+    run_preflight_with_gate(
+        preflight_gate(),
+        budget,
+        || None,
+        move || crate::windows::preflight_window_owner_live(pid, window_id),
+    )
+    .await
+    .map(|(result, _)| result)
+}
+
+fn preflight_timeout_error(
+    pid: i32,
+    window_id: u32,
+    budget: std::time::Duration,
+    preflight_ms: u64,
+    busy: bool,
+) -> ToolResult {
+    let budget_ms = budget.as_millis().min(u128::from(u64::MAX)) as u64;
+    let reason = if busy {
+        format!(
+            "WindowServer was still busy with an earlier window ownership lookup after              {budget_ms} ms"
+        )
+    } else {
+        format!(
+            "window ownership preflight for window_id {window_id} timed out waiting for              WindowServer after {budget_ms} ms"
+        )
+    };
+    let suggestion = "WindowServer is temporarily busy; retry get_window_state shortly or                       call list_windows once it responds.";
+    ToolResult::error(format!("{reason}. {suggestion}")).with_structured(serde_json::json!({
+        "code": "windowserver_busy",
+        "reason": "preflight_timed_out",
+        "preflight_timed_out": true,
+        "retryable": true,
+        "pid": pid,
+        "window_id": window_id,
+        "budget_ms": budget_ms,
+        "preflight_ms": preflight_ms,
+        "worker_busy": busy,
+        "suggestion": suggestion,
+        "timings_ms": {
+            "preflight": preflight_ms,
+            "total": preflight_ms,
+        },
+    }))
+}
+
 /// Outcome of a deadline-bounded blocking probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BoundedRead<T> {
@@ -1459,23 +1624,43 @@ impl super::backend::Native {
         // `com.apple.appkit.xpc.openAndSavePanelService`, so the owner-mismatch
         // shape is routine, and the caller must be told the real owner pid.
         let preflight_started = std::time::Instant::now();
-        let (owner, on_current_space, preflight_description) =
-            match tokio::task::spawn_blocking(move || {
-                crate::windows::preflight_window_owner(pid, window_id)
-            })
-            .await
-            {
+        let preflight_budget =
+            preflight_timeout_budget(should_capture, want_tree, timeout_ms, capture_timeout_ms);
+        let ((owner, on_current_space, preflight_description), preflight_from_cache) =
+            match preflight_window_owner_bounded(pid, window_id, preflight_budget).await {
                 Ok(preflight) => preflight,
-                Err(e) => {
+                Err(PreflightError::TimedOut { busy }) => {
+                    let preflight_ms = elapsed_ms(preflight_started);
+                    tracing::warn!(
+                        pid,
+                        window_id,
+                        budget_ms = preflight_budget.as_millis() as u64,
+                        preflight_ms,
+                        worker_busy = busy,
+                        "get_window_state preflight timed out"
+                    );
+                    return preflight_timeout_error(
+                        pid,
+                        window_id,
+                        preflight_budget,
+                        preflight_ms,
+                        busy,
+                    );
+                }
+                Err(PreflightError::Failed(e)) => {
                     return ToolResult::error(format!(
                         "window ownership lookup for window_id {window_id} failed: {e}"
                     ))
                 }
             };
         if let Some(scope) = crate::ax::window_scope::scope_from_owner(&owner) {
+            crate::windows::invalidate_window_description(window_id);
             if let Some(refusal) = window_scope_refusal(pid, window_id, &scope) {
                 return refusal;
             }
+        }
+        if let Some(ref desc) = preflight_description {
+            crate::events::adopt_observed_window(desc);
         }
         let off_space = on_current_space == Some(false);
         let preflight_ms = elapsed_ms(preflight_started);
@@ -1559,9 +1744,51 @@ impl super::backend::Native {
         // The window can close, or its CGWindow can be re-parented onto another
         // process, between the pre-flight and the walk. Re-apply the same
         // refusals against what the walk actually observed.
-        let window_scope = tree_result.as_ref().and_then(|r| r.window_scope.clone());
+        let mut window_scope = tree_result.as_ref().and_then(|r| r.window_scope.clone());
+        if preflight_from_cache
+            && matches!(
+                window_scope,
+                Some(crate::ax::WindowScope::AxUnresolved { .. })
+            )
+        {
+            // A cached preflight hit was not corroborated by the AX walk (the
+            // window may have closed or changed owner since it was cached).
+            // Evict the entry and confirm live ownership before accepting an
+            // unresolved scope.
+            crate::windows::invalidate_window_description(window_id);
+            let verify_started = std::time::Instant::now();
+            let verify_budget = preflight_budget
+                .saturating_sub(std::time::Duration::from_millis(preflight_ms))
+                .max(POST_CAPTURE_PROBE_BUDGET);
+            match preflight_window_owner_live_bounded(pid, window_id, verify_budget).await {
+                Ok((live_owner, _, _)) => {
+                    if let Some(live_scope) = crate::ax::window_scope::scope_from_owner(&live_owner)
+                    {
+                        window_scope = Some(live_scope);
+                    }
+                }
+                Err(PreflightError::TimedOut { busy }) => {
+                    let elapsed = elapsed_ms(verify_started);
+                    tracing::warn!(
+                        pid,
+                        window_id,
+                        budget_ms = verify_budget.as_millis() as u64,
+                        preflight_ms = elapsed,
+                        worker_busy = busy,
+                        "get_window_state cached-preflight ownership revalidation timed out"
+                    );
+                    return preflight_timeout_error(pid, window_id, verify_budget, elapsed, busy);
+                }
+                Err(PreflightError::Failed(e)) => {
+                    return ToolResult::error(format!(
+                        "window ownership lookup for window_id {window_id} failed: {e}"
+                    ));
+                }
+            }
+        }
         if let Some(ref scope) = window_scope {
             if let Some(refusal) = window_scope_refusal(pid, window_id, scope) {
+                crate::windows::invalidate_window_description(window_id);
                 return refusal;
             }
         }
@@ -1652,8 +1879,42 @@ impl super::backend::Native {
                 lookup_elapsed_ms,
             );
             live_lookup = Some(described);
+            if preflight_from_cache {
+                if let Some(BoundedRead::Resolved(live_info)) = live_lookup.as_ref() {
+                    match live_info {
+                        Some(info) if info.pid != pid => {
+                            crate::windows::invalidate_window_description(window_id);
+                            let scope = crate::ax::WindowScope::OwnerPidMismatch {
+                                owner_pid: info.pid,
+                                owner_app_name: info.app_name.clone(),
+                            };
+                            if let Some(refusal) = window_scope_refusal(pid, window_id, &scope) {
+                                return refusal;
+                            }
+                        }
+                        None if !want_tree => {
+                            crate::windows::invalidate_window_description(window_id);
+                            if let Some(refusal) = window_scope_refusal(
+                                pid,
+                                window_id,
+                                &crate::ax::WindowScope::NotFound,
+                            ) {
+                                return refusal;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             match bounds_result {
                 Err((error, trace)) => {
+                    if matches!(
+                        error,
+                        super::px_frame::PxFrameError::FrameMismatch { .. }
+                            | super::px_frame::PxFrameError::WindowNotFound { .. }
+                    ) {
+                        crate::windows::invalidate_window_description(window_id);
+                    }
                     capture_trace = trace;
                     tracing::warn!(
                         "Screenshot frame could not be verified for window {window_id}: {error:?}"
@@ -1754,6 +2015,13 @@ impl super::backend::Native {
                             Some(shot)
                         }
                         (Err(e), trace, encoded_ms) => {
+                            if matches!(
+                                e,
+                                super::px_frame::PxFrameError::FrameMismatch { .. }
+                                    | super::px_frame::PxFrameError::WindowNotFound { .. }
+                            ) {
+                                crate::windows::invalidate_window_description(window_id);
+                            }
                             capture_trace = trace;
                             encode_ms = encoded_ms;
                             tracing::warn!(
@@ -1887,6 +2155,32 @@ impl super::backend::Native {
             BoundedRead::Resolved(info) => info.as_ref(),
             BoundedRead::TimedOut => None,
         };
+        if let Some(live_info) = live {
+            if live_info.pid != pid {
+                crate::windows::invalidate_window_description(window_id);
+                if preflight_from_cache {
+                    let scope = crate::ax::WindowScope::OwnerPidMismatch {
+                        owner_pid: live_info.pid,
+                        owner_app_name: live_info.app_name.clone(),
+                    };
+                    if let Some(refusal) = window_scope_refusal(pid, window_id, &scope) {
+                        return refusal;
+                    }
+                }
+            } else {
+                crate::events::adopt_observed_window(live_info);
+            }
+        } else if preflight_from_cache
+            && matches!(live_lookup, BoundedRead::Resolved(None))
+            && !scope_matched
+        {
+            crate::windows::invalidate_window_description(window_id);
+            if let Some(refusal) =
+                window_scope_refusal(pid, window_id, &crate::ax::WindowScope::NotFound)
+            {
+                return refusal;
+            }
+        }
         // The size the image was validated against, or the live one when this
         // read took no image. Both use the live display's scale; omit geometry
         // (fail closed) if the display-scale lookup exceeds the post-capture
@@ -5927,5 +6221,197 @@ mod post_capture_facts_tests {
         let mut tiny = desc(1, PID, 0, true);
         tiny.bounds.width = 1.9;
         assert!(!is_visible_layer0_window(&tiny, PID));
+    }
+
+    #[test]
+    fn preflight_timeout_budget_tracks_call_budget_and_caps_at_default_capture_timeout() {
+        assert_eq!(
+            preflight_timeout_budget(true, true, 1_000, 5_000),
+            std::time::Duration::from_millis(5_000)
+        );
+        assert_eq!(
+            preflight_timeout_budget(true, true, 1_000, 1_500),
+            std::time::Duration::from_millis(1_500)
+        );
+        assert_eq!(
+            preflight_timeout_budget(true, false, 1_000, 30_000),
+            MAX_PREFLIGHT_TIMEOUT
+        );
+        assert_eq!(
+            preflight_timeout_budget(false, true, 1_000, 5_000),
+            std::time::Duration::from_millis(1_000)
+        );
+        assert_eq!(
+            preflight_timeout_budget(false, true, 120_000, 5_000),
+            MAX_PREFLIGHT_TIMEOUT
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_with_gate_returns_cached_hit_without_acquiring_or_calling_live() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let _held = gate.clone().acquire_owned().await.unwrap();
+        let expected = desc(WID, PID, 0, true);
+        let expected_clone = expected.clone();
+        let (result, from_cache) = run_preflight_with_gate(
+            &gate,
+            std::time::Duration::from_millis(50),
+            move || {
+                Some((
+                    crate::windows::WindowOwner::SamePid,
+                    Some(true),
+                    Some(expected_clone.clone()),
+                ))
+            },
+            || panic!("cached preflight hit must not invoke live lookup"),
+        )
+        .await
+        .expect("cached hit");
+        assert!(from_cache);
+        assert_eq!(
+            result,
+            (
+                crate::windows::WindowOwner::SamePid,
+                Some(true),
+                Some(expected)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_with_gate_bounds_stalled_miss_and_prevents_thread_pileup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let s1 = Arc::clone(&spawns);
+        let started = std::time::Instant::now();
+        let first = run_preflight_with_gate(
+            &gate,
+            std::time::Duration::from_millis(50),
+            || None,
+            move || {
+                s1.fetch_add(1, Ordering::AcqRel);
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
+                (crate::windows::WindowOwner::Unknown, None, None)
+            },
+        )
+        .await;
+        assert_eq!(first, Err(PreflightError::TimedOut { busy: false }));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+
+        // Concurrent caller while the single worker is stalled times out as busy
+        // without spawning a second thread.
+        let s2 = Arc::clone(&spawns);
+        let second_started = std::time::Instant::now();
+        let second = run_preflight_with_gate(
+            &gate,
+            std::time::Duration::from_millis(40),
+            || None,
+            move || {
+                s2.fetch_add(1, Ordering::AcqRel);
+                (crate::windows::WindowOwner::Unknown, None, None)
+            },
+        )
+        .await;
+        assert_eq!(second, Err(PreflightError::TimedOut { busy: true }));
+        assert!(second_started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(spawns.load(Ordering::Acquire), 1);
+
+        let err = preflight_timeout_error(PID, WID, std::time::Duration::from_millis(40), 40, true);
+        assert_eq!(err.is_error, Some(true));
+        let structured = err.structured_content.expect("structured timeout payload");
+        assert_eq!(structured["code"], "windowserver_busy");
+        assert_eq!(structured["reason"], "preflight_timed_out");
+        assert_eq!(structured["preflight_timed_out"], true);
+        assert_eq!(structured["retryable"], true);
+        assert_eq!(structured["worker_busy"], true);
+        assert_eq!(structured["budget_ms"], 40);
+
+        // Once the stalled worker exits, the gate opens for subsequent lookups.
+        let _ = release_tx.send(());
+        let recovered = run_preflight_with_gate(
+            &gate,
+            std::time::Duration::from_secs(2),
+            || None,
+            || (crate::windows::WindowOwner::SamePid, Some(true), None),
+        )
+        .await
+        .expect("gate recovered after worker exit");
+        assert!(!recovered.1);
+    }
+
+    #[tokio::test]
+    async fn preflight_with_gate_coalesces_waiter_onto_cache_populated_by_inflight_worker() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Mutex,
+        };
+
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let cached: Arc<Mutex<Option<PreflightResult>>> = Arc::new(Mutex::new(None));
+        let live_calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let result = (
+            crate::windows::WindowOwner::SamePid,
+            Some(true),
+            Some(desc(WID, PID, 0, true)),
+        );
+
+        let g1 = Arc::clone(&gate);
+        let c1 = Arc::clone(&cached);
+        let c1_write = Arc::clone(&cached);
+        let l1 = Arc::clone(&live_calls);
+        let r1 = result.clone();
+        let t1 = tokio::spawn(async move {
+            run_preflight_with_gate(
+                &g1,
+                std::time::Duration::from_secs(2),
+                move || c1.lock().unwrap().clone(),
+                move || {
+                    l1.fetch_add(1, Ordering::AcqRel);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
+                    *c1_write.lock().unwrap() = Some(r1.clone());
+                    r1
+                },
+            )
+            .await
+        });
+        entered_rx.await.unwrap();
+
+        let g2 = Arc::clone(&gate);
+        let c2 = Arc::clone(&cached);
+        let l2 = Arc::clone(&live_calls);
+        let t2 = tokio::spawn(async move {
+            run_preflight_with_gate(
+                &g2,
+                std::time::Duration::from_secs(2),
+                move || c2.lock().unwrap().clone(),
+                move || {
+                    l2.fetch_add(1, Ordering::AcqRel);
+                    panic!("second caller must reuse cache populated by first worker");
+                },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        let _ = release_tx.send(());
+
+        let (out1, hit1) = t1.await.unwrap().unwrap();
+        let (out2, hit2) = t2.await.unwrap().unwrap();
+        assert!(!hit1);
+        assert!(hit2);
+        assert_eq!(out1, result);
+        assert_eq!(out2, result);
+        assert_eq!(live_calls.load(Ordering::Acquire), 1);
     }
 }

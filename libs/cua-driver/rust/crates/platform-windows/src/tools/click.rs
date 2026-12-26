@@ -536,13 +536,23 @@ fn pattern_performed(name: &str, idx: usize, outcome: &ElementPatternAction) -> 
 }
 
 /// The pattern and result `path` for an explicit `action` on a UIA element.
-fn explicit_action_pattern(action: &str) -> Option<(ElementClickPattern, &'static str)> {
+/// Select replaces the whole selection, so a modified, repeated or non-left
+/// select stays a real click.
+fn explicit_action_pattern(
+    action: &str,
+    plain_click: bool,
+) -> Option<(ElementClickPattern, &'static str)> {
     match action {
-        "select" => Some((ElementClickPattern::SelectionItem, "uia_selection")),
+        "select" if plain_click => Some((ElementClickPattern::SelectionItem, "uia_selection")),
         "expand" => Some((ElementClickPattern::ExpandCollapse, "uia_expand_collapse")),
         "collapse" => Some((ElementClickPattern::Collapse, "uia_expand_collapse")),
         _ => None,
     }
+}
+
+/// Whether an element click may run UIA patterns instead of real input.
+fn click_uses_patterns(action: &str, button: &str, count: usize, plain_click: bool) -> bool {
+    matches!(button, "left" | "middle") && count == 1 && (action != "select" || plain_click)
 }
 
 /// The order in which a single element click tries UIA patterns. A click on a
@@ -1010,12 +1020,8 @@ impl super::backend::Native {
             // even when foreground delivery was allowed; this reliably opens
             // WPF/WinUI menus and tree nodes whose visual click target is
             // transient or scroll-adjusted.
-            //
-            // Select replaces the whole selection, so a modified, repeated or
-            // non-left select stays a real click.
             let plain_click = modifiers.is_empty() && count == 1 && btn == "left";
-            let explicit =
-                explicit_action_pattern(&action).filter(|_| action != "select" || plain_click);
+            let explicit = explicit_action_pattern(&action, plain_click);
             if let (Some((pattern, path)), Some(element)) = (explicit, admitted.clone()) {
                 let (name, _, outcome) =
                     match spawn_blocking(move || pattern.run(element, hwnd)).await {
@@ -1258,9 +1264,7 @@ impl super::backend::Native {
             //   - count > 1 (double-click semantics aren't an Invoke
             //     concept — PostMessage produces the actual WM_LBUTTONDBLCLK)
             //   - `select` with a middle button, which stays a real click
-            let use_uia_invoke = (btn == "left" || btn == "middle")
-                && count == 1
-                && (action != "select" || plain_click);
+            let use_uia_invoke = click_uses_patterns(&action, &btn, count, plain_click);
             let result = spawn_blocking({
                 let admitted = admitted.clone();
                 move || -> anyhow::Result<BackgroundElementClick> {
@@ -1885,6 +1889,17 @@ mod background_click_refusal_tests {
     }
 
     #[test]
+    fn a_dialog_after_a_failed_tab_select_never_claims_nothing_was_sent() {
+        let carried = background_click_refusal(
+            crate::tools::impl_::element_disabled_refusal(7, "click"),
+            &[ActionTransport::WindowsUiaSelection],
+            4,
+        );
+        assert_unknown_effect(&carried, "element_disabled", json!(["WindowsUiaSelection"]));
+        assert!(!format!("{:?}", carried.content).contains("Nothing was sent"));
+    }
+
+    #[test]
     fn a_failed_send_after_a_failed_pattern_call_has_an_unknown_effect() {
         let kept = super::background_send_failure(refusal("background_occluded"), &[], 4);
         assert_eq!(
@@ -1990,6 +2005,34 @@ mod click_capture_id_schema_tests {
         let capture_id = props.get("capture_id").expect("capture_id field present");
         assert_eq!(capture_id["type"], "string");
         assert_eq!(capture_id["minLength"], 1);
+    }
+}
+
+#[cfg(test)]
+mod explicit_action_tests {
+    use super::{click_uses_patterns, explicit_action_pattern, ElementClickPattern::*};
+
+    #[test]
+    fn each_explicit_action_runs_its_own_pattern() {
+        for (action, expected) in [
+            ("select", Some((SelectionItem, "uia_selection"))),
+            ("expand", Some((ExpandCollapse, "uia_expand_collapse"))),
+            ("collapse", Some((Collapse, "uia_expand_collapse"))),
+            ("invoke", None),
+            ("", None),
+        ] {
+            assert_eq!(explicit_action_pattern(action, true), expected, "{action}");
+        }
+    }
+
+    #[test]
+    fn a_select_that_is_not_a_plain_click_stays_real_input() {
+        assert_eq!(explicit_action_pattern("select", false), None);
+        assert!(!click_uses_patterns("select", "middle", 1, false));
+        assert!(click_uses_patterns("select", "left", 1, true));
+        assert!(click_uses_patterns("", "middle", 1, false));
+        assert!(!click_uses_patterns("", "left", 2, false));
+        assert!(!click_uses_patterns("", "right", 1, false));
     }
 }
 

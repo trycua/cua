@@ -560,8 +560,6 @@ pub(crate) struct BackgroundGateOutcome {
     pub(crate) window: Option<crate::windows::WindowDescription>,
     /// The target app's `AXFocusedWindow` observed by the final gather attempt.
     pub(crate) focused_window: Option<crate::ax::exact_target::AxWindowId>,
-    /// `true` when `AXWindows` confirmed the target was the app's sole listed window.
-    pub(crate) sole_listed_window: bool,
     /// `DesktopState::epoch` recorded immediately before the final gather attempt.
     pub(crate) gate_epoch: u64,
     /// `DesktopState::windows_epoch` recorded immediately before the final gather attempt.
@@ -683,7 +681,6 @@ fn decide_background_window_with_ax(
             gathers: report.gathers,
             window: source.last_window.take(),
             focused_window: source.last_focused_window.take(),
-            sole_listed_window: source.last_sole_listed_window,
             gate_epoch: source.last_epoch,
             gate_windows_epoch: source.last_windows_epoch,
             facts,
@@ -859,7 +856,6 @@ pub(crate) struct LiveFactSource {
     allow_cached_window: bool,
     last_window: Option<crate::windows::WindowDescription>,
     last_focused_window: Option<crate::ax::exact_target::AxWindowId>,
-    last_sole_listed_window: bool,
     last_window_from_cache: bool,
     last_epoch: u64,
     last_windows_epoch: u64,
@@ -881,7 +877,6 @@ impl LiveFactSource {
             allow_cached_window: false,
             last_window: None,
             last_focused_window: None,
-            last_sole_listed_window: false,
             last_window_from_cache: false,
             last_epoch: 0,
             last_windows_epoch: 0,
@@ -931,7 +926,6 @@ impl cua_driver_core::background_retry::FactSource for LiveFactSource {
         use cua_driver_core::background_input::WindowServerOwnership;
         if let Some(pre) = self.initial_ax.take() {
             self.allow_cached_window = false;
-            let sole_listed_window = pre.ax.sole_listed_window;
             let window = self
                 .initial_window
                 .take()
@@ -944,7 +938,6 @@ impl cua_driver_core::background_retry::FactSource for LiveFactSource {
             );
             self.last_window = window;
             self.last_focused_window = pre.focused_window;
-            self.last_sole_listed_window = sole_listed_window;
             self.last_window_from_cache = false;
             self.last_epoch = pre.epoch;
             self.last_windows_epoch = pre.windows_epoch;
@@ -985,7 +978,6 @@ impl cua_driver_core::background_retry::FactSource for LiveFactSource {
         );
         self.last_window = gathered.window;
         self.last_focused_window = gathered.focused_window;
-        self.last_sole_listed_window = gathered.sole_listed_window;
         self.last_window_from_cache = gathered.window_from_cache;
         self.last_epoch = snap.epoch;
         self.last_windows_epoch = snap.windows_epoch;
@@ -1056,9 +1048,23 @@ pub(crate) fn window_keyboard_action(
 #[derive(Default)]
 pub(crate) struct KeyScopeHints {
     pub(crate) focused_window: Option<(crate::ax::exact_target::AxWindowId, u64)>,
-    pub(crate) focused_element_window: Option<(Option<u32>, u64)>,
-    pub(crate) sole_listed_window: Option<(u64, u64)>,
+    pub(crate) focused_element_window: Option<(Option<u32>, crate::windows::FocusedElementStamp)>,
     pub(crate) on_screen: Option<crate::windows::OnScreenWindows>,
+}
+
+fn validate_on_screen_hint(
+    on_screen: &mut crate::windows::OnScreenWindows,
+    connected: bool,
+    windows_epoch: u64,
+    epoch: u64,
+) -> Option<&[crate::windows::WindowDescription]> {
+    if connected {
+        on_screen.clear_if_stale((windows_epoch, epoch));
+        on_screen.as_deref()
+    } else {
+        on_screen.clear();
+        None
+    }
 }
 
 /// Per-step timings recorded inside [`acquire_key_scope_with_hints`].
@@ -1109,22 +1115,28 @@ fn key_scope_with_hints(
                 crate::input::skylight::KeyScopeEntryHints::default()
             } else {
                 let snap = cua_driver_core::desktop_state::desktop().snapshot();
-                on_screen.clear_if_stale((snap.windows_epoch, snap.epoch));
+                let focus_obs = u32::try_from(pid)
+                    .ok()
+                    .and_then(crate::events::active_focused_element_observer_state);
                 let focused_window = hints.focused_window.and_then(|(window, epoch)| {
                     (snap.connected && snap.epoch == epoch).then_some(window)
                 });
-                let focused_element_window = hints
-                    .focused_element_window
-                    .and_then(|(ew, epoch)| (snap.connected && snap.epoch == epoch).then_some(ew));
-                let sole_listed_window =
-                    hints.sole_listed_window.is_some_and(|(epoch, win_epoch)| {
-                        snap.connected && snap.epoch == epoch && snap.windows_epoch == win_epoch
+                let focused_element_window =
+                    hints.focused_element_window.and_then(|(ew, stamp)| {
+                        stamp
+                            .matches(pid, snap.connected, snap.epoch, focus_obs)
+                            .then_some(ew)
                     });
+                let validated_on_screen = validate_on_screen_hint(
+                    &mut on_screen,
+                    snap.connected,
+                    snap.windows_epoch,
+                    snap.epoch,
+                );
                 crate::input::skylight::KeyScopeEntryHints {
                     focused_window,
                     focused_element_window,
-                    sole_listed_window,
-                    on_screen: on_screen.as_deref(),
+                    on_screen: validated_on_screen,
                     allow_primed_cache: true,
                 }
             };
@@ -1443,7 +1455,6 @@ async fn gate_background_window_inner(
                         gathers: 1,
                         window: initial_window,
                         focused_window: pre.focused_window,
-                        sole_listed_window: pre.ax.sole_listed_window,
                         gate_epoch: pre.epoch,
                         gate_windows_epoch: pre.windows_epoch,
                         facts,
@@ -1569,11 +1580,6 @@ async fn gate_from_snapshot_inner(
         snapshot.seed_window_description(window);
     }
     snapshot.seed_focused_window(outcome.focused_window, outcome.gate_epoch);
-    snapshot.seed_sole_window(
-        outcome.sole_listed_window.then_some(window_id),
-        outcome.gate_epoch,
-        outcome.gate_windows_epoch,
-    );
     Ok(outcome.under_lock)
 }
 
@@ -3159,5 +3165,38 @@ mod element_disabled_tests {
         let structured = result.structured_content.expect("structured");
         assert_eq!(structured["code"], "element_disabled");
         assert!(structured.get("escalation").is_none(), "{structured}");
+    }
+
+    #[test]
+    fn validate_on_screen_hint_requires_connected_and_matching_epochs() {
+        let win = crate::windows::WindowDescription {
+            window_id: 7,
+            pid: 42,
+            app_name: "Demo".into(),
+            title: "Main".into(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        let mut connected =
+            crate::windows::OnScreenWindows::from_captured(vec![win.clone()], (3, 7));
+        assert_eq!(
+            validate_on_screen_hint(&mut connected, true, 3, 7).map(<[_]>::len),
+            Some(1)
+        );
+        assert!(validate_on_screen_hint(&mut connected, true, 4, 7).is_none());
+
+        let mut disconnected = crate::windows::OnScreenWindows::from_captured(vec![win], (3, 7));
+        assert!(
+            validate_on_screen_hint(&mut disconnected, false, 3, 7).is_none(),
+            "disconnected desktop must clear and reject cached on_screen slice even with matching epochs"
+        );
+        assert!(disconnected.as_deref().is_none());
     }
 }

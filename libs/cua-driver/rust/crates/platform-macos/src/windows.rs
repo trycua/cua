@@ -84,6 +84,9 @@ struct WindowCacheFence {
     all_generation: u64,
     window_event_seq: u64,
     snapshot_seq: u64,
+    /// `(pid, observer_generation)` of the active, attached, subscribed
+    /// geometry `AXObserver` when this fence was captured, if any.
+    geometry_observer: Option<(u32, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +173,9 @@ struct CachedWindowDescription {
     inserted_at: Instant,
     seq: u64,
     snapshot_seq: u64,
+    /// `(pid, observer_generation)` of the geometry `AXObserver` active for
+    /// `description.pid` when the read's `WindowCacheFence` was captured.
+    geometry_observer: Option<(u32, u64)>,
 }
 
 struct WindowDescriptionCache {
@@ -245,12 +251,18 @@ impl WindowDescriptionCache {
         next
     }
 
+    #[cfg(test)]
     fn fence(&mut self) -> WindowCacheFence {
+        self.fence_with_observer(None)
+    }
+
+    fn fence_with_observer(&mut self, geometry_observer: Option<(u32, u64)>) -> WindowCacheFence {
         let snapshot_seq = self.alloc_snapshot_seq();
         WindowCacheFence {
             all_generation: self.all_generation,
             window_event_seq: self.window_event_seq,
             snapshot_seq,
+            geometry_observer,
         }
     }
 
@@ -353,12 +365,18 @@ impl WindowDescriptionCache {
                 .entries
                 .get(&description.window_id)
                 .is_none_or(|existing| existing.snapshot_seq <= expected_fence.snapshot_seq)
+                && self.entries.remove(&description.window_id).is_some()
             {
-                self.entries.remove(&description.window_id);
+                let _ = self.bump_window_generation(description.window_id);
             }
             return;
         }
-        self.insert_unchecked(description, expected_fence.snapshot_seq, now);
+        self.insert_unchecked(
+            description,
+            expected_fence.snapshot_seq,
+            expected_fence.geometry_observer,
+            now,
+        );
     }
 
     fn insert_batch_at(
@@ -372,14 +390,24 @@ impl WindowDescriptionCache {
             return;
         }
         if let Some(seen) = full_snapshot_ids {
+            let mut removed = Vec::new();
             let window_generations = &self.window_generations;
             self.entries.retain(|id, existing| {
-                seen.contains(id)
+                let keep = seen.contains(id)
                     || existing.snapshot_seq > expected_fence.snapshot_seq
                     || window_generations
                         .get(id)
-                        .is_some_and(|&seq| seq > expected_fence.window_event_seq)
+                        .is_some_and(|&seq| seq > expected_fence.window_event_seq);
+                if !keep {
+                    removed.push(*id);
+                }
+                keep
             });
+            for id in removed {
+                if !self.bump_window_generation(id) {
+                    return;
+                }
+            }
         }
         // Prioritize front-to-back on-screen windows, then fill remaining slots
         // with off-screen windows. Insert in reverse so the frontmost entries
@@ -410,7 +438,12 @@ impl WindowDescriptionCache {
             selected.push(desc);
         }
         for desc in selected.into_iter().rev() {
-            if !self.insert_unchecked(desc, expected_fence.snapshot_seq, now) {
+            if !self.insert_unchecked(
+                desc,
+                expected_fence.snapshot_seq,
+                expected_fence.geometry_observer,
+                now,
+            ) {
                 break;
             }
         }
@@ -445,15 +478,22 @@ impl WindowDescriptionCache {
         &mut self,
         description: WindowDescription,
         snapshot_seq: u64,
+        geometry_observer: Option<(u32, u64)>,
         now: Instant,
     ) -> bool {
         let key = description.window_id;
+        let entry_observer = geometry_observer
+            .filter(|&(obs_pid, _)| i32::try_from(obs_pid).ok() == Some(description.pid));
         if let Some(existing) = self.entries.get(&key) {
             if existing.snapshot_seq > snapshot_seq {
                 return true;
             }
-            let pid_changed = existing.description.pid != description.pid;
-            if pid_changed && !self.bump_window_generation(key) {
+            let changed = existing.description.pid != description.pid
+                || existing.description.bounds != description.bounds
+                || existing.description.layer != description.layer
+                || existing.description.is_on_screen != description.is_on_screen
+                || existing.description.alpha.to_bits() != description.alpha.to_bits();
+            if changed && !self.bump_window_generation(key) {
                 return false;
             }
             let seq = self.alloc_seq();
@@ -462,6 +502,7 @@ impl WindowDescriptionCache {
                 existing.inserted_at = now;
                 existing.seq = seq;
                 existing.snapshot_seq = snapshot_seq;
+                existing.geometry_observer = entry_observer;
             }
             return true;
         }
@@ -476,6 +517,7 @@ impl WindowDescriptionCache {
                 inserted_at: now,
                 seq,
                 snapshot_seq,
+                geometry_observer: entry_observer,
             },
         );
         true
@@ -511,13 +553,21 @@ impl WindowDescriptionCache {
     }
 
     /// Return a fresh `WindowDescription` together with its current
-    /// invalidation token only when lifecycle observers are installed.
+    /// invalidation token only when lifecycle observers are installed and the
+    /// entry was fetched under the same attached `(expected_pid,
+    /// expected_observer_generation)` geometry `AXObserver`.
     fn observer_backed_get_with_token_at(
         &mut self,
         window_id: u32,
+        expected_pid: u32,
+        expected_observer_generation: u64,
         now: Instant,
     ) -> Option<(WindowDescription, (u64, u64))> {
         if !self.observers_installed {
+            return None;
+        }
+        let entry_observer = self.entries.get(&window_id)?.geometry_observer;
+        if entry_observer != Some((expected_pid, expected_observer_generation)) {
             return None;
         }
         let token = self.window_token(window_id);
@@ -587,15 +637,19 @@ fn ensure_window_description_observers() {
     }
     let display_ok = crate::capture::ensure_display_reconfiguration_callback();
     let workspace_ok = crate::apps::ensure_frontmost_pid_observer();
-    crate::input::skylight::ensure_active_space_observer();
-    if display_ok && workspace_ok {
+    let space_ok = crate::input::skylight::ensure_active_space_observer();
+    if display_ok && workspace_ok && space_ok {
         lock_window_description_cache().mark_observers_installed();
         INSTALLED.store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
 fn window_description_cache_fence() -> WindowCacheFence {
-    lock_window_description_cache().fence()
+    // Capture the active geometry observer before taking the cache fence (and
+    // before issuing WindowServer IPC) so entries are never stamped with an
+    // observer that attached mid-read, while keeping both mutexes leaf locks.
+    let geometry_observer = crate::events::current_geometry_observer();
+    lock_window_description_cache().fence_with_observer(geometry_observer)
 }
 
 /// Monotonic invalidation token for `window_id` covering both global and
@@ -685,11 +739,20 @@ pub(crate) fn cached_window_description(window_id: u32) -> Option<WindowDescript
 
 /// Return a fresh observer-backed `WindowDescription` and its atomic
 /// invalidation token `(all_generation, window_seq)` without issuing any
-/// WindowServer IPC. Returns `None` until lifecycle observers are installed.
+/// WindowServer IPC. Returns `None` unless lifecycle observers are installed
+/// and the cached entry was read while the matching `(expected_pid,
+/// expected_observer_generation)` geometry `AXObserver` was already attached.
 pub(crate) fn observer_backed_cached_window_description(
     window_id: u32,
+    expected_pid: u32,
+    expected_observer_generation: u64,
 ) -> Option<(WindowDescription, (u64, u64))> {
-    lock_window_description_cache().observer_backed_get_with_token_at(window_id, Instant::now())
+    lock_window_description_cache().observer_backed_get_with_token_at(
+        window_id,
+        expected_pid,
+        expected_observer_generation,
+        Instant::now(),
+    )
 }
 
 /// Return all fresh cached `WindowDescription` entries owned by `pid` without
@@ -1200,9 +1263,9 @@ impl OnScreenWindows {
     }
 
     /// Discard the captured snapshot when either `(windows_epoch, epoch)` has
-    /// changed since it was captured.
+    /// changed since it was captured or when no epoch stamp was recorded.
     pub(crate) fn clear_if_stale(&mut self, current: (u64, u64)) {
-        if self.captured_at.is_some_and(|at| at != current) {
+        if self.captured_at != Some(current) {
             self.clear();
         }
     }
@@ -1223,18 +1286,51 @@ impl OnScreenWindows {
 /// `on_screen_descriptions()` at most once per action, and clears them only
 /// across a genuinely sleeping or mutating step (such as AX dispatch,
 /// `activate_without_raise`, or a key-window prime).
+/// Observer-verified validity stamp for an intra-request `AXFocusedUIElement`
+/// probe, requiring an attached `AXObserver` for `pid` with
+/// `AXFocusedUIElementChanged` registered and unchanged epochs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FocusedElementStamp {
+    pub(crate) pid: u32,
+    pub(crate) observer_generation: u64,
+    pub(crate) epoch: u64,
+    pub(crate) focus_epoch: u64,
+}
+
+impl FocusedElementStamp {
+    pub(crate) fn matches(
+        self,
+        pid: i32,
+        connected: bool,
+        epoch: u64,
+        observer_state: Option<(u64, u64)>,
+    ) -> bool {
+        let Some((observer_generation, focus_epoch)) = observer_state else {
+            return false;
+        };
+        connected
+            && u32::try_from(pid).ok() == Some(self.pid)
+            && self.epoch == epoch
+            && self.observer_generation == observer_generation
+            && self.focus_epoch == focus_epoch
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ActionWindowSnapshot {
     descriptions: std::collections::HashMap<u32, Option<WindowDescription>>,
     front_process: Option<Option<i32>>,
     on_screen: OnScreenWindows,
     focused_window: Option<(crate::ax::exact_target::AxWindowId, u64)>,
-    /// `(window_id, in_target_window, element_window, epoch)` captured from a
-    /// single `AXFocusedUIElement` probe while `DesktopState` was connected.
-    focused_element: Option<(u32, Option<crate::ax::bindings::Ax>, Option<u32>, u64)>,
-    /// `(window_id, epoch, windows_epoch)` when `AXWindows` confirmed
-    /// `window_id` was the target application's sole listed window.
-    sole_window: Option<(u32, u64, u64)>,
+    /// `(window_id, in_target_window, element_window, stamp)` captured from a
+    /// single `AXFocusedUIElement` probe while `DesktopState` was connected and
+    /// `AXFocusedUIElementChanged` was actively observed for the target pid.
+    focused_element: Option<(
+        u32,
+        Option<crate::ax::bindings::Ax>,
+        Option<u32>,
+        FocusedElementStamp,
+    )>,
 }
 
 impl ActionWindowSnapshot {
@@ -1357,79 +1453,60 @@ impl ActionWindowSnapshot {
             .and_then(|(window, at)| (at == epoch).then_some(window))
     }
 
-    /// Seed a focused-element probe for `window_id` observed at `epoch`.
+    /// Seed a focused-element probe for `window_id` observed under `stamp`.
     pub(crate) fn seed_focused_element(
         &mut self,
         window_id: u32,
         in_target_window: Option<crate::ax::bindings::Ax>,
         element_window: Option<u32>,
-        epoch: u64,
+        stamp: FocusedElementStamp,
     ) {
-        self.focused_element = Some((window_id, in_target_window, element_window, epoch));
+        self.focused_element = Some((window_id, in_target_window, element_window, stamp));
     }
 
-    /// Return the cached `(element_window, epoch)` probed for `window_id` when
-    /// the desktop observer is connected and `epoch` has not advanced.
-    pub(crate) fn cached_focused_element_window_with_epoch(
+    /// Return the cached `(element_window, stamp)` probed for `window_id` when
+    /// the desktop observer is connected and `pid`'s `AXFocusedUIElementChanged`
+    /// observer state matches `stamp`.
+    pub(crate) fn cached_focused_element_window_with_stamp(
         &self,
+        pid: i32,
         window_id: u32,
-    ) -> Option<(Option<u32>, u64)> {
+    ) -> Option<(Option<u32>, FocusedElementStamp)> {
         let snap = cua_driver_core::desktop_state::desktop().snapshot();
-        self.cached_focused_element_window_at(window_id, snap.connected, snap.epoch)
-            .map(|element_window| (element_window, snap.epoch))
+        let obs = u32::try_from(pid)
+            .ok()
+            .and_then(crate::events::active_focused_element_observer_state);
+        self.cached_focused_element_window_at(pid, window_id, snap.connected, snap.epoch, obs)
     }
 
     pub(crate) fn cached_focused_element_window_at(
         &self,
+        pid: i32,
         window_id: u32,
         connected: bool,
         epoch: u64,
-    ) -> Option<Option<u32>> {
-        let (wid, _, element_window, at) = self.focused_element.as_ref()?;
-        (connected && *wid == window_id && *at == epoch).then_some(*element_window)
+        observer_state: Option<(u64, u64)>,
+    ) -> Option<(Option<u32>, FocusedElementStamp)> {
+        let (wid, _, element_window, stamp) = self.focused_element.as_ref()?;
+        (*wid == window_id && stamp.matches(pid, connected, epoch, observer_state))
+            .then_some((*element_window, *stamp))
     }
 
-    /// Return the cached `(in_target_window, epoch)` probed for `window_id`
-    /// when the desktop observer is connected and `epoch` has not advanced.
-    pub(crate) fn cached_focused_element_in_window_with_epoch(
+    /// Return the cached `(in_target_window, stamp)` probed for `window_id`
+    /// when the desktop observer is connected and `pid`'s
+    /// `AXFocusedUIElementChanged` observer state matches `stamp`.
+    pub(crate) fn cached_focused_element_in_window_with_stamp(
         &self,
+        pid: i32,
         window_id: u32,
-    ) -> Option<(Option<crate::ax::bindings::Ax>, u64)> {
+    ) -> Option<(Option<crate::ax::bindings::Ax>, FocusedElementStamp)> {
         let snap = cua_driver_core::desktop_state::desktop().snapshot();
-        let (wid, element, _, at) = self.focused_element.as_ref()?;
-        (snap.connected && *wid == window_id && *at == snap.epoch)
-            .then(|| (element.clone(), snap.epoch))
-    }
-
-    /// Record whether `AXWindows` confirmed `window_id` was the app's sole
-    /// listed window at `(epoch, windows_epoch)`.
-    pub(crate) fn seed_sole_window(
-        &mut self,
-        window_id: Option<u32>,
-        epoch: u64,
-        windows_epoch: u64,
-    ) {
-        self.sole_window = window_id.map(|wid| (wid, epoch, windows_epoch));
-    }
-
-    /// Return `(epoch, windows_epoch)` when `window_id` was confirmed as the
-    /// app's sole listed window and the desktop observer stayed connected with
-    /// matching epochs.
-    pub(crate) fn cached_sole_window_with_epochs(&self, window_id: u32) -> Option<(u64, u64)> {
-        let snap = cua_driver_core::desktop_state::desktop().snapshot();
-        self.cached_sole_window_at(window_id, snap.connected, snap.epoch, snap.windows_epoch)
-    }
-
-    pub(crate) fn cached_sole_window_at(
-        &self,
-        window_id: u32,
-        connected: bool,
-        epoch: u64,
-        windows_epoch: u64,
-    ) -> Option<(u64, u64)> {
-        let (wid, at_epoch, at_windows_epoch) = self.sole_window?;
-        (connected && wid == window_id && at_epoch == epoch && at_windows_epoch == windows_epoch)
-            .then_some((at_epoch, at_windows_epoch))
+        let obs = u32::try_from(pid)
+            .ok()
+            .and_then(crate::events::active_focused_element_observer_state);
+        let (wid, element, _, stamp) = self.focused_element.as_ref()?;
+        (*wid == window_id && stamp.matches(pid, snap.connected, snap.epoch, obs))
+            .then(|| (element.clone(), *stamp))
     }
 
     /// Borrow the request-scoped lazy on-screen window list.
@@ -1450,7 +1527,6 @@ impl ActionWindowSnapshot {
         self.on_screen.clear();
         self.focused_window = None;
         self.focused_element = None;
-        self.sole_window = None;
     }
 
     /// Discard cached state after a sleeping or mutating step (AX mutation,
@@ -1461,7 +1537,6 @@ impl ActionWindowSnapshot {
         self.on_screen.clear();
         self.focused_window = None;
         self.focused_element = None;
-        self.sole_window = None;
     }
 }
 
@@ -4298,9 +4373,16 @@ mod tests {
         assert!(cache.as_deref().is_none());
 
         // Advancing epoch alone also clears the snapshot.
-        let mut cache = OnScreenWindows::from_captured(vec![win], (3, 7));
+        let mut cache = OnScreenWindows::from_captured(vec![win.clone()], (3, 7));
         cache.clear_if_stale((3, 8));
         assert!(cache.as_deref().is_none());
+
+        // Unstamped snapshots (`captured_at == None`) are also cleared as unvalidated.
+        let mut unstamped = OnScreenWindows::default();
+        let _ = unstamped.get_or_capture_with(|| vec![win]);
+        assert!(unstamped.as_deref().is_some());
+        unstamped.clear_if_stale((3, 7));
+        assert!(unstamped.as_deref().is_none());
     }
 
     #[test]
@@ -5262,62 +5344,142 @@ mod tests {
         let t0 = Instant::now();
         let mut cache = WindowDescriptionCache::new(WINDOW_DESCRIPTION_CACHE_TTL, 16);
         let desc = sample_cached_desc(55, 42, 0, true);
-        let fence = cache.fence();
+        let fence = cache.fence_with_observer(Some((42, 7)));
         cache.insert_at(desc.clone(), fence, t0);
-        assert!(cache.observer_backed_get_with_token_at(55, t0).is_none());
+        assert!(cache
+            .observer_backed_get_with_token_at(55, 42, 7, t0)
+            .is_none());
 
         cache.mark_observers_installed();
-        assert!(cache.observer_backed_get_with_token_at(55, t0).is_none());
-        let fence = cache.fence();
+        assert!(cache
+            .observer_backed_get_with_token_at(55, 42, 7, t0)
+            .is_none());
+
+        // Entry cached before `pid`'s geometry observer attached (or under another
+        // pid's observer) is rejected even after lifecycle observers are installed.
+        let pre_attach_fence = cache.fence_with_observer(None);
+        cache.insert_at(desc.clone(), pre_attach_fence, t0);
+        assert!(cache
+            .observer_backed_get_with_token_at(55, 42, 7, t0)
+            .is_none());
+        let other_pid_fence = cache.fence_with_observer(Some((99, 7)));
+        cache.insert_at(desc.clone(), other_pid_fence, t0);
+        assert!(cache
+            .observer_backed_get_with_token_at(55, 42, 7, t0)
+            .is_none());
+        assert!(cache
+            .observer_backed_get_with_token_at(55, 99, 7, t0)
+            .is_none());
+
+        // Entry cached under `(42, 7)` matches only `(42, 7)`.
+        let fence = cache.fence_with_observer(Some((42, 7)));
         cache.insert_at(desc.clone(), fence, t0);
+        assert!(cache
+            .observer_backed_get_with_token_at(55, 42, 8, t0)
+            .is_none());
         let (hit, tok1) = cache
-            .observer_backed_get_with_token_at(55, t0)
+            .observer_backed_get_with_token_at(55, 42, 7, t0)
             .expect("observer-backed hit");
         assert_eq!(hit.pid, 42);
 
-        cache.invalidate_window(55);
-        assert!(cache.observer_backed_get_with_token_at(55, t0).is_none());
-        let fence = cache.fence();
+        // Same-PID geometry/layer/visibility/alpha changes bump window_seq; title-only does not.
+        let mut title_only = desc.clone();
+        title_only.title = "Renamed".into();
+        let f_title = cache.fence_with_observer(Some((42, 7)));
+        cache.insert_at(title_only, f_title, t0);
+        assert_eq!(cache.window_token(55), tok1);
+
+        let mut moved = desc.clone();
+        moved.bounds.x += 5.0;
+        let f_moved = cache.fence_with_observer(Some((42, 7)));
+        cache.insert_at(moved, f_moved, t0);
+        let tok_moved = cache.window_token(55);
+        assert_ne!(tok_moved, tok1);
+
+        // Full-snapshot removal in `insert_batch_at` bumps window_seq for dropped windows.
+        let f_prune = cache.fence_with_observer(Some((42, 7)));
+        let empty = HashSet::new();
+        cache.insert_batch_at(Vec::new(), f_prune, t0, Some(&empty));
+        let tok_pruned = cache.window_token(55);
+        assert_ne!(tok_pruned, tok_moved);
+
+        let fence = cache.fence_with_observer(Some((42, 7)));
         cache.insert_at(desc, fence, t0);
         let (_, tok2) = cache
-            .observer_backed_get_with_token_at(55, t0)
+            .observer_backed_get_with_token_at(55, 42, 7, t0)
             .expect("re-inserted hit");
-        assert_ne!(tok1, tok2);
+        assert_eq!(tok2, tok_pruned);
+        cache.invalidate_window(55);
+        assert_ne!(cache.window_token(55), tok2);
+        assert!(cache
+            .observer_backed_get_with_token_at(55, 42, 7, t0)
+            .is_none());
+
+        let fence = cache.fence_with_observer(Some((42, 7)));
+        cache.insert_at(sample_cached_desc(55, 42, 0, true), fence, t0);
         assert!(cache
             .observer_backed_get_with_token_at(
                 55,
+                42,
+                7,
                 t0 + WINDOW_DESCRIPTION_CACHE_OBSERVED_TTL + Duration::from_secs(1),
             )
             .is_none());
     }
 
     #[test]
-    fn action_window_snapshot_tracks_focused_element_and_sole_window_and_clears_on_mutation() {
+    fn action_window_snapshot_tracks_focused_element_stamp_and_clears_on_mutation() {
         let mut snap = ActionWindowSnapshot::default();
         snap.seed_window_description(sample_cached_desc(7, 42, 0, true));
         snap.seed_focused_window(Some(crate::ax::exact_target::AxWindowId::window(7)), 10);
-        snap.seed_focused_element(7, None, Some(7), 10);
-        snap.seed_sole_window(Some(7), 10, 3);
+        let stamp = FocusedElementStamp {
+            pid: 42,
+            observer_generation: 3,
+            epoch: 10,
+            focus_epoch: 5,
+        };
+        snap.seed_focused_element(7, None, Some(7), stamp);
 
         assert_eq!(
-            snap.cached_focused_element_window_at(7, true, 10),
-            Some(Some(7))
+            snap.cached_focused_element_window_at(42, 7, true, 10, Some((3, 5))),
+            Some((Some(7), stamp))
         );
-        assert_eq!(snap.cached_focused_element_window_at(8, true, 10), None);
-        assert_eq!(snap.cached_focused_element_window_at(7, false, 10), None);
-        assert_eq!(snap.cached_focused_element_window_at(7, true, 11), None);
+        assert_eq!(
+            snap.cached_focused_element_window_at(43, 7, true, 10, Some((3, 5))),
+            None
+        );
+        assert_eq!(
+            snap.cached_focused_element_window_at(42, 8, true, 10, Some((3, 5))),
+            None
+        );
+        assert_eq!(
+            snap.cached_focused_element_window_at(42, 7, false, 10, Some((3, 5))),
+            None
+        );
+        assert_eq!(
+            snap.cached_focused_element_window_at(42, 7, true, 11, Some((3, 5))),
+            None
+        );
+        assert_eq!(
+            snap.cached_focused_element_window_at(42, 7, true, 10, None),
+            None
+        );
+        assert_eq!(
+            snap.cached_focused_element_window_at(42, 7, true, 10, Some((4, 5))),
+            None
+        );
+        assert_eq!(
+            snap.cached_focused_element_window_at(42, 7, true, 10, Some((3, 6))),
+            None
+        );
 
-        assert_eq!(snap.cached_sole_window_at(7, true, 10, 3), Some((10, 3)));
-        assert_eq!(snap.cached_sole_window_at(8, true, 10, 3), None);
-        assert_eq!(snap.cached_sole_window_at(7, false, 10, 3), None);
-        assert_eq!(snap.cached_sole_window_at(7, true, 11, 3), None);
-        assert_eq!(snap.cached_sole_window_at(7, true, 10, 4), None);
-
-        // `clear_focus_after_scope_mutation` drops focus/sole_window/on_screen but keeps geometry.
+        // `clear_focus_after_scope_mutation` drops focus/on_screen but keeps geometry.
         snap.clear_focus_after_scope_mutation();
         assert_eq!(snap.cached_focused_window_at(true, 10), None);
-        assert_eq!(snap.cached_focused_element_window_at(7, true, 10), None);
-        assert_eq!(snap.cached_sole_window_at(7, true, 10, 3), None);
+        assert_eq!(
+            snap.cached_focused_element_window_at(42, 7, true, 10, Some((3, 5))),
+            None
+        );
         assert!(snap.cached_window_description(7).is_some());
 
         snap.invalidate_after_mutation();
@@ -5345,7 +5507,7 @@ mod tests {
             PanelRoute::find_with_focused_and(
                 Some(7),
                 true,
-                Some(AxWindowId::sheet_for_test(99, 7)),
+                Some(AxWindowId::sheet(99, 7)),
                 || panic!("must reuse cached focused sheet"),
                 |sheet| {
                     assert_eq!(sheet, 99);
@@ -5367,7 +5529,7 @@ mod tests {
                 None,
                 || {
                     reads += 1;
-                    Some(AxWindowId::sheet_for_test(88, 7))
+                    Some(AxWindowId::sheet(88, 7))
                 },
                 |_| Some(501),
             ),

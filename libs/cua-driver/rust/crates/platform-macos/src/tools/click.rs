@@ -3780,7 +3780,6 @@ mod tests {
             gathers: if retried { 2 } else { 1 },
             window: None,
             focused_window: None,
-            sole_listed_window: false,
             gate_epoch: 12,
             gate_windows_epoch: 4,
             facts: BackgroundTargetFacts {
@@ -4753,7 +4752,6 @@ mod tests {
                 screen_locked: false,
                 locked_on_screen_siblings: None,
                 app_unresponsive: false,
-                sole_listed_window: false,
             },
             focused_window: None,
             count_competing_keyboard: false,

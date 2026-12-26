@@ -1199,6 +1199,7 @@ pub(crate) fn ensure_frontmost_pid_observer() -> bool {
         // Mark installed only after every observer is registered so no
         // transition is missed between installation and the first cached read.
         lock_frontmost_pid_cache(frontmost_pid_cache()).mark_observer_installed();
+        crate::input::skylight::invalidate_primed_key_windows();
     });
     true
 }
@@ -1293,6 +1294,7 @@ pub fn activate_pid(pid: i32) -> bool {
 /// background process.
 pub fn reactivate_app(pid: i32) -> bool {
     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+    crate::input::skylight::invalidate_primed_key_windows();
     let activated = unsafe {
         match NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
             Some(app) => app.activateWithOptions(NSApplicationActivationOptions(0)),

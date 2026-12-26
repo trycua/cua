@@ -143,22 +143,36 @@ fn read_native_ax_key_state(element_ptr: usize) -> Option<AxKeyState> {
 
 fn dispatch_with_ax_oracle_with<E>(
     resolve_element: impl FnOnce() -> Option<E>,
-    is_web_area: impl FnOnce(&E) -> bool,
+    mut classify_web_area: impl FnMut(&E) -> super::type_text::WebAreaClassification,
     mut read_state: impl FnMut(&E) -> Option<AxKeyState>,
     dispatch: impl FnOnce() -> anyhow::Result<()>,
     poll: impl FnOnce(&mut dyn FnMut() -> bool) -> bool,
 ) -> anyhow::Result<bool> {
+    use super::type_text::{web_readback_is_untrusted, WebAreaClassification};
+
     let element = resolve_element();
-    // Check `AXWebArea` ancestry once before dispatching and polling: the
-    // retained element handle is unchanged across the bounded 60 ms poll, so
-    // re-walking up to 40 ancestors on every 5 ms tick is redundant.
-    let before = element.as_ref().and_then(|el| {
-        if is_web_area(el) {
-            None
-        } else {
-            read_state(el)
+    // Hoist definitive `WebContent` / `NonWebContent` classifications across
+    // the bounded 60 ms poll because the retained element handle does not
+    // change. Keep re-checking `Incomplete` (e.g. a transient `AXRole` read
+    // failure) so a later tick can still observe `WebContent` and suppress
+    // untrusted shim readback.
+    let mut cached_classification: Option<WebAreaClassification> = None;
+    let mut is_untrusted = |el: &E| match cached_classification {
+        Some(class) => web_readback_is_untrusted(class),
+        None => {
+            let class = classify_web_area(el);
+            if matches!(
+                class,
+                WebAreaClassification::WebContent | WebAreaClassification::NonWebContent
+            ) {
+                cached_classification = Some(class);
+            }
+            web_readback_is_untrusted(class)
         }
-    });
+    };
+    let before = element
+        .as_ref()
+        .and_then(|el| (!is_untrusted(el)).then(|| read_state(el)).flatten());
     let result = dispatch();
     // Native controls normally publish their new value/selection on the next
     // run-loop turn. Read the exact retained element until it changes, so a
@@ -166,7 +180,10 @@ fn dispatch_with_ax_oracle_with<E>(
     // and give up after the bound.
     let changed = match (&before, element.as_ref()) {
         (Some(before), Some(el)) => {
-            let mut check = || read_state(el).is_some_and(|after| ax_state_changed(before, &after));
+            let mut check = || {
+                !is_untrusted(el)
+                    && read_state(el).is_some_and(|after| ax_state_changed(before, &after))
+            };
             poll(&mut check)
         }
         _ => false,
@@ -196,7 +213,7 @@ fn dispatch_with_ax_oracle_cached(
             (None, Some(element)) => element,
             _ => addressed_or_focused(pid, window_id, explicit_element_ptr),
         },
-        |el| super::type_text::target_in_web_area(pid, Some(**el as usize), window_id),
+        |el| super::type_text::classify_target_web_area(pid, Some(**el as usize), window_id),
         |el| read_native_ax_key_state(**el as usize),
         dispatch,
         |check| poll_until(AX_ORACLE_WAIT, AX_ORACLE_POLL, || check().then_some(())).is_some(),
@@ -493,12 +510,14 @@ impl super::backend::Native {
             timings.cursor_pos = elapsed_ms(cursor_started);
             let prompt = call.prompt;
             let deliver_started = std::time::Instant::now();
+            crate::input::skylight::invalidate_primed_key_windows();
             let pressed = run_input("desktop press_key", move || {
                 let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::keyboard::press_key_global(prompt, &key_for_input, &modifiers)
             })
             .await;
             timings.deliver = elapsed_ms(deliver_started);
+            crate::input::skylight::invalidate_primed_key_windows();
             crate::apps::invalidate_frontmost_pid_cache();
             return match pressed {
                 Ok(()) => cua_driver_core::os_backend::desktop_input_result(
@@ -569,6 +588,9 @@ impl super::backend::Native {
                 let mut windows = std::mem::take(action_snapshot.on_screen_mut());
                 let outcome = spawn_blocking(move || {
                     let snap_before = cua_driver_core::desktop_state::desktop().snapshot();
+                    let focus_obs_before = u32::try_from(pid)
+                        .ok()
+                        .and_then(crate::events::active_focused_element_observer_state);
                     let (refusal, observed) = popup_key_refusal_with_focused(
                         pid,
                         wid,
@@ -578,10 +600,17 @@ impl super::backend::Native {
                         Some(&mut windows),
                     );
                     let cached = observed.and_then(|(in_window, element_window)| {
+                        let pid_u32 = u32::try_from(pid).ok()?;
+                        let (observer_generation, focus_epoch) = focus_obs_before?;
                         snap_before.connected.then_some((
                             in_window,
                             element_window,
-                            snap_before.epoch,
+                            crate::windows::FocusedElementStamp {
+                                pid: pid_u32,
+                                observer_generation,
+                                epoch: snap_before.epoch,
+                                focus_epoch,
+                            },
                         ))
                     });
                     (refusal, windows, cached)
@@ -594,8 +623,8 @@ impl super::backend::Native {
                         return refusal;
                     }
                     *action_snapshot.on_screen_mut() = windows;
-                    if let Some((in_window, element_window, epoch)) = cached {
-                        action_snapshot.seed_focused_element(wid, in_window, element_window, epoch);
+                    if let Some((in_window, element_window, stamp)) = cached {
+                        action_snapshot.seed_focused_element(wid, in_window, element_window, stamp);
                     }
                 }
             }
@@ -729,8 +758,7 @@ impl super::backend::Native {
                 Some(wid) => super::KeyScopeHints {
                     focused_window: action_snapshot.cached_focused_window_with_epoch(),
                     focused_element_window: action_snapshot
-                        .cached_focused_element_window_with_epoch(wid),
-                    sole_listed_window: action_snapshot.cached_sole_window_with_epochs(wid),
+                        .cached_focused_element_window_with_stamp(pid, wid),
                     on_screen: action_snapshot
                         .on_screen()
                         .as_deref()
@@ -751,7 +779,7 @@ impl super::backend::Native {
         }
         if key_scope
             .as_ref()
-            .is_some_and(|scope| scope.posted_records() || scope.has_activation())
+            .is_some_and(|scope| scope.mutated_focus())
         {
             action_snapshot.clear_focus_after_scope_mutation();
         }
@@ -864,7 +892,7 @@ impl super::backend::Native {
         let cached_focused_element = reuse_cached_focus
             .then(|| {
                 window_id.and_then(|wid| {
-                    action_snapshot.cached_focused_element_in_window_with_epoch(wid)
+                    action_snapshot.cached_focused_element_in_window_with_stamp(pid, wid)
                 })
             })
             .flatten();
@@ -945,8 +973,13 @@ impl super::backend::Native {
                 // Re-validate cached intra-request AX focus observations after
                 // hopping onto the blocking worker thread.
                 let desktop_snap = cua_driver_core::desktop_state::desktop().snapshot();
-                let valid_focused_element = cached_focused_element.and_then(|(el, epoch)| {
-                    (desktop_snap.connected && desktop_snap.epoch == epoch).then_some(el)
+                let focus_obs = u32::try_from(pid)
+                    .ok()
+                    .and_then(crate::events::active_focused_element_observer_state);
+                let valid_focused_element = cached_focused_element.and_then(|(el, stamp)| {
+                    stamp
+                        .matches(pid, desktop_snap.connected, desktop_snap.epoch, focus_obs)
+                        .then_some(el)
                 });
                 let valid_focused_window = cached_focused_window.and_then(|(win, epoch)| {
                     (desktop_snap.connected && desktop_snap.epoch == epoch).then_some(win)
@@ -1436,10 +1469,11 @@ mod tests {
     }
 
     #[test]
-    fn ax_oracle_checks_web_area_once_and_skips_polling_for_web_elements() {
+    fn ax_oracle_checks_web_area_once_for_definitive_and_rechecks_incomplete() {
+        use super::super::type_text::WebAreaClassification;
         use std::cell::Cell;
 
-        // Native control: polled 5 times before value changes; `is_web_area` runs once.
+        // Native control: polled 5 times before value changes; classification runs once.
         let web_checks = Cell::new(0);
         let state_reads = Cell::new(0);
         let dispatched = Cell::new(false);
@@ -1448,7 +1482,7 @@ mod tests {
             |&el| {
                 assert_eq!(el, 99);
                 web_checks.set(web_checks.get() + 1);
-                false
+                WebAreaClassification::NonWebContent
             },
             |_| {
                 let n = state_reads.get();
@@ -1470,18 +1504,18 @@ mod tests {
         assert_eq!(
             web_checks.get(),
             1,
-            "is_web_area must run once, not per poll tick"
+            "definitive NonWebContent must be hoisted across poll ticks"
         );
         assert_eq!(state_reads.get(), 6, "1 initial read + 5 poll ticks");
 
-        // Native control that never changes: `is_web_area` still runs once across 12 ticks.
+        // Native control that never changes: classification still runs once across 12 ticks.
         let web_checks = Cell::new(0);
         let state_reads = Cell::new(0);
         let changed = dispatch_with_ax_oracle_with(
             || Some(7usize),
             |_| {
                 web_checks.set(web_checks.get() + 1);
-                false
+                WebAreaClassification::NonWebContent
             },
             |_| {
                 state_reads.set(state_reads.get() + 1);
@@ -1511,7 +1545,7 @@ mod tests {
             || Some(11usize),
             |_| {
                 web_checks.set(web_checks.get() + 1);
-                true
+                WebAreaClassification::WebContent
             },
             |_| panic!("must not read AX state for web area element"),
             || Ok(()),
@@ -1520,6 +1554,66 @@ mod tests {
         .expect("dispatch ok");
         assert!(!changed);
         assert_eq!(web_checks.get(), 1);
+
+        // Incomplete classification before dispatch is re-checked on poll ticks;
+        // once a tick resolves to WebContent, it suppresses readback and is cached.
+        let web_checks = Cell::new(0);
+        let state_reads = Cell::new(0);
+        let changed = dispatch_with_ax_oracle_with(
+            || Some(12usize),
+            |_| {
+                let n = web_checks.get();
+                web_checks.set(n + 1);
+                if n < 2 {
+                    WebAreaClassification::Incomplete
+                } else {
+                    WebAreaClassification::WebContent
+                }
+            },
+            |_| {
+                let n = state_reads.get();
+                state_reads.set(n + 1);
+                Some(AxKeyState {
+                    value: Some(if n >= 2 { "shim-echo" } else { "before" }.into()),
+                    selected: None,
+                })
+            },
+            || Ok(()),
+            |check| (0..6).any(|_| check()),
+        )
+        .expect("dispatch ok");
+        assert!(!changed, "late WebContent must suppress untrusted readback");
+        assert_eq!(web_checks.get(), 3, "before + tick 0 + tick 1 (cached)");
+        assert_eq!(state_reads.get(), 2, "before + tick 0 only");
+
+        // Incomplete -> NonWebContent caches NonWebContent for subsequent ticks.
+        let web_checks = Cell::new(0);
+        let state_reads = Cell::new(0);
+        let changed = dispatch_with_ax_oracle_with(
+            || Some(13usize),
+            |_| {
+                let n = web_checks.get();
+                web_checks.set(n + 1);
+                if n == 0 {
+                    WebAreaClassification::Incomplete
+                } else {
+                    WebAreaClassification::NonWebContent
+                }
+            },
+            |_| {
+                let n = state_reads.get();
+                state_reads.set(n + 1);
+                Some(AxKeyState {
+                    value: Some(if n >= 4 { "after" } else { "before" }.into()),
+                    selected: None,
+                })
+            },
+            || Ok(()),
+            |check| (0..8).any(|_| check()),
+        )
+        .expect("dispatch ok");
+        assert!(changed);
+        assert_eq!(web_checks.get(), 2, "before (Incomplete) + tick 0 (cached)");
 
         // No focused element: skips web-area check, read_state, and poll.
         let changed = dispatch_with_ax_oracle_with::<usize>(

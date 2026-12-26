@@ -1679,6 +1679,14 @@
       "created_at": "2026-12-26T06:32:45Z",
       "repoId": 925270205,
       "pullRequestNo": 7195
+    },
+    {
+      "name": "b-1st",
+      "id": 113900576,
+      "comment_id": 8092796115,
+      "created_at": "2026-12-26T12:19:19Z",
+      "repoId": 925270205,
+      "pullRequestNo": 10482
     }
   ]
 }

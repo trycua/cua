@@ -2599,7 +2599,7 @@ impl ToolRegistry {
         let lane_refusal = lane_refusal.or_else(|| yield_to_person(&public_args));
         let observation = preemption
             .as_ref()
-            .filter(|_| crate::preemption::is_observation_tool(name))
+            .filter(|_| crate::preemption::is_observation(name, &args))
             .map(|preemption| {
                 (
                     preemption,

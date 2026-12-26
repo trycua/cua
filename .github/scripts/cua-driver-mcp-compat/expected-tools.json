@@ -39,7 +39,6 @@
     "list_windows",
     "parse_visual_regions",
     "press_key",
-    "run_script",
     "run_steps",
     "scroll",
     "set_agent_cursor",

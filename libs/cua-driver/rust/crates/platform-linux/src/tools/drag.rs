@@ -142,7 +142,8 @@ async fn completed_overlay_drag_balances_visual_press_once() {
 fn wayland_modified_drag_refusal() -> ToolResult {
     const DETAIL: &str = "the pointer route cannot carry keyboard modifier state";
     ToolResult::error(format!(
-        "modified drags are unavailable on native Wayland: {DETAIL}"
+        "modified drags are unavailable on native Wayland: {DETAIL}. Drag without the modifier, or \
+         use the app's menu item or keyboard shortcut."
     ))
     .with_structured(json!({
         "code": "modified_pointer_unavailable",

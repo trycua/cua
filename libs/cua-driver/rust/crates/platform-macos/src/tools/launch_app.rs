@@ -218,7 +218,13 @@ fn launched(launched: Launched) -> ToolResult {
     let mut summary = format!("Launched {app_name} (pid {pid}) in background.{port_summary}");
     if !running {
         windows.clear();
-        summary = format!("Launched {app_name}, but its process has already exited.");
+        summary = format!(
+            "Launched {app_name}, but its process has already exited. {}",
+            cua_driver_core::os_backend::LAUNCH_EXITED
+        );
+    } else if windows.is_empty() {
+        summary.push(' ');
+        summary.push_str(cua_driver_core::os_backend::LAUNCH_WITHOUT_WINDOW);
     }
 
     if !windows.is_empty() {
@@ -619,6 +625,8 @@ mod tests {
             assert_eq!(data["windows"], json!([]), "{pid}");
         }
         let alive = report(std::process::id() as i32, vec![]);
+        let text = format!("{:?}", alive.content);
+        assert!(text.contains("list_windows"), "{text}");
         let data = alive.structured_content.unwrap();
         assert_eq!(data["launch_state"]["process_running"], true);
         assert_eq!(data["launch_state"]["window_ready"], false);

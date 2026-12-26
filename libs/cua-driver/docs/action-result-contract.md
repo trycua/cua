@@ -48,8 +48,8 @@ an unconfirmed action.
 | `committed` | optional; `committed`, `not_committed`, `unproven` |
 | `summary` | optional; the result text, verbatim |
 | `error.code` / `error.hint` | only with `effect: refused` |
-| `hint` | optional; one short sentence saying what to do next (see [Recovery hints](#recovery-hints)) |
-| `next_call` | optional; `{tool, arguments}`, a call that is safe to run as is (see [Recovery hints](#recovery-hints)) |
+| `hint` | optional; set by some producers: one short sentence saying what to do next (see [Recovery hints](#recovery-hints)) |
+| `next_call` | optional; set by some producers: `{tool, arguments}`, a call that is safe to run as is (see [Recovery hints](#recovery-hints)) |
 | `escalation.target` | `pixel`, `foreground`, `page`, `session` |
 | `escalation.reason` | `route_unavailable`, `delivery_failed`, `effect_unconfirmed`, `suspected_noop`, `permission_required` |
 
@@ -117,67 +117,36 @@ field nor an edited document proves the file was saved.
 
 ## Recovery hints
 
-A refusal, or an action that ran but was not confirmed, tells the agent what
-to try next. Two optional top-level fields carry it, on every tool and
-platform:
+A refusal says what was refused and what to do next in its own error text,
+written where the refusal is raised. Read that text first: it is the whole
+answer, on every tool and platform. A stable `code` sits next to it for callers
+that branch on it.
 
-- `hint`: one short sentence (at most 240 characters) saying what to do next.
-- `next_call`: `{"tool": "...", "arguments": {...}}`, the exact call that moves
-  the task forward. It is always safe to run as is: a read such as
-  `get_window_state`, `list_windows`, `get_browser_state` or
-  `check_permissions`, or a call that keeps the user's window where it is. A
-  foreground retry, or anything that needs the user's consent, is never a
-  `next_call`. The `hint` names it with its condition, for example
-  `delivery_mode:"foreground"` "only if the user allows the window to come
-  forward".
+Some producers know more than fits in the text and set optional fields:
 
-They appear on three kinds of result:
+- `hint` (or `suggestion`): one short sentence saying what to do next.
+- `next_call`: `{"tool": "...", "arguments": {...}}`, a call that moves the task
+  forward and is safe to run as is. A browser refusal carries it as
+  `refusal.detail.next_call`.
 
-| Result | Where the fields sit |
-| --- | --- |
-| An error result (`isError: true`) with a `code` | next to `code` in `structuredContent` |
-| A browser refusal (`status: "refused"`, `refusal.code`) | next to `refusal` in `structuredContent` |
-| An `ActionResult` with `effect` `unverifiable`, `suspected_noop` or `refused` | `hint` and `next_call` on the `ActionResult` |
-
-For example, a background drag whose drag-and-drop session did not end at the drop point returns:
+For example, a background write to a covered Chromium window on Windows returns:
 
 ```json
 {
-  "code": "background_unavailable",
-  "reason": "drag_and_drop_session",
-  "hint": "No drop landed: the drag-and-drop session did not end at the drop point. Try a route that is not a drag first (Move button, menu item, shortcut). Retry with delivery_mode:\"foreground\" only if the user allows the window to come forward.",
-  "next_call": {"tool": "get_window_state", "arguments": {"pid": 811, "window_id": 659}}
+  "effect": "refused",
+  "code": "background_occluded",
+  "hint": "Uncover the target window, then retry."
 }
 ```
 
-A refusal also ends its text with a line `Next: <hint>`, so a client that shows
-the agent only the text still delivers it. The first line stays the refusal.
-Every hint names only routes the driver supports in that situation, and says
-why when nothing will work. For example, an Electron window drops background
-scrolling and typing, so those hints point to `get_window_state` plus
-`element_token`, `set_value` or `invoke_menu`, and name foreground delivery only
-with its condition.
+Dispatch does not fill in either field, so an absent `hint` or `next_call` means
+only that the producer had nothing to add to the text. In `run_steps`, a failed step's report carries the producer's `hint` and
+`next_call`. In the typed SDK records, `next_call.arguments` is the same JSON
+object as JSON text.
 
-A producer that already sets `hint` or `next_call` keeps its own value. In
-`run_steps`, a failed step's report carries the same `hint` and `next_call`; in
-`run_script`, the hint is appended to the error message of the failed call.
-In the typed SDK records, `next_call.arguments` is the same JSON object as
-JSON text.
-
-The codes with a hint are listed in the `RULES` table in
-`rust/crates/cua-driver-core/src/recovery_hint.rs`; its tests cover each one.
-
-### Batching suggestion
-
-An agent that acts one call at a time pays a model turn per action. After two
-direct action calls in a row in one session (reads do not count, and a pause of
-over 60 seconds starts the count again), the second result also carries a `hint`
-that suggests chaining the next steps with `run_steps` and `observe:{}` (so no
-separate read follows), with a ready call for the window the action targeted,
-and so does every second one after it. On an `unverifiable` result the suggestion follows the recovery hint
-in the same string. It is advice only: it has no `next_call`, it never rides on
-an error, and it is never sent for a step that already runs inside `run_steps`
-or `run_script`. The logic is in `rust/crates/cua-driver-core/src/batch_nudge.rs`.
+A foreground retry is never a `next_call`. Text that names
+`delivery_mode:"foreground"` is an option for a caller whose user allows the
+window to come forward, not an authorization.
 
 `suspected_noop` is advisory. It means a bounded readable state remained
 unchanged. Verify the expected postcondition before retrying.

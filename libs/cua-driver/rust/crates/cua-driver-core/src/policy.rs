@@ -895,7 +895,7 @@ allow:
         delivery_mode: { optional: true, allowed: [background] }
 "#,
         );
-        // run_script's app.click sends no delivery_mode.
+        // A call may leave out delivery_mode.
         assert_eq!(
             policy.evaluate(
                 "click",

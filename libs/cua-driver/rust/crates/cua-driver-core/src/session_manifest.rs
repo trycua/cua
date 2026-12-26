@@ -727,7 +727,6 @@ mod yaml {
         "press_key",
         "set_value",
         "run_steps",
-        "run_script",
         "parallel_mouse_drag",
         "get_window_state",
         "verify_state",

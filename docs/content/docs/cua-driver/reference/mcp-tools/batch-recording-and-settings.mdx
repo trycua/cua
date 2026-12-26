@@ -14,7 +14,6 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 | Tool | Description | Platforms |
 | --- | --- | --- |
 | [`run_steps`](#run_steps) | Batch up to 64 known actions or checks in order (60 s total). | macOS, Linux, Windows |
-| [`run_script`](#run_script) | Run an async JavaScript function body for loops, branches or checks between actions. | macOS, Linux, Windows |
 | [`start_recording`](#start_recording) | Record actions in this session to output_dir. | macOS, Linux, Windows |
 | [`stop_recording`](#stop_recording) | Stop trajectory recording. | macOS, Linux, Windows |
 | [`get_recording_state`](#get_recording_state) | Report the current trajectory recorder state: whether recording is enabled, the output directory (when enabled), and the 1-based counter for the next turn folder that will be written. | macOS, Linux, Windows |
@@ -28,21 +27,12 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 
 Served by `cua-driver mcp`; see [MCP tools](/cua-driver/reference/mcp-tools) for every tool.
 
-## Batch and script tools
+## Batch tools
 
-Run several action tools, or a script that drives them, in one call.
+Run several action tools in one call.
 
-Use `run_steps` for a fixed list of actions you have already decided. Use `run_script` when the flow needs
-logic between actions (a loop over rows, a branch on what the app shows, a retry): it runs a JavaScript
-program over the driver's own tools in one call and returns only its result. Every driver call either
-tool makes passes the same session, permission and approval checks as a direct call.
-
-`run_script` runs in a QuickJS sandbox with no filesystem, network, process, timers or environment.
-Limits: `timeout_ms` (default 30 s, max 120 s), `max_calls` (default 100, max 500), a 32 MiB heap and
-a 64 KiB script. It is on by default. Whoever runs the driver turns it off with
-`CUA_DRIVER_DISABLE_RUN_SCRIPT=1` or `"disable_run_script": true` in `~/.cua-driver/config.json`
-(`CUA_DRIVER_EXPERIMENTAL_SCRIPT=0` and `"experimental_script": false` also work); `set_config` cannot
-change it.
+Use `run_steps` for a fixed list of actions you have already decided. Every step passes the same
+session, permission and approval checks as a direct call.
 
 ### `run_steps`
 
@@ -72,34 +62,6 @@ Effect: destructive. Platforms: macOS, Linux, Windows.
 
 ```json
 {"steps":[{}]}
-```
-
-### `run_script`
-
-Run an async JavaScript function body for loops, branches or checks between actions. For a fixed sequence use run_steps. Await calls and return a JSON value. The sandbox provides `cua` only (no filesystem, network, process, timers or environment). Normal session, permission and approval checks apply. Failed calls throw CuaError.
-
-`cua.getApp(nameOrBundleId | {pid,windowId})` follows the frontmost window unless pinned. Also available are launch(nameOrBundleId), listApps(), listWindows(&#123;pid?&#125;), sleep(ms) and computer.target.
-`app.getState(opts?)` accepts get_window_state options. `app.query({role?,name?,text?})` returns matching elements across windows then display-only text rows. Use waitFor(&#123;role?,name?,text?,gone?,value?,timeout_ms?&#125;) or verify(predicate | predicates) for checks.
-Use app.click(t), doubleClick(t), rightClick(t), typeText(text,t?), pressKey(key,t?), hotkey(keys), scroll(t,direction,amount?), setValue(t,value), drag([x,y],[x,y]). Target `t` can be &#123;role,name,nth?&#125; (fresh lookup, 3 s), an element token, a row from app.getState() or window pixels [x,y]. `cua.call(tool,args)` runs allowed driver tools.
-
-Returns the value, console output and call log. Errors include the line, call and reason. Heap limit 32 MiB.
-const app = await cua.getApp(&#123;pid:42,windowId:7&#125;);
-for (const key of ["7","multiply","6","equals"]) await app.click(&#123;role:"button",name:key&#125;);
-return (await app.query(&#123;role:"statictext"&#125;))[0].value; Batching rules: `get_guide({topic:"batching"})`.
-
-Effect: destructive. Platforms: macOS, Linux, Windows.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="run_script--max_calls"></span>`max_calls` | `integer` |  | Most driver calls the script may make. Default 100. Range: 1 to 500. |
-| <span id="run_script--script"></span>`script` | `string` | required | JavaScript: the body of an async function. `return` the result. |
-| <span id="run_script--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
-| <span id="run_script--timeout_ms"></span>`timeout_ms` | `integer` |  | Wall-time limit. Default 30000. Range: 100 to 120000. |
-
-**Example arguments**
-
-```json
-{"script":"<script>"}
 ```
 
 ## Recording tools
@@ -260,7 +222,7 @@ Pass each setting as its own field, e.g. `{"max_image_dimension": 0}`.
 | <span id="set_config--cursor-motion-style"></span>`cursor.motion.style` | `"signature_arc" \| "spring_settle" \| "magnetic" \| "comet_swoop" \| "adaptive" \| "classic"` |  | Saved default cursor motion style for new sessions. Overridden by start_session cursor_motion and set_agent_cursor; reduced motion always wins. Built-in default: signature_arc. |
 | <span id="set_config--cursor-motion-timing"></span>`cursor.motion.timing` | `"native" \| "fitts" \| "fixed" \| "relaxed" \| "steady" \| "calm" \| "deliberate"` |  | Saved default cursor move timing for new sessions. Built-in default: steady (a 600 ms floor on every move). |
 | <span id="set_config--cursor-rotate"></span>`cursor.rotate` | `"off" \| "lean" \| "heading" \| "on" \| "default"` |  | Agent cursor rotation while it moves: heading (default) points the tip along the path; lean tilts the arrow at most 30 degrees toward where it is going (on is the same as heading). Both return upright before arrival, so clicks, typing and scrolling stay upright. off: the arrow always stays upright. Applies immediately to every cursor. |
-| <span id="set_config--get_window_state-timeout_ms"></span>`get_window_state.timeout_ms` | `integer` |  | Save the tree walk budget in milliseconds (100 to 120000, or 0 to clear). Applies immediately to every get_window_state read that omits timeout_ms, including the first read, run_steps observe and run_script getState. An explicit timeout_ms wins. Range: 0 to 120000. |
+| <span id="set_config--get_window_state-timeout_ms"></span>`get_window_state.timeout_ms` | `integer` |  | Save the tree walk budget in milliseconds (100 to 120000, or 0 to clear). Applies immediately to every get_window_state read that omits timeout_ms, including the first read and run_steps observe. An explicit timeout_ms wins. Range: 0 to 120000. |
 | <span id="set_config--image-format"></span>`image.format` | `"png" \| "jpeg" \| "default"` |  | Screenshot format for new packed MCP sessions. Default png. |
 | <span id="set_config--image-quality"></span>`image.quality` | `integer` |  | JPEG quality for new packed MCP sessions. Default 85. Range: 1 to 95. |
 | <span id="set_config--max_image_dimension"></span>`max_image_dimension` | `integer` |  | Max dimension for screenshot resizing (0 = no limit). Range: 0 to 4294967295. |

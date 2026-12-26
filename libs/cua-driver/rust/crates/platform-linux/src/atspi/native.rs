@@ -7013,8 +7013,18 @@ fn resolve_menu_segment(
     match matches.as_slice() {
         [index] => Ok(Some(*index)),
         [] => Ok(None),
-        _ => anyhow::bail!("menu path segment {depth} is ambiguous"),
+        _ => anyhow::bail!(
+            "menu path segment {depth} is ambiguous; read the window with get_window_state for \
+             the exact menu titles"
+        ),
     }
+}
+
+fn menu_segment_not_found(depth: usize) -> anyhow::Error {
+    anyhow!(
+        "menu path segment {depth} was not found; read the window with get_window_state for the \
+         exact menu titles"
+    )
 }
 
 /// A menu node that opens a submenu rather than running a command: GTK and
@@ -7147,7 +7157,7 @@ pub fn invoke_menu_path_in(
                         .into());
                     }
                 }
-                None if last == 0 => anyhow::bail!("menu path segment 0 was not found"),
+                None if last == 0 => return Err(menu_segment_not_found(0)),
                 None if opening == MenuOpening::Forbidden => {
                     return Err(MenuMustOpen {
                         detail: "the app does not publish the item until its menu opens".into(),
@@ -7164,7 +7174,7 @@ pub fn invoke_menu_path_in(
                     collected.scoped_frame,
                     &path[..=depth],
                 )?
-                .ok_or_else(|| anyhow!("menu path segment {depth} was not found"))?;
+                .ok_or_else(|| menu_segment_not_found(depth))?;
                 let target = &collected.visited[index];
                 if depth + 1 == path.len() {
                     let (action, chosen) = menu_node_action(target, depth).await?;

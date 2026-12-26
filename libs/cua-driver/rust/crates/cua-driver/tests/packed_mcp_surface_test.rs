@@ -390,15 +390,6 @@ fn browser_steps_are_validated_before_window_discovery_and_separate_from_legacy_
         refusal(&client.call("browser", json!({"script":"return 1"}))).0,
         -32602
     );
-    let legacy = client.call(
-        "run_script",
-        json!({"script":"return [typeof browser,typeof cua.call,typeof cdp]"}),
-    );
-    assert_eq!(
-        legacy["result"]["structuredContent"]["value"],
-        json!(["undefined", "function", "undefined"]),
-        "{legacy}"
-    );
     assert_eq!(
         refusal(&client.call("computer", json!({"script":"return 1"}))).0,
         -32602

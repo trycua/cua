@@ -115,7 +115,8 @@ pub(crate) fn pointer_reading_background_refusal(
     cua_driver_core::delivery::background_unavailable_result(
         format!(
             "Background pixel click is not available for pid {pid}: its {name} toolkit \
-             {why}. Retry this action with delivery_mode:\"foreground\"; Cua \
+             {why}. Act on the element by its element_token from get_window_state if it has \
+             one. Retry this action with delivery_mode:\"foreground\" otherwise; Cua \
              Driver will activate the window, move the pointer to the target, and click."
         ),
         "background_unavailable",
@@ -180,7 +181,7 @@ pub(crate) fn path_label(route: PixelClickRoute) -> &'static str {
 pub(crate) fn foreground_unavailable(action: &str, window_id: u32, cause: &str) -> ToolResult {
     ToolResult::error(format!(
         "{action} failed: foreground HID delivery to window {window_id} was not possible: \
-         {cause}"
+         {cause}. Check the window with list_windows, or act by element_token."
     ))
     .with_structured(serde_json::json!({ "code": "foreground_unavailable" }))
 }

@@ -341,7 +341,10 @@ pub fn element_has_keyboard_focus(pid: i32, element_ptr: usize) -> bool {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("the addressed element did not acquire keyboard focus; no key was dispatched")]
+#[error(
+    "the addressed element did not acquire keyboard focus; no key was dispatched. Click the field \
+     by element_token first, then retry"
+)]
 pub struct KeyFocusUnconfirmed;
 
 /// Focus `target` and confirm it holds keyboard focus before `dispatch` runs.

@@ -203,15 +203,19 @@ fn get_session(args: Value) -> ToolResult {
         return result;
     }
     let Some(id) = session_id_of(&args) else {
-        return ToolResult::error("no implicit session is attached to this transport")
-            .with_structured(json!({ "code": "session_not_started" }));
+        return ToolResult::error(
+            "no implicit session is attached to this transport; call start_session first",
+        )
+        .with_structured(json!({ "code": "session_not_started" }));
     };
     let owner = owner_transport_of(&args, &id);
     let Some(snapshot) =
         crate::session::session_snapshot(&id, &owner, crate::session::DEFAULT_SESSION_IDLE_TTL)
     else {
-        return ToolResult::error("session is not visible to this transport")
-            .with_structured(json!({ "code": "session_not_started" }));
+        return ToolResult::error(
+            "session is not visible to this transport; call start_session with its label first",
+        )
+        .with_structured(json!({ "code": "session_not_started" }));
     };
     let output = lifecycle_output(snapshot);
     ToolResult::text("Session is active.")

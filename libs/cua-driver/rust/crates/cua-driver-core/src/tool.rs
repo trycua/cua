@@ -886,12 +886,6 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
     schema
 }
 
-/// `~/.cua-driver/config.json` key that turns `run_script` off when `true`.
-pub const DISABLE_CONFIG_KEY: &str = "disable_run_script";
-/// Legacy `~/.cua-driver/config.json` key. `false` turns `run_script` off;
-/// `true` changes nothing.
-pub const LEGACY_CONFIG_KEY: &str = "experimental_script";
-
 /// Centralised tool name → capability tokens map. Lookup is by name so
 /// platform-specific tool modules don't have to declare their own
 /// capabilities — keeps the additive-only contract tight and avoids
@@ -1001,7 +995,6 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         "stop_recording" => &["recording.stop"],
         "get_recording_state" => &["recording.state"],
         "run_steps" => &["input.batch"],
-        "run_script" => &["input.script"],
         "install_extension" => &["extension.install"],
 
         // ── browser-tool v1 (exact-or-refused CDP surface) ───────────
@@ -1745,21 +1738,6 @@ impl ToolRegistry {
     /// registry handle.
     fn register_batch_tools(&mut self) {
         crate::batch_tools::register(self);
-        // On by default; the operator can turn it off (see script_tool).
-        #[cfg(feature = "script")]
-        match crate::script_tool::disabled_by() {
-            None => self.register_script_tool(),
-            Some(setting) => tracing::debug!("run_script not offered: turned off by {setting}"),
-        }
-        #[cfg(not(feature = "script"))]
-        tracing::debug!("run_script not offered: built without the `script` engine feature");
-    }
-
-    /// Register the `run_script` tool, which, like
-    /// `run_steps`, re-enters this registry for every driver call.
-    #[cfg(feature = "script")]
-    pub fn register_script_tool(&mut self) {
-        crate::script_tool::register(self);
     }
 
     pub fn register_perception_tool(
@@ -2059,9 +2037,7 @@ impl ToolRegistry {
             .await
     }
 
-    /// The canonical native dispatch boundary. Every refusal and every
-    /// unconfirmed action leaves it with a `hint` (and a `next_call` when one
-    /// exists); see [`crate::recovery_hint`].
+    /// The canonical native dispatch boundary.
     async fn invoke_authorized(
         &self,
         name: &str,
@@ -2073,16 +2049,6 @@ impl ToolRegistry {
         // integer every reader below expects (#5617).
         let mut args = args;
         cua_driver_contract::window_id::normalize_window_id_args(&mut args);
-        let seed = crate::recovery_hint::Seed::from_args(&args);
-        let nudge_args = serde_json::json!({
-            "pid": args.get("pid"),
-            "window_id": args.get("window_id"),
-        });
-        let session = args
-            .get("session")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let in_batch = crate::pacing::in_batch();
         let wait = crate::desktop_state::Dispatch::current().action_wait(name, &args);
         // Nested SDK plans can reenter this path. Keep a single copy of
         // the registry future off the native executor's stack.
@@ -2091,7 +2057,7 @@ impl ToolRegistry {
                 Ok(wait) => {
                     crate::post_action_wait::scope(
                         wait,
-                        self.invoke_authorized_unannotated(name, args, context, evidence),
+                        self.invoke_scoped(name, args, context, evidence),
                     )
                     .await
                 }
@@ -2104,20 +2070,16 @@ impl ToolRegistry {
             }
             result
         });
-        let mut result =
-            if is_physical_desktop_action(name) || matches!(name, "run_steps" | "run_script") {
-                crate::desktop_state::request(invoke)
-                    .await
-                    .unwrap_or_else(|error| ToolResult::error(error.to_string()))
-            } else {
-                invoke.await
-            };
-        crate::recovery_hint::annotate(name, &seed, &mut result);
-        crate::batch_nudge::annotate(name, session.as_deref(), in_batch, &nudge_args, &mut result);
-        result
+        if is_physical_desktop_action(name) || name == "run_steps" {
+            crate::desktop_state::request(invoke)
+                .await
+                .unwrap_or_else(|error| ToolResult::error(error.to_string()))
+        } else {
+            invoke.await
+        }
     }
 
-    async fn invoke_authorized_unannotated(
+    async fn invoke_scoped(
         &self,
         name: &str,
         mut args: Value,
@@ -2189,7 +2151,7 @@ impl ToolRegistry {
             context,
             evidence.internal_browser_view,
         ) {
-            return permission_denied_result(error.to_string());
+            return permission_denied_result(format!("{error}. {PERMISSION_ADVICE}"));
         }
 
         let mut public_args = args.clone();
@@ -2253,7 +2215,7 @@ impl ToolRegistry {
         {
             return protected_refusal(
                 "foreign_process_termination_denied",
-                "standard mode may terminate only a process proven to have been launched by this Cua runtime with this call's session label, or with none when this call has none",
+                "standard mode may terminate only a process proven to have been launched by this Cua runtime with this call's session label, or with none when this call has none. If you launched it, retry with the session label launch_app used; otherwise quit the app from its own menu or ask the user",
             );
         }
         if runtime_proves_driver_owned {
@@ -2274,22 +2236,8 @@ impl ToolRegistry {
         {
             return protected_refusal(
                 "os_permission_prompt_requires_trusted_host",
-                "operating-system permission prompts must be initiated by a trusted host outside the agent tool path; call check_permissions with prompt=false to inspect state",
+                "operating-system permission prompts must be initiated by a trusted host outside the agent tool path; call check_permissions with prompt=false to see what is missing, then ask the user to grant it",
             );
-        }
-
-        if let Some(key) = [DISABLE_CONFIG_KEY, LEGACY_CONFIG_KEY]
-            .into_iter()
-            .find(|key| name == "set_config" && args.get(key).is_some())
-        {
-            return ToolResult::error(format!(
-                "config key '{key}' is set by whoever runs cua-driver, in \
-                 ~/.cua-driver/config.json or the environment, not through set_config"
-            ))
-            .with_structured(serde_json::json!({
-                "code": "config_key_operator_only",
-                "key": key,
-            }));
         }
 
         if let Some(detail) = unknown_argument {
@@ -2523,7 +2471,6 @@ impl ToolRegistry {
                     | "stop_recording"
                     | "get_recording_state"
                     | "run_steps"
-                    | "run_script"
                     | "start_session"
                     | "end_session"
             );
@@ -4390,6 +4337,7 @@ resources:
     #[cfg(feature = "yaml")]
     #[tokio::test]
     async fn manifest_launch_reaches_the_platform_only_for_launchable_apps() {
+        use super::PERMISSION_ADVICE;
         const MANIFEST: &str = "version: 3\nexpires_after: 1h\nidle_timeout: 30m\nresources:\n  apps:\n    - bundle_id: com.apple.TextEdit\n      launch: true\n    - bundle_id: com.apple.Preview\n      launch: false\nallow:\n  tools: [launch_app]\n";
         // A loaded manifest narrows every mode, so the launch grant applies to
         // standard and unrestricted runtimes as well as bounded ones.
@@ -4424,8 +4372,8 @@ resources:
                     let structured = result.structured_content.unwrap();
                     assert_eq!(structured["refusal"]["code"], "permission_denied");
                     let expected = format!(
-                        "Permission denied: launch_app bundle_id '{bundle_id}' {}",
-                        "is outside the capability manifest"
+                        "Permission denied: launch_app bundle_id '{bundle_id}' is outside the \
+                         capability manifest. {PERMISSION_ADVICE}"
                     );
                     assert_eq!(structured["refusal"]["message"], expected, "{mode:?}");
                 }
@@ -5645,9 +5593,6 @@ resources:
                     standard_context(),
                 )
                 .await;
-            if SKIP_SUPPORTED {
-                assert!(result.structured_content.as_ref().unwrap()["hint"].is_string());
-            }
             assert_eq!(refusal_code(result), "invalid_arguments", "{value}");
         }
         assert_eq!(
@@ -5709,15 +5654,12 @@ resources:
                     .invoke_with_context(tool, args, standard_context())
                     .await;
                 assert_eq!(result.is_error, Some(true));
-                let mut structured = result.structured_content.expect("structured refusal");
-                // The refusal also carries a recovery hint (see `recovery_hint`).
-                let hint = structured
-                    .as_object_mut()
-                    .and_then(|object| object.remove("hint"))
-                    .expect("a desktop background refusal carries a hint");
-                assert!(hint
-                    .as_str()
-                    .is_some_and(|hint| hint.contains("target {kind:\"window\"")));
+                assert!(matches!(
+                    &result.content[0],
+                    Content::Text { text, .. }
+                        if text.starts_with(reason) && text.contains("target {kind:\"window\"")
+                ));
+                let structured = result.structured_content.expect("structured refusal");
                 assert_eq!(
                     structured,
                     serde_json::json!({
@@ -6624,19 +6566,6 @@ resources:
             )
             .await;
         assert_eq!(unknown.is_error, Some(true));
-        for key in ["disable_run_script", "experimental_script"] {
-            for args in [
-                serde_json::json!({"key": key, "value": true}),
-                serde_json::json!({key: true}),
-            ] {
-                let refused = registry
-                    .invoke_with_context("set_config", args.clone(), context.clone())
-                    .await;
-                let structured = refused.structured_content.unwrap();
-                assert_eq!(structured["code"], "config_key_operator_only", "{args}");
-                assert_eq!(structured["key"], key, "{args}");
-            }
-        }
         assert_eq!(hits.load(Ordering::SeqCst), 3);
         assert_eq!(provider.requests.load(Ordering::SeqCst), 0);
     }
@@ -6777,29 +6706,9 @@ resources:
         let object = structured.as_object().expect("ActionResult is an object");
         assert_eq!(
             object.keys().map(String::as_str).collect::<Vec<_>>(),
-            [
-                "delivery",
-                "effect",
-                "hint",
-                "next_call",
-                "route",
-                "summary"
-            ]
+            ["delivery", "effect", "route", "summary"]
         );
         assert_eq!(structured["effect"], "unverifiable");
-        // An unconfirmed click says what to read next, built from the request.
-        assert_eq!(
-            structured["next_call"],
-            serde_json::json!({
-                "tool": "get_window_state",
-                "arguments": {
-                    "pid": 42,
-                    "window_id": 7,
-                    "session": "projection",
-                    "since": "latest",
-                },
-            })
-        );
         assert_eq!(structured["delivery"]["mode"], "unknown");
         // The producer's text travels inside the closed contract for clients
         // that surface only structuredContent.
@@ -7436,6 +7345,11 @@ resources:
     }
 }
 
+/// What to do about a call the session's permission rules, or the user,
+/// refused. Another route to the same effect is not a recovery.
+const PERMISSION_ADVICE: &str = "Do not retry or work around it: tell the user what was refused, \
+     and ask them to allow it if the task needs it";
+
 fn permission_denied_result(message: String) -> ToolResult {
     ToolResult::error(message.clone()).with_structured(serde_json::json!({
         "status": "refused",
@@ -7447,6 +7361,10 @@ fn permission_denied_result(message: String) -> ToolResult {
 }
 
 fn protected_consent_refusal(error: crate::consent::ConsentError) -> ToolResult {
+    let message = match &error {
+        crate::consent::ConsentError::ProtectedScope(error) => error.to_string(),
+        error => format!("{error}. {PERMISSION_ADVICE}"),
+    };
     let code = match &error {
         crate::consent::ConsentError::Unavailable => "authorization_required",
         crate::consent::ConsentError::Declined => "authorization_declined",
@@ -7459,7 +7377,6 @@ fn protected_consent_refusal(error: crate::consent::ConsentError) -> ToolResult 
         }
         crate::consent::ConsentError::BoundedResource(_) => "bounded_resource_outside_manifest",
     };
-    let message = error.to_string();
     ToolResult::error(message.clone()).with_structured(serde_json::json!({
         "status": "refused",
         "refusal": {

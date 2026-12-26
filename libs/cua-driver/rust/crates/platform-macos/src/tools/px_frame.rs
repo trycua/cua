@@ -286,7 +286,8 @@ pub fn refusal(error: &PxFrameError) -> ToolResult {
         .with_structured(error_structured(error)),
         PxFrameError::CaptureUnavailable { window_id, reason } => ToolResult::error(format!(
             "window_id {window_id}'s current capture is unavailable ({reason}), so its \
-                 pixel coordinate frame cannot be verified. Refusing to dispatch."
+                 pixel coordinate frame cannot be verified. Refusing to dispatch. Act by \
+                 element_token, and call check_permissions if every capture fails."
         ))
         .with_structured(error_structured(error)),
         PxFrameError::FrameMismatch {
@@ -301,7 +302,8 @@ pub fn refusal(error: &PxFrameError) -> ToolResult {
             "window_id {window_id}'s capture is {capture_width}x{capture_height}, but its \
              WindowServer bounds are {bounds_width:.2}x{bounds_height:.2} points \
              (scale_x={scale_x:.4}, scale_y={scale_y:.4}). These are not one coherent \
-             1x/2x frame. Refusing to dispatch."
+             1x/2x frame. Refusing to dispatch. Read the window again with get_window_state, or \
+             act by element_token."
         ))
         .with_structured(error_structured(error)),
     }

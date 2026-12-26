@@ -17,7 +17,10 @@ mod observation;
 mod schema;
 mod window;
 
-pub use apps::{AppList, Applications, Launch, WindowFilter};
+pub use apps::{
+    launched_process_running, AppList, Applications, Launch, WindowFilter, LAUNCH_EXITED,
+    LAUNCH_WITHOUT_WINDOW,
+};
 pub use observation::{append_summary_note, DesktopImage, WindowImage, WindowRead, WindowView};
 pub use window::{menu_refusal, ActivateWindow, FrameReadback, Menu, WindowList};
 

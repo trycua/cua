@@ -2005,7 +2005,10 @@ impl ForegroundTargetError {
                 "message": message,
             }),
         };
-        cua_driver_core::protocol::ToolResult::error(&message).with_structured(structured)
+        cua_driver_core::protocol::ToolResult::error(format!(
+            "{message}; call list_windows for a current pid and window_id"
+        ))
+        .with_structured(structured)
     }
 }
 

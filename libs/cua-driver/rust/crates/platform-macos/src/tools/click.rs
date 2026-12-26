@@ -1538,10 +1538,14 @@ impl super::backend::Native {
                     }
                 };
             if focus_only {
-                return ToolResult::error(match failure {
+                let reason = match failure {
                     Some(error) => format!("Background PX focus failed: {error}"),
-                    None => "Background PX focus is unavailable at the requested point.".to_owned(),
-                })
+                    None => "Background PX focus is unavailable at the requested point".to_owned(),
+                };
+                return ToolResult::error(format!(
+                    "{reason}. Use the field's element_token from get_window_state, or \
+                     delivery_mode:\"foreground\" if the user allows it."
+                ))
                 .with_structured(serde_json::json!({ "code": "background_unavailable" }));
             }
         }

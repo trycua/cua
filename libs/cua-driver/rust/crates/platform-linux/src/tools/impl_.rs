@@ -1301,8 +1301,6 @@ pub(crate) fn input_error_result(e: anyhow::Error) -> ToolResult {
                 "code": code,
                 "detail": text,
                 "effect": "none",
-                // Set here so it isn't the generic hint for this code, which
-                // blames a window that could not be brought forward.
                 "hint": "This text can't be typed right now, so nothing was sent. The detail says why.",
                 "suggestion": "Use set_value on the element, or clipboard_write and then press_key ctrl+v.",
             }))
@@ -1326,14 +1324,9 @@ pub(crate) fn input_error_result(e: anyhow::Error) -> ToolResult {
 #[cfg(test)]
 #[test]
 fn a_refused_text_says_why_instead_of_blaming_a_window() {
-    let mut refused = input_error_result(
+    let refused = input_error_result(
         crate::wayland::type_text_focused(crate::input::Request::default(), "abc\u{8}")
             .unwrap_err(),
-    );
-    cua_driver_core::recovery_hint::annotate(
-        "type_text",
-        &cua_driver_core::recovery_hint::Seed::from_args(&json!({})),
-        &mut refused,
     );
     assert_eq!(
         refused.structured_content.unwrap(),

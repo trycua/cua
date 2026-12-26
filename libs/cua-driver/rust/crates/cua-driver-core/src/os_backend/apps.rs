@@ -9,7 +9,7 @@ use crate::{
     tool_args::ArgsExt,
 };
 use cua_driver_contract::{AppInfo, Platform};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
 pub struct Launch {
@@ -47,11 +47,32 @@ impl Launch {
             .chain(&launch.additional_arguments)
             .any(|value| contains_remote_debugging_flag(value))
         {
-            return Err(ToolResult::error(REMOTE_DEBUGGING_LAUNCH_REFUSAL));
+            return Err(ToolResult::error(REMOTE_DEBUGGING_LAUNCH_REFUSAL)
+                .with_structured(json!({ "code": "invalid_arguments" })));
         }
         Ok(launch)
     }
 }
+
+/// Whether a `launch_app` result says the launched process is running. `None`
+/// when the launch could not tell.
+pub fn launched_process_running(structured: &Map<String, Value>) -> Option<bool> {
+    structured
+        .get("launch_state")
+        .and_then(|state| state.get("process_running"))
+        .or_else(|| structured.get("running"))
+        .and_then(Value::as_bool)
+}
+
+/// What a `launch_app` text adds when the process runs but has no window yet.
+/// Launching again would start a second instance.
+pub const LAUNCH_WITHOUT_WINDOW: &str = "No window is ready yet. Call list_windows for this pid; \
+     after a few empty reads check list_apps, since the app may have no windows or use another \
+     pid. Do not launch it again.";
+
+/// What a `launch_app` text adds when the process has already exited (#10334).
+pub const LAUNCH_EXITED: &str = "It may have failed to start, or handed over to a process that \
+     was already running: check list_apps before launching it again.";
 
 pub struct WindowFilter {
     pub pid: Option<u32>,
@@ -103,10 +124,10 @@ pub(super) async fn kill_target<B: OsBackend>(os: &B, args: &Value) -> Result<u3
             ));
         }
     }
-    let pid = args
-        .get("pid")
-        .and_then(Value::as_i64)
-        .ok_or_else(|| ToolResult::error("kill_app: missing required integer field `pid`"))?;
+    let pid = args.get("pid").and_then(Value::as_i64).ok_or_else(|| {
+        ToolResult::error("kill_app: missing required integer field `pid`")
+            .with_structured(json!({ "code": "invalid_arguments" }))
+    })?;
     let limit = if B::PLATFORM == Platform::Windows {
         u32::MAX
     } else {
@@ -282,6 +303,49 @@ mod tests {
             kind: Some("desktop".into()),
             last_used: None,
         }
+    }
+
+    #[test]
+    fn a_launch_result_says_whether_the_process_runs() {
+        for (data, running) in [
+            (json!({"launch_state":{"process_running":true}}), Some(true)),
+            (
+                json!({"launch_state":{"process_running":false,"window_ready":false}}),
+                Some(false),
+            ),
+            (json!({"running":true}), Some(true)),
+            (json!({"running":false}), Some(false)),
+            (json!({"running":null}), None),
+            (json!({"launch_state":{"window_ready":false}}), None),
+            (json!({"pid":4242}), None),
+        ] {
+            assert_eq!(
+                launched_process_running(data.as_object().unwrap()),
+                running,
+                "{data}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_launch_with_debugging_flags_is_refused_with_the_browser_prepare_route() {
+        let Err(refusal) = Launch::parse(
+            &json!({"name":"Chrome","additional_arguments":["--remote-debugging-port=9222"]}),
+        ) else {
+            panic!("remote-debugging flags must be refused");
+        };
+        assert_eq!(refusal.is_error, Some(true));
+        assert_eq!(
+            refusal.structured_content,
+            Some(json!({"code":"invalid_arguments"}))
+        );
+        assert!(matches!(
+            &refusal.content[0],
+            crate::protocol::Content::Text { text, .. }
+                if ["browser_prepare", "existing_profile", "isolated_new", "approve"]
+                    .iter()
+                    .all(|part| text.contains(part))
+        ));
     }
 
     #[test]

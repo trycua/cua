@@ -162,7 +162,7 @@ is safe even for apps that normally foreground on media-load
 | Enumerate an app's windows            | `list_windows({pid})`: or read the `windows` array `launch_app` already returns       | `osascript 'every window of app …'`                         |
 | Move or resize one exact window       | `set_window_frame({pid, window_id, x, y, width, height})`                              | `osascript` position/size writes or title-bar dragging      |
 | Click / type / scroll / keys          | `click`, `type_text`, `scroll`, `press_key`                                  | `osascript`, `cliclick`, raw `CGEvent`, `open <url>`        |
-| Loop, branch or retry over app actions | `run_script({script})` (sandboxed JavaScript over the `cua` API, one call); `run_steps` for a fixed list | an AppleScript or shell loop around `osascript` or `cua-driver` calls |
+| Several known app actions             | `run_steps({steps, observe:{}})`, one call                                   | an AppleScript or shell loop around `osascript` or `cua-driver` calls |
 | Drag / drag-and-drop / marquee select | `drag({pid, window_id, from_x, from_y, to_x, to_y})` in the background (pixel-only: macOS AX has no semantic drag). Verify with a screenshot; `delivery_mode:"foreground"` only if nothing changed. A bound browser tab: [page drag](BROWSER.md) | `cliclick dd:`, `osascript drag`, refusing a drag-only step as "needs the window in front" |
 | Hover (reveal a hover-only control)   | Window-targeted `click` with `button:"none"`; its result says whether it hovered (AX alternate UI or an Electron page). A web page in Chrome, Edge or Brave: [page hover](BROWSER.md) on the bound tab. If not, look for the same command elsewhere (menu item, context menu, shortcut, help text in `get_window_state`); only `click({button:"none",scope:"desktop", delivery_mode:"foreground"})` (moves the user's pointer) or `bring_to_front` reveals it, and only if the user allows it | assuming a window-targeted `click` with `button:"none"` hovered when its result says the app sees no hover; a desktop `click` with `button:"none"` over a background browser page |
 | Screenshot                            | `get_window_state` (window) or authorized `get_desktop_state` (desktop)                | `screencapture`                                             |
@@ -890,8 +890,8 @@ There is no backgrounded path that reaches these apps today.
 
 Some apps accept an accessibility value write and ignore it. `set_value`
 re-reads the value, and when it has not moved it fails with
-`code:"write_not_applied"` and `effect:"not_applied"`, so a `run_script`
-stops there.
+`code:"write_not_applied"` and `effect:"not_applied"`, so a `run_steps`
+batch stops there.
 
 LibreOffice Calc cells ignore the write too, so `set_value` on a Calc cell
 does not write AXValue. It goes to the cell through the Name Box with keys

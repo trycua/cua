@@ -271,8 +271,8 @@ deny. Constraint checks are `min`, `max`, `max_length`, `pattern` (RE2 syntax),
 `allowed`, and `items`, which applies its own checks to every element of an
 array argument. A constrained argument must be present unless the constraint
 sets `optional: true`; an absent optional argument passes and the tool uses
-its default. The run_script helpers, which omit `delivery_mode`, therefore
-pass `delivery_mode: { optional: true, allowed: [background] }`. Check what
+its default. A call that omits `delivery_mode` therefore
+passes `delivery_mode: { optional: true, allowed: [background] }`. Check what
 the default does before relying on it: a `scope: desktop` click with no
 `delivery_mode` uses foreground input, which is why the example also limits
 `scope`. A rule passes whatever other arguments the call carries, so forbid

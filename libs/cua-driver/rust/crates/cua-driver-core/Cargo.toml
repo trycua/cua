@@ -6,14 +6,9 @@ license.workspace = true
 publish = false
 
 [features]
-default = ["yaml", "rego", "script"]
+default = ["yaml", "rego"]
 yaml = ["dep:regex"]
 rego = ["dep:regorus"]
-# `run_script` tool: an embedded QuickJS engine (rquickjs and quickjs-ng,
-# both MIT). Compiled in by default on every platform, and the tool is
-# offered unless the operator turns it off at runtime. Without this feature
-# the tool is not offered at all.
-script = ["dep:rquickjs"]
 
 [dependencies]
 cua-driver-contract = { path = "../cua-driver-contract" }
@@ -25,7 +20,7 @@ anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 async-trait = "0.1"
-serde_yaml_ng = "0.10"
+serde_yaml_ng = { workspace = true }
 regex = { version = "1", optional = true }
 regorus = { version = "0.10.1", optional = true }
 # Used by the shared `image_utils` module — pure PNG/JPEG/resize/crosshair
@@ -53,7 +48,6 @@ fs2 = { workspace = true }
 jsonschema = { version = "0.46", default-features = false }
 # Private per-request working directory for the optional perception worker.
 tempfile = "3"
-rquickjs = { version = "0.14", default-features = false, features = ["std"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

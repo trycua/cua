@@ -925,14 +925,16 @@ pub enum DispatchRefusal {
 impl DispatchRefusal {
     pub fn message(self) -> &'static str {
         match self {
-            Self::Ended => "session has ended",
+            Self::Ended => {
+                "session has ended; call start_session to start it again, or use a new session label"
+            }
             Self::CleanupIncomplete => "session cleanup is incomplete; retry the call",
             Self::OwnedByOtherTransport(_) | Self::TransportClosed => {
                 "session is not available to this transport"
             }
-            Self::Ending => "session is ending",
+            Self::Ending => "session is ending; use a new session label",
             Self::Suspended => {
-                "authorization for this Cua runtime has been suspended by revoke-all"
+                "authorization for this Cua runtime has been suspended by revoke-all; do not work around it, ask the user before continuing"
             }
         }
     }

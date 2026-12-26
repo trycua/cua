@@ -33,12 +33,19 @@ pub(super) async fn menu(menu: cua_driver_core::os_backend::Menu) -> ToolResult 
     let hwnd_value = menu.window_id;
     let hwnd = HWND(hwnd_value as usize as *mut _);
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-        return menu_refusal("invoke_menu: window_id is closed, stale, or invalid".into());
+        return menu_refusal(
+            "invoke_menu: window_id is closed, stale, or invalid; call list_windows for a \
+             current one"
+                .into(),
+        );
     }
     let mut owner_pid = 0_u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner_pid)) };
     if owner_pid != menu.pid {
-        return menu_refusal("invoke_menu: window_id does not belong to pid".into());
+        return menu_refusal(
+            "invoke_menu: window_id does not belong to pid; call list_windows for a current pair"
+                .into(),
+        );
     }
 
     let outcome = cua_driver_core::desktop_state::spawn_blocking(move || {

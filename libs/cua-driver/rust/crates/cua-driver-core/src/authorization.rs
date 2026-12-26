@@ -1220,7 +1220,6 @@ pub fn advertised_risk_for(tool: &str) -> RiskClass {
         | "press_key"
         | "set_value"
         | "run_steps"
-        | "run_script"
         | "invoke_menu"
         | "launch_app"
         | "bring_to_front"

@@ -388,24 +388,13 @@ fn agent_instructions() -> String {
         ""
     };
 
-    // Only point at run_script when this driver offers it.
-    #[cfg(feature = "script")]
-    let script_enabled = crate::script_tool::enabled();
-    #[cfg(not(feature = "script"))]
-    let script_enabled = false;
-    let script_line = if script_enabled {
-        " Loops, branches or retries: one `run_script` call."
-    } else {
-        ""
-    };
-
     format!(
         r#"cua-driver: background GUI automation. No shell: for non-GUI outcomes use an app API/SDK, CLI or filesystem and read the result back there.
 
 1. `list_windows({{app:"Name"}})` or `launch_app` for `pid` and `window_id`.
 2. Read narrowly: `get_window_state` with `query:"Save"`. Re-read with `since:"latest"`.
 3. Act by `element_token` ({tree_kind}): row `[N]` is `<snapshot_id>:N`. Pixels only for surfaces missing from the tree.
-4. Act through `run_steps({{steps:[{{tool,args}}],observe:{{}}}})`, even for one step, batching actions: stops at the first failure, returns what changed.{script_line}
+4. Act through `run_steps({{steps:[{{tool,args}}],observe:{{}}}})`, even for one step, batching actions: stops at the first failure, returns what changed.
 5. Verify at checkpoints, not after every action: `verify_state(pid, window_id, expect)`. `unknown` and `effect:"unverifiable"` are not success. After a dialog interrupts an action, check it happened; redo if not.
 
 Use `set_window_frame` and `list_windows` for geometry. Stay in the background unless refused or unverifiable.

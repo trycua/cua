@@ -407,6 +407,28 @@ async fn a_dialog_holding_focus_is_read_after_the_failure() {
     );
 }
 
+/// The hint and next call a refusal sets for itself reach the step report.
+#[tokio::test]
+async fn a_failed_step_reports_the_refusals_own_hint_and_next_call() {
+    let harness = Harness::new();
+    let hint = "Uncover the target window, then retry.";
+    let next_call = json!({"tool": "list_windows", "arguments": {"pid": 1}});
+    let result = harness
+        .run(json!({"steps": [
+            {"tool": "click", "args": {"pid": 1, "window_id": 2, "x": 3, "y": 4,
+                "fail_message": "click refused: the window is covered",
+                "fail_structured": {
+                    "code": "background_occluded", "hint": hint, "next_call": next_call
+                }}}
+        ]}))
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    let step = &result.structured_content.as_ref().unwrap()["steps"][0];
+    assert_eq!(step["code"], "background_occluded");
+    assert_eq!(step["hint"], hint);
+    assert_eq!(step["next_call"], next_call);
+}
+
 #[tokio::test]
 async fn a_window_never_captured_gets_a_screenshot_after_a_pixel_failure() {
     let harness = Harness::new();

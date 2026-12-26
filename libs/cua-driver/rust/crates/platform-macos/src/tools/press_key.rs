@@ -260,7 +260,10 @@ fn delivery_failed(error: anyhow::Error) -> ToolResult {
     if let Some(refusal) = super::key_focus_unconfirmed_error(&error) {
         return refusal;
     }
-    let message = format!("press_key delivery failed: {error}");
+    let message = format!(
+        "press_key delivery failed: {error}. Read the window with get_window_state before \
+         sending the key again"
+    );
     ToolResult::error(&message).with_structured(serde_json::json!({
         "code": "delivery_failed",
         "message": message,

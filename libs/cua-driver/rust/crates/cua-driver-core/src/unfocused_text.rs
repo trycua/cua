@@ -212,7 +212,6 @@ mod tests {
     use super::*;
     use crate::action_record::ActionExecutionRecord;
     use crate::protocol::Content;
-    use crate::recovery_hint::{annotate, Seed};
     use cua_driver_contract::ActionEffect;
 
     const FRAME: u64 = 0x100;
@@ -339,7 +338,7 @@ mod tests {
             ),
         ];
         for (refusal, expected_reason, expected_count) in cases {
-            let mut result = unfocused_text_refusal_result(FRAME, "CuaEditTest", refusal);
+            let result = unfocused_text_refusal_result(FRAME, "CuaEditTest", refusal);
             assert_eq!(result.is_error, Some(true), "{refusal:?}");
             let structured = result
                 .structured_content
@@ -358,10 +357,7 @@ mod tests {
                 expected_count
             );
             assert_eq!(structured["escalation"]["recommended"], "foreground");
-            let suggestion = structured["suggestion"]
-                .as_str()
-                .expect("suggestion")
-                .to_owned();
+            let suggestion = structured["suggestion"].as_str().expect("suggestion");
             assert!(suggestion.contains("element_token"), "{suggestion}");
             assert!(
                 suggestion.contains("delivery_mode:\"foreground\""),
@@ -377,14 +373,11 @@ mod tests {
                 Some("background_unavailable".to_owned())
             );
 
-            annotate("type_text", &Seed::default(), &mut result);
-            let annotated = result.structured_content.as_ref().expect("annotated");
-            assert!(annotated.get("hint").and_then(|v| v.as_str()).is_some());
-            assert_eq!(annotated["suggestion"], suggestion);
             let Content::Text { text, .. } = &result.content[0] else {
                 panic!("expected text content");
             };
             assert!(text.contains("No input was sent."), "{text}");
+            assert!(text.contains("element_token"), "{text}");
             assert!(!text.contains("Sent "), "{text}");
         }
     }

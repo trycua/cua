@@ -258,7 +258,10 @@ impl Tool for PidOnlyWindowTargetGuard {
         };
         match resolve_pid_window_target(candidates) {
             PidWindowTargetResolution::NotFound => {
-                let mut message = format!("No eligible top-level windows found for pid {pid}.");
+                let mut message = format!(
+                    "No eligible top-level windows found for pid {pid}. Call list_windows for a \
+                     current pid and window_id, or launch or restore the app."
+                );
                 if let Some(note) = self.not_found_note.clone() {
                     let note = tokio::task::spawn_blocking(move || note(pid))
                         .await
@@ -617,7 +620,8 @@ mod tests {
         let noted = guard.invoke(serde_json::json!({"pid": 42})).await;
         assert_eq!(
             text(&noted),
-            "No eligible top-level windows found for pid 42. why"
+            "No eligible top-level windows found for pid 42. Call list_windows for a current pid \
+             and window_id, or launch or restore the app. why"
         );
         assert_eq!(
             noted.structured_content.as_ref().expect("structured")["code"],
@@ -627,7 +631,8 @@ mod tests {
         let silent = guard.invoke(serde_json::json!({"pid": 7})).await;
         assert_eq!(
             text(&silent),
-            "No eligible top-level windows found for pid 7."
+            "No eligible top-level windows found for pid 7. Call list_windows for a current pid \
+             and window_id, or launch or restore the app."
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }

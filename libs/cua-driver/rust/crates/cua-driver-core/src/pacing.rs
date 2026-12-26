@@ -317,8 +317,8 @@ pub async fn scope<F: Future>(pacing: StepPacing, future: F) -> F::Output {
     context.scope(future).await
 }
 
-/// Whether the action being dispatched is a step of a `run_steps` batch or a
-/// `run_script` program, as opposed to a call the agent made directly.
+/// Whether the action being dispatched is a step of a `run_steps` batch, as
+/// opposed to a call the agent made directly.
 pub fn in_batch() -> bool {
     Dispatch::current().step.is_some()
 }

@@ -1530,8 +1530,7 @@ mod pixel_focus_refusal_tests {
         }
 
         // Once a screenshot frame exists for the session, a click refuses
-        // with px_window_not_found; keeping that structured payload intact lets
-        // ToolRegistry attach both hint and next_call.
+        // with px_window_not_found, whose own text names the recovery.
         let session = "pixel-focus-type-missing-window";
         let seed = registry
             .invoke_with_context(
@@ -1569,17 +1568,9 @@ mod pixel_focus_refusal_tests {
             .expect("structured refusal");
         assert_eq!(structured["code"], "px_window_not_found");
         assert!(
-            structured["hint"]
-                .as_str()
-                .is_some_and(|hint| !hint.is_empty()),
-            "ToolRegistry must attach recovery hint for preserved refusal code",
-        );
-        assert_eq!(
-            structured["next_call"],
-            serde_json::json!({
-                "tool": "list_windows",
-                "arguments": { "pid": pid },
-            }),
+            first_text(&actual).contains("list_windows"),
+            "the refusal must name the recovery: {}",
+            first_text(&actual),
         );
     }
 }

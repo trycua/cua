@@ -108,7 +108,7 @@ When browser attachment is unavailable, refused in the background, or disallowed
 
 ## 4. Refusals and recovery
 
-Check both `isError` and `status` (a structured refusal returns `status: "refused"` without a protocol error). Follow `hint` and `detail.next_call` when present.
+Check both `isError` and `status` (a structured refusal returns `status: "refused"` without a protocol error). Read the refusal message, and follow `detail.next_call` when present.
 
 | Refusal / code | Meaning and next step |
 | --- | --- |

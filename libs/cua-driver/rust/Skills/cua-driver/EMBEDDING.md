@@ -220,7 +220,7 @@ CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS=200 \
   cua-driver serve --embedded --socket /tmp/yourapp-cua.sock
 ```
 
-### Steps inside `run_steps`, `run_script` and live sessions
+### Steps inside `run_steps` and live sessions
 
 The table shows what the driver waits for with default pacing. The host
 timeout caps these waits. Native input, focus confirmation and menu
@@ -229,7 +229,7 @@ protection have separate deadlines.
 | Action | X11 foreground when the client does not acknowledge | macOS |
 | --- | --- | --- |
 | Direct call or final `run_steps` step | 100 ms | Compare once immediately |
-| Intermediate step or script action | 65 ms | Compare once immediately |
+| Intermediate step | 65 ms | Compare once immediately |
 | Active live observer | 65 ms | Skip the comparison |
 
 - On X11 the driver first allows up to 60 ms for a supporting client to

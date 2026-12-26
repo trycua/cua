@@ -300,8 +300,9 @@ pub fn background_unavailable_error(
     let class = read_class_name(hwnd);
     let text = format!(
         "Background delivery is not available for target window class \
-         '{class}' on this event kind ({}). Retry this action with \
-         delivery_mode:\"foreground\"; Cua Driver will activate the target for \
+         '{class}' on this event kind ({}). Act on the element by its element_token \
+         from get_window_state if it has one. Retry this action with \
+         delivery_mode:\"foreground\" otherwise; Cua Driver will activate the target for \
          the action and restore the previous foreground afterward.",
         kind.name()
     );
@@ -365,8 +366,9 @@ fn refusal_with_cause(
     };
     let text = format!(
         "Background delivery is not available for target window class \
-         '{class}' on this event kind ({}): {cause}. Retry this action with \
-         delivery_mode:\"foreground\"; Cua Driver will activate the target for \
+         '{class}' on this event kind ({}): {cause}. Act on the element by its \
+         element_token from get_window_state if it has one. Retry this action with \
+         delivery_mode:\"foreground\" otherwise; Cua Driver will activate the target for \
          the action and restore the previous foreground afterward.",
         kind.name()
     );
@@ -613,12 +615,7 @@ mod tests {
 
     #[test]
     fn background_occluded_chromium_error_carries_refusal_contract() {
-        let mut result = background_occluded_chromium_error(0, "set_value");
-        cua_driver_core::recovery_hint::annotate(
-            "set_value",
-            &cua_driver_core::recovery_hint::Seed::default(),
-            &mut result,
-        );
+        let result = background_occluded_chromium_error(0, "set_value");
         assert_eq!(result.is_error, Some(true));
         let structured = result.structured_content.as_ref().expect("structured");
         assert_eq!(structured["effect"], "refused");

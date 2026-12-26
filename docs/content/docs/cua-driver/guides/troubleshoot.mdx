@@ -7,14 +7,13 @@ import { Callout } from 'fumadocs-ui/components/callout';
 
 Start with the built-in checks:
 
-```bash test="cli-shape" id="cua-driver-diagnose"
+```bash test="cli-shape" id="cua-driver-troubleshoot-start"
 cua-driver status
 cua-driver doctor
-cua-driver diagnose
 ```
 
-`diagnose` output can contain usernames, paths, and process IDs: sanitize it
-before sharing.
+On macOS, also run `cua-driver permissions status`. The output can contain
+usernames, paths, and process IDs: sanitize it before sharing.
 
 | Symptom | Fix |
 | --- | --- |
@@ -54,7 +53,7 @@ System Settings: select the extra Cua Driver entry and click the minus button.
 ## Reset stale macOS permissions
 
 Use this when CuaDriver is enabled in **System Settings → Privacy & Security**
-but `permissions status` or `diagnose` reports `accessibility: false` or
+but `permissions status` reports `accessibility: false` or
 `screen_recording: false`. A grant for an older bundle ID
 (`com.trycua.cuadriver`, `com.trycua.cuadriverrs`) or signature does not
 cover the current `com.trycua.driver`.
@@ -94,7 +93,7 @@ cua-driver permissions status --json
 ```
 
 Expect `accessibility: true`, `screen_recording: true`, and
-`source.attribution: "driver-daemon"`. If not, check that `diagnose` points at
+`source.attribution: "driver-daemon"`. If not, check that `doctor` points at
 `/Applications/CuaDriver.app` and not an older copy or a terminal-owned
 process. `source.attribution: "caller"` with `source.responsible_bundle_id`
 set means another app started the daemon inside its own process tree, so

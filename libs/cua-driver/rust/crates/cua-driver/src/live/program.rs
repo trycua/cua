@@ -255,7 +255,7 @@ impl Action {
         }
     }
 
-    fn control(&self) -> Option<&Control> {
+    pub fn control(&self) -> Option<&Control> {
         match self {
             Self::Click(control)
             | Self::DoubleClick(control)
@@ -487,7 +487,7 @@ impl View {
             let step = match action {
                 Action::Expect(text) => {
                     ensure!(!text.trim().is_empty(), "empty expectation");
-                    json!({"expect":{"text":text,"timeout_ms":1500}})
+                    json!({"expect":text})
                 }
                 Action::Click(c) | Action::DoubleClick(c) | Action::RightClick(c) => {
                     let mut args = self.target(c)?;
@@ -938,7 +938,7 @@ mod tests {
                 json!({"type_text":{"x":12,"y":9,"text":"Ada"}}),
                 json!({"click":{"name":"0"}}),
                 json!({"click":{"name":"Save"}}),
-                json!({"expect":{"text":"Saved","timeout_ms":1500}}),
+                json!({"expect":"Saved"}),
             ]
         );
     }

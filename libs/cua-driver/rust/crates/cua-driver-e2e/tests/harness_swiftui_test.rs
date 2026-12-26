@@ -191,79 +191,8 @@ fn harness_swiftui_smoke() {
     );
 }
 
-#[test]
-#[ignore]
-fn harness_swiftui_verify_state() {
-    run_case(
-        native_readonly_case(
-            "swiftui",
-            "verify_state",
-            Targeting::Ax,
-            DriverRoute::AxRead,
-            vec![OracleKind::AxState],
-        ),
-        |pid, wid, driver| {
-            let verified = driver.call(
-                "verify_state",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "expect": [
-                        {"window": {"exists": true}},
-                        {"element": {
-                            "selector": {"label_contains": "Increment"},
-                            "exists": true,
-                            "enabled": true
-                        }},
-                        {"element": {
-                            "selector": {"label_contains": "I agree"},
-                            "exists": true,
-                            "selected": false
-                        }}
-                    ],
-                    "timeout_ms": 10_000,
-                    "stable_samples": 2,
-                    "include_screenshot": true
-                }),
-            );
-            assert!(
-                !verified.is_error(),
-                "SwiftUI verify_state failed: {}",
-                verified.text()
-            );
-            assert_eq!(
-                verified.structured()["status"],
-                "satisfied",
-                "verify_state outcome: {}",
-                verified.structured()
-            );
-            assert_eq!(
-                verified.structured()["stable"],
-                true,
-                "verify_state outcome: {}",
-                verified.structured()
-            );
-            assert!(
-                verified.structured()["samples"].as_u64().unwrap_or(0) >= 2,
-                "verify_state did not enforce consecutive stable samples: {}",
-                verified.structured()
-            );
-            assert!(
-                verified.raw["result"]["content"]
-                    .as_array()
-                    .is_some_and(|content| content.iter().any(|item| {
-                        item["type"] == "image" && item["mimeType"] == "image/png"
-                    })),
-                "verify_state did not return final visual evidence"
-            );
-            Observation::delivered(vec![OracleKind::AxState], Evidence::default())
-        },
-    );
-}
-
 /// A grouped Form Toggle names its checkbox only through AXTitleUIElement
-/// (#6697): the row, `elements[].label`, `query` and a run_steps name lookup
-/// all read that label.
+/// (#6697): the row, `elements[].label` and `query` all read that label.
 #[test]
 #[ignore]
 fn harness_swiftui_form_toggle_label() {
@@ -302,20 +231,6 @@ fn harness_swiftui_form_toggle_label() {
                 labelled,
                 "no AXCheckBox element labelled \"Launch at login\": {}",
                 snap.structured()["elements"]
-            );
-
-            let found = driver.call(
-                "run_steps",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "steps": [{"wait_for": {"role": "checkbox", "name": "Launch at login"}}]
-                }),
-            );
-            assert!(
-                !found.is_error(),
-                "run_steps could not find the form toggle by name: {}",
-                found.text()
             );
             Observation::delivered(vec![OracleKind::AxState], Evidence::default())
         },

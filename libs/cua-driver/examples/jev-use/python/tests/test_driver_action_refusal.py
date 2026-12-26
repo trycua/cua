@@ -99,7 +99,7 @@ class DriverRefusalTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(session.calls), 1)
 
     async def test_unverifiable_is_not_refusal_or_retry_permission(self):
-        data = {"effect": "unverifiable", "escalation": {"recommended": "verify_state"}}
+        data = {"effect": "unverifiable", "escalation": {"recommended": "px"}}
         session = Session(SimpleNamespace(isError=False, structuredContent=data))
         self.assertIs(await Driver(session, "owned").call("browser_cdp", {}), data)
         self.assertEqual(len(session.calls), 1)

@@ -18,7 +18,7 @@ const server = net.createServer((connection) => {
           ok: true,
           result: {
             driver_version: "0.12.6",
-            contract_version: "0.10.0",
+            contract_version: "0.11.0",
             tools_list_schema_version: "1",
             capability_version: "1",
             mcp_protocol_version: "2025-06-18",
@@ -31,21 +31,13 @@ const server = net.createServer((connection) => {
       return
     }
     process.send?.({ request })
-    let structuredContent =
-      request.name === "verify_state"
-        ? {
-            status: "satisfied",
-            stable: true,
-            elapsed_ms: 12,
-            samples: 2,
-            predicates: [],
-          }
-        : {
-            effect: "unverifiable",
-            route: "global_input",
-            delivery: { mode: "not_applicable" },
-          }
+    let structuredContent = {
+      effect: "unverifiable",
+      route: "global_input",
+      delivery: { mode: "not_applicable" },
+    }
     let isError = false
+    if (request.name === "get_desktop_state") structuredContent = { screenshot_width: 2, screenshot_height: 2 }
     if (request.name === "list_apps") structuredContent = { apps: [{ pid: 42, name: "Editor", running: true, active: false }] }
     if (request.name === "list_windows") structuredContent = { windows: [{ pid: 42, window_id: 123, app_name: "Editor", title: "Document", bounds: { x: 0, y: 0, width: 800, height: 600 }, is_on_screen: true, z_index: null }] }
     if (request.name === "get_window_state") structuredContent = { pid: 42, window_id: 123, snapshot_id: "snapshot-1", screenshot_width: 800, screenshot_height: 600, elements: [{ element_index: 0, role: "button", depth: 0, element_token: "fresh-token", label: "Save" }] }

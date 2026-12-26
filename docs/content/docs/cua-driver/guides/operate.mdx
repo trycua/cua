@@ -287,9 +287,38 @@ instead of `null`, and the always-empty `windows: []` is gone. The typed SDKs
 already treat them as optional. For an app's windows, call
 `list_windows({app: "Name"})`.
 
+### Before updating to a release without `verify_state`
+
+Two features that searched and polled on the client's behalf were removed, and
+`tools/list` is one tool shorter. The SDK contract moves to 0.11.0, so update
+the SDK and the daemon together: a mismatched pair refuses to connect.
+
+1. **`verify_state` was removed.** Remove the name from client
+   allowlists, permission policies, session manifests and tool-count checks. A
+   session manifest that still names it does not load. A permission policy
+   still loads, and the entry does nothing. To check a result, read the window
+   with `get_window_state` (add `query` to narrow it) or end the batch with
+   `observe`, then compare the value you expect in your own code. The SDK's
+   `verify_state` / `verifyState` method and the `verification` field on results
+   were removed with it.
+2. **`run_steps` runs exact actions only.** A step no longer looks up a
+   control by `role`, `name`, `label`, `nth`, `app` or `window`, and `wait_for`,
+   `expect` and `timeout_ms` are refused before anything runs. Pass the
+   `element_token` from the read before the batch. When a step reveals a new
+   control, end the batch there, read the window and send another one. A token
+   whose element is gone now fails with `stale_element_token` instead of being
+   matched to a similar row. Tool names must be exact (`press_key`, not
+   `press`).
+3. **`cua-driver test` and `cua-driver diagnose` run `doctor`.** They no longer
+   type into TextEdit or print signing and permission-database details. On
+   macOS, `cua-driver permissions status` reports the Accessibility and Screen
+   Recording grants.
+
+The packed `computer` tool still accepts a control's name and `expect`.
+
 ### Before updating to a release without `run_script`
 
-The `run_script` tool and its sandboxed JavaScript engine are gone, so
+The `run_script` tool and its sandboxed JavaScript engine were removed, so
 `tools/list` is one tool shorter. Remove the name from client allowlists and
 tool-count checks. Send a fixed list of actions with `run_steps`, and keep
 loops, branches and retries in your own client code. `CUA_DRIVER_DISABLE_RUN_SCRIPT`,

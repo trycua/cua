@@ -117,9 +117,9 @@ class RoleTableTest(unittest.TestCase):
                     self.assertIsNone(role_class(raw, platform))
         self.assertIsNone(role_class(None, "macos"))  # type: ignore[arg-type]
 
-    def test_tables_are_keyed_by_driver_normalization(self) -> None:
-        # Raw roles that Driver's verify_state treats as one role (equal
-        # normalized_role) always share one role class on every platform.
+    def test_tables_are_keyed_by_the_normalized_role(self) -> None:
+        # Raw roles with an equal normalized_role always share one role class
+        # on every platform.
         for platform in PLATFORMS:
             for klass, raw_roles in RAW_ROLES[platform].items():
                 self.assertIn(klass, ROLE_CLASSES)

@@ -582,7 +582,7 @@ Team ID. `cua-driver update --apply` keeps them. A local or ad-hoc build has a
 different identity and asks again.
 
 Do not run `tccutil reset` unless the user asks you to. If Cua Driver reports a
-permission as missing after an update, run `cua-driver diagnose` and
+permission as missing after an update, run `cua-driver doctor` and
 `cua-driver permissions status --json`, then ask the user before resetting
 anything.
 
@@ -983,7 +983,7 @@ cua-driver invoke_menu \
 ```
 
 The native action acknowledgement does not prove the application's semantic
-postcondition, so re-snapshot or use `list_windows`/`verify_state` afterward.
+postcondition, so re-snapshot or use `list_windows` afterward.
 For geometry commands, prefer `set_window_frame` because its independent frame
 readback is stronger and avoids menu state entirely.
 

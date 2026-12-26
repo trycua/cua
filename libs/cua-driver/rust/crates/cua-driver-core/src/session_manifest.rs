@@ -729,7 +729,6 @@ mod yaml {
         "run_steps",
         "parallel_mouse_drag",
         "get_window_state",
-        "verify_state",
         "get_desktop_state",
     ];
 
@@ -2192,7 +2191,7 @@ allow:
     #[cfg(feature = "yaml")]
     #[test]
     fn origin_scoped_manifests_reject_origin_bypass_tools() {
-        for bypass_tool in ["click", "verify_state"] {
+        for bypass_tool in ["click", "get_window_state"] {
             let policy = format!(
                 r#"
 version: 1

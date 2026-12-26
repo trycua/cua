@@ -48,8 +48,7 @@
     "start_recording",
     "start_session",
     "stop_recording",
-    "type_text",
-    "verify_state"
+    "type_text"
   ],
   "platformTools": {
     "darwin": [

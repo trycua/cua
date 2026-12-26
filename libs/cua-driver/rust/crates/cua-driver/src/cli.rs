@@ -150,11 +150,6 @@ pub enum Command {
         /// macOS: make LaunchServices forget every other copy of the app.
         fix: bool,
     },
-    Diagnose,
-    /// `cua-driver test [--json]` - check a new install end to end.
-    Test {
-        json: bool,
-    },
     /// `cua-driver permissions status|grant [--json]` — report TCC status
     /// (with source attribution + a live capture probe) or raise the
     /// correctly-attributed grant by launching CuaDriver via LaunchServices.
@@ -838,11 +833,7 @@ pub fn parse_command() -> Command {
         println!("                                  hardcoded launch argv like _CUA_DRIVER_ARGS = [\"mcp\"].");
         println!("    --pretty / -p                 Pretty-print the JSON.");
         println!();
-        println!("test options:");
-        println!("  cua-driver test [--json]  Check permissions, screen read, pointer and typing.");
-        println!("                          Exit 0 when Cua Driver works, 1 when something needs fixing.");
-        println!();
-        println!("doctor options:");
+        println!("doctor options (`test` and `diagnose` are aliases):");
         println!("  --json                  Emit the probe report as JSON for scripting.");
         exit(0);
     }
@@ -1123,17 +1114,14 @@ pub fn parse_command() -> Command {
                 json: args.iter().any(|arg| arg == "--json"),
             }
         }
-        Some("doctor") => {
+        // `diagnose` and `test` are older names of the same report.
+        Some("doctor" | "diagnose" | "test") => {
             // `--json` switches to machine-readable output for scripting.
             // Bare flag — no value, position-independent.
             let json = args.iter().any(|a| a == "--json");
             let fix = args.iter().any(|a| a == "--fix");
             Command::Doctor { json, fix }
         }
-        Some("diagnose") => Command::Diagnose,
-        Some("test") => Command::Test {
-            json: args.iter().any(|a| a == "--json"),
-        },
         Some("permissions") => {
             let subcommand = pos.next().unwrap_or("status").to_string();
             if subcommand == "vnc" {
@@ -1977,7 +1965,7 @@ fn restart_managed_daemon_if_present(_executable: &std::path::Path) -> bool {
 }
 
 /// Labels from the operate guide and `install-local.sh --autostart`.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn launch_agent_label() -> &'static str {
     if crate::bundle::is_local_installation() {
         "com.trycua.cua-driver-local"
@@ -2495,13 +2483,15 @@ pub fn build_manifest() -> serde_json::Value {
                   { "name": "--fix", "type": "flag", "description": "macOS: make LaunchServices forget every other copy of CuaDriver.app (no files are deleted)." }
               ] },
             { "name": "test",
-              "description": "Check a new install end to end: permissions, screen read, pointer, and typing in TextEdit (macOS). Exit 0 when it all works.",
+              "description": "Alias of `doctor`.",
               "args": [
-                  { "name": "--json", "type": "flag", "description": "Machine-readable result." }
+                  { "name": "--json", "type": "flag", "description": "Machine-readable doctor report." }
               ] },
             { "name": "diagnose",
-              "description": "Emit a developer-focused diagnostic dump suitable for bug reports.",
-              "args": [] },
+              "description": "Alias of `doctor`.",
+              "args": [
+                  { "name": "--json", "type": "flag", "description": "Machine-readable doctor report." }
+              ] },
             { "name": "permissions",
               "description": "Inspect / raise TCC permission grants (macOS).",
               "args": [
@@ -5337,20 +5327,20 @@ fn cli_docs_literal() -> serde_json::Value {
             },
             {
                 "name": "test",
-                "abstract": "Check that Cua Driver works on this computer.",
-                "discussion": "Checks the macOS permissions (Linux and Windows have none to check), a screen read, Cua Driver's own pointer, and (macOS) typing in a background TextEdit window that is closed without saving. Exit code is 0 when everything works and 1 when something needs fixing.",
+                "abstract": "Alias of `cua-driver doctor`.",
+                "discussion": "Runs the same probes with the same exit code. The installers call it as their last step.",
                 "arguments": no_args,
                 "options": no_options,
-                "flags": [{"name":"json","short_name":null,"help":"Emit the result as JSON.","default_value":false}],
+                "flags": [{"name":"json","short_name":null,"help":"Emit the probe report as JSON.","default_value":false}],
                 "subcommands": no_subcommands
             },
             {
                 "name": "diagnose",
-                "abstract": "Print a diagnostic report to paste into an issue.",
-                "discussion": "On macOS it reports the running build and its code signature, Accessibility and Screen Recording status, the install layout, TCC database rows, and config and state paths. On Windows it reports the running build, whether the daemon's named pipe answers, and the doctor probes.",
+                "abstract": "Alias of `cua-driver doctor`.",
+                "discussion": "Prints the same probe report. On macOS, `cua-driver permissions status` reports Accessibility and Screen Recording access.",
                 "arguments": no_args,
                 "options": no_options,
-                "flags": no_flags,
+                "flags": [{"name":"json","short_name":null,"help":"Emit the probe report as JSON.","default_value":false}],
                 "subcommands": no_subcommands
             },
             {
@@ -5579,10 +5569,10 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ("cua-driver doctor --fix", "macOS: make macOS forget extra copies of the app (deletes no files)"),
     ]),
     ("test", &[
-        ("cua-driver test", "Check that Cua Driver works on this computer"),
-        ("cua-driver test --json", "Emit the result as JSON"),
+        ("cua-driver test", "Run the diagnostic probes"),
+        ("cua-driver test --json", "Emit the probe report as JSON"),
     ]),
-    ("diagnose", &[("cua-driver diagnose", "Print a diagnostic report to paste into an issue")]),
+    ("diagnose", &[("cua-driver diagnose", "Print the probe report to paste into an issue")]),
     ("autostart", &[("cua-driver autostart status", "Check the autostart entry")]),
     ("autostart enable", &[("cua-driver autostart enable", "Start the daemon at every logon")]),
     ("autostart disable", &[("cua-driver autostart disable", "Remove the autostart entry")]),
@@ -5700,374 +5690,6 @@ pub fn run_dump_docs_with_type(tools_list: &serde_json::Value, pretty: bool, doc
         serde_json::to_string(&doc)
     };
     println!("{}", out.unwrap_or_else(|_| "{}".into()));
-}
-
-/// `cua-driver diagnose` — print a paste-able platform diagnostic report.
-///
-/// Windows reuses the native doctor probes and reports named-pipe availability.
-/// The macOS report mirrors Swift `DiagnoseCommand`. Covers:
-///   - running process identity (path, pid, version)
-///   - codesign info (cdhash, team-id, authority) via `codesign -dvvv`
-///   - AX + screen recording TCC status (check_permissions tool)
-///   - install layout (the app bundle and CLI links of the running build)
-///   - TCC DB rows for its bundle id (sqlite3, best-effort)
-///   - config + state paths with existence booleans
-pub fn run_diagnose_cmd() {
-    #[cfg(target_os = "windows")]
-    {
-        let socket = crate::serve::default_socket_path();
-        println!(
-            "{}",
-            windows_diagnose_report(
-                &diagnose_runtime_section(),
-                &crate::doctor::run(false),
-                &socket,
-                crate::serve::is_daemon_listening(&socket),
-            )
-        );
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let identity = DiagnoseIdentity::current();
-        let sections = [
-            diagnose_runtime_section(),
-            diagnose_signature_section(),
-            diagnose_tcc_section(),
-            diagnose_install_layout_section(&identity),
-            diagnose_tcc_db_section(&identity),
-            diagnose_config_paths_section(),
-        ];
-        println!("{}", sections.join("\n\n"));
-    }
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn windows_diagnose_report(
-    runtime: &str,
-    report: &crate::doctor::Report,
-    socket: &str,
-    pipe_available: bool,
-) -> String {
-    // WaitNamedPipe only establishes whether an instance is available. It does
-    // not prove daemon health, and a busy pipe is not an absent daemon.
-    let availability = if pipe_available {
-        "available"
-    } else {
-        "not available (absent, busy, or inaccessible)"
-    };
-    format!(
-        "{runtime}\n\n\
-         ## daemon endpoint\n\
-         named pipe: {socket}\n\
-         pipe instance: {availability}\n\n\
-         ## Windows diagnostics\n\
-         {}",
-        report.to_text().trim_end()
-    )
-}
-
-fn diagnose_runtime_section() -> String {
-    let exe = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.to_str().map(str::to_owned))
-        .unwrap_or_else(|| "<unknown>".into());
-    let argv0 = std::env::args()
-        .next()
-        .unwrap_or_else(|| "<unknown>".into());
-    let pid = std::process::id();
-    let version = env!("CARGO_PKG_VERSION");
-    format!(
-        "## running process\n\
-         version:        {version}\n\
-         argv[0]:        {argv0}\n\
-         executablePath: {exe}\n\
-         pid:            {pid}"
-    )
-}
-
-#[cfg(not(target_os = "windows"))]
-fn diagnose_signature_section() -> String {
-    let exe = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.to_str().map(str::to_owned))
-        .unwrap_or_default();
-
-    let out = std::process::Command::new("codesign")
-        .args(["-dvvv", &exe])
-        .output();
-
-    let mut cdhash = "<unknown>".to_owned();
-    let mut team_id = "<none — ad-hoc signed?>".to_owned();
-    let mut authority = "<none — ad-hoc signed?>".to_owned();
-
-    if let Ok(out) = out {
-        // codesign prints to stderr
-        let text = String::from_utf8_lossy(&out.stderr);
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("CDHash=") {
-                cdhash = rest.trim().to_owned();
-            } else if let Some(rest) = line.strip_prefix("TeamIdentifier=") {
-                team_id = rest.trim().to_owned();
-            } else if let Some(rest) = line.strip_prefix("Authority=") {
-                // Only take the first (leaf certificate) authority line.
-                if authority == "<none — ad-hoc signed?>" {
-                    authority = rest.trim().to_owned();
-                }
-            }
-        }
-    }
-
-    format!(
-        "## running process signature\n\
-         cdhash:    {cdhash}\n\
-         teamID:    {team_id}\n\
-         authority: {authority}"
-    )
-}
-
-#[cfg(not(target_os = "windows"))]
-fn diagnose_tcc_section() -> String {
-    let socket = crate::serve::default_socket_path();
-    let status = crate::serve::is_daemon_listening(&socket)
-        .then(|| crate::serve::DaemonRequest {
-            method: "call".into(),
-            name: Some("check_permissions".into()),
-            args: Some(serde_json::json!({ "prompt": false })),
-            session_id: None,
-            observation_origin: Some(crate::serve::ToolObservationOrigin::Direct),
-            client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
-        })
-        .and_then(|request| crate::serve::send_request(&socket, &request).ok())
-        .filter(|response| response.ok)
-        .and_then(|response| response.result)
-        .and_then(|result| result.get("structuredContent").cloned());
-    format_diagnose_tcc_section(status.as_ref())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn format_diagnose_tcc_section(status: Option<&serde_json::Value>) -> String {
-    let display = |key: &str| {
-        status
-            .and_then(|value| value.get(key))
-            .and_then(serde_json::Value::as_bool)
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| "unknown (daemon unavailable)".to_owned())
-    };
-    let ax = display("accessibility");
-    let ax_scope_line = status
-        .and_then(|value| value.get("accessibility_scope"))
-        .and_then(serde_json::Value::as_str)
-        .map(|scope| format!("accessibility scope: {scope}\n"))
-        .unwrap_or_default();
-    let sr = display("screen_recording");
-    let direct = status
-        .and_then(|value| value.get("direct_capture_status"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown (daemon unavailable)");
-
-    format!(
-        "## tcc probes (daemon)\n\
-         accessibility     (AXIsProcessTrusted): {ax}\n\
-         {ax_scope_line}\
-         screen recording  (CGPreflightScreenCaptureAccess): {sr}\n\
-         direct capture    (prompt-capable probe): {direct}\n\n\
-         diagnose is read-only and never runs the direct ScreenCaptureKit probe;\n\
-         use `cua-driver permissions grant` to request and verify it explicitly."
-    )
-}
-
-/// The product `diagnose` reports on: the running build's own bundle, CLI
-/// links and TCC client, so a local build is not audited as the release one.
-#[cfg(not(target_os = "windows"))]
-struct DiagnoseIdentity {
-    app_name: &'static str,
-    cli_name: &'static str,
-    bundle_id: &'static str,
-}
-
-#[cfg(not(target_os = "windows"))]
-impl DiagnoseIdentity {
-    fn current() -> Self {
-        Self::new(crate::bundle::is_local_installation())
-    }
-
-    #[cfg(target_os = "macos")]
-    fn new(local: bool) -> Self {
-        use crate::bundle::*;
-        if local {
-            Self {
-                app_name: LOCAL_APP_NAME,
-                cli_name: LOCAL_CLI_NAME,
-                bundle_id: LOCAL_BUNDLE_ID,
-            }
-        } else {
-            Self {
-                app_name: RELEASE_APP_NAME,
-                cli_name: RELEASE_CLI_NAME,
-                bundle_id: RELEASE_BUNDLE_ID,
-            }
-        }
-    }
-
-    // The app bundle and TCC client exist on macOS only; elsewhere these
-    // sections keep printing the release names.
-    #[cfg(not(target_os = "macos"))]
-    fn new(_local: bool) -> Self {
-        Self {
-            app_name: "CuaDriver",
-            cli_name: crate::bundle::RELEASE_CLI_NAME,
-            bundle_id: "com.trycua.driver",
-        }
-    }
-
-    fn app_path(&self) -> String {
-        format!("/Applications/{}.app", self.app_name)
-    }
-
-    fn cli_paths(&self, home: &str) -> [(&'static str, String); 2] {
-        [
-            ("symlink", format!("{home}/.local/bin/{}", self.cli_name)),
-            (
-                "legacy symlink",
-                format!("/usr/local/bin/{}", self.cli_name),
-            ),
-        ]
-    }
-
-    fn tcc_rows_sql(&self) -> String {
-        format!(
-            "SELECT service, client, client_type, auth_value, auth_reason, \
-             hex(csreq) AS csreq_hex FROM access WHERE client='{}';",
-            self.bundle_id
-        )
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn diagnose_install_layout_section(identity: &DiagnoseIdentity) -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let mut lines = vec!["## install layout".to_owned()];
-
-    let app_path = identity.app_path();
-    let app_path = app_path.as_str();
-    let app_exists = std::path::Path::new(app_path).exists();
-    lines.push(format!("bundle:  {app_path}   exists={app_exists}"));
-    if app_exists {
-        // Codesign info for the bundle.
-        if let Ok(out) = std::process::Command::new("codesign")
-            .args(["-dvvv", app_path])
-            .output()
-        {
-            let text = String::from_utf8_lossy(&out.stderr);
-            let mut cdhash = "<unknown>";
-            let mut team_id = "<none>";
-            let mut authority = "<none>";
-            for line in text.lines() {
-                if let Some(r) = line.strip_prefix("CDHash=") {
-                    cdhash = r.trim();
-                } else if let Some(r) = line.strip_prefix("TeamIdentifier=") {
-                    team_id = r.trim();
-                } else if line.starts_with("Authority=") && authority == "<none>" {
-                    authority = line.trim_start_matches("Authority=").trim();
-                }
-            }
-            lines.push(format!("  cdhash:    {cdhash}"));
-            lines.push(format!("  teamID:    {team_id}"));
-            lines.push(format!("  authority: {authority}"));
-        }
-    }
-
-    for (label, path) in &identity.cli_paths(&home) {
-        let exists = std::path::Path::new(path).exists();
-        lines.push(format!("{label}: {path}   exists={exists}"));
-        if exists {
-            if let Ok(target) = std::fs::read_link(path) {
-                lines.push(format!("  resolves to: {}", target.display()));
-            }
-        }
-    }
-
-    let stale = format!("{home}/Applications/CuaDriver.app");
-    if std::path::Path::new(&stale).exists() {
-        lines.push(format!(
-            "stale:   {stale}   \u{2190} old install-local.sh path, consider removing"
-        ));
-    }
-
-    lines.join("\n")
-}
-
-#[cfg(not(target_os = "windows"))]
-fn diagnose_tcc_db_section(identity: &DiagnoseIdentity) -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let db = format!("{home}/Library/Application Support/com.apple.TCC/TCC.db");
-    let sql = identity.tcc_rows_sql();
-
-    let mut lines = vec![format!("## tcc database rows for {}", identity.bundle_id)];
-    lines.push(format!(
-        "(reading {db} — best-effort; system TCC DB requires FDA)"
-    ));
-    lines.push(String::new());
-
-    match std::process::Command::new("sqlite3")
-        .args(["-header", "-column", &db, &sql])
-        .output()
-    {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let trimmed = stdout.trim();
-            if !trimmed.is_empty() {
-                lines.push(trimmed.to_owned());
-            } else if out.status.code() != Some(0) && !stderr.trim().is_empty() {
-                lines.push(format!("(sqlite3 failed: {})", stderr.trim()));
-            } else {
-                lines.push("(no rows — either grants never made it to TCC, or they live".into());
-                lines.push(" in the system DB which requires Full Disk Access to read.)".into());
-            }
-        }
-        Err(e) => {
-            lines.push(format!("(could not launch sqlite3: {e})"));
-        }
-    }
-
-    lines.push(String::new());
-    lines.push("# auth_value legend: 0=denied  2=allowed".into());
-    lines.push("# services: kTCCServiceAccessibility, kTCCServiceScreenCapture".into());
-    lines.join("\n")
-}
-
-#[cfg(not(target_os = "windows"))]
-fn diagnose_config_paths_section() -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let paths: &[(&str, String)] = &[
-        (
-            "user data dir",
-            format!("{home}/.{}", crate::bundle::state_namespace()),
-        ),
-        (
-            "config cache",
-            format!("{home}/Library/Caches/{}", crate::bundle::state_namespace()),
-        ),
-        (
-            "telemetry id",
-            format!("{home}/.{}/.telemetry_id", crate::bundle::state_namespace()),
-        ),
-        (
-            "updater plist",
-            format!("{home}/Library/LaunchAgents/com.trycua.cua_driver_updater.plist"),
-        ),
-        (
-            "daemon plist",
-            format!("{home}/Library/LaunchAgents/{}.plist", launch_agent_label()),
-        ),
-    ];
-    let mut lines = vec!["## config + state paths".to_owned()];
-    for (label, path) in paths {
-        let exists = std::path::Path::new(path).exists();
-        lines.push(format!("{:<18} exists={exists}   {path}", label));
-    }
-    lines.join("\n")
 }
 
 /// Print a tool-level error (`isError` result) to stderr and exit 1, so a
@@ -6383,44 +6005,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn diagnose_reports_the_running_build_identity() {
-        let release = DiagnoseIdentity::new(false);
-        assert_eq!(release.app_path(), "/Applications/CuaDriver.app");
-        assert_eq!(
-            release.cli_paths("/Users/me"),
-            [
-                ("symlink", "/Users/me/.local/bin/cua-driver".to_owned()),
-                ("legacy symlink", "/usr/local/bin/cua-driver".to_owned()),
-            ]
-        );
-        assert!(release
-            .tcc_rows_sql()
-            .ends_with("WHERE client='com.trycua.driver';"));
-        assert!(diagnose_config_paths_section()
-            .contains("/Library/LaunchAgents/com.trycua.cua-driver.plist"));
-
-        let local = DiagnoseIdentity::new(true);
-        assert_eq!(local.app_path(), "/Applications/CuaDriverLocal.app");
-        assert_eq!(
-            local.cli_paths("/Users/me"),
-            [
-                (
-                    "symlink",
-                    "/Users/me/.local/bin/cua-driver-local".to_owned()
-                ),
-                (
-                    "legacy symlink",
-                    "/usr/local/bin/cua-driver-local".to_owned()
-                ),
-            ]
-        );
-        assert!(local
-            .tcc_rows_sql()
-            .ends_with("WHERE client='com.trycua.driver.local';"));
-    }
-
     #[test]
     fn wait_for_daemon_listening_zero_timeout_returns_false() {
         let directory = tempfile::tempdir().unwrap();
@@ -6503,59 +6087,6 @@ mod tests {
         assert_eq!(printed["snapshot_id"], "s1");
         assert_eq!(printed["screenshot_png_b64"], "QUJD");
         assert_eq!(printed["screenshot_mime_type"], "image/png");
-    }
-
-    #[test]
-    fn windows_diagnose_preserves_native_probes_and_pipe_uncertainty() {
-        use crate::doctor::{Probe, Report};
-
-        let mut report = Report::default();
-        report.push(Probe::ok("home dir", r"C:\Users\Test User\.cua-driver"));
-        report.push(
-            Probe::warn(
-                "UI Automation",
-                "UI Automation desktop enumeration exceeded 4000ms",
-            )
-            .with_detail("Window tools will fall back to Win32-only enumeration."),
-        );
-        report.push(Probe::err("Screen capture", "D3D11 device unavailable"));
-
-        for (available, expected) in [
-            (true, "pipe instance: available"),
-            (
-                false,
-                "pipe instance: not available (absent, busy, or inaccessible)",
-            ),
-        ] {
-            let text = super::windows_diagnose_report(
-                "## running process\nversion: test",
-                &report,
-                r"\\.\pipe\cua-driver-local",
-                available,
-            );
-            assert!(text.contains(r"named pipe: \\.\pipe\cua-driver-local"));
-            assert!(text.contains(expected));
-            assert!(text.contains(r"[ok  ] home dir: C:\Users\Test User\.cua-driver"));
-            assert!(text.contains(
-                "[warn] UI Automation: UI Automation desktop enumeration exceeded 4000ms"
-            ));
-            assert!(text.contains("Window tools will fall back to Win32-only enumeration."));
-            assert!(text.contains("[err ] Screen capture: D3D11 device unavailable"));
-            for macos_only in [
-                "/Applications/",
-                "/tmp/",
-                "TCC",
-                "codesign",
-                "LaunchAgents",
-                "daemon unavailable",
-                "permissions grant",
-            ] {
-                assert!(
-                    !text.contains(macos_only),
-                    "Windows report contains {macos_only}: {text}"
-                );
-            }
-        }
     }
 
     #[test]
@@ -7848,45 +7379,6 @@ mod tests {
                 assert!(!text.contains(banned), "{text:?} contains {banned:?}");
             }
         }
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    #[test]
-    fn diagnose_tcc_section_reports_accessibility_scope_when_present() {
-        let with_scope = serde_json::json!({
-            "accessibility": true,
-            "accessibility_scope": "per_app",
-            "screen_recording": true,
-            "direct_capture_status": "not_checked",
-        });
-        let section = format_diagnose_tcc_section(Some(&with_scope));
-        assert!(
-            section.contains("accessibility     (AXIsProcessTrusted): true\n"),
-            "{section}"
-        );
-        assert!(
-            section.contains("accessibility scope: per_app\n"),
-            "{section}"
-        );
-
-        let without_scope = serde_json::json!({
-            "accessibility": true,
-            "screen_recording": false,
-            "direct_capture_status": "not_checked",
-        });
-        let legacy = format_diagnose_tcc_section(Some(&without_scope));
-        assert!(!legacy.contains("accessibility scope"), "{legacy}");
-
-        let unavailable = format_diagnose_tcc_section(None);
-        assert!(
-            unavailable
-                .contains("accessibility     (AXIsProcessTrusted): unknown (daemon unavailable)"),
-            "{unavailable}"
-        );
-        assert!(
-            !unavailable.contains("accessibility scope"),
-            "{unavailable}"
-        );
     }
 
     /// #4802: `call` does not start a daemon. Its hint names a start that

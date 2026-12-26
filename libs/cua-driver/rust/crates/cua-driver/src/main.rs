@@ -45,7 +45,6 @@ mod release_channel;
 mod release_source;
 mod responsibility;
 mod sdk_adapter;
-mod selftest;
 mod serve;
 mod skills;
 mod stop;
@@ -724,12 +723,6 @@ fn dispatch() -> i32 {
                 version_check::maybe_announce_update();
             }
             cli::run_doctor_cmd(json, fix);
-        }
-        cli::Command::Diagnose => {
-            cli::run_diagnose_cmd();
-        }
-        cli::Command::Test { json } => {
-            return selftest::run_cmd(json);
         }
         cli::Command::Permissions { subcommand, json } => {
             cli::run_permissions_cmd(&subcommand, json);

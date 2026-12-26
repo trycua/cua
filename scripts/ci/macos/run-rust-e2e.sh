@@ -447,7 +447,6 @@ macos-swiftui-menu-open-ax-background|harness_swiftui_menu_button_background
 macos-swiftui-menu-open-after-user-input-ax-background|harness_swiftui_menu_button_waits_for_the_user_to_go_idle
 macos-swiftui-menu-open-while-typing-ax-background|harness_swiftui_menu_button_never_rises_while_the_user_types
 macos-swiftui-form-toggle-label-ax-not-applicable|harness_swiftui_form_toggle_label
-macos-swiftui-verify-state-ax-not-applicable|harness_swiftui_verify_state
 EOF
 
   if native_retry_filter_active; then

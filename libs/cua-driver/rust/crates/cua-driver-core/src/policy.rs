@@ -766,7 +766,7 @@ mod tests {
         let policy = yaml_policy(
             r#"
 allow:
-  tools: [get_window_state, verify_state]
+  tools: [get_window_state, list_windows]
 deny:
   tools: [clipboard_read]
 "#,

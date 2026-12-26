@@ -13,7 +13,7 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 
 | Tool | Description | Platforms |
 | --- | --- | --- |
-| [`run_steps`](#run_steps) | Batch up to 64 known actions or checks in order (60 s total). | macOS, Linux, Windows |
+| [`run_steps`](#run_steps) | Run up to 64 known actions in order (60 s total). | macOS, Linux, Windows |
 | [`start_recording`](#start_recording) | Record actions in this session to output_dir. | macOS, Linux, Windows |
 | [`stop_recording`](#stop_recording) | Stop trajectory recording. | macOS, Linux, Windows |
 | [`get_recording_state`](#get_recording_state) | Report the current trajectory recorder state: whether recording is enabled, the output directory (when enabled), and the 1-based counter for the next turn folder that will be written. | macOS, Linux, Windows |
@@ -36,26 +36,22 @@ session, permission and approval checks as a direct call.
 
 ### `run_steps`
 
-Batch up to 64 known actions or checks in order (60 s total). Each action uses the same arguments and safeguards as a direct call. Results list each step and stop at the first failed lookup, action or check. Add `observe:{}` for a final window diff, even with one action. A blocking dialog may be read on failure. Intermediate reads are skipped. A final get_window_state becomes the observation.
+Run up to 64 known actions in order (60 s total). Each step takes the same arguments and safeguards as a direct call. All steps are checked before the first one runs, and the batch stops at the first action that fails. Add `observe:{}` for a final window diff, even with one action. A final get_window_state step becomes the observation.
 
-Use tokens from the preceding read before the UI changes. A stale token can be retried once on a unique role and label match. For controls revealed by earlier steps, use `role` and/or `name` for a fresh lookup. Names match case-insensitively, exact before substring. Ambiguous matches list candidates. Narrow the name or set `nth` (zero-based). Steps inherit the window. With `app` alone the frontmost window is used.
-
-`wait_for` polls before the action and `expect` after it (10 s max per check). `text` includes static rows. `gone:true` waits for disappearance.
-For example, &#123;"pid":42,"window_id":7,"steps":[&#123;"set_value":&#123;"name":"City","value":"Lima"&#125;&#125;,&#123;"click":&#123;"name":"Save"&#125;,"expect":[&#123;"text":"Saved"&#125;]&#125;],"observe":&#123;&#125;&#125; Batching rules: `get_guide({topic:"batching"})`.
+Take each `element_token` from the read before the batch. For a control that an earlier step reveals, end the batch there, read the window and send another batch. A step that names no window runs in the batch's `pid` and `window_id`, or in the window an earlier step named.
+For example, &#123;"pid":42,"window_id":7,"steps":[&#123;"tool":"set_value","args":&#123;"element_token":"s0000002a:3","value":"Lima"&#125;&#125;,&#123;"tool":"press_key","args":&#123;"key":"enter"&#125;&#125;],"observe":&#123;&#125;&#125; Batching rules: `get_guide({topic:"batching"})`.
 
 Effect: destructive. Platforms: macOS, Linux, Windows.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| <span id="run_steps--app"></span>`app` | `string` |  | Default app (name or bundle id) for steps that name no window. |
 | <span id="run_steps--delay_ms"></span>`delay_ms` | `integer` |  | Pause between steps in milliseconds (not after the last). Default 0. Range: 0 to 2000. |
 | <span id="run_steps--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` |  | Default delivery_mode for steps whose tool takes one and that set none. |
 | <span id="run_steps--foreground_fallback"></span>`foreground_fallback` | `boolean` |  | If background input is refused as unsupported, retry once in the foreground. Activates the window and may move the pointer. Default false. |
 | <span id="run_steps--observe"></span>`observe` | `object` |  | Arguments for one final get_window_state. &#123;&#125; reads the last window with since="latest", include_screenshot=false and max_elements=250. Use since=null for a full read or include_screenshot=true for an image. Omit to skip. |
-| <span id="run_steps--pid"></span>`pid` | `integer` |  | Default pid for steps that name no window (a step's own pid/window_id/app/window wins). |
+| <span id="run_steps--pid"></span>`pid` | `integer` |  | Default pid for steps that name no window. |
 | <span id="run_steps--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
-| <span id="run_steps--steps"></span>`steps` | `object[]` | required | Ordered &#123;tool,args&#125;, &#123;tool,...args&#125; or &#123;&lt;tool&gt;:args&#125; steps. May include wait_for, expect or timeout_ms. Check-only steps are allowed. Items: 1 to 64. |
-| <span id="run_steps--window"></span>`window` | `string` |  | Default window title substring for steps that name no window. |
+| <span id="run_steps--steps"></span>`steps` | `object[]` | required | Ordered &#123;tool,args&#125;, &#123;tool,...args&#125; or &#123;&lt;tool&gt;:args&#125; steps. Items: 1 to 64. |
 | <span id="run_steps--window_id"></span>`window_id` | `integer` |  | Default window_id for steps that name no window, with `pid`. |
 
 **Example arguments**

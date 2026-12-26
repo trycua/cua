@@ -3,13 +3,13 @@
 
 //! `run_steps`: run an ordered list of existing action tools in one call.
 //!
-//! The tool owns no input logic. Every step is dispatched through the same
-//! [`ToolRegistry`] entry point a direct call uses, inside the batch's own
-//! authorization scope. Policy, permission mode, capability manifest,
-//! protected-resource consent, desktop coordination
-//! and recording therefore run once per step exactly as for a single call,
-//! and a batch cannot reach any tool or argument that a single call could
-//! not. The batch itself is only a thin ordered loop plus up-front validation.
+//! The tool owns no input logic and finds nothing. Every step is dispatched
+//! through the same [`ToolRegistry`] entry point a direct call uses, inside
+//! the batch's own authorization scope. Policy, permission mode, capability
+//! manifest, protected-resource consent, desktop coordination and recording
+//! therefore run once per step exactly as for a single call, and a batch
+//! cannot reach any tool or argument that a single call could not. The batch
+//! itself is up-front validation, an ordered loop and one optional read.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -20,14 +20,9 @@ use tokio::time::Instant;
 use crate::{
     delivery::DeliveryMode,
     desktop_state::Dispatch,
-    observations::ReadText,
     protocol::{Content, ToolResult},
     tool::{RegistrySlot, ToolDef, ToolRegistry},
 };
-
-pub mod locate;
-
-use locate::{Check, ElementSpec, Locator, Window, WindowSpec};
 
 /// Public name of the batch tool.
 pub const RUN_STEPS_TOOL: &str = "run_steps";
@@ -60,116 +55,36 @@ pub const BATCHABLE_TOOLS: &[&str] = &[
 pub const MAX_STEPS: usize = 64;
 /// Longest pause between two steps.
 pub const MAX_DELAY_MS: u64 = 2_000;
+/// Wall-time budget for one batch. Keeps it inside client call timeouts.
+pub const MAX_BATCH_MS: u64 = 60_000;
 /// Default `max_elements` for the end-of-batch observation: the same budget as
 /// a plain read, so its automatic `since` diff finds that read as a baseline.
 const DEFAULT_OBSERVE_MAX_ELEMENTS: usize = crate::window_state_view::DEFAULT_MAX_ELEMENTS;
-/// Step tool names models reach for that mean a batchable tool.
-const TOOL_ALIASES: &[(&str, &str)] = &[
-    ("press", "press_key"),
-    ("key", "press_key"),
-    ("keypress", "press_key"),
-    ("type", "type_text"),
-    ("set", "set_value"),
-];
-/// Key names models write as a step's tool (`{"tool": "down"}`); such a step
-/// is a press_key of that key.
-const KEY_TOOL_NAMES: &[&str] = &[
-    "return",
-    "enter",
-    "tab",
-    "escape",
-    "esc",
-    "space",
-    "backspace",
-    "up",
-    "down",
-    "left",
-    "right",
-    "home",
-    "end",
-    "pageup",
-    "pagedown",
-];
-/// Names of printable symbols models send to press_key. They are text, not
-/// keys (most need shift), so the step types them.
-const SYMBOL_KEY_NAMES: &[(&str, &str)] = &[
-    ("asterisk", "*"),
-    ("star", "*"),
-    ("plus", "+"),
-    ("at", "@"),
-    ("hash", "#"),
-    ("numbersign", "#"),
-    ("pound", "#"),
-    ("dollar", "$"),
-    ("percent", "%"),
-    ("caret", "^"),
-    ("ampersand", "&"),
-    ("exclamation", "!"),
-    ("exclam", "!"),
-    ("question", "?"),
-    ("questionmark", "?"),
-    ("underscore", "_"),
-    ("tilde", "~"),
-    ("colon", ":"),
-    ("pipe", "|"),
-    ("bar", "|"),
-    ("less", "<"),
-    ("lessthan", "<"),
-    ("greater", ">"),
-    ("greaterthan", ">"),
-    ("parenleft", "("),
-    ("leftparen", "("),
-    ("parenright", ")"),
-    ("rightparen", ")"),
-    ("braceleft", "{"),
-    ("braceright", "}"),
-    ("quotedbl", "\""),
-    ("doublequote", "\""),
-];
-/// Printable characters that are not a plain key on a US layout (they need
-/// shift), so press_key cannot send them but type_text can.
-const SHIFTED_SYMBOLS: &str = "*+@#$%^&!?_~:|<>(){}\"";
-const MESSAGE_LIMIT: usize = 300;
-/// Read-only tools models put in a batch; refused with a pointer to `observe`.
-const OBSERVATION_TOOLS: &[&str] = &[
-    OBSERVE_TOOL,
-    "get_desktop_state",
-    "get_browser_state",
-    "list_windows",
-    "verify_state",
-];
-/// Most `expect` checks one step may carry.
-pub const MAX_EXPECTS: usize = 4;
-/// Wall-time budget for one batch, waits included. Keeps a batch inside
-/// client call timeouts.
-pub const MAX_BATCH_MS: u64 = 60_000;
-/// Fields a step object may carry besides one action.
-const STEP_KEYS: &[&str] = &["tool", "args", "wait_for", "expect", "timeout_ms"];
 const OBSERVE_TOOL: &str = "get_window_state";
-/// Batch-level fields that name the window every step inherits.
-const BATCH_WINDOW_KEYS: &[&str] = &["pid", "window_id", "app", "window"];
-/// How long a stale element target may take to be found again by its label.
-const REFIND_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// Step fields of the removed per-step checks, refused by name.
+const REMOVED_STEP_KEYS: &[&str] = &["wait_for", "expect", "timeout_ms"];
+const MESSAGE_LIMIT: usize = 300;
+/// Most text characters a failed batch returns. MCP clients cut long error
+/// results to their first line or so (Claude Code keeps ~100 characters of
+/// an error over ~4 000), which hid why a step failed behind the read that
+/// followed it. The step report goes first and whole; the read is trimmed.
+const ERROR_TEXT_BUDGET: usize = 3_500;
 
 fn def() -> ToolDef {
     ToolDef {
         name: RUN_STEPS_TOOL.into(),
-        description: "Batch up to 64 known actions or checks in order (60 s total). Each action uses the same \
-            arguments and safeguards as a direct call. Results list each step and stop at the first \
-            failed lookup, action or check. Add `observe:{}` for a final window diff, even with one \
-            action. A blocking dialog may be read on failure. Intermediate reads are skipped. A final \
-            get_window_state becomes the observation.\n\
+        description: "Run up to 64 known actions in order (60 s total). Each step takes the same \
+            arguments and safeguards as a direct call. All steps are checked before the first one \
+            runs, and the batch stops at the first action that fails. Add `observe:{}` for a final \
+            window diff, even with one action. A final get_window_state step becomes the \
+            observation.\n\
             \n\
-            Use tokens from the preceding read before the UI changes. A stale token can be retried \
-            once on a unique role and label match. For controls revealed by earlier steps, use `role` \
-            and/or `name` for a fresh lookup. Names match case-insensitively, exact before substring. \
-            Ambiguous matches list candidates. Narrow the name or set `nth` (zero-based). Steps \
-            inherit the window. With `app` alone the frontmost window is used.\n\
-            \n\
-            `wait_for` polls before the action and `expect` after it (10 s max per check). `text` \
-            includes static rows. `gone:true` waits for disappearance.\n\
+            Take each `element_token` from the read before the batch. For a control that an earlier \
+            step reveals, end the batch there, read the window and send another batch. A step that \
+            names no window runs in the batch's `pid` and `window_id`, or in the window an earlier \
+            step named.\n\
             For example, \
-            {\"pid\":42,\"window_id\":7,\"steps\":[{\"set_value\":{\"name\":\"City\",\"value\":\"Lima\"}},{\"click\":{\"name\":\"Save\"},\"expect\":[{\"text\":\"Saved\"}]}],\"observe\":{}}"
+            {\"pid\":42,\"window_id\":7,\"steps\":[{\"tool\":\"set_value\",\"args\":{\"element_token\":\"s0000002a:3\",\"value\":\"Lima\"}},{\"tool\":\"press_key\",\"args\":{\"key\":\"enter\"}}],\"observe\":{}}"
             .into(),
         input_schema: json!({
             "type": "object",
@@ -179,15 +94,12 @@ fn def() -> ToolDef {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": MAX_STEPS,
-                    "description": "Ordered {tool,args}, {tool,...args} or {<tool>:args} steps. May include wait_for, expect or timeout_ms. Check-only steps are allowed.",
+                    "description": "Ordered {tool,args}, {tool,...args} or {<tool>:args} steps.",
                     "items": {
                         "type": "object",
                         "properties": {
                             "tool": { "type": "string", "enum": BATCHABLE_TOOLS, "description": "Action tool to run." },
-                            "args": { "type": "object", "description": "Arguments for that tool, as in a direct call, optionally with role/name/nth/app/window to name the target instead of pid/window_id/element_token." },
-                            "wait_for": { "type": "object", "description": "Check that must hold before the action: {role?, name?, text?, gone?, app?, window?, timeout_ms?}. Default timeout 5000 ms." },
-                            "expect": { "type": "array", "maxItems": 4, "items": {"type": "object"}, "description": "Up to 4 checks that must hold after the action: {role?, name?, text?, gone?, value?, value_contains?, enabled?, selected?, app?, window?, timeout_ms?}. Default timeout 2000 ms." },
-                            "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "How long a named target may take to appear. Default 3000." }
+                            "args": { "type": "object", "description": "Arguments for that tool, as in a direct call. pid and window_id may be left to the batch." }
                         },
                         "additionalProperties": true
                     }
@@ -200,19 +112,11 @@ fn def() -> ToolDef {
                 },
                 "pid": {
                     "type": "integer",
-                    "description": "Default pid for steps that name no window (a step's own pid/window_id/app/window wins)."
+                    "description": "Default pid for steps that name no window."
                 },
                 "window_id": {
                     "type": "integer",
                     "description": "Default window_id for steps that name no window, with `pid`."
-                },
-                "app": {
-                    "type": "string",
-                    "description": "Default app (name or bundle id) for steps that name no window."
-                },
-                "window": {
-                    "type": "string",
-                    "description": "Default window title substring for steps that name no window."
                 },
                 "delivery_mode": {
                     "type": "string",
@@ -238,17 +142,27 @@ fn def() -> ToolDef {
 }
 
 async fn run_steps(registry: RegistrySlot, args: Value) -> ToolResult {
-    let registry = match registry.lock().unwrap().upgrade() {
-        Some(registry) => registry,
-        None => {
-            return ToolResult::error("run_steps is not available: registry not initialised yet.")
+    let Some(registry) = registry.lock().unwrap().upgrade() else {
+        return ToolResult::error("run_steps is not available: registry not initialised yet.");
+    };
+    match Plan::parse(&registry, &args) {
+        Ok(plan) => plan.run(&registry).await,
+        Err((step, detail)) => {
+            let location = step.map_or(String::new(), |index| {
+                format!("step {} of the batch: ", index + 1)
+            });
+            ToolResult::error(format!(
+                "run_steps rejected before running anything: {location}{detail}"
+            ))
+            .with_structured(json!({
+                "ok": false,
+                "code": "invalid_batch",
+                "executed": 0,
+                "failed_step": step,
+                "detail": detail,
+            }))
         }
-    };
-    let plan = match Plan::parse(&registry, &args) {
-        Ok(plan) => plan,
-        Err(error) => return error.into_result(),
-    };
-    plan.run(&registry).await
+    }
 }
 
 pub(crate) fn register(registry: &mut ToolRegistry) {
@@ -256,353 +170,154 @@ pub(crate) fn register(registry: &mut ToolRegistry) {
     registry.register_handler(def(), move |args| run_steps(slot.clone(), args));
 }
 
-/// One action of a step.
-struct Action {
-    tool: &'static str,
-    /// The tool's own arguments, without the selector keys.
-    args: Value,
-    /// Window named by the step itself (pid/window_id/app/window).
-    window: WindowSpec,
-    /// Element named by description; empty when the step targets by token,
-    /// pixels or focus.
-    element: ElementSpec,
-    find_timeout: Duration,
+/// Why a batch is refused, and the step at fault.
+type PlanError = (Option<usize>, String);
+
+fn batch_error(message: impl Into<String>) -> PlanError {
+    (None, message.into())
+}
+
+/// The window a step runs in. `window_id` is unknown when only a pid was given.
+#[derive(Clone, Copy)]
+struct Window {
+    pid: i64,
+    window_id: Option<u64>,
+}
+
+impl Window {
+    /// The `pid`/`window_id` pair of a batch, a step or a typed target.
+    fn named_by(args: &Value) -> Option<Self> {
+        Some(Self {
+            pid: args["pid"].as_i64()?,
+            window_id: args["window_id"].as_u64(),
+        })
+    }
 }
 
 struct Step {
-    action: Option<Action>,
-    wait_for: Option<Check>,
-    expect: Vec<Check>,
-    /// A read-only tool placed between actions. It cannot change what later
-    /// steps do, so it is skipped (with a note) instead of failing the batch.
-    skipped_read: Option<&'static str>,
-}
-
-impl Step {
-    fn label(&self) -> &'static str {
-        match (&self.action, self.skipped_read) {
-            (Some(action), _) => action.tool,
-            (None, Some(read)) => read,
-            (None, None) if self.wait_for.is_some() => "wait_for",
-            (None, None) => "expect",
-        }
-    }
+    tool: &'static str,
+    /// The complete arguments of the direct call this step is.
+    args: Value,
+    window: Option<Window>,
 }
 
 struct Plan {
     steps: Vec<Step>,
     delay: Duration,
-    observe: Option<Value>,
-    /// The window steps inherit when they name none.
-    default_window: WindowSpec,
+    /// The batch's own `pid` and `window_id`.
+    window: Option<Window>,
+    observe: Option<Map<String, Value>>,
     /// Retry a step refused for background delivery once in the foreground.
     foreground_fallback: bool,
-    session: Option<String>,
-}
-
-struct PlanError {
-    step: Option<usize>,
-    message: String,
-}
-
-impl PlanError {
-    fn batch(message: impl Into<String>) -> Self {
-        Self {
-            step: None,
-            message: message.into(),
-        }
-    }
-
-    fn step(index: usize, message: impl Into<String>) -> Self {
-        Self {
-            step: Some(index),
-            message: message.into(),
-        }
-    }
-
-    fn into_result(self) -> ToolResult {
-        let location = match self.step {
-            Some(index) => format!("step {} of the batch: ", index + 1),
-            None => String::new(),
-        };
-        ToolResult::error(format!(
-            "run_steps rejected before running anything: {location}{}",
-            self.message
-        ))
-        .with_structured(json!({
-            "ok": false,
-            "code": "invalid_batch",
-            "executed": 0,
-            "failed_step": self.step,
-            "detail": self.message,
-        }))
-    }
-}
-
-/// How one step ended.
-struct StepOutcome {
-    report: Value,
-    line: String,
-    ok: bool,
-}
-
-/// Where in a step a failure happened.
-#[derive(Clone, Copy)]
-enum Phase {
-    WaitFor,
-    Find,
-    Action,
-    Expect,
-    Budget,
-}
-
-impl Phase {
-    fn as_str(self) -> &'static str {
-        match self {
-            Phase::WaitFor => "wait_for",
-            Phase::Find => "find",
-            Phase::Action => "action",
-            Phase::Expect => "expect",
-            Phase::Budget => "time_budget",
-        }
-    }
 }
 
 impl Plan {
     fn parse(registry: &ToolRegistry, args: &Value) -> Result<Self, PlanError> {
-        let object = args
-            .as_object()
-            .ok_or_else(|| PlanError::batch("arguments must be a JSON object"))?;
-        let raw_steps = object
-            .get("steps")
-            .and_then(Value::as_array)
-            .ok_or_else(|| PlanError::batch("`steps` must be a non-empty array"))?;
-        if raw_steps.is_empty() || raw_steps.len() > MAX_STEPS {
-            return Err(PlanError::batch(format!(
-                "`steps` must hold 1 to {MAX_STEPS} items, got {}",
-                raw_steps.len()
-            )));
-        }
-        let delay_ms = match object.get("delay_ms") {
-            None | Some(Value::Null) => 0,
-            Some(value) => value
+        let raw_steps = args["steps"]
+            .as_array()
+            .filter(|steps| (1..=MAX_STEPS).contains(&steps.len()))
+            .ok_or_else(|| {
+                batch_error(format!(
+                    "`steps` must be an array of 1 to {MAX_STEPS} items"
+                ))
+            })?;
+        let delay_ms = match &args["delay_ms"] {
+            Value::Null => 0,
+            value => value
                 .as_u64()
                 .filter(|ms| *ms <= MAX_DELAY_MS)
                 .ok_or_else(|| {
-                    PlanError::batch(format!("`delay_ms` must be an integer 0 to {MAX_DELAY_MS}"))
+                    batch_error(format!("`delay_ms` must be an integer 0 to {MAX_DELAY_MS}"))
                 })?,
+        };
+        let delivery = &args["delivery_mode"];
+        if !delivery.is_null() && delivery != "background" && delivery != "foreground" {
+            return Err(batch_error(
+                "`delivery_mode` must be \"background\" or \"foreground\"",
+            ));
+        }
+        let foreground_fallback = match &args["foreground_fallback"] {
+            Value::Null => false,
+            value => value
+                .as_bool()
+                .ok_or_else(|| batch_error("`foreground_fallback` must be true or false"))?,
         };
         // The trusted label the dispatcher recorded for this call's public
         // session. Every step runs in that one session.
-        let session = object
-            .get("_public_session_label")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let session = args["_public_session_label"].as_str();
 
-        let default_window = batch_window(object)?;
-        let default_delivery = match object.get("delivery_mode") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(mode)) if matches!(mode.as_str(), "background" | "foreground") => {
-                Some(mode.clone())
-            }
-            Some(_) => {
-                return Err(PlanError::batch(
-                    "`delivery_mode` must be \"background\" or \"foreground\"",
-                ))
-            }
-        };
-        let foreground_fallback = match object.get("foreground_fallback") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(flag)) => *flag,
-            Some(_) => {
-                return Err(PlanError::batch(
-                    "`foreground_fallback` must be true or false",
-                ))
-            }
-        };
-
-        // Reads the batch ends with are what `observe` is for: a trailing
-        // get_window_state (or screenshot) becomes the observation, merged
-        // with an explicit `observe`.
+        // The read a batch ends with is what `observe` is for. Explicit
+        // `observe` arguments win over that step's own.
         let mut raw_steps = raw_steps.as_slice();
-        let mut observe_value = match object.get("observe") {
-            None | Some(Value::Null) | Some(Value::Bool(false)) => None,
-            Some(value) => Some(value.clone()),
+        let mut observe = match &args["observe"] {
+            Value::Null | Value::Bool(false) => None,
+            Value::Bool(true) => Some(Map::new()),
+            Value::Object(fields) => Some(fields.clone()),
+            _ => {
+                return Err(batch_error(
+                    "`observe` must be an object of get_window_state arguments",
+                ))
+            }
         };
-        let mut trailing_observe: Option<Value> = None;
-        while let [rest @ .., last] = raw_steps {
-            if !rest.iter().any(|step| read_step(step).is_none()) {
-                break;
-            }
-            let Some((tool, args)) = read_step(last) else {
-                break;
-            };
-            // Only the latest trailing observation matters.
-            if trailing_observe.is_none() && matches!(tool, OBSERVE_TOOL | "screenshot") {
-                trailing_observe = Some(if tool == "screenshot" {
-                    json!({ "include_screenshot": true })
-                } else {
-                    args
-                });
-            }
-            raw_steps = rest;
-        }
-        if let Some(step_args) = trailing_observe {
-            observe_value = Some(match observe_value {
-                Some(Value::Object(explicit)) => {
-                    let mut merged = step_args.as_object().cloned().unwrap_or_default();
-                    merged.extend(explicit);
-                    Value::Object(merged)
+        if let [rest @ .., last] = raw_steps {
+            if let Ok((OBSERVE_TOOL, read)) = split_step(last) {
+                if !rest.is_empty() {
+                    let mut fields = read.as_object().cloned().unwrap_or_default();
+                    fields.extend(observe.unwrap_or_default());
+                    observe = Some(fields);
+                    raw_steps = rest;
                 }
-                _ => step_args,
-            });
+            }
         }
 
+        let window = Window::named_by(args);
+        let mut inherited = window;
         let mut steps = Vec::with_capacity(raw_steps.len());
-        // Whether some earlier step (or the batch itself) names a window a
-        // later step can inherit.
-        let mut has_window = !default_window.is_empty();
-        // A batch of reads only is refused by parse_step, pointing at the
-        // direct call; reads between actions are skipped.
-        let acts = raw_steps.iter().any(|step| read_step(step).is_none());
-        // The last skipped get_window_state: with no `observe`, it says the
-        // caller wants to look, so it becomes the end read.
-        let mut skipped_observe = None;
         for (index, raw) in raw_steps.iter().enumerate() {
-            if let Some((tool, args)) = read_step(raw).filter(|_| acts) {
-                if tool == OBSERVE_TOOL {
-                    skipped_observe = Some(args);
-                }
-                steps.push(Step {
-                    action: None,
-                    wait_for: None,
-                    expect: Vec::new(),
-                    skipped_read: Some(tool),
-                });
-                continue;
-            }
-            let mut step = parse_step(registry, index, raw, session.as_deref(), has_window)?;
-            if let (Some(mode), Some(action)) = (&default_delivery, step.action.as_mut()) {
-                if accepts(registry, action.tool, "delivery_mode") {
-                    if let Some(object) = action.args.as_object_mut() {
-                        object.entry("delivery_mode").or_insert_with(|| json!(mode));
-                    }
-                }
-            }
-            // An `element_token` names its snapshot, and so its window; a
-            // token the runtime no longer holds names nothing (fail closed).
-            let names_window = step.action.as_ref().is_some_and(|action| {
-                !action.window.is_empty()
-                    || token_window(registry, &action.args).is_some()
-                    || typed_target_window(&action.args).is_some()
-            }) || step
-                .wait_for
-                .iter()
-                .chain(step.expect.iter())
-                .any(|check| !check.window.is_empty());
-            let needs_window = step
-                .action
-                .as_ref()
-                .is_some_and(|action| !action.element.is_empty() && action.window.is_empty())
-                || step
-                    .wait_for
-                    .iter()
-                    .chain(step.expect.iter())
-                    .any(|check| check.window.is_empty());
-            if needs_window && !names_window && !has_window {
-                return Err(PlanError::step(
-                    index,
-                    "names an element but no window: add `app` (or pid and window_id) to this step or an earlier one",
-                ));
-            }
-            has_window |= names_window;
+            let step = parse_step(registry, raw, session, delivery, &mut inherited)
+                .map_err(|message| (Some(index), message))?;
             steps.push(step);
         }
-
-        if observe_value.is_none() && has_window {
-            observe_value = skipped_observe;
-        }
-        // The observation's `window_id` is read before dispatch (#5617).
-        if let Some(value) = observe_value.as_mut() {
-            cua_driver_contract::window_id::normalize_window_id_args(value);
-        }
-        let observe = match observe_value.as_ref() {
-            None => None,
-            Some(value) => Some(parse_observe(
-                registry,
-                value,
-                has_window,
-                session.as_deref(),
-            )?),
-        };
+        let has_window = steps
+            .iter()
+            .filter_map(|step| step.window)
+            .chain(window)
+            .any(|window| window.window_id.is_some());
+        let observe = observe
+            .map(|fields| parse_observe(registry, fields, has_window, session))
+            .transpose()
+            .map_err(|message| batch_error(format!("observe: {message}")))?;
         Ok(Self {
             steps,
             delay: Duration::from_millis(delay_ms),
+            window,
             observe,
-            default_window,
             foreground_fallback,
-            session,
         })
     }
 
     async fn run(self, registry: &ToolRegistry) -> ToolResult {
         let total = self.steps.len();
         let started = Instant::now();
-        let mut locator = Locator::new(
-            registry,
-            self.session.clone(),
-            started + Duration::from_millis(MAX_BATCH_MS),
-        );
-        // A default diff observation gets a baseline from the batch's first
-        // read of each window it looks in.
-        if let Some(observe) = &self.observe {
-            let plain_view = observe.get("query").is_none()
-                && observe.get("max_depth").is_none()
-                && observe.get("since").and_then(Value::as_str)
-                    == Some(crate::window_state_view::SINCE_LATEST);
-            if let (true, Some(max_elements)) = (
-                plain_view,
-                observe.get("max_elements").and_then(Value::as_u64),
-            ) {
-                locator = locator.with_observe_baseline(max_elements);
-            }
-        }
         let mut reports = Vec::with_capacity(total);
-        let mut lines = Vec::with_capacity(total + 2);
+        let mut lines = vec![String::new()];
         let mut failed_step = None;
-        // The window later steps inherit, and the last concrete window used.
-        let mut context = self.default_window.clone();
-        let mut last_window: Option<Window> = match (context.pid, context.window_id) {
-            (Some(pid), Some(window_id)) => Some(Window {
-                pid,
-                window_id,
-                app: None,
-                title: None,
-                on_screen: true,
-            }),
-            _ => None,
-        };
-        // A failure that names the window to look at next (a dialog holding
-        // focus, a window never captured) gets that window read at the end
-        // even without `observe`, so the caller can act without another read.
-        let mut recovery: Option<Recovery> = None;
-
+        let mut window = self.window;
         for (index, step) in self.steps.into_iter().enumerate() {
             if index > 0 && !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
-            let outcome = if started.elapsed() >= Duration::from_millis(MAX_BATCH_MS) {
-                failure(
-                    index,
-                    step.label(),
-                    Phase::Budget,
-                    "time_budget",
-                    format!(
-                        "the batch used its {} s budget before this step",
-                        MAX_BATCH_MS / 1000
-                    ),
-                    json!({}),
-                )
+            let label = format!("{}. {}", index + 1, step.tool);
+            window = step.window.filter(|w| w.window_id.is_some()).or(window);
+            let (mut report, message) = if started.elapsed() >= Duration::from_millis(MAX_BATCH_MS)
+            {
+                let message = format!(
+                    "the batch used its {} s budget before this step",
+                    MAX_BATCH_MS / 1000
+                );
+                let report = json!({"ok": false, "phase": "time_budget", "code": "time_budget",
+                    "message": message});
+                (report, message)
             } else {
                 // Mark position only. A continuous observer survives the
                 // final step, including a one-element batch.
@@ -611,35 +326,33 @@ impl Plan {
                 } else {
                     crate::pacing::StepPacing::Single
                 };
-                crate::pacing::scope(
-                    pacing,
-                    run_step(
-                        registry,
-                        &locator,
-                        index,
-                        step,
-                        &mut context,
-                        &mut last_window,
-                        self.foreground_fallback,
-                    ),
-                )
-                .await
+                let step = run_step(registry, index, &step, self.foreground_fallback);
+                crate::pacing::scope(pacing, step).await
             };
-            if !outcome.ok {
-                recovery = Recovery::after(&outcome.report, last_window.as_ref());
-                if let Some(Recovery { window, .. }) = &recovery {
-                    last_window = Some(window.clone());
-                }
-            }
-            lines.push(outcome.line);
-            reports.push(outcome.report);
-            if !outcome.ok {
+            report["index"] = json!(index);
+            report["tool"] = json!(step.tool);
+            let ok = report["ok"] == true;
+            lines.push(match report["phase"].as_str() {
+                Some(phase) => format!("{label} ERROR ({phase}): {message}"),
+                None if message.is_empty() => format!("{label} ok"),
+                None => format!("{label} ok: {message}"),
+            });
+            reports.push(report);
+            if !ok {
                 failed_step = Some(index);
                 break;
             }
         }
 
         let executed = reports.len();
+        lines[0] = match failed_step {
+            None => format!("run_steps: {total}/{total} steps ok"),
+            Some(index) => format!(
+                "run_steps: step {} of {total} failed; {index} step(s) ran before it, {} not run",
+                index + 1,
+                total - executed
+            ),
+        };
         let mut structured = json!({
             "ok": failed_step.is_none(),
             "total": total,
@@ -647,87 +360,17 @@ impl Plan {
             "failed_step": failed_step,
             "steps": reports,
         });
-        let header = match failed_step {
-            None => format!("run_steps: {total}/{total} steps ok"),
-            Some(index) => format!(
-                "run_steps: step {} of {total} failed; {} step(s) ran before it, {} not run",
-                index + 1,
-                index,
-                total - executed
-            ),
-        };
-        lines.insert(0, header);
 
         // One observation at the end, also after a failure so the caller can
         // see where the app was left.
-        let mut observation_content = Vec::new();
-        let observe = match (self.observe, recovery) {
-            (Some(mut args), Some(recovery)) => {
-                // The window to recover in replaces the step's own window.
-                lines.push(format!("recovery read: {}", recovery.why));
-                if let Some(object) = args.as_object_mut() {
-                    object.insert("pid".into(), json!(recovery.window.pid));
-                    object.insert("window_id".into(), json!(recovery.window.window_id));
-                    if recovery.screenshot {
-                        object.insert("include_screenshot".into(), json!(true));
-                    }
-                }
-                Some(args)
-            }
-            (Some(args), None) => Some(args),
-            (None, Some(recovery)) => {
-                let mut args = json!({
-                    "pid": recovery.window.pid,
-                    "window_id": recovery.window.window_id,
-                    "include_screenshot": recovery.screenshot,
-                    "max_elements": DEFAULT_OBSERVE_MAX_ELEMENTS,
-                    "since": crate::window_state_view::SINCE_LATEST,
-                });
-                if let Some(session) = &self.session {
-                    args["session"] = json!(session);
-                }
-                lines.push(format!("recovery read: {}", recovery.why));
-                Some(args)
-            }
-            (None, None) => None,
-        };
-        if let Some(mut args) = observe {
-            let filled = fill_observed_window(&mut args, last_window.as_ref());
-            let result = if filled {
-                registry.invoke(OBSERVE_TOOL, args).await
-            } else {
-                ToolResult::error("no window to observe: no step resolved one")
-            };
-            let ok = result.is_error != Some(true);
-            let mut report = json!({ "ok": ok, "tool": OBSERVE_TOOL });
-            if ok {
-                let summary = result
-                    .structured_content
-                    .as_ref()
-                    .map(observation_summary)
-                    .unwrap_or_default();
-                if let Some(state) = result.structured_content.clone() {
-                    report["state"] = state;
-                }
-                if !summary.is_empty() {
-                    report["summary"] = Value::String(summary.clone());
-                }
-                observation_content = result.content;
-                lines.push(if summary.is_empty() {
-                    "observation: get_window_state ok (below)".to_owned()
-                } else {
-                    format!("observation: {summary} (below)")
-                });
-            } else {
-                let message = bounded_message(&result);
-                lines.push(format!("observation: get_window_state ERROR: {message}"));
-                report["message"] = Value::String(message);
-            }
+        let mut content = Vec::new();
+        if let Some(args) = self.observe {
+            let (report, line, read) = observe(registry, args, window).await;
             structured["observation"] = report;
+            lines.push(line);
+            content = read;
         }
-
-        let mut content = vec![Content::text(lines.join("\n"))];
-        content.append(&mut observation_content);
+        content.insert(0, Content::text(lines.join("\n")));
         if failed_step.is_some() {
             fit_error_text(&mut content, ERROR_TEXT_BUDGET);
         }
@@ -740,1279 +383,322 @@ impl Plan {
     }
 }
 
+/// Dispatch one step, returning its report and the text of its line.
 async fn run_step(
     registry: &ToolRegistry,
-    locator: &Locator<'_>,
     index: usize,
-    step: Step,
-    context: &mut WindowSpec,
-    last_window: &mut Option<Window>,
+    step: &Step,
     foreground_fallback: bool,
-) -> StepOutcome {
-    let label = step.label();
-    let step_has_no_action = step.action.is_none();
-    let mut report = json!({ "index": index, "tool": label });
-    let mut notes: Vec<String> = Vec::new();
-
-    if step.skipped_read.is_some() {
-        let note = "skipped: a read between actions cannot change the later steps; the \
-                    end read shows the result (use wait_for/expect to check a state \
-                    mid-batch)";
-        report["ok"] = json!(true);
-        report["skipped"] = json!(true);
-        report["message"] = json!(note);
-        return StepOutcome {
-            line: format!("{}. {label} {note}", index + 1),
-            report,
-            ok: true,
-        };
+) -> (Value, String) {
+    let mut result = registry.invoke(step.tool, step.args.clone()).await;
+    let refused_in_background = result.is_error == Some(true)
+        && wants_foreground(&result)
+        && DeliveryMode::from_args(&step.args).allows_escalation()
+        && accepts(registry, step.tool, "delivery_mode");
+    let fell_back = refused_in_background && foreground_fallback;
+    if fell_back {
+        let mut retry = step.args.clone();
+        retry["delivery_mode"] = json!("foreground");
+        result = registry.invoke(step.tool, retry).await;
     }
-
-    if let Some(check) = &step.wait_for {
-        match locator.check(check, context).await {
-            Ok(checked) => {
-                if !check.window.is_empty() {
-                    *context = check.window.clone();
-                }
-                if let Some(window) = &checked.window {
-                    *last_window = Some(window.clone());
-                }
-                report["wait_for"] = json!({
-                    "ok": true,
-                    "waited_ms": checked.waited.as_millis() as u64,
-                });
-                notes.push(format!(
-                    "waited {} ms for {}",
-                    checked.waited.as_millis(),
-                    check.describe()
-                ));
-            }
-            Err(miss) => {
-                if let Some(window) = &miss.window {
-                    *last_window = Some(window.clone());
-                }
-                return failure(
-                    index,
-                    label,
-                    Phase::WaitFor,
-                    miss.code,
-                    format!("{} did not hold: {}", check.describe(), miss.message),
-                    report,
-                );
-            }
+    if let (Some(slot), Some(record)) = (Dispatch::current().step_result, &result.action_record) {
+        if let Ok(action) = record.public_result() {
+            let _ = slot.set(action);
         }
     }
 
-    if let Some(action) = step.action {
-        let Action {
-            tool,
-            mut args,
-            window,
-            element,
-            find_timeout,
-        } = action;
-        if !window.is_empty() {
-            *context = window.clone();
-        }
-        let window_spec = if window.is_empty() {
-            context.clone()
-        } else {
-            window
-        };
-        if !element.is_empty() {
-            let element = ElementSpec {
-                action: Some(tool),
-                ..element
-            };
-            match locator.find(&window_spec, &element, find_timeout).await {
-                Ok(found) => {
-                    let object = args.as_object_mut().expect("object");
-                    object.insert("pid".into(), json!(found.window.pid));
-                    object.insert("window_id".into(), json!(found.window.window_id));
-                    object.insert(
-                        "element_token".into(),
-                        json!(found.token().unwrap_or_default()),
-                    );
-                    report["target"] = json!({
-                        "window": found.window.to_json(),
-                        "element": found.describe(),
-                    });
-                    notes.push(format!(
-                        "on {} in {}",
-                        found.describe(),
-                        found.window.describe()
-                    ));
-                    *last_window = Some(found.window);
-                }
-                Err(miss) => {
-                    if let Some(window) = &miss.window {
-                        *last_window = Some(window.clone());
-                    }
-                    return failure(index, label, Phase::Find, miss.code, miss.message, report);
-                }
-            }
-        } else if has_typed_target(&args) {
-            // The step's own `target` names its window or display; flat ids
-            // beside it are refused, so nothing is inherited (#8090).
-            if let Some(window) = typed_target_window(&args) {
-                if context.is_empty() {
-                    *context = WindowSpec {
-                        pid: Some(window.pid),
-                        window_id: Some(window.window_id),
-                        ..Default::default()
-                    };
-                }
-                *last_window = Some(window);
-            }
-        } else if needs_lookup(&window_spec, &args, tool, registry) {
-            match locator.window(&window_spec).await {
-                Ok(resolved) => {
-                    let object = args.as_object_mut().expect("object");
-                    object.insert("pid".into(), json!(resolved.pid));
-                    if accepts(registry, tool, "window_id") {
-                        object
-                            .entry("window_id")
-                            .or_insert_with(|| json!(resolved.window_id));
-                    }
-                    report["target"] = json!({ "window": resolved.to_json() });
-                    *last_window = Some(resolved);
-                }
-                Err(miss) => {
-                    return failure(index, label, Phase::Find, miss.code, miss.message, report)
-                }
-            }
-        } else if let (Some(pid), Some(window_id)) = (
-            args.get("pid").and_then(Value::as_i64),
-            args.get("window_id").and_then(Value::as_u64),
-        ) {
-            *last_window = Some(Window {
-                pid,
-                window_id,
-                app: None,
-                title: None,
-                on_screen: true,
-            });
-        } else if let Some(window) = token_window(registry, &args) {
-            // A token-only step: its snapshot names the window later steps
-            // and the end `observe` inherit.
-            if context.is_empty() {
-                *context = WindowSpec {
-                    pid: Some(window.pid),
-                    window_id: Some(window.window_id),
-                    ..Default::default()
-                };
-            }
-            *last_window = Some(window);
-        }
-
-        let delivery = DeliveryMode::from_args(&args);
-        let mut result = registry.invoke(tool, args.clone()).await;
-        let mut attempt = StepAttempt::Original;
-        if result.is_error == Some(true) && tool == "click" {
-            if let Some((menu_args, note)) = menu_bar_route(registry, &args, &result) {
-                report["refound"] = json!(note);
-                result = registry.invoke("invoke_menu", menu_args.clone()).await;
-                attempt = StepAttempt::MenuRoute {
-                    args: menu_args,
-                    note,
-                };
-            }
-        }
-        if result.is_error == Some(true) && matches!(attempt, StepAttempt::Original) {
-            if let Some((retry, note)) =
-                refind_stale_target(registry, locator, &args, &result).await
-            {
-                report["refound"] = json!(note);
-                result = registry.invoke(tool, retry.clone()).await;
-                attempt = StepAttempt::Refound { args: retry, note };
-            }
-        }
-        let attempt_tool = attempt.tool(tool);
-        let wants_foreground = result.is_error == Some(true)
-            && wants_foreground(&result)
-            && delivery.allows_escalation()
-            && accepts(registry, attempt_tool, "delivery_mode");
-        let mut foreground_hint = None;
-        let mut fell_back = false;
-        if wants_foreground && foreground_fallback {
-            // Re-send what the step last sent: the re-found token or the
-            // menu route, not the original arguments.
-            let mut retry = attempt.current_args(&args).clone();
-            retry["delivery_mode"] = json!("foreground");
-            result = registry.invoke(attempt_tool, retry).await;
-            report["delivery_fallback"] = json!("foreground");
-            fell_back = true;
-        } else if wants_foreground {
-            foreground_hint = Some(format!(
-                " To run it, send the batch again from step {} with \"delivery_mode\":\"foreground\" \
-                 on this step, or set \"foreground_fallback\":true on run_steps (the window is \
-                 activated and the pointer may move).",
-                index + 1
-            ));
-        }
-        let ok = result.is_error != Some(true);
-        if let (Some(slot), Some(record)) = (Dispatch::current().step_result, &result.action_record)
-        {
-            if let Ok(action) = record.public_result() {
-                let _ = slot.set(action);
-            }
-        }
-        let mut message = bounded_message(&result);
-        if let (false, Some(hint)) = (ok, &foreground_hint) {
-            message.push_str(hint);
-        }
-        if fell_back {
-            if ok {
-                notes.push(
-                    "background delivery was refused, so it ran in the foreground".to_owned(),
-                );
-            } else {
-                message = format!(
-                    "background delivery was refused, and the foreground retry failed: {message}"
-                );
-            }
-        }
-        if let Some(note) = attempt.note() {
-            if ok {
-                notes.push(note.to_owned());
-            } else {
-                message = format!("{note}, but: {message}");
-            }
-        }
-        report["ok"] = json!(ok);
-        report["message"] = json!(message);
-        if !ok {
-            if let Some(code) = result
-                .structured_content
-                .as_ref()
-                .and_then(|value| value.get("code"))
-                .and_then(Value::as_str)
-            {
-                report["code"] = Value::String(code.to_owned());
-            }
-            // The step's own recovery hint and next call, so a failed batch
-            // says what to do next without a second tool call, and the
-            // refusal's structured reason, which the bounded message may cut.
-            for key in ["hint", "next_call", "reason", "type_select"] {
-                if let Some(value) = result
-                    .structured_content
-                    .as_ref()
-                    .and_then(|value| value.get(key))
-                {
-                    report[key] = value.clone();
-                }
-            }
-            message.push_str(&refusal_reason_note(result.structured_content.as_ref()));
-            return StepOutcome {
-                line: format!("{}. {label} ERROR (action): {message}", index + 1),
-                report: with_phase(report, Phase::Action),
-                ok: false,
-            };
-        }
-        if let Some(commit) = result
-            .action_record
-            .as_ref()
-            .and_then(|record| record.committed)
-        {
+    let ok = result.is_error != Some(true);
+    let mut message = bounded_message(&result);
+    if fell_back && ok {
+        message.push_str("; background delivery was refused, so it ran in the foreground");
+    } else if fell_back {
+        message =
+            format!("background delivery was refused, and the foreground retry failed: {message}");
+    } else if refused_in_background {
+        message.push_str(&format!(
+            " To run it, send the batch again from step {} with \"delivery_mode\":\"foreground\" \
+             on this step, or set \"foreground_fallback\":true on run_steps (the window is \
+             activated and the pointer may move).",
+            index + 1
+        ));
+    }
+    let mut report = json!({ "ok": ok, "message": message });
+    if fell_back {
+        report["delivery_fallback"] = json!("foreground");
+    }
+    if ok {
+        let record = result.action_record.as_ref();
+        if let Some(commit) = record.and_then(|record| record.committed) {
             report["committed"] = json!(commit.as_wire());
         }
-        if !message.is_empty() {
-            notes.insert(0, message);
+        return (report, message);
+    }
+    report["phase"] = json!("action");
+    // The refusal's own code, hint, next call and structured reason, so a
+    // failed batch says what to do next without a second tool call. The line
+    // names the reasons, which the bounded message may have cut.
+    let details = result.structured_content.unwrap_or_default();
+    let mut reasons = Vec::new();
+    for key in ["code", "hint", "next_call", "reason", "type_select"] {
+        if let Some(value) = details.get(key) {
+            if let (true, Some(text)) = (matches!(key, "reason" | "type_select"), value.as_str()) {
+                reasons.push(format!("{key}: {text}"));
+            }
+            report[key] = value.clone();
         }
     }
+    if !reasons.is_empty() {
+        message.push_str(&format!(" ({})", reasons.join(", ")));
+    }
+    (report, message)
+}
 
-    let fallback = last_window
-        .as_ref()
-        .map(|window| WindowSpec {
-            pid: Some(window.pid),
-            window_id: Some(window.window_id),
-            ..Default::default()
+/// Read the window the batch ended in: the report, its line and the content.
+async fn observe(
+    registry: &ToolRegistry,
+    mut args: Map<String, Value>,
+    window: Option<Window>,
+) -> (Value, String, Vec<Content>) {
+    if !(args.contains_key("pid") && args.contains_key("window_id")) {
+        if let Some((window, window_id)) = window.and_then(|w| Some((w, w.window_id?))) {
+            args.entry("pid").or_insert(json!(window.pid));
+            args.entry("window_id").or_insert(json!(window_id));
+        }
+    }
+    let result = registry.invoke(OBSERVE_TOOL, Value::Object(args)).await;
+    if result.is_error == Some(true) {
+        let message = bounded_message(&result);
+        let line = format!("observation: {OBSERVE_TOOL} ERROR: {message}");
+        let report = json!({"ok": false, "tool": OBSERVE_TOOL, "message": message});
+        return (report, line, Vec::new());
+    }
+    let mut report = json!({"ok": true, "tool": OBSERVE_TOOL});
+    let mut line = format!("observation: {OBSERVE_TOOL} ok (below)");
+    if let Some(state) = result.structured_content {
+        if let Some(summary) = observation_summary(&state) {
+            line = format!("observation: {summary} (below)");
+            report["summary"] = json!(summary);
+        }
+        report["state"] = state;
+    }
+    (report, line, result.content)
+}
+
+/// One line saying what the end-of-batch read found.
+fn observation_summary(state: &Value) -> Option<String> {
+    let since = state["since"].as_str().unwrap_or("");
+    Some(match state["since_status"].as_str()? {
+        "diff" => {
+            let count = |key| state["diff_counts"][key].as_u64().unwrap_or(0);
+            format!(
+                "changed since {since}: {} added, {} changed, {} removed",
+                count("added"),
+                count("changed"),
+                count("removed")
+            )
+        }
+        "no_change" => format!("no change since {since}"),
+        _ => "full read (no usable earlier read of this window to diff against)".to_owned(),
+    })
+}
+
+/// The tool and arguments of a step: `{tool, args}`, the flat
+/// `{tool, ...args}` or the shorthand `{<tool>: args}`.
+fn split_step(raw: &Value) -> Result<(&str, Value), String> {
+    let object = raw
+        .as_object()
+        .ok_or("must be an object: {tool, args} or {<tool>: args}")?;
+    if let Some(key) = REMOVED_STEP_KEYS
+        .iter()
+        .find(|key| object.contains_key(**key))
+    {
+        return Err(format!(
+            "`{key}` is not supported: a step only acts. End the batch here, then check the \
+             window with `observe` or get_window_state"
+        ));
+    }
+    // An extra field that is empty (`"args2": {}`, `null`) says nothing.
+    let mut fields = object.iter().filter(|(key, value)| {
+        !matches!(key.as_str(), "tool" | "args")
+            && !value.is_null()
+            && (object.get("tool").is_none() || value.as_object().is_none_or(|v| !v.is_empty()))
+    });
+    let args = object.get("args").filter(|args| !args.is_null());
+    let (name, args) = match (object.get("tool"), args) {
+        (Some(tool), args) => {
+            let tool = tool.as_str().ok_or("`tool` must be a string")?;
+            match (args, fields.next()) {
+                (Some(args), None) => (tool, args.clone()),
+                (Some(_), Some((extra, _))) => {
+                    return Err(format!(
+                        "unknown field `{extra}` beside `args`; put every argument inside \
+                         `args`, or drop `args` and write them beside `tool`"
+                    ))
+                }
+                (None, first) => {
+                    let flat = first.into_iter().chain(fields);
+                    (tool, flat.map(|(k, v)| (k.clone(), v.clone())).collect())
+                }
+            }
+        }
+        (None, args) => match (fields.next(), fields.next()) {
+            (Some((tool, value)), None) if args.is_none() => (tool.as_str(), value.clone()),
+            (None, _) => return Err("names no tool: give {tool, args} or {<tool>: args}".into()),
+            _ => return Err("one action per step: give {tool, args} or {<tool>: args}".into()),
+        },
+    };
+    if !args.is_object() {
+        return Err("`args` must be an object".into());
+    }
+    Ok((name, args))
+}
+
+/// Turn one step into the complete arguments of a direct call and check them.
+fn parse_step(
+    registry: &ToolRegistry,
+    raw: &Value,
+    session: Option<&str>,
+    delivery: &Value,
+    inherited: &mut Option<Window>,
+) -> Result<Step, String> {
+    let (name, mut args) = split_step(raw)?;
+    let tool = BATCHABLE_TOOLS
+        .iter()
+        .copied()
+        .find(|tool| *tool == name)
+        .ok_or_else(|| {
+            format!(
+                "`{name}` cannot run in a batch; allowed tools: {}. To read the window after the \
+                 last step, pass `observe`",
+                BATCHABLE_TOOLS.join(", ")
+            )
+        })?;
+    prepare_args(registry, tool, &mut args, session).map_err(|e| format!("{tool}: {e}"))?;
+    if !delivery.is_null() && accepts(registry, tool, "delivery_mode") {
+        let fields = args.as_object_mut().expect("object");
+        fields.entry("delivery_mode").or_insert(delivery.clone());
+    }
+    let window = bind_window(registry, &mut args, inherited);
+    validate(registry, tool, &args).map_err(|e| format!("{tool}: {e}"))?;
+    Ok(Step { tool, args, window })
+}
+
+/// The window a step runs in: its own `pid`, its typed `target`, the one it
+/// inherits, else the one its live token was read from. The last two are
+/// written into the arguments.
+fn bind_window(
+    registry: &ToolRegistry,
+    args: &mut Value,
+    inherited: &mut Option<Window>,
+) -> Option<Window> {
+    if args.get("pid").is_some() {
+        *inherited = Window::named_by(args).or(*inherited);
+        return Window::named_by(args);
+    }
+    // Flat ids beside a typed target are refused, so it inherits none (#8090).
+    if args["target"].is_object() {
+        let own = Window::named_by(&args["target"]).filter(|_| args["target"]["kind"] == "window");
+        *inherited = inherited.or(own);
+        return own;
+    }
+    // A token the runtime no longer holds names nothing (fail closed).
+    let token = || {
+        let (pid, id) = registry.observations().window_for_token(args)?;
+        Some(Window {
+            pid: pid.into(),
+            window_id: Some(id),
         })
-        .filter(|_| context.is_empty())
-        .unwrap_or_else(|| context.clone());
-    let mut checked = Vec::new();
-    for (nth, check) in step.expect.iter().enumerate() {
-        match locator.check(check, &fallback).await {
-            Ok(outcome) => {
-                if let Some(window) = &outcome.window {
-                    if last_window.is_none() || step_has_no_action {
-                        *last_window = Some(window.clone());
-                    }
-                }
-                if !check.window.is_empty() && step_has_no_action {
-                    *context = check.window.clone();
-                }
-                checked.push(json!({
-                    "ok": true,
-                    "check": check.describe(),
-                    "observed": outcome.observed,
-                    "waited_ms": outcome.waited.as_millis() as u64,
-                }));
-            }
-            Err(miss) => {
-                if let Some(window) = &miss.window {
-                    *last_window = Some(window.clone());
-                }
-                report["expect"] = Value::Array(checked);
-                let which = if step.expect.len() > 1 {
-                    format!("expect {} of {}: ", nth + 1, step.expect.len())
-                } else {
-                    String::new()
-                };
-                return failure(
-                    index,
-                    label,
-                    Phase::Expect,
-                    miss.code,
-                    format!("{which}{}", miss.message),
-                    report,
-                );
-            }
-        }
+    };
+    let exact = inherited.filter(|window| window.window_id.is_some());
+    let window = exact.or_else(token).or(*inherited)?;
+    *inherited = Some(window);
+    let fields = args.as_object_mut().expect("object");
+    fields.insert("pid".into(), json!(window.pid));
+    if let Some(window_id) = window.window_id {
+        fields.entry("window_id").or_insert(json!(window_id));
     }
-    if !checked.is_empty() {
-        notes.push(format!("{} check(s) held", checked.len()));
-        report["expect"] = Value::Array(checked);
-    }
-    report["ok"] = json!(true);
-    if report.get("message").is_none() {
-        report["message"] = json!(notes.join("; "));
-    }
-    let detail = notes.join("; ");
-    StepOutcome {
-        line: format!(
-            "{}. {label} ok{}",
-            index + 1,
-            if detail.is_empty() {
-                String::new()
-            } else {
-                format!(": {detail}")
-            }
-        ),
-        report,
-        ok: true,
-    }
+    Some(window)
 }
 
-fn failure(
-    index: usize,
-    label: &str,
-    phase: Phase,
-    code: &str,
-    message: String,
-    mut report: Value,
-) -> StepOutcome {
-    report["ok"] = json!(false);
-    report["code"] = json!(code);
-    report["message"] = json!(message);
-    StepOutcome {
-        line: format!(
-            "{}. {label} ERROR ({}): {message}",
-            index + 1,
-            phase.as_str()
-        ),
-        report: with_phase(report, phase),
-        ok: false,
+fn parse_observe(
+    registry: &ToolRegistry,
+    fields: Map<String, Value>,
+    has_window: bool,
+    session: Option<&str>,
+) -> Result<Map<String, Value>, String> {
+    let mut args = Value::Object(fields);
+    prepare_args(registry, OBSERVE_TOOL, &mut args, session)?;
+    let fields = args.as_object_mut().expect("object");
+    if !has_window && !(fields.contains_key("pid") && fields.contains_key("window_id")) {
+        return Err(
+            "`pid` and `window_id` are required (no step names a window to inherit from)".into(),
+        );
     }
+    fields.entry("include_screenshot").or_insert(json!(false));
+    fields
+        .entry("max_elements")
+        .or_insert(json!(DEFAULT_OBSERVE_MAX_ELEMENTS));
+    // Diff against the caller's last read of the window unless it asked for
+    // a full read (`since:null` or `full_output:true`).
+    if fields.get("since") == Some(&Value::Null) {
+        fields.remove("since");
+    } else if fields.get("full_output") != Some(&json!(true)) {
+        fields
+            .entry("since")
+            .or_insert(json!(crate::window_state_view::SINCE_LATEST));
+    }
+    // Check the arguments now, with stand-ins for a window known at the end.
+    let mut probe = fields.clone();
+    probe.entry("pid").or_insert(json!(1));
+    probe.entry("window_id").or_insert(json!(1));
+    let fields = std::mem::take(fields);
+    validate(registry, OBSERVE_TOOL, &Value::Object(probe))?;
+    Ok(fields)
 }
 
-fn with_phase(mut report: Value, phase: Phase) -> Value {
-    report["phase"] = json!(phase.as_str());
-    report
-}
-
-/// A step with a window by name, or one that relies on an inherited window
-/// and does not carry its own pid, needs a window lookup.
-fn needs_lookup(spec: &WindowSpec, args: &Value, tool: &str, registry: &ToolRegistry) -> bool {
-    if spec.app.is_some() || spec.title.is_some() {
-        return true;
+/// Accept the argument spellings a direct call accepts, reject runtime-private
+/// fields and pin the call to the batch's session.
+fn prepare_args(
+    registry: &ToolRegistry,
+    tool: &str,
+    args: &mut Value,
+    session: Option<&str>,
+) -> Result<(), String> {
+    cua_driver_contract::window_id::normalize_window_id_args(args);
+    if let Some(def) = registry.get_def(tool) {
+        crate::tool::coerce_string_scalars(&def.input_schema, args);
     }
-    let has_pid = args.get("pid").is_some();
-    !has_pid && !spec.is_empty() && accepts(registry, tool, "pid")
+    crate::tool::normalize_argument_aliases(tool, args)?;
+    let fields = args.as_object_mut().expect("object");
+    if let Some(key) = fields.keys().find(|key| key.starts_with('_')) {
+        return Err(format!("`{key}` is reserved and cannot be set"));
+    }
+    let own = fields.get("session").and_then(Value::as_str).unwrap_or("");
+    if !own.is_empty() && own != session.unwrap_or("default") {
+        return Err(format!(
+            "session `{own}` differs from the batch's session; a batch runs in one session, so \
+             set `session` on run_steps itself"
+        ));
+    }
+    if let Some(session) = session {
+        fields.insert("session".to_owned(), json!(session));
+    }
+    Ok(())
 }
 
 fn accepts(registry: &ToolRegistry, tool: &str, field: &str) -> bool {
     registry
         .get_def(tool)
-        .and_then(|def| def.input_schema.get("properties"))
-        .and_then(|properties| properties.get(field))
-        .is_some()
+        .is_some_and(|def| def.input_schema["properties"].get(field).is_some())
 }
 
-/// Whether a step carries its own typed `target` (window or desktop).
-fn has_typed_target(args: &Value) -> bool {
-    args.get("target").is_some_and(Value::is_object)
-}
-
-/// The window a step's typed `{kind: "window", pid, window_id}` target names.
-fn typed_target_window(args: &Value) -> Option<Window> {
-    let target = args.get("target")?;
-    if target.get("kind").and_then(Value::as_str) != Some("window") {
-        return None;
-    }
-    Some(Window {
-        pid: target.get("pid").and_then(Value::as_i64)?,
-        window_id: target.get("window_id").and_then(Value::as_u64)?,
-        app: None,
-        title: None,
-        on_screen: true,
-    })
-}
-
-/// The window a step's live `element_token` was taken of, when it names one.
-fn token_window(registry: &ToolRegistry, args: &Value) -> Option<Window> {
-    let (pid, window_id) = registry.observations().window_for_token(args)?;
-    Some(Window {
-        pid: i64::from(pid),
-        window_id,
-        app: None,
-        title: None,
-        on_screen: true,
-    })
-}
-
-/// Fill the observation's window from the last window the batch used.
-fn fill_observed_window(args: &mut Value, last: Option<&Window>) -> bool {
-    let object = args.as_object_mut().expect("object");
-    if object.contains_key("pid") && object.contains_key("window_id") {
-        return true;
-    }
-    let Some(window) = last else {
-        return false;
-    };
-    object.entry("pid").or_insert_with(|| json!(window.pid));
-    object
-        .entry("window_id")
-        .or_insert_with(|| json!(window.window_id));
-    true
-}
-
-/// One line saying what the end-of-batch read found.
-fn observation_summary(state: &Value) -> String {
-    let status = state.get("since_status").and_then(Value::as_str);
-    let since = state.get("since").and_then(Value::as_str).unwrap_or("");
-    match status {
-        Some("diff") => {
-            let counts = &state["diff_counts"];
-            format!(
-                "changed since {since}: {} added, {} changed, {} removed",
-                counts["added"].as_u64().unwrap_or(0),
-                counts["changed"].as_u64().unwrap_or(0),
-                counts["removed"].as_u64().unwrap_or(0)
-            )
-        }
-        Some("no_change") => format!("no change since {since}"),
-        Some(_) => "full read (no usable earlier read of this window to diff against)".to_owned(),
-        None => String::new(),
-    }
-}
-
-/// A step that only reads (get_window_state, a "screenshot", ...), in
-/// either step form, as (read tool, its arguments). A read with its own
-/// wait_for/expect is left to `parse_step`.
-fn read_step(step: &Value) -> Option<(&'static str, Value)> {
-    let object = step.as_object()?;
-    if object.contains_key("wait_for") || object.contains_key("expect") {
-        return None;
-    }
-    let (name, args) = match object.get("tool") {
-        Some(tool) => (tool.as_str()?, object.get("args")),
-        None => {
-            let mut keys = object
-                .keys()
-                .filter(|key| !STEP_KEYS.contains(&key.as_str()));
-            let key = keys.next()?;
-            if keys.next().is_some() {
-                return None;
-            }
-            (key.as_str(), object.get(key.as_str()))
-        }
-    };
-    let tool = match OBSERVATION_TOOLS.iter().find(|tool| **tool == name) {
-        Some(tool) => *tool,
-        None if name.to_ascii_lowercase().contains("screenshot") => "screenshot",
-        None => return None,
-    };
-    let args = args
-        .cloned()
-        .filter(Value::is_object)
-        .unwrap_or_else(|| Value::Object(Map::new()));
-    Some((tool, args))
-}
-
-/// The batch-level `pid`/`window_id`/`app`/`window` steps inherit.
-fn batch_window(object: &Map<String, Value>) -> Result<WindowSpec, PlanError> {
-    let mut picked = Map::new();
-    for key in BATCH_WINDOW_KEYS {
-        if let Some(value) = object.get(*key) {
-            picked.insert((*key).to_owned(), value.clone());
-        }
-    }
-    let (window, _) = locate::take_selector(&mut picked).map_err(PlanError::batch)?;
-    // take_selector reads pid/window_id from what it leaves behind.
-    Ok(WindowSpec {
-        pid: object.get("pid").and_then(Value::as_i64),
-        window_id: object.get("window_id").and_then(Value::as_u64),
-        ..window
-    })
-}
-
-/// What to read after a failed step, and why.
-struct Recovery {
-    window: Window,
-    screenshot: bool,
-    why: String,
-}
-
-impl Recovery {
-    /// A failure that names where to look next: another window of the app
-    /// holds focus (read that dialog), or a pixel target in a window with no
-    /// screenshot yet (capture it, so the next pixel step has a frame).
-    fn after(report: &Value, last: Option<&Window>) -> Option<Self> {
-        let message = report.get("message").and_then(Value::as_str)?;
-        let last = last?;
-        if let Some(holder) = focus_holder(message).filter(|id| *id != last.window_id) {
-            return Some(Self {
-                window: Window {
-                    pid: last.pid,
-                    window_id: holder,
-                    app: None,
-                    title: None,
-                    on_screen: true,
-                },
-                screenshot: false,
-                why: format!(
-                    "window {holder} of the same app holds focus; its state follows, act on window_id {holder}"
-                ),
-            });
-        }
-        let code = report.get("code").and_then(Value::as_str);
-        if code == Some("screenshot_context_missing") || message.starts_with("No screenshot") {
-            return Some(Self {
-                window: last.clone(),
-                screenshot: true,
-                why: format!(
-                    "window {} had no screenshot; one follows, take x,y from it",
-                    last.window_id
-                ),
-            });
-        }
-        None
-    }
-}
-
-/// The window id in "window_id N \"…\" of the same app holds focus".
-fn focus_holder(message: &str) -> Option<u64> {
-    let end = message.find("of the same app holds focus")?;
-    let start = message[..end].rfind("window_id ")? + "window_id ".len();
-    let digits: String = message[start..]
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits.parse().ok()
-}
-
-/// Most text characters a failed batch returns. MCP clients cut long error
-/// results to their first line or so (Claude Code keeps ~100 characters of
-/// an error over ~4 000), which hid why a step failed behind the read that
-/// followed it. The step report goes first and whole; the read is trimmed.
-const ERROR_TEXT_BUDGET: usize = 3_500;
-
-/// Keep the text of a failed batch within `budget` characters: the first
-/// part (the step report) up to the budget, then later text parts trimmed
-/// to what is left, with a note. Images are kept.
-fn fit_error_text(content: &mut Vec<Content>, budget: usize) {
-    let mut left = budget;
-    let mut trimmed = false;
-    for part in content.iter_mut() {
-        let Content::Text { text, .. } = part else {
-            continue;
-        };
-        let length = text.chars().count();
-        if length <= left {
-            left -= length;
-            continue;
-        }
-        let keep: String = text.chars().take(left).collect();
-        *text = keep;
-        left = 0;
-        trimmed = true;
-    }
-    content.retain(|part| !matches!(part, Content::Text { text, .. } if text.is_empty()));
-    if trimmed {
-        content.push(Content::text(
-            "[the rest of this read was cut so the step report stays readable; call \
-             get_window_state for the full window]",
-        ));
-    }
-}
-
-/// What a step last sent: its own arguments, or a retarget after its target
-/// went stale. A foreground fallback re-sends exactly this.
-enum StepAttempt {
-    Original,
-    /// A menu-bar item clicked by token, sent as `invoke_menu`.
-    MenuRoute {
-        args: Value,
-        note: String,
-    },
-    /// The same role and label found again under a fresh token.
-    Refound {
-        args: Value,
-        note: String,
-    },
-}
-
-impl StepAttempt {
-    fn tool<'a>(&self, step_tool: &'a str) -> &'a str {
-        match self {
-            Self::MenuRoute { .. } => "invoke_menu",
-            Self::Original | Self::Refound { .. } => step_tool,
-        }
-    }
-
-    fn current_args<'a>(&'a self, original: &'a Value) -> &'a Value {
-        match self {
-            Self::Original => original,
-            Self::MenuRoute { args, .. } | Self::Refound { args, .. } => args,
-        }
-    }
-
-    fn note(&self) -> Option<&str> {
-        match self {
-            Self::Original => None,
-            Self::MenuRoute { note, .. } | Self::Refound { note, .. } => Some(note),
-        }
-    }
-}
-
-/// Whether a refusal names foreground delivery as the route that works:
-/// the target ignores background input (Electron, LibreOffice VCL, ...).
-/// Only a result that shows nothing was delivered is one, whatever it
-/// recommends: sending input that may have landed again could type or click
-/// twice.
-fn wants_foreground(result: &ToolResult) -> bool {
-    let structured = result.structured_content.as_ref();
-    if structured.is_some_and(|structured| !nothing_was_delivered(structured)) {
-        return false;
-    }
-    let recommended = structured
-        .and_then(|value| {
-            value
-                .pointer("/escalation/recommended")
-                .or_else(|| value.pointer("/refusal/escalation/recommended"))
-        })
-        .and_then(Value::as_str);
-    if recommended == Some("foreground") {
-        return true;
-    }
-    let text = result
-        .content
-        .iter()
-        .find_map(|content| match content {
-            Content::Text { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
-        .unwrap_or("");
-    text.contains("Retry this action with delivery_mode:\"foreground\"")
-        || text.contains("Retry with delivery_mode:\"foreground\"")
-}
-
-/// Whether a failed step shows that no input reached the app: no `effect`
-/// or a refusal effect (`refused`, `none`, macOS `no_drop`), and no
-/// `delivery` record. Every other effect, `suspected_noop` and values this
-/// rule does not know included, may have landed.
-fn nothing_was_delivered(structured: &Value) -> bool {
-    let refused = match structured.get("effect") {
-        None => true,
-        Some(effect) => matches!(effect.as_str(), Some("refused" | "none" | "no_drop")),
-    };
-    refused && structured.get("delivery").is_none()
-}
-
-/// Whether an action failed because its element target died: the element
-/// was re-rendered or its snapshot was replaced.
-fn stale_element(result: &ToolResult) -> bool {
-    let code = result.structured_content.as_ref().and_then(|value| {
-        value
-            .get("code")
-            .or_else(|| value.pointer("/refusal/code"))
-            .and_then(Value::as_str)
-    });
-    if matches!(
-        code,
-        Some("element_outside_target_window" | "stale_element_token")
-    ) {
-        return true;
-    }
-    let message = bounded_message(result);
-    [
-        "element_outside_target_window",
-        "element_token is stale",
-        "-25202",
-    ]
-    .iter()
-    .any(|needle| message.contains(needle))
-}
-
-/// The read that printed a token's row, while its text is remembered.
-fn printed_row(registry: &ToolRegistry, token: &str) -> Option<(ReadText, u64)> {
-    let (snapshot, row) = crate::element_token::parse_token(token)?;
-    Some((registry.observations().text(snapshot)?, row as u64))
-}
-
-/// Act again on a target whose element token went stale: find the element
-/// with the same role and label (exact, and unique) in the same window, and
-/// return the arguments with its fresh token plus a note saying so.
-async fn refind_stale_target(
-    registry: &ToolRegistry,
-    locator: &Locator<'_>,
-    args: &Value,
-    result: &ToolResult,
-) -> Option<(Value, String)> {
-    if !stale_element(result) {
-        return None;
-    }
-    let token = args.get("element_token").and_then(Value::as_str)?;
-    let (read, row) = printed_row(registry, token)?;
-    let line = crate::window_state_view::row_in(&read.markdown, row)?;
-    let (role, label) = row_role_and_label(line)?;
-    let window = WindowSpec {
-        pid: Some(
-            args.get("pid")
-                .and_then(Value::as_i64)
-                .unwrap_or(read.pid.into()),
-        ),
-        window_id: Some(
-            args.get("window_id")
-                .and_then(Value::as_u64)
-                .unwrap_or(read.window_id),
-        ),
-        ..Default::default()
-    };
-    let element = ElementSpec {
-        role: Some(role.clone()),
-        name: Some(label.clone()),
-        ..Default::default()
-    };
-    let found = locator.find(&window, &element, REFIND_TIMEOUT).await.ok()?;
-    let same_label = found
-        .element
-        .get("label")
-        .and_then(Value::as_str)
-        .is_some_and(|found| found.trim().to_lowercase() == label.trim().to_lowercase());
-    if !same_label {
-        return None;
-    }
-    let fresh = found.token()?.to_owned();
-    let mut retry = args.clone();
-    let object = retry.as_object_mut()?;
-    object.insert("element_token".into(), json!(fresh));
-    object.remove("element_index");
-    Some((
-        retry,
-        format!(
-            "element {token} went stale (the window changed); found the same {role} \"{label}\" again as {}",
-            found.describe()
-        ),
-    ))
-}
-
-/// A click on a menu-bar item addressed by token is refused as outside the
-/// window: menu-bar menus are the app's, not the window's. Send it as
-/// invoke_menu with the path read off the item's ancestors instead.
-fn menu_bar_route(
-    registry: &ToolRegistry,
-    args: &Value,
-    result: &ToolResult,
-) -> Option<(Value, String)> {
-    if !stale_element(result) {
-        return None;
-    }
-    let token = args.get("element_token").and_then(Value::as_str)?;
-    let (read, row) = printed_row(registry, token)?;
-    let path = crate::window_state_view::menu_path_in(&read.markdown, row)?;
-    let pid = args
-        .get("pid")
-        .and_then(Value::as_i64)
-        .unwrap_or(read.pid.into());
-    let window_id = args
-        .get("window_id")
-        .and_then(Value::as_u64)
-        .unwrap_or(read.window_id);
-    let mut menu_args = json!({ "pid": pid, "window_id": window_id, "path": path });
-    if let Some(session) = args.get("session") {
-        menu_args["session"] = session.clone();
-    }
-    let note = format!(
-        "{token} is a menu-bar item, so it ran as invoke_menu {}",
-        path.join(" > ")
-    );
-    Some((menu_args, note))
-}
-
-/// Role and label of one tree row: `[14] AXButton "Save"` or
-/// `[17] AXButton (Delete draft)`. None for a row without a label.
-fn row_role_and_label(line: &str) -> Option<(String, String)> {
-    let rest = line.trim().strip_prefix("- ")?.trim_start();
-    let rest = rest.strip_prefix('[')?;
-    let (_, rest) = rest.split_once(']')?;
-    let rest = rest.trim_start();
-    let role_end = rest.find(char::is_whitespace)?;
-    let role = rest[..role_end].to_owned();
-    let rest = rest[role_end..].trim_start();
-    let label = if let Some(quoted) = rest.strip_prefix('"') {
-        quoted[..quoted.find('"')?].to_owned()
-    } else {
-        let inner = rest.strip_prefix('(')?;
-        let mut depth = 1usize;
-        let mut end = None;
-        for (at, c) in inner.char_indices() {
-            match c {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(at);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        inner[..end?].to_owned()
-    };
-    (!label.trim().is_empty()).then_some((role, label))
-}
-
-fn parse_step(
-    registry: &ToolRegistry,
-    index: usize,
-    raw: &Value,
-    session: Option<&str>,
-    inherits_window: bool,
-) -> Result<Step, PlanError> {
-    let object = raw.as_object().ok_or_else(|| {
-        PlanError::step(index, "must be an object: {tool, args} or {<tool>: args}")
-    })?;
-    // The action: `{tool, args}`, or the shorthand `{<tool>: args}`.
-    // An extra field that is empty (`"args2": {}`, `null`) says nothing; a
-    // step is only refused for fields that carry something.
-    let shorthand: Vec<&String> = object
-        .iter()
-        .filter(|(key, _)| !STEP_KEYS.contains(&key.as_str()))
-        .filter(|(_, value)| match value {
-            Value::Null => false,
-            Value::Object(fields) => !fields.is_empty() || object.get("tool").is_none(),
-            _ => true,
-        })
-        .map(|(key, _)| key)
-        .collect();
-    // A flat step `{"tool": "press_key", "key": "enter"}` carries the arguments
-    // beside `tool`. With no `args`, those fields are the arguments; mixing
-    // them with `args` stays an error.
-    let args_absent = matches!(object.get("args"), None | Some(Value::Null));
-    let flat_args: Option<Value> =
-        (object.get("tool").is_some() && !shorthand.is_empty() && args_absent).then(|| {
-            Value::Object(
-                shorthand
-                    .iter()
-                    .map(|key| ((*key).clone(), object[key.as_str()].clone()))
-                    .collect(),
-            )
-        });
-    let (name, raw_args) = match (object.get("tool"), shorthand.as_slice()) {
-        (Some(tool), [_, ..]) if flat_args.is_some() => (
-            Some(
-                tool.as_str()
-                    .ok_or_else(|| PlanError::step(index, "`tool` must be a string"))?,
-            ),
-            flat_args.as_ref(),
-        ),
-        (Some(_), [extra, ..]) => {
-            return Err(PlanError::step(
-                index,
-                format!("unknown field `{extra}` beside `args`; put every argument inside `args` (or drop `args` and write them beside `tool`), plus optional wait_for/expect/timeout_ms"),
-            ))
-        }
-        (Some(tool), []) => (
-            Some(
-                tool.as_str()
-                    .ok_or_else(|| PlanError::step(index, "`tool` must be a string"))?,
-            ),
-            object.get("args"),
-        ),
-        (None, [key]) => {
-            if object.contains_key("args") {
-                return Err(PlanError::step(
-                    index,
-                    format!("`{key}` already carries the arguments; drop `args`"),
-                ));
-            }
-            (Some(key.as_str()), object.get(key.as_str()))
-        }
-        (None, []) => {
-            if object.contains_key("args") {
-                return Err(PlanError::step(index, "`args` without `tool`"));
-            }
-            (None, None)
-        }
-        (None, keys) => {
-            return Err(PlanError::step(
-                index,
-                format!(
-                    "one action per step, got {}",
-                    keys.iter()
-                        .map(|key| format!("`{key}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            ))
-        }
-    };
-
-    let find_timeout = match object.get("timeout_ms") {
-        None | Some(Value::Null) => locate::DEFAULT_FIND_TIMEOUT_MS,
-        Some(value) => value
-            .as_u64()
-            .filter(|ms| *ms <= locate::MAX_CHECK_TIMEOUT_MS)
-            .ok_or_else(|| {
-                PlanError::step(
-                    index,
-                    format!(
-                        "`timeout_ms` must be an integer 0 to {}",
-                        locate::MAX_CHECK_TIMEOUT_MS
-                    ),
-                )
-            })?,
-    };
-    let wait_for = match object.get("wait_for") {
-        None | Some(Value::Null) => None,
-        Some(raw) => Some(
-            Check::parse(raw, locate::DEFAULT_WAIT_TIMEOUT_MS)
-                .map_err(|message| PlanError::step(index, format!("wait_for: {message}")))?,
-        ),
-    };
-    let expect = match object.get("expect") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(items)) if items.is_empty() || items.len() > MAX_EXPECTS => {
-            return Err(PlanError::step(
-                index,
-                format!("`expect` must hold 1 to {MAX_EXPECTS} checks"),
-            ))
-        }
-        Some(Value::Array(items)) => items
-            .iter()
-            .enumerate()
-            .map(|(nth, raw)| {
-                Check::parse(raw, locate::DEFAULT_EXPECT_TIMEOUT_MS).map_err(|message| {
-                    PlanError::step(index, format!("expect {}: {message}", nth + 1))
-                })
-            })
-            .collect::<Result<_, _>>()?,
-        Some(raw) => vec![Check::parse(raw, locate::DEFAULT_EXPECT_TIMEOUT_MS)
-            .map_err(|message| PlanError::step(index, format!("expect: {message}")))?],
-    };
-
-    let action = match name {
-        None => {
-            if wait_for.is_none() && expect.is_empty() {
-                return Err(PlanError::step(
-                    index,
-                    "empty step: give an action ({tool, args} or {<tool>: args}) or a wait_for/expect check",
-                ));
-            }
-            None
-        }
-        Some(name) => Some(parse_action(
-            registry,
-            index,
-            name,
-            raw_args,
-            find_timeout,
-            session,
-            inherits_window,
-        )?),
-    };
-    Ok(Step {
-        action,
-        wait_for,
-        expect,
-        skipped_read: None,
-    })
-}
-
-fn parse_action(
-    registry: &ToolRegistry,
-    index: usize,
-    name: &str,
-    raw_args: Option<&Value>,
-    find_timeout: u64,
-    session: Option<&str>,
-    inherits_window: bool,
-) -> Result<Action, PlanError> {
-    let mut args = match raw_args {
-        None | Some(Value::Null) => Value::Object(Map::new()),
-        Some(value @ Value::Object(_)) => value.clone(),
-        Some(_) => return Err(PlanError::step(index, "`args` must be an object")),
-    };
-    // The batch reads a step's `window_id` before dispatch does (#5617).
-    cua_driver_contract::window_id::normalize_window_id_args(&mut args);
-    // "press" with a target and no key is an AX press of that element.
-    let pressed_element = name == "press"
-        && args.get("key").is_none()
-        && [
-            "element_token",
-            "element_index",
-            "role",
-            "name",
-            "label",
-            "x",
-        ]
-        .iter()
-        .any(|key| args.get(*key).is_some());
-    let name = if pressed_element {
-        "click"
-    } else {
-        TOOL_ALIASES
-            .iter()
-            .find(|(alias, _)| *alias == name)
-            .map_or(name, |(_, tool)| *tool)
-    };
-    let name = rewrite_step(name, &mut args);
-    let tool = BATCHABLE_TOOLS
-        .iter()
-        .copied()
-        .find(|candidate| *candidate == name)
-        .ok_or_else(|| {
-            let message = if OBSERVATION_TOOLS.contains(&name) {
-                format!(
-                    "`{name}` reads state and a batch only acts. Put get_window_state arguments \
-                     in `observe` (one read after the last step; a get_window_state as the \
-                     last step is taken as `observe`), or use a wait_for/expect check, or split \
-                     the batch where you need to look. Batchable tools: {}",
-                    BATCHABLE_TOOLS.join(", ")
-                )
-            } else {
-                format!(
-                    "`{name}` cannot run in a batch; allowed tools: {}",
-                    BATCHABLE_TOOLS.join(", ")
-                )
-            };
-            PlanError::step(index, message)
-        })?;
-    if let Some(schema) = registry.get_def(tool).map(|def| def.input_schema.clone()) {
-        crate::tool::coerce_string_scalars(&schema, &mut args);
-    }
-    prepare_args(&mut args, session).map_err(|message| PlanError::step(index, message))?;
-    let (window, element) = locate::take_selector(args.as_object_mut().expect("object"))
-        .map_err(|message| PlanError::step(index, format!("{tool}: {message}")))?;
-    crate::tool::normalize_argument_aliases(tool, &mut args)
-        .map_err(|message| PlanError::step(index, format!("{tool}: {message}")))?;
-    if has_typed_target(&args)
-        && (window.app.is_some() || window.title.is_some() || !element.is_empty())
-    {
-        return Err(PlanError::step(
-            index,
-            format!(
-                "{tool}: `target` names the window; drop `app`, `window`, role and name, \
-                 or drop `target`"
-            ),
-        ));
-    }
-    if !element.is_empty() {
-        if tool == "drag" {
-            return Err(PlanError::step(
-                index,
-                "drag takes coordinates; it cannot target an element by name",
-            ));
-        }
-        if let Some(conflict) = ["element_token", "element_index", "x", "y"]
-            .iter()
-            .find(|key| args.get(**key).is_some())
-        {
-            return Err(PlanError::step(
-                index,
-                format!("{tool}: target by role/name OR by `{conflict}`, not both"),
-            ));
-        }
-    }
-    // Check the arguments now, with stand-ins for what the lookup fills.
-    let mut probe = args.clone();
-    if let Some(object) = probe.as_object_mut() {
-        let needs_window = !element.is_empty() || window.app.is_some() || window.title.is_some();
-        // A step that names no window takes the one an earlier step (or the
-        // batch) named; the run fills it in.
-        let inherits = inherits_window
-            && window.is_empty()
-            && !has_typed_target(&args)
-            && accepts(registry, tool, "pid");
-        if needs_window || inherits {
-            object.entry("pid").or_insert(json!(1));
-            if accepts(registry, tool, "window_id") {
-                object.entry("window_id").or_insert(json!(1));
-            }
-        }
-        if !element.is_empty() {
-            object.insert("element_token".into(), json!("s00000001:1"));
-        }
-    }
-    validate_against_schema(registry, tool, &probe)
-        .map_err(|message| PlanError::step(index, format!("{tool}: {message}")))?;
-    Ok(Action {
-        tool,
-        args,
-        window,
-        element,
-        find_timeout: Duration::from_millis(find_timeout),
-    })
-}
-
-fn parse_observe(
-    registry: &ToolRegistry,
-    value: &Value,
-    has_window: bool,
-    session: Option<&str>,
-) -> Result<Value, PlanError> {
-    let mut args = match value {
-        Value::Bool(true) => Value::Object(Map::new()),
-        Value::Object(object) => Value::Object(object.clone()),
-        _ => {
-            return Err(PlanError::batch(
-                "`observe` must be true or an object of get_window_state arguments",
-            ))
-        }
-    };
-    if let Some(def) = registry.get_def(OBSERVE_TOOL) {
-        crate::tool::coerce_string_scalars(&def.input_schema, &mut args);
-    }
-    prepare_args(&mut args, session)
-        .map_err(|message| PlanError::batch(format!("observe: {message}")))?;
-    let object = args.as_object_mut().expect("object");
-    // The window comes from the last window the batch used, so the common
-    // "act, then look at the same window" case needs no repetition.
-    let explicit = object.contains_key("pid") && object.contains_key("window_id");
-    if !explicit && !has_window {
-        return Err(PlanError::batch(
-            "observe: `pid` and `window_id` are required (no step names a window to inherit from)",
-        ));
-    }
-    object
-        .entry("include_screenshot")
-        .or_insert(Value::Bool(false));
-    object
-        .entry("max_elements")
-        .or_insert_with(|| json!(DEFAULT_OBSERVE_MAX_ELEMENTS));
-    // Diff against the caller's last read of the window unless it asked for
-    // a full read (`since:null` or `full_output:true`).
-    let full_output = object.get("full_output").and_then(Value::as_bool) == Some(true);
-    match object.get("since") {
-        Some(Value::Null) => {
-            object.remove("since");
-        }
-        None if !full_output => {
-            object.insert(
-                "since".to_owned(),
-                json!(crate::window_state_view::SINCE_LATEST),
-            );
-        }
-        _ => {}
-    }
-    let mut probe = args.clone();
-    if let Some(object) = probe.as_object_mut() {
-        object.entry("pid").or_insert(json!(1));
-        object.entry("window_id").or_insert(json!(1));
-    }
-    validate_against_schema(registry, OBSERVE_TOOL, &probe)
-        .map_err(|message| PlanError::batch(format!("observe: {message}")))?;
-    Ok(args)
-}
-
-/// Rewrite step shapes models send into the batchable tool they mean:
-/// `triple_click` is a click with count 3, a key name used as the tool
-/// (`{"tool": "down"}`) is a press_key of it.
-/// A press_key of a printable symbol ("asterisk", "*") types
-/// it, since most symbols need shift and are text rather than keys.
-fn rewrite_step<'a>(name: &'a str, args: &mut Value) -> &'a str {
-    let Some(object) = args.as_object_mut() else {
-        return name;
-    };
-    let lower = name.to_ascii_lowercase();
-    if lower == "triple_click" {
-        object.entry("count").or_insert(json!(3));
-        return "click";
-    }
-    if let Some(key) = KEY_TOOL_NAMES.iter().find(|key| **key == lower) {
-        object.entry("key").or_insert(json!(key));
-        return "press_key";
-    }
-    if matches!(name, "hover" | "mouse_move") {
-        object.insert("button".into(), json!("none"));
-        return "click";
-    }
-    if name == "press_key" {
-        let no_modifiers = object
-            .get("modifiers")
-            .and_then(Value::as_array)
-            .is_none_or(|modifiers| modifiers.is_empty());
-        let text = object.get("key").and_then(Value::as_str).and_then(|key| {
-            let key = key.trim();
-            let folded = key.to_ascii_lowercase().replace(['_', '-', ' '], "");
-            SYMBOL_KEY_NAMES
-                .iter()
-                .find(|(symbol, _)| *symbol == folded)
-                .map(|(_, text)| (*text).to_owned())
-                .or_else(|| {
-                    let mut chars = key.chars();
-                    match (chars.next(), chars.next()) {
-                        (Some(c), None) if SHIFTED_SYMBOLS.contains(c) => Some(c.to_string()),
-                        _ => None,
-                    }
-                })
-        });
-        if let (true, Some(text)) = (no_modifiers, text) {
-            object.remove("key");
-            object.remove("modifiers");
-            object.insert("text".into(), json!(text));
-            return "type_text";
-        }
-    }
-    name
-}
-
-/// Reject runtime-private fields and pin the step to the batch's session.
-fn prepare_args(args: &mut Value, session: Option<&str>) -> Result<(), String> {
-    let object = args.as_object_mut().expect("object");
-    if let Some(key) = object.keys().find(|key| key.starts_with('_')) {
-        return Err(format!("`{key}` is reserved and cannot be set"));
-    }
-    let own = object
-        .get("session")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    match (own, session) {
-        (Some(own), Some(batch)) if own != batch => Err(format!(
-            "session `{own}` differs from the batch's session `{batch}`; a batch runs in one session"
-        )),
-        (Some(own), None) if own != "default" => Err(format!(
-            "session `{own}` differs from the batch's session; set `session` on run_steps itself"
-        )),
-        (_, Some(batch)) => {
-            object.insert("session".to_owned(), Value::String(batch.to_owned()));
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
-fn validate_against_schema(
-    registry: &ToolRegistry,
-    tool: &str,
-    args: &Value,
-) -> Result<(), String> {
+fn validate(registry: &ToolRegistry, tool: &str, args: &Value) -> Result<(), String> {
     let def = registry
         .get_def(tool)
         .ok_or_else(|| format!("tool `{tool}` is not available on this platform"))?;
+    if let Some(detail) = crate::tool::unknown_argument(def, args) {
+        return Err(format!("unknown {detail}"));
+    }
     let schema = crate::tool::advertised_runtime_input_schema(&def.name, &def.input_schema);
     let validator = jsonschema::validator_for(&schema)
         .map_err(|error| format!("input schema is unusable: {error}"))?;
@@ -2026,38 +712,72 @@ fn validate_against_schema(
     })
 }
 
-/// ` (reason: …, type_select: …)` for a failed step whose result carries
-/// those structured fields, so the step line names why it was refused even
-/// when [`bounded_message`] cuts the text before it says so. Empty otherwise.
-fn refusal_reason_note(structured: Option<&Value>) -> String {
-    let fields: Vec<String> = ["reason", "type_select"]
-        .iter()
-        .filter_map(|key| {
-            structured
-                .and_then(|value| value.get(*key))
-                .and_then(Value::as_str)
-                .map(|value| format!("{key}: {value}"))
-        })
-        .collect();
-    if fields.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", fields.join(", "))
+/// Whether a refusal names foreground delivery as the route that works:
+/// the target ignores background input (Electron, LibreOffice VCL, ...).
+/// Only a result that shows nothing was delivered is one, whatever it
+/// recommends: sending input that may have landed again could type or click
+/// twice.
+fn wants_foreground(result: &ToolResult) -> bool {
+    if let Some(structured) = &result.structured_content {
+        // No `effect` or a refusal effect (macOS says `no_drop`), and no
+        // `delivery` record. Every other effect, `suspected_noop` and values
+        // this rule does not know included, may have landed.
+        let refused = structured
+            .get("effect")
+            .is_none_or(|effect| matches!(effect.as_str(), Some("refused" | "none" | "no_drop")));
+        if !refused || structured.get("delivery").is_some() {
+            return false;
+        }
+        let recommends = |pointer| structured.pointer(pointer).and_then(Value::as_str);
+        if recommends("/escalation/recommended")
+            .or_else(|| recommends("/refusal/escalation/recommended"))
+            == Some("foreground")
+        {
+            return true;
+        }
+    }
+    let text = first_text(&result.content);
+    text.contains("Retry this action with delivery_mode:\"foreground\"")
+        || text.contains("Retry with delivery_mode:\"foreground\"")
+}
+
+/// Keep the text of a failed batch within `budget` characters: the first
+/// part (the step report) up to the budget, then later text parts trimmed
+/// to what is left, with a note. Images are kept.
+fn fit_error_text(content: &mut Vec<Content>, budget: usize) {
+    let mut left = budget;
+    let mut trimmed = false;
+    for part in content.iter_mut() {
+        if let Content::Text { text, .. } = part {
+            let length = text.chars().count();
+            if length > left {
+                *text = text.chars().take(left).collect();
+                trimmed = true;
+            }
+            left = left.saturating_sub(length);
+        }
+    }
+    content.retain(|part| !matches!(part, Content::Text { text, .. } if text.is_empty()));
+    if trimmed {
+        content.push(Content::text(
+            "[the rest of this read was cut so the step report stays readable; call \
+             get_window_state for the full window]",
+        ));
     }
 }
 
+fn first_text(content: &[Content]) -> &str {
+    let mut texts = content.iter().filter_map(|part| match part {
+        Content::Text { text, .. } => Some(text.trim()),
+        _ => None,
+    });
+    texts.next().unwrap_or("")
+}
+
 fn bounded_message(result: &ToolResult) -> String {
-    let text = result
-        .content
-        .iter()
-        .find_map(|content| match content {
-            Content::Text { text, .. } => Some(text.trim()),
-            _ => None,
-        })
-        .unwrap_or("");
-    let first_line = text.lines().next().unwrap_or("");
-    let mut message: String = first_line.chars().take(MESSAGE_LIMIT).collect();
-    if first_line.chars().count() > MESSAGE_LIMIT {
+    let line = first_text(&result.content).lines().next().unwrap_or("");
+    let mut message: String = line.chars().take(MESSAGE_LIMIT).collect();
+    if line.chars().count() > MESSAGE_LIMIT {
         message.push_str("...");
     }
     message
@@ -2065,6 +785,3 @@ fn bounded_message(result: &ToolResult) -> String {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod flow_tests;

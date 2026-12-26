@@ -8,9 +8,8 @@
 //!
 //! * the reads, by snapshot id. The rows (and any native handles they hold) of
 //!   a session's latest read of a window resolve its element tokens. The text
-//!   the read printed outlives them, as the baseline of a `since` diff and to
-//!   say what a stale token's row was. The bare id outlives both, so a refusal
-//!   can still name the process it came from.
+//!   the read printed outlives them, as the baseline of a `since` diff. The bare
+//!   id outlives both, so a refusal can still name the process it came from.
 //! * per session and window: the read that is current, how many reads printed
 //!   rows, and the screenshot its pixels refer to. Another session's read
 //!   changes none of it.

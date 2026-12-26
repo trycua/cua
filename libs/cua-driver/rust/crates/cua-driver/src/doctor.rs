@@ -25,8 +25,7 @@
 //!   XWayland, or the opted-in native Wayland backend), top-level window
 //!   enumeration over that route, AT-SPI bus availability hint.
 //! - **macOS**: existing legacy-cleanup steps (LaunchAgent plist + update
-//!   script), plus a hint to run `cua-driver diagnose` for a full
-//!   TCC / cdhash / install layout dump.
+//!   script), plus where to read the permission state.
 
 use std::path::{Path, PathBuf};
 
@@ -1002,8 +1001,8 @@ fn append_legacy_cleanup_probes(report: &mut Report, legacy_plist: &Path, legacy
     }
 
     report.push(Probe::ok(
-        "TCC + cdhash report",
-        "for a full bundle / signature / TCC dump, run `cua-driver diagnose`",
+        "permissions",
+        "run `cua-driver permissions status` for Accessibility and Screen Recording access",
     ));
 }
 
@@ -1765,11 +1764,7 @@ mod tests {
         let labels: Vec<_> = report.probes.iter().map(|p| p.label.as_str()).collect();
         assert_eq!(
             labels,
-            [
-                "legacy LaunchAgent",
-                "legacy update script",
-                "TCC + cdhash report"
-            ]
+            ["legacy LaunchAgent", "legacy update script", "permissions"]
         );
         assert_eq!(report.probes[0].message, "not present");
         assert!(report.probes[1].message.starts_with("removed stale "));

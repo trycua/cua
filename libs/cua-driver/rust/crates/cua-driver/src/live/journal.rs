@@ -137,13 +137,8 @@ impl Journal {
         };
         self.unconfirmed |= unconfirmed;
         let row = action.row().map(|i| format!(" [{i}]")).unwrap_or_default();
-        let refound = if step["refound"].is_string() {
-            " (target re-resolved)"
-        } else {
-            ""
-        };
         self.push(format!(
-            "{}. {}{row} {status}{refound}",
+            "{}. {}{row} {status}",
             self.steps.len(),
             action.name()
         ));

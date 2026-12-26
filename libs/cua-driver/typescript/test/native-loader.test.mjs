@@ -53,7 +53,7 @@ const server = net.createServer(socket => {
     const request = JSON.parse(buffer.split("\\n", 1)[0]);
     const result = request.method === "metadata" ? {
       driver_version: "0.10.0",
-      contract_version: "0.10.0",
+      contract_version: "0.11.0",
       tools_list_schema_version: "1",
       capability_version: "1",
       mcp_protocol_version: "2025-06-18",
@@ -132,12 +132,9 @@ test(
         ClickButton,
         ClickInput,
         CuaDriver,
+        GetDesktopStateInput,
         ParseVisualRegionsInput,
         ParseVisualRegionsOptions,
-        StatePredicate,
-        VerificationStatus,
-        VerifyStateInput,
-        WindowPredicate,
       } = sdk
       assert.equal("StdioMcpTransport" in sdk, false)
       await assert.rejects(
@@ -165,27 +162,14 @@ test(
         "scroll",
         "typeText",
         "pressKey",
-        "verifyState",
         "parseVisualRegions",
       ]
       assert.equal(
         expectedMethods.every((name) => typeof driver[name] === "function"),
         true,
       )
-      const verificationResult = await driver.verifyState(
-        VerifyStateInput.new({
-          pid: 123n,
-          windowId: 456n,
-          expect: [
-            StatePredicate.new({
-              window: WindowPredicate.new({ exists: true }),
-            }),
-          ],
-          session: "node-run",
-          timeoutMs: 0n,
-          stableSamples: 1n,
-          includeScreenshot: true,
-        }),
+      const desktopResult = await driver.getDesktopState(
+        GetDesktopStateInput.new({ session: "node-run", maxImageDimension: 1600 }),
       )
       const actionResult = await driver.click(
         ClickInput.new({
@@ -247,11 +231,10 @@ test(
       await requestsPromise
       driver.uniffiDestroy()
 
-      assert.equal(verificationResult.text, "node ffi")
-      assert.equal(verificationResult.images[0].mimeType, "image/png")
-      assert.equal(verificationResult.action, undefined)
-      assert.equal(verificationResult.verification.status, VerificationStatus.Satisfied)
-      assert.equal(actionResult.verification, undefined)
+      assert.equal(desktopResult.text, "node ffi")
+      assert.equal(desktopResult.images[0].mimeType, "image/png")
+      assert.equal(desktopResult.action, undefined)
+      assert.equal(JSON.parse(desktopResult.structuredJson).screenshot_width, 2)
       assert.equal(actionResult.effect, ActionEffect.Unverifiable)
       assert.equal(actionResult.route, ActionRoute.GlobalInput)
       assert.equal(JSON.parse(visualResult.structuredJson).schema, "cua.visual_regions_v1")
@@ -284,16 +267,8 @@ test(
         target: { kind: "desktop", display_id: "primary" },
         delivery_mode: "foreground",
       })
-      assert.equal(requests[0].name, "verify_state")
-      assert.deepEqual(requests[0].args, {
-        pid: 123,
-        window_id: 456,
-        expect: [{ window: { exists: true } }],
-        session: "node-run",
-        timeout_ms: 0,
-        stable_samples: 1,
-        include_screenshot: true,
-      })
+      assert.equal(requests[0].name, "get_desktop_state")
+      assert.deepEqual(requests[0].args, { session: "node-run", max_image_dimension: 1600 })
       assert.equal(requests[0].client_kind, "typescript_sdk")
       assert.equal(requests[1].name, "click")
       assert.deepEqual(requests[1].args, {

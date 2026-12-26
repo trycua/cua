@@ -21,7 +21,6 @@ mod desktop;
 mod inputs;
 mod outputs;
 mod session;
-mod verification;
 mod visual;
 pub mod window_id;
 mod windows;
@@ -73,11 +72,6 @@ pub use outputs::{
     SessionLifecycleState, SessionOutput, SessionStateOutput, SessionTransportOutput,
     SetAgentCursorOutput, StartSessionOutput, ToolOutput, TOOL_INVOCATION_FAILED_CODE,
 };
-pub use verification::{
-    BoundsExpectation, ElementPredicate, ElementSelector, PredicateOutcome, StatePredicate,
-    UnknownReason, VerificationStatus, VerifyStateInput, VerifyStateOutput, WindowPredicate,
-    VERIFY_STATE_DEFAULT_TIMEOUT_MS,
-};
 pub use visual::{
     ParseVisualRegionsInput, ParseVisualRegionsOptions, ParseVisualRegionsOutput,
     VisualActionCoordinateSpace, VisualCaptureProvenance, VisualCaptureSource,
@@ -93,7 +87,7 @@ pub const TOOLS_LIST_SCHEMA_VERSION: &str = "1";
 pub const CAPABILITY_VERSION: &str = "1";
 
 /// Shape version for the checked-in generated client contract.
-pub const CONTRACT_VERSION: &str = "0.10.0";
+pub const CONTRACT_VERSION: &str = "0.11.0";
 
 /// Legacy version negotiated by `initialize.params.protocolVersion` and served
 /// by the loopback HTTP compatibility endpoint. Modern stdio discovery and
@@ -133,7 +127,6 @@ pub fn remote_tool(name: &str) -> bool {
             | "set_window_frame"
             | "clipboard_read"
             | "clipboard_write"
-            | "verify_state"
             | "get_agent_cursor_state"
             | "set_agent_cursor"
     )
@@ -256,7 +249,6 @@ fn build_manifest() -> ContractManifest {
     let mut tools = session::contracts();
     tools.extend(desktop::contracts());
     tools.extend(cursor_tools::contracts());
-    tools.extend(verification::contracts());
     tools.extend(visual::contracts());
     tools.sort_by(|left, right| left.name.cmp(&right.name));
     ContractManifest {
@@ -527,34 +519,6 @@ mod tests {
     }
 
     #[test]
-    fn verify_state_is_a_portable_read_only_contract() {
-        let contract = tool_contract("verify_state").expect("verify_state contract");
-        assert_eq!(contract.schema_mode, SchemaMode::PortableSubset);
-        assert!(contract.annotations.read_only);
-        assert!(!contract.annotations.destructive);
-        assert!(contract
-            .capabilities
-            .iter()
-            .any(|capability| capability == "state.verify"));
-        assert_eq!(
-            contract.input_schema["required"],
-            serde_json::json!(["pid", "window_id", "expect"])
-        );
-        assert_eq!(
-            contract.input_schema["properties"]["expect"]["items"]["properties"]["element"]
-                ["properties"]["exists"]["type"],
-            serde_json::json!("boolean")
-        );
-        assert!(
-            contract.input_schema["properties"]["expect"]["items"]["properties"]["element"]
-                ["properties"]["exists"]
-                .get("enum")
-                .is_none(),
-            "verify_state element.exists should not specify enum (must remain plain boolean for Gemini function-calling compatibility)"
-        );
-    }
-
-    #[test]
     fn portable_action_sessions_explain_named_multi_call_runs() {
         for name in [
             "click",
@@ -577,16 +541,6 @@ mod tests {
                 .join(" ");
             assert_eq!(description, MULTI_CALL_SESSION_DESCRIPTION, "{name}");
         }
-
-        let verify = tool_contract("verify_state").expect("verify_state contract");
-        let description = verify.input_schema["properties"]["session"]["description"]
-            .as_str()
-            .expect("verify_state session description")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(description.starts_with(MULTI_CALL_SESSION_DESCRIPTION));
-        assert!(description.contains("never selects capture modality or authorization"));
     }
 
     #[test]

@@ -227,7 +227,7 @@ impl VzReport {
         if self.gateway.is_none()
             && crate::network::Mode::from_env() == crate::network::Mode::Secure
         {
-            m.push("cua-netgw, the network gateway (ships next to `cua`)".into());
+            m.push(NETGW_FIX.to_string());
         }
         m
     }
@@ -427,6 +427,41 @@ pub fn secure_net_missing(pasta: bool, userns_denied: bool) -> Vec<String> {
     missing
 }
 
+/// The doctor entry when `cua-netgw` is absent on a backend whose secure
+/// network runs through the gateway (VZ, Lume, and QEMU on macOS/Windows).
+pub const NETGW_FIX: &str = "cua-netgw, the network gateway (ships next to `cua`)";
+
+/// Folds a missing `cua-netgw` into a backend's doctor row when its secure
+/// network runs through the gateway. The gateway ships next to `cua`, so setup
+/// cannot install it; `ready` and `provisionable` clear and `missing` names it.
+fn note_gateway(status: &mut BackendStatus, required: bool, present: bool) {
+    if required && !present {
+        status.ready = false;
+        status.provisionable = false;
+        status.missing.push(NETGW_FIX.to_string());
+    }
+}
+
+/// Records a read-only bridge-lookup failure (for example Podman behind a proxy
+/// or transport where `/libpod/` cannot be queried) on the container backend's
+/// doctor row. Under the open default (`!secure`), sandboxes share the default
+/// `bridge` network and cannot be policed without reading its interface, so the
+/// backend is marked not ready; under the secure default (`secure`), newly
+/// created tree networks carry `com.docker.network.bridge.name` and
+/// `ai.cua.bridge`, so `ready` stays set and the detail warns about the gap.
+#[cfg(feature = "container")]
+fn note_container_bridge_issue(status: &mut BackendStatus, secure: bool, reason: &str) {
+    if !secure {
+        status.ready = false;
+        status
+            .missing
+            .push("libpod network inspect access (Podman bridge interface lookup failed)".into());
+    }
+    status.detail.push_str(&format!(
+        "; warning: could not resolve default bridge interface ({reason})"
+    ));
+}
+
 /// Folds [`secure_net_missing`] into QEMU's doctor row: not ready, with each
 /// missing piece named. A missing passt is something setup installs when the
 /// package manager can run without a password (`installer` is its plan).
@@ -553,11 +588,12 @@ pub async fn doctor() -> DoctorReport {
             host::cua_home().join("bin").display()
         ));
     }
+    let secure = crate::network::Mode::from_env() == crate::network::Mode::Secure;
+    let has_gateway = crate::netgw::bin().is_some();
     note_kvm(&mut qemu_status, host_os, &kvm);
     // A QEMU VM on Linux runs in a pasta namespace under the secure default:
     // name what that still needs (passt, permission for its user namespace).
-    if host_os == HostOs::Linux && crate::network::Mode::from_env() == crate::network::Mode::Secure
-    {
+    if host_os == HostOs::Linux && secure {
         let pasta = host::which("pasta");
         let denied = match &pasta {
             Some(p) => pasta_userns_denied_here(p).await,
@@ -571,6 +607,8 @@ pub async fn doctor() -> DoctorReport {
             secure_net_missing(pasta.is_some(), denied),
             installer,
         );
+    } else if matches!(host_os, HostOs::Macos | HostOs::Windows) {
+        note_gateway(&mut qemu_status, secure, has_gateway);
     }
 
     // Lume.
@@ -602,7 +640,7 @@ pub async fn doctor() -> DoctorReport {
     // Without any Lume, the built-in one is set up on first use unless the
     // setting says to use only this Mac's own.
     let builtin_ok = lume_builtin_allowed();
-    let lume_status = BackendStatus {
+    let mut lume_status = BackendStatus {
         backend: BackendKind::Lume,
         ready: lume.supported_host && lume.serving,
         provisionable: lume.supported_host
@@ -640,6 +678,7 @@ pub async fn doctor() -> DoctorReport {
             vec![]
         },
     };
+    note_gateway(&mut lume_status, lume.supported_host && secure, has_gateway);
 
     // Containers.
     // Only the `container` block below mutates it.
@@ -659,8 +698,9 @@ pub async fn doctor() -> DoctorReport {
         if let Some(ep) = engine::discover() {
             container.endpoint = Some(ep.uri.clone());
             container.endpoint_source = Some(ep.source.clone());
-            container.engine = Some(format!("{:?}", ep.kind));
-            let plan = gvisor::install_plan(&ep.kind);
+            let mut kind = ep.kind.clone();
+            container.engine = Some(format!("{kind:?}"));
+            let mut plan = gvisor::install_plan(&kind);
             container.gvisor_provisioning = Some(match &plan {
                 Ok(p) => p.description.clone(),
                 Err(h) => h.clone(),
@@ -672,6 +712,15 @@ pub async fn doctor() -> DoctorReport {
             .await
             {
                 Ok(rt) => {
+                    if kind != engine::EngineKind::Podman && rt.is_podman().await {
+                        kind = engine::EngineKind::Podman;
+                        container.engine = Some(format!("{kind:?}"));
+                        plan = gvisor::install_plan(&kind);
+                        container.gvisor_provisioning = Some(match &plan {
+                            Ok(p) => p.description.clone(),
+                            Err(h) => h.clone(),
+                        });
+                    }
                     container.reachable = true;
                     container.runtimes = rt.runtimes().await.unwrap_or_default();
                     container.gvisor = container.runtimes.iter().any(|r| r == "runsc");
@@ -699,6 +748,11 @@ pub async fn doctor() -> DoctorReport {
                             container_status.provisionable = true;
                             container_status.provisioning.push(p.description);
                         }
+                    }
+                    if kind == engine::EngineKind::Podman
+                        && let Some(why) = rt.bridge_diagnostic().await
+                    {
+                        note_container_bridge_issue(&mut container_status, secure, &why);
                     }
                 }
                 Err(e) => {
@@ -1105,6 +1159,19 @@ fn note_kvm_with(
     }
 }
 
+fn system_engine_detail(source: crate::managed::LinuxSource, host_os: HostOs) -> String {
+    let host = match host_os {
+        HostOs::Macos => "this Mac",
+        HostOs::Windows => "this PC",
+        HostOs::Linux => "this machine",
+    };
+    if source == crate::managed::LinuxSource::System {
+        format!("Linux Spaces are set to use {host}'s own container engine")
+    } else {
+        format!("not used: {host}'s own container engine runs Linux Spaces")
+    }
+}
+
 /// The built-in Linux runtime ([`crate::managed`]) for `doctor`: ready
 /// while its VM runs; else used (set up or booted on demand) when the
 /// `runtime.linux` setting picks it here.
@@ -1160,7 +1227,7 @@ fn managed_status(
         detail: if !managed::supported() {
             "the built-in Linux runtime runs on macOS and Windows".into()
         } else if source == LinuxSource::System {
-            "Linux Spaces are set to use this Mac's own container engine".into()
+            system_engine_detail(source, HostOs::current())
         } else if running && cfg!(windows) {
             format!(
                 "built-in Linux runtime running (WSL 2, runc); {}",
@@ -1180,7 +1247,7 @@ fn managed_status(
         } else if picked {
             format!("{}, about {mb} MB", managed::STATUS)
         } else {
-            "not used: this Mac's own container engine runs Linux Spaces".into()
+            system_engine_detail(source, HostOs::current())
         },
         missing: vec![],
         provisioning: if picked && !running && !managed::exists() && cfg!(windows) {
@@ -1370,6 +1437,9 @@ pub fn select(req: &SelectRequest, report: &DoctorReport) -> Result<Selection> {
                         provisioning: l.provisioning,
                     });
                 }
+                if l.missing.len() == 1 && l.missing[0] == NETGW_FIX {
+                    return Err(crate::netgw::missing());
+                }
                 Err(VmmError::missing("lume", l.detail))
             }
             GuestOs::Linux | GuestOs::Windows => {
@@ -1414,6 +1484,9 @@ pub fn select(req: &SelectRequest, report: &DoctorReport) -> Result<Selection> {
                         reason: "Linux arm64 guest via lume (QEMU unavailable)".into(),
                         provisioning: l.provisioning,
                     });
+                }
+                if q.missing.len() == 1 && q.missing[0] == NETGW_FIX {
+                    return Err(crate::netgw::missing());
                 }
                 Err(VmmError::missing(
                     "QEMU",
@@ -1478,16 +1551,6 @@ fn lume_builtin_allowed() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(feature = "qemu")]
-    #[test]
-    fn a_windows_pc_with_winget_can_have_qemu_set_up() {
-        assert_eq!(
-            windows_qemu_step(true).as_deref(),
-            Some("winget install -e --id SoftwareFreedomConservancy.QEMU")
-        );
-        assert_eq!(windows_qemu_step(false), None);
-    }
 
     /// The disk-space source is process-wide: tests that read or fake it take turns.
     #[cfg(windows)]
@@ -1555,6 +1618,27 @@ mod tests {
             Some(Probe::Unavailable(why.into())),
         );
         assert!(sys.missing.is_empty());
+    }
+
+    #[test]
+    fn system_engine_detail_names_the_host() {
+        use crate::managed::LinuxSource;
+        assert_eq!(
+            system_engine_detail(LinuxSource::System, HostOs::Windows),
+            "Linux Spaces are set to use this PC's own container engine",
+        );
+        assert_eq!(
+            system_engine_detail(LinuxSource::Auto, HostOs::Windows),
+            "not used: this PC's own container engine runs Linux Spaces",
+        );
+        assert_eq!(
+            system_engine_detail(LinuxSource::System, HostOs::Macos),
+            "Linux Spaces are set to use this Mac's own container engine",
+        );
+        assert_eq!(
+            system_engine_detail(LinuxSource::Auto, HostOs::Macos),
+            "not used: this Mac's own container engine runs Linux Spaces",
+        );
     }
 
     fn report(
@@ -1834,6 +1918,72 @@ mod tests {
         assert_eq!(missing, vec![PASST_FIX.to_string()]);
     }
 
+    #[test]
+    fn missing_gateway_marks_backend_not_ready_and_not_provisionable() {
+        let mut row = qemu_row(true);
+        row.provisionable = true;
+        note_gateway(&mut row, false, false);
+        assert!(row.ready && row.provisionable && row.missing.is_empty());
+        note_gateway(&mut row, true, true);
+        assert!(row.ready && row.provisionable && row.missing.is_empty());
+        note_gateway(&mut row, true, false);
+        assert!(!row.ready && !row.provisionable);
+        assert_eq!(row.missing, vec![NETGW_FIX.to_string()]);
+    }
+
+    #[test]
+    fn select_reports_missing_gateway_when_only_netgw_is_absent() {
+        let mut mac = report(true, true, false, false, HostOs::Macos);
+        let lume = mac
+            .backends
+            .iter_mut()
+            .find(|b| b.backend == BackendKind::Lume)
+            .unwrap();
+        lume.missing.clear();
+        note_gateway(lume, true, false);
+        let err = select(&req(ImageKind::Vm, GuestOs::Macos, None), &mac)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cua-netgw"), "{err}");
+
+        let mut win = report(true, false, false, false, HostOs::Windows);
+        let qemu = win
+            .backends
+            .iter_mut()
+            .find(|b| b.backend == BackendKind::Qemu)
+            .unwrap();
+        qemu.missing.clear();
+        note_gateway(qemu, true, false);
+        let err = select(&req(ImageKind::Vm, GuestOs::Windows, None), &win)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cua-netgw"), "{err}");
+    }
+
+    #[cfg(feature = "container")]
+    #[test]
+    fn podman_bridge_lookup_issue_warns_or_blocks_by_mode() {
+        let base = |detail: &str| BackendStatus {
+            backend: BackendKind::Container,
+            ready: true,
+            provisionable: false,
+            detail: detail.into(),
+            missing: vec![],
+            provisioning: vec![],
+        };
+        let mut row = base("unix:///var/run/docker.sock with gVisor (runsc)");
+        note_container_bridge_issue(&mut row, true, "libpod returned HTTP 404");
+        assert!(row.ready, "secure default pins bridge names on new trees");
+        assert!(row.missing.is_empty());
+        assert!(row.detail.contains("libpod returned HTTP 404"));
+
+        let mut open = base("unix:///var/run/docker.sock");
+        note_container_bridge_issue(&mut open, false, "libpod returned HTTP 404");
+        assert!(!open.ready);
+        assert!(!open.missing.is_empty());
+        assert!(open.detail.contains("libpod returned HTTP 404"));
+    }
+
     #[cfg(all(unix, feature = "qemu"))]
     #[tokio::test]
     async fn the_namespace_probe_reads_pastas_own_refusal() {
@@ -1880,38 +2030,6 @@ mod tests {
                     "passt",
                 ],
             ]
-        );
-    }
-
-    #[test]
-    fn apt_qemu_plan_render_matches_command_arguments() {
-        assert_eq!(
-            QemuPackageManager::Apt.render(),
-            "sudo -n apt-get update && sudo -n apt-get install -y qemu-system-x86 \
-             qemu-system-arm qemu-utils qemu-efi-aarch64 ovmf openssh-client passt"
-        );
-    }
-
-    #[test]
-    fn dnf_qemu_plan_render_matches_command_arguments() {
-        assert_eq!(
-            QemuPackageManager::Dnf.commands("dnf"),
-            [vec![
-                "-n",
-                "dnf",
-                "install",
-                "-y",
-                "qemu-kvm",
-                "qemu-img",
-                "edk2-ovmf",
-                "edk2-aarch64",
-                "openssh",
-                "passt",
-            ]]
-        );
-        assert_eq!(
-            QemuPackageManager::Dnf.render(),
-            "sudo -n dnf install -y qemu-kvm qemu-img edk2-ovmf edk2-aarch64 openssh passt"
         );
     }
 

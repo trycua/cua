@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use crate::{schema_settings, CaptureScope, Platform};
+use crate::{schema_settings, Platform};
 use schemars::JsonSchema;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -169,34 +169,10 @@ fn strip_schema_titles(value: &mut Value) {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Enum)]
-#[serde(rename_all = "snake_case")]
-pub enum EffectiveScope {
-    Window,
-    Desktop,
-}
-
-impl EffectiveScope {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Window => "window",
-            Self::Desktop => "desktop",
-        }
-    }
-}
-
-/// Capture-scope state carried by the `start_session` result.
+/// Public session identity returned by `start_session`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
 pub struct SessionStateOutput {
     pub session: String,
-    pub capture_scope: CaptureScope,
-    pub effective_scope: EffectiveScope,
-    /// Whether this session is authorized to use desktop-scope capture and
-    /// actions. This does not report the operating system's lock-screen state.
-    pub desktop_capture_authorized: bool,
-    /// Compatibility field: this reports whether this session has unlocked
-    /// desktop capture scope. It is not an operating-system lock-screen probe.
-    pub desktop_unlocked: bool,
 }
 
 impl ToolOutput for SessionStateOutput {}
@@ -360,37 +336,22 @@ pub struct CursorPointOutput {
     pub y: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
-pub struct SetAgentCursorEnabledOutput {
-    pub session: String,
-    pub enabled: bool,
-}
-
-impl ToolOutput for SetAgentCursorEnabledOutput {}
-
+/// The settings applied by this update. Read the live overlay separately
+/// with `get_agent_cursor_state` after it processes the commands.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
-pub struct SetAgentCursorMotionOutput {
+pub struct SetAgentCursorOutput {
     pub session: String,
-    pub motion: CursorMotionOutput,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motion: Option<CursorMotionOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme: Option<CursorThemeOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub badge: Option<CursorBadgeOutput>,
 }
 
-impl ToolOutput for SetAgentCursorMotionOutput {}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
-pub struct SetAgentCursorThemeOutput {
-    pub session: String,
-    pub theme: CursorThemeOutput,
-}
-
-impl ToolOutput for SetAgentCursorThemeOutput {}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
-pub struct SetAgentCursorBadgeOutput {
-    pub session: String,
-    pub badge: CursorBadgeOutput,
-}
-
-impl ToolOutput for SetAgentCursorBadgeOutput {}
+impl ToolOutput for SetAgentCursorOutput {}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 pub struct GetAgentCursorStateOutput {
@@ -560,7 +521,43 @@ pub struct CursorPositionOutput {
     pub extensions: BTreeMap<String, Value>,
 }
 
-impl ToolOutput for CursorPositionOutput {}
+impl ToolOutput for CursorPositionOutput {
+    fn validate(&self) -> Result<(), String> {
+        if self.x.zip(self.y).is_some() || self.available == Some(false) {
+            return Ok(());
+        }
+        Err("pointer metadata requires x and y or available=false".into())
+    }
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum DesktopObservation {
+    Capture(DesktopStateOutput),
+    Display(ScreenSizeOutput),
+    Pointer(CursorPositionOutput),
+}
+
+impl ToolOutput for DesktopObservation {
+    fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Capture(capture) => capture.validate(),
+            Self::Display(display) => display.validate(),
+            Self::Pointer(pointer) => pointer.validate(),
+        }
+    }
+
+    fn output_schema() -> Value {
+        let mut pointer = CursorPositionOutput::output_schema();
+        pointer["anyOf"] = serde_json::json!([
+            {"required":["x","y"]},
+            {"required":["available"],"properties":{"available":{"const":false}}}
+        ]);
+        serde_json::json!({"type":"object","anyOf":[
+            DesktopStateOutput::output_schema(), ScreenSizeOutput::output_schema(), pointer
+        ]})
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
 pub struct ClipboardReadOutput {
@@ -772,17 +769,6 @@ pub struct ActionResult {
     /// or a call that keeps the user's window where it is).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_call: Option<ActionNextCall>,
-    /// Present only when the `fast_path` config key is `on`: the check cost,
-    /// the target class and the changed regions since the last read, as one
-    /// JSON object. Absent when the flag is off, so default results are
-    /// unchanged.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_json_object_text"
-    )]
-    #[schemars(schema_with = "object_schema")]
-    pub fast_path: Option<String>,
 }
 
 /// A call an agent can make next: `{tool, arguments}`.
@@ -820,33 +806,6 @@ mod json_object_text {
                 "next_call arguments must be a JSON object",
             )),
         }
-    }
-}
-
-/// Serde adapter: an optional JSON object on the wire, JSON text in the record.
-mod optional_json_object_text {
-    use serde::{Deserialize, Deserializer, Serializer};
-    use serde_json::Value;
-
-    pub fn serialize<S: Serializer>(
-        text: &Option<String>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match text {
-            Some(text) => super::json_object_text::serialize(text, serializer),
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<String>, D::Error> {
-        Ok(
-            Option::<Value>::deserialize(deserializer)?.and_then(|v| match v {
-                Value::Object(_) => Some(v.to_string()),
-                _ => None,
-            }),
-        )
     }
 }
 
@@ -988,7 +947,6 @@ mod tests {
             error: None,
             hint: None,
             next_call: None,
-            fast_path: None,
             committed: None,
         }
     }
@@ -1073,7 +1031,6 @@ mod tests {
                 "error",
                 "escalation",
                 "evidence",
-                "fast_path",
                 "hint",
                 "next_call",
                 "route",

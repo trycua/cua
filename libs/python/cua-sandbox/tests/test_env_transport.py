@@ -248,7 +248,6 @@ async def test_clipboard_screen_and_environment():
     assert await sb.get_dimensions() == (1280, 800)
     assert await sb.get_environment() == "mac"
     assert await sb.spacesd() is env
-    assert not hasattr(sb, "env")
 
 
 async def test_raw_rpc_passthrough():

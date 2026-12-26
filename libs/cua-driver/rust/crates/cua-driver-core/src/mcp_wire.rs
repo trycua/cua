@@ -46,10 +46,21 @@ fn invalid_params(req: &Request, message: &str) -> Response {
     Response::error(req.id.clone().unwrap_or(Value::Null), -32602, message)
 }
 
-fn valid_request_id(req: &Request) -> bool {
-    req.id
+/// A multiplexed request must have a usable correlation key, even in the
+/// legacy protocol era. Notifications are handled separately.
+pub fn validate_request_envelope(req: &Request) -> Result<(), Response> {
+    let valid_id = req
+        .id
         .as_ref()
-        .is_some_and(|id| id.is_string() || id.as_i64().is_some() || id.as_u64().is_some())
+        .is_some_and(|id| id.is_string() || id.as_i64().is_some() || id.as_u64().is_some());
+    if req.jsonrpc != "2.0" || !valid_id {
+        return Err(Response::error(
+            Value::Null,
+            -32600,
+            "Invalid JSON-RPC request",
+        ));
+    }
+    Ok(())
 }
 
 /// Classify an individual request, retaining legacy compatibility for embedders.
@@ -65,13 +76,7 @@ pub fn classify_request(req: &Request) -> Result<ProtocolEra, Response> {
         }
         return Ok(ProtocolEra::Legacy);
     }
-    if req.jsonrpc != "2.0" || !valid_request_id(req) {
-        return Err(Response::error(
-            Value::Null,
-            -32600,
-            "Invalid JSON-RPC request",
-        ));
-    }
+    validate_request_envelope(req)?;
     if !req.params.as_ref().is_some_and(Value::is_object) {
         return Err(invalid_params(req, "MCP params must be an object"));
     }

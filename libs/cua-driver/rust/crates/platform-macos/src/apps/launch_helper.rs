@@ -14,27 +14,30 @@
 //!
 //! The only way to give the app exactly the intended environment is to make
 //! the call from a process whose own environment is already that
-//! environment. The driver therefore starts a short-lived copy of its own
-//! executable with [`LAUNCH_HELPER_ARG`], a cleared environment and only the
-//! launch environment (see `launch_env`). The helper reads one
-//! [`LaunchRequest`] from stdin, makes the same NSWorkspace call the driver
-//! used to make, prints one [`LaunchReply`] line and exits. The launched app
-//! sees the helper's environment, which is the launch environment, plus the
-//! variables launchd gives every app it starts, the same as a Finder launch.
+//! environment. The driver therefore spawns a dedicated, unprivileged helper
+//! binary (`CuaDriver.app/Contents/Helpers/cua-launch-helper`, signed under
+//! `com.trycua.driver.launch-helper`, or a sibling `cua-launch-helper` in
+//! flat Cargo builds) with a cleared environment and only the launch
+//! environment (see `launch_env`), instead of re-executing the main
+//! Accessibility/Screen-Recording `cua-driver` binary. The helper reads one
+//! [`LaunchRequest`] from stdin, makes the same NSWorkspace call, prints one
+//! [`LaunchReply`] line and exits. The launched app sees the helper's
+//! environment, which is the launch environment, plus the variables launchd
+//! gives every app it starts, the same as a Finder launch.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::{Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use super::nsworkspace::{LaunchError, COMPLETION_TIMEOUT};
 
-/// Hidden argument that turns the driver executable into the launch helper.
-pub const LAUNCH_HELPER_ARG: &str = "--cua-internal-launch-app";
+/// File name of the dedicated unprivileged LaunchServices helper binary.
+pub const LAUNCH_HELPER_BIN: &str = "cua-launch-helper";
 
 /// Prefix of the one stdout line that carries the helper's reply. Anything
 /// else on stdout is ignored, so a stray print cannot be read as a reply.
@@ -114,46 +117,90 @@ impl LaunchReply {
     }
 }
 
-/// Whether this process answers [`LAUNCH_HELPER_ARG`]. Only an executable whose `main` calls
-/// [`run_launch_helper_if_requested`] does (the `cua-driver` binary); a host that embeds the driver through the SDK
-/// (a Python or Node process, or a Rust application) is some other executable that would reject the argument or start a
-/// second copy of itself (#9614).
-static HOST_ANSWERS_HELPER: AtomicBool = AtomicBool::new(false);
-
 /// How `launch` makes the LaunchServices call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LaunchPlan {
-    /// From a clean copy of this executable, so the app sees only the launch environment.
-    CleanHelper,
-    /// From this process, because this executable cannot be the helper. LaunchServices then gives the app this
-    /// process's environment with the launch environment merged over it, as before the helper existed.
+    /// From the dedicated `cua-launch-helper` executable, so the launched app
+    /// sees only the launch environment and the main driver binary is never
+    /// re-executed.
+    CleanHelper(PathBuf),
+    /// From this process, because no dedicated helper binary is installed
+    /// alongside the current executable (for example, an SDK host embedding
+    /// the driver directly). LaunchServices then gives the app this process's
+    /// environment with the launch environment merged over it.
     InProcess,
 }
 
-pub(crate) fn launch_plan(host_answers_helper: bool) -> LaunchPlan {
-    if host_answers_helper {
-        LaunchPlan::CleanHelper
-    } else {
-        LaunchPlan::InProcess
+/// Resolve the dedicated launch helper relative to `current_exe`:
+/// 1. `<exe_dir>/../Helpers/cua-launch-helper` (only when `current_exe` lives
+///    inside a macOS `<Name>.app/Contents/MacOS` directory),
+/// 2. `<exe_dir>/cua-launch-helper` (flat/dev Cargo target directory).
+///
+/// Returns `None` when neither candidate is a regular, non-symlink executable
+/// file distinct from `current_exe`, so `launch` never follows helper symlinks
+/// or re-executes the current executable.
+pub(crate) fn resolve_helper_binary(current_exe: &Path) -> Option<PathBuf> {
+    let resolved_exe =
+        std::fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf());
+    let exe_dir = resolved_exe.parent()?;
+    let bundle_helper = bundle_helper_path(exe_dir);
+    let sibling_helper = exe_dir.join(LAUNCH_HELPER_BIN);
+    bundle_helper
+        .into_iter()
+        .chain(std::iter::once(sibling_helper))
+        .find(|candidate| is_executable_file(candidate) && !same_file(candidate, &resolved_exe))
+}
+
+fn bundle_helper_path(exe_dir: &Path) -> Option<PathBuf> {
+    if exe_dir.file_name() != Some(OsStr::new("MacOS")) {
+        return None;
+    }
+    let contents = exe_dir.parent()?;
+    if contents.file_name() != Some(OsStr::new("Contents")) {
+        return None;
+    }
+    let bundle = contents.parent()?;
+    if bundle.extension() != Some(OsStr::new("app")) {
+        return None;
+    }
+    Some(contents.join("Helpers").join(LAUNCH_HELPER_BIN))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_file() && (meta.permissions().mode() & 0o111) != 0)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+        _ => a == b,
     }
 }
 
-/// Run the launch and return the launched app's pid: from a clean copy of the driver executable when this process is
-/// the driver, otherwise from this process.
+pub(crate) fn launch_plan(current_exe: Option<&Path>) -> LaunchPlan {
+    match current_exe.and_then(resolve_helper_binary) {
+        Some(helper) => LaunchPlan::CleanHelper(helper),
+        None => LaunchPlan::InProcess,
+    }
+}
+
+/// Run the launch and return the launched app's pid: from the dedicated
+/// `cua-launch-helper` executable when present alongside this executable,
+/// otherwise in-process (never re-executing `current_exe`).
 pub(crate) fn launch(request: &LaunchRequest) -> Result<i32, LaunchError> {
-    match launch_plan(HOST_ANSWERS_HELPER.load(Ordering::Relaxed)) {
-        LaunchPlan::CleanHelper => {
-            let helper = std::env::current_exe().map_err(|error| {
-                LaunchError::Helper(format!("cannot locate the driver executable: {error}"))
-            })?;
-            launch_with_helper(&helper, &[LAUNCH_HELPER_ARG], request)
-        }
+    let current_exe = std::env::current_exe().ok();
+    match launch_plan(current_exe.as_deref()) {
+        LaunchPlan::CleanHelper(helper) => launch_with_helper(&helper, &[], request),
         LaunchPlan::InProcess => {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
                 tracing::warn!(
-                    "this host is not the cua-driver executable, so launch_app starts apps from the host process: \
-                     they also inherit the host's own environment variables"
+                    "no dedicated {LAUNCH_HELPER_BIN} binary found alongside this executable, so \
+                     launch_app starts apps from the host process: they also inherit the host's \
+                     own environment variables"
                 );
             });
             super::nsworkspace::open_in_this_process(request)
@@ -209,27 +256,11 @@ pub(crate) fn launch_with_helper(
     let stderr = child.stderr.take().map(drain);
 
     let deadline = Instant::now() + COMPLETION_TIMEOUT + HELPER_GRACE;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() >= deadline => {
-                // `child` is the handle of the helper this call started and
-                // has not reaped yet, so the kill cannot reach another
-                // process.
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(LaunchError::Timeout);
-            }
-            Ok(None) => std::thread::sleep(HELPER_POLL_INTERVAL),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(LaunchError::Helper(format!(
-                    "cannot wait for launch helper: {error}"
-                )));
-            }
-        }
-    };
+    // `child` is the handle of the helper this call started and has not reaped
+    // yet, so a kill cannot reach another process.
+    let status = cua_driver_core::process::wait_or_kill(&mut child, deadline, HELPER_POLL_INTERVAL)
+        .map_err(|error| LaunchError::Helper(format!("cannot wait for launch helper: {error}")))?
+        .ok_or(LaunchError::Timeout)?;
 
     let stdout = stdout.map(join_drain).unwrap_or_default();
     let stderr = stderr.map(join_drain).unwrap_or_default();
@@ -265,22 +296,8 @@ fn parse_reply(stdout: &str) -> Option<LaunchReply> {
         .and_then(|json| serde_json::from_str(json).ok())
 }
 
-/// Entry point of the helper. Returns `None` unless this process was started
-/// as the launch helper, so the driver's `main` can call it first.
-pub fn run_launch_helper_if_requested() -> Option<i32> {
-    // The caller is an executable that handles the helper argument: launches may start a copy of it.
-    HOST_ANSWERS_HELPER.store(true, Ordering::Relaxed);
-    if !std::env::args_os()
-        .skip(1)
-        .any(|arg| arg == LAUNCH_HELPER_ARG)
-    {
-        return None;
-    }
-    Some(run_launch_helper(&mut std::io::stdin().lock()))
-}
-
-/// Read one request from `input`, launch, and print the reply.
-pub(crate) fn run_launch_helper(input: &mut impl std::io::Read) -> i32 {
+/// Read one request from `input`, launch via LaunchServices, and print the reply.
+pub fn run_launch_helper(input: &mut impl std::io::Read) -> i32 {
     let reply = match read_request(input) {
         Ok(request) => match super::nsworkspace::open_in_this_process(&request) {
             Ok(pid) => LaunchReply::Launched { pid },
@@ -323,19 +340,126 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    #[test]
-    fn a_host_that_is_not_the_driver_launches_in_process() {
-        // A host that embeds the driver never calls the entry point, so the helper argument would reach some other
-        // executable (#9614).
-        assert_eq!(launch_plan(false), LaunchPlan::InProcess);
-        assert_eq!(launch_plan(true), LaunchPlan::CleanHelper);
+    fn write_file(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
     #[test]
-    fn calling_the_entry_point_marks_the_host_as_able_to_be_the_helper() {
-        // No helper argument in a test process: the call returns None but records that the host handles the argument.
-        assert_eq!(run_launch_helper_if_requested(), None);
-        assert!(HOST_ANSWERS_HELPER.load(Ordering::Relaxed));
+    fn helper_resolution_prefers_bundle_helpers_then_sibling_then_in_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let exe = root.join("CuaDriver.app/Contents/MacOS/cua-driver");
+        write_file(&exe, 0o755);
+
+        // Neither helper exists -> fall back to in-process, never re-exec current_exe.
+        assert_eq!(launch_plan(Some(&exe)), LaunchPlan::InProcess);
+        assert_eq!(launch_plan(None), LaunchPlan::InProcess);
+
+        // Flat / Cargo sibling helper is used when no bundle helper exists.
+        let sibling = root.join("CuaDriver.app/Contents/MacOS/cua-launch-helper");
+        write_file(&sibling, 0o755);
+        assert_eq!(launch_plan(Some(&exe)), LaunchPlan::CleanHelper(sibling));
+
+        // Bundle helper (`../Helpers/cua-launch-helper`) takes precedence over sibling.
+        let bundle_helper = root.join("CuaDriver.app/Contents/Helpers/cua-launch-helper");
+        write_file(&bundle_helper, 0o755);
+        assert_eq!(
+            launch_plan(Some(&exe)),
+            LaunchPlan::CleanHelper(bundle_helper.clone())
+        );
+
+        // Symlinked driver invocation resolves through to the bundle's helper.
+        let symlink = root.join("bin/cua-driver");
+        std::fs::create_dir_all(symlink.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&exe, &symlink).unwrap();
+        assert_eq!(
+            launch_plan(Some(&symlink)),
+            LaunchPlan::CleanHelper(bundle_helper)
+        );
+    }
+
+    #[test]
+    fn helper_resolution_ignores_non_executable_directory_and_self() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let exe = root.join("CuaDriver.app/Contents/MacOS/cua-driver");
+        write_file(&exe, 0o755);
+
+        // Non-executable file and directory candidates are ignored.
+        let bundle_helper = root.join("CuaDriver.app/Contents/Helpers/cua-launch-helper");
+        write_file(&bundle_helper, 0o644);
+        let sibling = root.join("CuaDriver.app/Contents/MacOS/cua-launch-helper");
+        std::fs::create_dir_all(&sibling).unwrap();
+        assert_eq!(launch_plan(Some(&exe)), LaunchPlan::InProcess);
+
+        // A helper symlink pointing back to current_exe is refused so launch never self-re-execs.
+        std::fs::remove_file(&bundle_helper).unwrap();
+        std::os::unix::fs::symlink(&exe, &bundle_helper).unwrap();
+        assert_eq!(launch_plan(Some(&exe)), LaunchPlan::InProcess);
+
+        // Running from cua-launch-helper itself also refuses self-re-exec.
+        let standalone_helper = root.join("target/debug/cua-launch-helper");
+        write_file(&standalone_helper, 0o755);
+        assert_eq!(launch_plan(Some(&standalone_helper)), LaunchPlan::InProcess);
+    }
+
+    #[test]
+    fn helper_resolution_only_probes_parent_helpers_inside_app_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+
+        // Bare binary under `<dir>/sub/cua-driver` must not traverse `../Helpers`.
+        let bare_exe = root.join("sub/cua-driver");
+        write_file(&bare_exe, 0o755);
+        let stray_helper = root.join("Helpers/cua-launch-helper");
+        write_file(&stray_helper, 0o755);
+        assert_eq!(launch_plan(Some(&bare_exe)), LaunchPlan::InProcess);
+
+        // `Contents/MacOS` outside an `.app` bundle (and nameless `.app`) must also not traverse.
+        let non_app_exe = root.join("plain/Contents/MacOS/cua-driver");
+        write_file(&non_app_exe, 0o755);
+        write_file(
+            &root.join("plain/Contents/Helpers/cua-launch-helper"),
+            0o755,
+        );
+        assert_eq!(launch_plan(Some(&non_app_exe)), LaunchPlan::InProcess);
+
+        let dot_app_exe = root.join(".app/Contents/MacOS/cua-driver");
+        write_file(&dot_app_exe, 0o755);
+        write_file(&root.join(".app/Contents/Helpers/cua-launch-helper"), 0o755);
+        assert_eq!(launch_plan(Some(&dot_app_exe)), LaunchPlan::InProcess);
+
+        // A genuine `<Name>.app/Contents/MacOS/cua-driver` picks up `Contents/Helpers`.
+        let app_exe = root.join("App.app/Contents/MacOS/cua-driver");
+        write_file(&app_exe, 0o755);
+        let app_helper = root.join("App.app/Contents/Helpers/cua-launch-helper");
+        write_file(&app_helper, 0o755);
+        assert_eq!(
+            launch_plan(Some(&app_exe)),
+            LaunchPlan::CleanHelper(app_helper)
+        );
+    }
+
+    #[test]
+    fn helper_resolution_rejects_symlink_helper_pointing_to_unrelated_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let exe = root.join("App.app/Contents/MacOS/cua-driver");
+        write_file(&exe, 0o755);
+        let unrelated = root.join("other/unrelated-bin");
+        write_file(&unrelated, 0o755);
+
+        let bundle_helper = root.join("App.app/Contents/Helpers/cua-launch-helper");
+        std::fs::create_dir_all(bundle_helper.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&unrelated, &bundle_helper).unwrap();
+        assert_eq!(launch_plan(Some(&exe)), LaunchPlan::InProcess);
+
+        let sibling_helper = root.join("App.app/Contents/MacOS/cua-launch-helper");
+        std::os::unix::fs::symlink(&unrelated, &sibling_helper).unwrap();
+        assert_eq!(launch_plan(Some(&exe)), LaunchPlan::InProcess);
     }
 
     /// Variables a driver may hold that no launched app may ever see.
@@ -744,10 +868,5 @@ mod tests {
         assert_eq!(fixed["PATH"], super::super::launch_env::STANDARD_PATH);
         assert_eq!(fixed["CALLER_REQUESTED"], "kept");
         assert_eq!(fixed["PROBE_OUT"], fixed_out.to_str().unwrap());
-    }
-
-    #[test]
-    fn helper_flag_is_not_requested_in_a_normal_process() {
-        assert_eq!(run_launch_helper_if_requested(), None);
     }
 }

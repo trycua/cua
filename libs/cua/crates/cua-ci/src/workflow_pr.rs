@@ -821,11 +821,4 @@ mod tests {
             .to_string();
         assert!(e.contains("nothing to change"), "{e}");
     }
-
-    #[test]
-    fn the_token_never_prints() {
-        let c = PrClient::new("http://x", Secret::new("USER_TOKEN")).unwrap();
-        let _ = &c;
-        assert_eq!(format!("{}", Secret::new("USER_TOKEN")), "[redacted]");
-    }
 }

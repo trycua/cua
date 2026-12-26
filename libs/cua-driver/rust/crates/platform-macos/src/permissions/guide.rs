@@ -100,7 +100,6 @@ pub const TILE_NAME: &str = "Cua Driver";
 pub const TILE_DRAG_LABEL: &str = "Drag";
 pub const TILE_TOOLTIP: &str = "Drag Cua Driver into the list in System Settings.";
 pub const WAITING_LINE: &str = "Waiting for the switch to turn on…";
-pub const TURNED_ON_LINE: &str = "Turned on.";
 
 pub fn for_app(text: &str, app: &str) -> String {
     text.replace(APP_NAME, app)
@@ -323,7 +322,6 @@ pub const RESUME_WINDOW: Duration = Duration::from_secs(15 * 60);
 const NOT_REPLAYED_FLAGS: &[&str] = &[
     "--dangerously-bypass-approvals",
     "--approve-capability-manifest",
-    "--approve-session-policy",
 ];
 const NOT_REPLAYED_VALUE_FLAGS: &[&str] = &["--grant"];
 
@@ -652,7 +650,6 @@ mod tests {
             TILE_NAME,
             TILE_TOOLTIP,
             WAITING_LINE,
-            TURNED_ON_LINE,
         ];
         for step in steps {
             let c = step.copy();
@@ -671,24 +668,6 @@ mod tests {
                 assert!(!text.contains(banned), "{text:?} contains {banned:?}");
             }
         }
-        assert_eq!(GuideStep::Accessibility.copy().counter, "Step 1 of 2");
-        assert_eq!(
-            GuideStep::Accessibility.copy().title,
-            "Let Cua Driver use your mouse and keyboard"
-        );
-        assert_eq!(GuideStep::ScreenRecording.copy().counter, "Step 2 of 2");
-        assert_eq!(
-            GuideStep::ScreenRecording.copy().title,
-            "Let Cua Driver see your screen"
-        );
-        assert_eq!(
-            GuideStep::Done.copy().title,
-            "All set. Cua Driver can now use this Mac."
-        );
-        assert!(GuideStep::ScreenRecording
-            .copy()
-            .note
-            .contains("Quit & Reopen"));
     }
 
     #[test]

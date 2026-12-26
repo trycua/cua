@@ -3,7 +3,7 @@
 > **Frozen: no new work.** This capability is in maintenance only. It is not part of the default agent workflow; use it only when the user explicitly asks for visual-region parsing or `jev-use`.
 
 Use `parse_visual_regions` when a current Cua Driver screenshot contains useful
-text or icons that accessibility and typed browser state do not expose. The
+text or icons that accessibility and the browser view do not expose. The
 tool returns model-neutral observations. It does not decide that a region is
 interactive, choose an action, or grant permission to act.
 
@@ -64,7 +64,7 @@ separate within the same session:
    returned `capture_id`, target, dimensions, and action-coordinate mapping.
 2. Call `parse_visual_regions` with that `capture_id` and bounded options. For
    example, request only `text`, set `min_confidence`, and cap `max_regions`.
-3. Prefer accessibility or typed browser evidence when it identifies the same
+3. Prefer accessibility or page structure when it identifies the same
    control. If a pixel action is necessary, construct one complete action
    locally from one region, validate that its bounds and target still match the
    source capture, then dispatch one `click` containing `x`, `y`, the exact

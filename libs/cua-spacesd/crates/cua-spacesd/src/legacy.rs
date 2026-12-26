@@ -277,7 +277,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error + Send +
         })?;
         let targets = providers.targets.clone();
         let overlay = providers.presence.clone();
-        let mcp_registry = providers.registry.clone();
+        let mcp_driver = providers.driver.clone();
         let runtime = Arc::new(ServerRuntime::new_with_interactive_input(
             providers.targets,
             providers.captures,
@@ -309,7 +309,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error + Send +
         // instead of a separate driver + a routing layer. Same bind exposure and
         // token gate as the rcdp WS.
         {
-            let registry = mcp_registry;
+            let driver = mcp_driver;
             let mcp_token = token.clone();
             // Same interface as the rcdp listener (loopback unless one was
             // requested); a non-loopback bind requires the token.
@@ -320,7 +320,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error + Send +
             let mcp_addr = std::net::SocketAddr::new(mcp_ip, 8801);
             tokio::spawn(async move {
                 if let Err(error) =
-                    cua_spacesd::mcp_serve::serve_mcp(mcp_addr, registry, mcp_token).await
+                    cua_spacesd::mcp_serve::serve_mcp(mcp_addr, driver, mcp_token).await
                 {
                     tracing::error!(%error, "cua-driver MCP transport failed");
                 }

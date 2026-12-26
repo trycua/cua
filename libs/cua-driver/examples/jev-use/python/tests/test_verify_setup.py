@@ -136,13 +136,13 @@ class VerifySetupTests(unittest.TestCase):
             "event": "step",
             "step": 1,
             "candidate": "type-verification-value",
-            "tool": "browser_type",
+            "tool": "browser_cdp",
             "visual": {"status": "not_installed", "error_code": "not_installed"},
         }
         self.assertEqual(
-            acted_path([type_step, self.submit_step("browser_click", "not_installed")]),
+            acted_path([type_step, self.submit_step("browser_cdp", "not_installed")]),
             {
-                "submit_tool": "browser_click",
+                "submit_tool": "browser_cdp",
                 "acted_path": "page_structure",
                 "submit_delivery_mode": None,
                 "visual_statuses": ["not_installed", "not_installed"],
@@ -161,12 +161,12 @@ class VerifySetupTests(unittest.TestCase):
                 "event": "step",
                 "step": 1,
                 "candidate": "type-verification-value",
-                "tool": "browser_type",
+                "tool": "browser_cdp",
                 "decision_route": "provider",
                 "visual": {"status": "skipped", "reason": "page_structure_candidate"},
             },
             {
-                **self.submit_step("browser_click", "not_installed"),
+                **self.submit_step("browser_cdp", "not_installed"),
                 "decision_route": "guarded-completion",
             },
         ]
@@ -181,20 +181,19 @@ class VerifySetupTests(unittest.TestCase):
                 "event": "step",
                 "step": 1,
                 "candidate": "type-verification-value",
-                "tool": "browser_type",
+                "tool": "browser_cdp",
                 "decision_route": "provider",
                 "visual": {"status": "skipped", "reason": "page_structure_candidate"},
             },
             {
-                **self.submit_step("browser_click", "not_installed"),
+                **self.submit_step("browser_cdp", "not_installed"),
                 "decision_route": "guarded-completion",
                 "provider_decision_ms": 0,
                 "confidence": None,
                 "probabilities": None,
                 "guarded_completion": {
                     "status": "accepted",
-                    "prior_ref": "p1:1",
-                    "fresh_ref": "p2:1",
+                    "fresh_handle": True,
                     "verification_field": "contains_required_token",
                     "submit_matches": 1,
                     "session": "session-a",
@@ -213,15 +212,14 @@ class VerifySetupTests(unittest.TestCase):
     def test_required_guarded_completion_rejects_missing_or_invalid_proof(self):
         proof = {
             "status": "accepted",
-            "prior_ref": "p1:1",
-            "fresh_ref": "p2:1",
+            "fresh_handle": True,
             "verification_field": "contains_required_token",
             "submit_matches": 1,
             "session": "session-a",
         }
         for change in (
             {"guarded_completion": None},
-            {"guarded_completion": {**proof, "fresh_ref": "p1:1"}},
+            {"guarded_completion": {**proof, "fresh_handle": False}},
             {"confidence": 1.0},
             {"probabilities": {"submit-form": 1.0}},
         ):
@@ -233,7 +231,7 @@ class VerifySetupTests(unittest.TestCase):
                     [
                         {"event": "step", "decision_route": "provider"},
                         {
-                            **self.submit_step("browser_click", "skipped"),
+                            **self.submit_step("browser_cdp", "skipped"),
                             "decision_route": "guarded-completion",
                             "confidence": None,
                             "probabilities": None,
@@ -250,7 +248,7 @@ class VerifySetupTests(unittest.TestCase):
         events = [
             {"event": "step", "decision_route": "provider"},
             {
-                **self.submit_step("browser_click", "skipped"),
+                **self.submit_step("browser_cdp", "skipped"),
                 "decision_route": "provider",
                 "guarded_completion": {
                     "status": "declined",
@@ -263,7 +261,7 @@ class VerifySetupTests(unittest.TestCase):
         self.assertEqual(result["observed"], {"submitted": "proof"})
         for replacement in (
             {"guarded_completion": None},
-            {"guarded_completion": {"status": "declined", "reason": "ref_reused"}},
+            {"guarded_completion": {"status": "declined", "reason": "handle_reused"}},
             {"decision_route": "guarded-completion"},
         ):
             with (
@@ -315,13 +313,13 @@ class VerifySetupTests(unittest.TestCase):
         ]
 
     def test_reports_page_structure_path(self):
-        result = self.replay(self.verified("browser_click", "not_installed"))
+        result = self.replay(self.verified("browser_cdp", "not_installed"))
         self.assertEqual(result["acted_path"], "page_structure")
-        self.assertEqual(result["submit_tool"], "browser_click")
+        self.assertEqual(result["submit_tool"], "browser_cdp")
 
     def test_required_visual_path_fails_when_dom_click_acted(self):
-        with self.assertRaisesRegex(RuntimeError, "Visual path was required.*browser_click"):
-            self.replay(self.verified("browser_click", "ok"), require_visual=True)
+        with self.assertRaisesRegex(RuntimeError, "Visual path was required.*browser_cdp"):
+            self.replay(self.verified("browser_cdp", "ok"), require_visual=True)
 
     def test_required_visual_path_accepts_capture_bound_click(self):
         result = self.replay(self.verified("click", "ok"), require_visual=True, visual_fixture=True)
@@ -330,9 +328,7 @@ class VerifySetupTests(unittest.TestCase):
 
     def test_expected_visual_status_must_be_logged_on_every_step(self):
         with self.assertRaisesRegex(RuntimeError, "visual status 'not_installed'"):
-            self.replay(
-                self.verified("browser_click", "error"), expect_visual_status="not_installed"
-            )
+            self.replay(self.verified("browser_cdp", "error"), expect_visual_status="not_installed")
 
     def test_visual_fixture_fallback_is_observable_and_never_claims_success(self):
         events = [
@@ -340,7 +336,7 @@ class VerifySetupTests(unittest.TestCase):
                 "event": "step",
                 "step": 1,
                 "candidate": "type-verification-value",
-                "tool": "browser_type",
+                "tool": "browser_cdp",
                 "visual": {"status": "not_installed", "error_code": "not_installed"},
             },
             {
@@ -377,7 +373,7 @@ class VerifySetupTests(unittest.TestCase):
             "event": "step",
             "step": 1,
             "candidate": "type-verification-value",
-            "tool": "browser_type",
+            "tool": "browser_cdp",
             "visual": skipped,
         }
         events = [
@@ -395,7 +391,7 @@ class VerifySetupTests(unittest.TestCase):
                 "event": "step",
                 "step": 2,
                 "candidate": "submit-form",
-                "tool": "browser_click",
+                "tool": "browser_cdp",
                 "visual": skipped,
             },
             {"event": "outcome", "outcome": "verified"},

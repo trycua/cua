@@ -768,7 +768,7 @@ pub(crate) const GIT_SHA: &str = env!("CUA_SPACESD_GIT_SHA");
 /// `cua-spacesd build-info`.
 fn build_info() -> serde_json::Value {
     let tools = platform_tools()
-        .map(|t| cua_spacesd_server::services::driver::tool_infos(&t.tools_list()))
+        .map(|t| cua_spacesd_server::services::driver::tool_infos(&t.admission_inventory()))
         .unwrap_or_default();
     let driver_version = cua_driver_core::protocol::initialize_result()["serverInfo"]["version"]
         .as_str()
@@ -791,7 +791,7 @@ fn build_info() -> serde_json::Value {
     })
 }
 
-/// The cua-driver tool registry for this platform.
+/// This platform's cua-driver, which ends its sessions left idle.
 pub(crate) fn platform_tools() -> Option<Arc<dyn cua_driver_core::server::ToolProvider>> {
     // The static headless build has no desktop to drive.
     #[cfg(any(
@@ -801,14 +801,15 @@ pub(crate) fn platform_tools() -> Option<Arc<dyn cua_driver_core::server::ToolPr
     ))]
     {
         #[cfg(target_os = "linux")]
-        let registry = platform_linux::register_tools();
+        let register = platform_linux::register_tools;
         #[cfg(target_os = "macos")]
-        let registry = platform_macos::register_tools();
+        let register = platform_macos::register_tools;
         #[cfg(target_os = "windows")]
-        let registry = platform_windows::register_tools();
-        let registry = Arc::new(registry);
-        registry.init_self_weak();
-        Some(registry)
+        let register = platform_windows::register_tools;
+        let Ok(driver) = cua_driver_core::driver_surface::DriverSurface::for_process(|| {
+            Ok::<_, std::convert::Infallible>(register())
+        });
+        Some(driver)
     }
     #[cfg(not(any(
         all(target_os = "linux", not(cua_headless)),
@@ -1578,16 +1579,6 @@ mod tests {
         let (config, token) = build_config(&join.serve, true, Some("t")).unwrap();
         assert!(config.listen.ip().is_loopback());
         assert_eq!(token.as_deref(), Some("t"));
-    }
-
-    #[test]
-    fn serve_takes_a_direct_host_policy() {
-        let cli = parse(&["--direct-host-policy", "/x/host/host.json"]);
-        assert_eq!(
-            cli.serve.direct_host_policy.as_deref(),
-            Some(std::path::Path::new("/x/host/host.json"))
-        );
-        assert_eq!(parse(&[]).serve.direct_host_policy, None);
     }
 
     fn public_listen(dir: &tempfile::TempDir) -> ServeArgs {

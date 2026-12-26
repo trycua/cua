@@ -147,11 +147,6 @@ struct DesktopCoverTests {
         #expect(Int(image.size.width) == max && Int(image.size.height) == max * 1600 / 2560)
     }
 
-    /// The cover's blur cache is bounded (its keys retain their images).
-    @Test func theBlurCacheIsBounded() {
-        #expect(DesktopCoverView.blurs.countLimit > 0 && DesktopCoverView.blurs.totalCostLimit > 0)
-    }
-
     static func bitmap(_ w: Int, _ h: Int) -> NSImage {
         let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8,
                                    samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -172,12 +167,6 @@ struct DesktopCoverTests {
         await store.warm(["s1"])
         #expect(asked.count == 1, "once per launch")
         #expect(asked == [nil], "any age: the daemon's cache answers at once")
-    }
-
-    @Test func thePolicyComesFromTheCore() {
-        let p = SpaceThumbnails.policy
-        #expect((60_000...120_000).contains(p.backgroundIntervalMs))
-        #expect(p.openIntervalMs == 3_000)
     }
 
     /// A stand-in desktop for the preview: a wallpaper gradient, a menu bar

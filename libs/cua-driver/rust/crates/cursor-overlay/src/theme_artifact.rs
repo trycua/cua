@@ -104,6 +104,64 @@ pub struct CompiledAnimation {
     pub frames: Vec<CompiledFrame>,
 }
 
+impl CompiledAnimation {
+    /// Zero-based index of the frame rendered at `elapsed_secs`, or `None`
+    /// when the animation has no frame for that index.
+    pub fn frame_index(&self, elapsed_secs: f64, reduced_motion: bool) -> Option<usize> {
+        if self.frames.is_empty() {
+            return None;
+        }
+        let index = if reduced_motion {
+            usize::from(self.still_frame)
+        } else {
+            let elapsed = if elapsed_secs.is_finite() {
+                elapsed_secs.max(0.0)
+            } else {
+                0.0
+            };
+            ((elapsed * f64::from(FPS)).floor() as usize) % self.frames.len()
+        };
+        (index < self.frames.len()).then_some(index)
+    }
+
+    /// Smallest index in `self.frames` with identical draw commands to `index`,
+    /// allowing renderers to deduplicate held or repeated frames.
+    pub fn canonical_frame_index(&self, index: usize) -> usize {
+        let Some(target) = self.frames.get(index) else {
+            return index;
+        };
+        self.frames[..index]
+            .iter()
+            .position(|frame| frame == target)
+            .unwrap_or(index)
+    }
+
+    /// Time until looping playback advances to a frame with different draw
+    /// commands than the frame active at `elapsed_secs`, or `None` when the
+    /// animation has fewer than two distinct frames or `elapsed_secs` is not
+    /// finite.
+    pub fn next_distinct_frame_wait(&self, elapsed_secs: f64) -> Option<std::time::Duration> {
+        if self.frames.len() <= 1 || !elapsed_secs.is_finite() {
+            return None;
+        }
+        let fps = f64::from(FPS);
+        let elapsed = elapsed_secs.max(0.0);
+        let total_frames = (elapsed * fps).floor();
+        if !total_frames.is_finite() {
+            return None;
+        }
+        let current_idx = (total_frames as usize) % self.frames.len();
+        let current = &self.frames[current_idx];
+        let step = (1..self.frames.len())
+            .find(|&offset| &self.frames[(current_idx + offset) % self.frames.len()] != current)?;
+        let next_time = (total_frames + step as f64) / fps;
+        let remaining = (next_time - elapsed).max(0.0);
+        remaining
+            .is_finite()
+            .then(|| std::time::Duration::from_secs_f64(remaining))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CompiledTheme {
     pub id: String,
@@ -522,11 +580,7 @@ fn animation_frame(
     elapsed_secs: f64,
     reduced_motion: bool,
 ) -> Option<&CompiledFrame> {
-    let index = if reduced_motion {
-        usize::from(animation.still_frame)
-    } else {
-        ((elapsed_secs.max(0.0) * f64::from(FPS)).floor() as usize) % animation.frames.len()
-    };
+    let index = animation.frame_index(elapsed_secs, reduced_motion)?;
     animation.frames.get(index)
 }
 
@@ -703,6 +757,23 @@ fn vector_paint(color: [u8; 4], opacity: f32, tint: Option<[u8; 4]>) -> Paint<'s
     }
 }
 
+fn stroke_style_for(stroke: CompiledStroke) -> Stroke {
+    Stroke {
+        width: stroke.width,
+        line_cap: match stroke.line_cap {
+            1 => LineCap::Butt,
+            3 => LineCap::Square,
+            _ => LineCap::Round,
+        },
+        line_join: match stroke.line_join {
+            1 => LineJoin::Miter,
+            3 => LineJoin::Bevel,
+            _ => LineJoin::Round,
+        },
+        ..Default::default()
+    }
+}
+
 fn draw_frame(
     target: &mut tiny_skia::Pixmap,
     frame: &CompiledFrame,
@@ -730,20 +801,7 @@ fn draw_frame(
             );
         }
         if let Some(stroke) = command.stroke {
-            let stroke_style = Stroke {
-                width: stroke.width,
-                line_cap: match stroke.line_cap {
-                    1 => LineCap::Butt,
-                    3 => LineCap::Square,
-                    _ => LineCap::Round,
-                },
-                line_join: match stroke.line_join {
-                    1 => LineJoin::Miter,
-                    3 => LineJoin::Bevel,
-                    _ => LineJoin::Round,
-                },
-                ..Default::default()
-            };
+            let stroke_style = stroke_style_for(stroke);
             target.stroke_path(
                 &path,
                 &vector_paint(stroke.color, opacity, tint),
@@ -753,6 +811,190 @@ fn draw_frame(
             );
         }
     }
+}
+
+fn compiled_theme_relative_transform(
+    theme: &CompiledTheme,
+    heading: f32,
+    backing_scale: f32,
+) -> Transform {
+    let scale = crate::theme::DISPLAY_SIZE * backing_scale / crate::theme::CANVAS_SIZE;
+    Transform::from_translate(-f32::from(theme.hotspot[0]), -f32::from(theme.hotspot[1]))
+        .post_scale(scale, scale)
+        .post_rotate((heading - std::f32::consts::FRAC_PI_4).to_degrees())
+}
+
+fn geometry_local_bounds(geometry: &CompiledGeometry) -> Option<[f64; 4]> {
+    let mut bounds: Option<[f64; 4]> = None;
+    let mut include = |x: f32, y: f32| -> bool {
+        if !(x.is_finite() && y.is_finite()) {
+            return false;
+        }
+        let (x, y) = (f64::from(x), f64::from(y));
+        bounds = Some(match bounds {
+            None => [x, y, x, y],
+            Some([x0, y0, x1, y1]) => [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+        });
+        true
+    };
+    match geometry {
+        CompiledGeometry::Path {
+            vertices,
+            in_tangents,
+            out_tangents,
+            closed,
+        } => {
+            if vertices.is_empty()
+                || in_tangents.len() != vertices.len()
+                || out_tangents.len() != vertices.len()
+            {
+                return None;
+            }
+            for vertex in vertices {
+                if !include(vertex[0], vertex[1]) {
+                    return None;
+                }
+            }
+            let segment_count = if *closed {
+                vertices.len()
+            } else {
+                vertices.len().saturating_sub(1)
+            };
+            for index in 0..segment_count {
+                let next = (index + 1) % vertices.len();
+                let from = vertices[index];
+                let to = vertices[next];
+                let out = out_tangents[index];
+                let incoming = in_tangents[next];
+                if (out != [0.0, 0.0] || incoming != [0.0, 0.0])
+                    && (!include(from[0] + out[0], from[1] + out[1])
+                        || !include(to[0] + incoming[0], to[1] + incoming[1]))
+                {
+                    return None;
+                }
+            }
+            bounds
+        }
+        CompiledGeometry::Ellipse { center, size }
+        | CompiledGeometry::Rectangle { center, size, .. } => {
+            if !(center[0].is_finite()
+                && center[1].is_finite()
+                && size[0].is_finite()
+                && size[1].is_finite())
+            {
+                return None;
+            }
+            let rx = f64::from(size[0]).abs() * 0.5;
+            let ry = f64::from(size[1]).abs() * 0.5;
+            let cx = f64::from(center[0]);
+            let cy = f64::from(center[1]);
+            Some([cx - rx, cy - ry, cx + rx, cy + ry])
+        }
+    }
+}
+
+fn stroke_local_pad(stroke: CompiledStroke) -> f64 {
+    let style = stroke_style_for(stroke);
+    let mut factor = 1.0_f64;
+    if style.line_join == LineJoin::Miter {
+        factor = factor.max(f64::from(style.miter_limit).max(1.0));
+    }
+    if style.line_cap == LineCap::Square {
+        factor = factor.max(std::f64::consts::SQRT_2);
+    }
+    f64::from(stroke.width) * 0.5 * factor
+}
+
+/// Conservative screen-space bounds `[left, top, right, bottom]` of the theme
+/// frame that [`paint_compiled_theme_with_float`] would draw, in the same
+/// coordinate unit as `(anchor_x, anchor_y)`, including stroke caps/joins and
+/// antialiasing slack. Returns `None` when the active frame has no visible draw
+/// commands or inputs are non-finite.
+#[allow(clippy::too_many_arguments)]
+pub fn compiled_theme_bounds(
+    theme: &CompiledTheme,
+    visual: &CursorVisualState,
+    anchor_x: f64,
+    anchor_y: f64,
+    heading: f32,
+    backing_scale: f32,
+    alpha: f32,
+    float_dx: f64,
+    float_dy: f64,
+) -> Option<[f64; 4]> {
+    const AA_PAD: f64 = 2.0;
+    if !(anchor_x.is_finite()
+        && anchor_y.is_finite()
+        && heading.is_finite()
+        && backing_scale.is_finite()
+        && alpha.is_finite()
+        && float_dx.is_finite()
+        && float_dy.is_finite())
+        || alpha <= 0.0
+    {
+        return None;
+    }
+    let reduced = visual.reduced_motion == crate::ReducedMotion::On;
+    let animation = theme.animation_for_action(visual.resolved_action)?;
+    let frame = animation_frame(animation, visual.elapsed_secs, reduced)?;
+    let relative_transform = compiled_theme_relative_transform(theme, heading, backing_scale);
+    let origin_x = anchor_x + float_dx * f64::from(backing_scale);
+    let origin_y = anchor_y + float_dy * f64::from(backing_scale);
+    let mut out: Option<[f64; 4]> = None;
+
+    for command in &frame.commands {
+        if !command.opacity.is_finite() || command.opacity <= 0.0 {
+            continue;
+        }
+        let has_fill = command.fill.is_some_and(|color| color[3] > 0);
+        let stroke_pad = command
+            .stroke
+            .filter(|stroke| stroke.color[3] > 0 && stroke.width.is_finite() && stroke.width > 0.0)
+            .map(stroke_local_pad);
+        if !has_fill && stroke_pad.is_none() {
+            continue;
+        }
+        let mut local: Option<[f64; 4]> = None;
+        for geometry in &command.geometries {
+            let Some([gx0, gy0, gx1, gy1]) = geometry_local_bounds(geometry) else {
+                continue;
+            };
+            local = Some(match local {
+                None => [gx0, gy0, gx1, gy1],
+                Some([x0, y0, x1, y1]) => [x0.min(gx0), y0.min(gy0), x1.max(gx1), y1.max(gy1)],
+            });
+        }
+        let Some([x0, y0, x1, y1]) = local else {
+            continue;
+        };
+        let pad = stroke_pad.unwrap_or(0.0);
+        let transform = compiled_transform(command.transform).post_concat(relative_transform);
+        let (sx, kx, ky, sy, tx, ty) = (
+            f64::from(transform.sx),
+            f64::from(transform.kx),
+            f64::from(transform.ky),
+            f64::from(transform.sy),
+            f64::from(transform.tx),
+            f64::from(transform.ty),
+        );
+        for (lx, ly) in [
+            (x0 - pad, y0 - pad),
+            (x1 + pad, y0 - pad),
+            (x0 - pad, y1 + pad),
+            (x1 + pad, y1 + pad),
+        ] {
+            let gx = sx * lx + kx * ly + tx + origin_x;
+            let gy = ky * lx + sy * ly + ty + origin_y;
+            if gx.is_finite() && gy.is_finite() {
+                out = Some(match out {
+                    None => [gx, gy, gx, gy],
+                    Some([ax, ay, bx, by]) => [ax.min(gx), ay.min(gy), bx.max(gx), by.max(gy)],
+                });
+            }
+        }
+    }
+
+    out.map(|[x0, y0, x1, y1]| [x0 - AA_PAD, y0 - AA_PAD, x1 + AA_PAD, y1 + AA_PAD])
 }
 
 fn draw_layer(
@@ -846,15 +1088,11 @@ pub fn paint_compiled_theme_with_float(
     float_dx: f32,
     float_dy: f32,
 ) {
-    let scale = crate::theme::DISPLAY_SIZE * backing_scale / crate::theme::CANVAS_SIZE;
-    let transform =
-        Transform::from_translate(-f32::from(theme.hotspot[0]), -f32::from(theme.hotspot[1]))
-            .post_scale(scale, scale)
-            .post_rotate((heading - std::f32::consts::FRAC_PI_4).to_degrees())
-            .post_translate(
-                anchor_x + float_dx * backing_scale,
-                anchor_y + float_dy * backing_scale,
-            );
+    let transform = compiled_theme_relative_transform(theme, heading, backing_scale)
+        .post_translate(
+            anchor_x + float_dx * backing_scale,
+            anchor_y + float_dy * backing_scale,
+        );
     let reduced = visual.reduced_motion == crate::ReducedMotion::On;
     if let Some(animation) = theme.animation_for_action(visual.resolved_action) {
         draw_layer(
@@ -1098,5 +1336,154 @@ mod tests {
 
         assert!((moved.0 - origin.0 - 6.0 * scale).abs() <= 0.35);
         assert!((moved.1 - origin.1 - 2.0 * scale).abs() <= 0.35);
+    }
+
+    #[test]
+    fn compiled_theme_bounds_contains_every_painted_pixel_and_stays_tight() {
+        let mut theme = minimal_theme();
+        let command = CompiledDrawCommand {
+            geometries: vec![
+                CompiledGeometry::Path {
+                    vertices: vec![[-120.0, -40.0], [220.0, 10.0], [60.0, 180.0]],
+                    in_tangents: vec![[0.0, 0.0], [-40.0, -90.0], [30.0, 40.0]],
+                    out_tangents: vec![[80.0, -60.0], [40.0, 90.0], [0.0, 0.0]],
+                    closed: false,
+                },
+                CompiledGeometry::Rectangle {
+                    center: [160.0, -80.0],
+                    size: [40.0, 24.0],
+                    roundness: 6.0,
+                },
+            ],
+            transform: CompiledTransform {
+                anchor: [64.0, 64.0],
+                position: [70.0, 50.0],
+                scale: [1.35, 0.75],
+                rotation_degrees: 37.0,
+            },
+            opacity: 0.9,
+            fill: Some([40, 180, 250, 200]),
+            stroke: Some(CompiledStroke {
+                color: [255, 255, 255, 255],
+                width: 14.0,
+                line_cap: 3,  // square
+                line_join: 1, // miter
+            }),
+        };
+        theme.actions.insert(
+            "idle".into(),
+            CompiledAnimation {
+                still_frame: 0,
+                frames: vec![CompiledFrame {
+                    commands: vec![command],
+                }],
+            },
+        );
+        let visual = CursorVisualState::default();
+        for scale in [1.0_f32, 2.0] {
+            for heading in [0.0_f32, 0.7, std::f32::consts::FRAC_PI_4, 2.4] {
+                let mut pm = tiny_skia::Pixmap::new(600, 600).unwrap();
+                let anchor = (300.0_f64, 300.0_f64);
+                paint_compiled_theme_with_float(
+                    &mut pm,
+                    &theme,
+                    &visual,
+                    anchor.0 as f32,
+                    anchor.1 as f32,
+                    heading,
+                    scale,
+                    1.0,
+                    None,
+                    3.5,
+                    -2.5,
+                );
+                let [x0, y0, x1, y1] = compiled_theme_bounds(
+                    &theme, &visual, anchor.0, anchor.1, heading, scale, 1.0, 3.5, -2.5,
+                )
+                .expect("non-empty bounds");
+                assert!(x0 > 0.0 && y0 > 0.0 && x1 < 600.0 && y1 < 600.0);
+                let w = pm.width() as usize;
+                let mut painted = 0usize;
+                for (i, pixel) in pm.pixels().iter().enumerate() {
+                    if pixel.alpha() > 0 {
+                        painted += 1;
+                        let px = (i % w) as f64;
+                        let py = (i / w) as f64;
+                        assert!(
+                            px >= x0.floor() && px <= x1.ceil() && py >= y0.floor() && py <= y1.ceil(),
+                            "pixel ({px}, {py}) fell outside bounds [{x0}, {y0}, {x1}, {y1}] at scale={scale} heading={heading}"
+                        );
+                    }
+                }
+                assert!(painted > 0);
+            }
+        }
+
+        // Empty and fully transparent commands return None.
+        let mut empty = minimal_theme();
+        empty.actions.insert(
+            "idle".into(),
+            CompiledAnimation {
+                still_frame: 0,
+                frames: vec![CompiledFrame { commands: vec![] }],
+            },
+        );
+        assert_eq!(
+            compiled_theme_bounds(&empty, &visual, 100.0, 100.0, 0.0, 1.0, 1.0, 0.0, 0.0),
+            None
+        );
+        assert_eq!(
+            compiled_theme_bounds(&theme, &visual, 100.0, 100.0, 0.0, 1.0, 0.0, 0.0, 0.0),
+            None
+        );
+    }
+
+    #[test]
+    fn canonical_frame_index_and_next_distinct_frame_wait() {
+        let a = frame();
+        let mut b = frame();
+        b.commands[0].opacity = 0.5;
+
+        let empty = CompiledAnimation {
+            still_frame: 0,
+            frames: vec![],
+        };
+        assert_eq!(empty.frame_index(0.0, false), None);
+        assert_eq!(empty.next_distinct_frame_wait(0.0), None);
+
+        let single = CompiledAnimation {
+            still_frame: 0,
+            frames: vec![a.clone()],
+        };
+        assert_eq!(single.frame_index(0.5, false), Some(0));
+        assert_eq!(single.canonical_frame_index(0), 0);
+        assert_eq!(single.next_distinct_frame_wait(0.0), None);
+
+        let duplicate = CompiledAnimation {
+            still_frame: 0,
+            frames: vec![a.clone(), a.clone(), a.clone()],
+        };
+        assert_eq!(duplicate.canonical_frame_index(2), 0);
+        assert_eq!(duplicate.next_distinct_frame_wait(0.0), None);
+
+        let held = CompiledAnimation {
+            still_frame: 0,
+            frames: vec![a.clone(), a.clone(), a.clone(), b.clone(), b.clone()],
+        };
+        assert_eq!(held.canonical_frame_index(0), 0);
+        assert_eq!(held.canonical_frame_index(2), 0);
+        assert_eq!(held.canonical_frame_index(3), 3);
+        assert_eq!(held.canonical_frame_index(4), 3);
+        // At t = 0, frame B starts at frame 3 -> 3/30 = 0.1 s.
+        let wait_a = held.next_distinct_frame_wait(0.0).unwrap().as_secs_f64();
+        assert!((wait_a - 0.1).abs() < 1e-6, "wait_a={wait_a}");
+        // At t = 0.1 (frame 3 = B), wraps back to frame 0 (A) at frame 5 -> 2/30 s.
+        let wait_b = held.next_distinct_frame_wait(0.1).unwrap().as_secs_f64();
+        assert!((wait_b - (2.0 / 30.0)).abs() < 1e-6, "wait_b={wait_b}");
+        // Reduced motion stays pinned on still_frame.
+        assert_eq!(held.frame_index(0.1, true), Some(0));
+        // Non-finite elapsed returns None.
+        assert_eq!(held.next_distinct_frame_wait(f64::NAN), None);
+        assert_eq!(held.next_distinct_frame_wait(f64::INFINITY), None);
     }
 }

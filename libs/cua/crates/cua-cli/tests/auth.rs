@@ -215,21 +215,43 @@ async fn whoami_reads_the_cua_sign_in_and_only_calls_the_cua_api() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn whoami_without_a_session_says_so() {
-    let h = Home::new();
-    let o = h.run(&["auth", "whoami"]).await;
-    assert_eq!(o.code, 1, "{o:?}");
-    assert_eq!(o.stdout, "Not logged in. Run 'cua auth login'.\n");
-    let o = h.run(&["--json", "auth", "whoami"]).await;
-    assert_eq!(o.code, 1, "{o:?}");
-    assert_eq!(o.json(), json!({"authenticated": false}));
-    // The old Fleet credentials are not a Cua sign-in any more.
+    let unused = FakeHttp::start(|_| (500, json!({"error": "unexpected"}))).await;
     let mut h = Home::new();
-    h.set("FLEETS_TOKEN", "t")
+    h.set("CUA_SPACES_API_URL", &unused.url)
+        .set("CUA_OIDC_ISSUER", &unused.url);
+
+    let o = h.run(&["auth", "whoami"]).await;
+    assert_eq!(o.code, 4, "{o:?}");
+    assert_eq!(o.stdout, "Not logged in. Run 'cua auth login'.\n");
+    assert!(o.stderr.is_empty(), "{o:?}");
+
+    for args in [
+        &["--json", "auth", "whoami"][..],
+        &["auth", "whoami", "--json"],
+    ] {
+        let o = h.run(args).await;
+        assert_eq!(o.code, 4, "{args:?}: {o:?}");
+        assert_eq!(o.json(), json!({"authenticated": false}), "{args:?}");
+        assert!(o.stderr.is_empty(), "{args:?}: {o:?}");
+    }
+
+    // Legacy Fleet credentials are not a Cua sign-in any more.
+    let mut h = Home::new();
+    h.set("CUA_SPACES_API_URL", &unused.url)
+        .set("CUA_OIDC_ISSUER", &unused.url)
+        .set("FLEETS_TOKEN", "t")
         .set("CUA_CLIENT_ID", "ukey-x")
         .set("CUA_CLIENT_SECRET", "s3cret");
     let o = h.run(&["auth", "whoami"]).await;
-    assert_eq!(o.code, 1, "{o:?}");
-    assert!(o.stdout.contains("Not logged in"), "{o:?}");
+    assert_eq!(o.code, 4, "{o:?}");
+    assert_eq!(o.stdout, "Not logged in. Run 'cua auth login'.\n");
+    assert!(o.stderr.is_empty(), "{o:?}");
+    let o = h.run(&["--json", "auth", "whoami"]).await;
+    assert_eq!(o.code, 4, "{o:?}");
+    assert_eq!(o.json(), json!({"authenticated": false}));
+    assert!(o.stderr.is_empty(), "{o:?}");
+
+    assert!(unused.requests().is_empty(), "{:?}", unused.requests());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -260,10 +282,96 @@ async fn whoami_keeps_the_claims_when_the_cua_api_is_down_and_fails_when_it_refu
     // other command (exit 6), with nothing printed on stdout.
     let api = fake_cua_api("another-token").await;
     h.set("CUA_SPACES_API_URL", &api.url);
+    for args in [&["auth", "whoami"][..], &["--json", "auth", "whoami"]] {
+        let o = h.run(args).await;
+        assert_eq!(o.code, 6, "{args:?}: {o:?}");
+        assert!(o.stdout.is_empty(), "{args:?}: {o:?}");
+        assert!(o.stderr.contains("no longer valid"), "{args:?}: {o:?}");
+    }
+
+    // A 403 from the Cua API also exits 6 (permission denied / unauthenticated).
+    let forbidden = FakeHttp::start(|_| (403, json!({"error": "forbidden"}))).await;
+    h.set("CUA_SPACES_API_URL", &forbidden.url);
     let o = h.run(&["auth", "whoami"]).await;
     assert_eq!(o.code, 6, "{o:?}");
     assert!(o.stdout.is_empty(), "{o:?}");
     assert!(o.stderr.contains("no longer valid"), "{o:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whoami_exits_6_for_expired_or_invalid_sessions_and_1_for_store_errors() {
+    let rejecting_issuer = FakeHttp::start(|r| {
+        let host = format!(
+            "http://{}",
+            r.headers.get("host").cloned().unwrap_or_default()
+        );
+        match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/.well-known/openid-configuration") => {
+                (200, json!({"token_endpoint": format!("{host}/token")}))
+            }
+            ("POST", "/token") => (
+                400,
+                json!({"error": "invalid_grant", "error_description": "refresh token expired"}),
+            ),
+            _ => (404, json!({"error": "no route"})),
+        }
+    })
+    .await;
+
+    let write_expired = |h: &Home, refresh: Option<&str>| {
+        std::fs::create_dir_all(h.cua_home()).unwrap();
+        let mut creds = json!({
+            "access_token": ada_token(),
+            "expires_at": "2020-01-01T00:00:00+00:00",
+        });
+        if let Some(rt) = refresh {
+            creds["refresh_token"] = json!(rt);
+        }
+        std::fs::write(h.cua_home().join("credentials.json"), creds.to_string()).unwrap();
+    };
+
+    for args in [&["auth", "whoami"][..], &["--json", "auth", "whoami"]] {
+        // Expired access token whose refresh grant is rejected.
+        let mut h = Home::new();
+        h.set("CUA_OIDC_ISSUER", &rejecting_issuer.url)
+            .set("CUA_SPACES_API_URL", "http://127.0.0.1:9");
+        write_expired(&h, Some("rt-dead"));
+        let o = h.run(args).await;
+        assert_eq!(o.code, 6, "rejected refresh {args:?}: {o:?}");
+        assert!(o.stdout.is_empty(), "rejected refresh {args:?}: {o:?}");
+        assert!(!o.stderr.is_empty(), "rejected refresh {args:?}: {o:?}");
+
+        // Expired access token with no refresh token stored.
+        let mut h = Home::new();
+        h.set("CUA_OIDC_ISSUER", &rejecting_issuer.url)
+            .set("CUA_SPACES_API_URL", "http://127.0.0.1:9");
+        write_expired(&h, None);
+        let o = h.run(args).await;
+        assert_eq!(o.code, 6, "no refresh {args:?}: {o:?}");
+        assert!(o.stdout.is_empty(), "no refresh {args:?}: {o:?}");
+        assert!(!o.stderr.is_empty(), "no refresh {args:?}: {o:?}");
+    }
+
+    // Malformed stored JSON is classified as invalid credentials (exit 6).
+    let h = Home::new();
+    std::fs::create_dir_all(h.cua_home()).unwrap();
+    std::fs::write(h.cua_home().join("credentials.json"), "{not-json").unwrap();
+    let o = h.run(&["auth", "whoami"]).await;
+    assert_eq!(o.code, 6, "{o:?}");
+    assert!(o.stdout.is_empty(), "{o:?}");
+    assert!(
+        o.stderr.contains("stored Cua credentials are invalid"),
+        "{o:?}"
+    );
+
+    // An unreadable credential store stays a generic failure (exit 1),
+    // distinct from missing credentials (4) and invalid/expired ones (6).
+    let h = Home::new();
+    std::fs::create_dir_all(h.cua_home().join("credentials.json")).unwrap();
+    let o = h.run(&["auth", "whoami"]).await;
+    assert_eq!(o.code, 1, "{o:?}");
+    assert!(o.stdout.is_empty(), "{o:?}");
+    assert!(!o.stderr.is_empty(), "{o:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -300,7 +408,10 @@ async fn status_and_whoami_say_logged_in_to_cua_not_run_cua_ai() {
 async fn removed_cloud_commands_fail_with_the_ended_message() {
     let h = Home::new();
     // The error as every command prints it (exit 4, "not supported").
-    let ended = format!("cua: unsupported: {}\n", cua_sandbox_core::CLOUD_ENDED);
+    let ended = format!(
+        "cua-spaces: unsupported: {}\n",
+        cua_sandbox_core::CLOUD_ENDED
+    );
     let families: [(&str, &[&[&str]]); 6] = [
         (
             "fleet",

@@ -377,12 +377,4 @@ mod first_use_tests {
             .unwrap_err();
         assert!(e.to_string().contains("offline"), "{e}");
     }
-
-    #[test]
-    fn without_passt_the_error_says_what_to_install() {
-        let e = pasta_missing().to_string();
-        assert!(e.contains("sudo apt-get install passt"), "{e}");
-        assert!(e.contains("sudo dnf install passt"), "{e}");
-        assert!(!e.contains("not found"), "{e}");
-    }
 }

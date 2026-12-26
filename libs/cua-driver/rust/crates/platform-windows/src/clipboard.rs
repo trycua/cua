@@ -80,7 +80,9 @@ mod tests {
 
     #[test]
     fn rejects_relative_local_paths_before_clipboard_access() {
-        let backend = WindowsClipboard::new();
+        let backend = WindowsClipboard {
+            context: Err("unexpected clipboard access".into()),
+        };
         assert!(backend
             .write_file_url("relative.txt")
             .unwrap_err()

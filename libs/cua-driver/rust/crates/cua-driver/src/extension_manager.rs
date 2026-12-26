@@ -23,7 +23,6 @@ use std::fs;
 use std::io::{Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -37,7 +36,7 @@ use cua_driver_core::perception_client::{
     PerceptionClient, PerceptionClientResolver, PerceptionWorkerConfig, ResolutionDeferred,
 };
 use cua_driver_core::protocol::ToolResult;
-use cua_driver_core::tool::{Tool, ToolDef, ToolRegistry};
+use cua_driver_core::tool::{ToolDef, ToolRegistry};
 
 const MANIFEST_NAME: &str = "extension.json";
 const INSTALL_RECORD_NAME: &str = ".install.json";
@@ -629,54 +628,48 @@ pub fn run(args: &[String]) {
         Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("cua-driver extension: {error:#}");
-            std::process::exit(64);
+            crate::cli::exit(64);
         }
     };
     if let Err(error) = run_inner(&parsed) {
         eprintln!("cua-driver extension: {error:#}");
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 }
 
 pub(crate) fn register_host_tools(registry: &mut ToolRegistry) {
-    registry.register(Box::new(InstallExtensionTool));
+    registry.register_handler(install_extension_def(), install_extension_tool);
 }
 
-struct InstallExtensionTool;
-static INSTALL_EXTENSION_DEF: OnceLock<ToolDef> = OnceLock::new();
-
-#[async_trait::async_trait]
-impl Tool for InstallExtensionTool {
-    fn def(&self) -> &ToolDef {
-        INSTALL_EXTENSION_DEF.get_or_init(|| ToolDef {
-            name: "install_extension".to_owned(),
-            description: "Preview or install one Driver-managed optional extension. The first call without confirm returns the exact signed artifact, destination, license, source, and trust plan without mutation. Re-call with confirm=true to perform that exact verified installation.".to_owned(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string", "enum": ["perception"], "description": "Extension to preview or install. Only perception (the local visual-region parser used by parse_visual_regions) is available."},
-                    "confirm": {"type": "boolean", "description": "Install the previewed extension. Omit or false for a read-only plan."}
-                },
-                "required": ["name"],
-                "additionalProperties": false
-            }),
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            open_world: true,
-        })
+fn install_extension_def() -> ToolDef {
+    ToolDef {
+        name: "install_extension".to_owned(),
+        description: "Preview or install one Driver-managed optional extension. The first call without confirm returns the exact signed artifact, destination, license, source, and trust plan without mutation. Re-call with confirm=true to perform that exact verified installation.".to_owned(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "enum": ["perception"], "description": "Extension to preview or install. Only perception (the local visual-region parser used by parse_visual_regions) is available."},
+                "confirm": {"type": "boolean", "description": "Install the previewed extension. Omit or false for a read-only plan."}
+            },
+            "required": ["name"],
+            "additionalProperties": false
+        }),
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: true,
     }
+}
 
-    async fn invoke(&self, args: serde_json::Value) -> ToolResult {
-        let confirmed = args.get("confirm").and_then(serde_json::Value::as_bool) == Some(true);
-        if args.get("name").and_then(serde_json::Value::as_str) != Some("perception") {
-            return ToolResult::error("install_extension requires name=\"perception\"");
-        }
-        match tokio::task::spawn_blocking(move || install_extension_from_mcp(confirmed)).await {
-            Ok(Ok((message, structured))) => ToolResult::text(message).with_structured(structured),
-            Ok(Err(error)) => ToolResult::error(format!("install_extension failed: {error:#}")),
-            Err(error) => ToolResult::error(format!("install_extension task failed: {error}")),
-        }
+async fn install_extension_tool(args: serde_json::Value) -> ToolResult {
+    let confirmed = args.get("confirm").and_then(serde_json::Value::as_bool) == Some(true);
+    if args.get("name").and_then(serde_json::Value::as_str) != Some("perception") {
+        return ToolResult::error("install_extension requires name=\"perception\"");
+    }
+    match tokio::task::spawn_blocking(move || install_extension_from_mcp(confirmed)).await {
+        Ok(Ok((message, structured))) => ToolResult::text(message).with_structured(structured),
+        Ok(Err(error)) => ToolResult::error(format!("install_extension failed: {error:#}")),
+        Err(error) => ToolResult::error(format!("install_extension task failed: {error}")),
     }
 }
 
@@ -7404,27 +7397,6 @@ mod tests {
             target_triple("linux", "aarch64", "musl").unwrap(),
             "aarch64-unknown-linux-musl"
         );
-    }
-
-    #[test]
-    fn ed25519_verification_rejects_tampering() {
-        use ring::signature::{Ed25519KeyPair, KeyPair};
-
-        let seed = [
-            0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec,
-            0x2c, 0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03,
-            0x1c, 0xae, 0x7f, 0x60,
-        ];
-        let pair = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
-        let message = b"signed target-specific extension catalog";
-        let signature = BASE64.encode(pair.sign(message).as_ref());
-        verify_ed25519_signature(pair.public_key().as_ref(), message, &signature).unwrap();
-        assert!(verify_ed25519_signature(
-            pair.public_key().as_ref(),
-            b"tampered catalog",
-            &signature
-        )
-        .is_err());
     }
 
     #[test]

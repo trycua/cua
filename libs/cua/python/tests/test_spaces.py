@@ -93,8 +93,8 @@ async def exercise(c, fx, tmp_path: Path, teleport: bool = False):
     assert down.verified and (back / "big.bin").read_bytes() == big
 
     tools = await space.list_tools(None)
-    assert any(t.name == "get_screen_size" for t in tools)
-    r = await space.call_tool("get_screen_size", "{}", None, None)
+    assert any(t.name == "get_desktop_state" for t in tools)
+    r = await space.call_tool("get_desktop_state", '{"metadata_only":"display"}', None, None)
     assert not r.is_error and r.text == "1280x800"
 
     with pytest.raises(cua.CuaError.CapabilityMissing):

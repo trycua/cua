@@ -131,8 +131,8 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          # The same check runs on the merge queue commit (ci-gate), where main's newest
-          # state is included. One script holds the product arguments for both.
+          # ci-gate repeats this check on the same PR head for Driver, and
+          # on the merge queue commit for components tagged on main.
           SCRIPT=.github/scripts/release_queue_preflight.py
           # A release branch cut before the script existed uses main's copy.
           if [[ ! -f "$SCRIPT" ]]; then

@@ -85,7 +85,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
-          key: cua-contrib
+          shared-key: libs-cua-contrib
       - name: Format
         run: cargo fmt -p cua-contrib -p cua-sandbox-core -- --check
       - name: Clippy
@@ -96,10 +96,14 @@ jobs:
           && cargo test --locked -p cua-sandbox-core --test contrib -- --test-threads=4
       - name: The CLI builds with and without contrib
         run: |
-          # The default CLI must not pull the AWS SDK (only --features byoc does).
-          # cargo tree exits 0 with "nothing to print" when the crate is in the
-          # lockfile but not in this tree, so test its output, not its status.
+          # The default CLI and --features byoc alone must not pull the AWS SDK
+          # (only --features aws does, keeping local builds fast while release
+          # builds pass cua-cli/aws). cargo tree exits 0 with "nothing to print"
+          # when the crate is in the lockfile but not in this tree, so test its
+          # output, not its status.
           if cargo tree --locked -p cua-cli -e normal -i aws-sdk-ec2 2>/dev/null | grep -q .; then exit 1; fi
+          if cargo tree --locked -p cua-cli --features byoc -e normal -i aws-sdk-ec2 2>/dev/null | grep -q .; then exit 1; fi
+          if ! cargo tree --locked -p cua-cli --features aws -e normal -i aws-sdk-ec2 2>/dev/null | grep -q .; then exit 1; fi
           cargo check --locked -p cua-cli
           cargo check --locked -p cua-cli --features contrib
           cargo check --locked -p cua-cli --features byoc
@@ -175,7 +179,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
-          key: cua-contrib-e2e
+          shared-key: libs-cua-contrib
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
         with:
           python-version: "3.12"

@@ -3,7 +3,7 @@
 ---- MODULE virtual_keyboard ----
 \* One session's uinput keyboard on the X11 virtual master keyboard route:
 \* Keyboard, Delivery and plugged_keyboard in src/input/mpx_keyboard.rs, and
-\* BorrowedKeycodes in src/input/mod.rs. virtual_keyboard.md draws it.
+\* BorrowedKeycodes in src/input/mod.rs.
 \*
 \* A call writes key transitions (press, release, press, ...) to the device.
 \* The X server's input thread reads them later, and can stall at any time
@@ -20,10 +20,10 @@
 \* ends as KeysStayUnread), pacing, the idle wait before the restore, and a
 \* key that is held, not repeated, through a stall.
 \*
-\* Check with TLC (tla2tools.jar):
-\*   java -cp tla2tools.jar tlc2.TLC -config virtual_keyboard.cfg virtual_keyboard.tla
+\* Check with EveryState:
+\*   everystate -config virtual_keyboard.cfg virtual_keyboard.tla
 \*     the rules in mpx_keyboard.rs: every invariant holds
-\*   java -cp tla2tools.jar tlc2.TLC -config virtual_keyboard_before.cfg virtual_keyboard.tla
+\*   everystate -config virtual_keyboard_before.cfg virtual_keyboard.tla
 \*     the rules before them: every invariant but TypeOK fails
 EXTENDS Naturals
 CONSTANTS N,        \* key transitions one call writes (even)

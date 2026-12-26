@@ -685,6 +685,7 @@ unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOu
     let _: () = msg_send![window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
     let _: () = msg_send![window, orderFrontRegardless];
     let _: () = msg_send![app, activateIgnoringOtherApps: true];
+    crate::apps::invalidate_frontmost_pid_cache();
 
     let timer = schedule_timer(target, TICK.as_secs_f64(), objc2::sel!(pollTick:));
     let follow_timer = schedule_timer(target, FOLLOW_INTERVAL, objc2::sel!(followTick:));
@@ -692,6 +693,7 @@ unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOu
     tick();
     follow();
     if OUTCOME.with(|cell| cell.borrow().is_none()) {
+        let _main_loop = crate::ax::main_thread::enter_main_loop();
         let _: i64 = msg_send![app, runModalForWindow: window];
     }
     let _: () = msg_send![timer, invalidate];
@@ -1038,37 +1040,35 @@ unsafe fn target_instance() -> *mut AnyObject {
 /// window delegate. Registered once per process.
 fn target_class() -> &'static objc2::runtime::AnyClass {
     use objc2::declare::ClassBuilder;
-    use std::sync::OnceLock;
-
-    static CLASS: OnceLock<&'static objc2::runtime::AnyClass> = OnceLock::new();
-    CLASS.get_or_init(|| {
-        let mut builder = ClassBuilder::new("CuaDriverPermissionGuideTarget", class!(NSObject))
-            .expect("CuaDriverPermissionGuideTarget already registered");
-        unsafe {
-            builder.add_method(
-                objc2::sel!(openSettings:),
-                on_open_settings as extern "C" fn(_, _, _),
-            );
-            builder.add_method(objc2::sel!(notNow:), on_not_now as extern "C" fn(_, _, _));
-            builder.add_method(
-                objc2::sel!(pollTick:),
-                on_poll_tick as extern "C" fn(_, _, _),
-            );
-            builder.add_method(
-                objc2::sel!(followTick:),
-                on_follow_tick as extern "C" fn(_, _, _),
-            );
-            builder.add_method(
-                objc2::sel!(windowShouldClose:),
-                on_window_should_close as extern "C" fn(_, _, _) -> _,
-            );
-            builder.add_method(
-                objc2::sel!(windowWillClose:),
-                on_window_will_close as extern "C" fn(_, _, _),
-            );
-        }
-        builder.register()
-    })
+    if let Some(class) = objc2::runtime::AnyClass::get("CuaDriverPermissionGuideTarget") {
+        return class;
+    }
+    let mut builder = ClassBuilder::new("CuaDriverPermissionGuideTarget", class!(NSObject))
+        .expect("CuaDriverPermissionGuideTarget already registered");
+    unsafe {
+        builder.add_method(
+            objc2::sel!(openSettings:),
+            on_open_settings as extern "C" fn(_, _, _),
+        );
+        builder.add_method(objc2::sel!(notNow:), on_not_now as extern "C" fn(_, _, _));
+        builder.add_method(
+            objc2::sel!(pollTick:),
+            on_poll_tick as extern "C" fn(_, _, _),
+        );
+        builder.add_method(
+            objc2::sel!(followTick:),
+            on_follow_tick as extern "C" fn(_, _, _),
+        );
+        builder.add_method(
+            objc2::sel!(windowShouldClose:),
+            on_window_should_close as extern "C" fn(_, _, _) -> _,
+        );
+        builder.add_method(
+            objc2::sel!(windowWillClose:),
+            on_window_will_close as extern "C" fn(_, _, _),
+        );
+    }
+    builder.register()
 }
 
 // ── The draggable app tile ───────────────────────────────────────────────
@@ -1187,39 +1187,37 @@ unsafe fn app_icon(bundle: Option<&std::path::Path>) -> *mut AnyObject {
 /// is the active app.
 fn tile_class() -> &'static objc2::runtime::AnyClass {
     use objc2::declare::ClassBuilder;
-    use std::sync::OnceLock;
-
-    static CLASS: OnceLock<&'static objc2::runtime::AnyClass> = OnceLock::new();
-    CLASS.get_or_init(|| {
-        let mut builder = ClassBuilder::new("CuaDriverDragTile", class!(NSView))
-            .expect("CuaDriverDragTile already registered");
-        if let Some(protocol) = objc2::runtime::AnyProtocol::get("NSDraggingSource") {
-            builder.add_protocol(protocol);
-        }
-        unsafe {
-            builder.add_method(
-                objc2::sel!(mouseDown:),
-                tile_mouse_down as extern "C" fn(_, _, _),
-            );
-            builder.add_method(
-                objc2::sel!(hitTest:),
-                tile_hit_test as extern "C" fn(_, _, _) -> _,
-            );
-            builder.add_method(
-                objc2::sel!(acceptsFirstMouse:),
-                tile_accepts_first_mouse as extern "C" fn(_, _, _) -> _,
-            );
-            builder.add_method(
-                objc2::sel!(mouseDownCanMoveWindow),
-                tile_cannot_move_window as extern "C" fn(_, _) -> _,
-            );
-            builder.add_method(
-                objc2::sel!(draggingSession:sourceOperationMaskForDraggingContext:),
-                tile_drag_operations as extern "C" fn(_, _, _, _) -> _,
-            );
-        }
-        builder.register()
-    })
+    if let Some(class) = objc2::runtime::AnyClass::get("CuaDriverDragTile") {
+        return class;
+    }
+    let mut builder = ClassBuilder::new("CuaDriverDragTile", class!(NSView))
+        .expect("CuaDriverDragTile already registered");
+    if let Some(protocol) = objc2::runtime::AnyProtocol::get("NSDraggingSource") {
+        builder.add_protocol(protocol);
+    }
+    unsafe {
+        builder.add_method(
+            objc2::sel!(mouseDown:),
+            tile_mouse_down as extern "C" fn(_, _, _),
+        );
+        builder.add_method(
+            objc2::sel!(hitTest:),
+            tile_hit_test as extern "C" fn(_, _, _) -> _,
+        );
+        builder.add_method(
+            objc2::sel!(acceptsFirstMouse:),
+            tile_accepts_first_mouse as extern "C" fn(_, _, _) -> _,
+        );
+        builder.add_method(
+            objc2::sel!(mouseDownCanMoveWindow),
+            tile_cannot_move_window as extern "C" fn(_, _) -> _,
+        );
+        builder.add_method(
+            objc2::sel!(draggingSession:sourceOperationMaskForDraggingContext:),
+            tile_drag_operations as extern "C" fn(_, _, _, _) -> _,
+        );
+    }
+    builder.register()
 }
 
 extern "C" fn tile_hit_test(this: *mut AnyObject, _cmd: Sel, point: NSPoint) -> *mut AnyObject {

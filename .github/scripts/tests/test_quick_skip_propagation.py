@@ -14,7 +14,6 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOWS = (
     "e2e-cua-driver-release-gate.yml",
-    "e2e-rust-linux.yml",
 )
 STATUS = re.compile(r"\b(always|failure|cancelled|success)\(\)")
 

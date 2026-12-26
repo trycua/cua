@@ -4,16 +4,12 @@
 //! Application-state snapshots used by trajectory recording on Linux.
 
 #[cfg(target_os = "linux")]
-use crate::routes::LinuxCapture as _;
 #[cfg(target_os = "linux")]
 use cua_driver_core::video::{VideoBackend, VideoBackendFactory};
 
 #[cfg(target_os = "linux")]
 pub(crate) fn install() {
     cua_driver_core::recording::set_classified_screenshot_fn(screenshot_for_recording);
-    cua_driver_core::recording::set_click_marker_fn(|png_bytes, x, y| {
-        crate::capture::crosshair_png_bytes(png_bytes, x, y).ok()
-    });
     cua_driver_core::recording::set_budgeted_ax_snapshot_fn(app_state_json_for);
     cua_driver_core::recording::set_element_bounds_fn(element_window_local_xy);
     cua_driver_core::video::set_video_backend_factory(Box::new(LinuxVideoBackendFactory));
@@ -68,7 +64,19 @@ fn app_state_json_for_blocking(
             None => resolve_window_for_recording(pid, None)?.xid,
         }
     } else {
-        resolve_window_for_recording(pid, window_id)?.xid
+        let resolved = resolve_window_for_recording(pid, window_id);
+        match (resolved, window_id) {
+            (Some(window), _) if window.is_on_screen || crate::wayland::is_wayland() => window.xid,
+            (resolved, Some(requested)) if !crate::wayland::is_wayland() => {
+                // An action can dismiss the dialog it targeted; when that window
+                // is gone or unmapped, capture the surviving window of the pid.
+                let windows = crate::wayland::list_windows_dispatch(Some(pid));
+                fallback_window_if_closed(&windows, requested)
+                    .or_else(|| resolved.map(|window| window.xid))?
+            }
+            (Some(window), _) => window.xid,
+            (None, _) => return None,
+        }
     };
     let timeout = std::time::Duration::from_millis(budget.timeout_ms);
     let result = if crate::wayland::is_inject_mode() {
@@ -130,11 +138,24 @@ pub fn screenshot_for_recording(
         return capture(crate::capture::screenshot_display_bytes().ok());
     }
     if let Some(window_id) = window_id {
-        capture(crate::routes::routes().capture_window(window_id, None).ok())
+        // An action can dismiss the dialog it targeted; when that window is
+        // gone or unmapped, capture the surviving window owned by the same pid.
+        let png = crate::desktop::desktop()
+            .capture_window(window_id, None)
+            .ok()
+            .or_else(|| {
+                let pid = target_pid?;
+                let windows = crate::wayland::list_windows_dispatch(Some(pid));
+                let fallback = fallback_window_if_closed(&windows, window_id)?;
+                crate::desktop::desktop()
+                    .capture_window(fallback, None)
+                    .ok()
+            });
+        capture(png)
     } else if target_pid.is_some() {
         let windows = crate::wayland::list_windows_dispatch(target_pid);
         capture(windows.first().and_then(|window| {
-            crate::routes::routes()
+            crate::desktop::desktop()
                 .capture_window(window.xid, None)
                 .ok()
         }))
@@ -149,43 +170,47 @@ pub fn element_window_local_xy(
     args: &serde_json::Value,
     capture_point: bool,
 ) -> Option<(u64, Option<(f64, f64)>)> {
-    let cache = cua_driver_core::snapshot_store::current_runtime_store::<
-        crate::atspi::snapshot::AtspiSnapshot,
-    >()?;
-    let resolved = cache.resolve(i32::try_from(pid).ok()?, args).ok()?;
-    let (index, window, _) = resolved.into_parts(None);
-    let window_id = window?;
-    let element_index = u32::try_from(index?).ok()?;
-    let point = if !capture_point {
-        None
-    } else if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::spawn(move || element_window_local_xy_blocking(window_id, pid, element_index))
-            .join()
-            .ok()
-            .flatten()
-    } else {
-        element_window_local_xy_blocking(window_id, pid, element_index)
-    };
-    Some((window_id, point))
+    cua_driver_core::recording::recorded_element::<crate::atspi::snapshot::AtspiSnapshot>(
+        i32::try_from(pid).ok()?,
+        args,
+        capture_point,
+        |window_id, _, element| {
+            let point = move || element_window_local_xy_blocking(window_id, pid, element);
+            if tokio::runtime::Handle::try_current().is_ok() {
+                std::thread::spawn(point).join().ok().flatten()
+            } else {
+                point()
+            }
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]
 fn element_window_local_xy_blocking(
     window_id: u64,
     pid: i64,
-    element_index: u32,
+    element: crate::atspi::snapshot::CachedElement,
 ) -> Option<(f64, f64)> {
     let pid = u32::try_from(pid).ok()?;
-    let (screen_x, screen_y, width, height) =
-        crate::atspi::get_element_bounds_for_window(pid, window_id, element_index as usize).ok()?;
+    // A different session may have read the window since. Use only the
+    // retained snapshot's frame or this exact object's extents.
+    let (screen_x, screen_y, width, height) = element.bounds.or_else(|| {
+        crate::atspi::native::element_bounds_ref(
+            element.object_ref.as_ref()?,
+            pid,
+            window_id,
+            element.in_web_content,
+        )
+        .ok()
+    })?;
     let window = resolve_window_for_recording(pid, Some(window_id))?;
-    if crate::wayland::is_wayland() && crate::wayland::hyprland::is_session() {
-        let (display_width, display_height, _) = crate::wayland::hyprland::screen_size().ok()?;
+    if let Some(frame) = crate::wayland::compositor::recorded_desktop() {
+        let frame = frame.ok()?;
         // This hook retains the whole output, not the window-local tool image.
-        return hyprland_recording_point(
+        return desktop_element_point(
             (screen_x, screen_y, width, height),
             (window.x, window.y, window.width, window.height),
-            (display_width, display_height),
+            (frame.width, frame.height),
         );
     }
     Some((
@@ -195,7 +220,7 @@ fn element_window_local_xy_blocking(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn hyprland_recording_point(
+fn desktop_element_point(
     element: (i32, i32, u32, u32),
     window: (i32, i32, u32, u32),
     display: (u32, u32),
@@ -206,11 +231,11 @@ fn hyprland_recording_point(
     }
     let cx = f64::from(x) + f64::from(width) / 2.0;
     let cy = f64::from(y) + f64::from(height) / 2.0;
-    hyprland_output_point((cx, cy), window, display)
+    desktop_point((cx, cy), window, display)
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn hyprland_output_point(
+fn desktop_point(
     (cx, cy): (f64, f64),
     window: (i32, i32, u32, u32),
     display: (u32, u32),
@@ -225,7 +250,7 @@ fn hyprland_output_point(
 }
 
 #[cfg(target_os = "linux")]
-pub fn hyprland_pixel_recording_point(
+pub(crate) fn desktop_pixel_recording_point(
     window_id: Option<u64>,
     pid: Option<i64>,
     x: f64,
@@ -233,7 +258,7 @@ pub fn hyprland_pixel_recording_point(
 ) -> Option<(f64, f64)> {
     // The recorded image is the desktop frame. Window geometry is in layout
     // coordinates, so move a window point into the frame before placing it.
-    let frame = crate::wayland::hyprland::desktop_frame().ok()?;
+    let frame = crate::wayland::compositor::recorded_desktop()?.ok()?;
     let (width, height) = (frame.width, frame.height);
     match (window_id, pid) {
         (Some(window_id), Some(pid)) => {
@@ -243,15 +268,36 @@ pub fn hyprland_pixel_recording_point(
                 return None;
             }
             let (frame_x, frame_y) = frame.from_layout(window.x, window.y);
-            hyprland_output_point(
+            desktop_point(
                 (f64::from(frame_x) + x, f64::from(frame_y) + y),
                 (frame_x, frame_y, window.width, window.height),
                 (width, height),
             )
         }
-        (None, None) => hyprland_output_point((x, y), (0, 0, width, height), (width, height)),
+        (None, None) => desktop_point((x, y), (0, 0, width, height), (width, height)),
         _ => None,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn fallback_window_if_closed(windows: &[crate::x11::WindowInfo], requested: u64) -> Option<u64> {
+    let entries: Vec<(u64, bool)> = windows.iter().map(|w| (w.xid, w.is_on_screen)).collect();
+    fallback_xid_if_closed(&entries, requested)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn fallback_xid_if_closed(windows: &[(u64, bool)], requested: u64) -> Option<u64> {
+    if windows
+        .iter()
+        .any(|&(xid, is_on_screen)| xid == requested && is_on_screen)
+    {
+        return None;
+    }
+    windows
+        .iter()
+        .find(|&&(xid, is_on_screen)| xid != requested && is_on_screen)
+        .or_else(|| windows.iter().find(|&&(xid, _)| xid != requested))
+        .map(|&(xid, _)| xid)
 }
 
 #[cfg(target_os = "linux")]
@@ -259,26 +305,13 @@ fn resolve_window_for_recording(
     pid: u32,
     window_id: Option<u64>,
 ) -> Option<crate::x11::WindowInfo> {
-    let windows = crate::wayland::list_windows_dispatch(Some(pid));
-    // Hyprland addresses and niri window ids are stable compositor ids.
-    if crate::wayland::is_wayland()
-        && (crate::wayland::hyprland::is_session() || crate::wayland::niri::is_session())
-    {
-        return match window_id {
-            Some(id) => windows.into_iter().find(|window| window.xid == id),
-            None if windows.len() == 1 => windows.into_iter().next(),
-            _ => None,
-        };
-    }
     if crate::wayland::is_wayland() {
-        // Foreign-toplevel protocol object ids are scoped to one Wayland
-        // connection. Recording hooks open a fresh connection, so re-resolve
-        // the target by pid instead of comparing an id from the action call.
-        windows.into_iter().next()
-    } else if let Some(window_id) = window_id {
-        windows.into_iter().find(|window| window.xid == window_id)
-    } else {
-        windows.into_iter().next()
+        return crate::wayland::window_for_recording(pid, window_id);
+    }
+    let windows = crate::wayland::list_windows_dispatch(Some(pid));
+    match window_id {
+        Some(id) => windows.into_iter().find(|window| window.xid == id),
+        None => windows.into_iter().next(),
     }
 }
 
@@ -310,12 +343,28 @@ pub fn element_window_local_xy(
 
 #[cfg(test)]
 mod tests {
-    use super::{hyprland_output_point, hyprland_recording_point};
+    use super::{desktop_element_point, desktop_point, fallback_xid_if_closed};
+
+    #[test]
+    fn closed_or_unmapped_dialog_falls_back_to_surviving_window() {
+        // Still viewable: never mask a capture failure on the live target.
+        assert_eq!(fallback_xid_if_closed(&[(10, true), (20, true)], 20), None);
+        // Destroyed dialog: fall back to the surviving viewable window.
+        assert_eq!(fallback_xid_if_closed(&[(10, true)], 20), Some(10));
+        // Unmapped dialog still listed briefly: prefer a viewable peer.
+        assert_eq!(
+            fallback_xid_if_closed(&[(10, true), (20, false)], 20),
+            Some(10)
+        );
+        // No surviving peer window.
+        assert_eq!(fallback_xid_if_closed(&[(20, false)], 20), None);
+        assert_eq!(fallback_xid_if_closed(&[], 20), None);
+    }
 
     #[test]
     fn hyprland_marker_uses_retained_output_coordinates() {
         assert_eq!(
-            hyprland_recording_point((130, 250, 20, 30), (100, 200, 940, 780), (1920, 1080)),
+            desktop_element_point((130, 250, 20, 30), (100, 200, 940, 780), (1920, 1080)),
             Some((140.0, 265.0))
         );
     }
@@ -324,12 +373,12 @@ mod tests {
     fn hyprland_marker_does_not_invent_an_offscreen_point() {
         for element in [(10, 800, 20, 20), (-30, 10, 20, 20), (10, 10, 0, 20)] {
             assert_eq!(
-                hyprland_recording_point(element, (0, 0, 940, 780), (1920, 1080)),
+                desktop_element_point(element, (0, 0, 940, 780), (1920, 1080)),
                 None
             );
         }
         assert_eq!(
-            hyprland_recording_point((1900, 10, 80, 20), (1800, 0, 940, 780), (1920, 1080)),
+            desktop_element_point((1900, 10, 80, 20), (1800, 0, 940, 780), (1920, 1080)),
             None
         );
     }
@@ -337,12 +386,12 @@ mod tests {
     #[test]
     fn hyprland_pixel_marker_keeps_fractional_output_coordinates() {
         assert_eq!(
-            hyprland_output_point((130.5, 250.25), (100, 200, 940, 780), (1920, 1080)),
+            desktop_point((130.5, 250.25), (100, 200, 940, 780), (1920, 1080)),
             Some((130.5, 250.25))
         );
         for point in [(f64::NAN, 200.0), (100.0, f64::INFINITY), (99.0, 200.0)] {
             assert_eq!(
-                hyprland_output_point(point, (100, 200, 940, 780), (1920, 1080)),
+                desktop_point(point, (100, 200, 940, 780), (1920, 1080)),
                 None
             );
         }

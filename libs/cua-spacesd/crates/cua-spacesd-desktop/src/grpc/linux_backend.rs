@@ -440,31 +440,52 @@ impl DesktopBackend for LinuxBackend {
         })
     }
 
-    fn clipboard_set(&self, data: ClipboardData) -> Result<(), ProviderError> {
+    fn clipboard_set(&self, data: ClipboardData) -> Result<ClipboardData, ProviderError> {
         use clipboard_rs::common::{RustImage as _, RustImageData};
         use clipboard_rs::{Clipboard, ClipboardContent};
+        let ClipboardData {
+            text,
+            files,
+            image_png,
+        } = data;
         self.with_clipboard(|context| {
             let mut contents = Vec::new();
-            if let Some(text) = data.text {
-                contents.push(ClipboardContent::Text(text));
+            if let Some(text) = &text {
+                contents.push(ClipboardContent::Text(text.clone()));
             }
-            if !data.files.is_empty() {
+            if !files.is_empty() {
                 contents.push(ClipboardContent::Files(
-                    data.files
-                        .iter()
-                        .map(|path| format!("file://{path}"))
-                        .collect(),
+                    files.iter().map(|path| format!("file://{path}")).collect(),
                 ));
             }
-            if let Some(png) = data.image_png {
-                let image = RustImageData::from_bytes(&png)
-                    .map_err(|error| format!("clipboard image is not a PNG: {error}"))?;
-                contents.push(ClipboardContent::Image(image));
-            }
+            let image_png = match image_png {
+                Some(png) => {
+                    let image = RustImageData::from_bytes(&png)
+                        .map_err(|error| format!("clipboard image is not a PNG: {error}"))?;
+                    // Match `clipboard_get`, which re-encodes via `to_png()` and
+                    // drops images larger than `MAX_CLIPBOARD_IMAGE_BYTES`.
+                    let canonical = image
+                        .to_png()
+                        .map_err(|error| {
+                            format!("clipboard image cannot be encoded as PNG: {error}")
+                        })?
+                        .get_bytes()
+                        .to_vec();
+                    contents.push(ClipboardContent::Image(image));
+                    (canonical.len() <= MAX_CLIPBOARD_IMAGE_BYTES).then_some(canonical)
+                }
+                None => None,
+            };
             if contents.is_empty() {
-                return context.clear().map_err(|error| error.to_string());
+                context.clear().map_err(|error| error.to_string())?;
+                return Ok(ClipboardData::default());
             }
-            context.set(contents).map_err(|error| error.to_string())
+            context.set(contents).map_err(|error| error.to_string())?;
+            Ok(ClipboardData {
+                text,
+                files,
+                image_png,
+            })
         })
     }
 
@@ -534,7 +555,7 @@ impl DesktopBackend for LinuxBackend {
                 Ok(pid)
             }
             AppSpecData::AppId(name) | AppSpecData::Name(name) => {
-                let registry = self.bundle.registry.clone();
+                let registry = self.bundle.driver.registry().clone();
                 let arguments = serde_json::json!({
                     "name": name,
                     "additional_arguments": request.args,
@@ -643,7 +664,7 @@ impl DesktopBackend for LinuxBackend {
                 if node.enabled == Some(true) {
                     states.push("enabled".to_owned());
                 }
-                if node.checked == Some(true) {
+                if node.checked.and_then(|checked| checked.as_bool()) == Some(true) {
                     states.push("checked".to_owned());
                 }
                 if node.selected == Some(true) {
@@ -736,8 +757,8 @@ impl DesktopBackend for LinuxBackend {
         }
     }
 
-    fn tool_registry(&self) -> Option<Arc<cua_driver_core::tool::ToolRegistry>> {
-        Some(self.bundle.registry.clone())
+    fn driver(&self) -> Option<Arc<cua_driver_core::driver_surface::DriverSurface>> {
+        Some(self.bundle.driver.clone())
     }
 
     fn features(&self) -> Vec<FeatureStatus> {

@@ -98,15 +98,6 @@ func vncPolicyDefaultsToEnabled() throws {
   try command.validate()
 }
 
-@Test("--vnc accepts both policies and rejects anything else")
-func vncPolicyParsing() throws {
-  #expect(try Run.parse(["test-vm", "--vnc", "enabled"]).vnc == .enabled)
-  #expect(try Run.parse(["test-vm", "--vnc", "disabled"]).vnc == .disabled)
-  #expect(throws: Error.self) {
-    _ = try Run.parse(["test-vm", "--vnc", "off"])
-  }
-}
-
 @Test("--vnc disabled is accepted with the non-VNC display modes")
 func vncDisabledAcceptedForNonVNCDisplays() throws {
   try Run.parse(["test-vm", "--vnc", "disabled", "--display", "none"]).validate()

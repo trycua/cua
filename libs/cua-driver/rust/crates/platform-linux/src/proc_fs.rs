@@ -10,6 +10,29 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+/// Process id of a same-user socket peer.
+pub(crate) fn peer_pid(fd: std::os::fd::RawFd) -> anyhow::Result<libc::pid_t> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if result != 0
+        || len as usize != std::mem::size_of::<libc::ucred>()
+        || cred.pid <= 0
+        || cred.uid != unsafe { libc::geteuid() }
+    {
+        anyhow::bail!("could not verify same-user compositor peer");
+    }
+    Ok(cred.pid)
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessInfo {
     pub pid: u32,
@@ -231,6 +254,33 @@ fn is_system_owned(uid: u32, mode: u32) -> bool {
     uid == 0 && mode & 0o022 == 0
 }
 
+fn live_name(pid: u32, status: &str) -> Option<String> {
+    // /proc/<tid> is readable even for threads omitted by readdir(/proc).
+    // A direct lookup must still select only a live thread-group leader.
+    let leader = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Tgid:")?.trim().parse::<u32>().ok())?;
+    if leader != pid || !is_process_live_state(status) {
+        return None;
+    }
+    Some(
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("Name:"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+    )
+}
+
+/// Look up one visible process without reading unrelated command lines.
+pub(crate) fn live_process_name(pid: u32) -> Option<String> {
+    live_name(
+        pid,
+        &fs::read_to_string(format!("/proc/{pid}/status")).ok()?,
+    )
+}
+
 /// Return all running processes by reading /proc/<pid>/status.
 pub fn list_processes() -> Vec<ProcessInfo> {
     let mut result = Vec::new();
@@ -248,21 +298,9 @@ pub fn list_processes() -> Vec<ProcessInfo> {
             Err(_) => continue, // Skip non-numeric entries.
         };
 
-        let status_path = proc_dir.join(&*pid_str).join("status");
-        let status = match fs::read_to_string(&status_path) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-
-        if !is_process_live_state(&status) {
+        let Some(proc_name) = live_process_name(pid) else {
             continue;
-        }
-
-        let proc_name = status
-            .lines()
-            .find(|l| l.starts_with("Name:"))
-            .map(|l| l[5..].trim().to_owned())
-            .unwrap_or_default();
+        };
 
         let cmdline_path = proc_dir.join(&*pid_str).join("cmdline");
         let cmdline = fs::read(cmdline_path)
@@ -283,6 +321,139 @@ pub fn list_processes() -> Vec<ProcessInfo> {
 
     result.sort_by_key(|p| p.pid);
     result
+}
+
+/// Maximum bytes read from `/proc/<pid>/cmdline` or `/proc/<pid>/environ` per
+/// candidate process to bound memory and latency on oversized entries.
+const MAX_PROC_READ_BYTES: u64 = 65_536;
+
+fn read_proc_bytes_capped(path: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(MAX_PROC_READ_BYTES).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Effective UID of the current process.
+pub(crate) fn effective_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+/// Collect live, same-UID, non-self thread-group-leader process snapshots from
+/// `/proc` for fail-closed foreign-toplevel PID correlation.
+pub(crate) fn list_same_uid_process_candidates(
+    expected_uid: u32,
+    self_pid: u32,
+) -> Vec<crate::foreign_toplevel_pid::ProcessCandidate> {
+    use crate::foreign_toplevel_pid::{
+        parse_proc_status, parse_systemd_app_unit, ProcessCandidate,
+    };
+
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid <= 1 || pid == self_pid {
+            continue;
+        }
+        let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+            continue;
+        };
+        let Some(parsed) = parse_proc_status(pid, &status, expected_uid) else {
+            continue;
+        };
+        let exe_link = fs::read_link(format!("/proc/{pid}/exe")).ok();
+        let exe_path = exe_link
+            .as_ref()
+            .and_then(|p| p.to_str())
+            .map(|s| s.trim_end_matches(" (deleted)").trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let exe_name = exe_path
+            .as_deref()
+            .and_then(|p| Path::new(p).file_name())
+            .and_then(|n| n.to_str())
+            .map(str::to_owned)
+            .filter(|s| !s.is_empty());
+        let cmdline = read_proc_bytes_capped(&format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        if cmdline.is_empty() && exe_path.is_none() {
+            continue;
+        }
+        let comm = parsed.comm;
+        // Only probe on-disk Electron app layouts (`stat()`) when `cmdline`
+        // actually carries `--type=` and cheaper in-memory checks did not
+        // already classify it, avoiding stalls on FUSE/AppImage/NFS mounts.
+        let has_type_flag = cmdline.windows(b"--type=".len()).any(|w| w == b"--type=");
+        let is_chromium_or_electron = has_type_flag
+            && (exe_name
+                .as_deref()
+                .is_some_and(crate::chromium::is_chromium)
+                || crate::chromium::is_chromium(&comm)
+                || crate::at_point_policy::cmdline_is_chromium_helper(&cmdline)
+                || crate::chromium::is_chromium_or_electron(
+                    exe_link.as_deref(),
+                    Some(&comm),
+                    None,
+                    Some(&cmdline),
+                ));
+        let systemd_unit = fs::read_to_string(format!("/proc/{pid}/cgroup"))
+            .ok()
+            .and_then(|cgroup| parse_systemd_app_unit(&cgroup, expected_uid));
+        out.push(ProcessCandidate {
+            pid,
+            uid: parsed.uid,
+            comm,
+            exe_name,
+            exe_path,
+            cmdline,
+            is_chromium_or_electron,
+            systemd_unit,
+        });
+    }
+    out.sort_unstable_by_key(|p| p.pid);
+    out
+}
+
+/// Lazily read display-session metadata from `/proc/<pid>/environ` for one
+/// candidate PID (capped at 64 KiB). Returns `None` when the environment cannot
+/// be read.
+pub(crate) fn read_process_env_hint(
+    pid: u32,
+) -> Option<crate::foreign_toplevel_pid::ProcessEnvHint> {
+    let mut raw = read_proc_bytes_capped(&format!("/proc/{pid}/environ")).ok()?;
+    // If truncated mid-entry at the cap, drop the partial trailing entry so a
+    // chopped value (e.g. `wayland-1` from `wayland-10`) cannot mis-match.
+    if raw.len() == MAX_PROC_READ_BYTES as usize && !raw.ends_with(&[0]) {
+        if let Some(pos) = raw.iter().rposition(|&b| b == 0) {
+            raw.truncate(pos + 1);
+        } else {
+            raw.clear();
+        }
+    }
+    Some(crate::foreign_toplevel_pid::parse_environ_hint(&raw, pid))
+}
+
+/// Lazily check whether `/proc/<pid>/fd` holds at least one open socket
+/// descriptor (`socket:[...]`). Returns `false` when unreadable or absent so
+/// plain CLI processes without sockets are filtered out of Step 4 correlation.
+pub(crate) fn process_has_socket_fd(pid: u32) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        fs::read_link(entry.path())
+            .ok()
+            .is_some_and(|target| target.as_os_str().as_bytes().starts_with(b"socket:["))
+    })
 }
 
 #[cfg(test)]
@@ -796,6 +967,16 @@ pub(crate) mod tests {
             super::process_exit_observation(stat('S'), Some(reused)),
             Some("pid_reused")
         );
+    }
+
+    #[test]
+    fn direct_process_lookup_skips_threads_dead_and_incomplete_entries() {
+        let status = "Name:\ttest app\nState:\tS (sleeping)\nTgid:\t42\n";
+        assert_eq!(super::live_name(42, status).as_deref(), Some("test app"));
+        assert_eq!(super::live_name(43, status), None);
+        assert_eq!(super::live_name(42, "State:\tS\n"), None);
+        assert_eq!(super::live_name(42, "State:\tZ\nTgid:\t42\n"), None);
+        assert!(super::live_process_name(std::process::id()).is_some());
     }
 
     #[test]

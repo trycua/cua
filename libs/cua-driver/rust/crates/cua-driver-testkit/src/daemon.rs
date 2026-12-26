@@ -100,7 +100,7 @@ impl TestDaemon {
             command.arg("--no-overlay");
         }
         // Never let a test-owned daemon read the developer's installed-product
-        // state (Computer History admission, config, extensions, ...).
+        // state (config, extensions, ...).
         let state_root = IsolatedStateRoot::for_env(env);
         if state_root.is_none() && !crate::host_state::shares_host_state(env) {
             return None;
@@ -349,36 +349,6 @@ mod readiness_probe_tests {
                 pair[0],
                 pair[1]
             );
-        }
-    }
-
-    /// The reported outcome must survive a late regression: as a daemon exits,
-    /// its pipe stops opening, and reporting `PipeUnavailable` would point at
-    /// spawn/naming when the real evidence was an accepted-but-stalled pipe.
-    #[test]
-    fn furthest_outcome_survives_a_late_regression() {
-        let observed = [
-            ProbeOutcome::PipeUnavailable,
-            ProbeOutcome::NoResponse,
-            ProbeOutcome::PipeUnavailable,
-        ];
-        let furthest = observed
-            .iter()
-            .copied()
-            .fold(ProbeOutcome::PipeUnavailable, ProbeOutcome::max);
-        assert_eq!(furthest, ProbeOutcome::NoResponse);
-    }
-
-    #[test]
-    fn ready_outranks_every_failure() {
-        for outcome in [
-            ProbeOutcome::PipeUnavailable,
-            ProbeOutcome::WriteFailed,
-            ProbeOutcome::NoResponse,
-            ProbeOutcome::MalformedResponse,
-            ProbeOutcome::NotOk,
-        ] {
-            assert!(ProbeOutcome::Ready > outcome);
         }
     }
 

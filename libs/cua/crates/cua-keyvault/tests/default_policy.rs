@@ -314,3 +314,221 @@ async fn a_first_party_login_asks_for_presence_every_time() {
     let fills = r.backend.fills.lock().unwrap();
     assert_eq!(fills[0].4, PASSWORD);
 }
+
+#[tokio::test]
+async fn a_multi_item_site_grant_delivers_once_and_refuses_extra_or_replay() {
+    use cua_keyvault::capability::{Capability, Caveat};
+
+    let r = rig().await;
+    r.broker
+        .import(
+            &r.cua,
+            ImportSpec {
+                app: "chrome".into(),
+                sites: vec![
+                    SiteChoice {
+                        site: "x.com".into(),
+                        include_storage: false,
+                        include_passwords: false,
+                    },
+                    SiteChoice {
+                        site: "github.com".into(),
+                        include_storage: false,
+                        include_passwords: false,
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let all = all_items(&r).await;
+    let x_ids: Vec<String> = all
+        .iter()
+        .filter(|i| i.domain.as_deref() == Some(".x.com"))
+        .map(|i| i.id.clone())
+        .collect();
+    let gh_id = all
+        .iter()
+        .find(|i| i.domain.as_deref() == Some(".github.com"))
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(x_ids.len(), 2, "x.com has two distinct cookie items");
+
+    let pending = r
+        .broker
+        .request_access(
+            &r.agent,
+            AccessRequest {
+                selectors: vec![Selector::Site {
+                    app: "chrome".into(),
+                    site: "x.com".into(),
+                }],
+                targets: vec!["work".into()],
+                uses: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let grant = r
+        .broker
+        .approve(&r.cua, &pending.id, ApproveOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(grant.uses_left, Some(1));
+    assert_eq!(grant.items.len(), 2);
+    assert!(!grant.items.contains(&gh_id));
+
+    let Decision::Granted { token, items, .. } = r
+        .broker
+        .await_decision(&r.agent, &pending.id, Duration::from_millis(20))
+        .await
+        .unwrap()
+    else {
+        panic!("granted")
+    };
+    let once_token = Capability::decode(&token)
+        .unwrap()
+        .attenuate(&Caveat::Once("nonce-1".into()))
+        .encode();
+
+    // Adding an unauthorized item to the batch is refused without delivering or
+    // burning the single use or the `Once` nonce.
+    let mut with_extra = items.clone();
+    with_extra.push(gh_id);
+    let extra_err = r
+        .broker
+        .teleport(
+            &r.agent,
+            TeleportRequest {
+                token: Some(once_token.clone()),
+                items: with_extra,
+                target: "work".into(),
+                include_passwords: false,
+                launch: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(extra_err, Error::Capability(_)), "{extra_err:?}");
+    assert!(r.backend.delivered.lock().unwrap().is_empty());
+
+    // Delivering all authorized items in one call succeeds as a single use.
+    let outcome = r
+        .broker
+        .teleport(
+            &r.agent,
+            TeleportRequest {
+                token: Some(once_token.clone()),
+                items: items.clone(),
+                target: "work".into(),
+                include_passwords: false,
+                launch: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.items.len(), 2);
+    assert_eq!(r.backend.delivered.lock().unwrap().len(), 1);
+    assert_eq!(
+        r.broker
+            .list_grants(&r.cua)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|g| g.id == grant.id)
+            .unwrap()
+            .uses_left,
+        Some(0)
+    );
+
+    // Replaying the token after completion is refused.
+    let replay_err = r
+        .broker
+        .teleport(
+            &r.agent,
+            TeleportRequest {
+                token: Some(once_token),
+                items: vec![items[0].clone()],
+                target: "work".into(),
+                include_passwords: false,
+                launch: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(replay_err, Error::Capability(_)), "{replay_err:?}");
+    assert_eq!(r.backend.delivered.lock().unwrap().len(), 1);
+
+    // Even when a grant has two uses left, a `Once`-attenuated token covers one
+    // full multi-item delivery and refuses replay on the second call.
+    let pending2 = r
+        .broker
+        .request_access(
+            &r.agent,
+            AccessRequest {
+                selectors: vec![Selector::Site {
+                    app: "chrome".into(),
+                    site: "x.com".into(),
+                }],
+                targets: vec!["work".into()],
+                uses: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    r.broker
+        .approve(&r.cua, &pending2.id, ApproveOptions::default())
+        .await
+        .unwrap();
+    let Decision::Granted {
+        token: token2,
+        items: items2,
+        ..
+    } = r
+        .broker
+        .await_decision(&r.agent, &pending2.id, Duration::from_millis(20))
+        .await
+        .unwrap()
+    else {
+        panic!("granted")
+    };
+    let once_token2 = Capability::decode(&token2)
+        .unwrap()
+        .attenuate(&Caveat::Once("nonce-2".into()))
+        .encode();
+    r.broker
+        .teleport(
+            &r.agent,
+            TeleportRequest {
+                token: Some(once_token2.clone()),
+                items: items2.clone(),
+                target: "work".into(),
+                include_passwords: false,
+                launch: false,
+            },
+        )
+        .await
+        .unwrap();
+    let nonce_replay = r
+        .broker
+        .teleport(
+            &r.agent,
+            TeleportRequest {
+                token: Some(once_token2),
+                items: vec![items2[0].clone()],
+                target: "work".into(),
+                include_passwords: false,
+                launch: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        nonce_replay.to_string().contains("replay"),
+        "{nonce_replay:?}"
+    );
+}

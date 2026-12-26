@@ -3,8 +3,8 @@
 
 //! Local daemon server and client for `cua-driver serve`/`stop`/`status`.
 //!
-//! Protocol: line-delimited JSON over a Unix domain socket or Windows named
-//! pipe.
+//! The peer-authenticated socket or named pipe speaks ipc::lanes. Released
+//! CLI and SDK clients may send the following JSON lines without negotiation.
 //!
 //! Request shapes:
 //!   {"method":"call","name":"<tool>","args":{...}}
@@ -24,8 +24,7 @@
 //! Source-installed local builds use the corresponding `cua-driver-local`
 //! namespace on every platform.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::collections::HashMap;
 
 #[cfg(target_os = "windows")]
 use cua_driver_core::daemon::named_pipe_exists;
@@ -33,9 +32,8 @@ pub use cua_driver_core::daemon::{
     is_daemon_listening, send_request, DaemonRequest, DaemonResponse, ToolObservationOrigin,
 };
 use cua_driver_core::daemon::{probe_presence, DaemonPresence, ToolGate};
+use cua_driver_core::ipc::lanes;
 use cua_driver_core::paths::AppPaths;
-
-static ACTIVE_PROXY_SESSIONS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 #[derive(Clone, Debug)]
 struct TrustedResumeRecord {
@@ -53,6 +51,459 @@ struct TrustedConnectionSession {
 
 type TrustedResumeRegistry =
     std::sync::Arc<tokio::sync::Mutex<HashMap<String, TrustedResumeRecord>>>;
+
+const GRANT_CHALLENGE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_PENDING_GRANT_CHALLENGES: usize = 16;
+const GRANT_CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+const GRANT_CODE_LEN: usize = 8;
+#[cfg(all(target_os = "macos", not(test)))]
+const LOCAL_AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantChallengeArgs {
+    grant: String,
+    #[serde(default)]
+    browsers: Option<Vec<String>>,
+    #[serde(default)]
+    ttl: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantAuthorizationArgs {
+    grant: String,
+    #[serde(default)]
+    browsers: Option<Vec<String>>,
+    #[serde(default)]
+    ttl: Option<String>,
+    #[serde(default)]
+    challenge_id: Option<String>,
+    #[serde(default)]
+    confirmation_code: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum GrantChallengeKind {
+    #[cfg(target_os = "macos")]
+    LocalAuthentication,
+    TtyCode(String),
+}
+
+#[derive(Debug, Clone)]
+struct PendingGrantChallenge {
+    grant: &'static str,
+    scope: cua_driver_core::authorization::GrantScope,
+    ttl: Option<std::time::Duration>,
+    kind: GrantChallengeKind,
+    expires_at: std::time::Instant,
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestLocalAuthMode {
+    Unavailable,
+    CheckDenied,
+    Approve,
+    Deny,
+    EvaluateUnavailable,
+}
+
+struct GrantCoordinatorInner {
+    challenges: tokio::sync::Mutex<HashMap<String, PendingGrantChallenge>>,
+    confirm_lock: tokio::sync::Mutex<()>,
+    #[cfg(all(test, target_os = "macos"))]
+    test_local_auth: TestLocalAuthMode,
+}
+
+#[derive(Clone)]
+struct GrantCoordinator(std::sync::Arc<GrantCoordinatorInner>);
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
+    use ring::rand::{SecureRandom as _, SystemRandom};
+    let mut bytes = [0_u8; N];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "failed to gather random bytes for grant challenge".to_owned())?;
+    Ok(bytes)
+}
+
+fn new_grant_challenge_id() -> Result<String, String> {
+    let bytes = random_bytes::<16>()?;
+    let mut out = String::with_capacity(3 + bytes.len() * 2);
+    out.push_str("gc-");
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
+fn new_grant_confirmation_code() -> Result<String, String> {
+    // 32-char alphabet divides 256 evenly (no modulo bias).
+    let bytes = random_bytes::<GRANT_CODE_LEN>()?;
+    Ok(bytes
+        .into_iter()
+        .map(|byte| GRANT_CODE_ALPHABET[(byte as usize) % GRANT_CODE_ALPHABET.len()] as char)
+        .collect())
+}
+
+fn confirmation_codes_match(expected: &str, supplied: &str) -> bool {
+    let left = expected.as_bytes();
+    let normalized = supplied.trim().to_ascii_uppercase();
+    let right = normalized.as_bytes();
+    let mut difference = left.len() ^ right.len();
+    let width = left.len().max(right.len());
+    for index in 0..width {
+        let a = left.get(index).copied().unwrap_or_default();
+        let b = right.get(index).copied().unwrap_or_default();
+        difference |= usize::from(std::hint::black_box(a ^ b));
+    }
+    difference == 0
+}
+
+fn check_grant_ipc_allowed(
+    mode: Result<cua_driver_core::authorization::PermissionMode, String>,
+    embedded: bool,
+    trusted_host_connection: bool,
+    fresh: bool,
+) -> Result<(), DaemonResponse> {
+    if !fresh {
+        return Err(DaemonResponse::err(
+            "live grant management requires a fresh daemon connection without an active session",
+            77,
+        ));
+    }
+    if embedded && !trusted_host_connection {
+        return Err(DaemonResponse::err(
+            "live grant management in embedded mode requires the authenticated host connection",
+            77,
+        ));
+    }
+    match mode {
+        Ok(cua_driver_core::authorization::PermissionMode::Standard) => Ok(()),
+        Ok(other) => Err(DaemonResponse::err(
+            format!(
+                "live grant management is allowed only in standard permission mode (current mode: {})",
+                other.as_str()
+            ),
+            77,
+        )),
+        Err(error) => Err(DaemonResponse::err(
+            format!("permission mode is unavailable: {error}"),
+            77,
+        )),
+    }
+}
+
+fn parse_grant_target(
+    grant: &str,
+    browsers: Option<&[String]>,
+    ttl: Option<&str>,
+) -> Result<
+    (
+        &'static str,
+        cua_driver_core::authorization::GrantScope,
+        Option<std::time::Duration>,
+    ),
+    String,
+> {
+    let canonical = cua_driver_core::authorization::normalize_launch_grant(grant)?;
+    let scope = crate::grant::parse_grant_scope(browsers)?;
+    let ttl = ttl
+        .map(cua_driver_core::authorization::parse_grant_ttl)
+        .transpose()?;
+    Ok((canonical, scope, ttl))
+}
+
+impl GrantCoordinator {
+    fn new() -> Self {
+        Self(std::sync::Arc::new(GrantCoordinatorInner {
+            challenges: tokio::sync::Mutex::new(HashMap::new()),
+            confirm_lock: tokio::sync::Mutex::new(()),
+            #[cfg(all(test, target_os = "macos"))]
+            test_local_auth: TestLocalAuthMode::Unavailable,
+        }))
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    fn with_test_local_auth(mode: TestLocalAuthMode) -> Self {
+        Self(std::sync::Arc::new(GrantCoordinatorInner {
+            challenges: tokio::sync::Mutex::new(HashMap::new()),
+            confirm_lock: tokio::sync::Mutex::new(()),
+            test_local_auth: mode,
+        }))
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn can_use_local_auth(&self) -> platform_macos::grant_prompt::LocalAuthAvailability {
+        use platform_macos::grant_prompt::LocalAuthAvailability;
+        #[cfg(test)]
+        {
+            match self.0.test_local_auth {
+                TestLocalAuthMode::Unavailable => {
+                    LocalAuthAvailability::Unavailable("test local auth disabled".to_owned())
+                }
+                TestLocalAuthMode::CheckDenied => {
+                    LocalAuthAvailability::Denied("biometry locked out".to_owned())
+                }
+                TestLocalAuthMode::Approve
+                | TestLocalAuthMode::Deny
+                | TestLocalAuthMode::EvaluateUnavailable => LocalAuthAvailability::Available,
+            }
+        }
+        #[cfg(not(test))]
+        {
+            match tokio::task::spawn_blocking(platform_macos::grant_prompt::can_authenticate).await
+            {
+                Ok(availability) => availability,
+                Err(error) => {
+                    LocalAuthAvailability::Denied(format!("local auth check task failed: {error}"))
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn run_local_auth(
+        &self,
+        reason: String,
+    ) -> platform_macos::grant_prompt::LocalAuthOutcome {
+        use platform_macos::grant_prompt::LocalAuthOutcome;
+        #[cfg(test)]
+        {
+            let _ = reason;
+            match self.0.test_local_auth {
+                TestLocalAuthMode::Approve => LocalAuthOutcome::Approved,
+                TestLocalAuthMode::Deny | TestLocalAuthMode::CheckDenied => {
+                    LocalAuthOutcome::Denied("user declined".to_owned())
+                }
+                TestLocalAuthMode::Unavailable | TestLocalAuthMode::EvaluateUnavailable => {
+                    LocalAuthOutcome::Unavailable("not interactive".to_owned())
+                }
+            }
+        }
+        #[cfg(not(test))]
+        {
+            match tokio::task::spawn_blocking(move || {
+                platform_macos::grant_prompt::evaluate(&reason, LOCAL_AUTH_TIMEOUT)
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => LocalAuthOutcome::Denied(format!("local auth task failed: {error}")),
+            }
+        }
+    }
+
+    async fn insert_challenge(
+        &self,
+        challenge: PendingGrantChallenge,
+    ) -> Result<String, DaemonResponse> {
+        let now = std::time::Instant::now();
+        let id = new_grant_challenge_id().map_err(|error| DaemonResponse::err(error, 70))?;
+        let mut challenges = self.0.challenges.lock().await;
+        challenges.retain(|_, candidate| candidate.expires_at > now);
+        if challenges.len() >= MAX_PENDING_GRANT_CHALLENGES {
+            return Err(DaemonResponse::err(
+                "too many pending grant confirmation challenges; try again shortly",
+                75,
+            ));
+        }
+        challenges.insert(id.clone(), challenge);
+        Ok(id)
+    }
+
+    async fn take_challenge(&self, id: &str) -> Result<PendingGrantChallenge, DaemonResponse> {
+        // Remove before validation so every presented challenge is single use,
+        // including expired, replayed, or scope-mismatched attempts.
+        let now = std::time::Instant::now();
+        let challenge = {
+            let mut challenges = self.0.challenges.lock().await;
+            let entry = challenges.remove(id);
+            challenges.retain(|_, candidate| candidate.expires_at > now);
+            entry
+        }
+        .ok_or_else(|| {
+            DaemonResponse::err(
+                "grant confirmation challenge is missing, expired, or already used",
+                77,
+            )
+        })?;
+        if now >= challenge.expires_at {
+            return Err(DaemonResponse::err(
+                "grant confirmation challenge expired",
+                77,
+            ));
+        }
+        Ok(challenge)
+    }
+
+    async fn issue_tty_challenge(
+        &self,
+        grant: &'static str,
+        scope: cua_driver_core::authorization::GrantScope,
+        ttl: Option<std::time::Duration>,
+    ) -> Result<(String, String), DaemonResponse> {
+        let code = new_grant_confirmation_code().map_err(|error| DaemonResponse::err(error, 70))?;
+        let challenge = PendingGrantChallenge {
+            grant,
+            scope,
+            ttl,
+            kind: GrantChallengeKind::TtyCode(code.clone()),
+            expires_at: std::time::Instant::now() + GRANT_CHALLENGE_TTL,
+        };
+        let id = self.insert_challenge(challenge).await?;
+        Ok((id, code))
+    }
+
+    async fn handle_challenge(&self, args: Option<serde_json::Value>) -> DaemonResponse {
+        let parsed: GrantChallengeArgs =
+            match serde_json::from_value(args.unwrap_or_else(|| serde_json::json!({}))) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    return DaemonResponse::err(
+                        format!("invalid grant_challenge request: {error}"),
+                        64,
+                    );
+                }
+            };
+        let (grant, scope, ttl) = match parse_grant_target(
+            &parsed.grant,
+            parsed.browsers.as_deref(),
+            parsed.ttl.as_deref(),
+        ) {
+            Ok(target) => target,
+            Err(error) => return DaemonResponse::err(error, 64),
+        };
+        if self.0.confirm_lock.try_lock().is_err() {
+            return DaemonResponse::err("another grant confirmation is already in progress", 75);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            match self.can_use_local_auth().await {
+                platform_macos::grant_prompt::LocalAuthAvailability::Available => {
+                    let challenge = PendingGrantChallenge {
+                        grant,
+                        scope: scope.clone(),
+                        ttl,
+                        kind: GrantChallengeKind::LocalAuthentication,
+                        expires_at: std::time::Instant::now() + GRANT_CHALLENGE_TTL,
+                    };
+                    return match self.insert_challenge(challenge).await {
+                        Ok(challenge_id) => DaemonResponse::ok(serde_json::json!({
+                            "method": "local_authentication",
+                            "challenge_id": challenge_id,
+                            "expires_in_seconds": GRANT_CHALLENGE_TTL.as_secs(),
+                            "scope": crate::grant::format_scope(&scope),
+                            "ttl_seconds": ttl.map(|d| d.as_secs()),
+                        })),
+                        Err(resp) => resp,
+                    };
+                }
+                platform_macos::grant_prompt::LocalAuthAvailability::Denied(reason) => {
+                    return DaemonResponse::err(format!("grant confirmation denied: {reason}"), 77);
+                }
+                platform_macos::grant_prompt::LocalAuthAvailability::Unavailable(_) => {}
+            }
+        }
+
+        match self.issue_tty_challenge(grant, scope.clone(), ttl).await {
+            Ok((challenge_id, code)) => DaemonResponse::ok(serde_json::json!({
+                "method": "tty_code",
+                "challenge_id": challenge_id,
+                "code": code,
+                "expires_in_seconds": GRANT_CHALLENGE_TTL.as_secs(),
+                "scope": crate::grant::format_scope(&scope),
+                "ttl_seconds": ttl.map(|d| d.as_secs()),
+            })),
+            Err(resp) => resp,
+        }
+    }
+
+    async fn handle_authorize(&self, args: Option<serde_json::Value>) -> DaemonResponse {
+        let parsed: GrantAuthorizationArgs =
+            match serde_json::from_value(args.unwrap_or_else(|| serde_json::json!({}))) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    return DaemonResponse::err(
+                        format!("invalid grant_authorization request: {error}"),
+                        64,
+                    );
+                }
+            };
+        let (grant, scope, ttl) = match parse_grant_target(
+            &parsed.grant,
+            parsed.browsers.as_deref(),
+            parsed.ttl.as_deref(),
+        ) {
+            Ok(target) => target,
+            Err(error) => return DaemonResponse::err(error, 64),
+        };
+        let Some(challenge_id) = parsed.challenge_id.as_deref().filter(|id| !id.is_empty()) else {
+            return DaemonResponse::err("grant confirmation challenge is required", 77);
+        };
+        let Ok(_confirm_guard) = self.0.confirm_lock.try_lock() else {
+            return DaemonResponse::err("another grant confirmation is already in progress", 75);
+        };
+        let challenge = match self.take_challenge(challenge_id).await {
+            Ok(challenge) => challenge,
+            Err(resp) => return resp,
+        };
+        if challenge.grant != grant || challenge.scope != scope || challenge.ttl != ttl {
+            return DaemonResponse::err(
+                "grant confirmation challenge does not match requested grant, scope, or TTL",
+                77,
+            );
+        }
+
+        match challenge.kind {
+            #[cfg(target_os = "macos")]
+            GrantChallengeKind::LocalAuthentication => {
+                let reason = crate::grant::format_local_auth_reason(grant, &scope, ttl);
+                match self.run_local_auth(reason).await {
+                    platform_macos::grant_prompt::LocalAuthOutcome::Approved => {}
+                    platform_macos::grant_prompt::LocalAuthOutcome::Denied(reason) => {
+                        return DaemonResponse::err(
+                            format!("grant confirmation denied: {reason}"),
+                            77,
+                        );
+                    }
+                    platform_macos::grant_prompt::LocalAuthOutcome::Unavailable(reason) => {
+                        return match self.issue_tty_challenge(grant, scope.clone(), ttl).await {
+                            Ok((next_id, code)) => DaemonResponse::ok(serde_json::json!({
+                                "status": "challenge_required",
+                                "method": "tty_code",
+                                "challenge_id": next_id,
+                                "code": code,
+                                "expires_in_seconds": GRANT_CHALLENGE_TTL.as_secs(),
+                                "reason": reason,
+                            })),
+                            Err(resp) => resp,
+                        };
+                    }
+                }
+            }
+            GrantChallengeKind::TtyCode(expected_code) => {
+                let Some(supplied) = parsed.confirmation_code.as_deref() else {
+                    return DaemonResponse::err("grant confirmation code is required", 77);
+                };
+                if !confirmation_codes_match(&expected_code, supplied) {
+                    return DaemonResponse::err("grant confirmation code did not match", 77);
+                }
+            }
+        }
+
+        match cua_driver_core::authorization::grant_live_authorization(grant, scope, ttl) {
+            Ok(status) => DaemonResponse::ok(serde_json::json!({
+                "status": "granted",
+                "grant": status,
+            })),
+            Err(error) => DaemonResponse::err(error, 64),
+        }
+    }
+}
 
 fn new_resume_credential() -> String {
     format!("resume-{}", uuid::Uuid::new_v4())
@@ -153,191 +604,12 @@ async fn end_trusted_connection(connection: &TrustedConnectionSession) -> Result
     Ok(())
 }
 
-fn active_proxy_sessions() -> &'static Mutex<HashSet<String>> {
-    ACTIVE_PROXY_SESSIONS.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-#[cfg(any(unix, target_os = "windows"))]
-fn release_active_proxy_sessions() {
-    if let Some(sessions) = ACTIVE_PROXY_SESSIONS.get() {
-        let mut sessions = sessions.lock().unwrap();
-        sessions.clear();
-        sessions.shrink_to_fit();
-    }
-}
-
-fn is_active_proxy_session(session: Option<&str>) -> bool {
-    session.is_some_and(|session| active_proxy_sessions().lock().unwrap().contains(session))
-}
-
-fn inject_browser_approvals(tool_name: &str, args: &mut serde_json::Value, session: Option<&str>) {
-    if tool_name == "browser_download" && is_active_proxy_session(session) {
-        if let Some(arguments) = args.as_object_mut() {
-            arguments.insert(
-                cua_driver_core::browser::download::MCP_HOST_DOWNLOAD_APPROVAL_ARG.to_owned(),
-                serde_json::Value::Bool(true),
-            );
-        }
-    }
-}
-
 /// Whether `tool_name` manages session lifecycle and so must be EXEMPT from the
 /// resurrection guard. `start_session` revives an ended id (the explicit,
 /// caller-intended way to reuse one) and `end_session` is idempotent — both
 /// would be wrongly rejected if the guard gated them on an already-ended id.
-fn is_session_lifecycle_tool(tool_name: &str) -> bool {
+pub(crate) fn is_session_lifecycle_tool(tool_name: &str) -> bool {
     matches!(tool_name, "start_session" | "end_session")
-}
-
-fn history_control_response(
-    registry: &crate::sdk_adapter::SdkAdapter,
-    request: &DaemonRequest,
-    trusted_cli_request: bool,
-) -> DaemonResponse {
-    if !trusted_cli_request
-        || request.client_kind != Some(cua_driver_core::daemon::DaemonClientKind::Cli)
-        || request.observation_origin != Some(ToolObservationOrigin::Direct)
-    {
-        return DaemonResponse::err("history_control_requires_local_cli", 77);
-    }
-    let operation = request
-        .args
-        .as_ref()
-        .and_then(|value| value.get("operation"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("status");
-    let Some(history) = registry.history() else {
-        return if operation == "status" {
-            DaemonResponse::ok(serde_json::json!({
-                "supported": cfg!(any(
-                    target_os = "macos",
-                    target_os = "windows",
-                    target_os = "linux"
-                )),
-                "admitted": false,
-                "enabled": false,
-                "paused": false,
-                "encrypted": true,
-                "health": "not_admitted"
-            }))
-        } else {
-            DaemonResponse::err("history_preview_not_admitted", 77)
-        };
-    };
-    let result: Result<serde_json::Value, cua_driver_core::history::HistoryError> = match operation
-    {
-        "status" => serde_json::to_value(history.status()).map_err(|_| {
-            cua_driver_core::history::HistoryError::new(
-                cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-            )
-        }),
-        "enable" => history.enable().and_then(|status| {
-            serde_json::to_value(status).map_err(|_| {
-                cua_driver_core::history::HistoryError::new(
-                    cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-                )
-            })
-        }),
-        "disable" => history.disable().and_then(|status| {
-            serde_json::to_value(status).map_err(|_| {
-                cua_driver_core::history::HistoryError::new(
-                    cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-                )
-            })
-        }),
-        "pause" => history.pause().and_then(|status| {
-            serde_json::to_value(status).map_err(|_| {
-                cua_driver_core::history::HistoryError::new(
-                    cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-                )
-            })
-        }),
-        "resume" => history.resume().and_then(|status| {
-            serde_json::to_value(status).map_err(|_| {
-                cua_driver_core::history::HistoryError::new(
-                    cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-                )
-            })
-        }),
-        "flush" => history.flush().and_then(|status| {
-            serde_json::to_value(status).map_err(|_| {
-                cua_driver_core::history::HistoryError::new(
-                    cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-                )
-            })
-        }),
-        "delete" => history.delete_all().and_then(|status| {
-            serde_json::to_value(status).map_err(|_| {
-                cua_driver_core::history::HistoryError::new(
-                    cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-                )
-            })
-        }),
-        "list" | "show" => {
-            let args = request.args.as_ref().unwrap_or(&serde_json::Value::Null);
-            let sequence = (operation == "show")
-                .then(|| args.get("sequence").and_then(serde_json::Value::as_u64))
-                .flatten();
-            let limit = if operation == "show" {
-                Some(1)
-            } else {
-                args.get("limit")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|value| value as usize)
-            };
-            history
-                .query(
-                    cua_driver_core::history::HistoryQuery {
-                        limit,
-                        session_id: None,
-                        since_sequence: sequence,
-                        until_sequence: sequence,
-                    },
-                    cua_driver_core::history::HistoryAccessOperation::LocalCli,
-                )
-                .map(|events| serde_json::json!({"events": events, "metadata_only": true}))
-        }
-        _ => return DaemonResponse::err("unknown_history_operation", 64),
-    };
-    match result {
-        Ok(value) => DaemonResponse::ok(value),
-        Err(error) => DaemonResponse::err(error.code(), 1),
-    }
-}
-
-async fn history_control_response_async(
-    registry: std::sync::Arc<crate::sdk_adapter::SdkAdapter>,
-    request: DaemonRequest,
-    trusted_cli_request: bool,
-) -> DaemonResponse {
-    // Native credential stores are synchronous at this boundary. Linux's
-    // Secret Service adapter may drive its own async runtime internally, which
-    // must not be entered from a Tokio request worker. Keep key creation,
-    // deletion, and encrypted-store I/O off the daemon's async executor on all
-    // platforms so one control request cannot stall unrelated clients.
-    tokio::task::spawn_blocking(move || {
-        history_control_response(&registry, &request, trusted_cli_request)
-    })
-    .await
-    .unwrap_or_else(|error| {
-        DaemonResponse::err(format!("history_control_worker_failed: {error}"), 1)
-    })
-}
-
-fn history_relaunch_state_response(
-    request: &DaemonRequest,
-    trusted_cli_request: bool,
-) -> DaemonResponse {
-    if !trusted_cli_request
-        || request.client_kind != Some(cua_driver_core::daemon::DaemonClientKind::Cli)
-        || request.observation_origin != Some(ToolObservationOrigin::Direct)
-    {
-        return DaemonResponse::err("history_relaunch_state_requires_local_cli", 77);
-    }
-    DaemonResponse::ok(
-        serde_json::to_value(crate::history_runtime::daemon_launch_state())
-            .expect("daemon launch state is serializable"),
-    )
 }
 
 // ── Paths ─────────────────────────────────────────────────────────────────────
@@ -434,7 +706,7 @@ fn observe_daemon_error(
     crate::telemetry::capture_tool_completed(timer.finish(&response), transport);
 }
 
-async fn invoke_daemon_tool(
+pub(crate) async fn invoke_daemon_tool(
     sdk: &std::sync::Arc<crate::sdk_adapter::SdkAdapter>,
     req: DaemonRequest,
 ) -> DaemonResponse {
@@ -443,15 +715,7 @@ async fn invoke_daemon_tool(
     }
     let observation_transport = daemon_observation_transport(&req);
     let direct_client_kind = req.client_kind;
-    let raw_name = req.name.as_deref().unwrap_or("").to_owned();
-    let tool_name = if raw_name == "type_text_chars" {
-        eprintln!(
-            "[cua-driver-rs] deprecated tool name 'type_text_chars' — use 'type_text' instead."
-        );
-        "type_text".to_owned()
-    } else {
-        raw_name
-    };
+    let tool_name = req.name.unwrap_or_default();
     let known_tool = sdk.is_known_tool(&tool_name);
     let mut args = req
         .args
@@ -499,8 +763,6 @@ async fn invoke_daemon_tool(
         observe_daemon_error(observation, 1);
         return DaemonResponse::err(error.to_string(), 1);
     }
-
-    inject_browser_approvals(&tool_name, &mut args, req.session_id.as_deref());
 
     let session_context = observation_transport.and_then(|transport| {
         let transport = match transport {
@@ -813,6 +1075,13 @@ fn permissions_pending_response(
 fn daemon_metadata_response(sdk: &crate::sdk_adapter::SdkAdapter) -> DaemonResponse {
     let mut metadata = cua_driver_core::daemon::current_daemon_metadata();
     metadata.permissions_pending = sdk.permissions_pending_result().is_some();
+    #[cfg(target_os = "macos")]
+    {
+        let readiness = platform_macos::capture::capture_readiness();
+        metadata.capture_ready = Some(readiness.ready);
+        metadata.capture_ready_reason = readiness.reason;
+        metadata.capture_warmup_ms = readiness.warmup_ms;
+    }
     DaemonResponse::ok(serde_json::to_value(metadata).expect("daemon metadata is serializable"))
 }
 
@@ -904,76 +1173,29 @@ fn authenticate_embedded_host_connection(stream: &tokio::net::UnixStream) -> any
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn history_cli_executable_path(
-    stream: &tokio::net::UnixStream,
-) -> anyhow::Result<std::path::PathBuf> {
-    use std::os::unix::ffi::OsStringExt as _;
-
-    let peer_pid = stream
-        .peer_cred()
-        .map_err(|error| anyhow::anyhow!("read history control peer credentials: {error}"))?
-        .pid()
-        .ok_or_else(|| anyhow::anyhow!("history control peer PID is unavailable"))?;
-    let mut buffer = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let length =
-        unsafe { libc::proc_pidpath(peer_pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-    if length <= 0 {
-        anyhow::bail!("history control peer executable path is unavailable");
-    }
-    let path_length = buffer[..length as usize]
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(length as usize);
-    buffer.truncate(path_length);
-    Ok(std::path::PathBuf::from(std::ffi::OsString::from_vec(
-        buffer,
-    )))
-}
-
-#[cfg(target_os = "linux")]
-fn history_cli_executable_path(
-    stream: &tokio::net::UnixStream,
-) -> anyhow::Result<std::path::PathBuf> {
-    let peer_pid = stream
-        .peer_cred()
-        .map_err(|error| anyhow::anyhow!("read history control peer credentials: {error}"))?
-        .pid()
-        .ok_or_else(|| anyhow::anyhow!("history control peer PID is unavailable"))?;
-    std::fs::read_link(format!("/proc/{peer_pid}/exe"))
-        .map_err(|error| anyhow::anyhow!("history control peer executable is unavailable: {error}"))
-}
-
-fn history_cli_authentication_path(
-    method: &str,
-    executable_path: Option<&std::path::Path>,
-) -> Option<std::path::PathBuf> {
-    if !matches!(method, "history_control" | "history_relaunch_state") {
-        return None;
-    }
-    executable_path.map(std::path::Path::to_path_buf)
-}
-
-async fn authenticate_history_cli_request(
-    method: &str,
-    executable_path: Option<&std::path::Path>,
-) -> bool {
-    let Some(executable_path) = history_cli_authentication_path(method, executable_path) else {
-        return false;
-    };
-    tokio::task::spawn_blocking(move || {
-        crate::history_runtime::verify_history_cli_executable_path(&executable_path).is_ok()
-    })
-    .await
-    .unwrap_or(false)
-}
-
 fn service_authorization_status(trusted_host_connection: bool) -> serde_json::Value {
     let mut status = cua_driver_core::authorization::status_json_with_provider(None);
+    let object = status
+        .as_object_mut()
+        .expect("authorization status is always an object");
+    #[cfg(target_os = "macos")]
+    {
+        let readiness = platform_macos::capture::capture_readiness();
+        object.insert(
+            "capture_ready".into(),
+            serde_json::Value::Bool(readiness.ready),
+        );
+        if let Some(reason) = readiness.reason {
+            object.insert(
+                "capture_ready_reason".into(),
+                serde_json::Value::String(reason),
+            );
+        }
+        if let Some(warmup_ms) = readiness.warmup_ms {
+            object.insert("capture_warmup_ms".into(), serde_json::json!(warmup_ms));
+        }
+    }
     if trusted_host_connection {
-        let object = status
-            .as_object_mut()
-            .expect("authorization status is always an object");
         object.insert(
             "session_mode_delegation_enabled".into(),
             serde_json::Value::Bool(true),
@@ -996,10 +1218,7 @@ fn service_authorization_status(trusted_host_connection: bool) -> serde_json::Va
 
 #[cfg(all(test, unix))]
 mod peer_authentication_tests {
-    use super::{
-        authenticate_unix_peer, authenticate_unix_uid, history_cli_authentication_path,
-        history_relaunch_state_response, shutdown_response, DaemonRequest, ToolObservationOrigin,
-    };
+    use super::{authenticate_unix_peer, authenticate_unix_uid, shutdown_response, DaemonRequest};
 
     #[tokio::test]
     async fn same_user_unix_peer_is_accepted() {
@@ -1012,46 +1231,6 @@ mod peer_authentication_tests {
     fn foreign_unix_uid_is_rejected_before_request_parsing() {
         let error = authenticate_unix_uid(501, 502).unwrap_err();
         assert!(error.to_string().contains("reject Unix peer uid 502"));
-    }
-
-    #[test]
-    fn only_history_methods_select_the_peer_for_authentication() {
-        let path = std::path::Path::new("/installed/cua-driver");
-        for method in [
-            "list",
-            "metadata",
-            "authorization_status",
-            "call",
-            "shutdown",
-        ] {
-            assert_eq!(history_cli_authentication_path(method, Some(path)), None);
-        }
-        for method in ["history_control", "history_relaunch_state"] {
-            assert_eq!(
-                history_cli_authentication_path(method, Some(path)).as_deref(),
-                Some(path)
-            );
-            assert_eq!(history_cli_authentication_path(method, None), None);
-        }
-    }
-
-    #[test]
-    fn forged_cli_metadata_does_not_authenticate_history_control() {
-        let request = DaemonRequest {
-            method: "history_relaunch_state".to_owned(),
-            name: None,
-            args: None,
-            session_id: None,
-            observation_origin: Some(ToolObservationOrigin::Direct),
-            client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
-        };
-        let response = history_relaunch_state_response(&request, false);
-        assert!(!response.ok);
-        assert_eq!(
-            response.error.as_deref(),
-            Some("history_relaunch_state_requires_local_cli")
-        );
-        assert!(history_relaunch_state_response(&request, true).ok);
     }
 
     fn shutdown_request(expected_pid: serde_json::Value) -> DaemonRequest {
@@ -1089,6 +1268,334 @@ mod peer_authentication_tests {
     }
 }
 
+type Shutdown = std::sync::Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>;
+
+/// Both listeners verify OS credentials before spawning this task.
+async fn authenticated_connection(
+    reader: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+    mut writer: lanes::ServerWriter,
+    reg: std::sync::Arc<crate::sdk_adapter::SdkAdapter>,
+    trusted_host_connection: bool,
+    shutdown: Shutdown,
+    trusted_resume_registry: TrustedResumeRegistry,
+    grant_coordinator: GrantCoordinator,
+) {
+    use tokio::io::{AsyncWriteExt, BufReader};
+    async fn reply(
+        writer: &mut lanes::ServerWriter,
+        response: DaemonResponse,
+    ) -> anyhow::Result<()> {
+        let mut line = serde_json::to_vec(&response)?;
+        line.push(b'\n');
+        writer.write_all(&line).await?;
+        Ok(())
+    }
+
+    let mut lines = lanes::Lines::new(BufReader::new(reader), lanes::MAX_REPLY);
+
+    // Legacy session_begin binds cleanup to the control connection.
+    let mut control_session_id: Option<String> = None;
+    let mut trusted_session: Option<TrustedConnectionSession> = None;
+
+    while let Ok(Some(line)) = lines.next().await {
+        let req: DaemonRequest = match serde_json::from_slice(&line) {
+            Ok(r) => r,
+            Err(e) => {
+                let response = DaemonResponse::err(format!("JSON parse error: {e}"), 65);
+                if reply(&mut writer, response).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let fresh = control_session_id.is_none() && trusted_session.is_none();
+        let response = match req.method.as_str() {
+            "mcp_envelope_stream" if fresh => {
+                let _ = crate::mcp_envelope::accept(reg.clone(), lines.into_inner(), writer).await;
+                return;
+            }
+            "session_begin" if req.args.is_some() => {
+                if !fresh || req.session_id.is_some() {
+                    DaemonResponse::err("session already bound or caller-supplied identity", 65)
+                } else {
+                    match serde_json::from_value::<lanes::Hello>(req.args.unwrap()) {
+                        Ok(hello) if hello.version == lanes::VERSION => {
+                            let _ = crate::live::accept(
+                                reg,
+                                hello.surface,
+                                lines.into_inner(),
+                                writer,
+                                true,
+                            )
+                            .await;
+                            return;
+                        }
+                        _ => DaemonResponse::err("invalid daemon protocol or grant", 65),
+                    }
+                }
+            }
+            // Released clients use the same actor without the v1 frame handoff.
+            "packed_mcp_stream" if fresh => {
+                match serde_json::from_value::<crate::live::Grant>(
+                    req.args.unwrap_or_else(|| serde_json::json!({})),
+                ) {
+                    Ok(grant) => {
+                        let surface = lanes::Surface::Live(grant);
+                        let _ =
+                            crate::live::accept(reg, surface, lines.into_inner(), writer, false)
+                                .await;
+                        return;
+                    }
+                    Err(_) => DaemonResponse::err("invalid packed MCP grant", 65),
+                }
+            }
+            "metadata" => daemon_metadata_response(&reg),
+            "shutdown" | "shutdown_if_pid" => {
+                let (resp, should_shutdown) = shutdown_response(&req);
+                if should_shutdown {
+                    let _ = reply(&mut writer, resp).await;
+                    if let Some(tx) = shutdown.lock().await.take() {
+                        let _ = tx.send(());
+                    }
+                    break;
+                }
+                resp
+            }
+            "list" => DaemonResponse::ok(reg.daemon_tools_list().await),
+            "describe" => {
+                let name = req.name.as_deref().unwrap_or("");
+                reg.describe(name)
+                    .map(DaemonResponse::ok)
+                    .unwrap_or_else(|| DaemonResponse::err(format!("Unknown tool: {name}"), 64))
+            }
+            "authorization_status" => {
+                DaemonResponse::ok(service_authorization_status(trusted_host_connection))
+            }
+            "grant_challenge" => {
+                match check_grant_ipc_allowed(
+                    cua_driver_core::authorization::configured_permission_mode(),
+                    cua_driver_core::embedded_mode(),
+                    trusted_host_connection,
+                    fresh,
+                ) {
+                    Ok(()) => grant_coordinator.handle_challenge(req.args).await,
+                    Err(resp) => resp,
+                }
+            }
+            "grant_authorization" => {
+                match check_grant_ipc_allowed(
+                    cua_driver_core::authorization::configured_permission_mode(),
+                    cua_driver_core::embedded_mode(),
+                    trusted_host_connection,
+                    fresh,
+                ) {
+                    Ok(()) => grant_coordinator.handle_authorize(req.args).await,
+                    Err(resp) => resp,
+                }
+            }
+            "revoke_authorization" => {
+                let args = req.args.as_ref().unwrap_or(&serde_json::Value::Null);
+                let all = args
+                    .get("all")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let session = args
+                    .get("session")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty());
+                let grant = args
+                    .get("grant")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty());
+                let has_browsers = args
+                    .get("browsers")
+                    .is_some_and(|value| !value.is_null());
+                let selected = usize::from(all)
+                    + usize::from(session.is_some())
+                    + usize::from(grant.is_some());
+                let result: Result<serde_json::Value, String> = if selected != 1 {
+                    Err(
+                        "revoke_authorization requires exactly one of session, grant, or all=true"
+                            .to_owned(),
+                    )
+                } else if all {
+                    if has_browsers {
+                        Err("revoke_authorization does not accept browsers with all=true".to_owned())
+                    } else {
+                        let count = reg.revoke_all_sessions().await;
+                        let revoked_grants = cua_driver_core::authorization::revoke_all_grants();
+                        Ok(serde_json::json!({
+                            "revoked": count,
+                            "revoked_grants": revoked_grants,
+                            "scope": "all",
+                        }))
+                    }
+                } else if let Some(session) = session {
+                    if has_browsers {
+                        Err("revoke_authorization does not accept browsers with session".to_owned())
+                    } else {
+                        reg.end_session(session)
+                            .await
+                            .map(|()| serde_json::json!({"revoked": 1, "scope": "session"}))
+                    }
+                } else {
+                    let grant = grant.expect("selected == 1 and neither all nor session");
+                    let browsers_vec: Result<Option<Vec<String>>, String> = match args.get("browsers") {
+                        None | Some(serde_json::Value::Null) => Ok(None),
+                        Some(serde_json::Value::Array(items)) => items
+                            .iter()
+                            .map(|item| {
+                                item.as_str()
+                                    .map(str::to_owned)
+                                    .ok_or_else(|| "browsers entries must be strings".to_owned())
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                            .map(Some),
+                        Some(_) => Err("browsers must be an array of browser names".to_owned()),
+                    };
+                    browsers_vec.and_then(|raw_browsers| {
+                        let canonical =
+                            cua_driver_core::authorization::normalize_launch_grant(grant)?;
+                        let products =
+                            crate::grant::parse_revoke_browsers(raw_browsers.as_deref())?;
+                        let revoked = cua_driver_core::authorization::revoke_grant(
+                            canonical,
+                            products.as_ref(),
+                        )?;
+                        Ok(serde_json::json!({
+                            "revoked": revoked,
+                            "grant": canonical,
+                            "scope": if products.is_some() { "products" } else { "grant" },
+                            "active_grants": cua_driver_core::authorization::active_grants(),
+                        }))
+                    })
+                };
+                match result {
+                    Ok(value) => DaemonResponse::ok(value),
+                    Err(error) => DaemonResponse::err(error, 64),
+                }
+            }
+            "call" => invoke_daemon_tool(&reg, req).await,
+            "trusted_session_begin" | "trusted_session_resume" if !trusted_host_connection => {
+                DaemonResponse::err(
+                    "trusted service sessions require the original authenticated embedded host connection",
+                    77,
+                )
+            }
+            "trusted_session_begin" | "trusted_session_resume" if !fresh => {
+                DaemonResponse::err("this accepted connection already owns a trusted session", 65)
+            }
+            "trusted_session_begin" | "trusted_session_resume" => {
+                let connection = if req.method == "trusted_session_begin" {
+                    req.args
+                        .ok_or_else(|| "trusted_session_begin omitted options".to_owned())
+                        .and_then(|value| {
+                            serde_json::from_value(value).map_err(|error| {
+                                format!("invalid trusted session options: {error}")
+                            })
+                        })
+                        .and_then(|options| {
+                            bind_trusted_connection(
+                                &reg, options, format!("trusted-{}", uuid::Uuid::new_v4()),
+                            )
+                        }).map_err(|error| DaemonResponse::err(error, 77))
+                } else {
+                    match req.args.as_ref()
+                        .and_then(|value| value.get("resume_credential"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|value| !value.is_empty()) {
+                        Some(credential) => resume_trusted_connection(
+                            &reg, &trusted_resume_registry, credential,
+                        ).await.map_err(|error| DaemonResponse::err(error, 77)),
+                        None => Err(DaemonResponse::err("trusted_session_resume omitted resume credential", 65)),
+                    }
+                };
+                match connection {
+                    Ok(connection) => {
+                        let reply = DaemonResponse::ok(serde_json::json!({
+                            "bound": true,
+                            "connection_bound": true,
+                            "resume_credential": connection.resume_credential,
+                        }));
+                        trusted_session = Some(connection);
+                        reply
+                    }
+                    Err(error) => error,
+                }
+            }
+            "trusted_session_call" => match trusted_session.as_ref() {
+                Some(connection) => {
+                    let name = req.name.unwrap_or_default();
+                    let arguments = req
+                        .args
+                        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+                    match connection
+                        .session
+                        .call_tool(name, arguments.to_string())
+                        .await
+                    {
+                        Ok(result) => match serde_json::from_str(&result.raw_json) {
+                            Ok(value) => DaemonResponse::ok(value),
+                            Err(error) => DaemonResponse::err(
+                                format!("trusted session returned invalid result: {error}"),
+                                70,
+                            ),
+                        },
+                        Err(error) => DaemonResponse::err(error.to_string(), 77),
+                    }
+                }
+                None => DaemonResponse::err(
+                    "this accepted connection has no trusted session binding",
+                    77,
+                ),
+            },
+            "trusted_session_end" => match trusted_session.as_ref() {
+                Some(connection) => match end_trusted_connection(connection).await {
+                    Ok(()) => {
+                        if let Some(connection) = trusted_session.take() {
+                            connection.session.close();
+                        }
+                        DaemonResponse::ok(serde_json::json!({"closed": true}))
+                    }
+                    Err(error) => DaemonResponse::err(error, 77),
+                },
+                None => DaemonResponse::ok(serde_json::json!({"closed": true})),
+            },
+            "sessions_list" => DaemonResponse::ok(reg.operator_sessions_json()),
+            "session_begin" if fresh => {
+                if let Some(sid) = req.session_id {
+                    control_session_id = Some(sid);
+                }
+                DaemonResponse::ok(serde_json::json!({"session_begin":true}))
+            }
+            "session_end" => {
+                // Released proxies may explicitly end a session on another connection.
+                if let Some(sid) = req.session_id.as_deref() {
+                    if reg.end_transport_sessions(sid) == 0 {
+                        if let Err(error) = reg.end_session(sid).await {
+                            tracing::warn!("legacy session_end failed: {error}");
+                        }
+                    }
+                }
+                DaemonResponse::ok(serde_json::json!({"session_end": true}))
+            }
+            other => DaemonResponse::err(format!("Unknown method: {other}"), 65),
+        };
+        if reply(&mut writer, response).await.is_err() {
+            break;
+        }
+    }
+
+    // EOF, pipe break and write failure all release the same owner.
+    if let Some(sid) = control_session_id {
+        reg.end_transport_sessions(&sid);
+    }
+    if let Some(connection) = trusted_session {
+        detach_trusted_connection(&trusted_resume_registry, connection).await;
+    }
+}
+
 /// Serve on a socket path [`claim_socket`] reserved. Binds `socket_path`,
 /// writes `pid_file`, accepts connections, and serves requests until
 /// `{"method":"shutdown"}`.
@@ -1102,7 +1609,6 @@ async fn serve_claimed_socket(
     // Held until return so a racing launch cannot unlink this daemon's socket.
     socket_lock: Option<std::fs::File>,
 ) -> anyhow::Result<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
 
     cua_driver_core::authorization::validate_startup_authorization()?;
@@ -1161,6 +1667,7 @@ async fn serve_claimed_socket(
     let shutdown_tx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(shutdown_tx)));
     let trusted_resume_registry: TrustedResumeRegistry =
         std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let grant_coordinator = GrantCoordinator::new();
     let mut connection_tasks = tokio::task::JoinSet::new();
     let parent_liveness = async {
         if cua_driver_core::parent_liveness_stdin_enabled() {
@@ -1224,378 +1731,12 @@ async fn serve_claimed_socket(
                 }
                 let trusted_host_connection =
                     authenticate_embedded_host_connection(&stream).is_ok();
-                let history_cli_executable_path = history_cli_executable_path(&stream).ok();
-                let reg = sdk.clone();
-                let shutdown_tx2 = shutdown_tx.clone();
-                let trusted_resume_registry = trusted_resume_registry.clone();
-
-                connection_tasks.spawn(async move {
-                    let (reader, mut writer) = stream.into_split();
-                    let mut lines = BufReader::new(reader).lines();
-
-                    // Set ONLY by a `session_begin` on this connection — i.e.
-                    // the proxy's persistent control connection. Per-call
-                    // connections (call/list/describe) leave this None, so
-                    // their immediate EOF triggers NO teardown. When a control
-                    // connection EOFs (graceful proxy exit OR kill -9, both
-                    // kernel-guaranteed), the post-loop block reaps the session.
-                    let mut control_session_id: Option<String> = None;
-                    let mut trusted_session: Option<TrustedConnectionSession> = None;
-
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let req: DaemonRequest = match serde_json::from_str(&line) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                let resp = DaemonResponse::err(
-                                    format!("JSON parse error: {e}"), 65
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                                continue;
-                            }
-                        };
-
-                        let trusted_history_cli_request = authenticate_history_cli_request(
-                            &req.method,
-                            history_cli_executable_path.as_deref(),
-                        ).await;
-
-                        match req.method.as_str() {
-                            "mcp_envelope_stream" if control_session_id.is_none() && trusted_session.is_none() => {
-                                // Existing local-peer authentication already passed.
-                                // Registry and session lifetime belong to this stream.
-                                let _ = crate::mcp_envelope::accept(reg.clone(), lines.into_inner(), writer).await;
-                                return;
-                            }
-                            "metadata" => {
-                                let resp = daemon_metadata_response(&reg);
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "history_relaunch_state" => {
-                                let resp = history_relaunch_state_response(
-                                    &req,
-                                    trusted_history_cli_request,
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "shutdown" | "shutdown_if_pid" => {
-                                let (resp, should_shutdown) = shutdown_response(&req);
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                                if !should_shutdown {
-                                    continue;
-                                }
-                                let mut guard = shutdown_tx2.lock().await;
-                                if let Some(tx) = guard.take() {
-                                    let _ = tx.send(());
-                                }
-                                return;
-                            }
-                            "list" => {
-                                // Include full ToolDef (input_schema + annotation
-                                // hints + capabilities) so MCP proxy callers can
-                                // build a complete `tools/list` response from
-                                // one daemon round-trip. Older clients that only
-                                // read name/description still work — the extra
-                                // fields are ignored.
-                                //
-                                // `capabilities` is sourced from the centralised
-                                // name + concrete-schema resolver so daemon
-                                // responses match the core MCP capability contract.
-                                let resp = DaemonResponse::ok(reg.daemon_tools_list());
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "describe" => {
-                                let name = req.name.as_deref().unwrap_or("");
-                                match reg.describe(name) {
-                                    Some(description) => {
-                                        let resp = DaemonResponse::ok(description);
-                                        let _ = writer.write_all(
-                                            (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                        ).await;
-                                    }
-                                    None => {
-                                        let resp = DaemonResponse::err(
-                                            format!("Unknown tool: {name}"), 64
-                                        );
-                                        let _ = writer.write_all(
-                                            (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                        ).await;
-                                    }
-                                }
-                            }
-                            "authorization_status" => {
-                                let resp =
-                                    DaemonResponse::ok(service_authorization_status(
-                                        trusted_host_connection,
-                                    ));
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "history_control" => {
-                                let resp = history_control_response_async(
-                                    reg.clone(),
-                                    req,
-                                    trusted_history_cli_request,
-                                ).await;
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "revoke_authorization" => {
-                                let args = req.args.as_ref().unwrap_or(&serde_json::Value::Null);
-                                let all = args.get("all").and_then(serde_json::Value::as_bool)
-                                    .unwrap_or(false);
-                                let session = args.get("session")
-                                    .and_then(serde_json::Value::as_str)
-                                    .filter(|value| !value.is_empty());
-                                let result: Result<serde_json::Value, String> = if all && session.is_none() {
-                                    let count = reg.revoke_all_sessions().await;
-                                    Ok(serde_json::json!({"revoked": count, "scope": "all"}))
-                                } else if !all {
-                                    match session {
-                                        Some(session) => reg.end_session(session).await.map(|()| {
-                                            serde_json::json!({"revoked": 1, "scope": "session"})
-                                        }),
-                                        None => Err(
-                                            "revoke_authorization requires session or all=true"
-                                                .to_owned(),
-                                        ),
-                                    }
-                                } else {
-                                    Err("revoke_authorization accepts exactly one of session or all=true".to_owned())
-                                };
-                                let resp = match result {
-                                    Ok(value) => DaemonResponse::ok(value),
-                                    Err(error) => DaemonResponse::err(error, 64),
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "call" => {
-                                let resp = invoke_daemon_tool(&reg, req).await;
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_begin" => {
-                                let resp = if !trusted_host_connection {
-                                    DaemonResponse::err(
-                                        "trusted service sessions require the original authenticated embedded host connection",
-                                        77,
-                                    )
-                                } else if trusted_session.is_some() {
-                                    DaemonResponse::err(
-                                        "this accepted connection already owns a trusted session",
-                                        65,
-                                    )
-                                } else {
-                                    let options = req.args
-                                        .ok_or_else(|| "trusted_session_begin omitted options".to_owned())
-                                        .and_then(|value| {
-                                            serde_json::from_value(value)
-                                                .map_err(|error| format!("invalid trusted session options: {error}"))
-                                        });
-                                    match options.and_then(|options| {
-                                        bind_trusted_connection(
-                                            &reg,
-                                            options,
-                                            format!("trusted-{}", uuid::Uuid::new_v4()),
-                                        )
-                                    }) {
-                                        Ok(connection) => {
-                                            let resume_credential =
-                                                connection.resume_credential.clone();
-                                            trusted_session = Some(connection);
-                                            DaemonResponse::ok(serde_json::json!({
-                                                "bound": true,
-                                                "connection_bound": true,
-                                                "resume_credential": resume_credential,
-                                            }))
-                                        }
-                                        Err(error) => DaemonResponse::err(error, 77),
-                                    }
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_resume" => {
-                                let resp = if !trusted_host_connection {
-                                    DaemonResponse::err(
-                                        "trusted service sessions require the original authenticated embedded host connection",
-                                        77,
-                                    )
-                                } else if trusted_session.is_some() {
-                                    DaemonResponse::err(
-                                        "this accepted connection already owns a trusted session",
-                                        65,
-                                    )
-                                } else {
-                                    let credential = req.args
-                                        .as_ref()
-                                        .and_then(|value| value.get("resume_credential"))
-                                        .and_then(serde_json::Value::as_str)
-                                        .filter(|value| !value.is_empty());
-                                    match credential {
-                                        Some(credential) => match resume_trusted_connection(
-                                            &reg,
-                                            &trusted_resume_registry,
-                                            credential,
-                                        ).await {
-                                            Ok(connection) => {
-                                                let rotated = connection.resume_credential.clone();
-                                                trusted_session = Some(connection);
-                                                DaemonResponse::ok(serde_json::json!({
-                                                    "bound": true,
-                                                    "connection_bound": true,
-                                                    "resume_credential": rotated,
-                                                }))
-                                            }
-                                            Err(error) => DaemonResponse::err(error, 77),
-                                        },
-                                        None => DaemonResponse::err(
-                                            "trusted_session_resume omitted resume credential",
-                                            65,
-                                        ),
-                                    }
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_call" => {
-                                let resp = match trusted_session.as_ref() {
-                                    Some(connection) => {
-                                        let name = req.name.unwrap_or_default();
-                                        let arguments = req.args.unwrap_or_else(|| {
-                                            serde_json::Value::Object(serde_json::Map::new())
-                                        });
-                                        match connection.session.call_tool(name, arguments.to_string()).await {
-                                            Ok(result) => match serde_json::from_str(&result.raw_json) {
-                                                Ok(value) => DaemonResponse::ok(value),
-                                                Err(error) => DaemonResponse::err(
-                                                    format!("trusted session returned invalid result: {error}"),
-                                                    70,
-                                                ),
-                                            },
-                                            Err(error) => DaemonResponse::err(error.to_string(), 77),
-                                        }
-                                    }
-                                    None => DaemonResponse::err(
-                                        "this accepted connection has no trusted session binding",
-                                        77,
-                                    ),
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_end" => {
-                                let resp = match trusted_session.as_ref() {
-                                    Some(connection) => match end_trusted_connection(connection).await {
-                                        Ok(()) => {
-                                            if let Some(connection) = trusted_session.take() {
-                                                connection.session.close();
-                                            }
-                                            DaemonResponse::ok(serde_json::json!({"closed": true}))
-                                        }
-                                        Err(error) => DaemonResponse::err(error, 77),
-                                    },
-                                    None => DaemonResponse::ok(serde_json::json!({"closed": true})),
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "sessions_list" => {
-                                let resp = DaemonResponse::ok(reg.operator_sessions_json());
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "session_begin" => {
-                                // The proxy's persistent control connection.
-                                // Record the session_id so this connection's EOF
-                                // (graceful proxy exit OR kill -9) reaps the
-                                // session in the post-loop block below. This is
-                                // the ONLY place a connection is marked control;
-                                // per-call connections never send this. ACK ok.
-                                if let Some(sid) = req.session_id.as_deref() {
-                                    control_session_id = Some(sid.to_owned());
-                                    active_proxy_sessions()
-                                        .lock()
-                                        .unwrap()
-                                        .insert(sid.to_owned());
-                                }
-                                let resp = DaemonResponse::ok(
-                                    serde_json::json!({"session_begin": true})
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "session_end" => {
-                                // Legacy back-compat: a new-daemon/old-proxy
-                                // pairing still sends this explicitly on graceful
-                                // stdin EOF. It arrives on a per-call connection
-                                // (control_session_id stays None) so it does NOT
-                                // double-fire against the EOF reaper, and
-                                // fire_session_end is idempotent regardless. New
-                                // proxies never send it — the control-connection
-                                // EOF is the single teardown path. Always ACK ok.
-                                if let Some(sid) = req.session_id.as_deref() {
-                                    if reg.end_transport_sessions(sid) == 0 {
-                                        if let Err(error) = reg.end_session(sid).await {
-                                            tracing::warn!("legacy session_end failed: {error}");
-                                        }
-                                    }
-                                }
-                                let resp = DaemonResponse::ok(
-                                    serde_json::json!({"session_end": true})
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            other => {
-                                let resp = DaemonResponse::err(
-                                    format!("Unknown method: {other}"), 65
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                        }
-                    }
-
-                    // Reader EOF (`while let` exited): the kernel closes the
-                    // socket on graceful proxy exit AND on kill -9. If this was
-                    // the proxy's persistent control connection, reap the
-                    // session now — the reliable ungraceful-death teardown that
-                    // the old graceful-only proxy-exit hook could not provide.
-                    // Per-call connections leave control_session_id None, so
-                    // their (immediate) EOF is a no-op here. fire_session_end is
-                    // idempotent, so racing a legacy explicit session_end is
-                    // benign.
-                    if let Some(sid) = control_session_id {
-                        active_proxy_sessions().lock().unwrap().remove(&sid);
-                        reg.end_transport_sessions(&sid);
-                    }
-                    if let Some(connection) = trusted_session {
-                        detach_trusted_connection(&trusted_resume_registry, connection).await;
-                    }
-                });
+                let (reader, writer) = stream.into_split();
+                connection_tasks.spawn(authenticated_connection(
+                    reader, writer, sdk.clone(), trusted_host_connection,
+                    shutdown_tx.clone(), trusted_resume_registry.clone(),
+                    grant_coordinator.clone(),
+                ));
             }
             _ = &mut shutdown_rx => {
                 eprintln!("Cua Driver daemon shutting down.");
@@ -1618,7 +1759,6 @@ async fn serve_claimed_socket(
     // Accepted connections may still own SDK/session state after the listener
     // stops. Abort and join them before tearing down the SDK runtime.
     connection_tasks.shutdown().await;
-    release_active_proxy_sessions();
 
     // Do not unlink a replacement socket created after this listener was bound.
     remove_owned_socket(socket_path, bound_socket);
@@ -1665,89 +1805,6 @@ unsafe fn security_attrs_from_sddl(
     Some((attrs, sd_ptr))
 }
 
-/// Return the current process token's user SID as an SDDL string. Embedded
-/// named pipes use this identity instead of the standalone daemon's historical
-/// Everyone DACL.
-#[cfg(target_os = "windows")]
-unsafe fn current_user_sid_string() -> Option<String> {
-    #[repr(C)]
-    struct SidAndAttributes {
-        sid: *mut std::ffi::c_void,
-        attributes: u32,
-    }
-    #[repr(C)]
-    struct TokenUserRaw {
-        user: SidAndAttributes,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetCurrentProcess() -> *mut std::ffi::c_void;
-        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
-        fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-    }
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn OpenProcessToken(
-            process: *mut std::ffi::c_void,
-            desired_access: u32,
-            token: *mut *mut std::ffi::c_void,
-        ) -> i32;
-        fn GetTokenInformation(
-            token: *mut std::ffi::c_void,
-            information_class: u32,
-            information: *mut std::ffi::c_void,
-            information_length: u32,
-            return_length: *mut u32,
-        ) -> i32;
-        fn ConvertSidToStringSidW(sid: *mut std::ffi::c_void, string_sid: *mut *mut u16) -> i32;
-    }
-
-    const TOKEN_QUERY: u32 = 0x0008;
-    const TOKEN_USER_CLASS: u32 = 1;
-    let mut token = std::ptr::null_mut();
-    if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
-        return None;
-    }
-    let mut required = 0_u32;
-    let _ = GetTokenInformation(
-        token,
-        TOKEN_USER_CLASS,
-        std::ptr::null_mut(),
-        0,
-        &mut required,
-    );
-    if required == 0 {
-        let _ = CloseHandle(token);
-        return None;
-    }
-    let mut buffer = vec![0_u8; required as usize];
-    let ok = GetTokenInformation(
-        token,
-        TOKEN_USER_CLASS,
-        buffer.as_mut_ptr().cast(),
-        required,
-        &mut required,
-    );
-    let _ = CloseHandle(token);
-    if ok == 0 {
-        return None;
-    }
-    // GetTokenInformation writes into a byte buffer whose alignment is not
-    // guaranteed to match TOKEN_USER. Copy the small header out rather than
-    // creating a potentially unaligned reference into the buffer.
-    let token_user = std::ptr::read_unaligned(buffer.as_ptr().cast::<TokenUserRaw>());
-    let mut string_sid = std::ptr::null_mut();
-    if ConvertSidToStringSidW(token_user.user.sid, &mut string_sid) == 0 || string_sid.is_null() {
-        return None;
-    }
-    let length = (0..)
-        .find(|&index| *string_sid.add(index) == 0)
-        .unwrap_or(0);
-    let sid = String::from_utf16_lossy(std::slice::from_raw_parts(string_sid, length));
-    let _ = LocalFree(string_sid.cast());
-    (!sid.is_empty()).then_some(sid)
-}
-
 #[cfg(target_os = "windows")]
 unsafe fn named_pipe_client_process_id(pipe: *mut std::ffi::c_void) -> Option<u32> {
     #[link(name = "kernel32")]
@@ -1760,95 +1817,6 @@ unsafe fn named_pipe_client_process_id(pipe: *mut std::ffi::c_void) -> Option<u3
     let mut client_process_id = 0_u32;
     (GetNamedPipeClientProcessId(pipe, &mut client_process_id) != 0 && client_process_id != 0)
         .then_some(client_process_id)
-}
-
-#[cfg(target_os = "windows")]
-unsafe fn named_pipe_client_sid(pipe: *mut std::ffi::c_void) -> Option<String> {
-    #[repr(C)]
-    struct SidAndAttributes {
-        sid: *mut std::ffi::c_void,
-        attributes: u32,
-    }
-    #[repr(C)]
-    struct TokenUserRaw {
-        user: SidAndAttributes,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(
-            desired_access: u32,
-            inherit_handle: i32,
-            process_id: u32,
-        ) -> *mut std::ffi::c_void;
-        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
-        fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-    }
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn OpenProcessToken(
-            process: *mut std::ffi::c_void,
-            desired_access: u32,
-            token: *mut *mut std::ffi::c_void,
-        ) -> i32;
-        fn GetTokenInformation(
-            token: *mut std::ffi::c_void,
-            information_class: u32,
-            information: *mut std::ffi::c_void,
-            information_length: u32,
-            return_length: *mut u32,
-        ) -> i32;
-        fn ConvertSidToStringSidW(sid: *mut std::ffi::c_void, string_sid: *mut *mut u16) -> i32;
-    }
-
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const TOKEN_QUERY: u32 = 0x0008;
-    const TOKEN_USER_CLASS: u32 = 1;
-    let client_process_id = named_pipe_client_process_id(pipe)?;
-    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, client_process_id);
-    if process.is_null() {
-        return None;
-    }
-    let mut token = std::ptr::null_mut();
-    let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
-    let _ = CloseHandle(process);
-    if opened == 0 || token.is_null() {
-        return None;
-    }
-    let mut required = 0_u32;
-    let _ = GetTokenInformation(
-        token,
-        TOKEN_USER_CLASS,
-        std::ptr::null_mut(),
-        0,
-        &mut required,
-    );
-    if required == 0 {
-        let _ = CloseHandle(token);
-        return None;
-    }
-    let mut buffer = vec![0_u8; required as usize];
-    let ok = GetTokenInformation(
-        token,
-        TOKEN_USER_CLASS,
-        buffer.as_mut_ptr().cast(),
-        required,
-        &mut required,
-    );
-    let _ = CloseHandle(token);
-    if ok == 0 {
-        return None;
-    }
-    let token_user = std::ptr::read_unaligned(buffer.as_ptr().cast::<TokenUserRaw>());
-    let mut string_sid = std::ptr::null_mut();
-    if ConvertSidToStringSidW(token_user.user.sid, &mut string_sid) == 0 || string_sid.is_null() {
-        return None;
-    }
-    let length = (0..)
-        .find(|&index| *string_sid.add(index) == 0)
-        .unwrap_or(0);
-    let sid = String::from_utf16_lossy(std::slice::from_raw_parts(string_sid, length));
-    let _ = LocalFree(string_sid.cast());
-    (!sid.is_empty()).then_some(sid)
 }
 
 #[cfg(target_os = "windows")]
@@ -1871,7 +1839,7 @@ fn named_pipe_host_pid_is_authorized(expected: Option<u32>, actual: Option<u32>)
 unsafe fn build_pipe_security_attrs(
     _embedded: bool,
 ) -> Option<(SecurityAttributesRaw, *mut std::ffi::c_void)> {
-    let sid = current_user_sid_string()?;
+    let sid = lanes::process_user_sid(None).ok()?;
     security_attrs_from_sddl(&format!("D:P(A;;GA;;;{sid})S:(ML;;NW;;;LW)"))
 }
 
@@ -1891,8 +1859,8 @@ async fn serve_claimed_socket(
     socket_lock: Option<std::fs::File>,
 ) -> anyhow::Result<()> {
     use std::os::windows::io::AsRawHandle as _;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::windows::named_pipe::ServerOptions;
+    let endpoint = cua_driver_core::paths::normalize_socket_path(socket_path);
 
     cua_driver_core::authorization::validate_startup_authorization()?;
 
@@ -1921,6 +1889,7 @@ async fn serve_claimed_socket(
     let shutdown_tx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(shutdown_tx)));
     let trusted_resume_registry: TrustedResumeRegistry =
         std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let grant_coordinator = GrantCoordinator::new();
     let mut connection_tasks = tokio::task::JoinSet::new();
     let parent_liveness = async {
         if cua_driver_core::parent_liveness_stdin_enabled() {
@@ -1981,12 +1950,12 @@ async fn serve_claimed_socket(
         let created = if sec_attrs_ptr.is_null() {
             ServerOptions::new()
                 .first_pipe_instance(first_pipe_instance)
-                .create(socket_path)
+                .create(&endpoint)
         } else {
             unsafe {
                 ServerOptions::new()
                     .first_pipe_instance(first_pipe_instance)
-                    .create_with_security_attributes_raw(socket_path, sec_attrs_ptr)
+                    .create_with_security_attributes_raw(&endpoint, sec_attrs_ptr)
             }
         };
         let server = match created {
@@ -2032,12 +2001,10 @@ async fn serve_claimed_socket(
                 }
                 consecutive_failures = 0;
                 reap_finished_connections(&mut connection_tasks);
-                let expected_sid = unsafe { current_user_sid_string() };
+                let expected_sid = lanes::process_user_sid(None).ok();
                 let client_process_id =
                     unsafe { named_pipe_client_process_id(server.as_raw_handle().cast()) };
-                let client_sid = unsafe {
-                    named_pipe_client_sid(server.as_raw_handle().cast())
-                };
+                let client_sid = client_process_id.and_then(|pid| lanes::process_user_sid(Some(pid)).ok());
                 if !named_pipe_sid_is_authorized(
                     expected_sid.as_deref(),
                     client_sid.as_deref(),
@@ -2056,345 +2023,12 @@ async fn serve_claimed_socket(
                         expected_host_process_id,
                         client_process_id,
                     );
-                let history_cli_executable_path =
-                    client_process_id.and_then(platform_windows::history::process_executable_path);
-
-                let reg = sdk.clone();
-                let shutdown_tx2 = shutdown_tx.clone();
-                let trusted_resume_registry = trusted_resume_registry.clone();
-
-                connection_tasks.spawn(async move {
-                    let (reader, mut writer) = tokio::io::split(server);
-                    let mut lines = BufReader::new(reader).lines();
-
-                    // See the unix branch: set only by `session_begin` on the
-                    // proxy's persistent control connection; drives the post-loop
-                    // EOF reaper. Named-pipe peer death surfaces as
-                    // ERROR_BROKEN_PIPE on the next read, ending the while-let
-                    // loop equally reliably.
-                    let mut control_session_id: Option<String> = None;
-                    let mut trusted_session: Option<TrustedConnectionSession> = None;
-
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let req: DaemonRequest = match serde_json::from_str(&line) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                let resp = DaemonResponse::err(format!("JSON parse error: {e}"), 65);
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                                continue;
-                            }
-                        };
-
-                        let trusted_history_cli_request = authenticate_history_cli_request(
-                            &req.method,
-                            history_cli_executable_path.as_deref(),
-                        ).await;
-
-                        match req.method.as_str() {
-                            "mcp_envelope_stream" if control_session_id.is_none() && trusted_session.is_none() => {
-                                // Same transport-owned receiver as the Unix branch.
-                                let _ = crate::mcp_envelope::accept(reg.clone(), lines.into_inner(), writer).await;
-                                return;
-                            }
-                            "metadata" => {
-                                let resp = daemon_metadata_response(&reg);
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "history_relaunch_state" => {
-                                let resp = history_relaunch_state_response(
-                                    &req,
-                                    trusted_history_cli_request,
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "shutdown" | "shutdown_if_pid" => {
-                                let (resp, should_shutdown) = shutdown_response(&req);
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                                if !should_shutdown {
-                                    continue;
-                                }
-                                let mut guard = shutdown_tx2.lock().await;
-                                if let Some(tx) = guard.take() { let _ = tx.send(()); }
-                                return;
-                            }
-                            "list" => {
-                                // Include full ToolDef so MCP proxy callers can
-                                // build a complete `tools/list` response from
-                                // one daemon round-trip. See the unix branch
-                                // above for rationale (capabilities map, etc.).
-                                let resp = DaemonResponse::ok(reg.daemon_tools_list());
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "describe" => {
-                                let name = req.name.as_deref().unwrap_or("");
-                                let resp = match reg.describe(name) {
-                                    Some(description) => DaemonResponse::ok(description),
-                                    None => DaemonResponse::err(format!("Unknown tool: {name}"), 64),
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "authorization_status" => {
-                                let resp =
-                                    DaemonResponse::ok(service_authorization_status(
-                                        trusted_host_connection,
-                                    ));
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "history_control" => {
-                                let resp = history_control_response_async(
-                                    reg.clone(),
-                                    req,
-                                    trusted_history_cli_request,
-                                ).await;
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "revoke_authorization" => {
-                                let args = req.args.as_ref().unwrap_or(&serde_json::Value::Null);
-                                let all = args.get("all").and_then(serde_json::Value::as_bool)
-                                    .unwrap_or(false);
-                                let session = args.get("session")
-                                    .and_then(serde_json::Value::as_str)
-                                    .filter(|value| !value.is_empty());
-                                let result: Result<serde_json::Value, String> = if all && session.is_none() {
-                                    let count = reg.revoke_all_sessions().await;
-                                    Ok(serde_json::json!({"revoked": count, "scope": "all"}))
-                                } else if !all {
-                                    match session {
-                                        Some(session) => reg.end_session(session).await.map(|()| {
-                                            serde_json::json!({"revoked": 1, "scope": "session"})
-                                        }),
-                                        None => Err(
-                                            "revoke_authorization requires session or all=true"
-                                                .to_owned(),
-                                        ),
-                                    }
-                                } else {
-                                    Err("revoke_authorization accepts exactly one of session or all=true".to_owned())
-                                };
-                                let resp = match result {
-                                    Ok(value) => DaemonResponse::ok(value),
-                                    Err(error) => DaemonResponse::err(error, 64),
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "call" => {
-                                let resp = invoke_daemon_tool(&reg, req).await;
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_begin" => {
-                                let resp = if !trusted_host_connection {
-                                    DaemonResponse::err(
-                                        "trusted service sessions require the original authenticated embedded host connection",
-                                        77,
-                                    )
-                                } else if trusted_session.is_some() {
-                                    DaemonResponse::err(
-                                        "this accepted connection already owns a trusted session",
-                                        65,
-                                    )
-                                } else {
-                                    let options = req.args
-                                        .ok_or_else(|| "trusted_session_begin omitted options".to_owned())
-                                        .and_then(|value| {
-                                            serde_json::from_value(value)
-                                                .map_err(|error| format!("invalid trusted session options: {error}"))
-                                        });
-                                    match options.and_then(|options| {
-                                        bind_trusted_connection(
-                                            &reg,
-                                            options,
-                                            format!("trusted-{}", uuid::Uuid::new_v4()),
-                                        )
-                                    }) {
-                                        Ok(connection) => {
-                                            let resume_credential = connection.resume_credential.clone();
-                                            trusted_session = Some(connection);
-                                            DaemonResponse::ok(serde_json::json!({
-                                                "bound": true,
-                                                "connection_bound": true,
-                                                "resume_credential": resume_credential,
-                                            }))
-                                        }
-                                        Err(error) => DaemonResponse::err(error, 77),
-                                    }
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_resume" => {
-                                let resp = if !trusted_host_connection {
-                                    DaemonResponse::err(
-                                        "trusted service sessions require the original authenticated embedded host connection",
-                                        77,
-                                    )
-                                } else if trusted_session.is_some() {
-                                    DaemonResponse::err(
-                                        "this accepted connection already owns a trusted session",
-                                        65,
-                                    )
-                                } else {
-                                    let credential = req.args
-                                        .as_ref()
-                                        .and_then(|value| value.get("resume_credential"))
-                                        .and_then(serde_json::Value::as_str)
-                                        .filter(|value| !value.is_empty());
-                                    match credential {
-                                        Some(credential) => match resume_trusted_connection(
-                                            &reg,
-                                            &trusted_resume_registry,
-                                            credential,
-                                        ).await {
-                                            Ok(connection) => {
-                                                let rotated = connection.resume_credential.clone();
-                                                trusted_session = Some(connection);
-                                                DaemonResponse::ok(serde_json::json!({
-                                                    "bound": true,
-                                                    "connection_bound": true,
-                                                    "resume_credential": rotated,
-                                                }))
-                                            }
-                                            Err(error) => DaemonResponse::err(error, 77),
-                                        },
-                                        None => DaemonResponse::err(
-                                            "trusted_session_resume omitted resume credential",
-                                            65,
-                                        ),
-                                    }
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_call" => {
-                                let resp = match trusted_session.as_ref() {
-                                    Some(connection) => {
-                                        let name = req.name.unwrap_or_default();
-                                        let arguments = req.args.unwrap_or_else(|| {
-                                            serde_json::Value::Object(serde_json::Map::new())
-                                        });
-                                        match connection.session.call_tool(name, arguments.to_string()).await {
-                                            Ok(result) => match serde_json::from_str(&result.raw_json) {
-                                                Ok(value) => DaemonResponse::ok(value),
-                                                Err(error) => DaemonResponse::err(
-                                                    format!("trusted session returned invalid result: {error}"),
-                                                    70,
-                                                ),
-                                            },
-                                            Err(error) => DaemonResponse::err(error.to_string(), 77),
-                                        }
-                                    }
-                                    None => DaemonResponse::err(
-                                        "this accepted connection has no trusted session binding",
-                                        77,
-                                    ),
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_end" => {
-                                let resp = match trusted_session.as_ref() {
-                                    Some(connection) => match end_trusted_connection(connection).await {
-                                        Ok(()) => {
-                                            if let Some(connection) = trusted_session.take() {
-                                                connection.session.close();
-                                            }
-                                            DaemonResponse::ok(serde_json::json!({"closed": true}))
-                                        }
-                                        Err(error) => DaemonResponse::err(error, 77),
-                                    },
-                                    None => DaemonResponse::ok(serde_json::json!({"closed": true})),
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "sessions_list" => {
-                                let resp = DaemonResponse::ok(reg.operator_sessions_json());
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "session_begin" => {
-                                // The proxy's persistent control connection (see
-                                // the unix branch). Record the session_id so this
-                                // pipe instance's EOF / broken-pipe reaps the
-                                // session in the post-loop block below. ACK ok.
-                                if let Some(sid) = req.session_id.as_deref() {
-                                    control_session_id = Some(sid.to_owned());
-                                    active_proxy_sessions()
-                                        .lock()
-                                        .unwrap()
-                                        .insert(sid.to_owned());
-                                }
-                                let resp = DaemonResponse::ok(
-                                    serde_json::json!({"session_begin": true})
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "session_end" => {
-                                // Legacy back-compat (see the unix branch). Per-call
-                                // connection; control_session_id stays None so no
-                                // EOF double-fire. fire_session_end is idempotent.
-                                if let Some(sid) = req.session_id.as_deref() {
-                                    if reg.end_transport_sessions(sid) == 0 {
-                                        if let Err(error) = reg.end_session(sid).await {
-                                            tracing::warn!("legacy session_end failed: {error}");
-                                        }
-                                    }
-                                }
-                                let resp = DaemonResponse::ok(
-                                    serde_json::json!({"session_end": true})
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            other => {
-                                let resp = DaemonResponse::err(format!("Unknown method: {other}"), 65);
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                        }
-                    }
-
-                    // Reader EOF / ERROR_BROKEN_PIPE: named-pipe peer death on
-                    // graceful proxy exit AND kill -9. Reap the session if this
-                    // was the proxy's control connection (see the unix branch for
-                    // the full rationale). Per-call connections leave
-                    // control_session_id None.
-                    if let Some(sid) = control_session_id {
-                        active_proxy_sessions().lock().unwrap().remove(&sid);
-                        reg.end_transport_sessions(&sid);
-                    }
-                    if let Some(connection) = trusted_session {
-                        detach_trusted_connection(&trusted_resume_registry, connection).await;
-                    }
-                });
+                let (reader, writer) = tokio::io::split(server);
+                connection_tasks.spawn(authenticated_connection(
+                    reader, writer, sdk.clone(), trusted_host_connection,
+                    shutdown_tx.clone(), trusted_resume_registry.clone(),
+                    grant_coordinator.clone(),
+                ));
             }
             _ = &mut shutdown_rx => {
                 eprintln!("Cua Driver daemon shutting down.");
@@ -2410,7 +2044,6 @@ async fn serve_claimed_socket(
     // Accepted connections may still own SDK/session state after the listener
     // stops. Abort and join them before tearing down the SDK runtime.
     connection_tasks.shutdown().await;
-    release_active_proxy_sessions();
 
     if let Some(pid_path) = &pid_file_path {
         remove_owned_pid_file(pid_path);
@@ -2597,7 +2230,7 @@ mod pipe_release_tests {
 
 #[cfg(all(test, target_os = "windows"))]
 mod pipe_shutdown_tests {
-    use super::{active_proxy_sessions, serve_claimed_socket, PidFile};
+    use super::{serve_claimed_socket, PidFile};
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
@@ -2623,7 +2256,7 @@ mod pipe_shutdown_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn shutdown_drains_open_connections_and_releases_proxy_sessions() {
+    async fn shutdown_drains_open_control_connections() {
         let _guard = crate::test_runtime_lock().lock().await;
         let (_driver, sdk, _calls) = crate::probe_sdk().await;
         let pipe = format!(
@@ -2645,7 +2278,6 @@ mod pipe_shutdown_tests {
                 serde_json::json!({"method": "session_begin", "session_id": session}),
             )
             .await;
-            assert!(active_proxy_sessions().lock().unwrap().contains(&session));
             assert_eq!(
                 std::fs::read_to_string(&pid_file).unwrap(),
                 std::process::id().to_string()
@@ -2668,7 +2300,6 @@ mod pipe_shutdown_tests {
             .await
             .expect("shutdown closes connections it accepted");
         assert!(matches!(read, Ok(0) | Err(_)), "{read:?} {rest:?}");
-        assert!(!active_proxy_sessions().lock().unwrap().contains(&session));
         assert!(!pid_file.exists());
     }
 }
@@ -2809,7 +2440,6 @@ pub fn run_serve_cmd(
         socket_lock,
     ));
     rt.shutdown_timeout(std::time::Duration::from_secs(30));
-    cua_driver_core::session_authorization::release_configured_registry_for_shutdown();
     cua_driver_core::session::release_process_state_for_shutdown();
     if let Err(e) = result {
         eprintln!("cua-driver serve error: {e}");
@@ -2927,18 +2557,18 @@ pub fn run_stop_cmd(socket_path: &str) {
         Ok(StopOutcome::Stopped) => wait_for_release(socket_path),
         Ok(StopOutcome::NotRunning(presence)) => {
             report_not_serving(socket_path, presence);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         Ok(StopOutcome::StillStarting) => {
             eprintln!(
                 "Cua Driver daemon on {socket_path} is still starting after {}s; run `cua-driver stop` again",
                 STOP_STARTING_WAIT.as_secs()
             );
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         Err(e) => {
             eprintln!("stop: {e}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -2980,7 +2610,7 @@ pub(crate) fn wait_for_release(socket_path: &str) {
         }
         if std::time::Instant::now() >= deadline {
             eprintln!("Cua Driver daemon did not release socket within 2s");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -3009,7 +2639,7 @@ pub fn run_status_cmd(socket_path: &str, pid_file_path: Option<&str>) {
                 "  hint: the named pipe accepts only the Windows account that owns the daemon. \
                  Run `whoami /user` in this shell and in the interactive desktop; the SIDs must match."
             );
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         println!("Cua Driver daemon is running");
         println!("  socket: {socket_path}");
@@ -3028,6 +2658,9 @@ pub fn run_status_cmd(socket_path: &str, pid_file_path: Option<&str>) {
         }
         if let Ok(response) = response {
             if let Some(status) = response.result {
+                if let Some(line) = format_capture_ready_status(&status) {
+                    println!("  {line}");
+                }
                 println!(
                     "  permission mode: {} ({})",
                     status["permission_mode"].as_str().unwrap_or("invalid"),
@@ -3064,6 +2697,12 @@ pub fn run_status_cmd(socket_path: &str, pid_file_path: Option<&str>) {
                         .as_str()
                         .unwrap_or("unavailable")
                 );
+                let grant_lines = crate::grant::format_grants_for_status(&status);
+                if grant_lines.is_empty() {
+                    println!("  active grants: none");
+                } else {
+                    println!("  active grants: {}", grant_lines.join("; "));
+                }
                 println!(
                     "  capability manifest: configured={}, approved_at_startup={}, valid={}",
                     status["capability_manifest_configured"]
@@ -3089,7 +2728,29 @@ pub fn run_status_cmd(socket_path: &str, pid_file_path: Option<&str>) {
         }
     } else {
         report_not_serving(socket_path, presence);
-        std::process::exit(1);
+        crate::cli::exit(1);
+    }
+}
+
+fn format_capture_ready_status(status: &serde_json::Value) -> Option<String> {
+    let ready = status.get("capture_ready")?.as_bool()?;
+    let reason = status
+        .get("capture_ready_reason")
+        .and_then(serde_json::Value::as_str);
+    let warmup_ms = status
+        .get("capture_warmup_ms")
+        .and_then(serde_json::Value::as_u64);
+    let mut details = Vec::new();
+    if let Some(reason) = reason {
+        details.push(reason.to_owned());
+    }
+    if let Some(ms) = warmup_ms {
+        details.push(format!("warmup_ms={ms}"));
+    }
+    if details.is_empty() {
+        Some(format!("capture_ready: {ready}"))
+    } else {
+        Some(format!("capture_ready: {ready} ({})", details.join(", ")))
     }
 }
 
@@ -3181,18 +2842,30 @@ pub fn run_sessions_list_cmd(socket_path: &str, json: bool) {
                     .error
                     .unwrap_or_else(|| "session listing failed".to_owned())
             );
-            std::process::exit(response.exit_code.unwrap_or(1));
+            crate::cli::exit(response.exit_code.unwrap_or(1));
         }
         Err(error) => {
             eprintln!("session listing failed: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
 
-/// Revoke one authorization/session scope or every live scope. This local
-/// control is intentionally deny-only and never accepts a grant token.
-pub fn run_revoke_cmd(socket_path: &str, session: Option<&str>, all: bool) {
+/// Revoke one authorization/session scope, one runtime grant, or every live
+/// scope and grant. This local control is intentionally deny-only and never
+/// accepts a grant token.
+pub fn run_revoke_cmd(
+    socket_path: &str,
+    session: Option<&str>,
+    all: bool,
+    grant: Option<&str>,
+    browsers: &[String],
+    json_out: bool,
+) {
+    if let Some(grant) = grant {
+        crate::grant::run_revoke_grant(socket_path, grant, browsers, json_out);
+        return;
+    }
     let request = DaemonRequest {
         method: "revoke_authorization".to_owned(),
         name: None,
@@ -3208,10 +2881,20 @@ pub fn run_revoke_cmd(socket_path: &str, session: Option<&str>, all: bool) {
     match send_request(socket_path, &request) {
         Ok(response) if response.ok => {
             let result = response.result.unwrap_or_default();
-            println!(
-                "Revoked {} authorization scope(s).",
-                result["revoked"].as_u64().unwrap_or(0)
-            );
+            if json_out {
+                println!("{}", serde_json::to_string(&result).unwrap());
+                return;
+            }
+            let revoked = result["revoked"].as_u64().unwrap_or(0);
+            if let Some(revoked_grants) = result["revoked_grants"].as_u64() {
+                if revoked_grants > 0 {
+                    println!(
+                        "Revoked {revoked} authorization scope(s) and {revoked_grants} grant(s)."
+                    );
+                    return;
+                }
+            }
+            println!("Revoked {revoked} authorization scope(s).");
         }
         Ok(response) => {
             eprintln!(
@@ -3220,11 +2903,11 @@ pub fn run_revoke_cmd(socket_path: &str, session: Option<&str>, all: bool) {
                     .error
                     .unwrap_or_else(|| "authorization revocation failed".to_owned())
             );
-            std::process::exit(response.exit_code.unwrap_or(1));
+            crate::cli::exit(response.exit_code.unwrap_or(1));
         }
         Err(error) => {
             eprintln!("authorization revocation failed: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -3674,6 +3357,558 @@ mod presence_tests {
     }
 }
 
+#[cfg(test)]
+mod grant_ipc_policy_tests {
+    use super::check_grant_ipc_allowed;
+    use cua_driver_core::authorization::PermissionMode;
+
+    #[test]
+    fn grant_ipc_policy_gate_rejects_wrong_mode_embedded_non_host_and_non_fresh() {
+        assert!(check_grant_ipc_allowed(Ok(PermissionMode::Standard), false, false, true).is_ok());
+        assert!(check_grant_ipc_allowed(Ok(PermissionMode::Standard), true, true, true).is_ok());
+        for (mode, embedded, trusted, fresh) in [
+            (Ok(PermissionMode::Bounded), false, false, true),
+            (Ok(PermissionMode::Unrestricted), false, false, true),
+            (Err("bad mode".to_owned()), false, false, true),
+            (Ok(PermissionMode::Standard), true, false, true),
+            (Ok(PermissionMode::Standard), false, false, false),
+            (Ok(PermissionMode::Standard), true, true, false),
+        ] {
+            let err = check_grant_ipc_allowed(mode, embedded, trusted, fresh).unwrap_err();
+            assert!(!err.ok);
+            assert_eq!(err.exit_code, Some(77), "{err:?}");
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod grant_ipc_tests {
+    use super::{
+        authenticated_connection, DaemonRequest, DaemonResponse, GrantChallengeKind,
+        GrantCoordinator, PendingGrantChallenge,
+    };
+    use cua_driver_core::authorization::GrantScope;
+    use cua_driver_core::browser::BrowserProduct;
+    use serde_json::json;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    struct ClearGrants;
+    impl Drop for ClearGrants {
+        fn drop(&mut self) {
+            let _ = cua_driver_core::authorization::revoke_all_grants();
+        }
+    }
+
+    fn req(method: &str, name: Option<&str>, args: Option<serde_json::Value>) -> DaemonRequest {
+        DaemonRequest {
+            method: method.to_owned(),
+            name: name.map(str::to_owned),
+            args,
+            session_id: None,
+            observation_origin: None,
+            client_kind: None,
+        }
+    }
+
+    async fn exchange(
+        client: &mut BufReader<tokio::net::UnixStream>,
+        request: &DaemonRequest,
+    ) -> DaemonResponse {
+        let mut line = serde_json::to_vec(request).unwrap();
+        line.push(b'\n');
+        client.get_mut().write_all(&line).await.unwrap();
+        client.get_mut().flush().await.unwrap();
+        let mut reply = String::new();
+        let n = client.read_line(&mut reply).await.unwrap();
+        assert!(n > 0, "daemon closed connection unexpectedly");
+        serde_json::from_str(&reply).unwrap()
+    }
+
+    fn spawn_conn(
+        sdk: Arc<crate::sdk_adapter::SdkAdapter>,
+        trusted_host: bool,
+        coordinator: GrantCoordinator,
+    ) -> (
+        BufReader<tokio::net::UnixStream>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let (reader, writer) = server.into_split();
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
+        let shutdown = Arc::new(tokio::sync::Mutex::new(Some(shutdown_tx)));
+        let resumes = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let handle = tokio::spawn(authenticated_connection(
+            reader,
+            writer,
+            sdk,
+            trusted_host,
+            shutdown,
+            resumes,
+            coordinator,
+        ));
+        (BufReader::new(client), handle)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn grant_ipc_challenge_and_revocation_security_boundary() {
+        let _runtime_guard = crate::test_runtime_lock().lock().await;
+        let _clear = ClearGrants;
+        let _ = cua_driver_core::authorization::revoke_all_grants();
+
+        let (_driver, sdk, _calls) = crate::probe_sdk().await;
+        let coordinator = GrantCoordinator::new();
+        let (mut client, handle) = spawn_conn(sdk.clone(), false, coordinator.clone());
+
+        // 1. Missing challenge is refused with exit 77.
+        let missing = exchange(
+            &mut client,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({"grant": "existing-profile"})),
+            ),
+        )
+        .await;
+        assert!(!missing.ok);
+        assert_eq!(missing.exit_code, Some(77), "{missing:?}");
+
+        // 2. Forged `confirmed: true` is rejected.
+        let forged = exchange(
+            &mut client,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({"grant": "existing-profile", "confirmed": true})),
+            ),
+        )
+        .await;
+        assert!(!forged.ok, "{forged:?}");
+        assert!(!cua_driver_core::authorization::has_any_active_grant(
+            "existing_profile"
+        ));
+
+        // 3. Wrong code is refused and burns the single-use challenge so replay fails.
+        let ch = exchange(
+            &mut client,
+            &req(
+                "grant_challenge",
+                None,
+                Some(json!({"grant": "existing-profile", "browsers": ["chrome"], "ttl": "30m"})),
+            ),
+        )
+        .await;
+        assert!(ch.ok, "{ch:?}");
+        let ch_val = ch.result.unwrap();
+        assert_eq!(ch_val["method"], "tty_code");
+        let ch_id = ch_val["challenge_id"].as_str().unwrap().to_owned();
+        let code = ch_val["code"].as_str().unwrap().to_owned();
+        assert_eq!(code.len(), super::GRANT_CODE_LEN);
+
+        let wrong = exchange(
+            &mut client,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({
+                    "grant": "existing-profile",
+                    "browsers": ["chrome"],
+                    "ttl": "30m",
+                    "challenge_id": ch_id,
+                    "confirmation_code": "WRONG999",
+                })),
+            ),
+        )
+        .await;
+        assert!(!wrong.ok);
+        assert_eq!(wrong.exit_code, Some(77), "{wrong:?}");
+
+        let replay = exchange(
+            &mut client,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({
+                    "grant": "existing-profile",
+                    "browsers": ["chrome"],
+                    "ttl": "30m",
+                    "challenge_id": ch_id,
+                    "confirmation_code": code,
+                })),
+            ),
+        )
+        .await;
+        assert!(!replay.ok);
+        assert_eq!(replay.exit_code, Some(77), "{replay:?}");
+
+        // 4. Scope mismatch is refused and burns the challenge.
+        let ch = exchange(
+            &mut client,
+            &req(
+                "grant_challenge",
+                None,
+                Some(json!({"grant": "existing-profile", "browsers": ["chrome"]})),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+        let mismatch = exchange(
+            &mut client,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({
+                    "grant": "existing-profile",
+                    "browsers": ["edge"],
+                    "challenge_id": ch["challenge_id"],
+                    "confirmation_code": ch["code"],
+                })),
+            ),
+        )
+        .await;
+        assert!(!mismatch.ok);
+        assert_eq!(mismatch.exit_code, Some(77), "{mismatch:?}");
+
+        // 5. Expired challenge is refused.
+        coordinator.0.challenges.lock().await.insert(
+            "gc-expired".to_owned(),
+            PendingGrantChallenge {
+                grant: "existing_profile",
+                scope: GrantScope::All,
+                ttl: None,
+                kind: GrantChallengeKind::TtyCode("ABCDEFGH".to_owned()),
+                expires_at: Instant::now() - Duration::from_secs(1),
+            },
+        );
+        let expired = exchange(
+            &mut client,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({
+                    "grant": "existing-profile",
+                    "challenge_id": "gc-expired",
+                    "confirmation_code": "ABCDEFGH",
+                })),
+            ),
+        )
+        .await;
+        assert!(!expired.ok);
+        assert_eq!(expired.exit_code, Some(77), "{expired:?}");
+
+        // 6. Concurrent confirmation attempts are serialized (exit 75 when busy).
+        {
+            let _held = coordinator.0.confirm_lock.lock().await;
+            let busy = exchange(
+                &mut client,
+                &req(
+                    "grant_challenge",
+                    None,
+                    Some(json!({"grant": "existing-profile"})),
+                ),
+            )
+            .await;
+            assert!(!busy.ok);
+            assert_eq!(busy.exit_code, Some(75), "{busy:?}");
+        }
+
+        // 7. Valid scoped grant succeeds and hides from legacy launch_grants.
+        let ch = exchange(
+            &mut client,
+            &req(
+                "grant_challenge",
+                None,
+                Some(json!({"grant": "existing-profile", "browsers": ["chrome", "edge"]})),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+        let granted = exchange(
+            &mut client,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({
+                    "grant": "existing-profile",
+                    "browsers": ["chrome", "edge"],
+                    "challenge_id": ch["challenge_id"],
+                    "confirmation_code": ch["code"].as_str().unwrap().to_ascii_lowercase(),
+                })),
+            ),
+        )
+        .await;
+        assert!(granted.ok, "{granted:?}");
+        assert_eq!(granted.result.unwrap()["status"], "granted");
+
+        let status = exchange(&mut client, &req("authorization_status", None, None))
+            .await
+            .result
+            .unwrap();
+        assert_eq!(status["launch_grants"], json!([]));
+        assert_eq!(
+            status["active_grants"][0]["products"],
+            json!(["chrome", "edge"])
+        );
+
+        // 8. Scoped revoke removes only Chrome.
+        let rev_chrome = exchange(
+            &mut client,
+            &req(
+                "revoke_authorization",
+                None,
+                Some(json!({"grant": "existing-profile", "browsers": ["chrome"]})),
+            ),
+        )
+        .await;
+        assert!(rev_chrome.ok, "{rev_chrome:?}");
+        assert_eq!(rev_chrome.result.unwrap()["revoked"], 1);
+        assert!(!cua_driver_core::authorization::grant_covers_product(
+            "existing_profile",
+            Some(BrowserProduct::GoogleChrome)
+        ));
+        assert!(cua_driver_core::authorization::grant_covers_product(
+            "existing_profile",
+            Some(BrowserProduct::MicrosoftEdge)
+        ));
+
+        // 9. Grant `all`, reject single-browser revoke, then `revoke_authorization {all: true}`.
+        let ch = exchange(
+            &mut client,
+            &req(
+                "grant_challenge",
+                None,
+                Some(json!({"grant": "existing-profile"})),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+        assert!(
+            exchange(
+                &mut client,
+                &req(
+                    "grant_authorization",
+                    None,
+                    Some(json!({
+                        "grant": "existing-profile",
+                        "challenge_id": ch["challenge_id"],
+                        "confirmation_code": ch["code"],
+                    })),
+                ),
+            )
+            .await
+            .ok
+        );
+        let bad_rev = exchange(
+            &mut client,
+            &req(
+                "revoke_authorization",
+                None,
+                Some(json!({"grant": "existing-profile", "browsers": ["edge"]})),
+            ),
+        )
+        .await;
+        assert!(!bad_rev.ok);
+        assert_eq!(bad_rev.exit_code, Some(64), "{bad_rev:?}");
+
+        // 10. MCP `call` cannot reach grant RPC methods.
+        for tool in ["grant", "grant_challenge", "grant_authorization"] {
+            let called = exchange(&mut client, &req("call", Some(tool), Some(json!({})))).await;
+            assert!(!called.ok, "{tool} must not be callable as a tool");
+            assert_eq!(called.exit_code, Some(64), "{tool}: {called:?}");
+        }
+
+        // 11. Connection that already bound a session is refused (not fresh).
+        let mut begin = req("session_begin", None, None);
+        begin.session_id = Some("bound-sess".to_owned());
+        assert!(exchange(&mut client, &begin).await.ok);
+        let non_fresh = exchange(
+            &mut client,
+            &req(
+                "grant_challenge",
+                None,
+                Some(json!({"grant": "existing-profile"})),
+            ),
+        )
+        .await;
+        assert!(!non_fresh.ok);
+        assert_eq!(non_fresh.exit_code, Some(77), "{non_fresh:?}");
+
+        // 12. `revoke_authorization {all: true}` clears both sessions and grants.
+        let rev_all = exchange(
+            &mut client,
+            &req("revoke_authorization", None, Some(json!({"all": true}))),
+        )
+        .await;
+        assert!(rev_all.ok, "{rev_all:?}");
+        let rev_val = rev_all.result.unwrap();
+        assert!(rev_val["revoked"].is_u64());
+        assert_eq!(rev_val["revoked_grants"], 1);
+        assert!(!cua_driver_core::authorization::has_any_active_grant(
+            "existing_profile"
+        ));
+
+        drop(client);
+        let _ = handle.await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn macos_local_auth_approve_deny_and_tty_fallback() {
+        let _runtime_guard = crate::test_runtime_lock().lock().await;
+        let _clear = ClearGrants;
+        let _ = cua_driver_core::authorization::revoke_all_grants();
+        let (_driver, sdk, _calls) = crate::probe_sdk().await;
+
+        // CheckDenied -> fail closed with exit 77 on challenge instead of falling back to tty_code
+        let denied_check_coord =
+            GrantCoordinator::with_test_local_auth(super::TestLocalAuthMode::CheckDenied);
+        let (mut c, h) = spawn_conn(sdk.clone(), false, denied_check_coord);
+        let ch_denied = exchange(
+            &mut c,
+            &req(
+                "grant_challenge",
+                None,
+                Some(json!({"grant": "existing-profile"})),
+            ),
+        )
+        .await;
+        assert!(!ch_denied.ok, "{ch_denied:?}");
+        assert_eq!(ch_denied.exit_code, Some(77));
+        assert!(ch_denied.result.is_none());
+        assert!(!cua_driver_core::authorization::has_any_active_grant(
+            "existing_profile"
+        ));
+        drop(c);
+        let _ = h.await;
+
+        // Deny
+        let deny_coord = GrantCoordinator::with_test_local_auth(super::TestLocalAuthMode::Deny);
+        let (mut c, h) = spawn_conn(sdk.clone(), false, deny_coord);
+        let ch = exchange(
+            &mut c,
+            &req(
+                "grant_challenge",
+                None,
+                Some(json!({"grant": "existing-profile"})),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(ch["method"], "local_authentication");
+        let denied = exchange(
+            &mut c,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({"grant": "existing-profile", "challenge_id": ch["challenge_id"]})),
+            ),
+        )
+        .await;
+        assert!(!denied.ok);
+        assert_eq!(denied.exit_code, Some(77));
+        assert!(!cua_driver_core::authorization::has_any_active_grant(
+            "existing_profile"
+        ));
+        drop(c);
+        let _ = h.await;
+
+        // Approve
+        let ok_coord = GrantCoordinator::with_test_local_auth(super::TestLocalAuthMode::Approve);
+        let (mut c, h) = spawn_conn(sdk.clone(), false, ok_coord);
+        let ch = exchange(
+            &mut c,
+            &req(
+                "grant_challenge",
+                None,
+                Some(json!({"grant": "existing-profile"})),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(ch["method"], "local_authentication");
+        let ok = exchange(
+            &mut c,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({"grant": "existing-profile", "challenge_id": ch["challenge_id"]})),
+            ),
+        )
+        .await;
+        assert!(ok.ok, "{ok:?}");
+        assert!(cua_driver_core::authorization::launch_grant_enabled(
+            "existing_profile"
+        ));
+        let _ = cua_driver_core::authorization::revoke_all_grants();
+        drop(c);
+        let _ = h.await;
+
+        // EvaluateUnavailable -> falls back to daemon-issued tty_code challenge (never silent-allow)
+        let fb_coord =
+            GrantCoordinator::with_test_local_auth(super::TestLocalAuthMode::EvaluateUnavailable);
+        let (mut c, h) = spawn_conn(sdk, false, fb_coord);
+        let ch = exchange(
+            &mut c,
+            &req(
+                "grant_challenge",
+                None,
+                Some(json!({"grant": "existing-profile", "browsers": ["brave"]})),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+        let fallback = exchange(
+            &mut c,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({
+                    "grant": "existing-profile",
+                    "browsers": ["brave"],
+                    "challenge_id": ch["challenge_id"],
+                })),
+            ),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(fallback["status"], "challenge_required");
+        assert_eq!(fallback["method"], "tty_code");
+        assert!(!cua_driver_core::authorization::has_any_active_grant(
+            "existing_profile"
+        ));
+        let completed = exchange(
+            &mut c,
+            &req(
+                "grant_authorization",
+                None,
+                Some(json!({
+                    "grant": "existing-profile",
+                    "browsers": ["brave"],
+                    "challenge_id": fallback["challenge_id"],
+                    "confirmation_code": fallback["code"],
+                })),
+            ),
+        )
+        .await;
+        assert!(completed.ok, "{completed:?}");
+        assert!(cua_driver_core::authorization::grant_covers_product(
+            "existing_profile",
+            Some(BrowserProduct::Brave)
+        ));
+        drop(c);
+        let _ = h.await;
+    }
+}
+
 #[cfg(all(test, unix))]
 mod gate_tests {
     //! Ended-session resurrection guard wired into the `call` dispatch.
@@ -3769,7 +4004,6 @@ mod gate_tests {
                 },
                 host_owns_permission_ux: false,
                 host_bundle_id: None,
-                claude_code_compatibility: false,
                 prepare_desktop_environment: false,
                 register_host_tools: Some(register_probe),
                 authorization_host: None,
@@ -4017,7 +4251,6 @@ mod gate_tests {
                 },
                 host_owns_permission_ux: false,
                 host_bundle_id: None,
-                claude_code_compatibility: false,
                 prepare_desktop_environment: false,
                 register_host_tools: Some(register_probe),
                 authorization_host: None,
@@ -4147,7 +4380,6 @@ mod gate_tests {
                 },
                 host_owns_permission_ux: false,
                 host_bundle_id: None,
-                claude_code_compatibility: false,
                 prepare_desktop_environment: false,
                 register_host_tools: Some(register_probe),
                 authorization_host: None,
@@ -4341,7 +4573,7 @@ mod permission_gate_tests {
         let probe = |session| {
             request(
                 "call",
-                Some("get_screen_size"),
+                Some("list_windows"),
                 Some(serde_json::json!({})),
                 session,
             )
@@ -4451,7 +4683,7 @@ mod permission_gate_tests {
     async fn a_late_grant_reopens_tool_calls_without_a_restart() {
         let _guard = crate::test_runtime_lock().lock().await;
         let (driver, _sdk, calls) = crate::probe_sdk().await;
-        let call = || driver.call_tool("get_screen_size".into(), "{}".into());
+        let call = || driver.call_tool("list_windows".into(), "{}".into());
         let refused = |result: cua_driver_sdk::ToolResult| {
             let value: serde_json::Value = serde_json::from_str(&result.raw_json).unwrap();
             refusal_code(&value) == Some("permissions_pending")
@@ -4487,7 +4719,6 @@ mod permission_gate_tests {
             ttl_seconds: 60,
             idle_ttl_seconds: 30,
             capability_manifest_path: None,
-            bounded_manifest_path: None,
         };
         // The `trusted_session_call` arm calls this bound session directly.
         let connection = bind_trusted_connection(&sdk, options, "trusted-pending".into())
@@ -4495,7 +4726,7 @@ mod permission_gate_tests {
         let call = || {
             connection
                 .session
-                .call_tool("get_screen_size".into(), "{}".into())
+                .call_tool("list_windows".into(), "{}".into())
         };
 
         driver.set_awaiting_permissions(true);
@@ -4628,18 +4859,13 @@ mod permission_gate_tests {
                     ttl_seconds: 60,
                     idle_ttl_seconds: 30,
                     capability_manifest_path: None,
-                    bounded_manifest_path: None,
                 })
                 .unwrap(),
             ),
         );
         assert!(bound.ok, "parent peer must bind: {:?}", bound.error);
 
-        let pending = tool_result(send(
-            "trusted_session_call",
-            Some("get_screen_size"),
-            probe(),
-        ));
+        let pending = tool_result(send("trusted_session_call", Some("list_windows"), probe()));
         assert_eq!(refusal_code(&pending), Some("permissions_pending"));
 
         let mut stdin = child.0.stdin.take().unwrap();
@@ -4647,11 +4873,7 @@ mod permission_gate_tests {
         // A refused call never reaches the tool, so polling keeps the
         // child's exactly-once count meaningful.
         let opened = loop {
-            let result = tool_result(send(
-                "trusted_session_call",
-                Some("get_screen_size"),
-                probe(),
-            ));
+            let result = tool_result(send("trusted_session_call", Some("list_windows"), probe()));
             if refusal_code(&result) != Some("permissions_pending") {
                 break result;
             }
@@ -4697,25 +4919,12 @@ mod telemetry_routing_tests {
     fn request(origin: Option<ToolObservationOrigin>) -> DaemonRequest {
         DaemonRequest {
             method: "call".into(),
-            name: Some("browser_click".into()),
+            name: Some("browser_cdp".into()),
             args: Some(serde_json::json!({})),
             session_id: Some("bounded-session".into()),
             observation_origin: origin,
             client_kind: None,
         }
-    }
-
-    #[test]
-    fn observation_origin_selects_exactly_one_transport() {
-        assert_eq!(
-            daemon_observation_transport(&request(Some(ToolObservationOrigin::McpProxy))),
-            Some(crate::telemetry::Transport::McpStdio)
-        );
-        assert_eq!(
-            daemon_observation_transport(&request(Some(ToolObservationOrigin::Direct))),
-            Some(crate::telemetry::Transport::Daemon)
-        );
-        assert_eq!(daemon_observation_transport(&request(None)), None);
     }
 
     #[test]
@@ -4751,7 +4960,6 @@ mod trusted_resume_tests {
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
                 capability_manifest_path: None,
-                bounded_manifest_path: None,
             },
             transport_session: transport_session.into(),
             expires_at,
@@ -4825,12 +5033,14 @@ mod connection_reaping_tests {
 
 #[cfg(test)]
 mod service_authorization_status_tests {
-    use super::service_authorization_status;
+    use super::{format_capture_ready_status, service_authorization_status};
 
     #[test]
     fn only_an_embedded_authenticated_service_reports_binding_ready() {
         let standalone = service_authorization_status(false);
         assert_eq!(standalone["session_mode_delegation_ready"], false);
+        #[cfg(target_os = "macos")]
+        assert_eq!(standalone["capture_ready"], false);
 
         let embedded = service_authorization_status(true);
         assert_eq!(embedded["session_mode_delegation_enabled"], true);
@@ -4844,30 +5054,38 @@ mod service_authorization_status_tests {
             "authenticated_embedded_host_connection"
         );
     }
-}
-
-#[cfg(test)]
-mod session_boundary_tests {
-    use super::{active_proxy_sessions, inject_browser_approvals};
-    use cua_driver_core::browser::download::MCP_HOST_DOWNLOAD_APPROVAL_ARG;
-    use serde_json::json;
 
     #[test]
-    fn browser_download_approval_requires_a_live_proxy_session() {
-        // Daemon shutdown tests clear the shared proxy-session set.
-        let _guard = crate::test_runtime_lock().blocking_lock();
-        let session = "approval-boundary-test";
-        let mut raw_download = json!({"destination_root": "/private/path"});
-        inject_browser_approvals("browser_download", &mut raw_download, Some(session));
-        assert!(raw_download.get(MCP_HOST_DOWNLOAD_APPROVAL_ARG).is_none());
-
-        active_proxy_sessions()
-            .lock()
-            .unwrap()
-            .insert(session.to_owned());
-        let mut proxy_download = json!({"destination_root": "/private/path"});
-        inject_browser_approvals("browser_download", &mut proxy_download, Some(session));
-        active_proxy_sessions().lock().unwrap().remove(session);
-        assert_eq!(proxy_download[MCP_HOST_DOWNLOAD_APPROVAL_ARG], true);
+    fn capture_ready_status_line_formats_reason_and_warmup_ms() {
+        assert_eq!(format_capture_ready_status(&serde_json::json!({})), None);
+        assert_eq!(
+            format_capture_ready_status(&serde_json::json!({"capture_ready": true})).as_deref(),
+            Some("capture_ready: true")
+        );
+        assert_eq!(
+            format_capture_ready_status(&serde_json::json!({
+                "capture_ready": true,
+                "capture_warmup_ms": 184
+            }))
+            .as_deref(),
+            Some("capture_ready: true (warmup_ms=184)")
+        );
+        assert_eq!(
+            format_capture_ready_status(&serde_json::json!({
+                "capture_ready": false,
+                "capture_ready_reason": "warming"
+            }))
+            .as_deref(),
+            Some("capture_ready: false (warming)")
+        );
+        assert_eq!(
+            format_capture_ready_status(&serde_json::json!({
+                "capture_ready": false,
+                "capture_ready_reason": "probe_timed_out",
+                "capture_warmup_ms": 10000
+            }))
+            .as_deref(),
+            Some("capture_ready: false (probe_timed_out, warmup_ms=10000)")
+        );
     }
 }

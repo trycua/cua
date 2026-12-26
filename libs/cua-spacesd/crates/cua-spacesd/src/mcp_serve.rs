@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Streamable-HTTP MCP transport that serves cua-driver's OWN MCP over this
-//! daemon's embedded cua-driver registry.
+//! daemon's embedded cua-driver.
 //!
 //! This is how an agent drives the window it is streaming without a bespoke
 //! routing layer: it talks to cua-driver's real MCP (`tools/list` + `tools/call`
@@ -25,38 +25,38 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::Router;
+use cua_driver_core::driver_surface::DriverSurface;
 use cua_driver_core::protocol::{Request, Response};
 use cua_driver_core::server::handle_request;
-use cua_driver_core::tool::ToolRegistry;
 
 #[derive(Clone)]
 struct McpState {
-    registry: Arc<ToolRegistry>,
+    driver: Arc<DriverSurface>,
     token: Option<String>,
 }
 
-/// Serve cua-driver's MCP on `addr` over `registry`. Returns once the listener
+/// Serve cua-driver's MCP on `addr` over `driver`. Returns once the listener
 /// is bound; runs until the process exits.
 pub async fn serve_mcp(
     addr: SocketAddr,
-    registry: Arc<ToolRegistry>,
+    driver: Arc<DriverSurface>,
     token: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    serve_mcp_listener(listener, registry, token).await
+    serve_mcp_listener(listener, driver, token).await
 }
 
 /// Serves an already bound listener (see [`serve_mcp`]).
 pub async fn serve_mcp_listener(
     listener: tokio::net::TcpListener,
-    registry: Arc<ToolRegistry>,
+    driver: Arc<DriverSurface>,
     token: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let token = token.filter(|t| !t.is_empty());
     if token.is_none() && !listener.local_addr()?.ip().is_loopback() {
         return Err("a non-loopback MCP listener requires a token".into());
     }
-    let state = McpState { registry, token };
+    let state = McpState { driver, token };
     let app = Router::new()
         .route("/mcp", post(dispatch))
         .with_state(state);
@@ -117,9 +117,7 @@ async fn dispatch(
         return StatusCode::OK.into_response();
     }
     let id = req.id.take().unwrap_or(serde_json::Value::Null);
-    // cua-driver now implements ToolProvider on ToolRegistry itself rather than
-    // on Arc<ToolRegistry>, so hand over the inner registry.
-    let response = handle_request(req, id, state.registry.as_ref()).await;
+    let response = handle_request(req, id, state.driver.as_ref()).await;
     json(&response)
 }
 

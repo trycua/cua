@@ -244,15 +244,7 @@ remote app shares) until the desktop services cover them.
 [Remote app shares](docs/remote-app-shares.md) and
 [Native app client](docs/native-app-client.md) describe them.
 
-## Design notes
-
-[`docs/`](docs) holds the imported design history: [architecture](docs/architecture.md),
-[protocol v1](docs/protocol-v1.md) (media wire v2 changes are in
-[`MEDIA.md`](../cua/proto/MEDIA.md)), the [low-latency plan](docs/low-latency-plan.md),
-[streaming design notes](docs/streaming-design-notes.md) and the
-[cua-driver integration plan](docs/cua-driver-integration-plan.md). They record
-decisions at the time they were written; this README and the crate READMEs describe
-current behavior.
+See [protocol v1](docs/protocol-v1.md) and [media wire v2](../cua/proto/MEDIA.md).
 
 ## License
 

@@ -9,42 +9,703 @@
 //! startup and cannot be changed by a tool call or transport argument.
 
 use std::collections::BTreeSet;
-use std::sync::OnceLock;
+#[cfg(test)]
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::authority::{compile_policy_once, compiled_policy, sessions};
+use crate::browser::BrowserProduct;
+use crate::policy::AuthorizationError;
+use crate::session::{register_grant_change_hook, GrantChangeHook, HookRegistration};
+use crate::session_authorization::EffectiveAuthorizationContext;
+use crate::session_manifest::ManifestDecision;
 
 pub const PERMISSION_MODE_ENV: &str = "CUA_DRIVER_PERMISSION_MODE";
 pub const DANGEROUS_BYPASS_ENV: &str = "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS";
 pub const DISABLE_UNRESTRICTED_ENV: &str = "CUA_DRIVER_DISABLE_UNRESTRICTED";
 pub const RISK_METADATA_VERSION: &str = "1";
 
-static LAUNCH_GRANTS: OnceLock<BTreeSet<String>> = OnceLock::new();
+/// Shortest allowed live-grant TTL (1 second).
+pub const MIN_GRANT_TTL: Duration = Duration::from_secs(1);
+/// Longest allowed live-grant TTL (24 hours).
+pub const MAX_GRANT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Install immutable launcher grants before the action runtime is created.
-///
-/// These grants are process-local trusted configuration. They are never read
-/// from environment variables or accepted from tool arguments.
-pub fn configure_launch_grants(grants: &[String]) -> Result<(), String> {
-    let mut normalized = BTreeSet::new();
-    for grant in grants {
-        match grant.trim() {
-            "existing-profile" | "existing_profile" => {
-                normalized.insert("existing_profile".to_owned());
-            }
-            "" => return Err("launch grant cannot be empty".to_owned()),
-            other => return Err(format!("unknown launch grant '{other}'")),
-        }
-    }
-    LAUNCH_GRANTS
-        .set(normalized)
-        .map_err(|_| "launch grants were already configured".to_owned())
+/// Browser scope covered by a runtime grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantScope {
+    All,
+    Products(BTreeSet<BrowserProduct>),
 }
 
+/// How an active runtime grant was installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantSource {
+    Startup,
+    Live,
+}
+
+/// One in-memory authorization grant entry. Never persisted to disk and never
+/// populated from environment variables or tool arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantEntry {
+    pub kind: &'static str,
+    pub scope: GrantScope,
+    pub source: GrantSource,
+    pub granted_at_unix_ms: u64,
+    pub expires_at: Option<Instant>,
+    pub expires_at_unix_ms: Option<u64>,
+}
+
+/// Public, content-free summary of one active grant in `authorization_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantStatus {
+    pub grant: String,
+    pub scope: String,
+    pub products: Vec<String>,
+    pub source: GrantSource,
+    pub granted_at_unix_ms: u64,
+    pub expires_at_unix_ms: Option<u64>,
+    pub expires_in_seconds: Option<u64>,
+}
+
+/// Process-local in-memory grant table, stored inside [`crate::session::SessionTable`]
+/// under the single [`crate::authority`] lock.
+#[derive(Debug, Default)]
+pub(crate) struct GrantStore {
+    pub(crate) startup_configured: bool,
+    pub(crate) entries: Vec<GrantEntry>,
+}
+
+fn now_unix_ms() -> u64 {
+    u64::try_from(crate::session_manifest::now_unix_ms()).unwrap_or(u64::MAX)
+}
+
+fn validate_grant_ttl(ttl: Duration) -> Result<Duration, String> {
+    if !(MIN_GRANT_TTL..=MAX_GRANT_TTL).contains(&ttl) {
+        return Err("grant TTL must be between 1s and 24h".to_owned());
+    }
+    Ok(ttl)
+}
+
+/// Parse and validate a live-grant TTL string (such as `30m` or `8h`).
+pub fn parse_grant_ttl(raw: &str) -> Result<Duration, String> {
+    let duration = crate::session_manifest::parse_duration(raw)?;
+    validate_grant_ttl(duration)
+}
+
+fn validate_products(products: &BTreeSet<BrowserProduct>) -> Result<(), String> {
+    if products.is_empty() {
+        return Err("browser grant scope cannot be empty".to_owned());
+    }
+    for product in products {
+        if product.cli_name().is_none() {
+            return Err(format!(
+                "browser '{product:?}' does not support existing-profile grants"
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl GrantEntry {
+    fn is_expired(&self, now: Instant) -> bool {
+        self.expires_at.is_some_and(|expires| expires <= now)
+    }
+
+    fn covers(&self, product: Option<BrowserProduct>) -> bool {
+        match (&self.scope, product) {
+            (GrantScope::All, _) => true,
+            (GrantScope::Products(_), None) => false,
+            (GrantScope::Products(set), Some(product)) => set.contains(&product),
+        }
+    }
+
+    fn to_status(&self, now: Instant) -> GrantStatus {
+        let (scope, products) = match &self.scope {
+            GrantScope::All => ("all".to_owned(), Vec::new()),
+            GrantScope::Products(set) => (
+                "products".to_owned(),
+                set.iter()
+                    .filter_map(BrowserProduct::cli_name)
+                    .map(str::to_owned)
+                    .collect(),
+            ),
+        };
+        let expires_in_seconds = self.expires_at.map(|expires| {
+            let remaining = expires.saturating_duration_since(now);
+            if remaining.is_zero() {
+                0
+            } else {
+                remaining.as_secs().max(1)
+            }
+        });
+        GrantStatus {
+            grant: self.kind.to_owned(),
+            scope,
+            products,
+            source: self.source,
+            granted_at_unix_ms: self.granted_at_unix_ms,
+            expires_at_unix_ms: self.expires_at_unix_ms,
+            expires_in_seconds,
+        }
+    }
+}
+
+impl GrantStore {
+    pub(crate) fn prune_expired(&mut self, now: Instant) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| !entry.is_expired(now));
+        self.entries.len() != before
+    }
+
+    pub(crate) fn configure_startup(
+        &mut self,
+        grants: &[String],
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        let mut normalized = BTreeSet::new();
+        for grant in grants {
+            normalized.insert(normalize_launch_grant(grant)?);
+        }
+        if self.startup_configured {
+            return Err("launch grants were already configured".to_owned());
+        }
+        self.startup_configured = true;
+        let changed = !normalized.is_empty();
+        for kind in normalized {
+            self.entries.push(GrantEntry {
+                kind,
+                scope: GrantScope::All,
+                source: GrantSource::Startup,
+                granted_at_unix_ms: now_ms,
+                expires_at: None,
+                expires_at_unix_ms: None,
+            });
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn grant_live(
+        &mut self,
+        kind: &str,
+        scope: GrantScope,
+        ttl: Option<Duration>,
+        now: Instant,
+        now_ms: u64,
+    ) -> Result<GrantStatus, String> {
+        let canonical = normalize_launch_grant(kind)?;
+        if let GrantScope::Products(ref products) = scope {
+            validate_products(products)?;
+        }
+        let ttl = ttl.map(validate_grant_ttl).transpose()?;
+        self.prune_expired(now);
+
+        let expires_at = ttl.map(|duration| now + duration);
+        let expires_at_unix_ms = ttl.map(|duration| {
+            let delta = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+            now_ms.saturating_add(delta)
+        });
+
+        match scope {
+            GrantScope::All => {
+                if ttl.is_none()
+                    && self.entries.iter().any(|entry| {
+                        entry.kind == canonical
+                            && entry.source == GrantSource::Startup
+                            && matches!(entry.scope, GrantScope::All)
+                            && entry.expires_at.is_none()
+                    })
+                {
+                    self.entries.retain(|entry| {
+                        !(entry.kind == canonical && entry.source == GrantSource::Live)
+                    });
+                    let startup = self
+                        .entries
+                        .iter()
+                        .find(|entry| {
+                            entry.kind == canonical
+                                && entry.source == GrantSource::Startup
+                                && matches!(entry.scope, GrantScope::All)
+                        })
+                        .expect("startup all grant present");
+                    return Ok(startup.to_status(now));
+                }
+                self.entries.retain(|entry| {
+                    if entry.kind != canonical || entry.source != GrantSource::Live {
+                        return true;
+                    }
+                    match (&entry.scope, expires_at) {
+                        (GrantScope::All, _) => false,
+                        (GrantScope::Products(_), None) => false,
+                        (GrantScope::Products(_), Some(new_exp)) => {
+                            entry.expires_at.is_none_or(|existing| existing > new_exp)
+                        }
+                    }
+                });
+                let entry = GrantEntry {
+                    kind: canonical,
+                    scope: GrantScope::All,
+                    source: GrantSource::Live,
+                    granted_at_unix_ms: now_ms,
+                    expires_at,
+                    expires_at_unix_ms,
+                };
+                let status = entry.to_status(now);
+                self.entries.push(entry);
+                Ok(status)
+            }
+            GrantScope::Products(new_products) => {
+                for entry in &mut self.entries {
+                    if entry.kind == canonical && entry.source == GrantSource::Live {
+                        if let GrantScope::Products(ref mut existing) = entry.scope {
+                            existing.retain(|product| !new_products.contains(product));
+                        }
+                    }
+                }
+                self.entries.retain(|entry| {
+                    !matches!(&entry.scope, GrantScope::Products(existing) if existing.is_empty())
+                });
+                let entry = GrantEntry {
+                    kind: canonical,
+                    scope: GrantScope::Products(new_products),
+                    source: GrantSource::Live,
+                    granted_at_unix_ms: now_ms,
+                    expires_at,
+                    expires_at_unix_ms,
+                };
+                let status = entry.to_status(now);
+                self.entries.push(entry);
+                Ok(status)
+            }
+        }
+    }
+
+    pub(crate) fn revoke(
+        &mut self,
+        kind: &str,
+        products: Option<&BTreeSet<BrowserProduct>>,
+        now: Instant,
+    ) -> Result<(usize, bool), String> {
+        let canonical = normalize_launch_grant(kind)?;
+        let pruned = self.prune_expired(now);
+        match products {
+            None => {
+                let before = self.entries.len();
+                self.entries.retain(|entry| entry.kind != canonical);
+                Ok((before - self.entries.len(), pruned))
+            }
+            Some(target_products) => {
+                validate_products(target_products)?;
+                let has_all = self
+                    .entries
+                    .iter()
+                    .any(|entry| entry.kind == canonical && matches!(entry.scope, GrantScope::All));
+                if has_all {
+                    let cli = launch_grant_cli_name(canonical);
+                    return Err(format!(
+                        "cannot revoke specific browser(s) while an 'all' {cli} grant is active; \
+                         revoke the 'all' grant first (`cua-driver revoke --grant {cli}`) and \
+                         re-grant specific browsers"
+                    ));
+                }
+                let mut removed = 0_usize;
+                for entry in &mut self.entries {
+                    if entry.kind == canonical {
+                        if let GrantScope::Products(ref mut existing) = entry.scope {
+                            for product in target_products {
+                                if existing.remove(product) {
+                                    removed += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.entries.retain(|entry| {
+                    !matches!(&entry.scope, GrantScope::Products(existing) if existing.is_empty())
+                });
+                Ok((removed, pruned))
+            }
+        }
+    }
+
+    pub(crate) fn revoke_all(&mut self, now: Instant) -> (usize, bool) {
+        let pruned = self.prune_expired(now);
+        let removed = self.entries.len();
+        self.entries.clear();
+        (removed, pruned)
+    }
+
+    pub(crate) fn has_any_active(&self, kind: &str, now: Instant) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.kind == kind
+                && !entry.is_expired(now)
+                && match &entry.scope {
+                    GrantScope::All => true,
+                    GrantScope::Products(set) => !set.is_empty(),
+                }
+        })
+    }
+
+    pub(crate) fn covers_product(
+        &self,
+        kind: &str,
+        product: Option<BrowserProduct>,
+        now: Instant,
+    ) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.kind == kind && !entry.is_expired(now) && entry.covers(product))
+    }
+
+    pub(crate) fn active_launch_grants(&self, now: Instant) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        for entry in &self.entries {
+            if !entry.is_expired(now) && matches!(entry.scope, GrantScope::All) {
+                names.insert(entry.kind.to_owned());
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    pub(crate) fn active_grants(&self, now: Instant) -> Vec<GrantStatus> {
+        let mut statuses: Vec<GrantStatus> = self
+            .entries
+            .iter()
+            .filter(|entry| !entry.is_expired(now))
+            .map(|entry| entry.to_status(now))
+            .collect();
+        statuses.sort_by(|a, b| {
+            (
+                &a.grant,
+                &a.scope,
+                &a.products,
+                a.source,
+                a.granted_at_unix_ms,
+            )
+                .cmp(&(
+                    &b.grant,
+                    &b.scope,
+                    &b.products,
+                    b.source,
+                    b.granted_at_unix_ms,
+                ))
+        });
+        statuses
+    }
+}
+
+fn with_grants<R>(f: impl FnOnce(&GrantStore, Instant) -> R) -> R {
+    let now = Instant::now();
+    let mut table = sessions();
+    table.grants.prune_expired(now);
+    f(&table.grants, now)
+}
+
+fn fire_hooks(hooks: Vec<GrantChangeHook>) {
+    for hook in hooks {
+        hook();
+    }
+}
+
+/// Register a callback invoked whenever the process's grant store changes.
+/// Hooks always run after the authority lock has been released.
+/// Dropping the returned guard removes the callback.
+pub fn register_scoped_grant_change_hook(
+    hook: impl Fn() + Send + Sync + 'static,
+) -> HookRegistration {
+    register_grant_change_hook(hook)
+}
+
+/// Validate and canonicalize one trusted launch grant flag value.
+pub fn normalize_launch_grant(grant: &str) -> Result<&'static str, String> {
+    match grant.trim() {
+        "existing-profile" | "existing_profile" => Ok("existing_profile"),
+        "" => Err("launch grant cannot be empty".to_owned()),
+        other => Err(format!("unknown launch grant '{other}'")),
+    }
+}
+
+/// Format a canonical launch grant name as its CLI `--grant` value.
+pub fn launch_grant_cli_name(grant: &str) -> &str {
+    match grant {
+        "existing_profile" => "existing-profile",
+        other => other,
+    }
+}
+
+/// Install startup launcher grants before the action runtime is created, and
+/// before anything reads the process policy.
+///
+/// These grants are process-local trusted configuration. They are never read
+/// from environment variables or accepted from tool arguments, and this
+/// function may be called only once per process.
+pub fn configure_launch_grants(grants: &[String]) -> Result<(), String> {
+    for grant in grants {
+        normalize_launch_grant(grant)?;
+    }
+    compile_policy_once()?;
+    let now_ms = now_unix_ms();
+    let hooks = {
+        let mut table = sessions();
+        let changed = table.grants.configure_startup(grants, now_ms)?;
+        if changed {
+            table.grant_change_hooks()
+        } else {
+            Vec::new()
+        }
+    };
+    fire_hooks(hooks);
+    Ok(())
+}
+
+/// Upsert an in-memory live grant after trusted human confirmation.
+///
+/// Fires registered grant-change hooks after releasing the authority lock.
+pub fn grant_live_authorization(
+    kind: &str,
+    scope: GrantScope,
+    ttl: Option<Duration>,
+) -> Result<GrantStatus, String> {
+    let now = Instant::now();
+    let now_ms = now_unix_ms();
+    let (status, hooks) = {
+        let mut table = sessions();
+        let status = table.grants.grant_live(kind, scope, ttl, now, now_ms)?;
+        (status, table.grant_change_hooks())
+    };
+    fire_hooks(hooks);
+    Ok(status)
+}
+
+/// Whether any unexpired grant (of any scope) is active for `kind`.
+pub fn has_any_active_grant(kind: &str) -> bool {
+    let Ok(canonical) = normalize_launch_grant(kind) else {
+        return false;
+    };
+    with_grants(|store, now| store.has_any_active(canonical, now))
+}
+
+/// Whether an unexpired grant for `kind` covers `product`.
+///
+/// `None` matches only `GrantScope::All` so callers without a verified
+/// browser product fail closed against scoped grants.
+pub fn grant_covers_product(kind: &str, product: Option<BrowserProduct>) -> bool {
+    let Ok(canonical) = normalize_launch_grant(kind) else {
+        return false;
+    };
+    with_grants(|store, now| store.covers_product(canonical, product, now))
+}
+
+/// Revoke an active grant in whole (`products == None`) or for specific
+/// browsers (`products == Some(...)`).
+///
+/// Revoking specific browsers while an `all` grant is active returns an error
+/// instead of synthesizing a negation set.
+pub fn revoke_grant(
+    kind: &str,
+    products: Option<&BTreeSet<BrowserProduct>>,
+) -> Result<usize, String> {
+    let now = Instant::now();
+    let (removed, hooks) = {
+        let mut table = sessions();
+        let (removed, pruned) = table.grants.revoke(kind, products, now)?;
+        let hooks = if removed > 0 || pruned {
+            table.grant_change_hooks()
+        } else {
+            Vec::new()
+        };
+        (removed, hooks)
+    };
+    fire_hooks(hooks);
+    Ok(removed)
+}
+
+/// Revoke every active grant (both startup and live). Preserves single-init
+/// protection for [`configure_launch_grants`].
+pub fn revoke_all_grants() -> usize {
+    let now = Instant::now();
+    let (removed, hooks) = {
+        let mut table = sessions();
+        let (removed, pruned) = table.grants.revoke_all(now);
+        let hooks = if removed > 0 || pruned {
+            table.grant_change_hooks()
+        } else {
+            Vec::new()
+        };
+        (removed, hooks)
+    };
+    fire_hooks(hooks);
+    removed
+}
+
+/// Backward-compatible check: `true` only when an unexpired `GrantScope::All`
+/// grant is active for `grant`.
 pub fn launch_grant_enabled(grant: &str) -> bool {
-    LAUNCH_GRANTS
-        .get()
-        .is_some_and(|grants| grants.contains(grant))
+    grant_covers_product(grant, None)
+}
+
+/// Canonical names of every grant with an active unexpired `GrantScope::All`
+/// entry in this process (backward-compatible `launch_grants` status field).
+pub fn active_launch_grants() -> Vec<String> {
+    with_grants(|store, now| store.active_launch_grants(now))
+}
+
+/// Detailed summaries of every active unexpired grant in this process.
+pub fn active_grants() -> Vec<GrantStatus> {
+    with_grants(|store, now| store.active_grants(now))
+}
+
+/// Extract `active_grants` from an `authorization_status` JSON payload.
+/// Returns `None` when the field is absent or malformed (for example, from an
+/// older daemon).
+pub fn active_grants_from_status(status: &Value) -> Option<Vec<GrantStatus>> {
+    let raw = status.get("active_grants")?;
+    if !raw.is_array() {
+        return None;
+    }
+    serde_json::from_value(raw.clone()).ok()
+}
+
+/// Extract canonical active launch grants from an `authorization_status` JSON
+/// payload. Returns `None` when the field is absent or malformed (for example,
+/// from an older daemon) so callers can fail closed.
+pub fn launch_grants_from_status(status: &Value) -> Option<BTreeSet<String>> {
+    let entries = status.get("launch_grants")?.as_array()?;
+    let mut grants = BTreeSet::new();
+    for entry in entries {
+        let raw = entry.as_str()?;
+        if let Ok(canonical) = normalize_launch_grant(raw) {
+            grants.insert(canonical.to_owned());
+        }
+    }
+    Some(grants)
+}
+
+#[cfg(test)]
+pub(crate) struct TestGrantRegistry {
+    store: Mutex<GrantStore>,
+    hooks: Mutex<Vec<std::sync::Weak<dyn Fn() + Send + Sync>>>,
+}
+
+#[cfg(test)]
+pub(crate) struct TestGrantHookGuard {
+    _hook: Arc<dyn Fn() + Send + Sync>,
+}
+
+#[cfg(test)]
+impl TestGrantRegistry {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            store: Mutex::new(GrantStore::default()),
+            hooks: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub(crate) fn register_hook(
+        &self,
+        hook: impl Fn() + Send + Sync + 'static,
+    ) -> TestGrantHookGuard {
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(hook);
+        self.hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::downgrade(&hook));
+        TestGrantHookGuard { _hook: hook }
+    }
+
+    fn fire_hooks(&self) {
+        let live: Vec<Arc<dyn Fn() + Send + Sync>> = {
+            let mut hooks = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = Vec::with_capacity(hooks.len());
+            hooks.retain(|weak| match weak.upgrade() {
+                Some(strong) => {
+                    live.push(strong);
+                    true
+                }
+                None => false,
+            });
+            live
+        };
+        for hook in live {
+            hook();
+        }
+    }
+
+    pub(crate) fn grant_live(
+        &self,
+        kind: &str,
+        scope: GrantScope,
+        ttl: Option<Duration>,
+    ) -> Result<GrantStatus, String> {
+        let now = Instant::now();
+        let now_ms = now_unix_ms();
+        let status = {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.grant_live(kind, scope, ttl, now, now_ms)?
+        };
+        self.fire_hooks();
+        Ok(status)
+    }
+
+    pub(crate) fn insert_with_expiry(
+        &self,
+        kind: &'static str,
+        scope: GrantScope,
+        expires_at: Option<Instant>,
+    ) {
+        {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.entries.push(GrantEntry {
+                kind,
+                scope,
+                source: GrantSource::Live,
+                granted_at_unix_ms: now_unix_ms(),
+                expires_at,
+                expires_at_unix_ms: None,
+            });
+        }
+        self.fire_hooks();
+    }
+
+    pub(crate) fn revoke(
+        &self,
+        kind: &str,
+        products: Option<&BTreeSet<BrowserProduct>>,
+    ) -> Result<usize, String> {
+        let now = Instant::now();
+        let (removed, pruned) = {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.revoke(kind, products, now)?
+        };
+        if removed > 0 || pruned {
+            self.fire_hooks();
+        }
+        Ok(removed)
+    }
+
+    pub(crate) fn has_any_active(&self, kind: &str) -> bool {
+        let Ok(canonical) = normalize_launch_grant(kind) else {
+            return false;
+        };
+        let now = Instant::now();
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.prune_expired(now);
+        store.has_any_active(canonical, now)
+    }
+
+    pub(crate) fn covers_product(&self, kind: &str, product: Option<BrowserProduct>) -> bool {
+        let Ok(canonical) = normalize_launch_grant(kind) else {
+            return false;
+        };
+        let now = Instant::now();
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.prune_expired(now);
+        store.covers_product(canonical, product, now)
+    }
 }
 
 /// Reviewed risk attached to a typed tool operation. `Unclassified` is a
@@ -99,7 +760,7 @@ impl RiskEnforcement {
 /// adapter. This inventory is the source for status and tool discovery; it
 /// deliberately distinguishes shipped enforcement from reviewed metadata and
 /// capabilities that are not exposed at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct EnforcementAdapterDescriptor {
     pub id: &'static str,
     pub operations: &'static [&'static str],
@@ -114,38 +775,10 @@ pub struct EnforcementAdapterDescriptor {
     pub revocation_triggers: &'static [&'static str],
     pub refusal_code: Option<&'static str>,
     pub authorization_source: &'static str,
-    /// Mode-specific truth. `state` remains the standard-mode value for
-    /// backward-compatible inventory consumers.
-    pub enforcement_by_mode: AdapterEnforcement,
     /// Factored profile behavior selected after hard invariants, configured
     /// policy, and optional capability-manifest scope admission.
     #[serde(rename = "profile_behavior_class")]
     pub profile_behavior: AdapterProfileBehavior,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct AdapterEnforcement {
-    pub standard: RiskEnforcement,
-    pub bounded: RiskEnforcement,
-    pub unrestricted: RiskEnforcement,
-}
-
-impl AdapterEnforcement {
-    pub const fn uniform(state: RiskEnforcement) -> Self {
-        Self {
-            standard: state,
-            bounded: state,
-            unrestricted: state,
-        }
-    }
-
-    pub const fn for_mode(self, mode: PermissionMode) -> RiskEnforcement {
-        match mode {
-            PermissionMode::Standard => self.standard,
-            PermissionMode::Bounded => self.bounded,
-            PermissionMode::Unrestricted => self.unrestricted,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -173,66 +806,20 @@ pub enum AdapterProfileBehavior {
 
 impl AdapterProfileBehavior {
     pub const fn for_mode(self, mode: PermissionMode) -> ModeBehavior {
+        use PermissionMode::{Bounded, Standard, Unrestricted};
         match (self, mode) {
-            (Self::Routine, PermissionMode::Standard | PermissionMode::Unrestricted) => {
-                ModeBehavior::Allow
-            }
-            (Self::Routine, PermissionMode::Bounded) => ModeBehavior::AllowWithoutGrant,
-            (Self::GrantInStandard, PermissionMode::Standard) => ModeBehavior::RequireGrant,
-            (Self::GrantInStandard, PermissionMode::Bounded) => ModeBehavior::AllowWithoutGrant,
-            (Self::GrantInStandard, PermissionMode::Unrestricted) => ModeBehavior::Allow,
-            (Self::BoundedOrUnrestricted, PermissionMode::Standard) => ModeBehavior::Deny,
-            (Self::BoundedOrUnrestricted, PermissionMode::Bounded) => {
-                ModeBehavior::AllowWithoutGrant
-            }
-            (Self::BoundedOrUnrestricted, PermissionMode::Unrestricted) => ModeBehavior::Allow,
-            (Self::UnrestrictedOnly, PermissionMode::Unrestricted) => ModeBehavior::Allow,
-            (Self::UnrestrictedOnly, PermissionMode::Standard | PermissionMode::Bounded)
-            | (Self::Denied, _) => ModeBehavior::Deny,
+            (Self::Denied, _) | (Self::UnrestrictedOnly, Standard | Bounded) => ModeBehavior::Deny,
+            (_, Unrestricted) => ModeBehavior::Allow,
+            (_, Bounded) => ModeBehavior::AllowWithoutGrant,
+            (Self::Routine, Standard) => ModeBehavior::Allow,
+            (Self::GrantInStandard, Standard) => ModeBehavior::RequireGrant,
+            (Self::BoundedOrUnrestricted, Standard) => ModeBehavior::Deny,
         }
     }
 }
 
-const EXISTING_PROFILE_OPERATIONS: &[&str] = &["browser_prepare[strategy.kind=existing_profile]"];
-const ISOLATED_BROWSER_OPERATIONS: &[&str] = &["browser_prepare[profile.mode=isolated]"];
-const ISOLATED_BROWSER_SCOPE_KEYS: &[&str] = &[
-    "daemon_generation",
-    "public_session",
-    "transport_session",
-    "pid",
-    "profile_mode",
-    "profile_name",
-    "permission_mode",
-    "managed_policy_sha256",
-    "user_policy_sha256",
-];
-const EXISTING_PROFILE_SCOPE_KEYS: &[&str] = &[
-    "daemon_generation",
-    "public_session",
-    "transport_session",
-    "pid",
-    "window_id",
-    "process_fingerprint",
-    "browser_product",
-    "endpoint_owner",
-    "permission_mode",
-    "managed_policy_sha256",
-    "user_policy_sha256",
-];
-const EXISTING_PROFILE_REVOCATION: &[&str] = &[
-    "session_end",
-    "idle_expiry",
-    "absolute_expiry",
-    "policy_change",
-    "process_identity_change",
-    "endpoint_identity_change",
-    "daemon_restart",
-    "reconnect_budget_exhaustion",
-];
-
 const PRIVATE_OBSERVATION_OPERATIONS: &[&str] = &[
     "get_desktop_state",
-    "get_accessibility_tree",
     "get_window_state",
     "parse_visual_regions",
     "verify_state",
@@ -240,388 +827,218 @@ const PRIVATE_OBSERVATION_OPERATIONS: &[&str] = &[
     "list_windows",
     "debug_window_info",
     "get_browser_state",
-    "browser_dialog[action=inspect]",
-    "page[action=get_text|query_dom]",
-    "zoom",
     "start_recording",
 ];
-const PRIVATE_OBSERVATION_SCOPE_KEYS: &[&str] = &[
-    "daemon_generation",
-    "public_session",
-    "pid",
-    "process_fingerprint",
-    "window_id",
-    "display_generation",
-    "capture_scope",
-    "permission_mode",
-    "managed_policy_sha256",
-    "user_policy_sha256",
-];
-
-const COMPUTER_HISTORY_OPERATIONS: &[&str] = &["history_status", "history_query"];
-const COMPUTER_HISTORY_SCOPE_KEYS: &[&str] = &[
-    "daemon_generation",
-    "public_session",
-    "operation",
-    "permission_mode",
-    "managed_policy_sha256",
-    "user_policy_sha256",
-];
-
 const DESKTOP_INPUT_OPERATIONS: &[&str] = &[
     "click",
-    "double_click",
-    "right_click",
     "drag",
     "scroll",
-    "move_cursor",
-    "mouse_button_down",
-    "mouse_button_up",
-    "mouse_drag",
     "parallel_mouse_drag",
-    "replay_trajectory",
     "type_text",
-    "type_text_chars",
     "press_key",
-    "hotkey",
     "set_value",
     "bring_to_front",
     "set_window_frame",
 ];
-const DESKTOP_INPUT_SCOPE_KEYS: &[&str] = &[
-    "daemon_generation",
-    "public_session",
-    "pid",
-    "process_fingerprint",
-    "window_id",
-    "display_generation",
-    "delivery_mode_ceiling",
-    "permission_mode",
-    "managed_policy_sha256",
-    "user_policy_sha256",
-];
-
 pub(crate) const FILE_TRANSFER_OPERATIONS: &[&str] = &[
-    "browser_set_input_files",
-    "browser_download",
     "get_desktop_state[with_file_output]",
     "get_window_state[with_file_output]",
     "start_recording",
     "stop_recording",
-    "replay_trajectory",
-    "install_ffmpeg",
     "install_extension",
 ];
-const FILE_TRANSFER_SCOPE_KEYS: &[&str] = &[
-    "daemon_generation",
-    "public_session",
-    "browser_binding",
-    "tab",
-    "canonical_path",
-    "destination_class",
-    "direction",
-    "permission_mode",
-    "managed_policy_sha256",
-    "user_policy_sha256",
-];
-
-const CONSEQUENTIAL_OPERATIONS: &[&str] = &["browser_dialog[action=accept|dismiss]"];
-const CONSEQUENTIAL_SCOPE_KEYS: &[&str] = &[
-    "daemon_generation",
-    "public_session",
-    "browser_binding",
-    "tab",
-    "origin",
-    "action_kind",
-    "permission_mode",
-    "managed_policy_sha256",
-    "user_policy_sha256",
-];
-
-const UNBOUNDED_SCRIPT_OPERATIONS: &[&str] = &[
-    "page[action=execute_javascript|click_element|insert_text|type_keystrokes|enable_javascript_apple_events]",
-];
-
-const LEGACY_PAGE_MUTATING_ACTIONS: &[&str] = &[
-    "execute_javascript",
-    "click_element",
-    "insert_text",
-    "type_keystrokes",
-    "enable_javascript_apple_events",
-];
-
-const BROWSER_BOUND_INPUT_OPERATIONS: &[&str] = &[
-    "browser_navigate",
-    "browser_motion_policy",
-    "browser_click",
-    "browser_type",
-    "browser_select",
-    "browser_pointer",
-];
-const BROWSER_BOUND_INPUT_SCOPE_KEYS: &[&str] = &[
-    "daemon_generation",
-    "public_session",
-    "browser_binding",
-    "tab",
-    "origin",
-    "permission_mode",
-    "managed_policy_sha256",
-    "user_policy_sha256",
-];
-
-const PROCESS_CONTROL_OPERATIONS: &[&str] = &["kill_app"];
-const PROCESS_CONTROL_SCOPE_KEYS: &[&str] = &[
-    "daemon_generation",
-    "public_session",
-    "pid",
-    "process_fingerprint",
-    "permission_mode",
-    "managed_policy_sha256",
-    "user_policy_sha256",
-];
-
-const OS_PERMISSION_PROMPT_OPERATIONS: &[&str] = &["check_permissions[prompt=true]"];
 /// Input tools whose events could answer an operating-system security or
 /// consent prompt. Pointer moves and window placement answer nothing.
 const OS_SECURITY_PROMPT_OPERATIONS: &[&str] = &[
     "click",
-    "double_click",
-    "right_click",
     "drag",
     "scroll",
-    "mouse_button_down",
-    "mouse_button_up",
-    "mouse_drag",
     "parallel_mouse_drag",
     "type_text",
-    "type_text_chars",
     "press_key",
-    "hotkey",
     "set_value",
     "invoke_menu",
 ];
-const DRIVER_CONFIGURATION_OPERATIONS: &[&str] = &["set_config"];
 
-const SESSION_REVOCATION: &[&str] = &[
-    "session_end",
-    "expiry",
-    "policy_change",
-    "resource_identity_change",
-    "daemon_restart",
-];
+/// Scope keys of a grant that belongs to one session under one policy.
+macro_rules! session_scope {
+    ($($key:literal),*) => {
+        &[
+            "daemon_generation",
+            "public_session",
+            $($key,)*
+            "permission_mode",
+            "managed_policy_sha256",
+            "user_policy_sha256",
+        ]
+    };
+}
+
+/// What most adapters share: routine in standard mode, and a session grant
+/// where one is needed.
+const ROUTINE: EnforcementAdapterDescriptor = EnforcementAdapterDescriptor {
+    id: "",
+    operations: &[],
+    state: RiskEnforcement::Active,
+    risk_class: RiskClass::R2,
+    resource_kind: "",
+    scope_keys: &[],
+    grant_type: Some("protected_resource_grant"),
+    idle_ttl_seconds: Some(30 * 60),
+    absolute_ttl_seconds: Some(8 * 60 * 60),
+    authorization_requirement: "profile_behavior_and_optional_capability_manifest",
+    revocation_triggers: &[
+        "session_end",
+        "expiry",
+        "policy_change",
+        "resource_identity_change",
+        "daemon_restart",
+    ],
+    refusal_code: Some("authorization_required"),
+    authorization_source: "built_in_standard; unattended_bounded_profile; trusted_unrestricted_mode; optional_capability_manifest_ceiling",
+    profile_behavior: AdapterProfileBehavior::Routine,
+};
+
+/// An adapter nothing can grant to an agent.
+const UNGRANTABLE: EnforcementAdapterDescriptor = EnforcementAdapterDescriptor {
+    grant_type: None,
+    idle_ttl_seconds: None,
+    absolute_ttl_seconds: None,
+    revocation_triggers: &[],
+    profile_behavior: AdapterProfileBehavior::Denied,
+    ..ROUTINE
+};
+
+const NOT_EXPOSED: EnforcementAdapterDescriptor = EnforcementAdapterDescriptor {
+    state: RiskEnforcement::NotExposed,
+    risk_class: RiskClass::Unclassified,
+    authorization_requirement: "required_before_exposure",
+    refusal_code: None,
+    authorization_source: "capability_not_exposed",
+    ..UNGRANTABLE
+};
 
 pub const ENFORCEMENT_ADAPTERS: &[EnforcementAdapterDescriptor] = &[
     EnforcementAdapterDescriptor {
         id: "browser_prepare.isolated",
-        operations: ISOLATED_BROWSER_OPERATIONS,
-        state: RiskEnforcement::Active,
+        operations: &["browser_prepare[profile.mode=isolated]"],
         risk_class: RiskClass::R1,
         resource_kind: "driver_owned_browser_profile",
-        scope_keys: ISOLATED_BROWSER_SCOPE_KEYS,
+        scope_keys: session_scope!["transport_session", "pid", "profile_mode", "profile_name"],
         grant_type: None,
         idle_ttl_seconds: None,
         absolute_ttl_seconds: None,
-        authorization_requirement: "profile_behavior_and_optional_capability_manifest",
-        revocation_triggers: SESSION_REVOCATION,
-        refusal_code: Some("authorization_required"),
-        authorization_source: "built_in_standard; unattended_bounded_profile; trusted_unrestricted_mode; optional_capability_manifest_ceiling",
-        enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
-        profile_behavior: AdapterProfileBehavior::Routine,
+        ..ROUTINE
     },
     EnforcementAdapterDescriptor {
         id: "browser_prepare.existing_profile",
-        operations: EXISTING_PROFILE_OPERATIONS,
-        state: RiskEnforcement::Active,
-        risk_class: RiskClass::R2,
+        operations: &["browser_prepare[strategy.kind=existing_profile]"],
         resource_kind: "existing_browser_profile",
-        scope_keys: EXISTING_PROFILE_SCOPE_KEYS,
+        scope_keys: session_scope![
+            "transport_session",
+            "pid",
+            "window_id",
+            "process_fingerprint",
+            "browser_product",
+            "endpoint_owner"
+        ],
         grant_type: Some("existing_profile_session_grant"),
-        idle_ttl_seconds: Some(30 * 60),
-        absolute_ttl_seconds: Some(8 * 60 * 60),
         authorization_requirement: "profile_approval_behavior_and_optional_capability_manifest",
-        revocation_triggers: EXISTING_PROFILE_REVOCATION,
+        revocation_triggers: &[
+            "session_end",
+            "idle_expiry",
+            "absolute_expiry",
+            "policy_change",
+            "process_identity_change",
+            "endpoint_identity_change",
+            "daemon_restart",
+            "reconnect_budget_exhaustion",
+        ],
         refusal_code: Some("browser_consent_required"),
-        authorization_source:
-            "launch_grant_or_authorization_host_in_standard; unattended_in_bounded; trusted_launch_acknowledgement_in_unrestricted; optional_capability_manifest_ceiling",
-        enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
+        authorization_source: "launch_grant_or_authorization_host_in_standard; unattended_in_bounded; trusted_launch_acknowledgement_in_unrestricted; optional_capability_manifest_ceiling",
         profile_behavior: AdapterProfileBehavior::GrantInStandard,
+        ..ROUTINE
     },
     EnforcementAdapterDescriptor {
         id: "private_observation",
         operations: PRIVATE_OBSERVATION_OPERATIONS,
-        state: RiskEnforcement::Active,
-        risk_class: RiskClass::R2,
         resource_kind: "user_window_or_display_observation",
-        scope_keys: PRIVATE_OBSERVATION_SCOPE_KEYS,
-        grant_type: Some("protected_resource_grant"),
-        idle_ttl_seconds: Some(30 * 60),
-        absolute_ttl_seconds: Some(8 * 60 * 60),
-        authorization_requirement: "profile_behavior_and_optional_capability_manifest",
-        revocation_triggers: SESSION_REVOCATION,
-        refusal_code: Some("authorization_required"),
-        authorization_source: "built_in_standard; unattended_bounded_profile; trusted_unrestricted_mode; optional_capability_manifest_ceiling",
-        enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
-        profile_behavior: AdapterProfileBehavior::Routine,
-    },
-    EnforcementAdapterDescriptor {
-        id: "computer_history",
-        operations: COMPUTER_HISTORY_OPERATIONS,
-        state: RiskEnforcement::Active,
-        risk_class: RiskClass::R2,
-        resource_kind: "computer_history_metadata",
-        scope_keys: COMPUTER_HISTORY_SCOPE_KEYS,
-        grant_type: Some("protected_resource_grant"),
-        idle_ttl_seconds: Some(30 * 60),
-        absolute_ttl_seconds: Some(8 * 60 * 60),
-        authorization_requirement: "explicit_standard_grant_or_approved_capability_manifest",
-        revocation_triggers: SESSION_REVOCATION,
-        refusal_code: Some("authorization_required"),
-        authorization_source: "authorization_host_in_standard; approved_capability_manifest_in_bounded; trusted_unrestricted_mode",
-        enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
-        profile_behavior: AdapterProfileBehavior::GrantInStandard,
+        scope_keys: session_scope![
+            "pid",
+            "process_fingerprint",
+            "window_id",
+            "display_generation"
+        ],
+        ..ROUTINE
     },
     EnforcementAdapterDescriptor {
         id: "desktop_input",
         operations: DESKTOP_INPUT_OPERATIONS,
-        state: RiskEnforcement::Active,
         risk_class: RiskClass::R1,
         resource_kind: "user_window_or_display_input",
-        scope_keys: DESKTOP_INPUT_SCOPE_KEYS,
-        grant_type: Some("protected_resource_grant"),
-        idle_ttl_seconds: Some(30 * 60),
-        absolute_ttl_seconds: Some(8 * 60 * 60),
-        authorization_requirement: "profile_behavior_and_optional_capability_manifest",
-        revocation_triggers: SESSION_REVOCATION,
-        refusal_code: Some("authorization_required"),
-        authorization_source: "built_in_standard; unattended_bounded_profile; trusted_unrestricted_mode; optional_capability_manifest_ceiling",
-        enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
-        profile_behavior: AdapterProfileBehavior::Routine,
+        scope_keys: session_scope![
+            "pid",
+            "process_fingerprint",
+            "window_id",
+            "display_generation",
+            "delivery_mode_ceiling"
+        ],
+        ..ROUTINE
     },
     EnforcementAdapterDescriptor {
         id: "file_transfer_and_output",
         operations: FILE_TRANSFER_OPERATIONS,
-        state: RiskEnforcement::Active,
         risk_class: RiskClass::R3,
         resource_kind: "canonical_file_path_and_destination",
-        scope_keys: FILE_TRANSFER_SCOPE_KEYS,
-        grant_type: Some("protected_resource_grant"),
-        idle_ttl_seconds: Some(30 * 60),
-        absolute_ttl_seconds: Some(8 * 60 * 60),
-        authorization_requirement: "profile_behavior_and_optional_capability_manifest",
-        revocation_triggers: SESSION_REVOCATION,
-        refusal_code: Some("authorization_required"),
-        authorization_source: "built_in_standard; unattended_bounded_profile; trusted_unrestricted_mode; optional_capability_manifest_ceiling",
-        enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
-        profile_behavior: AdapterProfileBehavior::Routine,
-    },
-    EnforcementAdapterDescriptor {
-        id: "browser_consequential_action",
-        operations: CONSEQUENTIAL_OPERATIONS,
-        state: RiskEnforcement::Active,
-        risk_class: RiskClass::R3,
-        resource_kind: "typed_browser_consequential_action",
-        scope_keys: CONSEQUENTIAL_SCOPE_KEYS,
-        grant_type: Some("protected_resource_grant"),
-        idle_ttl_seconds: Some(5 * 60),
-        absolute_ttl_seconds: Some(30 * 60),
-        authorization_requirement: "profile_behavior_and_optional_capability_manifest",
-        revocation_triggers: SESSION_REVOCATION,
-        refusal_code: Some("authorization_required"),
-        authorization_source: "built_in_standard; unattended_bounded_profile; trusted_unrestricted_mode; optional_capability_manifest_ceiling",
-        enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
-        profile_behavior: AdapterProfileBehavior::Routine,
-    },
-    EnforcementAdapterDescriptor {
-        id: "browser_unbounded_script",
-        operations: UNBOUNDED_SCRIPT_OPERATIONS,
-        state: RiskEnforcement::Active,
-        risk_class: RiskClass::R3,
-        resource_kind: "unbounded_authenticated_page_script",
-        scope_keys: &[],
-        grant_type: Some("trusted_launch_mode_gate"),
-        idle_ttl_seconds: None,
-        absolute_ttl_seconds: None,
-        authorization_requirement: "not_grantable_in_standard_or_bounded",
-        revocation_triggers: &[],
-        refusal_code: Some("unbounded_operation_requires_unrestricted"),
-        authorization_source: "unrestricted_mode_with_trusted_launch_time_risk_acknowledgement",
-        enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
-        profile_behavior: AdapterProfileBehavior::UnrestrictedOnly,
+        scope_keys: session_scope!["canonical_path", "destination_class", "direction"],
+        ..ROUTINE
     },
     EnforcementAdapterDescriptor {
         id: "browser_bound_input",
-        operations: BROWSER_BOUND_INPUT_OPERATIONS,
-        state: RiskEnforcement::Active,
-        risk_class: RiskClass::R2,
+        operations: &["browser_cdp"],
         resource_kind: "authenticated_browser_binding_and_tab_input",
-        scope_keys: BROWSER_BOUND_INPUT_SCOPE_KEYS,
-        grant_type: Some("protected_resource_grant"),
-        idle_ttl_seconds: Some(30 * 60),
-        absolute_ttl_seconds: Some(8 * 60 * 60),
-        authorization_requirement: "profile_behavior_and_optional_capability_manifest",
-        revocation_triggers: SESSION_REVOCATION,
-        refusal_code: Some("authorization_required"),
-        authorization_source: "built_in_standard; unattended_bounded_profile; trusted_unrestricted_mode; optional_capability_manifest_ceiling",
-        enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
-        profile_behavior: AdapterProfileBehavior::Routine,
+        scope_keys: session_scope!["browser_binding", "tab", "origin"],
+        ..ROUTINE
     },
     EnforcementAdapterDescriptor {
         id: "process_control",
-        operations: PROCESS_CONTROL_OPERATIONS,
-        state: RiskEnforcement::Active,
+        operations: &["kill_app"],
         risk_class: RiskClass::R3,
         resource_kind: "exact_process_termination",
-        scope_keys: PROCESS_CONTROL_SCOPE_KEYS,
-        grant_type: Some("protected_resource_grant"),
+        scope_keys: session_scope!["pid", "process_fingerprint"],
         idle_ttl_seconds: Some(2 * 60),
         absolute_ttl_seconds: Some(10 * 60),
         authorization_requirement: "driver_ownership_in_standard; unattended_in_bounded; optional_capability_manifest",
-        revocation_triggers: SESSION_REVOCATION,
-        refusal_code: Some("authorization_required"),
-        authorization_source:
-            "driver_ownership_in_standard; unattended_bounded_profile; trusted_unrestricted_mode; optional_capability_manifest_ceiling",
-        enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
+        authorization_source: "driver_ownership_in_standard; unattended_bounded_profile; trusted_unrestricted_mode; optional_capability_manifest_ceiling",
         profile_behavior: AdapterProfileBehavior::BoundedOrUnrestricted,
+        ..ROUTINE
     },
     EnforcementAdapterDescriptor {
         id: "os_permission_prompt",
-        operations: OS_PERMISSION_PROMPT_OPERATIONS,
-        state: RiskEnforcement::Active,
-        risk_class: RiskClass::R2,
+        operations: &["check_permissions[prompt=true]"],
         resource_kind: "operating_system_permission_prompt",
         scope_keys: &["daemon_generation", "permission_mode"],
-        grant_type: None,
-        idle_ttl_seconds: None,
-        absolute_ttl_seconds: None,
         authorization_requirement: "never_agent_controllable",
-        revocation_triggers: &[],
         refusal_code: Some("os_permission_prompt_requires_trusted_host"),
         authorization_source: "trusted_host_setup_outside_the_agent_tool_path",
-        enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
-        profile_behavior: AdapterProfileBehavior::Denied,
+        ..UNGRANTABLE
     },
     EnforcementAdapterDescriptor {
         id: crate::security_prompt::ADAPTER_ID,
         operations: OS_SECURITY_PROMPT_OPERATIONS,
-        state: RiskEnforcement::Active,
         risk_class: RiskClass::R4,
         resource_kind: "operating_system_security_or_consent_prompt",
         scope_keys: &["daemon_generation", "permission_mode"],
         grant_type: Some("trusted_launch_mode_gate"),
-        idle_ttl_seconds: None,
-        absolute_ttl_seconds: None,
         authorization_requirement: "not_grantable_in_standard_or_bounded",
-        revocation_triggers: &[],
         refusal_code: Some(crate::security_prompt::SECURITY_PROMPT_PROTECTED),
         authorization_source: "unrestricted_mode_with_trusted_launch_time_risk_acknowledgement",
-        enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
         profile_behavior: AdapterProfileBehavior::UnrestrictedOnly,
+        ..UNGRANTABLE
     },
     EnforcementAdapterDescriptor {
         id: "driver_configuration",
-        operations: DRIVER_CONFIGURATION_OPERATIONS,
-        state: RiskEnforcement::Active,
-        risk_class: RiskClass::R2,
+        operations: &["set_config"],
         resource_kind: "persistent_driver_configuration",
         scope_keys: &[
             "daemon_generation",
@@ -629,116 +1046,60 @@ pub const ENFORCEMENT_ADAPTERS: &[EnforcementAdapterDescriptor] = &[
             "managed_policy_sha256",
             "user_policy_sha256",
         ],
-        grant_type: Some("protected_resource_grant"),
         idle_ttl_seconds: Some(5 * 60),
         absolute_ttl_seconds: Some(30 * 60),
-        authorization_requirement: "profile_behavior_and_optional_capability_manifest",
-        revocation_triggers: SESSION_REVOCATION,
-        refusal_code: Some("authorization_required"),
-        authorization_source: "built_in_standard; unattended_bounded_profile; trusted_unrestricted_mode; optional_capability_manifest_ceiling",
-        enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
-        profile_behavior: AdapterProfileBehavior::Routine,
+        ..ROUTINE
     },
     EnforcementAdapterDescriptor {
         id: "clipboard",
         operations: &["clipboard_read", "clipboard_write"],
-        state: RiskEnforcement::Active,
-        risk_class: RiskClass::R2,
         resource_kind: "system_clipboard",
-        scope_keys: &[
-            "daemon_generation",
-            "public_session",
-            "operation",
-            "content_kind",
-            "permission_mode",
-            "managed_policy_sha256",
-            "user_policy_sha256",
-        ],
-        grant_type: Some("protected_resource_grant"),
-        idle_ttl_seconds: Some(30 * 60),
-        absolute_ttl_seconds: Some(8 * 60 * 60),
-        authorization_requirement: "profile_behavior_and_optional_capability_manifest",
-        revocation_triggers: SESSION_REVOCATION,
-        refusal_code: Some("authorization_required"),
-        authorization_source: "built_in_standard; unattended_bounded_profile; trusted_unrestricted_mode; optional_capability_manifest_ceiling",
-        enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
-        profile_behavior: AdapterProfileBehavior::Routine,
+        scope_keys: session_scope!["operation", "content_kind"],
+        ..ROUTINE
     },
     EnforcementAdapterDescriptor {
         id: "devices",
         operations: &["microphone", "camera"],
-        state: RiskEnforcement::NotExposed,
-        risk_class: RiskClass::Unclassified,
         resource_kind: "device_capture",
-        scope_keys: &[],
-        grant_type: None,
-        idle_ttl_seconds: None,
-        absolute_ttl_seconds: None,
-        authorization_requirement: "required_before_exposure",
-        revocation_triggers: &[],
-        refusal_code: None,
-        authorization_source: "capability_not_exposed",
-        enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::NotExposed),
-        profile_behavior: AdapterProfileBehavior::Denied,
+        ..NOT_EXPOSED
     },
     EnforcementAdapterDescriptor {
         id: "shell_and_network",
         operations: &["generic_shell", "generic_network"],
-        state: RiskEnforcement::NotExposed,
-        risk_class: RiskClass::Unclassified,
         resource_kind: "open_ended_external_capability",
-        scope_keys: &[],
-        grant_type: None,
-        idle_ttl_seconds: None,
-        absolute_ttl_seconds: None,
-        authorization_requirement: "required_before_exposure",
-        revocation_triggers: &[],
-        refusal_code: None,
-        authorization_source: "capability_not_exposed",
-        enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::NotExposed),
-        profile_behavior: AdapterProfileBehavior::Denied,
+        ..NOT_EXPOSED
     },
 ];
 
-pub fn enforcement_adapter_inventory_json() -> Value {
-    Value::Array(
-        ENFORCEMENT_ADAPTERS
-            .iter()
-            .map(|adapter| {
-                let mut value =
-                    serde_json::to_value(adapter).expect("static adapter inventory serializes");
-                value
-                    .as_object_mut()
-                    .expect("adapter descriptor serializes as an object")
-                    .insert(
-                        "behavior_by_mode".to_owned(),
-                        serde_json::json!({
-                            "standard": adapter.profile_behavior.for_mode(PermissionMode::Standard),
-                            "bounded": adapter.profile_behavior.for_mode(PermissionMode::Bounded),
-                            "unrestricted": adapter.profile_behavior.for_mode(PermissionMode::Unrestricted),
-                        }),
-                    );
-                value
-            })
-            .collect(),
-    )
+pub(crate) fn enforcement_adapter(id: &str) -> Option<&'static EnforcementAdapterDescriptor> {
+    ENFORCEMENT_ADAPTERS.iter().find(|adapter| adapter.id == id)
 }
 
-pub fn adapter_ids_with_state(state: RiskEnforcement) -> Vec<&'static str> {
+pub fn enforcement_adapter_inventory_json() -> Value {
+    let by_mode = |value: &dyn Fn(PermissionMode) -> Value| {
+        serde_json::json!({
+            "standard": value(PermissionMode::Standard),
+            "bounded": value(PermissionMode::Bounded),
+            "unrestricted": value(PermissionMode::Unrestricted),
+        })
+    };
     ENFORCEMENT_ADAPTERS
         .iter()
-        .filter(|adapter| adapter.state == state)
-        .map(|adapter| adapter.id)
+        .map(|adapter| {
+            let mut entry = serde_json::json!(adapter);
+            // An adapter's code runs in every mode; only its behavior differs.
+            entry["enforcement_by_mode"] = by_mode(&|_| adapter.state.as_str().into());
+            entry["behavior_by_mode"] =
+                by_mode(&|mode| serde_json::json!(adapter.profile_behavior.for_mode(mode)));
+            entry
+        })
         .collect()
 }
 
-pub fn adapter_ids_with_state_for_mode(
-    mode: PermissionMode,
-    state: RiskEnforcement,
-) -> Vec<&'static str> {
+fn adapter_ids_with_state(state: RiskEnforcement) -> Vec<&'static str> {
     ENFORCEMENT_ADAPTERS
         .iter()
-        .filter(|adapter| adapter.enforcement_by_mode.for_mode(mode) == state)
+        .filter(|adapter| adapter.state == state)
         .map(|adapter| adapter.id)
         .collect()
 }
@@ -754,136 +1115,69 @@ pub fn enforcement_adapters_for_call(
     tool: &str,
     args: &Value,
 ) -> Vec<&'static EnforcementAdapterDescriptor> {
-    let mut ids = Vec::new();
-    let mut add = |id| {
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    };
-
-    if tool == "browser_prepare"
-        && args.pointer("/strategy/kind").and_then(Value::as_str) == Some("existing_profile")
-    {
-        add("browser_prepare.existing_profile");
-    } else if tool == "browser_prepare"
+    let existing_profile = prepares_existing_profile(tool, args);
+    let isolated_profile = tool == "browser_prepare"
         && matches!(
             args.pointer("/profile/mode").and_then(Value::as_str),
             Some("isolated_new" | "isolated_named")
-        )
-    {
-        add("browser_prepare.isolated");
-    }
-
-    if matches!(
-        tool,
-        "get_desktop_state"
-            | "get_accessibility_tree"
-            | "get_window_state"
-            | "verify_state"
-            | "list_apps"
-            | "list_windows"
-            | "debug_window_info"
-            | "get_browser_state"
-            | "zoom"
-            | "start_recording"
-    ) || (tool == "page"
-        && matches!(
-            args.get("action").and_then(Value::as_str),
-            Some("get_text" | "query_dom")
-        ))
-        || (tool == "browser_dialog"
-            && args.get("action").and_then(Value::as_str) == Some("inspect"))
-    {
-        add("private_observation");
-    }
-
-    if matches!(tool, "history_status" | "history_query") {
-        add("computer_history");
-    }
-
-    if DESKTOP_INPUT_OPERATIONS.contains(&tool) {
-        add("desktop_input");
-    }
-
-    if OS_SECURITY_PROMPT_OPERATIONS.contains(&tool) {
-        add(crate::security_prompt::ADAPTER_ID);
-    }
-
-    if matches!(tool, "clipboard_read" | "clipboard_write") {
-        add("clipboard");
-    }
-
-    let writes_screenshot = matches!(tool, "get_desktop_state" | "get_window_state")
-        && args
-            .get("screenshot_out_file")
-            .and_then(Value::as_str)
-            .is_some_and(|path| !path.is_empty());
-    if matches!(
-        tool,
-        "browser_set_input_files"
-            | "browser_download"
-            | "start_recording"
-            | "stop_recording"
-            | "replay_trajectory"
-    ) || writes_screenshot
-        || (tool == "clipboard_write"
-            && (args.get("image_path").and_then(Value::as_str).is_some()
-                || args.get("file_path").and_then(Value::as_str).is_some()))
-        || (matches!(tool, "install_ffmpeg" | "install_extension")
-            && args.get("confirm").and_then(Value::as_bool) == Some(true))
-    {
-        add("file_transfer_and_output");
-    }
-
-    if tool == "browser_dialog"
-        && matches!(
-            args.get("action").and_then(Value::as_str),
-            Some("accept" | "dismiss")
-        )
-    {
-        add("browser_consequential_action");
-    }
-
-    if tool == "page"
-        && args
-            .get("action")
-            .and_then(Value::as_str)
-            .is_some_and(|action| LEGACY_PAGE_MUTATING_ACTIONS.contains(&action))
-    {
-        add("browser_unbounded_script");
-    }
-
-    if BROWSER_BOUND_INPUT_OPERATIONS.contains(&tool) {
-        add("browser_bound_input");
-    }
-
-    if PROCESS_CONTROL_OPERATIONS.contains(&tool) {
-        add("process_control");
-    }
-
-    if os_permission_prompt_requested(tool, args) {
-        add("os_permission_prompt");
-    }
-
-    if DRIVER_CONFIGURATION_OPERATIONS.contains(&tool) {
-        add("driver_configuration");
-    }
-
-    ids.into_iter()
-        .map(|id| {
-            ENFORCEMENT_ADAPTERS
-                .iter()
-                .find(|adapter| adapter.id == id)
-                .expect("call mapping references a declared enforcement adapter")
-        })
-        .collect()
+        );
+    // Region parsing reads a capture that was already authorized.
+    let observes = PRIVATE_OBSERVATION_OPERATIONS.contains(&tool)
+        && tool != "parse_visual_regions"
+        && !desktop_metadata(tool, args);
+    let transfers_file = matches!(tool, "start_recording" | "stop_recording")
+        || writes_screenshot(tool, args)
+        || writes_local_file_to_clipboard(tool, args)
+        || installs_extension(tool, args);
+    [
+        ("browser_prepare.existing_profile", existing_profile),
+        (
+            "browser_prepare.isolated",
+            isolated_profile && !existing_profile,
+        ),
+        ("private_observation", observes),
+        ("desktop_input", DESKTOP_INPUT_OPERATIONS.contains(&tool)),
+        (
+            crate::security_prompt::ADAPTER_ID,
+            OS_SECURITY_PROMPT_OPERATIONS.contains(&tool),
+        ),
+        (
+            "clipboard",
+            matches!(tool, "clipboard_read" | "clipboard_write"),
+        ),
+        ("file_transfer_and_output", transfers_file),
+        ("browser_bound_input", tool == "browser_cdp"),
+        ("process_control", tool == "kill_app"),
+        (
+            "os_permission_prompt",
+            os_permission_prompt_requested(tool, args),
+        ),
+        ("driver_configuration", tool == "set_config"),
+    ]
+    .into_iter()
+    .filter(|(_, applies)| *applies)
+    .map(|(id, _)| enforcement_adapter(id).expect("the call mapping names a declared adapter"))
+    .collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RiskAssessment {
-    pub class: RiskClass,
-    pub enforcement: RiskEnforcement,
-    pub operation_sensitive: bool,
+fn prepares_existing_profile(tool: &str, args: &Value) -> bool {
+    tool == "browser_prepare"
+        && args.pointer("/strategy/kind").and_then(Value::as_str) == Some("existing_profile")
+}
+
+fn writes_screenshot(tool: &str, args: &Value) -> bool {
+    matches!(tool, "get_desktop_state" | "get_window_state")
+        && args["screenshot_out_file"]
+            .as_str()
+            .is_some_and(|path| !path.is_empty())
+}
+
+fn writes_local_file_to_clipboard(tool: &str, args: &Value) -> bool {
+    tool == "clipboard_write" && (args["image_path"].is_string() || args["file_path"].is_string())
+}
+
+fn installs_extension(tool: &str, args: &Value) -> bool {
+    tool == "install_extension" && args["confirm"] == true
 }
 
 fn advertised_enforcement_for(tool: &str) -> RiskEnforcement {
@@ -904,12 +1198,10 @@ fn advertised_enforcement_for(tool: &str) -> RiskEnforcement {
 
 /// Highest reviewed risk advertised for a tool. Runtime authorization uses
 /// [`classify_tool_call`] so compound tools can narrow to a typed operation.
-pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
-    let class = match tool {
+pub fn advertised_risk_for(tool: &str) -> RiskClass {
+    match tool {
         // Public driver/OS metadata with no user-content payload.
-        "get_screen_size"
-        | "get_cursor_position"
-        | "get_config"
+        "get_config"
         | "get_session"
         | "list_sessions"
         | "get_agent_cursor_state"
@@ -921,19 +1213,11 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
 
         // Local reversible control and lifecycle operations.
         "click"
-        | "double_click"
-        | "right_click"
         | "drag"
         | "scroll"
-        | "move_cursor"
-        | "mouse_button_down"
-        | "mouse_button_up"
-        | "mouse_drag"
         | "parallel_mouse_drag"
         | "type_text"
-        | "type_text_chars"
         | "press_key"
-        | "hotkey"
         | "set_value"
         | "run_steps"
         | "run_script"
@@ -943,37 +1227,24 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "set_window_frame"
         | "start_session"
         | "end_session"
-        | "set_agent_cursor_enabled"
-        | "set_agent_cursor_motion"
-        | "set_agent_cursor_theme"
-        | "set_agent_cursor_badge" => RiskClass::R1,
-
-        "clipboard_write" => RiskClass::R1,
+        | "set_agent_cursor"
+        | "clipboard_write" => RiskClass::R1,
 
         // Surfaces that can reveal or control sensitive local/authenticated
         // state. Active adapters still decide their exact resource scope at
         // the canonical registry boundary before platform dispatch.
-        "zoom"
-        | "clipboard_read"
+        "clipboard_read"
         | "list_apps"
         | "list_windows"
         | "debug_window_info"
         | "check_permissions"
-        | "get_accessibility_tree"
         | "verify_state"
         | "set_config"
         | "agent_display"
         | "start_recording"
         | "get_browser_state"
         | "browser_prepare"
-        | "browser_navigate"
-        | "browser_motion_policy"
-        | "browser_click"
-        | "browser_type"
-        | "browser_select"
-        | "browser_pointer"
-        | "history_status"
-        | "history_query"
+        | "browser_cdp"
         | "parse_visual_regions" => RiskClass::R2,
 
         // External/file side effects or generic compound action surfaces.
@@ -984,33 +1255,13 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         "create_space" | "fork_space" | "delete_space" | "stop_space" | "start_space"
         | "space_bash" | "share_tcp_port" | "stop_tcp_share" => RiskClass::R3,
 
-        "get_desktop_state"
-        | "get_window_state"
-        | "kill_app"
-        | "stop_recording"
-        | "replay_trajectory"
-        | "install_ffmpeg"
-        | "install_extension"
-        | "page"
-        | "browser_dialog"
-        | "browser_set_input_files"
-        | "browser_download" => RiskClass::R3,
+        "get_desktop_state" | "get_window_state" | "kill_app" | "stop_recording"
+        | "install_extension" => RiskClass::R3,
 
         _ => RiskClass::Unclassified,
-    };
-    RiskAssessment {
-        class,
-        // Tool discovery cannot see the future arguments of a compound tool.
-        // Advertise the strongest shipped enforcement for any of its typed
-        // operations, then let classify_tool_call narrow the exact request.
-        enforcement: advertised_enforcement_for(tool),
-        operation_sensitive: matches!(class, RiskClass::R2 | RiskClass::R3 | RiskClass::R4),
     }
 }
 
-/// Risk for the exact typed operation available at the canonical dispatch
-/// boundary. No page text, selectors, typed text, paths, or other content is
-/// retained by the returned value.
 /// Whether this platform can show an OS permission prompt at all. Only macOS
 /// has TCC prompts. Windows and Linux report state and ignore `prompt`, so a
 /// `prompt: true` there starts nothing and must not be refused (it was, for
@@ -1028,154 +1279,41 @@ fn os_permission_prompt_requested(tool: &str, args: &Value) -> bool {
     os_permission_prompt_requested_on(PLATFORM_HAS_OS_PERMISSION_PROMPTS, tool, args)
 }
 
-pub fn classify_tool_call(tool: &str, args: &Value) -> RiskAssessment {
+/// Metadata reads dispatch before capture. A request that also specifies a
+/// screenshot must still pass the observation and file-output gates.
+pub(crate) fn desktop_metadata(tool: &str, args: &Value) -> bool {
+    tool == "get_desktop_state"
+        && matches!(
+            args.get("metadata_only").and_then(Value::as_str),
+            Some("display" | "pointer")
+        )
+        && args.get("screenshot_out_file").is_none()
+        && args.get("max_image_dimension").is_none()
+}
+
+/// Risk for the exact typed operation available at the canonical dispatch
+/// boundary.
+pub fn classify_tool_call(tool: &str, args: &Value) -> RiskClass {
     match tool {
-        "browser_prepare" => {
-            let existing =
-                args.pointer("/strategy/kind").and_then(Value::as_str) == Some("existing_profile");
-            if existing {
-                RiskAssessment {
-                    class: RiskClass::R2,
-                    enforcement: RiskEnforcement::Active,
-                    operation_sensitive: true,
-                }
-            } else {
-                RiskAssessment {
-                    class: RiskClass::R1,
-                    enforcement: RiskEnforcement::Active,
-                    operation_sensitive: true,
-                }
-            }
-        }
-        "browser_dialog" => {
-            let class = match args.get("action").and_then(Value::as_str) {
-                Some("inspect") => RiskClass::R2,
-                Some("accept" | "dismiss") => RiskClass::R3,
-                _ => RiskClass::R3,
-            };
-            RiskAssessment {
-                class,
-                enforcement: RiskEnforcement::MetadataOnly,
-                operation_sensitive: true,
-            }
-        }
-        "page" => {
-            let class = match args.get("action").and_then(Value::as_str) {
-                Some("get_text" | "query_dom") => RiskClass::R2,
-                _ => RiskClass::R3,
-            };
-            RiskAssessment {
-                class,
-                enforcement: if matches!(
-                    args.get("action").and_then(Value::as_str),
-                    Some("get_text" | "query_dom")
-                ) {
-                    RiskEnforcement::Active
-                } else {
-                    RiskEnforcement::MetadataOnly
-                },
-                operation_sensitive: true,
-            }
-        }
-        "get_desktop_state" | "get_window_state" => RiskAssessment {
-            class: if args
-                .get("screenshot_out_file")
-                .and_then(Value::as_str)
-                .is_some_and(|path| !path.is_empty())
-            {
-                RiskClass::R3
-            } else {
-                RiskClass::R2
-            },
-            // Screenshot-to-file composes the active observation and exact
-            // file-output adapters at the canonical dispatch boundary.
-            enforcement: RiskEnforcement::Active,
-            operation_sensitive: true,
-        },
-        "verify_state" => RiskAssessment {
-            class: RiskClass::R2,
-            enforcement: RiskEnforcement::Active,
-            operation_sensitive: true,
-        },
-        "get_accessibility_tree"
-        | "list_apps"
-        | "list_windows"
-        | "debug_window_info"
-        | "get_browser_state"
-        | "zoom"
-        | "clipboard_read" => RiskAssessment {
-            class: RiskClass::R2,
-            enforcement: RiskEnforcement::Active,
-            operation_sensitive: true,
-        },
-        "history_status" | "history_query" => RiskAssessment {
-            class: RiskClass::R2,
-            enforcement: RiskEnforcement::Active,
-            operation_sensitive: true,
-        },
-        "check_permissions" => {
-            let prompting = os_permission_prompt_requested(tool, args);
-            RiskAssessment {
-                class: if prompting {
-                    RiskClass::R2
-                } else {
-                    RiskClass::R0
-                },
-                enforcement: RiskEnforcement::MetadataOnly,
-                operation_sensitive: prompting,
-            }
-        }
-        "browser_set_input_files"
-        | "browser_download"
-        | "start_recording"
-        | "stop_recording"
-        | "replay_trajectory" => RiskAssessment {
-            class: RiskClass::R3,
-            enforcement: RiskEnforcement::Active,
-            operation_sensitive: true,
-        },
-        "clipboard_write" => RiskAssessment {
-            class: if args.get("image_path").and_then(Value::as_str).is_some()
-                || args.get("file_path").and_then(Value::as_str).is_some()
-            {
-                RiskClass::R3
-            } else {
-                RiskClass::R1
-            },
-            enforcement: RiskEnforcement::Active,
-            operation_sensitive: true,
-        },
-        "install_ffmpeg" | "install_extension" => {
-            let confirmed = args.get("confirm").and_then(Value::as_bool) == Some(true);
-            RiskAssessment {
-                class: if confirmed {
-                    RiskClass::R3
-                } else {
-                    RiskClass::R0
-                },
-                enforcement: if confirmed {
-                    RiskEnforcement::Active
-                } else {
-                    RiskEnforcement::MetadataOnly
-                },
-                operation_sensitive: confirmed,
-            }
-        }
-        tool if DESKTOP_INPUT_OPERATIONS.contains(&tool) && tool != "replay_trajectory" => {
-            let mut risk = advertised_risk_for(tool);
-            risk.enforcement = RiskEnforcement::Active;
-            risk
-        }
+        "browser_prepare" if !prepares_existing_profile(tool, args) => RiskClass::R1,
+        "get_desktop_state" if desktop_metadata(tool, args) => RiskClass::R0,
+        "get_desktop_state" | "get_window_state" if !writes_screenshot(tool, args) => RiskClass::R2,
+        "check_permissions" if !os_permission_prompt_requested(tool, args) => RiskClass::R0,
+        "start_recording" => RiskClass::R3,
+        "clipboard_write" if writes_local_file_to_clipboard(tool, args) => RiskClass::R3,
+        "install_extension" if !installs_extension(tool, args) => RiskClass::R0,
         _ => advertised_risk_for(tool),
     }
 }
 
 pub fn risk_metadata_json(tool: &str) -> Value {
-    let risk = advertised_risk_for(tool);
+    let class = advertised_risk_for(tool);
     serde_json::json!({
-        "class": risk.class.as_str(),
-        "enforcement": risk.enforcement.as_str(),
-        "operation_sensitive": risk.operation_sensitive,
+        "class": class.as_str(),
+        // Tool discovery cannot see the future arguments of a compound tool,
+        // so it advertises the strongest enforcement of any typed operation.
+        "enforcement": advertised_enforcement_for(tool).as_str(),
+        "operation_sensitive": matches!(class, RiskClass::R2 | RiskClass::R3 | RiskClass::R4),
         "version": RISK_METADATA_VERSION,
     })
 }
@@ -1184,13 +1322,10 @@ pub fn risk_metadata_json(tool: &str) -> Value {
 /// evaluated first. Unknown/unreviewed tools then fail closed before registry
 /// dispatch; migrated resource adapters perform their typed grant check after
 /// this coordinator admits the call into the adapter.
-pub fn authorize_tool_call(
-    tool: &str,
-    args: &Value,
-) -> Result<RiskAssessment, crate::policy::AuthorizationError> {
+pub fn authorize_tool_call(tool: &str, args: &Value) -> Result<(), AuthorizationError> {
     let context = crate::session_authorization::configured_registry()
         .and_then(|registry| registry.legacy_context())
-        .map_err(crate::policy::AuthorizationError::Loading)?;
+        .map_err(AuthorizationError::Loading)?;
     authorize_tool_call_with_context(tool, args, context.as_ref())
 }
 
@@ -1200,56 +1335,54 @@ pub fn authorize_tool_call(
 pub fn authorize_tool_call_with_context(
     tool: &str,
     args: &Value,
-    context: &crate::session_authorization::EffectiveAuthorizationContext,
-) -> Result<RiskAssessment, crate::policy::AuthorizationError> {
-    let tool = crate::tool::renamed_tool(tool).unwrap_or(tool);
+    context: &EffectiveAuthorizationContext,
+) -> Result<(), AuthorizationError> {
+    authorize_tool_call_with_context_and_internal_view(tool, args, context, false)
+}
+
+/// Internal variant used by [`crate::tool::ToolRegistry`] to forward the
+/// non-spoofable `internal_browser_view` flag from trusted in-process evidence.
+pub(crate) fn authorize_tool_call_with_context_and_internal_view(
+    tool: &str,
+    args: &Value,
+    context: &EffectiveAuthorizationContext,
+    allow_internal_browser_view: bool,
+) -> Result<(), AuthorizationError> {
     enforce_hard_invariants(tool, args)?;
     if context.is_expired() {
-        return Err(crate::policy::AuthorizationError::Denied(
+        return Err(AuthorizationError::Denied(
             "authorization context expired".to_owned(),
         ));
     }
     crate::policy::authorize_tool_call(tool, args)?;
-    let risk = classify_tool_call(tool, args);
-    if risk.class == RiskClass::Unclassified {
-        return Err(crate::policy::AuthorizationError::Denied(format!(
+    if classify_tool_call(tool, args) == RiskClass::Unclassified {
+        return Err(AuthorizationError::Denied(format!(
             "tool '{tool}' has no reviewed risk classification"
         )));
     }
-    let mode = context.mode();
-    if mode == PermissionMode::Bounded && context.capability_manifest().is_none() {
-        return Err(crate::policy::AuthorizationError::Loading(
-            "bounded mode capability manifest is unavailable".to_owned(),
-        ));
-    }
-    if let Some(manifest) = context.capability_manifest() {
-        manifest
-            .validate_for_mode(mode)
-            .map_err(crate::policy::AuthorizationError::Denied)?;
-        match manifest.decision(tool) {
-            crate::session_manifest::ManifestDecision::Allow => manifest
-                .authorize_call(tool, args)
-                .map_err(crate::policy::AuthorizationError::Denied)?,
-            crate::session_manifest::ManifestDecision::Deny
-            | crate::session_manifest::ManifestDecision::Ask => {
-                return Err(crate::policy::AuthorizationError::Denied(format!(
-                    "capability manifest denies tool '{tool}'"
-                )))
-            }
-            crate::session_manifest::ManifestDecision::Undeclared => {
-                return Err(crate::policy::AuthorizationError::Denied(format!(
-                    "tool '{tool}' is outside the capability manifest"
-                )))
-            }
+    let Some(manifest) = context.capability_manifest() else {
+        if context.mode() == PermissionMode::Bounded {
+            return Err(AuthorizationError::Loading(
+                "bounded mode capability manifest is unavailable".to_owned(),
+            ));
         }
-    }
-    Ok(risk)
+        return Ok(());
+    };
+    manifest
+        .validate_for_mode(context.mode())
+        .and_then(|()| match manifest.decision(tool) {
+            ManifestDecision::Allow => {
+                manifest.authorize_call_with_internal_view(tool, args, allow_internal_browser_view)
+            }
+            ManifestDecision::Deny => Err(format!("capability manifest denies tool '{tool}'")),
+            ManifestDecision::Undeclared => {
+                Err(format!("tool '{tool}' is outside the capability manifest"))
+            }
+        })
+        .map_err(AuthorizationError::Denied)
 }
 
-fn enforce_hard_invariants(
-    tool: &str,
-    args: &Value,
-) -> Result<(), crate::policy::AuthorizationError> {
+fn enforce_hard_invariants(tool: &str, args: &Value) -> Result<(), AuthorizationError> {
     // Provider and indicator adapters hosted by the runtime must never become
     // an ordinary process-targeted Cua action. This protects the runtime's own
     // controls from its PID-bound tools. It does not turn an ordinary
@@ -1258,27 +1391,21 @@ fn enforce_hard_invariants(
     let process_targeting_tool = matches!(
         tool,
         "click"
-            | "double_click"
-            | "right_click"
             | "drag"
             | "scroll"
             | "type_text"
-            | "type_text_chars"
             | "press_key"
-            | "hotkey"
             | "set_value"
             | "kill_app"
             | "bring_to_front"
-            | "get_accessibility_tree"
             | "get_window_state"
             | "verify_state"
-            | "page"
             | "browser_prepare"
     );
     if process_targeting_tool
         && args.get("pid").and_then(Value::as_i64) == Some(i64::from(std::process::id()))
     {
-        return Err(crate::policy::AuthorizationError::Denied(
+        return Err(AuthorizationError::Denied(
             "Cua Driver refuses operations that target its own authorization process".to_owned(),
         ));
     }
@@ -1289,7 +1416,6 @@ fn enforce_hard_invariants(
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
     Standard,
-    #[serde(alias = "autonomous")]
     Bounded,
     Unrestricted,
 }
@@ -1317,11 +1443,11 @@ pub enum PermissionModeError {
     #[error(
         "permission mode bounded requires --capability-manifest <path> at trusted daemon startup"
     )]
-    MissingSessionPolicy,
+    MissingCapabilityManifest,
     #[error("a configured capability manifest requires --approve-capability-manifest at trusted daemon startup")]
-    MissingSessionPolicyApproval,
+    MissingCapabilityManifestApproval,
     #[error("--approve-capability-manifest requires --capability-manifest <path>")]
-    UnexpectedSessionPolicy,
+    UnexpectedCapabilityManifest,
     #[error("permission mode unrestricted is disabled by managed startup configuration")]
     UnrestrictedDisabled,
 }
@@ -1332,7 +1458,7 @@ fn parse_permission_mode(
 ) -> Result<PermissionMode, PermissionModeError> {
     let mode = match configured.unwrap_or("standard") {
         "standard" => PermissionMode::Standard,
-        "bounded" | "autonomous" => PermissionMode::Bounded,
+        "bounded" => PermissionMode::Bounded,
         "unrestricted" | "yolo" => PermissionMode::Unrestricted,
         other => return Err(PermissionModeError::Unknown(other.to_owned())),
     };
@@ -1347,7 +1473,7 @@ fn parse_permission_mode(
     }
 }
 
-fn env_flag(name: &str) -> bool {
+pub(crate) fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|value| {
         matches!(
             value.trim().to_ascii_lowercase().as_str(),
@@ -1356,17 +1482,22 @@ fn env_flag(name: &str) -> bool {
     })
 }
 
-static CONFIGURED_PERMISSION_MODE: OnceLock<Result<PermissionMode, String>> = OnceLock::new();
+/// The configured permission mode, and whether the launcher chose one.
+pub(crate) fn configured_mode() -> (bool, Result<PermissionMode, String>) {
+    let configured = std::env::var_os(PERMISSION_MODE_ENV);
+    let mode = parse_permission_mode(
+        configured.as_deref().and_then(std::ffi::OsStr::to_str),
+        env_flag(DANGEROUS_BYPASS_ENV),
+    );
+    (
+        configured.is_some(),
+        mode.map_err(|error| error.to_string()),
+    )
+}
 
 /// Return the immutable process permission mode. An unset mode is `standard`.
 pub fn configured_permission_mode() -> Result<PermissionMode, String> {
-    CONFIGURED_PERMISSION_MODE
-        .get_or_init(|| {
-            let configured = std::env::var(PERMISSION_MODE_ENV).ok();
-            parse_permission_mode(configured.as_deref(), env_flag(DANGEROUS_BYPASS_ENV))
-                .map_err(|error| error.to_string())
-        })
-        .clone()
+    compiled_policy().mode.clone()
 }
 
 /// Validate every immutable authorization input before an action endpoint is
@@ -1374,24 +1505,22 @@ pub fn configured_permission_mode() -> Result<PermissionMode, String> {
 /// invalid policy or mode is fatal.
 pub fn validate_startup_authorization() -> anyhow::Result<()> {
     crate::policy::validate_configured_policy()?;
+    let policy = compiled_policy();
     let mode = configured_permission_mode().map_err(anyhow::Error::msg)?;
-    if mode == PermissionMode::Unrestricted && env_flag(DISABLE_UNRESTRICTED_ENV) {
+    if mode == PermissionMode::Unrestricted && policy.unrestricted_disabled {
         return Err(PermissionModeError::UnrestrictedDisabled.into());
     }
-    let manifest_configured = crate::session_manifest::capability_manifest_configured();
-    let manifest_approved = crate::session_manifest::capability_manifest_approved();
+    let manifest_configured = !matches!(policy.manifest, Ok(None));
     if mode == PermissionMode::Bounded && !manifest_configured {
-        return Err(PermissionModeError::MissingSessionPolicy.into());
+        return Err(PermissionModeError::MissingCapabilityManifest.into());
     }
-    if manifest_configured && !manifest_approved {
-        return Err(PermissionModeError::MissingSessionPolicyApproval.into());
+    if manifest_configured && !policy.manifest_approved {
+        return Err(PermissionModeError::MissingCapabilityManifestApproval.into());
     }
-    if manifest_approved && !manifest_configured {
-        return Err(PermissionModeError::UnexpectedSessionPolicy.into());
+    if policy.manifest_approved && !manifest_configured {
+        return Err(PermissionModeError::UnexpectedCapabilityManifest.into());
     }
-    if let Some(manifest) =
-        crate::session_manifest::configured_capability_manifest().map_err(anyhow::Error::msg)?
-    {
+    if let Some(manifest) = policy.manifest.as_ref().map_err(anyhow::Error::msg)? {
         manifest
             .validate_for_mode(mode)
             .map_err(anyhow::Error::msg)?;
@@ -1409,84 +1538,66 @@ pub fn status_json() -> serde_json::Value {
 /// Provider identity is runtime state, never a process-global first-writer
 /// value: multiple direct runtimes may install different trusted hosts.
 pub fn status_json_with_provider(authorization_host: Option<&'static str>) -> serde_json::Value {
-    let authorization_host_assurance = match authorization_host {
-        Some(_) => "host_provided",
-        None => "unavailable",
-    };
-    let mode = configured_permission_mode();
-    let policy = crate::policy::configured_policy();
-    let managed_policy = crate::policy::configured_managed_policy();
-    let user_policy_sha256 = crate::policy::user_policy_sha256().ok().flatten();
-    let managed_policy_sha256 = crate::policy::managed_policy_sha256().ok().flatten();
-    let effective_active_risk_enforcement = mode
-        .as_ref()
-        .map(|mode| adapter_ids_with_state_for_mode(*mode, RiskEnforcement::Active))
-        .unwrap_or_default();
-    let effective_metadata_only_risk_enforcement = mode
-        .as_ref()
-        .map(|mode| adapter_ids_with_state_for_mode(*mode, RiskEnforcement::MetadataOnly))
-        .unwrap_or_default();
-    let effective_not_exposed_risk_enforcement = mode
-        .as_ref()
-        .map(|mode| adapter_ids_with_state_for_mode(*mode, RiskEnforcement::NotExposed))
-        .unwrap_or_default();
-    let capability_manifest = crate::session_manifest::configured_capability_manifest();
-    let capability_manifest_status = capability_manifest
-        .as_ref()
-        .ok()
-        .and_then(|manifest| *manifest)
-        .map(|manifest| {
-            let (allow, deny, ask) = manifest.counts();
-            serde_json::json!({
-                "version": manifest.version(),
-                "sha256": manifest.sha256(),
-                "expires_unix_ms": manifest.expires_unix_ms(),
-                "idle_timeout_seconds": manifest.idle_timeout().map(|duration| duration.as_secs()),
-                "expired": manifest.is_expired(),
-                "idle_expired": crate::session_authorization::configured_manifest_phase()
-                    == Some(crate::session_authorization::AuthorizationPhase::IdleExpired),
-                "allow_count": allow,
-                "deny_count": deny,
-                "ask_count": ask,
-            })
-        });
+    let policy = compiled_policy();
+    let mode = policy.mode.as_ref().ok();
+    let effective = |state| mode.map_or_else(Vec::new, |_| adapter_ids_with_state(state));
+    let manifest = policy.manifest.as_ref().ok().and_then(Option::as_ref);
+    let manifest_status = manifest.map(|manifest| {
+        let (allow, deny) = manifest.counts();
+        serde_json::json!({
+            "version": manifest.version(),
+            "sha256": manifest.sha256(),
+            "expires_unix_ms": manifest.expires_unix_ms(),
+            "idle_timeout_seconds": manifest.idle_timeout().map(|duration| duration.as_secs()),
+            "expired": manifest.is_expired(),
+            "idle_expired": crate::session_authorization::configured_manifest_phase()
+                == Some(crate::session_authorization::AuthorizationPhase::IdleExpired),
+            "allow_count": allow,
+            "deny_count": deny,
+            // A tool under a legacy manifest's `ask` is denied.
+            "ask_count": 0,
+        })
+    });
+    let (launch_grants, active_grants) =
+        with_grants(|store, now| (store.active_launch_grants(now), store.active_grants(now)));
     let mut status = serde_json::json!({
-        "permission_mode": mode.as_ref().map(|mode| mode.as_str()).ok(),
-        "permission_mode_valid": mode.is_ok(),
-        "permission_mode_source": if std::env::var_os(PERMISSION_MODE_ENV).is_some() {
+        "permission_mode": mode.map(|mode| mode.as_str()),
+        "permission_mode_valid": mode.is_some(),
+        "permission_mode_source": if policy.mode_configured {
             "trusted_startup_configuration"
         } else {
             "built_in_default"
         },
-        "unrestricted_disabled_by_admin": env_flag(DISABLE_UNRESTRICTED_ENV),
-        "user_policy_configured": std::env::var_os(crate::policy::POLICY_FILE_ENV).is_some(),
-        "user_policy_active": matches!(policy, Ok(Some(_))),
-        "user_policy_valid": policy.is_ok(),
-        "user_policy_sha256": user_policy_sha256,
-        "managed_policy_configured": std::env::var_os(crate::policy::MANAGED_POLICY_FILE_ENV).is_some(),
-        "managed_policy_active": matches!(managed_policy, Ok(Some(_))),
-        "managed_policy_valid": managed_policy.is_ok(),
-        "managed_policy_sha256": managed_policy_sha256,
+        "unrestricted_disabled_by_admin": policy.unrestricted_disabled,
+        "user_policy_configured": !matches!(policy.user, Ok(None)),
+        "user_policy_active": matches!(policy.user, Ok(Some(_))),
+        "user_policy_valid": policy.user.is_ok(),
+        "user_policy_sha256": crate::policy::user_policy_sha256().ok().flatten(),
+        "managed_policy_configured": !matches!(policy.managed, Ok(None)),
+        "managed_policy_active": matches!(policy.managed, Ok(Some(_))),
+        "managed_policy_valid": policy.managed.is_ok(),
+        "managed_policy_sha256": crate::policy::managed_policy_sha256().ok().flatten(),
         "built_in_ceiling": "reviewed_tool_and_risk_map_v1",
         "risk_metadata_version": RISK_METADATA_VERSION,
         "active_risk_enforcement": adapter_ids_with_state(RiskEnforcement::Active),
         "metadata_only_risk_enforcement": adapter_ids_with_state(RiskEnforcement::MetadataOnly),
         "not_exposed_risk_enforcement": adapter_ids_with_state(RiskEnforcement::NotExposed),
-        "effective_active_risk_enforcement": effective_active_risk_enforcement,
-        "effective_metadata_only_risk_enforcement": effective_metadata_only_risk_enforcement,
-        "effective_not_exposed_risk_enforcement": effective_not_exposed_risk_enforcement,
+        "effective_active_risk_enforcement": effective(RiskEnforcement::Active),
+        "effective_metadata_only_risk_enforcement": effective(RiskEnforcement::MetadataOnly),
+        "effective_not_exposed_risk_enforcement": effective(RiskEnforcement::NotExposed),
         "enforcement_adapters": enforcement_adapter_inventory_json(),
         "authorization_host": authorization_host,
-        "authorization_host_assurance": authorization_host_assurance,
-        "capability_manifest_configured": crate::session_manifest::capability_manifest_configured(),
-        "capability_manifest_approved_at_startup": crate::session_manifest::capability_manifest_approved(),
-        "capability_manifest_valid": capability_manifest.is_ok(),
-        "capability_manifest": capability_manifest_status,
-        // Deprecated status aliases retained for one compatibility window.
-        "session_policy_configured": crate::session_manifest::capability_manifest_configured(),
-        "session_policy_approved_at_startup": crate::session_manifest::capability_manifest_approved(),
-        "session_policy_valid": capability_manifest.is_ok(),
-        "session_policy": capability_manifest_status,
+        "authorization_host_assurance": if authorization_host.is_some() {
+            "host_provided"
+        } else {
+            "unavailable"
+        },
+        "launch_grants": launch_grants,
+        "active_grants": active_grants,
+        "capability_manifest_configured": !matches!(policy.manifest, Ok(None)),
+        "capability_manifest_approved_at_startup": policy.manifest_approved,
+        "capability_manifest_valid": policy.manifest.is_ok(),
+        "capability_manifest": manifest_status,
     });
     let session_status = crate::session_authorization::status_json();
     if let (Some(target), Some(session_status)) =
@@ -1515,13 +1626,13 @@ mod tests {
             "share_tcp_port",
             "stop_tcp_share",
         ] {
-            assert_eq!(advertised_risk_for(tool).class, RiskClass::R3, "{tool}");
+            assert_eq!(advertised_risk_for(tool), RiskClass::R3, "{tool}");
         }
         for tool in ["list_spaces", "list_tcp_shares"] {
-            assert_eq!(advertised_risk_for(tool).class, RiskClass::R2, "{tool}");
+            assert_eq!(advertised_risk_for(tool), RiskClass::R2, "{tool}");
         }
         assert_eq!(
-            advertised_risk_for("create_a_computer").class,
+            advertised_risk_for("create_a_computer"),
             RiskClass::Unclassified
         );
     }
@@ -1538,18 +1649,6 @@ mod tests {
     fn bounded_needs_no_bypass_flag() {
         assert_eq!(
             parse_permission_mode(Some("bounded"), false).unwrap(),
-            PermissionMode::Bounded
-        );
-    }
-
-    #[test]
-    fn autonomous_remains_a_compatibility_alias_for_bounded() {
-        assert_eq!(
-            parse_permission_mode(Some("autonomous"), false).unwrap(),
-            PermissionMode::Bounded
-        );
-        assert_eq!(
-            serde_json::from_str::<PermissionMode>("\"autonomous\"").unwrap(),
             PermissionMode::Bounded
         );
         assert_eq!(
@@ -1589,7 +1688,7 @@ mod tests {
     #[test]
     fn browser_prepare_operations_are_actively_enforced() {
         assert_eq!(
-            advertised_risk_for("browser_prepare").enforcement,
+            advertised_enforcement_for("browser_prepare"),
             RiskEnforcement::Active,
             "tools/list must advertise that at least one browser_prepare operation is actively enforced"
         );
@@ -1597,25 +1696,25 @@ mod tests {
             "browser_prepare",
             &serde_json::json!({"strategy": {"kind": "existing_profile"}}),
         );
-        assert_eq!(existing.class, RiskClass::R2);
-        assert_eq!(existing.enforcement, RiskEnforcement::Active);
+        assert_eq!(existing, RiskClass::R2);
 
         let isolated = classify_tool_call(
             "browser_prepare",
             &serde_json::json!({"profile": {"mode": "isolated_new"}}),
         );
-        assert_eq!(isolated.class, RiskClass::R1);
-        assert_eq!(isolated.enforcement, RiskEnforcement::Active);
+        assert_eq!(isolated, RiskClass::R1);
     }
 
     #[test]
-    fn motion_policy_is_reviewed_r2_and_bound_without_whitelisting_unknown_tools() {
-        let risk = advertised_risk_for("browser_motion_policy");
-        assert_eq!(risk.class, RiskClass::R2);
-        assert_eq!(risk.enforcement, RiskEnforcement::Active);
+    fn cdp_is_reviewed_r2_and_bound_without_whitelisting_unknown_tools() {
+        assert_eq!(advertised_risk_for("browser_cdp"), RiskClass::R2);
+        assert_eq!(
+            advertised_enforcement_for("browser_cdp"),
+            RiskEnforcement::Active
+        );
         let adapters = enforcement_adapters_for_call(
-            "browser_motion_policy",
-            &serde_json::json!({"target_id": "t", "tab_id": "tab", "mode": "reduce"}),
+            "browser_cdp",
+            &serde_json::json!({"target_id": "t", "tab_id": "tab", "method": "Page.reload"}),
         );
         assert_eq!(
             adapters
@@ -1625,7 +1724,7 @@ mod tests {
             vec!["browser_bound_input"]
         );
         assert_eq!(
-            advertised_risk_for("browser_motion_policy_unreviewed").class,
+            advertised_risk_for("browser_cdp_unreviewed"),
             RiskClass::Unclassified
         );
     }
@@ -1641,91 +1740,78 @@ mod tests {
 
     #[test]
     fn health_report_is_r0_read_only_diagnostics() {
-        let risk = advertised_risk_for("health_report");
-        assert_eq!(risk.class, RiskClass::R0);
-        assert_eq!(risk.enforcement, RiskEnforcement::MetadataOnly);
-        assert!(!risk.operation_sensitive);
-    }
-
-    #[test]
-    fn history_reads_are_distinct_explicit_history_capabilities() {
-        for (tool, capability) in [
-            ("history_status", "history.status"),
-            ("history_query", "history.query"),
-        ] {
-            let risk = classify_tool_call(tool, &serde_json::json!({}));
-            assert_eq!(risk.class, RiskClass::R2);
-            assert_eq!(risk.enforcement, RiskEnforcement::Active);
-            assert_eq!(crate::tool::default_capabilities_for(tool), &[capability]);
-            assert_eq!(
-                enforcement_adapters_for_call(tool, &serde_json::json!({}))
-                    .into_iter()
-                    .map(|adapter| adapter.id)
-                    .collect::<Vec<_>>(),
-                vec!["computer_history"]
-            );
-        }
-        let adapter = ENFORCEMENT_ADAPTERS
-            .iter()
-            .find(|adapter| adapter.id == "computer_history")
-            .unwrap();
-        assert_eq!(
-            adapter.profile_behavior.for_mode(PermissionMode::Standard),
-            ModeBehavior::RequireGrant
-        );
-        assert_eq!(
-            adapter.profile_behavior.for_mode(PermissionMode::Bounded),
-            ModeBehavior::AllowWithoutGrant
-        );
+        let risk = risk_metadata_json("health_report");
+        assert_eq!(risk["class"], "r0");
+        assert_eq!(risk["enforcement"], "metadata_only");
+        assert_eq!(risk["operation_sensitive"], false);
     }
 
     #[test]
     fn native_menu_invocation_matches_local_gui_action_risk() {
-        let risk = advertised_risk_for("invoke_menu");
-        assert_eq!(risk.class, RiskClass::R1);
+        let risk = risk_metadata_json("invoke_menu");
+        assert_eq!(risk["class"], "r1");
         // A menu of a security prompt owner is refused by os_security_prompt.
-        assert_eq!(risk.enforcement, RiskEnforcement::Active);
-        assert!(!risk.operation_sensitive);
+        assert_eq!(risk["enforcement"], "active");
+        assert_eq!(risk["operation_sensitive"], false);
+    }
+
+    #[test]
+    fn only_metadata_reads_can_omit_desktop_capture_authorization() {
+        use serde_json::json;
+        let tool = "get_desktop_state";
+        let observes = |args: &Value| {
+            enforcement_adapters_for_call(tool, args)
+                .iter()
+                .any(|adapter| adapter.id == "private_observation")
+        };
+        for mode in ["display", "pointer"] {
+            let args = json!({"metadata_only": mode});
+            assert_eq!(classify_tool_call(tool, &args), RiskClass::R0);
+            assert!(!observes(&args));
+            assert!(crate::tool_args::desktop_state_input(args).is_ok());
+        }
+        for args in [
+            json!({"metadata_only": "unknown"}),
+            json!({"metadata_only": "display", "max_image_dimension": 1}),
+            json!({"metadata_only": "pointer", "screenshot_out_file": "capture.png"}),
+        ] {
+            assert!(observes(&args));
+            assert!(crate::tool_args::desktop_state_input(args).is_err());
+        }
     }
 
     #[test]
     fn screenshot_file_output_is_classified_as_egress() {
         for tool in ["get_desktop_state", "get_window_state"] {
             let observation = classify_tool_call(tool, &serde_json::json!({}));
-            assert_eq!(observation.class, RiskClass::R2);
-            assert_eq!(observation.enforcement, RiskEnforcement::Active);
+            assert_eq!(observation, RiskClass::R2);
 
             let egress = classify_tool_call(
                 tool,
                 &serde_json::json!({"screenshot_out_file": "/tmp/capture.png"}),
             );
-            assert_eq!(egress.class, RiskClass::R3);
-            assert_eq!(egress.enforcement, RiskEnforcement::Active);
-            assert!(egress.operation_sensitive);
-            assert_eq!(advertised_risk_for(tool).class, RiskClass::R3);
+            assert_eq!(egress, RiskClass::R3);
+            assert_eq!(advertised_risk_for(tool), RiskClass::R3);
         }
     }
 
     #[test]
     fn clipboard_risk_distinguishes_reads_text_writes_and_local_files() {
         let read = classify_tool_call("clipboard_read", &serde_json::json!({}));
-        assert_eq!(read.class, RiskClass::R2);
-        assert_eq!(read.enforcement, RiskEnforcement::Active);
+        assert_eq!(read, RiskClass::R2);
 
         let text = classify_tool_call(
             "clipboard_write",
             &serde_json::json!({"text": "private content"}),
         );
-        assert_eq!(text.class, RiskClass::R1);
-        assert_eq!(text.enforcement, RiskEnforcement::Active);
+        assert_eq!(text, RiskClass::R1);
 
         for args in [
             serde_json::json!({"image_path": "/tmp/private-content"}),
             serde_json::json!({"file_path": "/tmp/private-content"}),
         ] {
             let file = classify_tool_call("clipboard_write", &args);
-            assert_eq!(file.class, RiskClass::R3);
-            assert_eq!(file.enforcement, RiskEnforcement::Active);
+            assert_eq!(file, RiskClass::R3);
         }
     }
 
@@ -1736,10 +1822,9 @@ mod tests {
             serde_json::json!({"include_screenshot": true}),
         ] {
             let observation = classify_tool_call("verify_state", &args);
-            assert_eq!(observation.class, RiskClass::R2);
-            assert_eq!(observation.enforcement, RiskEnforcement::Active);
+            assert_eq!(observation, RiskClass::R2);
         }
-        assert_eq!(advertised_risk_for("verify_state").class, RiskClass::R2);
+        assert_eq!(advertised_risk_for("verify_state"), RiskClass::R2);
     }
 
     #[test]
@@ -1768,8 +1853,7 @@ mod tests {
     fn prompt_true_is_read_only_on_platforms_without_prompts() {
         let args = serde_json::json!({"prompt": true});
         let assessment = classify_tool_call("check_permissions", &args);
-        assert_eq!(assessment.class, RiskClass::R0);
-        assert!(!assessment.operation_sensitive);
+        assert_eq!(assessment, RiskClass::R0);
         assert!(enforcement_adapters_for_call("check_permissions", &args).is_empty());
     }
 
@@ -1778,17 +1862,12 @@ mod tests {
     fn os_permission_prompt_is_argument_sensitive() {
         for args in [serde_json::json!({}), serde_json::json!({"prompt": false})] {
             let read_only = classify_tool_call("check_permissions", &args);
-            assert_eq!(read_only.class, RiskClass::R0);
-            assert!(!read_only.operation_sensitive);
+            assert_eq!(read_only, RiskClass::R0);
         }
         let prompting =
             classify_tool_call("check_permissions", &serde_json::json!({"prompt": true}));
-        assert_eq!(prompting.class, RiskClass::R2);
-        assert!(prompting.operation_sensitive);
-        assert_eq!(
-            advertised_risk_for("check_permissions").class,
-            RiskClass::R2
-        );
+        assert_eq!(prompting, RiskClass::R2);
+        assert_eq!(advertised_risk_for("check_permissions"), RiskClass::R2);
     }
 
     #[test]
@@ -1815,11 +1894,6 @@ mod tests {
                 "adapter {} needs at least one operation selector",
                 adapter.id
             );
-            assert_eq!(
-                adapter.state, adapter.enforcement_by_mode.standard,
-                "legacy state must remain the standard-mode value for {}",
-                adapter.id
-            );
         }
 
         assert_eq!(
@@ -1828,11 +1902,8 @@ mod tests {
                 "browser_prepare.isolated",
                 "browser_prepare.existing_profile",
                 "private_observation",
-                "computer_history",
                 "desktop_input",
                 "file_transfer_and_output",
-                "browser_consequential_action",
-                "browser_unbounded_script",
                 "browser_bound_input",
                 "process_control",
                 "os_permission_prompt",
@@ -1849,30 +1920,7 @@ mod tests {
             adapter_ids_with_state(RiskEnforcement::NotExposed),
             vec!["devices", "shell_and_network"]
         );
-        assert_eq!(
-            adapter_ids_with_state_for_mode(PermissionMode::Standard, RiskEnforcement::Active),
-            vec![
-                "browser_prepare.isolated",
-                "browser_prepare.existing_profile",
-                "private_observation",
-                "computer_history",
-                "desktop_input",
-                "file_transfer_and_output",
-                "browser_consequential_action",
-                "browser_unbounded_script",
-                "browser_bound_input",
-                "process_control",
-                "os_permission_prompt",
-                "os_security_prompt",
-                "driver_configuration",
-                "clipboard",
-            ]
-        );
-
-        let existing = ENFORCEMENT_ADAPTERS
-            .iter()
-            .find(|adapter| adapter.id == "browser_prepare.existing_profile")
-            .unwrap();
+        let existing = enforcement_adapter("browser_prepare.existing_profile").unwrap();
         assert_eq!(existing.idle_ttl_seconds, Some(30 * 60));
         assert_eq!(existing.absolute_ttl_seconds, Some(8 * 60 * 60));
         assert_eq!(existing.refusal_code, Some("browser_consent_required"));
@@ -1881,9 +1929,7 @@ mod tests {
     #[test]
     fn adapter_mode_behavior_matches_the_product_contract() {
         let behavior = |id: &str, mode| {
-            ENFORCEMENT_ADAPTERS
-                .iter()
-                .find(|adapter| adapter.id == id)
+            enforcement_adapter(id)
                 .unwrap()
                 .profile_behavior
                 .for_mode(mode)
@@ -1894,7 +1940,6 @@ mod tests {
             "private_observation",
             "desktop_input",
             "file_transfer_and_output",
-            "browser_consequential_action",
             "browser_bound_input",
             "driver_configuration",
             "clipboard",
@@ -1918,10 +1963,6 @@ mod tests {
             ModeBehavior::Deny
         );
         assert_eq!(
-            behavior("browser_unbounded_script", PermissionMode::Bounded),
-            ModeBehavior::Deny
-        );
-        assert_eq!(
             behavior("os_permission_prompt", PermissionMode::Unrestricted),
             ModeBehavior::Deny
         );
@@ -1942,14 +1983,7 @@ mod tests {
                 .map(|adapter| adapter.id)
                 .collect::<Vec<_>>()
         };
-        for tool in [
-            "click",
-            "type_text",
-            "press_key",
-            "hotkey",
-            "drag",
-            "scroll",
-        ] {
+        for tool in ["click", "type_text", "press_key", "drag", "scroll"] {
             assert_eq!(
                 ids(tool),
                 vec!["desktop_input", "os_security_prompt"],
@@ -1957,52 +1991,8 @@ mod tests {
             );
         }
         assert_eq!(ids("invoke_menu"), vec!["os_security_prompt"]);
-        for tool in [
-            "move_cursor",
-            "bring_to_front",
-            "set_window_frame",
-            "get_window_state",
-        ] {
+        for tool in ["bring_to_front", "set_window_frame", "get_window_state"] {
             assert!(!ids(tool).contains(&"os_security_prompt"), "{tool}");
-        }
-    }
-
-    #[test]
-    fn adding_a_manifest_is_monotonic_for_standard_and_unrestricted_profile_behavior() {
-        let authority = |behavior| match behavior {
-            ModeBehavior::Deny => 0,
-            ModeBehavior::RequireGrant => 1,
-            ModeBehavior::Allow | ModeBehavior::AllowWithoutGrant => 2,
-        };
-
-        // Manifest admission is evaluated before the unchanged profile
-        // behavior. Exhaust every adapter and every manifest decision: an
-        // in-scope allow preserves the profile result, while deny, legacy ask,
-        // and undeclared scope all reduce it to deny.
-        for mode in [PermissionMode::Standard, PermissionMode::Unrestricted] {
-            for adapter in ENFORCEMENT_ADAPTERS {
-                let baseline = adapter.profile_behavior.for_mode(mode);
-                for manifest_decision in [
-                    crate::session_manifest::ManifestDecision::Allow,
-                    crate::session_manifest::ManifestDecision::Deny,
-                    crate::session_manifest::ManifestDecision::Ask,
-                    crate::session_manifest::ManifestDecision::Undeclared,
-                ] {
-                    let with_manifest = match manifest_decision {
-                        crate::session_manifest::ManifestDecision::Allow => baseline,
-                        crate::session_manifest::ManifestDecision::Deny
-                        | crate::session_manifest::ManifestDecision::Ask
-                        | crate::session_manifest::ManifestDecision::Undeclared => {
-                            ModeBehavior::Deny
-                        }
-                    };
-                    assert!(
-                        authority(with_manifest) <= authority(baseline),
-                        "adding {manifest_decision:?} scope widened {} in {mode:?} from {baseline:?} to {with_manifest:?}",
-                        adapter.id,
-                    );
-                }
-            }
         }
     }
 
@@ -2066,12 +2056,6 @@ mod tests {
             vec!["private_observation", "file_transfer_and_output"]
         );
         assert_eq!(
-            ids("page", serde_json::json!({"action": "execute_javascript"})),
-            vec!["browser_unbounded_script"]
-        );
-        assert!(ids("page", serde_json::json!({})).is_empty());
-        assert!(ids("page", serde_json::json!({"action": "unknown"})).is_empty());
-        assert_eq!(
             ids(
                 "browser_prepare",
                 serde_json::json!({"profile": {"mode": "isolated_new"}})
@@ -2086,32 +2070,16 @@ mod tests {
             vec!["browser_prepare.existing_profile"]
         );
         assert_eq!(
-            ids("browser_dialog", serde_json::json!({"action": "accept"})),
-            vec!["browser_consequential_action"]
-        );
-        assert_eq!(
             ids("start_recording", serde_json::json!({})),
             vec!["private_observation", "file_transfer_and_output"]
         );
         assert_eq!(
-            ids("type_text_chars", serde_json::json!({})),
+            ids("type_text", serde_json::json!({})),
             vec!["desktop_input", "os_security_prompt"]
         );
         assert_eq!(
             ids("set_window_frame", serde_json::json!({})),
             vec!["desktop_input"]
-        );
-        assert_eq!(
-            ids("replay_trajectory", serde_json::json!({})),
-            vec!["desktop_input", "file_transfer_and_output"]
-        );
-        assert_eq!(
-            ids("install_ffmpeg", serde_json::json!({})),
-            Vec::<&str>::new()
-        );
-        assert_eq!(
-            ids("install_ffmpeg", serde_json::json!({"confirm": true})),
-            vec!["file_transfer_and_output"]
         );
         assert_eq!(
             ids("install_extension", serde_json::json!({})),
@@ -2129,15 +2097,7 @@ mod tests {
             vec!["private_observation"]
         );
         assert_eq!(
-            ids("browser_dialog", serde_json::json!({"action": "inspect"})),
-            vec!["private_observation"]
-        );
-        assert_eq!(
-            ids("browser_click", serde_json::json!({})),
-            vec!["browser_bound_input"]
-        );
-        assert_eq!(
-            ids("browser_select", serde_json::json!({})),
+            ids("browser_cdp", serde_json::json!({})),
             vec!["browser_bound_input"]
         );
         assert_eq!(
@@ -2184,11 +2144,8 @@ mod tests {
                 "browser_prepare.isolated",
                 "browser_prepare.existing_profile",
                 "private_observation",
-                "computer_history",
                 "desktop_input",
                 "file_transfer_and_output",
-                "browser_consequential_action",
-                "browser_unbounded_script",
                 "browser_bound_input",
                 "process_control",
                 "os_permission_prompt",
@@ -2211,11 +2168,8 @@ mod tests {
                 "browser_prepare.isolated",
                 "browser_prepare.existing_profile",
                 "private_observation",
-                "computer_history",
                 "desktop_input",
                 "file_transfer_and_output",
-                "browser_consequential_action",
-                "browser_unbounded_script",
                 "browser_bound_input",
                 "process_control",
                 "os_permission_prompt",
@@ -2241,6 +2195,14 @@ mod tests {
         assert_eq!(
             existing_profile["profile_behavior_class"],
             "grant_in_standard"
+        );
+        assert_eq!(
+            existing_profile["enforcement_by_mode"],
+            serde_json::json!({
+                "standard": "active",
+                "bounded": "active",
+                "unrestricted": "active",
+            })
         );
         assert_eq!(
             existing_profile["behavior_by_mode"],
@@ -2272,5 +2234,227 @@ mod tests {
             status["daemon_authorization_ceiling"]["allowed_modes"],
             serde_json::json!(["standard"])
         );
+        assert_eq!(status["launch_grants"], serde_json::json!([]));
+        assert_eq!(status["active_grants"], serde_json::json!([]));
+        assert_eq!(
+            launch_grants_from_status(&serde_json::json!({"launch_grants": ["existing-profile"]})),
+            Some(BTreeSet::from(["existing_profile".to_owned()]))
+        );
+        assert_eq!(launch_grants_from_status(&serde_json::json!({})), None);
+        assert_eq!(
+            normalize_launch_grant("existing-profile"),
+            Ok("existing_profile")
+        );
+        assert!(normalize_launch_grant("unknown").is_err());
+    }
+
+    #[test]
+    fn grant_store_startup_is_single_init_and_revokable() {
+        let mut store = GrantStore::default();
+        let now = Instant::now();
+        assert!(store
+            .configure_startup(&["existing-profile".to_owned()], 1_000)
+            .unwrap());
+        assert!(store.startup_configured);
+        assert_eq!(
+            store.configure_startup(&[], 1_001).unwrap_err(),
+            "launch grants were already configured"
+        );
+        assert_eq!(
+            store.active_launch_grants(now),
+            vec!["existing_profile".to_owned()]
+        );
+        assert!(store.covers_product("existing_profile", None, now));
+        assert!(store.covers_product("existing_profile", Some(BrowserProduct::GoogleChrome), now));
+        let statuses = store.active_grants(now);
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].scope, "all");
+        assert_eq!(statuses[0].source, GrantSource::Startup);
+        assert_eq!(statuses[0].expires_in_seconds, None);
+
+        // Revoking a single browser against an `all` grant must fail clearly.
+        let chrome = BTreeSet::from([BrowserProduct::GoogleChrome]);
+        let err = store
+            .revoke("existing_profile", Some(&chrome), now)
+            .unwrap_err();
+        assert!(err.contains("revoke the 'all' grant first"), "{err}");
+
+        // Revoking the whole grant clears it, while keeping startup single-init.
+        assert_eq!(store.revoke("existing_profile", None, now).unwrap().0, 1);
+        assert!(!store.has_any_active("existing_profile", now));
+        assert!(store.active_launch_grants(now).is_empty());
+        assert!(store.configure_startup(&[], 1_002).is_err());
+    }
+
+    #[test]
+    fn grant_store_scoped_grants_upsert_fail_closed_and_expire() {
+        let mut store = GrantStore::default();
+        let t0 = Instant::now();
+        let chrome = BTreeSet::from([BrowserProduct::GoogleChrome]);
+        let edge = BTreeSet::from([BrowserProduct::MicrosoftEdge]);
+        let brave = BTreeSet::from([BrowserProduct::Brave]);
+
+        // TTL bounds and invalid scopes are rejected.
+        assert!(store
+            .grant_live(
+                "existing-profile",
+                GrantScope::All,
+                Some(Duration::ZERO),
+                t0,
+                1_000
+            )
+            .is_err());
+        assert!(store
+            .grant_live(
+                "existing-profile",
+                GrantScope::All,
+                Some(MAX_GRANT_TTL + Duration::from_secs(1)),
+                t0,
+                1_000
+            )
+            .is_err());
+        assert!(store
+            .grant_live(
+                "existing-profile",
+                GrantScope::Products(BTreeSet::new()),
+                None,
+                t0,
+                1_000
+            )
+            .is_err());
+        assert!(store
+            .grant_live(
+                "existing-profile",
+                GrantScope::Products(BTreeSet::from([BrowserProduct::Firefox])),
+                None,
+                t0,
+                1_000
+            )
+            .is_err());
+        assert!(parse_grant_ttl("0s").is_err());
+        assert!(parse_grant_ttl("25h").is_err());
+        assert!(parse_grant_ttl("1é").is_err());
+        assert_eq!(parse_grant_ttl("30m").unwrap(), Duration::from_secs(1800));
+
+        // Grant chrome (30s) and edge (no expiry).
+        store
+            .grant_live(
+                "existing-profile",
+                GrantScope::Products(chrome.clone()),
+                Some(Duration::from_secs(30)),
+                t0,
+                1_000,
+            )
+            .unwrap();
+        store
+            .grant_live(
+                "existing-profile",
+                GrantScope::Products(edge.clone()),
+                None,
+                t0,
+                1_000,
+            )
+            .unwrap();
+
+        // Scoped grants must NOT appear in legacy `launch_grants`, and `None` fails closed.
+        assert!(store.active_launch_grants(t0).is_empty());
+        assert!(store.has_any_active("existing_profile", t0));
+        assert!(!store.covers_product("existing_profile", None, t0));
+        assert!(store.covers_product("existing_profile", Some(BrowserProduct::GoogleChrome), t0));
+        assert!(store.covers_product("existing_profile", Some(BrowserProduct::MicrosoftEdge), t0));
+        assert!(!store.covers_product("existing_profile", Some(BrowserProduct::Brave), t0));
+
+        // Re-granting chrome + brave replaces chrome's old entry without duplicating it.
+        let chrome_brave = BTreeSet::from([BrowserProduct::GoogleChrome, BrowserProduct::Brave]);
+        store
+            .grant_live(
+                "existing-profile",
+                GrantScope::Products(chrome_brave),
+                Some(Duration::from_secs(60)),
+                t0,
+                1_000,
+            )
+            .unwrap();
+        let active = store.active_grants(t0);
+        assert_eq!(active.len(), 2);
+
+        // Revoking brave removes only brave, leaving chrome and edge intact.
+        assert_eq!(
+            store
+                .revoke("existing_profile", Some(&brave), t0)
+                .unwrap()
+                .0,
+            1
+        );
+        assert!(!store.covers_product("existing_profile", Some(BrowserProduct::Brave), t0));
+        assert!(store.covers_product("existing_profile", Some(BrowserProduct::GoogleChrome), t0));
+        assert!(store.covers_product("existing_profile", Some(BrowserProduct::MicrosoftEdge), t0));
+
+        // After 60s, chrome expires while edge remains.
+        let t1 = t0 + Duration::from_secs(60);
+        assert!(!store.covers_product("existing_profile", Some(BrowserProduct::GoogleChrome), t1));
+        assert!(store.covers_product("existing_profile", Some(BrowserProduct::MicrosoftEdge), t1));
+
+        // Permanent `all` supersedes live scoped entries and populates `launch_grants`.
+        store
+            .grant_live("existing-profile", GrantScope::All, None, t1, 61_000)
+            .unwrap();
+        assert_eq!(store.active_grants(t1).len(), 1);
+        assert_eq!(
+            store.active_launch_grants(t1),
+            vec!["existing_profile".to_owned()]
+        );
+
+        // `revoke_all` clears everything.
+        assert_eq!(store.revoke_all(t1).0, 1);
+        assert!(!store.has_any_active("existing_profile", t1));
+    }
+
+    #[test]
+    fn grant_change_hooks_fire_after_dropping_lock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let registry = TestGrantRegistry::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let reg_ref = registry.clone();
+        let guard = registry.register_hook(move || {
+            // Re-entering the registry from the hook would deadlock if the
+            // lock were still held.
+            let _ = reg_ref.has_any_active("existing_profile");
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+        });
+        registry
+            .grant_live("existing-profile", GrantScope::All, None)
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        registry.revoke("existing-profile", None).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        drop(guard);
+        registry
+            .grant_live("existing-profile", GrantScope::All, None)
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "dropped hook must not fire"
+        );
+    }
+
+    #[test]
+    fn global_grant_change_hook_registration_and_drop_works_without_mutating_grants() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let guard = register_scoped_grant_change_hook(move || {
+            let _ = has_any_active_grant("existing_profile");
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+        });
+        let hooks = sessions().grant_change_hooks();
+        fire_hooks(hooks);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(guard);
+        let hooks = sessions().grant_change_hooks();
+        fire_hooks(hooks);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

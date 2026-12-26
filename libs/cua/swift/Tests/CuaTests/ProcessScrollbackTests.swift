@@ -37,10 +37,6 @@ private func slowRead(_ proc: SpacesdProcess) async throws -> (got: Int, gap: Bo
 }
 
 @Suite(.serialized) struct ProcessScrollbackTests {
-    @Test func scrollbackBytesDefaultsToNil() {
-        #expect(SpacesdCommand("x").scrollbackBytes == nil)
-    }
-
     @Test func largeOutputReadSlowlyArrivesWhole() async throws {
         guard let fx = try Fixtures.start() else { return }
         defer { fx.stop() }

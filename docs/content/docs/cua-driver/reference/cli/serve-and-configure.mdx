@@ -24,7 +24,11 @@ description: "Serve MCP and call tools from the shell; run the daemon; grant per
 | [`cua-driver status`](#cua-driver-status) | Report whether a Cua Driver daemon is running. |
 | [`cua-driver sessions`](#cua-driver-sessions) | List content-free lifecycle summaries for sessions owned by the daemon runtime. |
 | [`cua-driver sessions list`](#cua-driver-sessions-list) | List live sessions. |
-| [`cua-driver revoke`](#cua-driver-revoke) | Revoke one or all live authorization/session scopes. |
+| [`cua-driver grant`](#cua-driver-grant) | Manage live, in-memory runtime grants on a running daemon without restarting. |
+| [`cua-driver grant existing-profile`](#cua-driver-grant-existing-profile) | Grant attachment to existing logged-in Chromium browser profiles without restarting the daemon. |
+| [`cua-driver grant status`](#cua-driver-grant-status) | Show active startup and live grants on the running daemon. |
+| [`cua-driver grant revoke`](#cua-driver-grant-revoke) | Immediately revoke an active grant (and close grant-backed browser connections). |
+| [`cua-driver revoke`](#cua-driver-revoke) | Revoke one session, one active grant, or every live authorization scope. |
 | [`cua-driver autostart`](#cua-driver-autostart) | Manage platform-native daemon autostart. |
 | [`cua-driver autostart enable`](#cua-driver-autostart-enable) | Register the autostart entry. |
 | [`cua-driver autostart disable`](#cua-driver-autostart-disable) | Remove the autostart entry. |
@@ -77,7 +81,7 @@ Every command also accepts the [global options](/cua-driver/reference/cli#global
 
 Run the stdio MCP server.
 
-On Windows and Linux, bare cua-driver mcp owns its runtime directly and shuts it down on stdin EOF. On macOS it proxies to CuaDriver.app so desktop permissions retain the app identity. Pass --direct to make the macOS MCP process own the runtime and TCC attribution, or --socket to select an explicit daemon endpoint.
+Use apps to select a desktop app and computer to observe and act on it. When policy permits, browser attaches to the selected or front browser and returns tabs and page changes. Pass pid or app on browser to select a process in the same call. Use query to search the page, image for a screenshot, or steps to batch page JavaScript, CDP commands, tab changes and waits. For trajectory recording, use cua-driver recording or the individual tools listed by --legacy-mcp. --pid PID serves only computer, locked to that process. On Windows and Linux, bare cua-driver mcp owns the runtime until stdin closes. On macOS it connects to CuaDriver.app to retain the app identity for desktop permissions. Pass --direct for a process-owned runtime and TCC attribution. --legacy-mcp, --socket, --text-only and embedded hosts serve the full registry.
 
 ```text output
 cua-driver mcp [OPTIONS]
@@ -90,15 +94,24 @@ cua-driver mcp [OPTIONS]
 | <span id="cua-driver-mcp--cursor-theme"></span>`--cursor-theme` | string | `cua.default` | Select an installed cursor theme id. |
 | <span id="cua-driver-mcp--cursor-reduced-motion"></span>`--cursor-reduced-motion` | string | `auto` | Follow the OS setting, force still frames, or allow animation: auto, on, or off. |
 | <span id="cua-driver-mcp--grant"></span>`--grant` | string |  | Pre-authorize a residual standard-mode boundary for a newly launched runtime. Repeatable; supported value: existing-profile. |
+| <span id="cua-driver-mcp--image-format"></span>`--image-format` | string |  | Default screenshot format for computer and browser (png or jpeg). Overrides image.format for this connection. |
+| <span id="cua-driver-mcp--image-quality"></span>`--image-quality` | number |  | Default JPEG quality (1 to 95). Overrides image.quality for this connection. |
+| <span id="cua-driver-mcp--pid"></span>`--pid` | number |  | Serve only the live computer tool, locked to this process. Owns its runtime on every platform. |
 | <span id="cua-driver-mcp--direct"></span>`--direct` | boolean | `false` | Own the runtime in this MCP process; mutually exclusive with --socket. |
 | <span id="cua-driver-mcp--embedded"></span>`--embedded` | boolean | `false` | Declare embedding-host mode. Without --direct, require the host's private service through --socket instead of auto-launching the standalone app. |
 | <span id="cua-driver-mcp--text-only"></span>`--text-only` | boolean | `false` | Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note. |
+| <span id="cua-driver-mcp--allow-foreground"></span>`--allow-foreground` | boolean | `false` | Allow apps focus, browser targeting and DevTools setup to bring windows forward. Computer input stays in the background. |
+| <span id="cua-driver-mcp--foreground"></span>`--foreground` | boolean | `false` | Allow explicit app focus, foreground input and screen crops. Default delivery is background. |
+| <span id="cua-driver-mcp--legacy-mcp"></span>`--legacy-mcp` | boolean | `false` | List the full registry, including the individual browser tools. |
 
 **Examples**
 
 ```bash test="cli-shape" id="ref-cua-driver-mcp"
 # Run the stdio MCP server (what MCP clients launch)
 cua-driver mcp
+
+# Allow window activation and default to JPEG screenshots
+cua-driver mcp --allow-foreground --image-format jpeg --image-quality 75
 
 # Connect to a daemon on an explicit socket
 cua-driver mcp --socket /tmp/cua-driver.sock
@@ -314,7 +327,6 @@ cua-driver serve [OPTIONS]
 | <span id="cua-driver-serve--no-automation-prompts"></span>`--no-automation-prompts` | boolean | `false` | Refuse scripting actions without granted macOS Automation consent. |
 | <span id="cua-driver-serve--embedded"></span>`--embedded` | boolean | `false` | Run embedded inside a host app: inherit the host's TCC grants, never prompt or relaunch. Also CUA_DRIVER_EMBEDDED=1. |
 | <span id="cua-driver-serve--no-overlay"></span>`--no-overlay` | boolean | `false` | Disable the agent cursor overlay for this daemon. |
-| <span id="cua-driver-serve--experimental-history"></span>`--experimental-history` | boolean | `false` | Admit the encrypted local Computer History early preview for this daemon launch. |
 
 **Examples**
 
@@ -406,11 +418,112 @@ cua-driver sessions list
 cua-driver sessions list
 ```
 
+## `cua-driver grant`
+
+Manage live, in-memory runtime grants on a running daemon without restarting.
+
+Grants are kept only in daemon memory (never written to disk) and apply only in standard permission mode. Granting requires an interactive terminal and daemon-enforced human confirmation (macOS LocalAuthentication or a single-use terminal code). Revocation is deny-only and works without a terminal.
+
+```text output
+cua-driver grant [OPTIONS] [COMMAND]
+```
+
+Without a subcommand, runs `cua-driver grant status`.
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-grant--socket"></span>`--socket` | string |  | Override the daemon socket or named-pipe path. |
+| <span id="cua-driver-grant--json"></span>`--json` | boolean | `false` | Emit machine-readable JSON output. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-grant"
+# Show active startup and live grants on the running daemon
+cua-driver grant
+```
+
+### `cua-driver grant existing-profile`
+
+Grant attachment to existing logged-in Chromium browser profiles without restarting the daemon.
+
+Requires an interactive terminal (stdin and stderr must be a TTY) and daemon-enforced confirmation. Optional capability manifests still narrow what an agent can access.
+
+```text output
+cua-driver grant existing-profile [OPTIONS]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-grant-existing-profile--browser"></span>`--browser` | string |  | Chromium browser to grant (chrome, chromium, edge, brave, arc, helium, vivaldi, opera, dia, or all). Repeat for several. Repeatable. |
+| <span id="cua-driver-grant-existing-profile--ttl"></span>`--ttl` | string |  | Optional expiry duration between 1s and 24h (for example 30m or 2h). Omit to keep until daemon exit or revoke. |
+| <span id="cua-driver-grant-existing-profile--socket"></span>`--socket` | string |  | Override the daemon socket or named-pipe path. |
+| <span id="cua-driver-grant-existing-profile--json"></span>`--json` | boolean | `false` | Emit machine-readable JSON output. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-grant-existing-profile"
+# Interactively grant existing-profile attachment for Chrome for 30 minutes
+cua-driver grant existing-profile --browser chrome --ttl 30m
+
+# Interactively grant existing-profile attachment for all Chromium browsers until exit or revoke
+cua-driver grant existing-profile
+```
+
+### `cua-driver grant status`
+
+Show active startup and live grants on the running daemon. The default subcommand.
+
+```text output
+cua-driver grant status [OPTIONS]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-grant-status--socket"></span>`--socket` | string |  | Override the daemon socket or named-pipe path. |
+| <span id="cua-driver-grant-status--json"></span>`--json` | boolean | `false` | Emit machine-readable JSON output. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-grant-status"
+# Show active startup and live grants as JSON
+cua-driver grant status --json
+```
+
+### `cua-driver grant revoke`
+
+Immediately revoke an active grant (and close grant-backed browser connections).
+
+Deny-only, unprompted, and works without a terminal. To revoke one browser when an 'all' grant is active, revoke the whole grant first and re-grant specific browsers.
+
+```text output
+cua-driver grant revoke [OPTIONS] <grant>
+```
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `<grant>` | string | required | Grant name to revoke (for example existing-profile). |
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-grant-revoke--browser"></span>`--browser` | string |  | Revoke only this Chromium browser from a scoped grant. Repeat for several. Repeatable. |
+| <span id="cua-driver-grant-revoke--socket"></span>`--socket` | string |  | Override the daemon socket or named-pipe path. |
+| <span id="cua-driver-grant-revoke--json"></span>`--json` | boolean | `false` | Emit machine-readable JSON output. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-grant-revoke"
+# Immediately revoke the active existing-profile grant
+cua-driver grant revoke existing-profile
+
+# Revoke Chrome from a scoped existing-profile grant
+cua-driver grant revoke existing-profile --browser chrome
+```
+
 ## `cua-driver revoke`
 
-Revoke one or all live authorization/session scopes.
+Revoke one session, one active grant, or every live authorization scope.
 
-Revocation is deny-only and never accepts an approval token.
+Revocation is deny-only, works without a terminal, and never accepts an approval token. Pass exactly one of --session, --grant, or --all.
 
 ```text output
 cua-driver revoke [OPTIONS]
@@ -419,8 +532,11 @@ cua-driver revoke [OPTIONS]
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="cua-driver-revoke--session"></span>`--session` | string |  | Exact session id to stop and revoke. |
+| <span id="cua-driver-revoke--grant"></span>`--grant` | string |  | Active grant name to revoke (for example existing-profile). |
+| <span id="cua-driver-revoke--browser"></span>`--browser` | string |  | With --grant, revoke only this Chromium browser from a scoped grant. Repeat for several. Repeatable. |
 | <span id="cua-driver-revoke--socket"></span>`--socket` | string |  | Override the daemon socket or named-pipe path. |
-| <span id="cua-driver-revoke--all"></span>`--all` | boolean | `false` | Stop and revoke every live session. |
+| <span id="cua-driver-revoke--all"></span>`--all` | boolean | `false` | Stop and revoke every live session and active grant. |
+| <span id="cua-driver-revoke--json"></span>`--json` | boolean | `false` | Emit machine-readable JSON output. |
 
 **Examples**
 
@@ -428,7 +544,10 @@ cua-driver revoke [OPTIONS]
 # Stop and revoke one session
 cua-driver revoke --session 3f9c2a
 
-# Stop and revoke every live session
+# Immediately revoke the active existing-profile grant
+cua-driver revoke --grant existing-profile
+
+# Stop and revoke every live session and active grant
 cua-driver revoke --all
 ```
 
@@ -862,7 +981,7 @@ cua-driver config get max_image_dimension
 
 Set one config key.
 
-Cursor motion defaults are saved keys that apply to sessions started afterwards: cursor.motion.style (signature_arc, spring_settle, magnetic, comet_swoop, adaptive, classic), cursor.motion.timing (native, fitts, fixed) and cursor.motion.effects.&lt;trail|glow|magnet|ripple|squish&gt; (on, off, default). Use default for a key to clear it, or cursor.motion default to clear all. A start_session cursor_motion or a set_agent_cursor_motion call overrides the saved default. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on, off or default and on by default; cursor.rotate is heading (default), lean, off or default. All apply to every cursor at once. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe and run_script getState. Use 0 or default to restore 1000 ms (2000 on the first Linux read). A value passed on the call always wins.
+New packed MCP sessions use image.format (png or jpeg) and image.quality (1 to 95) for screenshots. Use default to restore png or JPEG quality 85. Session flags override saved settings and explicit tool arguments take precedence. Cursor motion defaults are saved keys that apply to sessions started afterwards: cursor.motion.style (signature_arc, spring_settle, magnetic, comet_swoop, adaptive, classic), cursor.motion.timing (native, fitts, fixed) and cursor.motion.effects.&lt;trail|glow|magnet|ripple|squish&gt; (on, off, default). Use default for a key to clear it, or cursor.motion default to clear all. A start_session cursor_motion or a set_agent_cursor call overrides the saved default. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on, off or default and on by default; cursor.rotate is heading (default), lean, off or default. All apply to every cursor at once. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe and run_script getState. Use 0 or default to restore 1000 ms (2000 on the first Linux read, 4000 for Chromium/Electron). A value passed on the call always wins.
 
 ```text output
 cua-driver config set <key> <value>
@@ -876,6 +995,12 @@ cua-driver config set <key> <value>
 **Examples**
 
 ```bash test="cli-shape" id="ref-cua-driver-config-set"
+# Default to JPEG screenshots in new packed MCP sessions
+cua-driver config set image.format jpeg
+
+# Set the default JPEG quality
+cua-driver config set image.quality 75
+
 # Downscale screenshots to at most 1568 px
 cua-driver config set max_image_dimension 1568
 
@@ -1193,7 +1318,7 @@ cua-driver cursor-theme uninstall com.example.my-cursor
 
 Configure a session's agent cursor from the command line.
 
-Forwards to the set_agent_cursor_motion tool on the running daemon. Fields you leave out keep their current value.
+Forwards to the set_agent_cursor tool on the running daemon. Fields you leave out keep their current value.
 
 ```text output
 cua-driver cursor <COMMAND>
@@ -1356,4 +1481,4 @@ cua-driver channel set nightly
 | `0` | Success. |
 | `1` | Failure: the daemon is not running or is incompatible, a tool call returned an error, or the operation failed. `call` and direct tool invocations exit with the daemon's result code (1 on a tool error); `update --apply` passes through the installer's status. |
 | `2` | Invalid input: tool arguments that are not valid JSON, an unknown `mcp-config` client, or an `update --apply` refused on a local development install. |
-| `64` | Usage error: an unknown or missing subcommand or argument, or conflicting flags (for example `revoke` without exactly one of `--session` or `--all`, or an authorization flag passed to `mcp`). |
+| `64` | Usage error: an unknown or missing subcommand or argument, or conflicting flags (for example `revoke` without exactly one of `--session`, `--grant`, or `--all`, or an authorization flag passed to `mcp`). |

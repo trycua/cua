@@ -306,16 +306,29 @@ fn classify_interactive_desktop(state: &DesktopState) -> Result<bool, String> {
     Ok(state.has_foreground_window())
 }
 
-/// Probe the same bounded desktop child enumeration used by window tools.
+/// Probe whether UI Automation can be activated and read the cached desktop
+/// root element without enumerating other windows' providers.
 #[cfg(target_os = "windows")]
 pub fn ui_automation_available() -> Result<(), String> {
     crate::uia::windows_enum::probe_desktop_availability()
 }
 
-/// Whether a UIA failure leaves the Win32-only fallback usable.
+pub(crate) const UIA_HEALTH_PROBE_TIMEOUT_PREFIX: &str = "UI Automation health probe exceeded ";
+pub(crate) const UIA_HEALTH_PROBE_BUSY_ERROR: &str =
+    "UI Automation is busy with an earlier timed-out health probe; window listing still uses Win32.";
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn ui_automation_probe_timeout_error(timeout: std::time::Duration) -> String {
+    format!(
+        "{UIA_HEALTH_PROBE_TIMEOUT_PREFIX}{}ms; UI Automation did not answer in time. Window listing still uses Win32, and targeted UIA tools remain unaffected while this probe is running.",
+        timeout.as_millis()
+    )
+}
+
+/// Whether a UIA probe failure is a bounded timeout or an earlier probe still
+/// in flight rather than a failed COM/UIA activation.
 pub fn is_degraded_ui_automation_error(err: &str) -> bool {
-    err.starts_with("UI Automation desktop enumeration exceeded ")
-        || err.starts_with("UI Automation is busy with an earlier timed-out provider call;")
+    err.starts_with(UIA_HEALTH_PROBE_TIMEOUT_PREFIX) || err == UIA_HEALTH_PROBE_BUSY_ERROR
 }
 
 // ── Non-Windows stubs so the cua-driver crate can call into us
@@ -423,18 +436,11 @@ mod tests {
     }
 
     #[test]
-    fn ui_automation_available_succeeds_in_test_runner() {
-        // On an interactive logon session, CoCreateInstance(CUIAutomation)
-        // must succeed. On non-interactive sessions (Session 0, SYSTEM-
-        // run CI agents, scheduled tasks without a desktop) it fails in
-        // a predictable way — we accept that as a valid outcome rather
-        // than failing the test, so the same suite runs green on both
-        // dev boxes and headless CI runners.
-        //
+    fn ui_automation_probe_recognizes_expected_fallbacks() {
         // Other tests in this crate (for example the health report) run the
-        // same probe concurrently through the process-wide UIA single-flight
-        // gate, which answers "busy" instead of queueing. Wait for the gate
-        // rather than treating a sibling test's probe as a failure.
+        // same probe concurrently through the health probe's dedicated
+        // single-flight gate, which answers "busy" instead of queueing. Wait
+        // for the gate rather than treating a sibling test's probe as a failure.
         let mut result = ui_automation_available();
         for _ in 0..100 {
             match &result {
@@ -445,39 +451,48 @@ mod tests {
                 _ => break,
             }
         }
-        match result {
-            Ok(()) => {}
-            Err(e) => {
-                let non_interactive =
-                    current_session_id() == Some(0) || is_non_interactive_error(&e);
-                assert!(
-                    non_interactive,
-                    "ui_automation_available failed in what looks like an interactive session: {e}",
-                );
-            }
+        if let Err(e) = result {
+            // Even on an interactive desktop, a slow provider can exhaust the
+            // probe budget. Use the same Win32 fallback classification as doctor.
+            let non_interactive = current_session_id() == Some(0) || is_non_interactive_error(&e);
+            assert!(
+                non_interactive || is_degraded_ui_automation_error(&e),
+                "unexpected UI Automation error in an interactive session: {e}",
+            );
         }
     }
 }
 
 #[cfg(test)]
 mod error_classification_tests {
-    use super::is_degraded_ui_automation_error;
+    use std::time::Duration;
+
+    use super::{
+        is_degraded_ui_automation_error, ui_automation_probe_timeout_error,
+        UIA_HEALTH_PROBE_BUSY_ERROR,
+    };
 
     #[test]
-    fn only_bounded_desktop_failures_are_degraded() {
+    fn only_bounded_health_probe_failures_are_degraded() {
         assert!(is_degraded_ui_automation_error(
-            "UI Automation desktop enumeration exceeded 4000ms; a UIA provider may be hung."
+            &ui_automation_probe_timeout_error(Duration::from_secs(4))
         ));
-        assert!(is_degraded_ui_automation_error(
-            "UI Automation is busy with an earlier timed-out provider call; window tools are temporarily using Win32-only enumeration."
-        ));
-        assert!(!is_degraded_ui_automation_error(
-            "CoCreateInstance(CUIAutomation) failed"
-        ));
-        assert!(!is_degraded_ui_automation_error(
-            "FindAll(TreeScope_Children): operation timed out"
-        ));
-        assert!(!is_degraded_ui_automation_error("provider is busy"));
+        assert!(is_degraded_ui_automation_error(UIA_HEALTH_PROBE_BUSY_ERROR));
+        assert!(UIA_HEALTH_PROBE_BUSY_ERROR.contains("UI Automation is busy"));
+        for hard_failure in [
+            "CoCreateInstance(CUIAutomation) failed",
+            "CoCreateInstance(CUIAutomation) failed: Class not registered (0x80040154)",
+            "CreateCacheRequest: 0x8007000E",
+            "GetRootElementBuildCache: 0x80004005",
+            "UI Automation health worker is unavailable",
+            "FindAll(TreeScope_Children): operation timed out",
+            "provider is busy",
+        ] {
+            assert!(
+                !is_degraded_ui_automation_error(hard_failure),
+                "expected hard failure, not degraded: {hard_failure}"
+            );
+        }
     }
 }
 

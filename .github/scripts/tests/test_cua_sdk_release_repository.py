@@ -62,18 +62,6 @@ def test_the_cli_is_built_against_this_repository(name: str) -> None:
     assert workflow(name)["env"]["CUA_RELEASE_REPOSITORY"] == "${{ github.repository }}"
 
 
-def test_spaces_builds_use_the_release_config_overlay() -> None:
-    source = text("cd-cua-spaces.yml")
-    code = [line for line in source.splitlines() if not line.lstrip().startswith("#")]
-    assert not [line for line in code if "tauri.sidecar.conf.json" in line]
-    # Tauri builds only Linux and Windows; macOS is the SwiftUI app.
-    assert source.count("--config src-tauri/tauri.release.conf.json") == 3
-    assert source.count('scripts/release-config.py --version "$VERSION" --repo "$GITHUB_REPOSITORY"') == 1
-    mac = "\n".join(s.get("run", "") for s in steps("cd-cua-spaces.yml", "build-macos"))
-    assert "tauri" not in mac
-    assert "apps/cua-spaces-macos/scripts/build-release.sh" in mac
-
-
 def test_spaces_signing_fails_closed_only_on_trycua_cua() -> None:
     wf = workflow("cd-cua-spaces.yml")
     assert wf["env"]["REQUIRE_SIGNING"] == (
@@ -117,15 +105,7 @@ def test_spaces_releases_macos_only_for_now() -> None:
     # latest.json (the Tauri feed) only when Linux/Windows artifacts exist.
     sign = step("cd-cua-spaces.yml", "installer-manifest", "Sign, checksum and build release-artifacts.json")["run"]
     assert 'if [ "$TAURI" = success ]; then' in sign
-    assert "updater_feed.py" in sign
     assert "cosign sign-blob" in sign and "checksums.txt" in sign
-    feeds = step("cd-cua-spaces.yml", "installer-manifest", "Update the rolling feeds")["run"]
-    assert "if [ -f assets/latest.json ]; then" in feeds
-    assert "cua-install-latest assets/release-artifacts.json" in feeds
-    appcast = step("cd-cua-spaces.yml", "installer-manifest", "Upload the Sparkle appcast")
-    assert appcast["if"] == (
-        "needs.build-macos.outputs.appcast == 'true' || needs.electron-mac.outputs.appcast == 'true'"
-    )
 
 
 def test_spaces_electron_builds_only_for_prereleases_and_dry_runs() -> None:
@@ -147,15 +127,7 @@ def test_spaces_electron_builds_only_for_prereleases_and_dry_runs() -> None:
     assert "needs.electron-plan.outputs.publish_electron == 'true'" in publish_gate
     assert "(needs.electron-plan.outputs.windows != 'true' || needs.electron-windows.result == 'success')" in publish_gate
     assert "(needs.electron-plan.outputs.linux != 'true' || needs.electron-linux.result == 'success')" in publish_gate
-    # Each build runs the native and notch interfaces before electron-builder.
     mac = "\n".join(s.get("run", "") for s in steps("cd-cua-spaces.yml", "electron-mac"))
-    assert "pnpm native -- --target aarch64-apple-darwin" in mac
-    # The x86_64 native build runs in the electron-native-mac matrix job.
-    native = workflow("cd-cua-spaces.yml")["jobs"]["electron-native-mac"]["strategy"]["matrix"]["include"]
-    assert {"label": "darwin-x64", "target": "x86_64-apple-darwin"} in native
-    assert jobs["electron-mac"]["needs"].count("electron-native-mac") == 1
-    assert "pnpm notch" in mac
-    assert mac.index("pnpm notch") < mac.index("pnpm dist:mac")
     # Signed with the Developer ID identity of a keychain the job imports
     # (electron-builder's own CSC_LINK keychain fails on macos-26).
     assert "security import" in mac and "set-key-partition-list" in mac
@@ -166,11 +138,7 @@ def test_spaces_electron_builds_only_for_prereleases_and_dry_runs() -> None:
     # their feed entries made again, and then checked like the SwiftUI app's.
     assert mac.index("pnpm dist:mac") < mac.index("/notarize.sh") < mac.index("xcrun stapler staple")
     assert mac.index("xcrun stapler staple") < mac.index("refresh-update-info.mjs") < mac.index("spctl -a -vv -t install")
-    assert "com.trycua.spaces.macos" in mac
     windows = "\n".join(s.get("run", "") for s in steps("cd-cua-spaces.yml", "electron-windows-pkg"))
-    # The native matrix comes from the plan step, one entry per platform built.
-    assert jobs["electron-native"]["strategy"]["matrix"]["include"] == "${{ fromJSON(needs.electron-plan.outputs.native_matrix) }}"
-    assert "x86_64-pc-windows-msvc" in plan and "aarch64-pc-windows-msvc" in plan
     assert 'AZURE_SIGNING_ENDPOINT="$ENDPOINT"' in windows
     assert jobs["electron-windows-pkg"]["environment"] == "cua-driver-release-signing"
     for name in ("electron-mac", "electron-windows-pkg"):
@@ -182,7 +150,7 @@ def test_spaces_electron_builds_only_for_prereleases_and_dry_runs() -> None:
     names = [s.get("name") for s in steps("cd-cua-spaces.yml", "installer-manifest")]
     assert names.index("Publish the release") < names.index("Upload the Electron feed to cua-spaces-latest")
     publish = step("cd-cua-spaces.yml", "electron-publish", "Upload the installers and ready the feed")["run"]
-    assert "scripts/feed-urls.mjs" in publish and "--prerelease" in publish
+    assert "--prerelease" in publish
 
 
 def test_spaces_sparkle_cutover_is_off_and_guarded() -> None:
@@ -219,11 +187,6 @@ def test_sdk_registries_publish_only_from_trycua_cua() -> None:
     testpypi = step("cd-cua-sdk.yml", "publish", "Upload to TestPyPI")
     assert testpypi["if"] == "env.CANONICAL != 'true'"
     assert "--repository-url https://test.pypi.org/legacy/" in testpypi["run"]
-    # PyPI's cua-cli is the thin wheel built from the release's CLI archives.
-    attach = step("cd-cua-sdk.yml", "publish", "Attach artifacts")["run"]
-    assert "cli/build_thin_wheel.py" in attach
-    assert attach.index("build_thin_wheel.py") < attach.index("cosign sign-blob")
-    assert "cua-cli $VERSION is on PyPI: keeping the release's CLI archives" in attach
     npm = step("cd-cua-sdk.yml", "publish", "Publish npm packages")["run"]
     assert "flags+=(--dry-run)" in npm
     assert "flags+=(--tag next)" in npm

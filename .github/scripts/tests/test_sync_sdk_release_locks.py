@@ -6,8 +6,6 @@ import pytest
 
 from sync_sdk_release_locks import main
 
-ROOT = Path(__file__).resolve().parents[3]
-
 
 def uv_package(name: str, version: str, source: str) -> str:
     return f'[[package]]\nname = "{name}"\nversion = "{version}"\nsource = {{ {source} }}\n'
@@ -67,13 +65,6 @@ def test_an_unrecognised_sdk_link_fails_loudly(repo: Path) -> None:
     lock.write_text(json.dumps(data, separators=(",", ":")))
     with pytest.raises(RuntimeError, match="expected one version"):
         main(["--repo-root", str(repo)])
-
-
-def test_release_please_runs_the_lock_sync_for_sdk_releases() -> None:
-    workflow = (ROOT / ".github/workflows/release-please.yml").read_text()
-    sdk_branch = workflow.split('elif [[ "$SDK" == "true" ]]; then', 1)[1].split("else\n", 1)[0]
-    assert "python3 .github/scripts/sync_sdk_release_locks.py" in sdk_branch
-    assert 'git add -- "${SDK_LOCK_PATHS[@]}"' in sdk_branch
 
 
 def test_cargo_locks_follow_the_published_sdk_crates(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

@@ -18,8 +18,8 @@ const refusals: [string, boolean | undefined, unknown, string?, string?][] = [
   [
     'effect refused without error flag',
     undefined,
-    { effect: 'refused', code: 'browser_ref_stale' },
-    'browser_ref_stale',
+    { effect: 'refused', code: 'browser_tab_not_found' },
+    'browser_tab_not_found',
   ],
   [
     'effect refused with false flag',
@@ -69,8 +69,9 @@ const refusals: [string, boolean | undefined, unknown, string?, string?][] = [
 for (const [name, flag, data, code, recommended] of refusals)
   test(name, async () => {
     const { driver, calls } = make(flag, data);
+    const command = { target_id: 'target', tab_id: 'tab', method: 'Page.getFrameTree' };
     await assert.rejects(
-      driver.call('browser_click', { session: 'foreign', ref: 'p1:0' }),
+      driver.call('browser_cdp', { ...command, session: 'foreign' }),
       (error) => {
         assert.ok(error instanceof DriverToolError);
         assert.equal(error.code, code);
@@ -78,9 +79,7 @@ for (const [name, flag, data, code, recommended] of refusals)
         return true;
       }
     );
-    assert.deepEqual(calls, [
-      { name: 'browser_click', arguments: { session: 'owned', ref: 'p1:0' } },
-    ]);
+    assert.deepEqual(calls, [{ name: 'browser_cdp', arguments: { ...command, session: 'owned' } }]);
   });
 for (const [name, data] of [
   ['confirmed returned unchanged', { effect: 'confirmed', result: { count: 1 } }],
@@ -92,7 +91,7 @@ for (const [name, data] of [
 ] as const)
   test(name, async () => {
     const { driver, calls } = make(false, data);
-    assert.equal(await driver.call('browser_click', {}), data);
+    assert.equal(await driver.call('browser_cdp', {}), data);
     assert.equal(calls.length, 1);
   });
 test('missing structured result still raises', async () => {
@@ -218,7 +217,7 @@ test('recovery stays limited to background click', async () => {
   for (const [tool, delivery] of [
     ['click', 'foreground'],
     ['type_text', 'background'],
-    ['browser_click', 'background'],
+    ['browser_cdp', 'background'],
   ]) {
     assert.equal(backgroundRefusalCode(recoveryCandidate(tool, delivery), error), undefined);
   }

@@ -241,9 +241,16 @@ async fn driver_tools_and_capability_gates() {
     let space = added(&s, &d).await;
 
     let (tools, _) = space.list_tools(None).await.unwrap();
-    assert!(tools.iter().any(|t| t.name == "get_screen_size"));
+    assert!(tools.iter().any(|t| t.name == "get_desktop_state"));
     let r = space
-        .call_tool(Some("mcp"), "get_screen_size", Default::default(), None)
+        .call_tool(
+            Some("mcp"),
+            "get_desktop_state",
+            [("metadata_only".into(), "display".into())]
+                .into_iter()
+                .collect(),
+            None,
+        )
         .await
         .unwrap();
     assert!(!r.is_error);

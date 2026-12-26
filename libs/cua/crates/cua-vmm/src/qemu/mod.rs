@@ -299,6 +299,9 @@ pub struct QemuState {
     /// creation for Windows on ARM; forks and checkpoints keep it.
     #[serde(default)]
     pub tpm: bool,
+    /// Create attempt id ([`LABEL_CREATE`]) that created or claimed this VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_id: Option<String>,
 }
 
 /// The switch that accepts software emulation of a Windows guest.
@@ -577,6 +580,52 @@ impl QemuRuntime {
 
     pub fn config(&self) -> &QemuConfig {
         &self.cfg
+    }
+
+    /// Shared deletion body once `owner` is held and `st` is loaded.
+    async fn delete_owned(&self, name: &str, owner: Owner, st: QemuState) -> Result<()> {
+        // A fork made but not started yet restores this checkpoint's memory.
+        if st.kind == EntryKind::Checkpoint {
+            let dir = self.dir(name);
+            if let Some(f) = self.all_states()?.into_iter().find(|f| {
+                f.restore_from
+                    .as_ref()
+                    .is_some_and(|r| !r.golden && r.dir == dir)
+            }) {
+                return Err(VmmError::invalid(format!(
+                    "checkpoint '{name}' is still needed by fork '{}', which has not started yet; \
+                     start or delete it first",
+                    f.name
+                )));
+            }
+        }
+        // Checkpoints and bases may be in use by forks being staged, so they
+        // are removed under the runtime lock as a whole.
+        if st.kind != EntryKind::Instance {
+            let _g = self.lock.lock().await;
+            let mut st = self.load(name)?;
+            self.force_stop(&mut st, Duration::ZERO).await?;
+            std::fs::remove_dir_all(self.dir(name))?;
+            drop(_g);
+            drop(owner);
+            return self.collect_layers().await;
+        }
+        // Stopping a VM waits on its own process, so it runs outside the
+        // runtime lock and deletes of many VMs overlap.
+        let mut st = st;
+        self.force_stop(&mut st, Duration::ZERO).await?;
+        {
+            let _g = self.lock.lock().await;
+            // A fork that never started leaves its staged stream behind.
+            if let Some(snap) = st.restore_from.as_ref().filter(|s| s.one_shot) {
+                let _ = std::fs::remove_file(snap.state());
+            }
+            std::fs::remove_dir_all(self.dir(name))?;
+            // The network gateway's socket folder (macOS).
+            let _ = std::fs::remove_dir_all(gateway_run_dir(&self.dir(name)));
+        }
+        drop(owner);
+        self.collect_layers().await
     }
 
     fn dir(&self, name: &str) -> PathBuf {
@@ -933,7 +982,18 @@ impl QemuRuntime {
             &format!("create VM {name}"),
         )?;
         let dir = self.dir(name);
-        std::fs::create_dir_all(&dir)?;
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Atomic creation so a concurrent process creating the same VM name
+        // cannot collide with or have its directory deleted by `DirGuard`.
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(VmmError::AlreadyExists(name.to_string()));
+            }
+            Err(e) => return Err(e.into()),
+        }
         // A create dropped mid-way (its client cancelled) runs neither arm
         // below: the directory it made goes with the future, or a disk with
         // no state file stays where nothing lists or deletes it.
@@ -1004,6 +1064,11 @@ impl QemuRuntime {
                 pinned: false,
                 bulk: false,
                 tpm,
+                create_id: spec_like
+                    .labels
+                    .get(LABEL_CREATE)
+                    .filter(|v| !v.is_empty())
+                    .cloned(),
             })
         }
         .await;
@@ -1245,6 +1310,9 @@ impl QemuRuntime {
                 Err(VmmError::Command { stderr, .. })
                     if attempt < LAUNCH_PORT_ATTEMPTS && is_port_conflict(&stderr) =>
                 {
+                    let run_dir = self.run_dir(st);
+                    Self::end_netns(st, &self.cfg.root, &run_dir).await;
+                    st.pid = None;
                     tracing::warn!(sandbox = %st.name, attempt, "host port taken before qemu bound it; retrying");
                     attempt += 1;
                     // A cold boot that wanted its last run's ports (a resize)
@@ -1257,6 +1325,9 @@ impl QemuRuntime {
                 // The forwarder could not join the namespace: it is off
                 // now, so this launch uses pasta's forwards.
                 Err(e) if attempt < LAUNCH_PORT_ATTEMPTS && crate::nsfwd::is_join_failure(&e) => {
+                    let run_dir = self.run_dir(st);
+                    Self::end_netns(st, &self.cfg.root, &run_dir).await;
+                    st.pid = None;
                     tracing::warn!(sandbox = %st.name, error = %e, "port forwarder failed; launching again with pasta's forwards");
                     attempt += 1;
                 }
@@ -1270,12 +1341,16 @@ impl QemuRuntime {
                         sandbox = %st.name,
                         "KVM did not start a vCPU (QEMU stopped answering QMP; see `dmesg` for kvm errors), so retrying under slow TCG emulation"
                     );
-                    if let Some(pid) = st.pid {
-                        let _ = host::run("kill", &["-9", &pid.to_string()]).await;
+                    if let Some(pid) = st.pid
+                        && !(st.netns && st.pasta_pid == Some(pid))
+                    {
+                        host::signal(pid, "KILL");
                         if !Self::wait_exit(pid, Duration::from_secs(5)).await {
                             return Err(e);
                         }
                     }
+                    let run_dir = self.run_dir(st);
+                    Self::end_netns(st, &self.cfg.root, &run_dir).await;
                     st.pid = None;
                     return self.launch_once(st, spec, boot, persist, true).await;
                 }
@@ -1543,10 +1618,13 @@ impl QemuRuntime {
         // survives this process, while its stderr (crash reports, hvf/tcg
         // errors) goes to qemu.log instead of /dev/null as with -daemonize.
         let log_path = dir.join("qemu.log");
+        if st.pasta_pid.is_some() || crate::pasta::read_pid(&dir).is_some() {
+            Self::end_netns(st, &self.cfg.root, &dir).await;
+        }
         st.netns = false;
         st.pasta_pid = None;
         #[cfg(unix)]
-        {
+        let fwd = {
             // In its namespace: pasta runs the script that installs the
             // rules and then execs QEMU (so the rules are there before
             // the guest's first instruction).
@@ -1619,13 +1697,18 @@ impl QemuRuntime {
             let tpm_log = tpm_env.as_ref().map_or(String::new(), |_| {
                 format!("; see {}", dir.join("swtpm.log").display())
             });
+            let is_netns = netns_rules.is_some();
             let (program2, args2, log2, dir2) =
                 (program.clone(), args.clone(), log_path.clone(), dir.clone());
             let relay2 = relay.clone().unwrap_or_default();
             let (record2, tpm_dir2) = (record.clone(), tpm_dir.clone());
             let (record3, tpm_dir3) = (record.clone(), tpm_dir.clone());
+            let (root3, dir3, tree3) = (self.cfg.root.clone(), dir.clone(), tree_key(&st.name));
             let create = async move {
                 let mut command = tokio::process::Command::new("/bin/sh");
+                if is_netns {
+                    crate::pasta::configure_command(&mut command);
+                }
                 if let (Some((swtpm, tpm_dir)), Some(record)) = (&tpm_env, &record2) {
                     command
                         .env("CUA_SWTPM", swtpm)
@@ -1664,7 +1747,13 @@ impl QemuRuntime {
             let owner2 = owner.clone();
             let undo = move |pid: u32| async move {
                 let _owner = owner2;
-                end_launched(pid).await;
+                if is_netns {
+                    let _ =
+                        crate::pasta::stop_launched_qemu(pid, None, &root3, &dir3, &tree3, false)
+                            .await;
+                } else {
+                    end_launched(pid).await;
+                }
                 if let Some(record) = &record3 {
                     let _ = end_record(record, &tpm_dir3).await;
                 }
@@ -1673,10 +1762,37 @@ impl QemuRuntime {
             launch_guard.pid = Some(pid);
             launch_guard.tpm = record.map(|r| (r, tpm_dir.clone()));
             st.pid = Some(pid);
-            if netns_rules.is_some() {
+            if is_netns {
+                let starttime = crate::pasta::record_pid(&dir, pid);
                 st.pasta_pid = Some(pid);
                 st.netns = true;
+                launch_guard.pasta = Some(PastaLaunch {
+                    root: self.cfg.root.clone(),
+                    dir: dir.clone(),
+                    tree_key: tree_key(&st.name),
+                    starttime,
+                });
             }
+            fwd
+        };
+        #[cfg(not(unix))]
+        {
+            // Off Linux a policy is refused before this (egress::check).
+            debug_assert!(netns_rules.is_none());
+            let _ = &record; // TPM VMs are refused above off Unix.
+            let log = std::fs::File::create(&log_path)?;
+            let child = std::process::Command::new(&bin)
+                .args(&argv)
+                .stdout(log.try_clone()?)
+                .stderr(log)
+                .spawn()?;
+            launch_guard.pid = Some(child.id());
+            st.pid = Some(child.id());
+        }
+        let finish: Result<()> = async {
+            let pid = st.pid.expect("set above");
+            let mut saw_netns_child: Option<u32> = None;
+            #[cfg(unix)]
             if let Some(fwd) = fwd {
                 // pasta's command (the namespace's first process) appears
                 // as pasta's child at once; QEMU becomes that process.
@@ -1692,92 +1808,84 @@ impl QemuRuntime {
                 };
                 match child {
                     Some(c) => {
-                        if let Err(e) = fwd.join(c).await {
-                            // End this launch before the next one uses the
-                            // same disk ([`Self::launch_admitted`] retries).
-                            for p in [c, pid] {
-                                host::signal(p, "KILL");
-                                Self::wait_exit(p, Duration::from_secs(5)).await;
-                            }
-                            return Err(e);
+                        saw_netns_child = Some(c);
+                        // On failure, `launch_guard.teardown` ends this launch
+                        // before the next one uses the same disk.
+                        fwd.join(c).await?;
+                    }
+                    None => {
+                        drop(fwd);
+                        if host::pid_alive(pid) && crate::pasta::children_confirmed_empty(pid) {
+                            return Err(qemu_exit_error(&bin, &dir, &log_path, true));
                         }
                     }
-                    // pasta is gone: the wait below reports why.
-                    None => drop(fwd),
                 }
             }
-        }
-        #[cfg(not(unix))]
-        {
-            // Off Linux a policy is refused before this (egress::check).
-            debug_assert!(netns_rules.is_none());
-            let _ = &record; // TPM VMs are refused above off Unix.
-            let log = std::fs::File::create(&log_path)?;
-            let child = std::process::Command::new(&bin)
-                .args(&argv)
-                .stdout(log.try_clone()?)
-                .stderr(log)
-                .spawn()?;
-            launch_guard.pid = Some(child.id());
-            st.pid = Some(child.id());
-        }
-        if persist {
-            self.save(st)?;
-        }
+            if persist {
+                self.save(st)?;
+            }
 
-        let pid = st.pid.expect("set above");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        let mut q = loop {
-            if !host::pid_alive(pid) {
-                let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
-                let mut stderr = crate::exec::tail(&log_text, 4000);
-                if st.netns && pasta_userns_denied(&log_text) {
-                    stderr = format!("{PASTA_USERNS_HINT}\n{stderr}");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            let mut q = loop {
+                if !host::pid_alive(pid) {
+                    return Err(qemu_exit_error(&bin, &dir, &log_path, st.netns));
                 }
-                return Err(VmmError::Command {
-                    cmd: format!("{} (see {})", bin.display(), dir.join("cmdline").display()),
-                    code: None,
-                    stderr,
-                });
-            }
-            match QmpClient::connect(&qmp_addr(st)?).await {
-                Ok(q) => {
-                    if st.netns {
-                        // QEMU is pasta's child: that is the VM's process.
-                        st.pid = Some(netns_child(pid).ok_or_else(|| {
-                            VmmError::other("cannot find the QEMU process under pasta")
-                        })?);
-                        if persist {
-                            self.save(st)?;
-                        }
+                if st.netns {
+                    if let Some(c) = netns_child(pid) {
+                        saw_netns_child = Some(c);
+                    } else if saw_netns_child.is_some()
+                        && crate::pasta::children_confirmed_empty(pid)
+                    {
+                        // pasta's child exited while pasta stayed alive: stop it
+                        // now instead of waiting out the QMP timeout.
+                        return Err(qemu_exit_error(&bin, &dir, &log_path, true));
                     }
-                    break q;
                 }
-                Err(e) if tokio::time::Instant::now() >= deadline && host::pid_alive(pid) => {
-                    return Err(e);
+                match QmpClient::connect(&qmp_addr(st)?).await {
+                    Ok(q) => {
+                        if st.netns {
+                            // QEMU is pasta's child: that is the VM's process.
+                            st.pid = Some(netns_child(pid).ok_or_else(|| {
+                                VmmError::other("cannot find the QEMU process under pasta")
+                            })?);
+                            if persist {
+                                self.save(st)?;
+                            }
+                        }
+                        break q;
+                    }
+                    Err(e) if tokio::time::Instant::now() >= deadline && host::pid_alive(pid) => {
+                        return Err(e);
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
                 }
-                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            };
+            let status = q.status().await?;
+            let want = if boot.incoming {
+                "inmigrate"
+            } else {
+                "running"
+            };
+            if status != want {
+                return Err(VmmError::other(format!(
+                    "qemu started but VM status is '{status}'"
+                )));
             }
-        };
-        let status = q.status().await?;
-        let want = if boot.incoming {
-            "inmigrate"
-        } else {
-            "running"
-        };
-        if status != want {
-            return Err(VmmError::other(format!(
-                "qemu started but VM status is '{status}'"
-            )));
+            // The display opens only with its password (QEMU refuses every
+            // VNC login until one is set).
+            if let Some(pw) = &st.vnc_password {
+                q.execute(
+                    "set_password",
+                    Some(serde_json::json!({"protocol": "vnc", "password": pw})),
+                )
+                .await?;
+            }
+            Ok(())
         }
-        // The display opens only with its password (QEMU refuses every
-        // VNC login until one is set).
-        if let Some(pw) = &st.vnc_password {
-            q.execute(
-                "set_password",
-                Some(serde_json::json!({"protocol": "vnc", "password": pw})),
-            )
-            .await?;
+        .await;
+        if let Err(e) = finish {
+            launch_guard.teardown(st).await;
+            return Err(e);
         }
         launch_guard.disarm();
         gateway_guard.0 = None;
@@ -2078,13 +2186,30 @@ impl QemuRuntime {
         // A stopped VM holds no memory, whatever it was still expected to
         // grow to.
         self.release(&st.name);
+        let run_dir = self.run_dir(st);
         let Some(pid) = st.pid.filter(|p| host::pid_alive(*p)) else {
             st.pid = None;
             self.drop_aliases(Some(&self.dir(&st.name)));
-            let run_dir = self.run_dir(st);
-            Self::end_netns(st, &run_dir);
+            Self::end_netns(st, &self.cfg.root, &run_dir).await;
             return self.stop_tpm(st).await;
         };
+        if st.netns && st.pasta_pid == Some(pid) {
+            // QMP never connected, so `st.pid` is still `pasta`, not QEMU:
+            // let `end_netns` stop any verified child before tearing `pasta` down.
+            st.pid = None;
+            self.drop_aliases(Some(&self.dir(&st.name)));
+            Self::end_netns(st, &self.cfg.root, &run_dir).await;
+            return self.stop_tpm(st).await;
+        }
+        // Snapshot a legacy VM's verified parent `pasta` before QEMU exits and
+        // reparents or loses its child link, when neither `st.pasta_pid` nor
+        // `pasta.pid` was recorded.
+        let legacy_pasta = if st.pasta_pid.is_none() && crate::pasta::read_pid(&run_dir).is_none() {
+            crate::pasta::parent_qemu_pasta(pid, &self.cfg.root)
+        } else {
+            None
+        };
+        let mut exited = false;
         if !graceful.is_zero() {
             let wait = if let Ok(mut q) = self.qmp(&st.name).await {
                 let _ = q.system_powerdown().await;
@@ -2095,31 +2220,42 @@ impl QemuRuntime {
                 host::signal(pid, "TERM");
                 Duration::from_secs(5)
             };
-            if Self::wait_exit(pid, wait).await {
-                st.pid = None;
-                self.drop_aliases(Some(&self.dir(&st.name)));
-                let run_dir = self.run_dir(st);
-                Self::end_netns(st, &run_dir);
-                return self.stop_tpm(st).await;
+            exited = Self::wait_exit(pid, wait).await;
+        }
+        if !exited {
+            let quit = match self.qmp(&st.name).await {
+                Ok(mut q) => q.quit().await.is_ok(),
+                Err(_) => false,
+            };
+            if !quit {
+                // No monitor to ask (its port is gone, or it never listened):
+                // QEMU quits cleanly on SIGTERM too.
+                host::signal(pid, "TERM");
             }
-        }
-        let quit = match self.qmp(&st.name).await {
-            Ok(mut q) => q.quit().await.is_ok(),
-            Err(_) => false,
-        };
-        if !quit {
-            // No monitor to ask (its port is gone, or it never listened):
-            // QEMU quits cleanly on SIGTERM too.
-            host::signal(pid, "TERM");
-        }
-        if !Self::wait_exit(pid, Duration::from_secs(5)).await {
-            host::signal(pid, "KILL");
-            Self::wait_exit(pid, Duration::from_secs(5)).await;
+            exited = Self::wait_exit(pid, Duration::from_secs(5)).await;
+            if !exited {
+                host::signal(pid, "KILL");
+                exited = Self::wait_exit(pid, Duration::from_secs(5)).await;
+            }
         }
         st.pid = None;
         self.drop_aliases(Some(&self.dir(&st.name)));
-        let run_dir = self.run_dir(st);
-        Self::end_netns(st, &run_dir);
+        Self::end_netns(st, &self.cfg.root, &run_dir).await;
+        if exited && let Some((ppid, starttime)) = legacy_pasta {
+            let pidfile = run_dir.join("qemu.pid");
+            if !crate::pasta::stop_process(
+                ppid,
+                Some(starttime),
+                crate::pasta::Target::Qemu {
+                    root: &self.cfg.root,
+                    pidfile: &pidfile,
+                },
+            )
+            .await
+            {
+                tracing::warn!(sandbox = %st.name, "pasta helper did not exit or could not be verified");
+            }
+        }
         self.stop_tpm(st).await
     }
 
@@ -2203,18 +2339,36 @@ impl QemuRuntime {
         Ok((stream, pid))
     }
 
-    /// pasta exits with QEMU; one left behind (a VM killed with it) goes.
-    fn end_netns(st: &mut QemuState, dir: &Path) {
+    /// pasta normally exits with QEMU; wait briefly for it to do so and then
+    /// stop any verified survivor (TERM, then KILL) before clearing `pasta.pid`.
+    pub(crate) async fn end_netns(st: &mut QemuState, root: &Path, dir: &Path) {
         #[cfg(unix)]
         crate::nsfwd::stop(dir);
-        #[cfg(not(unix))]
-        let _ = dir;
-        if let Some(p) = st.pasta_pid.take()
-            && host::pid_alive(p)
+        let pidfile = dir.join("qemu.pid");
+        let target = crate::pasta::Target::Qemu {
+            root,
+            pidfile: &pidfile,
+        };
+        let recorded = crate::pasta::read_pid(dir);
+        let mut all_gone = true;
+        if let Some((pid, starttime)) = recorded
+            && !crate::pasta::stop_process(pid, starttime, target).await
         {
-            host::signal(p, "TERM");
+            all_gone = false;
         }
-        st.netns = false;
+        if let Some(p) = st.pasta_pid
+            && recorded.is_none_or(|(rp, _)| rp != p)
+            && !crate::pasta::stop_process(p, None, target).await
+        {
+            all_gone = false;
+        }
+        if all_gone {
+            crate::pasta::clear_pid(dir);
+            st.pasta_pid = None;
+            st.netns = false;
+        } else {
+            tracing::warn!(sandbox = %st.name, "pasta helper did not exit or could not be verified");
+        }
         // Its tree stops sending it connections.
         let _ = crate::tree::leave(&tree_key(&st.name));
     }
@@ -2364,17 +2518,27 @@ impl QemuRuntime {
     }
 }
 
-/// What is left of a start's readiness budget (see [`QemuRuntime::start`]).
+/// One shared readiness budget for a start (see [`QemuRuntime::start`]).
+/// Each phase receives only what is left ([`Self::spec`]), while any timeout
+/// surfaced from a phase reports the whole start's budget ([`Self::report`])
+/// instead of the leftover slice (which can be `0s` after an earlier phase
+/// such as golden recording consumed the entire budget).
 #[derive(Clone, Copy, Debug)]
-struct Budget(tokio::time::Instant);
+struct Budget {
+    deadline: tokio::time::Instant,
+    total: Duration,
+}
 
 impl Budget {
     fn new(total: Duration) -> Self {
-        Self(tokio::time::Instant::now() + total)
+        Self {
+            deadline: tokio::time::Instant::now() + total,
+            total,
+        }
     }
 
     fn left(&self) -> Duration {
-        self.0
+        self.deadline
             .saturating_duration_since(tokio::time::Instant::now())
     }
 
@@ -2383,6 +2547,12 @@ impl Budget {
         let mut s = spec.clone();
         s.ready_timeout = self.left();
         s
+    }
+
+    /// Rewrites a phase timeout to the full start budget so the error never
+    /// reports only the remaining slice (e.g. `0s`).
+    fn report(&self, err: VmmError) -> VmmError {
+        err.with_timeout(self.total)
     }
 }
 
@@ -2758,6 +2928,20 @@ const PASTA_USERNS_HINT: &str = "This host does not let pasta create the user na
      network runs in (on Ubuntu 24.04 an AppArmor profile must allow `userns` for /usr/bin/pasta, \
      or set kernel.apparmor_restrict_unprivileged_userns=0).";
 
+/// Builds the error reported when QEMU (or its `pasta` wrapper) exits during boot.
+fn qemu_exit_error(bin: &Path, dir: &Path, log_path: &Path, netns: bool) -> VmmError {
+    let log_text = std::fs::read_to_string(log_path).unwrap_or_default();
+    let mut stderr = crate::exec::tail(&log_text, 4000);
+    if netns && pasta_userns_denied(&log_text) {
+        stderr = format!("{PASTA_USERNS_HINT}\n{stderr}");
+    }
+    VmmError::Command {
+        cmd: format!("{} (see {})", bin.display(), dir.join("cmdline").display()),
+        code: None,
+        stderr,
+    }
+}
+
 /// Whether pasta's output says it could not create its user namespace.
 pub(crate) fn pasta_userns_denied(log: &str) -> bool {
     log.contains("Couldn't configure user mappings")
@@ -3049,6 +3233,7 @@ impl Runtime for QemuRuntime {
             pinned: false,
             bulk: false,
             tpm: false,
+            create_id: None,
         };
         self.save(&st)?;
         Ok(CheckpointInfo::now(base_name, BackendKind::Qemu, source))
@@ -3077,8 +3262,6 @@ impl Runtime for QemuRuntime {
             _ => spec,
         };
         validate_name(&spec.name)?;
-        // Its tree (the start spec's), for its tree address and members.
-        crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
         crate::types::reject_sidecars(BackendKind::Qemu, spec)?;
         crate::types::reject_mounts(BackendKind::Qemu, spec)?;
         crate::types::reject_injection(BackendKind::Qemu, spec)?;
@@ -3105,6 +3288,11 @@ impl Runtime for QemuRuntime {
             let _g = self.lock.lock().await;
             match self.load(&spec.name) {
                 Ok(st) => {
+                    if let Some(want) = spec.labels.get(LABEL_CREATE).filter(|v| !v.is_empty())
+                        && st.create_id.as_deref() != Some(want.as_str())
+                    {
+                        return Err(VmmError::AlreadyExists(spec.name.clone()));
+                    }
                     if st.kind != EntryKind::Instance {
                         return Err(VmmError::invalid(format!(
                             "'{}' is a {:?} (a fork source); fork it into a new instance first",
@@ -3156,6 +3344,8 @@ impl Runtime for QemuRuntime {
                 Err(e) => return Err(e),
             }
         };
+        // Its tree (the start spec's), recorded only after ownership is confirmed.
+        crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
         // One readiness budget from here, with the image present (as the
         // SDK measures it): a golden recording, a restore with its identity
         // renewal, a cold boot after a failed restore and the probes share
@@ -3190,7 +3380,11 @@ impl Runtime for QemuRuntime {
             crate::progress::report(crate::progress::Progress::phase(
                 crate::progress::Phase::Booting,
             ));
-            match self.golden(&st, &budget.spec(spec), backing, &key).await {
+            match self
+                .golden(&st, &budget.spec(spec), backing, &key)
+                .await
+                .map_err(|e| budget.report(e))
+            {
                 Ok(snap) => self.adopt_snapshot(&mut st, &snap).await?,
                 Err(e) => {
                     tracing::warn!(error = %e, "could not record a golden QEMU snapshot; booting cold")
@@ -3235,6 +3429,7 @@ impl Runtime for QemuRuntime {
                 && let Err(e) = self
                     .restore_memory(&mut st, &budget.spec(spec), &snap)
                     .await
+                    .map_err(|e| budget.report(e))
             {
                 let _ = self.force_stop(&mut st, Duration::ZERO).await;
                 // No room on this host: the snapshot is fine.
@@ -3289,7 +3484,8 @@ impl Runtime for QemuRuntime {
         }
         let ready = self
             .wait_probes(&st, &inst.endpoints, &budget.spec(spec))
-            .await;
+            .await
+            .map_err(|e| budget.report(e));
         // Booted (or restored) and answering, or not going to: from here on
         // the VM counts what it really uses, not what it was expected to.
         self.release(&st.name);
@@ -3422,6 +3618,11 @@ impl Runtime for QemuRuntime {
         if let Some(ssh) = &mut st.ssh {
             ssh.private_key = moved(&ssh.private_key);
         }
+        st.create_id = identity
+            .create_id
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
         self.save(&st)?;
         // The Space's token (and hostname): a seeded guest's cua-spacesd
         // follows its token file, so `Init` cannot rotate it; the identity
@@ -3439,6 +3640,7 @@ impl Runtime for QemuRuntime {
                         &ClaimIdentity {
                             token: Some(token.to_string()),
                             hostname: identity.hostname.clone().or(Some(new_name.to_string())),
+                            create_id: None,
                         },
                         false,
                         Duration::from_secs(30),
@@ -3510,6 +3712,7 @@ impl Runtime for QemuRuntime {
                 last_start: None,
                 shared_memory: false,
                 pinned: false,
+                create_id: None,
                 ..src
             };
             return self.save(&st);
@@ -3603,6 +3806,7 @@ impl Runtime for QemuRuntime {
             last_start: None,
             shared_memory: false,
             pinned: false,
+            create_id: None,
             ssh,
             ..src
         };
@@ -3651,6 +3855,7 @@ impl Runtime for QemuRuntime {
                 last_start: None,
                 shared_memory: false,
                 pinned: false,
+                create_id: None,
                 ..st
             };
             // Forks share the checkpoint's RAM copy-on-write only when it
@@ -3733,6 +3938,7 @@ impl Runtime for QemuRuntime {
             last_start: None,
             shared_memory: false,
             pinned: false,
+            create_id: None,
             ..st
         };
         self.save(&ck)?;
@@ -4004,48 +4210,27 @@ impl Runtime for QemuRuntime {
     async fn delete(&self, name: &str) -> Result<()> {
         let owner = self.own(name).await;
         let st = self.load(name)?;
-        // A fork made but not started yet restores this checkpoint's memory.
-        if st.kind == EntryKind::Checkpoint {
-            let dir = self.dir(name);
-            if let Some(f) = self.all_states()?.into_iter().find(|f| {
-                f.restore_from
-                    .as_ref()
-                    .is_some_and(|r| !r.golden && r.dir == dir)
-            }) {
-                return Err(VmmError::invalid(format!(
-                    "checkpoint '{name}' is still needed by fork '{}', which has not started yet; \
-                     start or delete it first",
-                    f.name
-                )));
-            }
+        self.delete_owned(name, owner, st).await
+    }
+
+    async fn delete_if_owned(&self, name: &str, create_id: &str) -> Result<DeleteOwned> {
+        if create_id.is_empty() {
+            return Ok(DeleteOwned::NotOwned);
         }
-        // Checkpoints and bases may be in use by forks being staged, so they
-        // are removed under the runtime lock as a whole.
-        if st.kind != EntryKind::Instance {
-            let _g = self.lock.lock().await;
-            let mut st = self.load(name)?;
-            self.force_stop(&mut st, Duration::ZERO).await?;
-            std::fs::remove_dir_all(self.dir(name))?;
-            drop(_g);
-            drop(owner);
-            return self.collect_layers().await;
+        let owner = self.own(name).await;
+        let st = match self.load(name) {
+            Ok(st) => st,
+            Err(VmmError::NotFound(_)) => return Ok(DeleteOwned::NotFound),
+            Err(e) => return Err(e),
+        };
+        if st.create_id.as_deref() != Some(create_id) {
+            return Ok(DeleteOwned::NotOwned);
         }
-        // Stopping a VM waits on its own process, so it runs outside the
-        // runtime lock and deletes of many VMs overlap.
-        let mut st = st;
-        self.force_stop(&mut st, Duration::ZERO).await?;
-        {
-            let _g = self.lock.lock().await;
-            // A fork that never started leaves its staged stream behind.
-            if let Some(snap) = st.restore_from.as_ref().filter(|s| s.one_shot) {
-                let _ = std::fs::remove_file(snap.state());
-            }
-            std::fs::remove_dir_all(self.dir(name))?;
-            // The network gateway's socket folder (macOS).
-            let _ = std::fs::remove_dir_all(gateway_run_dir(&self.dir(name)));
+        match self.delete_owned(name, owner, st).await {
+            Ok(()) => Ok(DeleteOwned::Deleted),
+            Err(VmmError::NotFound(_)) => Ok(DeleteOwned::NotFound),
+            Err(e) => Err(e),
         }
-        drop(owner);
-        self.collect_layers().await
     }
 
     async fn endpoints(&self, name: &str) -> Result<Endpoints> {
@@ -4083,6 +4268,24 @@ const QEMU_LAUNCH: &str = "\"$0\" \"$@\" </dev/null >>\"$CUA_QEMU_LOG\" 2>&1 & e
 #[cfg(unix)]
 const TPM_LAUNCH: &str = r#""$CUA_SWTPM" socket --daemon --tpm2 --terminate --ctrl "type=unixio,path=$CUA_TPM_DIR/swtpm.sock" --pid "file=$CUA_TPM_RECORD" --tpmstate "dir=$CUA_TPM_DIR" </dev/null >>"$CUA_TPM_DIR/../swtpm.log" 2>&1 || exit 1
 "$0" "$@" </dev/null >>"$CUA_QEMU_LOG" 2>&1 & echo $!"#;
+
+#[cfg(test)]
+fn test_instance_state(name: &str, dir: &Path, tpm: bool) -> QemuState {
+    serde_json::from_value(serde_json::json!({
+        "name": name,
+        "kind": "instance",
+        "arch": "aarch64",
+        "os": "windows",
+        "disk": dir.join("disk"),
+        "disk_format": "qcow2",
+        "firmware": {"type": "bios"},
+        "cpus": 2,
+        "memory_mb": 4096,
+        "created_at": 0,
+        "tpm": tpm,
+    }))
+    .unwrap()
+}
 
 #[cfg(all(test, unix))]
 mod tpm_tests;
@@ -5108,19 +5311,107 @@ mod tests {
 
     /// Every phase of a start (golden recording, restore, cold boot,
     /// probes) gets what is left of one budget, never the whole budget
-    /// again: a spent budget leaves the next phase nothing.
+    /// again: a spent budget leaves the next phase nothing, while any
+    /// timeout error reports the whole budget rather than the leftover slice.
     #[tokio::test]
     async fn phases_of_a_start_share_one_readiness_budget() {
-        let spec =
-            StartSpec::new("a", ImageSource::Existing).ready_timeout(Duration::from_secs(60));
+        let spec = StartSpec::new("w11", ImageSource::Existing)
+            .ready_timeout(Duration::from_secs(1500))
+            .probe(Probe::tcp(3211));
         let budget = Budget::new(spec.ready_timeout);
         let first = budget.spec(&spec).ready_timeout;
-        assert!(first <= Duration::from_secs(60) && first > Duration::from_secs(59));
+        assert!(first <= Duration::from_secs(1500) && first > Duration::from_secs(1499));
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(budget.spec(&spec).ready_timeout < first);
-        assert_eq!(budget.spec(&spec).name, "a");
-        let spent = Budget::new(Duration::ZERO);
-        assert_eq!(spent.spec(&spec).ready_timeout, Duration::ZERO);
+        assert_eq!(budget.spec(&spec).name, "w11");
+
+        // An earlier phase (e.g. golden snapshot recording) exhausted the whole
+        // 1500s budget: `wait_probes` is handed 0s left, yet the surfaced error
+        // must still report 1500s instead of `was not ready after 0s`.
+        let exhausted = Budget {
+            deadline: tokio::time::Instant::now(),
+            total: spec.ready_timeout,
+        };
+        assert_eq!(exhausted.spec(&spec).ready_timeout, Duration::ZERO);
+        let tmp = tempfile::tempdir().unwrap();
+        let r = rt(tmp.path());
+        let st = QemuState {
+            name: "w11".into(),
+            kind: EntryKind::Instance,
+            arch: Arch::Aarch64,
+            os: GuestOs::Windows,
+            disk: tmp.path().join("disk.qcow2"),
+            disk_format: "qcow2".into(),
+            install_iso: None,
+            seed_iso: None,
+            firmware: Firmware::Bios,
+            cpus: 2,
+            memory_mb: 4096,
+            ports: BTreeMap::new(),
+            vnc_display: None,
+            qmp_port: None,
+            qmp_socket: None,
+            vnc_password: None,
+            pid: Some(std::process::id()),
+            accel: "hvf".into(),
+            ssh: None,
+            restrict_network: false,
+            egress: None,
+            network: None,
+            netns: false,
+            pasta_pid: None,
+            gateway_control: Some(format!(
+                "unix://{}",
+                tmp.path().join("missing-gateway.sock").display()
+            )),
+            extra_args: vec![],
+            snapshots: vec![],
+            paused: false,
+            source: None,
+            created_at: 0,
+            gpu: None,
+            restore_from: None,
+            memory: None,
+            last_start: None,
+            free_page_reporting: false,
+            ram_file: None,
+            headless: false,
+            shared_memory: false,
+            pinned: false,
+            bulk: false,
+            tpm: false,
+            create_id: None,
+        };
+        let ep = r.endpoints_of(&st);
+        let raw = r
+            .wait_probes(&st, &ep, &exhausted.spec(&spec))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(raw, VmmError::Timeout { secs: 0, .. }),
+            "raw wait_probes error should reflect 0s left: {raw:?}"
+        );
+        let reported = exhausted.report(raw);
+        assert_eq!(
+            reported.to_string(),
+            "sandbox 'w11' was not ready after 1500s: probe Tcp { port: 3211 } never passed"
+        );
+        // Non-timeout errors pass through untouched, and a true 0s budget stays 0s.
+        assert!(matches!(
+            exhausted.report(VmmError::other("boom")),
+            VmmError::Other(m) if m == "boom"
+        ));
+        let zero = Budget::new(Duration::ZERO);
+        assert_eq!(zero.spec(&spec).ready_timeout, Duration::ZERO);
+        assert_eq!(
+            zero.report(VmmError::Timeout {
+                name: "w11".into(),
+                secs: 0,
+                detail: "probe Tcp { port: 3211 } never passed".into(),
+            })
+            .to_string(),
+            "sandbox 'w11' was not ready after 0s: probe Tcp { port: 3211 } never passed"
+        );
     }
 
     #[test]
@@ -5130,6 +5421,51 @@ mod tests {
         assert!(no_desktop(&s.clone().env("CUA_ENV_NO_DESKTOP", "true")));
         assert!(no_desktop(&s.clone().env("CUA_ENV_NO_DESKTOP", " 1 ")));
         assert!(!no_desktop(&s.env("CUA_ENV_NO_DESKTOP", "false")));
+    }
+
+    #[tokio::test]
+    async fn delete_if_owned_and_start_respect_create_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = QemuRuntime::new(QemuConfig {
+            root: tmp.path().to_path_buf(),
+            preflight_tools: false,
+            ..Default::default()
+        });
+        assert_eq!(
+            r.delete_if_owned("missing", "c1").await.unwrap(),
+            DeleteOwned::NotFound
+        );
+        let dir = r.dir("vm1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = test_instance_state("vm1", &dir, false);
+        st.create_id = Some("create-a".into());
+        r.save(&st).unwrap();
+        // Wrong create_id cannot delete or overwrite.
+        assert_eq!(
+            r.delete_if_owned("vm1", "create-b").await.unwrap(),
+            DeleteOwned::NotOwned
+        );
+        assert!(r.dir("vm1").exists());
+        let spec = StartSpec::new("vm1", ImageSource::Existing).label(LABEL_CREATE, "create-b");
+        assert!(matches!(
+            r.start(&spec).await,
+            Err(VmmError::AlreadyExists(ref n)) if n == "vm1"
+        ));
+        // Unlabelled state is NotOwned.
+        st.create_id = None;
+        r.save(&st).unwrap();
+        assert_eq!(
+            r.delete_if_owned("vm1", "create-a").await.unwrap(),
+            DeleteOwned::NotOwned
+        );
+        // Matching create_id deletes.
+        st.create_id = Some("create-a".into());
+        r.save(&st).unwrap();
+        assert_eq!(
+            r.delete_if_owned("vm1", "create-a").await.unwrap(),
+            DeleteOwned::Deleted
+        );
+        assert!(!r.dir("vm1").exists());
     }
 
     #[tokio::test]
@@ -5376,7 +5712,11 @@ mod tests {
     #[tokio::test]
     async fn windows_env_is_refused_before_anything_is_created() {
         let tmp = tempfile::tempdir().unwrap();
-        let r = rt(tmp.path());
+        let r = QemuRuntime::new(QemuConfig {
+            root: tmp.path().to_path_buf(),
+            preflight_tools: false,
+            ..Default::default()
+        });
         let disk = tmp.path().join("win.qcow2");
         std::fs::write(&disk, b"not really a disk").unwrap();
         let mut spec = StartSpec::new("w1", ImageSource::disk(&disk));
@@ -5388,6 +5728,19 @@ mod tests {
             matches!(r.load("w1"), Err(VmmError::NotFound(_))),
             "no state left"
         );
+        // Host-injected CUA_MESH alone passes the preboot env guard (reaching
+        // the missing-instance lookup instead of Unsupported), while adding an
+        // explicit workload variable is still refused before anything is created.
+        let mut infra = StartSpec::new("w-mesh", ImageSource::Existing)
+            .os(GuestOs::Windows)
+            .arch(Arch::X86_64);
+        infra.env.insert("CUA_ENV_TOKEN".into(), "tok".into());
+        infra.env.insert("CUA_MESH".into(), "prefer".into());
+        let err = r.start(&infra).await.unwrap_err();
+        assert!(matches!(err, VmmError::NotFound(_)), "{err}");
+        infra.env.insert("FOO".into(), "bar".into());
+        let err = r.start(&infra).await.unwrap_err();
+        assert!(matches!(err, VmmError::Unsupported { .. }), "{err}");
     }
 
     #[tokio::test]
@@ -5726,17 +6079,6 @@ mod tests {
         assert!(calls.lock().unwrap().is_empty());
     }
 
-    #[test]
-    fn missing_qemu_hints_show_the_install_plan() {
-        assert_eq!(
-            QemuPackageManager::linux_hint(),
-            format!(
-                "Debian/Ubuntu: `{}`; Fedora: `{}`",
-                QemuPackageManager::Apt.render(),
-                QemuPackageManager::Dnf.render()
-            )
-        );
-    }
     #[cfg(unix)]
     #[test]
     fn pool_alias_follows_the_claim_rename_and_is_dropped() {
@@ -5959,15 +6301,26 @@ async fn end_record(record: &Path, tpm_dir: &Path) -> Result<()> {
     )))
 }
 
+struct PastaLaunch {
+    root: PathBuf,
+    dir: PathBuf,
+    tree_key: String,
+    starttime: Option<u64>,
+}
+
 /// Ends the QEMU (and the TPM record) a start launched when the start does
-/// not finish, keeping the VM locked until that has run (its future dropped by a cancel, or an early error). The
-/// launch shell itself is covered by `complete_or_undo`; this covers the
-/// time from the reported pid until the start succeeds. It ends only the
-/// pid and record it was handed.
+/// not finish, keeping the VM locked until that has run. `launch_once` calls
+/// [`Self::teardown`] synchronously on error exits before returning so retries
+/// never overlap with a background task; `Drop` handles cancellation (future
+/// dropped mid-await) and panics. The launch shell itself is covered by
+/// `complete_or_undo`; this covers the time from the reported pid until the
+/// start succeeds. It ends only the pid and record it was handed.
 struct LaunchGuard {
     armed: bool,
     /// The launched process, once known.
     pid: Option<u32>,
+    /// Context when `pid` is a `pasta` wrapper around QEMU.
+    pasta: Option<PastaLaunch>,
     /// The swtpm record and TPM directory of this launch.
     tpm: Option<(PathBuf, PathBuf)>,
     /// The VM's lock, kept until the clean-up has run.
@@ -5976,6 +6329,9 @@ struct LaunchGuard {
 
 /// TERM, then KILL, a QEMU nobody will use.
 async fn end_launched(pid: u32) {
+    if !crate::pasta::is_valid_pid(pid) {
+        return;
+    }
     host::signal(pid, "TERM");
     for _ in 0..20 {
         if !host::pid_alive(pid) {
@@ -5991,6 +6347,7 @@ impl LaunchGuard {
         Self {
             armed: true,
             pid: None,
+            pasta: None,
             tpm: None,
             owner: None,
         }
@@ -5998,6 +6355,71 @@ impl LaunchGuard {
 
     fn disarm(&mut self) {
         self.armed = false;
+    }
+
+    /// Synchronously tears down everything this launch started and disarms the
+    /// guard so `Drop` spawns no background task that could race with a retry
+    /// in the same directory (e.g. `launch_admitted` falling back to TCG on
+    /// `kvm_stalled`). Fields stay armed across each `.await` so dropping the
+    /// future mid-teardown still hands remaining cleanup to `Drop`.
+    async fn teardown(&mut self, st: &mut QemuState) {
+        if !self.armed {
+            return;
+        }
+        if let Some(p) = self.pid {
+            if let Some(pasta) = self.pasta.as_ref() {
+                let gone = crate::pasta::stop_launched_qemu(
+                    p,
+                    pasta.starttime,
+                    &pasta.root,
+                    &pasta.dir,
+                    &pasta.tree_key,
+                    true,
+                )
+                .await;
+                // Even if `record_pid` had failed to write `pasta.pid`, we own
+                // this failed attempt synchronously so ensure shared helpers
+                // are stopped before any retry starts.
+                #[cfg(unix)]
+                crate::nsfwd::stop(&pasta.dir);
+                let _ = crate::tree::leave(&pasta.tree_key);
+                if gone {
+                    if st.pasta_pid == Some(p) {
+                        st.pasta_pid = None;
+                    }
+                    st.netns = false;
+                } else {
+                    tracing::warn!(
+                        sandbox = %st.name,
+                        "pasta helper did not exit or could not be verified"
+                    );
+                }
+                if let Some(vm_pid) = st.pid {
+                    if vm_pid == p || !host::pid_alive(vm_pid) {
+                        st.pid = None;
+                    } else {
+                        end_launched(vm_pid).await;
+                        if QemuRuntime::wait_exit(vm_pid, Duration::from_secs(5)).await {
+                            st.pid = None;
+                        }
+                    }
+                }
+                self.pid = None;
+                self.pasta = None;
+            } else {
+                end_launched(p).await;
+                if QemuRuntime::wait_exit(p, Duration::from_secs(5)).await && st.pid == Some(p) {
+                    st.pid = None;
+                }
+                self.pid = None;
+            }
+        }
+        if let Some((r, d)) = self.tpm.as_ref() {
+            let _ = end_record(r, d).await;
+            self.tpm = None;
+        }
+        self.disarm();
+        self.owner = None;
     }
 }
 
@@ -6018,10 +6440,25 @@ impl Drop for LaunchGuard {
         if !self.armed || (self.pid.is_none() && self.tpm.is_none()) {
             return;
         }
-        let (pid, tpm, owner) = (self.pid, self.tpm.take(), self.owner.take());
+        let (pid, pasta, tpm, owner) = (
+            self.pid,
+            self.pasta.take(),
+            self.tpm.take(),
+            self.owner.take(),
+        );
         crate::cleanup::spawn(async move {
             let _owner = owner;
-            if let Some(p) = pid {
+            if let (Some(p), Some(pasta)) = (pid, pasta) {
+                let _ = crate::pasta::stop_launched_qemu(
+                    p,
+                    pasta.starttime,
+                    &pasta.root,
+                    &pasta.dir,
+                    &pasta.tree_key,
+                    true,
+                )
+                .await;
+            } else if let Some(p) = pid {
                 end_launched(p).await;
             }
             if let Some((r, d)) = tpm {
@@ -6065,6 +6502,152 @@ mod launch_guard_tests {
         // finishing, so give them the same budget the other guard test does.
         assert!(crate::cleanup::settle(Duration::from_secs(10)).await);
         assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_pasta_guard_never_signals_an_unrelated_process() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("vmm/qemu");
+        let dir = root.join("vm1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let starttime = crate::pasta::record_pid(&dir, pid);
+        let mut g = LaunchGuard::new();
+        g.pid = Some(pid);
+        g.pasta = Some(PastaLaunch {
+            root,
+            dir: dir.clone(),
+            tree_key: "qemu:vm1".into(),
+            starttime,
+        });
+        drop(g);
+        assert!(crate::cleanup::settle(Duration::from_secs(10)).await);
+        assert!(child.try_wait().unwrap().is_none());
+        assert_eq!(crate::pasta::read_pid(&dir), None);
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_late_pasta_guard_leaves_a_replacement_record_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("vmm/qemu");
+        let dir = root.join("vm1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut old = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut new = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let new_pid = new.id();
+        std::fs::write(dir.join(crate::pasta::PID_FILE), format!("{new_pid} 777\n")).unwrap();
+        let mut g = LaunchGuard::new();
+        g.pid = Some(old.id());
+        g.pasta = Some(PastaLaunch {
+            root,
+            dir: dir.clone(),
+            tree_key: "qemu:vm1".into(),
+            starttime: Some(111),
+        });
+        drop(g);
+        assert!(crate::cleanup::settle(Duration::from_secs(10)).await);
+        assert_eq!(crate::pasta::read_pid(&dir), Some((new_pid, Some(777))));
+        assert!(old.try_wait().unwrap().is_none());
+        assert!(new.try_wait().unwrap().is_none());
+        old.kill().unwrap();
+        old.wait().unwrap();
+        new.kill().unwrap();
+        new.wait().unwrap();
+    }
+
+    #[tokio::test]
+    async fn teardown_stops_process_synchronously_and_disarms_guard() {
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        // Reap the child as soon as it exits so `pid_alive` does not see a zombie
+        // (matching detached launches in `launch_once`).
+        let exited = tokio::spawn(async move { child.wait().await });
+        let mut st: QemuState = serde_json::from_value(serde_json::json!({
+            "name":"vm1", "kind":"instance", "arch":"aarch64", "os":"linux",
+            "disk":"/nonexistent/disk", "disk_format":"qcow2", "firmware":{"type":"bios"},
+            "cpus":1, "memory_mb":512, "created_at":0, "pid":pid
+        }))
+        .unwrap();
+        let mut g = LaunchGuard::new();
+        g.pid = Some(pid);
+        g.teardown(&mut st).await;
+        assert!(!g.armed);
+        assert!(g.pid.is_none());
+        let exit = exited.await.unwrap().unwrap();
+        assert!(!exit.success());
+        assert_eq!(st.pid, None);
+        drop(g);
+    }
+
+    #[tokio::test]
+    async fn teardown_disarms_pasta_guard_so_drop_does_not_race_with_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("vmm/qemu");
+        let dir = root.join("vm1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = QemuRuntime::new(QemuConfig {
+            root: root.clone(),
+            ..Default::default()
+        });
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let starttime = crate::pasta::record_pid(&dir, pid);
+        let mut st: QemuState = serde_json::from_value(serde_json::json!({
+            "name":"vm1", "kind":"instance", "arch":"aarch64", "os":"linux",
+            "disk":dir.join("disk"), "disk_format":"qcow2", "firmware":{"type":"bios"},
+            "cpus":1, "memory_mb":512, "created_at":0,
+            "pid":pid, "pasta_pid":pid, "netns":true
+        }))
+        .unwrap();
+        let mut g = LaunchGuard::new();
+        g.pid = Some(pid);
+        g.owner = Some(runtime.own("vm1").await);
+        g.pasta = Some(PastaLaunch {
+            root,
+            dir: dir.clone(),
+            tree_key: "qemu:vm1".into(),
+            starttime,
+        });
+        g.teardown(&mut st).await;
+        assert!(!g.armed);
+        assert!(g.pid.is_none());
+        assert!(g.pasta.is_none());
+        assert!(g.owner.is_none());
+        assert_eq!(st.pid, None);
+        assert_eq!(st.pasta_pid, None);
+        assert!(!st.netns);
+        assert_eq!(crate::pasta::read_pid(&dir), None);
+        // Simulate a retry taking ownership immediately and even reusing the
+        // exact same `(pid, starttime)` record before `g` is dropped: because
+        // `teardown` disarmed `g`, `Drop` must not spawn a racing cleanup.
+        let _next_owner = tokio::time::timeout(Duration::from_secs(1), runtime.own("vm1"))
+            .await
+            .expect("teardown released the VM lock");
+        let _ = crate::pasta::record_pid(&dir, pid);
+        let expected = crate::pasta::read_pid(&dir);
+        drop(g);
+        assert!(crate::cleanup::settle(Duration::from_secs(10)).await);
+        assert_eq!(crate::pasta::read_pid(&dir), expected);
         child.kill().unwrap();
         child.wait().unwrap();
     }

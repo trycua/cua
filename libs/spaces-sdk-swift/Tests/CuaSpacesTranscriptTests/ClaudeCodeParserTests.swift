@@ -266,17 +266,6 @@ import Testing
         XCTAssertTrue(message.markdown.contains("\n\n"), "the paragraph break is kept")
     }
 
-    // MARK: - JSON-UI
-
-    @Test func testEveryElementCarriesItsProvenanceIntoTheDocument() throws {
-        let parsed = parse(["⏺ Read(calc.py)", "  Read 1 file"])
-        let json = try parsed.jsonUIDocument().prettyJSONString()
-        XCTAssertTrue(json.contains("\"schema\" : \"cua.transcript.jsonui\\/1\"")
-                      || json.contains("\"schema\" : \"cua.transcript.jsonui/1\""))
-        XCTAssertTrue(json.contains("\"provenance\""))
-        XCTAssertTrue(json.contains("\"statusProvenance\""))
-    }
-
     @Test func testRenderingARawOutputTailWorksWithoutARecording() {
         // The `RunSnapshot.outputTail` path: a terminal tail and nothing else.
         let tail = "\u{1b}[?1049h\u{1b}[1;1H⏺ Update(calc.py)\r\n  ⎿  Added 4 lines"

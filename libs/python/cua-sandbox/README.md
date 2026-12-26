@@ -24,7 +24,7 @@ Driver SDK:
 pip install 'cua-sandbox[driver]'
 ```
 
-The `driver` extra requires `cua-driver>=0.37.0,<0.77`. From 0.37.0 the Driver
+The `driver` extra requires `cua-driver>=0.37.0,<0.87`. From 0.37.0 the Driver
 provides the typed-window API and the remote channel bridge. It is a range, not an
 exact pin, so an install keeps resolving when a single Driver release leaves PyPI.
 The upper bound is the minor after the newest Driver release. CI fails when a
@@ -32,13 +32,14 @@ release leaves the range, so the bound is raised, after checking the typed API
 cua-sandbox calls, in the same change as the release.
 
 ```python
-from cua_driver import GetScreenSizeInput
+from cua_driver import GetDesktopStateInput
 
 
 async def observe_guest(sb):
     async with sb.driver.connect() as driver:
-        # The generated cua_driver.CuaDriver, not an MCP facade.
-        return await driver.get_screen_size(GetScreenSizeInput(session=None))
+        return await driver.get_desktop_state(
+            GetDesktopStateInput(session=None, screenshot_out_file=None)
+        )
 ```
 
 ### Carriers

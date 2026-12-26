@@ -18,12 +18,9 @@
 
 use std::time::{Duration, Instant};
 
-use core_foundation::base::{CFRelease, CFTypeRef};
-
 use super::bindings::{
-    ax_get_window_id, copy_element_attr, copy_string_attr, element_screen_rect,
-    AXUIElementCopyElementAtPosition, AXUIElementCreateApplication, AXUIElementRef,
-    AXUIElementSetMessagingTimeout,
+    ancestry, ax_get_window_id, copy_string_attr, element_screen_rect,
+    AXUIElementCopyElementAtPosition, Ax,
 };
 use crate::windows::WindowBounds;
 
@@ -155,48 +152,31 @@ pub(crate) async fn popup_host_window_bounded(pid: i32, popup_window_id: u32) ->
 /// Facts for the element `pid` reports at a screen point and its ancestors,
 /// read until an `AXWindow`, the top, or `deadline`.
 unsafe fn ancestor_chain(pid: i32, x: f64, y: f64, deadline: Instant) -> Vec<AncestorFacts> {
-    let app = AXUIElementCreateApplication(pid);
-    if app.is_null() {
+    let Some(app) = Ax::app_within(pid, AX_TIMEOUT_S) else {
         return Vec::new();
-    }
-    AXUIElementSetMessagingTimeout(app, AX_TIMEOUT_S);
-    let mut hit: AXUIElementRef = std::ptr::null_mut();
-    let err = AXUIElementCopyElementAtPosition(app, x as f32, y as f32, &mut hit);
-    CFRelease(app as CFTypeRef);
-    if err != 0 || hit.is_null() {
+    };
+    let mut hit = std::ptr::null_mut();
+    let err = AXUIElementCopyElementAtPosition(*app, x as f32, y as f32, &mut hit);
+    let Some(hit) = Ax::adopt(hit).filter(|_| err == 0) else {
         return Vec::new();
-    }
+    };
     let mut chain = Vec::new();
-    let mut current = hit;
-    for _ in 0..MAX_ANCESTORS {
+    for current in ancestry(*hit, MAX_ANCESTORS) {
         if Instant::now() >= deadline {
             break;
         }
-        AXUIElementSetMessagingTimeout(current, AX_TIMEOUT_S);
-        let role = copy_string_attr(current, "AXRole");
-        let window_id = if role.as_deref() == Some("AXWindow") {
-            ax_get_window_id(current)
-        } else {
-            None
-        };
+        current.set_timeout(AX_TIMEOUT_S);
+        let role = copy_string_attr(*current, "AXRole");
         let is_window = role.as_deref() == Some("AXWindow");
         chain.push(AncestorFacts {
             role,
-            frame: element_screen_rect(current),
-            window_id,
+            frame: element_screen_rect(*current),
+            window_id: is_window.then(|| ax_get_window_id(*current)).flatten(),
         });
-        let parent = if is_window {
-            None
-        } else {
-            copy_element_attr(current, "AXParent")
-        };
-        CFRelease(current as CFTypeRef);
-        match parent {
-            Some(parent) => current = parent,
-            None => return chain,
+        if is_window {
+            break;
         }
     }
-    CFRelease(current as CFTypeRef);
     chain
 }
 

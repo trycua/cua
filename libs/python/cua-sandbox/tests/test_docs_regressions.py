@@ -3,8 +3,6 @@
 Each test here fails against the code as it was before the accompanying fix.
 """
 
-import inspect
-
 import pytest
 from cua_sandbox.image import Image
 
@@ -89,63 +87,6 @@ class TestConcurrentLocalVMsDoNotCollide:
             found = _find_free_vnc_display(display)
             assert found != display
             assert found > display
-
-    def test_efivars_is_per_vm_not_shared(self):
-        """Every session disk lives in one directory; a shared efivars.fd would
-        be mapped writable into every concurrent UEFI guest at once."""
-        from pathlib import Path
-
-        src = inspect.getsource(
-            __import__("cua_sandbox.runtime.qemu", fromlist=["x"]).QEMUBaremetalRuntime.start
-        )
-        assert 'Path(disk_path).parent / "efivars.fd"' not in src
-        assert 'with_suffix(".efivars.fd")' in src
-
-        a = Path("/s/alpha.qcow2").with_suffix(".efivars.fd")
-        b = Path("/s/beta.qcow2").with_suffix(".efivars.fd")
-        assert a != b
-
-    def test_expose_forwards_ports_on_the_local_qemu_path(self):
-        """Image.expose() recorded ports the local runtime never read, so an exposed
-        port was silently unreachable: the guest listened, nothing forwarded, and
-        nothing errored. Verified live against cua-driver's MCP on guest :3000,
-        which answered /healthz and an MCP initialize once forwarded."""
-        src = inspect.getsource(
-            __import__("cua_sandbox.runtime.qemu", fromlist=["x"]).QEMUBaremetalRuntime.start
-        )
-        assert "image._ports" in src, "expose() ports are never read"
-        assert "extra_hostfwd" in src
-        assert "{extra_hostfwd}" in src, "forwards are built but never passed to qemu"
-        assert "exposed_ports=exposed_ports" in src, "caller cannot find the host port"
-
-    def test_runtime_info_can_report_exposed_ports(self):
-        from cua_sandbox.runtime.base import RuntimeInfo
-
-        info = RuntimeInfo(host="localhost", api_port=1, exposed_ports={3000: 41041})
-        assert info.exposed_ports == {3000: 41041}
-        assert RuntimeInfo(host="localhost", api_port=1).exposed_ports is None
-
-    def test_qmp_port_is_allocated_not_fixed(self):
-        src = inspect.getsource(
-            __import__("cua_sandbox.runtime.qemu", fromlist=["x"]).QEMUBaremetalRuntime.start
-        )
-        assert "_find_free_port(self.qmp_port)" in src
-        assert 'f"tcp:127.0.0.1:{self.qmp_port},server,nowait"' not in src
-
-
-class TestLayerExecutorKnowsTheGuestOS:
-    """The builder constructed LayerExecutor without os_type, so Windows `run`
-    layers were wrapped in `sudo bash -c`."""
-
-    def test_build_user_image_passes_os_type(self):
-        from cua_sandbox.builder import build as build_mod
-
-        src = inspect.getsource(build_mod.build_user_image)
-        # Assert on the LayerExecutor construction itself — build_user_image also
-        # calls Image.from_file(..., os_type=image.os_type), which must not count.
-        start = src.index("LayerExecutor(")
-        construction = src[start : src.index(")", src.index("api_port", start))]
-        assert "os_type=image.os_type" in construction
 
 
 @pytest.mark.parametrize(

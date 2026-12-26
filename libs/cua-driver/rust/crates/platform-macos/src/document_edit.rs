@@ -20,10 +20,7 @@
 
 use std::time::Duration;
 
-use crate::ax::bindings::{
-    copy_element_attr, copy_string_attr, kAXValueCFRangeType, AXUIElementRef,
-    AXUIElementSetAttributeValue, AXValueCreate,
-};
+use crate::ax::bindings::{copy_element_attr, copy_string_attr, set_range_attr, AXUIElementRef};
 
 /// What the document's edited mark showed after an AX text write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,24 +61,15 @@ impl DocumentEdited {
     }
 }
 
-#[repr(C)]
-struct CfRange {
-    location: isize,
-    length: isize,
-}
-
 /// Whether `element` sits in a document window (its window has an
 /// `AXDocument` URL).
 ///
 /// # Safety
 /// `element` must be a live `AXUIElementRef`.
 unsafe fn in_document_window(element: AXUIElementRef) -> bool {
-    let Some(window) = copy_element_attr(element, "AXWindow") else {
-        return false;
-    };
-    let document = copy_string_attr(window, "AXDocument");
-    core_foundation::base::CFRelease(window as _);
-    document.is_some_and(|url| !url.is_empty())
+    copy_element_attr(element, "AXWindow")
+        .and_then(|window| copy_string_attr(*window, "AXDocument"))
+        .is_some_and(|url| !url.is_empty())
 }
 
 /// Whether the app's key window (its `AXFocusedWindow`) is the element's
@@ -90,11 +78,7 @@ unsafe fn in_document_window(element: AXUIElementRef) -> bool {
 /// # Safety
 /// `element` must be a live `AXUIElementRef`.
 unsafe fn keys_reach_element_window(pid: i32, element: AXUIElementRef) -> bool {
-    let Some(window) = copy_element_attr(element, "AXWindow") else {
-        return false;
-    };
-    let own = crate::ax::bindings::ax_get_window_id(window);
-    core_foundation::base::CFRelease(window as _);
+    let own = element_window_id(element);
     own.is_some() && crate::ax::bindings::focused_window_id_of_pid(pid).map(|w| w.own) == own
 }
 
@@ -142,13 +126,13 @@ pub unsafe fn ensure_marked_after_ax_write(
         Some(false) => {}
     }
     let previous = crate::ax::bindings::focused_window_id_of_pid(pid).map(|w| w.own);
-    if !crate::input::skylight::activate_without_raise_with(pid, own, false) {
+    if !crate::input::skylight::activate_without_raise(pid, own) {
         return DocumentEdited::NotMarked;
     }
     std::thread::sleep(Duration::from_millis(120));
     let sent = send_net_zero_edit(pid, element, caret_to_end);
     if let Some(previous) = previous {
-        crate::input::skylight::activate_without_raise_with(pid, previous, false);
+        crate::input::skylight::activate_without_raise(pid, previous);
     }
     if sent == DocumentEdited::Marked
         && crate::apple_events::document_modified(&bundle_id, &path) == Some(true)
@@ -165,9 +149,7 @@ pub unsafe fn ensure_marked_after_ax_write(
 /// `element` must be a live `AXUIElementRef`.
 unsafe fn document_path(element: AXUIElementRef) -> Option<std::path::PathBuf> {
     let window = copy_element_attr(element, "AXWindow")?;
-    let url = copy_string_attr(window, "AXDocument");
-    core_foundation::base::CFRelease(window as _);
-    crate::apple_events::file_url_to_path(&url?)
+    crate::apple_events::file_url_to_path(&copy_string_attr(*window, "AXDocument")?)
 }
 
 /// Type a space and a backspace into `element` and check the text did not
@@ -201,10 +183,7 @@ unsafe fn send_net_zero_edit(
 /// # Safety
 /// `element` must be a live `AXUIElementRef`.
 unsafe fn element_window_id(element: AXUIElementRef) -> Option<u32> {
-    let window = copy_element_attr(element, "AXWindow")?;
-    let id = crate::ax::bindings::ax_get_window_id(window);
-    core_foundation::base::CFRelease(window as _);
-    id
+    crate::ax::bindings::ax_get_window_id(*copy_element_attr(element, "AXWindow")?)
 }
 
 /// Collapse the selection to the end of the text.
@@ -215,32 +194,5 @@ unsafe fn caret_to_end_of(element: AXUIElementRef) {
     let len = copy_string_attr(element, "AXValue")
         .map(|v| v.encode_utf16().count())
         .unwrap_or(0);
-    let range = CfRange {
-        location: len as isize,
-        length: 0,
-    };
-    let value = AXValueCreate(kAXValueCFRangeType, &range as *const CfRange as *const _);
-    if !value.is_null() {
-        use core_foundation::{base::TCFType, string::CFString};
-        let attr = CFString::new("AXSelectedTextRange");
-        let _ = AXUIElementSetAttributeValue(element, attr.as_concrete_TypeRef(), value as _);
-        core_foundation::base::CFRelease(value as _);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::DocumentEdited;
-
-    #[test]
-    fn only_a_document_left_unedited_gets_a_warning() {
-        assert_eq!(DocumentEdited::NotADocument.note(), "");
-        assert!(DocumentEdited::Marked.note().contains("net-zero key edit"));
-        assert!(DocumentEdited::NotMarked
-            .note()
-            .contains("may keep the old content"));
-        assert_eq!(DocumentEdited::NotADocument.structured(), None);
-        assert_eq!(DocumentEdited::Marked.structured(), Some(true));
-        assert_eq!(DocumentEdited::NotMarked.structured(), Some(false));
-    }
+    set_range_attr(element, "AXSelectedTextRange", len as isize, 0);
 }

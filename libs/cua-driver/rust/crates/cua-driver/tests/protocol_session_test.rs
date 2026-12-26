@@ -60,21 +60,21 @@ fn concurrent_multi_driver_isolation() {
 
     child_a.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
-        "params":{"name":"set_agent_cursor_enabled","arguments":{"session":"alpha","enabled":true}}
+        "params":{"name":"set_agent_cursor","arguments":{"session":"alpha","enabled":true}}
     }));
     child_b.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
-        "params":{"name":"set_agent_cursor_enabled","arguments":{"session":"beta","enabled":false}}
+        "params":{"name":"set_agent_cursor","arguments":{"session":"beta","enabled":false}}
     }));
     let resp_a = child_a.recv();
     let resp_b = child_b.recv();
     assert!(
         resp_a["error"].is_null(),
-        "Driver A set_agent_cursor_enabled failed: {resp_a:?}"
+        "Driver A set_agent_cursor failed: {resp_a:?}"
     );
     assert!(
         resp_b["error"].is_null(),
-        "Driver B set_agent_cursor_enabled failed: {resp_b:?}"
+        "Driver B set_agent_cursor failed: {resp_b:?}"
     );
 
     // Each driver queries its own session-owned cursor state.
@@ -108,26 +108,26 @@ fn concurrent_multi_driver_isolation() {
         "Session beta should be disabled in driver B"
     );
 
-    // macOS additionally exercises move_cursor on both drivers to confirm
+    // macOS additionally exercises hover on both drivers to confirm
     // neither crashes the other (the Windows variant stops after the state check).
     if !cfg!(target_os = "windows") {
         child_a.send(&serde_json::json!({
             "jsonrpc":"2.0","id":5,"method":"tools/call",
-            "params":{"name":"move_cursor","arguments":{"session":"alpha","x":100,"y":100}}
+            "params":{"name":"click","arguments":{"button":"none", "session":"alpha","x":100,"y":100}}
         }));
         child_b.send(&serde_json::json!({
             "jsonrpc":"2.0","id":5,"method":"tools/call",
-            "params":{"name":"move_cursor","arguments":{"session":"beta","x":200,"y":200}}
+            "params":{"name":"click","arguments":{"button":"none", "session":"beta","x":200,"y":200}}
         }));
         let mv_a = child_a.recv();
         let mv_b = child_b.recv();
         assert!(
             !mv_a["result"]["isError"].as_bool().unwrap_or(false),
-            "Driver A move_cursor failed: {mv_a:?}"
+            "Driver A hover failed: {mv_a:?}"
         );
         assert!(
             !mv_b["result"]["isError"].as_bool().unwrap_or(false),
-            "Driver B move_cursor failed: {mv_b:?}"
+            "Driver B hover failed: {mv_b:?}"
         );
 
         // Both processes must survive the concurrent overlay moves: probe each
@@ -175,9 +175,9 @@ fn session_owned_cursor_state_is_independent() {
 
     driver.send(&serde_json::json!({
         "jsonrpc":"2.0","id":4,"method":"tools/call",
-        "params":{"name":"set_agent_cursor_motion","arguments":{
-            "session":"agent1","spring":0.7,"style":"dc-magnetic","timing":"fitts",
-            "effects":{"ripple":false}
+        "params":{"name":"set_agent_cursor","arguments":{
+            "session":"agent1","motion":{"spring":0.7,"style":"dc-magnetic","timing":"fitts",
+            "effects":{"ripple":false}}
         }}
     }));
     let motion = driver.recv();
@@ -190,8 +190,8 @@ fn session_owned_cursor_state_is_independent() {
 
     driver.send(&serde_json::json!({
         "jsonrpc":"2.0","id":40,"method":"tools/call",
-        "params":{"name":"set_agent_cursor_motion","arguments":{
-            "session":"agent1","style":"zigzag"
+        "params":{"name":"set_agent_cursor","arguments":{
+            "session":"agent1","motion":{"style":"zigzag"}
         }}
     }));
     let rejected = driver.recv();
@@ -202,7 +202,7 @@ fn session_owned_cursor_state_is_independent() {
 
     driver.send(&serde_json::json!({
         "jsonrpc":"2.0","id":5,"method":"tools/call",
-        "params":{"name":"set_agent_cursor_enabled","arguments":{
+        "params":{"name":"set_agent_cursor","arguments":{
             "session":"agent2","enabled":false
         }}
     }));
@@ -235,8 +235,8 @@ fn session_owned_cursor_state_is_independent() {
 #[test]
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[ignore = "host desktop: draws the agent-cursor overlay window on the real display; see libs/cua-driver/tests/manual-e2e-allowlist.txt"]
-fn overlay_move_cursor_stays_alive() {
-    //! Verify that calling move_cursor with the overlay enabled does not crash the process.
+fn overlay_hover_stays_alive() {
+    //! Verify that calling hover with the overlay enabled does not crash the process.
     //! The overlay renders to a transparent NSWindow on the main thread; the MCP server
     //! sends commands via the global channel.  Any crash in the render thread (e.g. wrong
     //! GCD queue pointer, bad CGImage argument types) would cause this test to fail with
@@ -248,7 +248,7 @@ fn overlay_move_cursor_stays_alive() {
     d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
     d.recv();
 
-    // Call move_cursor several times to drive the overlay render loop.
+    // Call hover several times to drive the overlay render loop.
     for (id, (x, y)) in [
         (2u64, (100.0_f64, 200.0_f64)),
         (3, (400.0, 300.0)),
@@ -258,13 +258,13 @@ fn overlay_move_cursor_stays_alive() {
             "jsonrpc": "2.0",
             "id": id,
             "method": "tools/call",
-            "params": { "name": "move_cursor", "arguments": { "x": x, "y": y } }
+            "params": { "name":"click","arguments":{"button":"none",  "x": x, "y": y } }
         }));
         let resp = d.recv();
         assert_eq!(resp["id"], id);
         // Should succeed (isError absent or false).
         let is_error = resp["result"]["isError"].as_bool().unwrap_or(false);
-        assert!(!is_error, "move_cursor failed: {:?}", resp);
+        assert!(!is_error, "hover failed: {:?}", resp);
     }
 
     // Also call get_agent_cursor_state — should report the last position.
@@ -292,6 +292,6 @@ fn overlay_move_cursor_stays_alive() {
     let resp = d.recv();
     assert_eq!(
         resp["id"], 99,
-        "cua-driver crashed during overlay move_cursor test"
+        "cua-driver crashed during overlay hover test"
     );
 }

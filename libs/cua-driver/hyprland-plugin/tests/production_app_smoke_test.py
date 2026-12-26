@@ -542,7 +542,7 @@ class ObjectsSetupTests(unittest.TestCase):
             with self.subTest(after=after), self.assertRaises(GroundingUnavailable):
                 run()
             self.assertEqual(self.names(mcp).count('click'), 1)
-            self.assertNotIn('hotkey', self.names(mcp))
+            self.assertNotIn('press_key', self.names(mcp))
 
     def test_inkscape_run_sets_up_before_raw_input_and_marks_it_not_plugin_proof(self):
         document = create_documents(self.directory, 'inkscape-only')['inkscape']
@@ -558,13 +558,13 @@ class ObjectsSetupTests(unittest.TestCase):
             run_app(mcp, 'inkscape', document, self.directory)
         self.assertEqual(self.names(mcp), ['launch_app', 'get_window_state', 'list_windows', 'click',
                                            'get_window_state', 'list_windows',
-                                           'get_window_state', 'list_windows', 'hotkey'])
+                                           'get_window_state', 'list_windows', 'press_key'])
         tag = inkscape_app_id_tag(self.directory)
         launch = mcp.tool.call_args_list[0].args[1]
         self.assertEqual(launch['additional_arguments'], [f'--app-id-tag={tag}', str(document)])
         self.assertEqual(discover.call_args.args[4], [f'--app-id-tag={tag}'])
         self.assertEqual(mcp.tool.call_args_list[8].args[1],
-                         {**TARGET, 'keys': ['ctrl', 'a'], 'delivery_mode': 'background'})
+                         {**TARGET, 'key': 'a', 'modifiers': ['ctrl'], 'delivery_mode': 'background'})
 
     def test_calc_run_has_no_setup_click(self):
         document = create_documents(self.directory)['calc']

@@ -54,7 +54,7 @@ pub fn raw_url(repo: &str, git_ref: &str, file: &str) -> String {
     format!("https://raw.githubusercontent.com/{path}/{git_ref}/{DIR}/{file}")
 }
 
-/// The issuer host of `issuer_url` (`oidc.cua.ai`).
+/// The issuer host of `issuer_url` (`oidc.example`).
 pub fn issuer_host(issuer_url: &str) -> String {
     let s = issuer_url
         .trim()
@@ -265,7 +265,7 @@ mod tests {
             azure::deploy_url("https://example.com/t.json"),
             "https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fexample.com%2Ft.json"
         );
-        assert_eq!(issuer_host("https://oidc.cua.ai/a/x"), "oidc.cua.ai");
+        assert_eq!(issuer_host("https://oidc.example/a/x"), "oidc.example");
         assert_eq!(
             gcp::provider_name("123456", gcp::POOL, gcp::PROVIDER),
             "//iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/cua/providers/cua"
@@ -279,8 +279,8 @@ mod tests {
             None
         );
         assert_eq!(
-            gcp::paste("my-proj", "a1b2c3d4e5f6", "oidc.cua.ai"),
-            "bash cua-trust.sh --project my-proj --account a1b2c3d4e5f6 --issuer-host oidc.cua.ai"
+            gcp::paste("my-proj", "a1b2c3d4e5f6", "oidc.example"),
+            "bash cua-trust.sh --project my-proj --account a1b2c3d4e5f6 --issuer-host oidc.example"
         );
     }
 

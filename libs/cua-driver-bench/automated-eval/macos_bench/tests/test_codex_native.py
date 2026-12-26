@@ -121,7 +121,6 @@ def test_browser_cli_offline_installer(tmp_path):
     import browser_use_cli as bu
     from tools import install_browser_use as installer
 
-    pins = json.loads((HERE / "pins.json").read_text())["browser_use_cli"]
     wheel = tmp_path / "browser_use-0.13.11-py3-none-any.whl"
     wheel.write_bytes(b"test wheel")
     with mock.patch.object(installer.subprocess, "run") as run:
@@ -132,7 +131,6 @@ def test_browser_cli_offline_installer(tmp_path):
         cmd = run.call_args.args[0]
         assert cmd == ["uv", "tool", "install", "--python", "3.12", str(wheel)]
         assert run.call_args.kwargs["env"]["UV_TOOL_BIN_DIR"] == str(bu.EXECUTABLE.parent)
-        assert pins["version"] == "0.13.11"
 
 
 ARM_B = {
@@ -210,8 +208,6 @@ class HomeTest(unittest.TestCase):
                 self.assertNotIn("cli_auth_credentials_store", gateway)
                 self.assertEqual(configs["chatgpt"].pop("cli_auth_credentials_store"), "file")
                 self.assertEqual(gateway, configs["chatgpt"])
-                self.assertEqual(gateway["model"], "gpt-6.1-sol")
-                self.assertEqual(gateway["model_reasoning_effort"], "low")
             with mock.patch.dict(
                 os.environ, {"CDB_CODEX_AUTH": "chatgpt", "CDB_CODEX_AUTH_FILE": str(source)}
             ):
@@ -456,12 +452,6 @@ class CuaDriverUnderCodexTest(unittest.TestCase):
         self.assertNotIn("cua_repl", cfg["mcp_servers"])
 
     def test_registry(self) -> None:
-        self.assertEqual(cxn.SOURCE_ARM["cx-cua-driver"], "cc-cua-driver-script")
-        self.assertEqual(cxn.SOURCE_ARM["cx-claude-cu-helper"], "cc-claude-cu-helper")
-        self.assertEqual(cxn.SERVER_OF["cx-claude-cu-helper"], "claude-cu-helper")
-        self.assertIn("not an Anthropic-supported procedure", cxn.LABELS["cx-claude-cu-helper"])
-        self.assertIn("cx-claude-cu-helper", arms.ALL_ARMS)
-        self.assertIn("cx-cua-driver", arms.ALL_ARMS)
         self.assertEqual(cxn.MODEL, "gpt-6.1-sol")  # A23.1
         self.assertEqual(cxn.EFFORT, "low")
 

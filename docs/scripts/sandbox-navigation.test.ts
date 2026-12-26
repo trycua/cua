@@ -1,5 +1,5 @@
-// The Cua SDK tree: short task guides, local and cloud on the
-// same pages, and every removed slug redirected to the page that replaced it.
+// The Cua SDK tree: entry pages link to real routes, and every removed slug
+// redirects to the page that replaced it.
 import assert from 'node:assert/strict';
 import { access, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -7,10 +7,6 @@ import test from 'node:test';
 
 const docs = path.resolve(__dirname, '..');
 const content = path.join(docs, 'content/docs');
-
-async function metadata(relativePath: string): Promise<{ title?: string; pages: string[] }> {
-  return JSON.parse(await readFile(path.join(content, relativePath, 'meta.json'), 'utf8'));
-}
 
 async function routeExists(url: string): Promise<boolean> {
   const relative = url.replace(/^\//, '').replace(/#.*$/, '');
@@ -22,53 +18,6 @@ async function routeExists(url: string): Promise<boolean> {
   }
   return false;
 }
-
-test('the Cua SDK has its task guides and one concept page', async () => {
-  const guides = await metadata('cua-sdk/guides');
-  assert.equal(guides.title, 'Guides');
-  assert.deepEqual(guides.pages, [
-    'images',
-    'services',
-    'lifecycle',
-    'desktop',
-    'spacesd',
-    'local-runtimes',
-    'test-in-ci',
-    'run-a-coding-agent',
-    'agent-frameworks',
-    'omarchy',
-    'cua-cloud-ended',
-  ]);
-  assert.deepEqual((await metadata('cua-sdk/concepts')).pages, [
-    'how-sandboxes-work',
-    'telemetry',
-    'telemetry-events',
-    'telemetry-counting',
-    'telemetry-error-kinds',
-  ]);
-  for (const slug of guides.pages) {
-    assert.equal(await routeExists(`/cua-sdk/guides/${slug}`), true, slug);
-  }
-});
-
-test('the quickstart runs locally and lists the images and benchmark images', async () => {
-  const body = await readFile(path.join(content, 'cua-sdk/quickstart.mdx'), 'utf8');
-  assert.ok(body.includes('<Tab value="Python">'), 'the quickstart leads with Python');
-  assert.ok(!body.includes('local=False') && !body.includes('<Tab value="Cloud">'), 'local only');
-  for (const ref of [
-    'ghcr.io/trycua/linux:24.04',
-    'ghcr.io/trycua/linux:24.04-disk',
-    'ghcr.io/trycua/windows:2022',
-    'ghcr.io/trycua/macos:26',
-    'ghcr.io/trycua/macos:15',
-    'ghcr.io/trycua/bench-osworld:verified',
-    'ghcr.io/trycua/bench-web:1.0',
-  ]) {
-    assert.ok(body.includes(`\`${ref}\``), `missing ${ref}`);
-  }
-  assert.ok(body.includes('(/cua-bench/guides/adapter-benchmarks#osworld-verified)'));
-  assert.ok(body.includes('(/cua-bench/guides/adapter-benchmarks#miniwob)'));
-});
 
 test('entry pages link only to existing routes', async () => {
   for (const page of [

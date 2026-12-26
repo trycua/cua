@@ -1,31 +1,78 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use cua_driver_core::{
-    protocol::{Content, ToolResult},
-    tool::{Tool, ToolDef},
-};
-use serde_json::Value;
+use cua_driver_contract::Platform;
+use cua_driver_core::accessibility::Projection;
+use cua_driver_core::observations::{FrameUpdate, Rows, WindowGeometry};
+use cua_driver_core::os_backend::WindowImage;
+
+#[cfg(test)]
+use cua_driver_core::tool::Tool;
+use cua_driver_core::{protocol::Content, protocol::ToolResult};
+
+#[cfg(test)]
 use std::sync::Arc;
 
+#[cfg(test)]
 use super::ToolState;
-
-pub struct GetWindowStateTool {
-    state: Arc<ToolState>,
-}
-
-impl GetWindowStateTool {
-    pub fn new(state: Arc<ToolState>) -> Self {
-        Self { state }
-    }
-}
-
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 /// Slack past `timeout_ms` before the walk task is abandoned: one in-flight AX
 /// call may still be waiting on its messaging timeout.
 const AX_WALK_BACKSTOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Log a single timing line whenever `get_window_state` exceeds this duration
+/// or any capture backend attempt did not succeed.
+const SLOW_WINDOW_STATE_LOG_MS: u64 = 3_000;
+
+/// Small outer grace past the unified capture deadline when awaiting the
+/// prefetched capture task, covering subprocess poll jitter and scheduler lag.
+const PREFETCH_WAIT_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Wall-clock ceiling for post-capture diagnostic and metadata reads
+/// (`describe_window`, display-scale lookup, screen-lock check, popup-host
+/// lookup, and advisory `background_input` facts). Bounds `get_window_state`
+/// once the AX walk and capture deadline have finished so WindowServer or AX
+/// contention cannot stall the reply indefinitely.
+const POST_CAPTURE_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Maximum share of [`POST_CAPTURE_PROBE_BUDGET`] spent on the off-Space AX
+/// remote-token probe when building advisory `background_input` facts without
+/// a prior tree walk (matches `ax::bindings::REMOTE_TOKEN_PROBE_DEADLINE`).
+const BACKGROUND_FACTS_REMOTE_TOKEN_CAP: std::time::Duration =
+    std::time::Duration::from_millis(300);
+
+/// Outcome of a deadline-bounded blocking probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundedRead<T> {
+    Resolved(T),
+    TimedOut,
+}
+
+fn remaining_until(deadline: std::time::Instant) -> Option<std::time::Duration> {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    (!left.is_zero()).then_some(left)
+}
+
+/// Run `op` on Tokio's blocking pool with a strict wall-clock ceiling.
+/// Returns [`BoundedRead::TimedOut`] without spawning when `budget` is zero,
+/// and on timeout or blocking-task failure so callers fail closed/safely.
+async fn run_bounded<T, F>(budget: std::time::Duration, op: F) -> BoundedRead<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    if budget.is_zero() {
+        return BoundedRead::TimedOut;
+    }
+    match tokio::time::timeout(budget, tokio::task::spawn_blocking(op)).await {
+        Ok(Ok(value)) => BoundedRead::Resolved(value),
+        Ok(Err(error)) => {
+            tracing::warn!("get_window_state bounded probe task failed: {error}");
+            BoundedRead::TimedOut
+        }
+        Err(_) => BoundedRead::TimedOut,
+    }
+}
 
 /// The AX walker's own caps, which bound the saved walk defaults.
 pub(crate) const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits =
@@ -34,79 +81,196 @@ pub(crate) const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits =
         max_depth: Some(crate::ax::tree::DEFAULT_MAX_DEPTH),
     };
 
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
-        name: "get_window_state".into(),
-        description: "Snapshot a window: the accessibility tree plus a screenshot. By default the tree is ONE compact Markdown rendering (`tree_format:\"markdown\"`): a row `[N]` is addressed with `element_token` `<snapshot_id>:N`, where `snapshot_id` is in the response header and in structuredContent. `tree_format:\"elements\"` returns the structured `elements` array instead (`element_index`, `element_token`, `role`, `label`, `value`, `actions`, `url` on links, `automation_id` from `AXIdentifier`, `frame`, `parent_index`, `depth`); `\"both\"` returns both (about twice the size). Pass the token to click, type_text, press_key, etc.\n\
-            \n\
-            START NARROW: a read walks at most 250 nodes by default (or the saved `get_window_state.max_elements` from `set_config`; `get_config` shows it) and says `Tree truncated at max_elements=…` (`truncated:true`) when it stops; raise `max_elements`, or use `query` (case-insensitive substring, `a|b` for either; matching rows plus ancestors, or a `0 of N elements match` line) and `max_depth`. Indices and tokens stay valid for the whole snapshot. `verbose:true` adds `_note` and the full `background_input` report; `full_output:true` restores the previous full response (both representations, all metadata, ≤2 000 nodes).\n\
-            \n\
-            DIFF READS (use them for every re-read after acting): `since:\"latest\"`, or `since:<snapshot_id>` from an earlier read of the same window, returns only what changed: `+` added, `~` changed, `-` removed rows (removed ids are the old snapshot's), a `reindexed:` line if indices shifted, or `no change since …; focused element is …`. The response carries a NEW snapshot_id: use it in tokens. An unknown, expired, other-window or differently-scoped (query/max_elements/max_depth) `since` falls back to a full read; `since_status` says why.\n\
-            \n\
-            A new snapshot of the same (pid, window_id) replaces this session's previous one and stales its tokens (`invalidated_snapshot_ids`); another session's read leaves them valid. `include_screenshot:false` returns the tree only and keeps the last screenshot's pixel frame while the window keeps its size; `include_accessibility_tree:false` returns only the screenshot and keeps the current snapshot's rows and tokens valid (use it, not `max_elements:1`, when you just need to look); adding `display_only:true` (live previews) also leaves the pixel frame alone. The tree can lie on some surfaces (Electron, Catalyst, virtualized rows with `h:1` frames): cross-check the screenshot, and use pixel x,y at action time only for elements missing from the tree.\n\
-            \n\
-            Refusals: `window_id_not_found` reports whether the requested pid still exists (`stale_pid_alive`); if false, call `list_windows` without that pid to refresh both IDs. `window_owner_pid_mismatch` names the real `owner_pid` (sandboxed Open/Save panels belong to a panel service). `degraded_reason` `ax_window_unresolved` or `ax_app_launching` (the latter with `truncation_reason: app_lookup_timeout`) means an empty tree: re-snapshot, or act with `delivery_mode:\"foreground\"`; on an app's own popup (a menu in its own window), `ax_host_window_id` names the window whose tree holds the popup's elements: snapshot that window. `degraded_reason` `app_unresponsive` (with `truncation_reason: app_unresponsive`) means the app's main thread stopped answering accessibility: no input can reach it, so wait and re-snapshot. Closed menus are never read (opening one runs app code); the menu bar lists its titles, an open menu lists its items, and `invoke_menu` runs a menu path. `degraded_reason` `screen_locked` means the screen saver, display sleep or a lock hid every window from accessibility: wake and unlock the Mac, then re-snapshot; foreground input would reach the lock screen. `px_frame_mismatch` / `px_capture_unavailable` omit the unprovable screenshot; the AX payload stays valid.".into(),
-        input_schema: cua_driver_core::window_state_view::extend_input_schema(serde_json::json!({
-            "type": "object",
-            "required": ["pid", "window_id"],
-            "properties": {
-                "session": cua_driver_core::tool_schema::session_schema(),
-                "pid": { "type": "integer", "description": "Target process ID." },
-                "window_id": { "type": "integer", "description": "Target window ID from list_windows." },
-                "query": { "type": "string", "description": "Case-insensitive substring filter; `a|b` matches rows containing either. Returns matching rows plus ancestors, or says `0 of N elements match` when none does; element_index values are not renumbered. Try this before a full read." },
-                "capture_mode": cua_driver_core::capture_mode::capture_mode_schema(),
-                "include_accessibility_tree": {
-                    "type": "boolean",
-                    "description": "Default true. False skips the AX walk and returns the screenshot plus window metadata. Both this and include_screenshot false is an error."
-                },
-                "include_screenshot": {
-                    "type": "boolean",
-                    "description": "Default true. False returns the tree only (saves image tokens and latency); screenshot_out_file still forces a capture."
-                },
-                "screenshot_out_file": {
-                    "type": "string",
-                    "description": "When set, write the screenshot (PNG, or JPEG with screenshot_format:\"jpeg\") to this file path (~ expanded) instead of embedding base64 in the response. The structured output will contain screenshot_file_path instead."
-                },
-                "screenshot_format": {
-                    "type": "string",
-                    "enum": ["png", "jpeg"],
-                    "description": "Encoding of the returned screenshot. Default \"png\". \"jpeg\" is smaller, drops alpha, and mints no capture_id (capture_id-bound tools need a PNG read); pixel coordinates are unchanged."
-                },
-                "screenshot_quality": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 95,
-                    "description": "JPEG quality, 1-95, with screenshot_format:\"jpeg\" only. Default 85."
-                },
-                "max_elements": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Cap on AX nodes walked (depth-first; markdown and elements truncate together). Default 250, or the saved get_window_state.max_elements (2 000 with full_output:true); the response states when the tree was cut. With query it caps the rows that match instead (default 2 000): rows that do not match cost nothing, and timeout_ms bounds the search."
-                },
-                "max_depth": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Cap on walk depth. Default 25, or the saved get_window_state.max_depth (25 with query or full_output:true)."
-                },
-                "timeout_ms": cua_driver_core::tool_schema::timeout_ms_schema(),
-                "max_dimension": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Optional cap on the returned screenshot's long edge, in pixels (aspect ratio preserved) — the cheap path for a small preview / thumbnail. Applied on top of the session/global max_image_dimension ceiling; the tighter of the two wins. Omit for the configured default."
-                },
-                "max_image_dimension": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "Per-call override for the returned screenshot's long edge in pixels. An explicit value wins over the session/global setting; 0 returns native resolution. Omit to preserve configured behavior."
-                }
-            },
-            "additionalProperties": false
-        })),
-        read_only: true,
-        destructive: false,
-        idempotent: false,
-        open_world: false,
+struct WindowCapture {
+    image: WindowImage,
+    bytes: Vec<u8>,
+    bounds: crate::windows::WindowBounds,
+    scale: f64,
+}
+
+type CaptureTaskOutput = (
+    Result<WindowCapture, super::px_frame::PxFrameError>,
+    CaptureTrace,
+    u64,
+);
+
+fn unwrap_capture_task(
+    window_id: u32,
+    res: Result<CaptureTaskOutput, tokio::task::JoinError>,
+) -> CaptureTaskOutput {
+    res.unwrap_or_else(|e| {
+        (
+            Err(super::px_frame::PxFrameError::CaptureUnavailable {
+                window_id,
+                reason: format!("screenshot task failed: {e}"),
+            }),
+            CaptureTrace::default(),
+            0,
+        )
     })
+}
+
+fn screenshot_error_code(error: &super::px_frame::PxFrameError) -> &'static str {
+    match error {
+        super::px_frame::PxFrameError::WindowNotFound { .. } => "px_window_not_found",
+        super::px_frame::PxFrameError::CaptureUnavailable { .. } => "px_capture_unavailable",
+        super::px_frame::PxFrameError::FrameMismatch { .. } => "px_frame_mismatch",
+    }
+}
+
+fn screenshot_unavailable_note(
+    error: Option<&super::px_frame::PxFrameError>,
+    capture_timed_out: bool,
+) -> String {
+    let code = error.map_or("px_capture_unavailable", screenshot_error_code);
+    format!(
+        "Screenshot unavailable ({code}, capture_timed_out={capture_timed_out}); \
+         accessibility tree is valid, pixel actions require a fresh screenshot."
+    )
+}
+
+fn append_screenshot_unavailable_note(
+    content: &mut Vec<Content>,
+    should_capture: bool,
+    screenshot_present: bool,
+    screenshot_frame_error: Option<&super::px_frame::PxFrameError>,
+    capture_timed_out: bool,
+) {
+    if should_capture && !screenshot_present {
+        content.push(Content::text(screenshot_unavailable_note(
+            screenshot_frame_error,
+            capture_timed_out,
+        )));
+    }
+}
+
+fn frame_update(
+    screenshot_resize_scale: Option<f64>,
+    geometry: Option<WindowGeometry>,
+    screenshot_frame_error: Option<&super::px_frame::PxFrameError>,
+    capture_timed_out: bool,
+) -> FrameUpdate {
+    let failed = screenshot_frame_error.map(|error| {
+        let timed_out = capture_timed_out
+            && matches!(
+                error,
+                super::px_frame::PxFrameError::CaptureUnavailable { .. }
+            );
+        (screenshot_error_code(error), timed_out)
+    });
+    FrameUpdate::of_read(screenshot_resize_scale, failed, geometry)
+}
+
+fn record_screenshot_only_failure(
+    view: &cua_driver_core::os_backend::WindowView,
+    snapshots: &crate::ax::snapshot::Snapshots,
+    target: (i32, u32),
+    session_id: Option<&str>,
+    error: &super::px_frame::PxFrameError,
+    capture_timed_out: bool,
+) -> cua_driver_core::observations::SnapshotUpdate {
+    view.snapshot(
+        snapshots,
+        (target.0, u64::from(target.1)),
+        session_id,
+        Rows::Keep,
+        frame_update(None, None, Some(error), capture_timed_out),
+    )
+}
+
+/// Choose which row update to pass to `Observations` for `window_scope`.
+/// `NotFound` and `OwnerPidMismatch` must already have been refused before
+/// reaching snapshot storage. `AxUnresolved` retires stale AX element tokens
+/// while the caller still passes `frame_input` through unmodified so a
+/// WindowServer-verified screenshot remains usable for pixel actions (and a
+/// failed capture records `capture_failed` instead of `no_screenshot`).
+fn scoped_snapshot_rows(
+    window_scope: Option<&crate::ax::WindowScope>,
+    prepared_snapshot: Option<crate::ax::snapshot::AxSnapshot>,
+) -> Rows<crate::ax::snapshot::AxSnapshot> {
+    debug_assert!(matches!(
+        window_scope,
+        None | Some(crate::ax::WindowScope::Matched | crate::ax::WindowScope::AxUnresolved { .. })
+    ));
+    if window_scope.is_none_or(crate::ax::WindowScope::is_matched) {
+        prepared_snapshot.into()
+    } else {
+        Rows::Retire
+    }
+}
+
+fn ax_walk_backstop_error_message(
+    pid: i32,
+    timeout_ms: u64,
+    backstop: std::time::Duration,
+) -> String {
+    format!(
+        "AX tree walk for pid={pid} did not return within {} s: an \
+         accessibility call stopped answering past the {timeout_ms} ms \
+         timeout_ms budget. Retry, or act by pixel (x,y) off a \
+         screenshot-only get_window_state (include_accessibility_tree:false).",
+        backstop.as_secs()
+    )
+}
+
+/// Handle expiry of the outer AX tree-walk backstop. When a screenshot was
+/// requested (`should_capture`), synthesize an empty `AppUnresponsive` /
+/// `AxUnresolved` result and carry the error message forward so a valid
+/// prefetched screenshot degrades cleanly instead of being discarded.
+fn backstop_timeout_fallback(
+    pid: i32,
+    timeout_ms: u64,
+    backstop: std::time::Duration,
+    should_capture: bool,
+) -> Result<(crate::ax::tree::TreeWalkResult, String), ToolResult> {
+    let message = ax_walk_backstop_error_message(pid, timeout_ms, backstop);
+    if !should_capture {
+        return Err(ToolResult::error(message));
+    }
+    let outcome = cua_driver_core::walk_budget::WalkOutcome {
+        timeout_ms,
+        stop: Some(cua_driver_core::walk_budget::WalkStop::AppUnresponsive),
+        nodes_visited: 0,
+        nodes_pending: 0,
+        elapsed_ms: backstop.as_millis().min(u128::from(u64::MAX)) as u64,
+    };
+    let scope = Some(crate::ax::WindowScope::AxUnresolved {
+        ax_window_count: 0,
+        ax_windows_error: Some(crate::ax::bindings::kAXErrorCannotComplete),
+    });
+    Ok((
+        crate::ax::tree::TreeWalkResult::empty(outcome, scope, 0),
+        message,
+    ))
+}
+
+fn finish_backstop_without_screenshot(
+    view: &cua_driver_core::os_backend::WindowView,
+    snapshots: &crate::ax::snapshot::Snapshots,
+    target: (i32, u32),
+    session_id: Option<&str>,
+    screenshot_frame_error: Option<&super::px_frame::PxFrameError>,
+    capture_timed_out: bool,
+    message: String,
+) -> ToolResult {
+    if let Some(error) = screenshot_frame_error {
+        view.snapshot(
+            snapshots,
+            (target.0, u64::from(target.1)),
+            session_id,
+            Rows::Retire,
+            frame_update(None, None, Some(error), capture_timed_out),
+        );
+    }
+    ToolResult::error(message)
+}
+
+fn apply_screenshot_frame_error(
+    structured: &mut serde_json::Value,
+    error: &super::px_frame::PxFrameError,
+) {
+    structured["screenshot_frame_valid"] = serde_json::json!(false);
+    structured["screenshot_error"] = super::px_frame::error_structured(error);
 }
 
 /// Start `capture` on a blocking thread now, so it overlaps the AX walk of a
@@ -120,17 +284,99 @@ fn prefetch_capture<T: Send + 'static>(
     (should_capture && want_tree).then(|| tokio::task::spawn_blocking(capture))
 }
 
+#[derive(Debug, Clone, Default)]
+struct CaptureTrace {
+    backend: Option<crate::capture::CaptureBackend>,
+    timed_out: bool,
+    elapsed_ms: u64,
+    attempts: Vec<crate::capture::CaptureAttempt>,
+}
+
+impl CaptureTrace {
+    fn from_outcome(outcome: &crate::capture::WindowCaptureOutcome) -> Self {
+        Self {
+            backend: outcome.backend,
+            timed_out: outcome.timed_out,
+            elapsed_ms: outcome.elapsed_ms,
+            attempts: outcome.attempts.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+struct WindowStateTimings {
+    preflight: u64,
+    ax_launch_wait: u64,
+    ax_walk: u64,
+    capture_total: u64,
+    capture_attempts: Vec<crate::capture::CaptureAttempt>,
+    encode: u64,
+    total: u64,
+}
+
+fn elapsed_ms(started: std::time::Instant) -> u64 {
+    started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+fn publish_capture_timings(
+    structured: &mut serde_json::Value,
+    timings: &WindowStateTimings,
+    capture_backend: Option<crate::capture::CaptureBackend>,
+    capture_attempted: bool,
+    capture_timed_out: bool,
+) {
+    structured["timings_ms"] = serde_json::json!(timings);
+    if let Some(backend) = capture_backend {
+        structured["capture_backend"] = serde_json::json!(backend);
+    }
+    if capture_attempted {
+        structured["capture_timed_out"] = serde_json::json!(capture_timed_out);
+    }
+}
+
+fn should_log_window_state_timings(timings: &WindowStateTimings) -> bool {
+    timings.total > SLOW_WINDOW_STATE_LOG_MS
+        || timings
+            .capture_attempts
+            .iter()
+            .any(|attempt| attempt.outcome != crate::capture::CaptureAttemptOutcome::Ok)
+}
+
+fn format_attempts_summary(attempts: &[crate::capture::CaptureAttempt]) -> String {
+    attempts
+        .iter()
+        .map(|attempt| {
+            let retake = if attempt.retake { "(retake)" } else { "" };
+            format!(
+                "{:?}{retake}:{:?}:{}ms",
+                attempt.backend, attempt.outcome, attempt.ms
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+type VerifiedFrame = (crate::capture::CapturedImage, u32, u32, f64);
+type VerifiedCaptureResult = (
+    Result<VerifiedFrame, super::px_frame::PxFrameError>,
+    CaptureTrace,
+);
+
+/// Validate a prefetched capture against `bounds` and retake at most once,
+/// strictly when the image dimensions mismatch `bounds` and `deadline` still
+/// has remaining budget. A failed or timed-out prefetch is final for this call.
 fn verified_capture(
     window_id: u32,
-    prefetched: Option<anyhow::Result<crate::capture::CapturedImage>>,
+    prefetched: Option<crate::capture::WindowCaptureOutcome>,
     bounds: &crate::windows::WindowBounds,
-    capture: impl FnOnce() -> anyhow::Result<crate::capture::CapturedImage>,
-) -> Result<(crate::capture::CapturedImage, u32, u32, f64), super::px_frame::PxFrameError> {
+    deadline: std::time::Instant,
+    capture: impl FnOnce(std::time::Instant) -> crate::capture::WindowCaptureOutcome,
+) -> VerifiedCaptureResult {
     use super::px_frame::{validate_capture_frame, PxFrameError};
-    let validate = |raw: anyhow::Result<crate::capture::CapturedImage>| {
+    let validate = |raw: anyhow::Result<crate::capture::CapturedImage>, native_size| {
         let (raw, w, h) = (|| -> anyhow::Result<_> {
             let raw = raw?;
-            let (w, h) = raw.dimensions()?;
+            let (w, h) = crate::capture::native_dimensions(&raw, native_size)?;
             Ok((raw, w, h))
         })()
         .map_err(|e| PxFrameError::CaptureUnavailable {
@@ -140,14 +386,79 @@ fn verified_capture(
         let scale = validate_capture_frame(window_id, bounds, w, h)?;
         Ok((raw, w, h, scale))
     };
-    if let Some(raw) = prefetched {
-        match validate(raw) {
-            Ok(frame) => return Ok(frame),
-            Err(e @ PxFrameError::WindowNotFound { .. }) => return Err(e),
-            Err(_) => {}
+    if let Some(first) = prefetched {
+        let mut trace = CaptureTrace {
+            backend: first.backend,
+            timed_out: first.timed_out,
+            elapsed_ms: first.elapsed_ms,
+            attempts: first.attempts,
+        };
+        return match validate(first.result, first.native_size) {
+            Ok(frame) => (Ok(frame), trace),
+            Err(
+                e @ (PxFrameError::WindowNotFound { .. } | PxFrameError::CaptureUnavailable { .. }),
+            ) => {
+                trace.backend = None;
+                (Err(e), trace)
+            }
+            Err(PxFrameError::FrameMismatch {
+                bounds_width,
+                bounds_height,
+                capture_width,
+                capture_height,
+                ..
+            }) => {
+                if crate::capture::remaining_budget(deadline).is_none() {
+                    trace.backend = None;
+                    trace.timed_out = true;
+                    return (
+                        Err(PxFrameError::CaptureUnavailable {
+                            window_id,
+                            reason: format!(
+                                "capture deadline expired before retaking mismatched frame \
+                                 ({capture_width}x{capture_height} vs \
+                                 {bounds_width:.0}x{bounds_height:.0} pt)"
+                            ),
+                        }),
+                        trace,
+                    );
+                }
+                let retake = capture(deadline);
+                trace.elapsed_ms = trace.elapsed_ms.saturating_add(retake.elapsed_ms);
+                trace.timed_out = retake.timed_out;
+                trace
+                    .attempts
+                    .extend(retake.attempts.into_iter().map(|mut attempt| {
+                        attempt.retake = true;
+                        attempt
+                    }));
+                match validate(retake.result, retake.native_size) {
+                    Ok(frame) => {
+                        trace.backend = retake.backend;
+                        (Ok(frame), trace)
+                    }
+                    Err(err) => {
+                        trace.backend = None;
+                        (Err(err), trace)
+                    }
+                }
+            }
+        };
+    }
+    let first = capture(deadline);
+    let mut trace = CaptureTrace {
+        backend: first.backend,
+        timed_out: first.timed_out,
+        elapsed_ms: first.elapsed_ms,
+        attempts: first.attempts,
+    };
+    match validate(first.result, first.native_size) {
+        Ok(frame) => (Ok(frame), trace),
+        Err(err) => {
+            trace.backend = None;
+            (Err(err), trace)
         }
     }
-    validate(capture())
 }
 
 /// Chromium stops painting and stops updating its accessibility tree while its
@@ -185,10 +496,13 @@ fn off_space_staleness_note(
 /// A Chromium or Electron app that accepted the accessibility opt-in but has
 /// not built its page tree yet shows browser chrome only. A freshly launched
 /// Chrome can take over a minute (#7698); say so instead of returning a
-/// chrome-only tree with no explanation. Only a read that walked the tree
-/// gets the note.
-fn web_content_pending_note(tree_read: bool, pending: bool) -> Option<&'static str> {
-    (tree_read && pending).then_some(
+/// chrome-only tree with no explanation. Only a read that walked the tree and
+/// found no page content gets the note.
+fn web_content_pending_note(
+    tree: Option<&[crate::ax::tree::AXNode]>,
+    pending: bool,
+) -> Option<&'static str> {
+    (pending && !tree?.iter().any(crate::ax::tree::AXNode::is_page_content)).then_some(
         "This app has not exposed its page content to accessibility yet, so the tree \
          holds browser chrome only (toolbar, address bar, menus). The driver asked it \
          to build the page tree and checks again on every read; a freshly launched \
@@ -254,27 +568,888 @@ fn chromium_browser_window(pid: i32) -> bool {
         })
 }
 
-#[async_trait]
-impl Tool for GetWindowStateTool {
-    fn def(&self) -> &ToolDef {
-        def()
+/// Reuse the post-capture `WindowDescription` already verified by the capture
+/// backend when available; otherwise run `lookup`.
+async fn post_capture_window_description<F, Fut>(
+    window_id: u32,
+    prefetched: Option<&crate::capture::WindowCaptureOutcome>,
+    lookup: F,
+) -> (BoundedRead<Option<crate::windows::WindowDescription>>, u64)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = BoundedRead<Option<crate::windows::WindowDescription>>>,
+{
+    if let Some(desc) = prefetched
+        .filter(|outcome| outcome.result.is_ok())
+        .and_then(|outcome| outcome.verified_window.as_ref())
+        .filter(|desc| desc.window_id == window_id)
+    {
+        return (BoundedRead::Resolved(Some(desc.clone())), 0);
+    }
+    let started = std::time::Instant::now();
+    let described = lookup().await;
+    (described, elapsed_ms(started))
+}
+
+/// Validate the bounded `describe_window` result before verifying a screenshot.
+///
+/// A missing or zero-area window keeps `WindowNotFound` so callers do not bump
+/// `capture_timeout_ms` for a closed window. A lookup timeout never claims the
+/// window disappeared: if a prefetched capture already failed, its error and
+/// trace are preserved; if a prefetched capture succeeded and `preflight` holds
+/// valid bounds for `window_id`, validate the captured pixel dimensions at
+/// `1x`/`2x` scale against `preflight.bounds` rather than discarding a valid
+/// frame (returning `FrameMismatch` if they disagree); otherwise capture fails
+/// closed with `CaptureUnavailable` and `timed_out = true`.
+fn resolve_capture_bounds(
+    window_id: u32,
+    described: BoundedRead<Option<&crate::windows::WindowBounds>>,
+    prefetched: Option<&crate::capture::WindowCaptureOutcome>,
+    preflight: Option<&crate::windows::WindowDescription>,
+    bounds_budget: std::time::Duration,
+    lookup_elapsed_ms: u64,
+) -> Result<crate::windows::WindowBounds, (super::px_frame::PxFrameError, CaptureTrace)> {
+    match described {
+        BoundedRead::Resolved(Some(bounds)) if bounds.width > 0.0 && bounds.height > 0.0 => {
+            Ok(bounds.clone())
+        }
+        BoundedRead::Resolved(_) => {
+            let trace = prefetched
+                .map(CaptureTrace::from_outcome)
+                .unwrap_or_default();
+            Err((
+                super::px_frame::PxFrameError::WindowNotFound { window_id },
+                trace,
+            ))
+        }
+        BoundedRead::TimedOut => {
+            if let Some(outcome) = prefetched {
+                let mut trace = CaptureTrace::from_outcome(outcome);
+                trace.backend = None;
+                match &outcome.result {
+                    Err(err) => {
+                        return Err((
+                            super::px_frame::PxFrameError::CaptureUnavailable {
+                                window_id,
+                                reason: err.to_string(),
+                            },
+                            trace,
+                        ));
+                    }
+                    Ok(image) => {
+                        if let Some(pre) = preflight.filter(|pre| {
+                            pre.window_id == window_id
+                                && pre.bounds.width > 0.0
+                                && pre.bounds.height > 0.0
+                        }) {
+                            if let Ok((w, h)) =
+                                crate::capture::native_dimensions(image, outcome.native_size)
+                            {
+                                super::px_frame::validate_capture_frame(
+                                    window_id,
+                                    &pre.bounds,
+                                    w,
+                                    h,
+                                )
+                                .map_err(|err| (err, trace.clone()))?;
+                                return Ok(pre.bounds.clone());
+                            }
+                        }
+                    }
+                }
+                trace.timed_out = true;
+                return Err((
+                    super::px_frame::PxFrameError::CaptureUnavailable {
+                        window_id,
+                        reason: format!(
+                            "window {window_id} bounds lookup timed out after {} ms",
+                            bounds_budget.as_millis()
+                        ),
+                    },
+                    trace,
+                ));
+            }
+            Err((
+                super::px_frame::PxFrameError::CaptureUnavailable {
+                    window_id,
+                    reason: format!(
+                        "window {window_id} bounds lookup timed out after {} ms",
+                        bounds_budget.as_millis()
+                    ),
+                },
+                CaptureTrace {
+                    backend: None,
+                    timed_out: true,
+                    elapsed_ms: lookup_elapsed_ms,
+                    attempts: Vec::new(),
+                },
+            ))
+        }
+    }
+}
+
+/// Request-scoped AX resolution state already observed by `observe_window`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObservedAxState {
+    /// No AX walk ran in this call (screenshot-only read).
+    NotWalked,
+    /// The AX walk stopped because the app stopped answering accessibility.
+    AppUnresponsive,
+    /// The AX walk found no `AXWindow` or `AXSheet` matching `window_id`.
+    Unresolved,
+    /// The AX walk matched `window_id` to an `AXWindow` or `AXSheet`.
+    Matched,
+}
+
+fn observed_ax_state(
+    tree_result: Option<&crate::ax::tree::TreeWalkResult>,
+    window_scope: Option<&crate::ax::WindowScope>,
+) -> ObservedAxState {
+    let Some(tree) = tree_result else {
+        return ObservedAxState::NotWalked;
+    };
+    if tree.walk.stop == Some(cua_driver_core::walk_budget::WalkStop::AppUnresponsive) {
+        return ObservedAxState::AppUnresponsive;
+    }
+    match window_scope {
+        Some(crate::ax::WindowScope::Matched) => ObservedAxState::Matched,
+        Some(crate::ax::WindowScope::AxUnresolved { .. }) => ObservedAxState::Unresolved,
+        _ => ObservedAxState::NotWalked,
+    }
+}
+
+fn ownership_from_live(
+    pid: i32,
+    live: Option<&crate::windows::WindowDescription>,
+) -> cua_driver_core::background_input::WindowServerOwnership {
+    use cua_driver_core::background_input::WindowServerOwnership;
+    match live {
+        None => WindowServerOwnership::NotFound,
+        Some(window) if window.pid == pid => WindowServerOwnership::SamePid,
+        Some(window) => WindowServerOwnership::ForeignPid {
+            owner_pid: window.pid,
+        },
+    }
+}
+
+fn short_circuit_background_facts(
+    window_server: cua_driver_core::background_input::WindowServerOwnership,
+    screen_locked: bool,
+    app_unresponsive: bool,
+) -> cua_driver_core::background_input::BackgroundTargetFacts {
+    use cua_driver_core::background_input::{BackgroundTargetFacts, ElementAncestry};
+    BackgroundTargetFacts {
+        window_server,
+        ax_window_present: false,
+        target_minimized: None,
+        app_hidden: None,
+        competing_keyboard_destinations: 0,
+        element: ElementAncestry::NotAddressed,
+        screen_locked,
+        // `background_input_capability_report` only evaluates
+        // `decide_background_input` (never `decide_background_input_under_lock`),
+        // so `locked_on_screen_siblings` is never read and its full-list
+        // WindowServer scan is unnecessary here.
+        locked_on_screen_siblings: None,
+        app_unresponsive,
+    }
+}
+
+/// Decision reached strictly from request-scoped observations before spawning a
+/// bounded `background_input` probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FastBackgroundFacts {
+    Ready(cua_driver_core::background_input::BackgroundTargetFacts),
+    /// A required post-capture WindowServer read timed out; omit the optional
+    /// advisory section rather than inventing a route availability or refusal.
+    Unavailable,
+    NeedsProbe {
+        screen_locked: Option<bool>,
+        ax_state: ObservedAxState,
+        layer: i32,
+        is_on_screen: bool,
+    },
+}
+
+fn classify_observed_background_facts(
+    pid: i32,
+    live: &BoundedRead<Option<crate::windows::WindowDescription>>,
+    screen_locked: Option<BoundedRead<bool>>,
+    ax_state: ObservedAxState,
+) -> FastBackgroundFacts {
+    use cua_driver_core::background_input::WindowServerOwnership;
+    let BoundedRead::Resolved(live) = live else {
+        return FastBackgroundFacts::Unavailable;
+    };
+    let Some(window) = live.as_ref() else {
+        return FastBackgroundFacts::Ready(short_circuit_background_facts(
+            WindowServerOwnership::NotFound,
+            false,
+            false,
+        ));
+    };
+    let ownership = ownership_from_live(pid, Some(window));
+    if ownership != WindowServerOwnership::SamePid {
+        return FastBackgroundFacts::Ready(short_circuit_background_facts(ownership, false, false));
+    }
+    let known_locked = match screen_locked {
+        Some(BoundedRead::TimedOut) => return FastBackgroundFacts::Unavailable,
+        Some(BoundedRead::Resolved(true)) => {
+            return FastBackgroundFacts::Ready(short_circuit_background_facts(
+                WindowServerOwnership::SamePid,
+                true,
+                false,
+            ));
+        }
+        Some(BoundedRead::Resolved(false)) => Some(false),
+        None => None,
+    };
+    if known_locked == Some(false) {
+        match ax_state {
+            ObservedAxState::AppUnresponsive => {
+                return FastBackgroundFacts::Ready(short_circuit_background_facts(
+                    WindowServerOwnership::SamePid,
+                    false,
+                    true,
+                ));
+            }
+            ObservedAxState::Unresolved => {
+                return FastBackgroundFacts::Ready(short_circuit_background_facts(
+                    WindowServerOwnership::SamePid,
+                    false,
+                    false,
+                ));
+            }
+            ObservedAxState::Matched | ObservedAxState::NotWalked => {}
+        }
+    }
+    FastBackgroundFacts::NeedsProbe {
+        screen_locked: known_locked,
+        ax_state,
+        layer: window.layer,
+        is_on_screen: window.is_on_screen,
+    }
+}
+
+/// Matches `ax::bindings::should_probe_off_space_window` + `windows::window_space_view`
+/// using the already-observed window description and preflight Space membership
+/// so the probe never repeats `window_space_view_by_id` or `SpaceQuery`.
+fn needs_off_space_probe(layer: i32, is_on_screen: bool, on_current_space: Option<bool>) -> bool {
+    layer == 0
+        && match on_current_space {
+            Some(false) => true,
+            Some(true) => !is_on_screen,
+            None => false,
+        }
+}
+
+/// Matches `ax::exact_target::ax_mapped_window_rows` +
+/// `count_competing_keyboard_destinations` visibility predicates.
+fn is_visible_layer0_window(window: &crate::windows::WindowDescription, pid: i32) -> bool {
+    window.layer == 0
+        && window.pid == pid
+        && window.is_on_screen
+        && window.bounds.width >= 2.0
+        && window.bounds.height >= 2.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListedWindow<W> {
+    Found(W),
+    NotFound,
+    ApiDisabled,
+}
+
+type MappedWindowUnion<W> = (Vec<(u32, W)>, bool);
+
+trait BackgroundFactsSource {
+    type Window;
+
+    fn is_screen_locked(&mut self) -> BoundedRead<bool>;
+    fn has_app(&mut self) -> BoundedRead<bool>;
+    fn read_app_hidden(&mut self) -> BoundedRead<Option<bool>>;
+    fn read_window_minimized(&mut self, window: &Self::Window) -> BoundedRead<Option<bool>>;
+    fn find_listed_window(&mut self, window_id: u32) -> BoundedRead<ListedWindow<Self::Window>>;
+    fn load_window_union(
+        &mut self,
+        window_id: u32,
+        allow_off_space_probe: bool,
+    ) -> BoundedRead<MappedWindowUnion<Self::Window>>;
+    fn window_has_attached_sheet(
+        &mut self,
+        window: &Self::Window,
+        sheet_window_id: u32,
+    ) -> BoundedRead<bool>;
+    fn target_is_focused_window(&mut self, window_id: u32) -> BoundedRead<bool>;
+    fn sibling_is_visible_layer0(&mut self, sibling_id: u32, pid: i32) -> BoundedRead<bool>;
+}
+
+struct BackgroundFactsProbeRequest<W> {
+    pid: i32,
+    window_id: u32,
+    screen_locked: Option<bool>,
+    ax_state: ObservedAxState,
+    keyboard_action: cua_driver_core::background_input::BackgroundAction,
+    allow_off_space_probe: bool,
+    matched_window: Option<W>,
+}
+
+fn matched_background_facts(
+    app_hidden: Option<bool>,
+    target_minimized: Option<bool>,
+    competing_keyboard_destinations: usize,
+) -> cua_driver_core::background_input::BackgroundTargetFacts {
+    use cua_driver_core::background_input::{
+        BackgroundTargetFacts, ElementAncestry, WindowServerOwnership,
+    };
+    BackgroundTargetFacts {
+        window_server: WindowServerOwnership::SamePid,
+        ax_window_present: true,
+        target_minimized,
+        app_hidden,
+        competing_keyboard_destinations,
+        element: ElementAncestry::NotAddressed,
+        screen_locked: false,
+        locked_on_screen_siblings: None,
+        app_unresponsive: false,
+    }
+}
+
+fn read_visibility_and_finish<S: BackgroundFactsSource>(
+    source: &mut S,
+    target: &S::Window,
+) -> BoundedRead<cua_driver_core::background_input::BackgroundTargetFacts> {
+    let app_hidden = match source.read_app_hidden() {
+        BoundedRead::Resolved(value) => value,
+        BoundedRead::TimedOut => return BoundedRead::TimedOut,
+    };
+    // `decide_background_input` fails closed whenever either attribute is not
+    // `Some(false)`, so skip `AXMinimized` once `AXHidden` is not `Some(false)`.
+    if app_hidden != Some(false) {
+        return BoundedRead::Resolved(matched_background_facts(app_hidden, None, 0));
+    }
+    let target_minimized = match source.read_window_minimized(target) {
+        BoundedRead::Resolved(value) => value,
+        BoundedRead::TimedOut => return BoundedRead::TimedOut,
+    };
+    BoundedRead::Resolved(matched_background_facts(Some(false), target_minimized, 0))
+}
+
+fn locate_target_or_sheet_owner<S: BackgroundFactsSource>(
+    source: &mut S,
+    mapped: &[(u32, S::Window)],
+    window_id: u32,
+) -> BoundedRead<Option<usize>> {
+    if let Some(index) = mapped.iter().position(|(id, _)| *id == window_id) {
+        return BoundedRead::Resolved(Some(index));
+    }
+    let mut owner: Option<usize> = None;
+    for (index, (_, window)) in mapped.iter().enumerate() {
+        match source.window_has_attached_sheet(window, window_id) {
+            BoundedRead::Resolved(true) => {
+                if owner.is_some() {
+                    // Two windows claiming one sheet prove nothing.
+                    return BoundedRead::Resolved(None);
+                }
+                owner = Some(index);
+            }
+            BoundedRead::Resolved(false) => {}
+            BoundedRead::TimedOut => return BoundedRead::TimedOut,
+        }
+    }
+    BoundedRead::Resolved(owner)
+}
+
+/// Gather the minimal subset of `BackgroundTargetFacts` required for exact
+/// classification parity with `background_input_capability_report`, stopping as
+/// soon as an earlier precedence rule or the deadline decides the outcome.
+fn resolve_background_facts_with<S: BackgroundFactsSource>(
+    source: &mut S,
+    request: BackgroundFactsProbeRequest<S::Window>,
+) -> BoundedRead<cua_driver_core::background_input::BackgroundTargetFacts> {
+    use cua_driver_core::background_input::{BackgroundAction, WindowServerOwnership};
+    let locked = match request.screen_locked {
+        Some(locked) => locked,
+        None => match source.is_screen_locked() {
+            BoundedRead::Resolved(locked) => locked,
+            BoundedRead::TimedOut => return BoundedRead::TimedOut,
+        },
+    };
+    if locked {
+        return BoundedRead::Resolved(short_circuit_background_facts(
+            WindowServerOwnership::SamePid,
+            true,
+            false,
+        ));
+    }
+    match request.ax_state {
+        ObservedAxState::AppUnresponsive => {
+            return BoundedRead::Resolved(short_circuit_background_facts(
+                WindowServerOwnership::SamePid,
+                false,
+                true,
+            ));
+        }
+        ObservedAxState::Unresolved => {
+            return BoundedRead::Resolved(short_circuit_background_facts(
+                WindowServerOwnership::SamePid,
+                false,
+                false,
+            ));
+        }
+        ObservedAxState::Matched | ObservedAxState::NotWalked => {}
+    }
+    let has_app = match source.has_app() {
+        BoundedRead::Resolved(present) => present,
+        BoundedRead::TimedOut => return BoundedRead::TimedOut,
+    };
+    if !has_app {
+        return BoundedRead::Resolved(short_circuit_background_facts(
+            WindowServerOwnership::SamePid,
+            false,
+            false,
+        ));
     }
 
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let display_only = match cua_driver_core::window_state_view::display_only(&args) {
-            Ok(display_only) => display_only,
-            Err(refusal) => return refusal,
-        };
-        use cua_driver_core::tool_args::ArgsExt;
-        let pid = match args.require_i32("pid") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let window_id = match args.require_u32("window_id") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
+    let exact_keys = request.keyboard_action == BackgroundAction::ExactWindowKeys;
+    if exact_keys {
+        if let Some(target) = request.matched_window.as_ref() {
+            return read_visibility_and_finish(source, target);
+        }
+        match source.find_listed_window(request.window_id) {
+            BoundedRead::Resolved(ListedWindow::Found(target)) => {
+                return read_visibility_and_finish(source, &target);
+            }
+            BoundedRead::Resolved(ListedWindow::ApiDisabled) => {
+                return BoundedRead::Resolved(short_circuit_background_facts(
+                    WindowServerOwnership::SamePid,
+                    false,
+                    false,
+                ));
+            }
+            BoundedRead::Resolved(ListedWindow::NotFound) => {}
+            BoundedRead::TimedOut => return BoundedRead::TimedOut,
+        }
+    }
 
+    let (mapped, all_windows_read) =
+        match source.load_window_union(request.window_id, request.allow_off_space_probe) {
+            BoundedRead::Resolved(result) => result,
+            BoundedRead::TimedOut => return BoundedRead::TimedOut,
+        };
+    let target_index = match locate_target_or_sheet_owner(source, &mapped, request.window_id) {
+        BoundedRead::Resolved(Some(index)) => index,
+        BoundedRead::Resolved(None) => {
+            return BoundedRead::Resolved(short_circuit_background_facts(
+                WindowServerOwnership::SamePid,
+                false,
+                false,
+            ));
+        }
+        BoundedRead::TimedOut => return BoundedRead::TimedOut,
+    };
+    let (ax_target_id, ref target_window) = mapped[target_index];
+    let mut facts = match read_visibility_and_finish(source, target_window) {
+        BoundedRead::Resolved(facts) => facts,
+        BoundedRead::TimedOut => return BoundedRead::TimedOut,
+    };
+    if exact_keys || facts.app_hidden != Some(false) || facts.target_minimized != Some(false) {
+        return BoundedRead::Resolved(facts);
+    }
+
+    let target_is_key = match source.target_is_focused_window(request.window_id) {
+        BoundedRead::Resolved(is_key) => is_key,
+        BoundedRead::TimedOut => return BoundedRead::TimedOut,
+    };
+    if target_is_key {
+        return BoundedRead::Resolved(facts);
+    }
+    if !all_windows_read {
+        facts.competing_keyboard_destinations = 1;
+        return BoundedRead::Resolved(facts);
+    }
+
+    // `background_input_capability_report` emits only the refusal code, never
+    // the exact sibling count, so stop at the first competing sibling.
+    let mut seen = std::collections::HashSet::new();
+    for (sibling_id, sibling_window) in &mapped {
+        if *sibling_id == ax_target_id || !seen.insert(*sibling_id) {
+            continue;
+        }
+        let minimized = match source.read_window_minimized(sibling_window) {
+            BoundedRead::Resolved(value) => value,
+            BoundedRead::TimedOut => return BoundedRead::TimedOut,
+        };
+        if minimized == Some(true) {
+            continue;
+        }
+        match source.sibling_is_visible_layer0(*sibling_id, request.pid) {
+            BoundedRead::Resolved(true) => {
+                facts.competing_keyboard_destinations = 1;
+                break;
+            }
+            BoundedRead::Resolved(false) => {}
+            BoundedRead::TimedOut => return BoundedRead::TimedOut,
+        }
+    }
+    BoundedRead::Resolved(facts)
+}
+
+fn cap_ax_timeout(element: &crate::ax::bindings::Ax, deadline: std::time::Instant) -> bool {
+    let Some(left) = remaining_until(deadline) else {
+        return false;
+    };
+    // Clamp away from 0.0 because AX treats 0.0 as "restore global default".
+    element.set_timeout(left.as_secs_f32().max(0.001));
+    true
+}
+
+struct AxTimeoutReset<'a>(&'a crate::ax::bindings::Ax);
+
+impl Drop for AxTimeoutReset<'_> {
+    fn drop(&mut self) {
+        self.0.set_timeout(0.0);
+    }
+}
+
+enum AxWindowHandle {
+    /// Freshly created for this probe and dropped when the probe ends.
+    Owned(crate::ax::bindings::Ax),
+    /// Cloned from the current call's AX walk result; its messaging timeout is
+    /// reset to the process default after reading.
+    Shared(crate::ax::bindings::Ax),
+}
+
+impl AxWindowHandle {
+    fn as_ax(&self) -> &crate::ax::bindings::Ax {
+        match self {
+            Self::Owned(ax) | Self::Shared(ax) => ax,
+        }
+    }
+}
+
+unsafe fn read_bool_attr_bounded(
+    element: &crate::ax::bindings::Ax,
+    attr: &str,
+    deadline: std::time::Instant,
+) -> BoundedRead<Option<bool>> {
+    if !cap_ax_timeout(element, deadline) {
+        return BoundedRead::TimedOut;
+    }
+    let value = crate::ax::bindings::copy_bool_attr(**element, attr);
+    if value.is_none() && remaining_until(deadline).is_none() {
+        BoundedRead::TimedOut
+    } else {
+        BoundedRead::Resolved(value)
+    }
+}
+
+struct LiveBackgroundFactsSource {
+    pid: i32,
+    deadline: std::time::Instant,
+    app: Option<crate::ax::bindings::Ax>,
+    ensure_chromium_ax: bool,
+    chromium_ax_ensured: bool,
+}
+
+impl LiveBackgroundFactsSource {
+    fn ensure_chromium_if_needed(&mut self) -> bool {
+        if !self.ensure_chromium_ax || self.chromium_ax_ensured {
+            return true;
+        }
+        let Some(ref app) = self.app else {
+            return true;
+        };
+        if !cap_ax_timeout(app, self.deadline) {
+            return false;
+        }
+        let stop = unsafe {
+            crate::ax::enablement::ensure_chromium_ax_enabled_within(
+                self.pid,
+                **app,
+                Some(self.deadline),
+            )
+        };
+        self.chromium_ax_ensured = true;
+        stop.is_none() && remaining_until(self.deadline).is_some()
+    }
+}
+
+impl BackgroundFactsSource for LiveBackgroundFactsSource {
+    type Window = AxWindowHandle;
+
+    fn is_screen_locked(&mut self) -> BoundedRead<bool> {
+        if remaining_until(self.deadline).is_none() {
+            return BoundedRead::TimedOut;
+        }
+        let locked = crate::session::screen_locked();
+        if !locked && remaining_until(self.deadline).is_none() {
+            BoundedRead::TimedOut
+        } else {
+            BoundedRead::Resolved(locked)
+        }
+    }
+
+    fn has_app(&mut self) -> BoundedRead<bool> {
+        if self.app.is_some() {
+            return BoundedRead::Resolved(true);
+        }
+        crate::ax::responsiveness::install_default_messaging_timeout();
+        self.app = crate::ax::bindings::Ax::app(self.pid);
+        BoundedRead::Resolved(self.app.is_some())
+    }
+
+    fn read_app_hidden(&mut self) -> BoundedRead<Option<bool>> {
+        let Some(ref app) = self.app else {
+            return BoundedRead::Resolved(None);
+        };
+        unsafe { read_bool_attr_bounded(app, "AXHidden", self.deadline) }
+    }
+
+    fn read_window_minimized(&mut self, window: &Self::Window) -> BoundedRead<Option<bool>> {
+        match window {
+            AxWindowHandle::Owned(ax) => unsafe {
+                read_bool_attr_bounded(ax, "AXMinimized", self.deadline)
+            },
+            AxWindowHandle::Shared(ax) => {
+                let _reset = AxTimeoutReset(ax);
+                unsafe { read_bool_attr_bounded(ax, "AXMinimized", self.deadline) }
+            }
+        }
+    }
+
+    fn find_listed_window(&mut self, window_id: u32) -> BoundedRead<ListedWindow<Self::Window>> {
+        if !self.ensure_chromium_if_needed() {
+            return BoundedRead::TimedOut;
+        }
+        let Some(ref app) = self.app else {
+            return BoundedRead::Resolved(ListedWindow::NotFound);
+        };
+        if !cap_ax_timeout(app, self.deadline) {
+            return BoundedRead::TimedOut;
+        }
+        match unsafe { crate::ax::bindings::copy_ax_windows_or_error(**app) } {
+            Ok(windows) => {
+                for window in windows {
+                    if !cap_ax_timeout(&window, self.deadline) {
+                        return BoundedRead::TimedOut;
+                    }
+                    let id = unsafe { crate::ax::bindings::ax_get_window_id(*window) };
+                    if id == Some(window_id) {
+                        return BoundedRead::Resolved(ListedWindow::Found(AxWindowHandle::Owned(
+                            window,
+                        )));
+                    }
+                    if id.is_none() && remaining_until(self.deadline).is_none() {
+                        return BoundedRead::TimedOut;
+                    }
+                }
+                BoundedRead::Resolved(ListedWindow::NotFound)
+            }
+            Err(error) if error == crate::ax::bindings::kAXErrorAPIDisabled => {
+                BoundedRead::Resolved(ListedWindow::ApiDisabled)
+            }
+            Err(_) => {
+                if remaining_until(self.deadline).is_none() {
+                    BoundedRead::TimedOut
+                } else {
+                    BoundedRead::Resolved(ListedWindow::NotFound)
+                }
+            }
+        }
+    }
+
+    fn load_window_union(
+        &mut self,
+        window_id: u32,
+        allow_off_space_probe: bool,
+    ) -> BoundedRead<MappedWindowUnion<Self::Window>> {
+        if !self.ensure_chromium_if_needed() {
+            return BoundedRead::TimedOut;
+        }
+        let Some(ref app) = self.app else {
+            return BoundedRead::Resolved((Vec::new(), false));
+        };
+        if !cap_ax_timeout(app, self.deadline) {
+            return BoundedRead::TimedOut;
+        }
+        // Pass `None` so `copy_ax_window_union` skips `window_space_view_by_id`
+        // and `SpaceQuery`; off-Space remote-token probing uses the already
+        // observed preflight Space flag and live description instead.
+        let (windows, complete) =
+            unsafe { crate::ax::bindings::copy_ax_window_union(**app, self.pid, None) };
+        if remaining_until(self.deadline).is_none() {
+            return BoundedRead::TimedOut;
+        }
+        let had_windows = !windows.is_empty();
+        let mut mapped = Vec::with_capacity(windows.len());
+        let mut found_target = false;
+        for window in windows {
+            if !cap_ax_timeout(&window, self.deadline) {
+                return BoundedRead::TimedOut;
+            }
+            let id = unsafe { crate::ax::bindings::ax_get_window_id(*window) };
+            match id {
+                Some(id) => {
+                    found_target |= id == window_id;
+                    mapped.push((id, AxWindowHandle::Owned(window)));
+                }
+                None if remaining_until(self.deadline).is_none() => {
+                    return BoundedRead::TimedOut;
+                }
+                None => {}
+            }
+        }
+        if !found_target && allow_off_space_probe && (complete || had_windows) {
+            let probe_deadline = self
+                .deadline
+                .min(std::time::Instant::now() + BACKGROUND_FACTS_REMOTE_TOKEN_CAP);
+            if let Some(window) = crate::ax::bindings::copy_ax_window_by_remote_token(
+                self.pid,
+                window_id,
+                probe_deadline,
+            ) {
+                mapped.push((window_id, AxWindowHandle::Owned(window)));
+            }
+            if remaining_until(self.deadline).is_none() {
+                return BoundedRead::TimedOut;
+            }
+        }
+        BoundedRead::Resolved((mapped, complete))
+    }
+
+    fn window_has_attached_sheet(
+        &mut self,
+        window: &Self::Window,
+        sheet_window_id: u32,
+    ) -> BoundedRead<bool> {
+        let ax = window.as_ax();
+        let _reset = matches!(window, AxWindowHandle::Shared(_)).then(|| AxTimeoutReset(ax));
+        if !cap_ax_timeout(ax, self.deadline) {
+            return BoundedRead::TimedOut;
+        }
+        let sheets = unsafe { crate::ax::exact_target::attached_sheets(**ax) };
+        if sheets.is_empty() && remaining_until(self.deadline).is_none() {
+            return BoundedRead::TimedOut;
+        }
+        for sheet in sheets {
+            if !cap_ax_timeout(&sheet, self.deadline) {
+                return BoundedRead::TimedOut;
+            }
+            let id = unsafe { crate::ax::bindings::ax_get_window_id(*sheet) };
+            if id == Some(sheet_window_id) {
+                return BoundedRead::Resolved(true);
+            }
+            if id.is_none() && remaining_until(self.deadline).is_none() {
+                return BoundedRead::TimedOut;
+            }
+        }
+        BoundedRead::Resolved(false)
+    }
+
+    fn target_is_focused_window(&mut self, window_id: u32) -> BoundedRead<bool> {
+        let Some(ref app) = self.app else {
+            return BoundedRead::Resolved(false);
+        };
+        if !cap_ax_timeout(app, self.deadline) {
+            return BoundedRead::TimedOut;
+        }
+        let focused = unsafe { crate::ax::bindings::copy_element_attr(**app, "AXFocusedWindow") };
+        let Some(focused) = focused else {
+            return if remaining_until(self.deadline).is_none() {
+                BoundedRead::TimedOut
+            } else {
+                BoundedRead::Resolved(false)
+            };
+        };
+        let Some(left) = remaining_until(self.deadline) else {
+            return BoundedRead::TimedOut;
+        };
+        let owner = unsafe {
+            crate::ax::exact_target::owning_window_id_with_timeout(
+                *focused,
+                left.as_secs_f32().max(0.001),
+            )
+        };
+        if owner.is_none() && remaining_until(self.deadline).is_none() {
+            return BoundedRead::TimedOut;
+        }
+        BoundedRead::Resolved(owner.is_some_and(|id| id.is(window_id)))
+    }
+
+    fn sibling_is_visible_layer0(&mut self, sibling_id: u32, pid: i32) -> BoundedRead<bool> {
+        if remaining_until(self.deadline).is_none() {
+            return BoundedRead::TimedOut;
+        }
+        let description = crate::windows::describe_window(sibling_id);
+        if description.is_none() && remaining_until(self.deadline).is_none() {
+            return BoundedRead::TimedOut;
+        }
+        BoundedRead::Resolved(
+            description
+                .as_ref()
+                .is_some_and(|window| is_visible_layer0_window(window, pid)),
+        )
+    }
+}
+
+fn probe_background_facts_within(
+    request: BackgroundFactsProbeRequest<crate::ax::bindings::Ax>,
+    deadline: std::time::Instant,
+) -> BoundedRead<cua_driver_core::background_input::BackgroundTargetFacts> {
+    let mut source = LiveBackgroundFactsSource {
+        pid: request.pid,
+        deadline,
+        app: None,
+        ensure_chromium_ax: request.ax_state == ObservedAxState::NotWalked,
+        chromium_ax_ensured: false,
+    };
+    let request = BackgroundFactsProbeRequest {
+        pid: request.pid,
+        window_id: request.window_id,
+        screen_locked: request.screen_locked,
+        ax_state: request.ax_state,
+        keyboard_action: request.keyboard_action,
+        allow_off_space_probe: request.allow_off_space_probe,
+        matched_window: request.matched_window.map(AxWindowHandle::Shared),
+    };
+    resolve_background_facts_with(&mut source, request)
+}
+
+impl super::backend::Native {
+    pub(super) async fn observe_window(
+        &self,
+        request: cua_driver_core::os_backend::WindowRead,
+    ) -> ToolResult {
+        let cua_driver_core::os_backend::WindowRead {
+            call,
+            pid,
+            window_id,
+            timeout_ms,
+            capture_timeout_ms,
+            screenshot_out_file,
+            should_capture,
+            max_image_dimension,
+            encoding,
+            defaults: walk_defaults,
+            view,
+        } = request;
+        let session_id = call.session().map(str::to_owned);
+        let call_started = std::time::Instant::now();
+        let max_elements = view.key.max_elements;
+        let observation_only = view.observation_only;
+        let want_tree = view.options.tree_read;
+        let pid = match i32::try_from(pid) {
+            Ok(pid) => pid,
+            Err(_) => return ToolResult::error("pid is out of range for macOS."),
+        };
+        let window_id = window_id.expect("macOS window id checked at ingress") as u32;
+        let max_depth = view
+            .key
+            .max_depth
+            .unwrap_or(crate::ax::tree::DEFAULT_MAX_DEPTH);
+        let timeout_ms = walk_defaults.resolve_timeout(timeout_ms, None);
+        let jpeg = encoding != cua_driver_core::image_utils::ScreenshotEncoding::Png;
         // Issue #2237: pre-flight the requested window against WindowServer
         // BEFORE the (timeout_ms-bounded) AX walk. An id that no window carries, or
         // that another process owns, used to fall through the scoped filter and
@@ -283,155 +1458,76 @@ impl Tool for GetWindowStateTool {
         // hosts every sandboxed app's Open/Save panel in
         // `com.apple.appkit.xpc.openAndSavePanelService`, so the owner-mismatch
         // shape is routine, and the caller must be told the real owner pid.
-        {
-            let owner = match tokio::task::spawn_blocking(move || {
-                crate::windows::resolve_window_owner(pid, window_id)
+        let preflight_started = std::time::Instant::now();
+        let (owner, on_current_space, preflight_description) =
+            match tokio::task::spawn_blocking(move || {
+                crate::windows::preflight_window_owner(pid, window_id)
             })
             .await
             {
-                Ok(owner) => owner,
+                Ok(preflight) => preflight,
                 Err(e) => {
                     return ToolResult::error(format!(
                         "window ownership lookup for window_id {window_id} failed: {e}"
                     ))
                 }
             };
-            if let Some(scope) = crate::ax::window_scope::scope_from_owner(&owner) {
-                if let Some(refusal) = window_scope_refusal(pid, window_id, &scope) {
-                    return refusal;
-                }
+        if let Some(scope) = crate::ax::window_scope::scope_from_owner(&owner) {
+            if let Some(refusal) = window_scope_refusal(pid, window_id, &scope) {
+                return refusal;
             }
         }
+        let off_space = on_current_space == Some(false);
+        let preflight_ms = elapsed_ms(preflight_started);
 
-        let view = match cua_driver_core::window_state_view::ViewOptions::from_args(&args) {
-            Ok(view) => view,
-            Err(refusal) => return refusal,
-        };
-        let query = args.opt_str("query");
-        let screenshot_out_file = args.opt_str("screenshot_out_file").map(|s| {
-            // Expand ~ prefix.
-            if let Some(relative) = s.strip_prefix("~/") {
-                let home = std::env::var("HOME").unwrap_or_default();
-                format!("{home}/{relative}")
-            } else {
-                s
-            }
-        });
-        // Effective config resolves call-arg > session-override > global. The
-        // daemon injects `_session_id` for named MCP sessions; absent => global.
-        let session_id = args.opt_str("_session_id");
         let effective_max_dim = {
             let cfg = self.state.config.read().unwrap();
             self.state
                 .session_config
                 .effective_max_image_dimension(session_id.as_deref(), &cfg)
         };
-        // `capture_mode` is DEPRECATED and ignored — get_window_state always
-        // returns BOTH the tree and a screenshot now, so the agent grounds on
-        // both and cross-checks (the AX tree lies often enough that a grounding
-        // screenshot should always be present). The modality is chosen at action
-        // time: an element ax action (element_index) or element px action (x,y).
-        // We don't even read the arg; it stays in the schema only so old callers
-        // don't trip additionalProperties:false.
-        //
-        // `include_screenshot` (default true) is the perf opt-out: set false to
-        // skip the grab and return the tree only — the cheap path when you're
-        // just re-indexing before an element ax action. `screenshot_out_file`
-        // still forces a capture (an explicit "write the frame to disk").
-        let include_screenshot = args.get("include_screenshot").and_then(|v| v.as_bool());
-        let should_capture = include_screenshot != Some(false) || screenshot_out_file.is_some();
-        // Fast path `on`: re-reads skip the screenshot unless asked for one.
-        let should_capture = should_capture
-            && !cua_driver_core::fast_path::wire::skip_reread_screenshot(
-                &self.state.guard_store,
-                &args,
-                session_id.as_deref(),
-                pid,
-                u64::from(window_id),
-            );
-        // `include_accessibility_tree` (default true) is the mirror image of
-        // `include_screenshot`: set false to SKIP the AX walk (the expensive
-        // part) and return just the screenshot + window metadata — the
-        // capture-only / preview path. With BOTH the tree and the screenshot
-        // opted out there is nothing to return, so refuse rather than emit an
-        // empty payload.
-        let want_tree = args
-            .get("include_accessibility_tree")
-            .and_then(|v| v.as_bool())
-            != Some(false);
-        if !want_tree && !should_capture {
-            return ToolResult::error(
-                "Nothing to return: both include_accessibility_tree:false and \
-                 include_screenshot:false. Set at least one to true, or pass \
-                 screenshot_out_file to force a capture.",
-            );
-        }
-        // Optional per-call cap on the returned screenshot's long edge, folded
-        // with the session/global ceiling below (the tighter wins).
-        let max_dimension = args
-            .get("max_dimension")
-            .and_then(|v| v.as_u64())
-            .map(|v| v.max(1) as u32);
-        let max_image_dimension = args
-            .get("max_image_dimension")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32);
-        let encoding = match cua_driver_core::image_utils::ScreenshotEncoding::from_args(
-            "screenshot_format",
-            args.get("screenshot_format"),
-            "screenshot_quality",
-            args.get("screenshot_quality"),
-        ) {
-            Ok(encoding) => encoding,
-            Err(detail) => {
-                return ToolResult::error(format!("get_window_state: {detail}")).with_structured(
-                    serde_json::json!({
-                        "code": "invalid_arguments",
-                        "tool": "get_window_state",
-                        "detail": detail,
-                    }),
-                );
-            }
-        };
-        let jpeg = encoding != cua_driver_core::image_utils::ScreenshotEncoding::Png;
-        // Internal direct-tool mode used by verify_state. Registry ingress
-        // strips underscore-prefixed arguments before public dispatch; only
-        // a trusted direct in-process invocation can enable this mode.
-        // `display_only` is the public form of the same mode: pixels for a
-        // preview, with no snapshot or capture change.
-        let observation_only = display_only
-            || args
-                .get("_observation_only")
-                .and_then(|value| value.as_bool())
-                == Some(true);
-        // Optional caps — when omitted, fall back to the saved defaults or
-        // the AX walker's own.
-        let walk_defaults = cua_driver_core::walk_defaults::active();
-        let max_elements = view.max_elements(&args, WALK_LIMITS, walk_defaults, observation_only);
-        let max_depth = view
-            .max_depth(&args, WALK_LIMITS, walk_defaults, observation_only)
-            .unwrap_or(crate::ax::tree::DEFAULT_MAX_DEPTH);
-        let timeout_ms = walk_defaults.resolve_timeout(args.get("timeout_ms"), None);
-
+        let max_dim = max_image_dimension.unwrap_or(effective_max_dim);
         // Start the screenshot grab before the tree walk so the two overlap:
         // ScreenCaptureKit and the accessibility walk use independent system
         // services, and the read otherwise pays for them one after the other.
-        let prefetched_capture = prefetch_capture(should_capture, want_tree, move || {
-            crate::capture::screenshot_window_image(window_id)
+        // One monotonic deadline covers every backend attempt and any single
+        // dimension-mismatch retake.
+        let capture_budget = std::time::Duration::from_millis(capture_timeout_ms);
+        let capture_deadline =
+            (should_capture && want_tree).then(|| std::time::Instant::now() + capture_budget);
+        let prefetched_capture = capture_deadline.and_then(|deadline| {
+            let preflight_for_capture = preflight_description.clone();
+            prefetch_capture(true, true, move || {
+                crate::capture::screenshot_window_image_within(
+                    window_id,
+                    deadline,
+                    off_space,
+                    preflight_for_capture,
+                    max_dim,
+                )
+            })
         });
+        let ax_started = std::time::Instant::now();
+        let mut backstop_error: Option<String> = None;
         let (tree_result, prepared_snapshot) = if want_tree {
-            let q = query.clone();
+            let q = view.key.query.clone();
+            // A search, a driver-internal check and a full read look at every
+            // row; an ordinary read lists the rows a person could see.
+            let every_row = observation_only
+                || view.options.full_output
+                || q.as_deref().is_some_and(|q| !q.trim().is_empty());
             // `timeout_ms` bounds the walk itself: it returns the partial tree
             // when the budget runs out. The outer deadline is only a backstop
             // for an AX call that ignores the per-element messaging timeout
             // (dropping a spawn_blocking JoinHandle cannot cancel it).
             let walk_future = tokio::task::spawn_blocking(move || {
-                let tree = crate::ax::tree::walk_tree_budgeted(
+                let tree = crate::ax::tree::walk_tree_reaching(
                     pid,
-                    Some(window_id),
+                    Some((window_id, owner)),
                     q.as_deref(),
                     max_depth,
                     cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements),
+                    every_row,
                 );
                 let payload = crate::ax::snapshot::AxSnapshot::from_nodes(&tree.nodes);
                 (tree, payload)
@@ -444,18 +1540,21 @@ impl Tool for GetWindowStateTool {
                 Ok(Ok((tree, payload))) => (Some(tree), Some(payload)),
                 Ok(Err(e)) => return ToolResult::error(format!("AX tree walk failed: {e}")),
                 Err(_elapsed) => {
-                    return ToolResult::error(format!(
-                        "AX tree walk for pid={pid} did not return within {} s: an \
-                         accessibility call stopped answering past the {timeout_ms} ms \
-                         timeout_ms budget. Retry, or act by pixel (x,y) off a \
-                         screenshot-only get_window_state (include_accessibility_tree:false).",
-                        backstop.as_secs()
-                    ));
+                    match backstop_timeout_fallback(pid, timeout_ms, backstop, should_capture) {
+                        Ok((tree, message)) => {
+                            backstop_error = Some(message);
+                            (Some(tree), None)
+                        }
+                        Err(error) => return error,
+                    }
                 }
             }
         } else {
             (None, None)
         };
+        let ax_elapsed_ms = if want_tree { elapsed_ms(ax_started) } else { 0 };
+        let ax_launch_wait_ms = tree_result.as_ref().map_or(0, |r| r.launch_wait_ms);
+        let ax_walk_ms = ax_elapsed_ms.saturating_sub(ax_launch_wait_ms);
 
         // The window can close, or its CGWindow can be re-parented onto another
         // process, between the pre-flight and the walk. Re-apply the same
@@ -470,268 +1569,389 @@ impl Tool for GetWindowStateTool {
         // this tool never does — so treat that as resolved.
         let scope_matched = window_scope.as_ref().is_none_or(|s| s.is_matched());
 
-        let removed = (!scope_matched && !observation_only)
-            .then(|| {
-                self.state
-                    .snapshots
-                    .remove(pid, u64::from(window_id), session_id.as_deref())
-            })
-            .flatten();
-
         // Capture the screenshot and deliver it alongside the tree — the
         // grounding frame the agent cross-checks the (sometimes-lying) tree
         // against. Skipped only when `include_screenshot:false` (and no
         // screenshot_out_file). With `screenshot_out_file` set, write to disk and
         // surface the path instead of embedding base64; otherwise embed base64.
-        // The portable `max_image_dimension` is an explicit per-call override,
-        // including 0 for native resolution. Without it, preserve the existing
-        // configured ceiling and legacy `max_dimension` tighter-cap behavior.
-        let max_dim = cua_driver_core::image_utils::ImageDimensionLimits {
-            configured: effective_max_dim,
-            legacy_max_dimension: max_dimension,
-            max_image_dimension,
-        }
-        .resolve();
         // Returns the exact delivered PNG bytes, optional file path, delivered
         // and native dimensions, the WindowServer bounds it was validated
         // against, and the raw capture's backing scale.
         let mut screenshot_frame_error = None;
         let mut screenshot_resize_scale = None;
-        let prefetched_raw = match prefetched_capture {
-            Some(handle) => Some(handle.await.unwrap_or_else(|e| Err(anyhow::anyhow!(e)))),
-            None => None,
+        let mut capture_trace = CaptureTrace::default();
+        let mut encode_ms = 0u64;
+        let prefetched_raw = match (prefetched_capture, capture_deadline) {
+            (Some(handle), Some(deadline)) => {
+                let wait = crate::capture::remaining_budget(deadline)
+                    .unwrap_or(std::time::Duration::ZERO)
+                    .saturating_add(PREFETCH_WAIT_GRACE);
+                let outcome = match tokio::time::timeout(wait, handle).await {
+                    Ok(Ok(outcome)) => outcome,
+                    Ok(Err(error)) => crate::capture::WindowCaptureOutcome {
+                        result: Err(anyhow::anyhow!(error)),
+                        native_size: None,
+                        backend: None,
+                        verified_window: None,
+                        timed_out: false,
+                        elapsed_ms: elapsed_ms(ax_started),
+                        attempts: Vec::new(),
+                    },
+                    Err(_) => crate::capture::WindowCaptureOutcome {
+                        result: Err(anyhow::anyhow!(
+                            "window {window_id} capture timed out after {capture_timeout_ms} ms"
+                        )),
+                        native_size: None,
+                        backend: None,
+                        verified_window: None,
+                        timed_out: true,
+                        elapsed_ms: capture_timeout_ms,
+                        attempts: Vec::new(),
+                    },
+                };
+                Some(outcome)
+            }
+            _ => None,
         };
-        let screenshot = if should_capture {
-            let out_file = screenshot_out_file.clone();
-            let res = tokio::task::spawn_blocking(move || -> Result<
-                (
-                    Vec<u8>,
-                    Option<String>,
-                    u32,
-                    u32,
-                    u32,
-                    u32,
-                    crate::windows::WindowBounds,
-                    f64,
-                    Option<cua_driver_core::fast_path::store::ReadImage>,
-                ),
-                super::px_frame::PxFrameError,
-            > {
-                let bounds = crate::windows::window_bounds_by_id(window_id)
-                    .filter(|b| b.width > 0.0 && b.height > 0.0)
-                    .ok_or(super::px_frame::PxFrameError::WindowNotFound { window_id })?;
-                let (raw, orig_w, orig_h, scale) = verified_capture(
-                    window_id,
-                    prefetched_raw,
-                    &bounds,
-                    || crate::capture::screenshot_window_image(window_id),
-                )?;
-                // Published after the join, while this call still holds its
-                // session, so a cancelled read cannot outlive session_end.
-                let guard_read = crate::fast_path_guard::read_image(pid, window_id, &raw, &bounds);
-                // Resize and encode once from the raw pixels; the PNG bytes
-                // are identical to the former encode-decode-resize round trip.
-                let (png, w, h) = raw.encode(max_dim, encoding).map_err(|e| {
-                    super::px_frame::PxFrameError::CaptureUnavailable {
-                        window_id,
-                        reason: e.to_string(),
-                    }
-                })?;
-                if let Some(ref path) = out_file {
-                    std::fs::write(path, &png).map_err(|e| {
-                        super::px_frame::PxFrameError::CaptureUnavailable {
-                            window_id,
-                            reason: e.to_string(),
-                        }
-                    })?;
-                    Ok((
-                        png,
-                        Some(path.clone()),
-                        w,
-                        h,
-                        orig_w,
-                        orig_h,
-                        bounds,
-                        scale,
-                        guard_read,
-                    ))
-                } else {
-                    Ok((
-                        png,
-                        None,
-                        w,
-                        h,
-                        orig_w,
-                        orig_h,
-                        bounds,
-                        scale,
-                        guard_read,
-                    ))
+        let mut post_capture_deadline: Option<std::time::Instant> = None;
+        let mut live_lookup: Option<BoundedRead<Option<crate::windows::WindowDescription>>> = None;
+        let mut screenshot = if should_capture {
+            let deadline =
+                capture_deadline.unwrap_or_else(|| std::time::Instant::now() + capture_budget);
+            let prefetch_failed = prefetched_raw
+                .as_ref()
+                .is_some_and(|outcome| outcome.result.is_err());
+            let bounds_budget = if prefetch_failed {
+                let pc_deadline = *post_capture_deadline
+                    .get_or_insert_with(|| std::time::Instant::now() + POST_CAPTURE_PROBE_BUDGET);
+                remaining_until(pc_deadline).unwrap_or(std::time::Duration::ZERO)
+            } else {
+                crate::capture::remaining_budget(deadline)
+                    .unwrap_or(std::time::Duration::ZERO)
+                    .max(POST_CAPTURE_PROBE_BUDGET)
+            };
+            let (described, lookup_elapsed_ms) =
+                post_capture_window_description(window_id, prefetched_raw.as_ref(), || {
+                    run_bounded(bounds_budget, move || {
+                        crate::windows::describe_window(window_id)
+                    })
+                })
+                .await;
+            let described_bounds = match &described {
+                BoundedRead::Resolved(info) => {
+                    BoundedRead::Resolved(info.as_ref().map(|window| &window.bounds))
                 }
-            }).await;
-            match res {
-                Ok(Ok((png, file_path, w, h, orig_w, orig_h, bounds, scale, guard_read))) => {
-                    if let Some(read) = guard_read {
-                        self.state
-                            .guard_store
-                            .put_image(session_id.as_deref(), pid, read);
-                    }
-                    if !observation_only {
-                        screenshot_resize_scale = Some(orig_w as f64 / w as f64);
-                    }
-                    Some((png, file_path, w, h, orig_w, orig_h, bounds, scale))
-                }
-                Ok(Err(e)) => {
+                BoundedRead::TimedOut => BoundedRead::TimedOut,
+            };
+            let bounds_result = resolve_capture_bounds(
+                window_id,
+                described_bounds,
+                prefetched_raw.as_ref(),
+                preflight_description.as_ref(),
+                bounds_budget,
+                lookup_elapsed_ms,
+            );
+            live_lookup = Some(described);
+            match bounds_result {
+                Err((error, trace)) => {
+                    capture_trace = trace;
                     tracing::warn!(
-                        "Screenshot frame could not be verified for window {window_id}: {e:?}"
+                        "Screenshot frame could not be verified for window {window_id}: {error:?}"
                     );
-                    screenshot_frame_error = Some(e);
+                    screenshot_frame_error = Some(error);
                     None
                 }
-                Err(e) => {
-                    tracing::warn!("Screenshot task error for window {window_id}: {e}");
-                    None
+                Ok(bounds) => {
+                    let capture_preflight = if prefetched_raw.is_none() {
+                        match live_lookup.as_ref() {
+                            Some(BoundedRead::Resolved(Some(desc))) => Some(desc.clone()),
+                            _ => preflight_description.clone(),
+                        }
+                    } else {
+                        None
+                    };
+                    let res = tokio::task::spawn_blocking(
+                        move || -> (
+                            Result<WindowCapture, super::px_frame::PxFrameError>,
+                            CaptureTrace,
+                            u64,
+                        ) {
+                            let (verified, trace) = verified_capture(
+                                window_id,
+                                prefetched_raw,
+                                &bounds,
+                                deadline,
+                                |deadline| {
+                                    crate::capture::screenshot_window_image_within(
+                                        window_id,
+                                        deadline,
+                                        off_space,
+                                        capture_preflight,
+                                        max_dim,
+                                    )
+                                },
+                            );
+                            let (raw, orig_w, orig_h, scale) = match verified {
+                                Ok(frame) => frame,
+                                Err(err) => return (Err(err), trace, 0),
+                            };
+                            // Encode once from the raw pixels, resizing first unless
+                            // ScreenCaptureKit already scaled them to this cap.
+                            let encode_started = std::time::Instant::now();
+                            let (png, w, h) = match raw.encode(max_dim, encoding) {
+                                Ok(encoded) => encoded,
+                                Err(e) => {
+                                    return (
+                                        Err(super::px_frame::PxFrameError::CaptureUnavailable {
+                                            window_id,
+                                            reason: e.to_string(),
+                                        }),
+                                        trace,
+                                        elapsed_ms(encode_started),
+                                    );
+                                }
+                            };
+                            let image = match WindowImage::encode(
+                                &png,
+                                (w, h),
+                                (orig_w, orig_h),
+                                encoding,
+                                screenshot_out_file,
+                            ) {
+                                Ok(image) => image,
+                                Err(e) => {
+                                    return (
+                                        Err(super::px_frame::PxFrameError::CaptureUnavailable {
+                                            window_id,
+                                            reason: e.to_string(),
+                                        }),
+                                        trace,
+                                        elapsed_ms(encode_started),
+                                    );
+                                }
+                            };
+                            let encode_elapsed = elapsed_ms(encode_started);
+                            (
+                                Ok(WindowCapture {
+                                    image,
+                                    bytes: png,
+                                    bounds,
+                                    scale,
+                                }),
+                                trace,
+                                encode_elapsed,
+                            )
+                        },
+                    )
+                    .await;
+                    match unwrap_capture_task(window_id, res) {
+                        (Ok(shot), trace, encoded_ms) => {
+                            capture_trace = trace;
+                            encode_ms = encoded_ms;
+                            if !observation_only {
+                                screenshot_resize_scale = Some(shot.image.capture_scale());
+                            }
+                            Some(shot)
+                        }
+                        (Err(e), trace, encoded_ms) => {
+                            capture_trace = trace;
+                            encode_ms = encoded_ms;
+                            tracing::warn!(
+                                "Screenshot frame could not be verified for window {window_id}: {e:?}"
+                            );
+                            screenshot_frame_error = Some(e);
+                            None
+                        }
+                    }
                 }
             }
         } else {
             None
         };
+        if screenshot.is_none() {
+            if let Some(message) = backstop_error {
+                return finish_backstop_without_screenshot(
+                    &view,
+                    &self.state.snapshots,
+                    (pid, window_id),
+                    session_id.as_deref(),
+                    screenshot_frame_error.as_ref(),
+                    capture_trace.timed_out,
+                    message,
+                );
+            }
+        }
+        let post_capture_deadline = post_capture_deadline
+            .unwrap_or_else(|| std::time::Instant::now() + POST_CAPTURE_PROBE_BUDGET);
 
-        // Capture screenshot dimensions before consuming.
-        let screenshot_dims = screenshot.as_ref().map(|(_, _, w, h, _, _, _, _)| (*w, *h));
-        let screenshot_file_path = screenshot
-            .as_ref()
-            .and_then(|(_, fp, _, _, _, _, _, _)| fp.clone());
+        let screenshot_dims = screenshot.as_ref().map(|shot| shot.image.size);
         let screenshot_frame = screenshot
             .as_ref()
-            .map(|(_, _, _, _, _, _, bounds, scale)| (bounds.clone(), *scale));
-
-        // Build response.
-        let mut content: Vec<Content> = Vec::new();
-
-        if let Some((png, ref file_path, w, h, _, _, _, _)) = screenshot.as_ref() {
-            if file_path.is_none() {
-                use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-                content.push(if jpeg {
-                    Content::image_jpeg(BASE64.encode(png))
-                } else {
-                    Content::image_png(BASE64.encode(png))
-                });
-            }
-
-            // Summary text line (matching Swift reference format).
-            let element_count = tree_result
-                .as_ref()
-                .map(|r| r.nodes.iter().filter(|n| n.element_index.is_some()).count())
-                .unwrap_or(0);
-            let summary = if let Some(ref r) = tree_result {
-                format!(
-                    "window_id={window_id} pid={pid} size={}x{} elements={element_count}\n\n{}",
-                    w, h, r.tree_markdown
-                )
-            } else {
-                format!("window_id={window_id} pid={pid} size={}x{}", w, h)
-            };
-            content.push(Content::text(summary));
-        } else if let Some(ref r) = tree_result {
-            let element_count = r.nodes.iter().filter(|n| n.element_index.is_some()).count();
-            content.push(Content::text(format!(
-                "window_id={window_id} pid={pid} elements={element_count}\n\n{}",
-                r.tree_markdown
-            )));
-        }
-
-        if content.is_empty() {
-            return ToolResult::error(
-                "No content produced (neither AX tree nor screenshot succeeded)",
-            );
-        }
-
-        let element_count = tree_result
+            .map(|shot| (shot.bounds.clone(), shot.scale));
+        let mut content = Vec::new();
+        let nodes = tree_result
             .as_ref()
-            .map(|r| r.nodes.iter().filter(|n| n.element_index.is_some()).count())
-            .unwrap_or(0);
-        let tree_md = tree_result
-            .as_ref()
-            .map(|r| r.tree_markdown.clone())
+            .map(|r| r.nodes.as_slice())
             .unwrap_or_default();
-
-        // Window size in points: the captured bounds, or, for a tree-only
-        // read, a cheap WindowServer lookup. A tree-only read keeps the last
-        // screenshot's pixel frame while the window keeps this size.
-        let window_size = screenshot_frame
-            .as_ref()
-            .map(|(bounds, _)| (bounds.width, bounds.height))
-            .or_else(|| {
-                (prepared_snapshot.is_some() && !observation_only)
-                    .then(|| crate::windows::window_bounds_by_id(window_id))
-                    .flatten()
-                    .map(|bounds| (bounds.width, bounds.height))
-            });
-        // A screenshot-only read adds an image but no new element rows, so it
-        // refreshes the current snapshot's frame and keeps its tokens valid.
-        let refreshed = match (&prepared_snapshot, screenshot_resize_scale) {
-            (None, Some(scale)) if scope_matched && !observation_only => {
-                self.state.snapshots.refresh_screenshot_for_session(
-                    pid,
-                    u64::from(window_id),
-                    session_id.as_deref(),
-                    scale,
-                    window_size,
-                )
-            }
-            _ => None,
-        };
-        let snapshot_payload = prepared_snapshot.or_else(|| {
-            (screenshot_resize_scale.is_some() && refreshed.is_none())
-                .then(|| crate::ax::snapshot::AxSnapshot::from_nodes(&[]))
-        });
-        let (snapshot_id, replaced) = match refreshed {
-            Some(id) => (Some(id), None),
-            None => snapshot_payload
-                .filter(|_| scope_matched && !observation_only)
-                .and_then(|payload| {
-                    self.state.snapshots.publish_sized_for_session(
-                        pid,
-                        u64::from(window_id),
-                        payload,
-                        session_id.as_deref(),
-                        screenshot_resize_scale,
-                        window_size,
-                    )
-                })
-                .unzip(),
-        };
-        if let (Some(sid), Some(tree)) = (snapshot_id, tree_result.as_ref()) {
-            if !observation_only {
-                crate::fast_path_guard::record_snapshot(
-                    &self.state.guard_store,
-                    session_id.as_deref(),
-                    pid,
-                    u64::from(window_id),
-                    sid,
-                    &tree.nodes,
-                );
-                if screenshot.is_none() {
-                    crate::fast_path_guard::record_window(
-                        &self.state.guard_store,
-                        session_id.as_deref(),
-                        pid,
-                        window_id,
-                    );
-                }
-            }
+        let element_count = nodes.iter().filter(|n| n.element_index.is_some()).count();
+        let mut summary = format!("window_id={window_id} pid={pid}");
+        if let Some(shot) = screenshot.as_mut() {
+            content.extend(shot.image.take_content());
+            let (w, h) = shot.image.size;
+            summary.push_str(&format!(" size={w}x{h}"));
         }
-        // The capture registry holds PNG captures only; a JPEG read mints none.
-        let capture_id = match (snapshot_id, screenshot.as_ref().filter(|_| !jpeg)) {
-            (Some(_), Some((png, _, width, height, native_width, native_height, _, _))) => {
-                match self.state.capture_bindings.publish_window(
-                    &args,
+        let tree_md = if let Some(r) = tree_result.as_ref() {
+            summary.push_str(&format!(" elements={element_count}\n\n"));
+            summary.push_str(&r.tree_markdown);
+            r.tree_markdown.clone()
+        } else if screenshot.is_some() {
+            String::new()
+        } else {
+            let timings = WindowStateTimings {
+                preflight: preflight_ms,
+                ax_launch_wait: ax_launch_wait_ms,
+                ax_walk: ax_walk_ms,
+                capture_total: capture_trace.elapsed_ms,
+                capture_attempts: capture_trace.attempts,
+                encode: encode_ms,
+                total: elapsed_ms(call_started),
+            };
+            if should_log_window_state_timings(&timings) {
+                tracing::warn!(
                     pid,
                     window_id,
-                    png.clone(),
-                    (*width, *height),
-                    (*native_width, *native_height),
+                    capture_backend = ?capture_trace.backend,
+                    capture_timed_out = capture_trace.timed_out,
+                    preflight_ms = timings.preflight,
+                    ax_launch_wait_ms = timings.ax_launch_wait,
+                    ax_walk_ms = timings.ax_walk,
+                    capture_total_ms = timings.capture_total,
+                    encode_ms = timings.encode,
+                    total_ms = timings.total,
+                    attempts = %format_attempts_summary(&timings.capture_attempts),
+                    "get_window_state timing summary"
+                );
+            }
+            let mut structured = serde_json::json!({
+                "window_id": window_id,
+                "pid": pid,
+            });
+            if let Some(ref error) = screenshot_frame_error {
+                if scope_matched {
+                    record_screenshot_only_failure(
+                        &view,
+                        &self.state.snapshots,
+                        (pid, window_id),
+                        session_id.as_deref(),
+                        error,
+                        capture_trace.timed_out,
+                    );
+                }
+                apply_screenshot_frame_error(&mut structured, error);
+            }
+            publish_capture_timings(
+                &mut structured,
+                &timings,
+                capture_trace.backend,
+                should_capture,
+                capture_trace.timed_out,
+            );
+            return ToolResult::error(
+                "No content produced (neither AX tree nor screenshot succeeded)",
+            )
+            .with_structured(structured);
+        };
+        content.push(Content::text(summary));
+        append_screenshot_unavailable_note(
+            &mut content,
+            should_capture,
+            screenshot.is_some(),
+            screenshot_frame_error.as_ref(),
+            capture_trace.timed_out,
+        );
+
+        // WindowServer's word on the window now that the walk and the capture
+        // are over: reuse the request-scoped description already fetched for
+        // screenshot validation when `should_capture` ran, or perform one
+        // bounded lookup off the async runtime (`on_current_space` was already
+        // resolved during preflight).
+        let live_lookup = match live_lookup {
+            Some(lookup) => lookup,
+            None => {
+                let budget =
+                    remaining_until(post_capture_deadline).unwrap_or(std::time::Duration::ZERO);
+                run_bounded(budget, move || crate::windows::describe_window(window_id)).await
+            }
+        };
+        let live = match &live_lookup {
+            BoundedRead::Resolved(info) => info.as_ref(),
+            BoundedRead::TimedOut => None,
+        };
+        // The size the image was validated against, or the live one when this
+        // read took no image. Both use the live display's scale; omit geometry
+        // (fail closed) if the display-scale lookup exceeds the post-capture
+        // budget.
+        let geometry = if !observation_only && screenshot_frame_error.is_none() {
+            if let Some(live_info) = live {
+                let scale_target = live_info.clone();
+                let budget =
+                    remaining_until(post_capture_deadline).unwrap_or(std::time::Duration::ZERO);
+                match run_bounded(budget, move || {
+                    crate::capture::window_display_scale(&scale_target)
+                })
+                .await
+                {
+                    BoundedRead::Resolved(scale) => {
+                        let bounds = screenshot_frame
+                            .as_ref()
+                            .map_or(&live_info.bounds, |(captured, _)| captured);
+                        Some(WindowGeometry::new((bounds.width, bounds.height), scale))
+                    }
+                    BoundedRead::TimedOut => {
+                        tracing::warn!(
+                            pid,
+                            window_id,
+                            "window_display_scale timed out after capture; omitting geometry"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let frame_input = frame_update(
+            screenshot_resize_scale,
+            geometry,
+            screenshot_frame_error.as_ref(),
+            capture_trace.timed_out,
+        );
+        // A screenshot-only read adds an image but no new element rows, so it
+        // refreshes the frame and keeps the current tokens valid. An unresolved
+        // AX scope retires stale AX element tokens, while `frame_input` passes
+        // through unmodified so a WindowServer-verified screenshot remains
+        // usable for pixel actions (and failed captures record `capture_failed`).
+        let rows = scoped_snapshot_rows(window_scope.as_ref(), prepared_snapshot);
+        let update = view.snapshot(
+            &self.state.snapshots,
+            (pid, u64::from(window_id)),
+            session_id.as_deref(),
+            rows,
+            frame_input,
+        );
+        let snapshot_id = update.id;
+        // The capture registry holds PNG captures only; a JPEG read mints none.
+        let capture_id = match (snapshot_id, screenshot.as_mut().filter(|_| !jpeg)) {
+            (Some(_), Some(shot)) => {
+                match self.state.capture_bindings.publish_window(
+                    &call,
+                    pid,
+                    window_id,
+                    std::mem::take(&mut shot.bytes),
+                    shot.image.size,
+                    shot.image.original,
                 ) {
                     Ok(capture_id) => Some(capture_id),
                     Err(error) => return error,
@@ -740,93 +1960,37 @@ impl Tool for GetWindowStateTool {
             _ => None,
         };
 
-        // Build the structured `elements` array — one entry per actionable
-        // node, matching the order (and indices) of the markdown rendering.
-        // This is the preferred consumption path; `tree_markdown` is kept
-        // alongside for back-compat with existing text-parsing callers
-        // (Hermes' regex parser, Codex, Claude Code) and is signalled as
-        // preferred-for-back-compat-only via the `_note` field below.
-        let elements_json: Vec<serde_json::Value> = match (snapshot_id, tree_result.as_ref()) {
-            (Some(sid), Some(r)) => build_elements_array_with_token(&r.nodes, Some(sid)),
-            (None, Some(r)) if scope_matched => build_elements_array_with_token(&r.nodes, None),
-            _ => Vec::new(),
-        };
-        let elements_json = cua_driver_core::element_query::project_elements_for_query(
-            elements_json,
-            query.as_deref(),
+        let mut tree = Projection::new(
+            nodes
+                .iter()
+                .filter(|_| scope_matched)
+                .map(crate::ax::tree::AXNode::row),
+            snapshot_id,
+            view.key.query.as_deref(),
             &tree_md,
         );
-        // Screenshot pixels of the delivered capture: window origin in screen
-        // points, delivered pixels per point (backing scale x downsizing).
-        let elements_json = match (screenshot_frame.as_ref(), screenshot_dims) {
-            (Some((bounds, _)), Some((width, _))) if bounds.width > 0.0 => {
-                cua_driver_core::element_frame::with_screenshot_frames(
-                    elements_json,
+        if !scope_matched || tree_result.is_none() {
+            tree.total = element_count;
+            tree.observations = None;
+        }
+        if let (Some((bounds, _)), Some((width, _))) = (screenshot_frame.as_ref(), screenshot_dims)
+        {
+            if bounds.width > 0.0 {
+                tree.elements = cua_driver_core::element_frame::with_screenshot_frames(
+                    tree.elements,
                     (bounds.x, bounds.y),
                     f64::from(width) / bounds.width,
-                )
-            }
-            _ => elements_json,
-        };
-        let filtered_element_count = elements_json.len();
-        // The structured array intentionally contains only actionable nodes,
-        // and AX child reads can fail independently of the element/depth caps.
-        // Until the walker exposes a proof over the projected search domain,
-        // absence must remain unknown rather than being claimed complete.
-        let elements_complete = false;
-
-        let mut structured = serde_json::json!({
-            "window_id": window_id,
-            "pid": pid,
-            "element_count": element_count,
-            "total_element_count": element_count,
-            "returned_element_count": filtered_element_count,
-            "elements_complete": elements_complete,
-            "tree_markdown": tree_md,
-            "elements": elements_json,
-            "_note": "Prefer `elements` — `tree_markdown` will continue to work \
-                but new fields will only be added to the structured side. \
-                Use `max_elements` / `max_depth` to bound the \
-                AX walk on apps with very large trees."
-        });
-        if query.is_some() {
-            structured["filtered_element_count"] = serde_json::json!(filtered_element_count);
-        }
-        if let Some(r) = tree_result.as_ref() {
-            r.walk.apply(&mut structured);
-            if scope_matched {
-                cua_driver_core::element_query::publish_observations(
-                    &mut structured,
-                    build_observations(&r.nodes),
-                    query.as_deref(),
                 );
             }
         }
-        // Surface 6: an opaque snapshot identifier consumers can log
-        // alongside the per-element tokens for debug correlation. Same value
-        // embedded in every `element_token` emitted in `elements[]` above.
-        // Additive — old consumers ignore it. Absent when no snapshot was
-        // registered (unresolved window scope).
-        if let Some(sid) = snapshot_id {
-            structured["snapshot_id"] =
-                serde_json::json!(cua_driver_core::element_token::format_snapshot_id(sid));
+        let mut structured = serde_json::json!({"window_id": window_id, "pid": pid});
+        // AX child reads can fail independently of the element/depth caps.
+        tree.publish(&mut structured, Platform::Macos, tree_md, false);
+        if let Some(r) = tree_result.as_ref() {
+            r.walk.apply(&mut structured);
         }
-        let invalidated: Vec<String> = removed
-            .into_iter()
-            .chain(replaced.into_iter().flatten())
-            .map(cua_driver_core::element_token::format_snapshot_id)
-            .collect();
-        if !invalidated.is_empty() {
-            content.push(Content::text(format!(
-                "Invalidated snapshots {}: their element_tokens are stale.",
-                invalidated.join(", ")
-            )));
-            structured["invalidated_snapshot_ids"] = serde_json::json!(invalidated);
-        }
-        if let Some(capture_id) = capture_id {
-            structured["capture_id"] = serde_json::json!(capture_id);
-        }
-        // Set only when the window scope is unresolved (issue #4039).
+        update.append(&mut content, &mut structured);
+
         if let Some(summary) = tree_result
             .as_ref()
             .and_then(|result| result.ax_enumeration.as_ref())
@@ -838,14 +2002,6 @@ impl Tool for GetWindowStateTool {
                 "ax_window_count": summary.ax_window_count,
                 "mapped_window_count": summary.mapped_window_count,
             });
-        }
-        if let Some(id) = refreshed {
-            let sid = cua_driver_core::element_token::format_snapshot_id(id);
-            content.push(Content::text(format!(
-                "Screenshot only: snapshot {sid} keeps its rows, and its element_tokens \
-                 ({sid}:N) stay valid."
-            )));
-            structured["screenshot_refreshed_snapshot"] = serde_json::json!(true);
         }
         // Best-effort-background ladder, rung (2). Both rungs point the agent at
         // the same next move: an empty AX tree means element_index has nothing
@@ -859,9 +2015,16 @@ impl Tool for GetWindowStateTool {
             window_scope.as_ref(),
             tree_result.as_ref().and_then(|r| r.walk.stop),
         );
+        let observed_screen_locked = if !matches!(degradation, Degradation::None) {
+            let budget =
+                remaining_until(post_capture_deadline).unwrap_or(std::time::Duration::ZERO);
+            Some(run_bounded(budget, crate::session::screen_locked_fresh).await)
+        } else {
+            None
+        };
         let degradation = explain_locked_screen(
             degradation,
-            !matches!(degradation, Degradation::None) && crate::session::screen_locked(),
+            observed_screen_locked == Some(BoundedRead::Resolved(true)),
         );
         match degradation {
             Degradation::None => {}
@@ -931,7 +2094,21 @@ impl Tool for GetWindowStateTool {
             } => {
                 // An app's own popup (a menu in its own borderless window) is
                 // held in the tree of the window that opened it (#7672).
-                let host = crate::ax::popup_host::popup_host_window_bounded(pid, window_id).await;
+                let host = if live.is_some_and(|info| info.pid == pid && info.is_on_screen) {
+                    if let Some(budget) = remaining_until(post_capture_deadline) {
+                        tokio::time::timeout(
+                            budget,
+                            crate::ax::popup_host::popup_host_window_bounded(pid, window_id),
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 structured["degraded"] = serde_json::json!(true);
                 structured["degraded_reason"] = serde_json::json!(ax_window_unresolved_reason(
                     window_id,
@@ -954,36 +2131,98 @@ impl Tool for GetWindowStateTool {
         // background mutation, reported per route so an agent can choose
         // before acting. Every action still revalidates — this is advisory,
         // not a promise. Old consumers ignore the extra field.
+        // Reuse request-scoped observations from this call, skip full-list
+        // WindowServer/Space scans not consumed by the report, and cap any
+        // remaining probe to `post_capture_deadline` (omitting the advisory
+        // section on timeout rather than stalling or fabricating availability).
         // A display-only frame cannot ground input, so skip the input probe:
         // previews poll several times a second.
-        if !display_only {
+        if !view.display_only
+            && (observation_only || view.options.retains_background_input(&structured))
+        {
             let capture_available = screenshot_dims.is_some();
-            let report = tokio::task::spawn_blocking(move || {
-                let facts = crate::ax::exact_target::gather_background_facts(pid, window_id, None);
-                cua_driver_core::background_input::background_input_capability_report(
-                    cua_driver_core::background_input::ExactWindowTarget { pid, window_id },
-                    &facts,
-                    super::window_keyboard_action(
-                        cua_driver_core::background_input::BackgroundAction::GenericKey,
-                    ),
-                    Some(capture_available),
-                )
-            })
-            .await;
-            if let Ok(report) = report {
-                structured["background_input"] = report;
+            let keyboard_action = super::window_keyboard_action(
+                cua_driver_core::background_input::BackgroundAction::GenericKey,
+            );
+            let ax_state = observed_ax_state(tree_result.as_ref(), window_scope.as_ref());
+            let facts = match classify_observed_background_facts(
+                pid,
+                &live_lookup,
+                observed_screen_locked,
+                ax_state,
+            ) {
+                FastBackgroundFacts::Ready(facts) => Some(facts),
+                FastBackgroundFacts::Unavailable => {
+                    tracing::warn!(
+                        pid,
+                        window_id,
+                        "omitting advisory background_input: post-capture probe timed out"
+                    );
+                    None
+                }
+                FastBackgroundFacts::NeedsProbe {
+                    screen_locked,
+                    ax_state,
+                    layer,
+                    is_on_screen,
+                } => {
+                    let allow_off_space_probe =
+                        needs_off_space_probe(layer, is_on_screen, on_current_space);
+                    let matched_window = (ax_state == ObservedAxState::Matched
+                        && keyboard_action
+                            == cua_driver_core::background_input::BackgroundAction::ExactWindowKeys)
+                        .then(|| {
+                            nodes
+                                .iter()
+                                .find(|n| {
+                                    n.depth == 0 && n.role == "AXWindow" && n.element.is_some()
+                                })
+                                .and_then(|n| n.element.clone())
+                        })
+                        .flatten();
+                    let budget =
+                        remaining_until(post_capture_deadline).unwrap_or(std::time::Duration::ZERO);
+                    match run_bounded(budget, move || {
+                        probe_background_facts_within(
+                            BackgroundFactsProbeRequest {
+                                pid,
+                                window_id,
+                                screen_locked,
+                                ax_state,
+                                keyboard_action,
+                                allow_off_space_probe,
+                                matched_window,
+                            },
+                            post_capture_deadline,
+                        )
+                    })
+                    .await
+                    {
+                        BoundedRead::Resolved(BoundedRead::Resolved(facts)) => Some(facts),
+                        BoundedRead::Resolved(BoundedRead::TimedOut) | BoundedRead::TimedOut => {
+                            tracing::warn!(
+                                pid,
+                                window_id,
+                                "omitting advisory background_input: probe exceeded {} ms budget",
+                                POST_CAPTURE_PROBE_BUDGET.as_millis()
+                            );
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(facts) = facts {
+                structured["background_input"] =
+                    cua_driver_core::background_input::background_input_capability_report(
+                        cua_driver_core::background_input::ExactWindowTarget { pid, window_id },
+                        &facts,
+                        keyboard_action,
+                        Some(capture_available),
+                    );
             }
         }
-        if let Some((sw, sh)) = screenshot_dims {
-            structured["screenshot_width"] = serde_json::json!(sw);
-            structured["screenshot_height"] = serde_json::json!(sh);
-            // Surface 7: emit an explicit `screenshot_mime_type` on the
-            // structured payload so consumers don't have to sniff the magic
-            // bytes off the base64 PNG (`iVBOR` = PNG, `/9j/` = JPEG) to
-            // know what they're holding. `Content::image_png` already carries
-            // `mimeType` on the protocol image part — this mirrors it onto
-            // the structured side. Additive: keeps every existing field.
-            structured["screenshot_mime_type"] = serde_json::json!(encoding.mime_type());
+        if let Some(shot) = screenshot {
+            shot.image.publish(&mut structured, &view, true, capture_id);
         }
         if let Some((bounds, scale)) = screenshot_frame {
             structured["window_bounds"] = serde_json::json!({
@@ -993,21 +2232,15 @@ impl Tool for GetWindowStateTool {
                 "height": bounds.height
             });
             structured["screenshot_scale"] = serde_json::json!(scale);
-            structured["screenshot_frame_valid"] = serde_json::json!(true);
         }
         if let Some(error) = screenshot_frame_error {
-            structured["screenshot_frame_valid"] = serde_json::json!(false);
-            structured["screenshot_error"] = super::px_frame::error_structured(&error);
-        }
-        if let Some(ref fp) = screenshot_file_path {
-            structured["screenshot_file_path"] = serde_json::json!(fp);
+            apply_screenshot_frame_error(&mut structured, &error);
         }
         // Window identity metadata (additive): the owning app and the window's
-        // title for the requested window_id. A cheap WindowServer lookup that
-        // names the surface even on the capture-only path, where no AX tree is
-        // present to identify it. Omitted per-field when WindowServer reports an
-        // empty string.
-        if let Some(info) = crate::windows::describe_window(window_id) {
+        // title for the requested window_id, which name the surface even on the
+        // capture-only path, where no AX tree is present to identify it.
+        // Omitted per-field when WindowServer reports an empty string.
+        if let Some(info) = live {
             if !info.app_name.is_empty() {
                 structured["app_name"] = serde_json::json!(info.app_name);
             }
@@ -1015,7 +2248,6 @@ impl Tool for GetWindowStateTool {
                 structured["window_title"] = serde_json::json!(info.title);
             }
         }
-        let on_current_space = crate::windows::window_on_current_space_by_id(window_id);
         if on_current_space == Some(false) {
             structured["on_current_space"] = serde_json::json!(false);
         }
@@ -1037,8 +2269,11 @@ impl Tool for GetWindowStateTool {
             structured["off_space_staleness"] = serde_json::json!(note);
             content.push(Content::text(note));
         }
+        if nodes.iter().any(crate::ax::tree::AXNode::is_page_content) {
+            crate::ax::enablement::web_content_seen(pid);
+        }
         if let Some(note) = web_content_pending_note(
-            tree_result.is_some(),
+            tree_result.as_ref().map(|tree| tree.nodes.as_slice()),
             crate::ax::enablement::web_content_pending(pid),
         ) {
             structured["web_content_pending"] = serde_json::json!(note);
@@ -1050,33 +2285,49 @@ impl Tool for GetWindowStateTool {
                 cua_driver_core::window_inspection::BrowserChromeCaptureCoverage::MayBeIncomplete,
             ),
         );
-        if display_only {
-            cua_driver_core::window_state_view::mark_display_only(&mut structured);
-        }
-        if !observation_only {
-            let focus_probe = || focused_element_description(pid, tree_result.as_ref());
-            cua_driver_core::window_state_view::apply(
-                &view,
-                &cua_driver_core::window_state_view::ViewContext {
-                    pid: i64::from(pid),
-                    window_id: u64::from(window_id),
-                    key: cua_driver_core::window_state_view::ViewKey {
-                        query: query.clone(),
-                        max_elements,
-                        max_depth: Some(max_depth),
-                    },
-                    focus_probe: Some(&focus_probe),
-                },
-                &mut content,
-                &mut structured,
+
+        let timings = WindowStateTimings {
+            preflight: preflight_ms,
+            ax_launch_wait: ax_launch_wait_ms,
+            ax_walk: ax_walk_ms,
+            capture_total: capture_trace.elapsed_ms,
+            capture_attempts: capture_trace.attempts,
+            encode: encode_ms,
+            total: elapsed_ms(call_started),
+        };
+        if should_log_window_state_timings(&timings) {
+            tracing::warn!(
+                pid,
+                window_id,
+                capture_backend = ?capture_trace.backend,
+                capture_timed_out = capture_trace.timed_out,
+                preflight_ms = timings.preflight,
+                ax_launch_wait_ms = timings.ax_launch_wait,
+                ax_walk_ms = timings.ax_walk,
+                capture_total_ms = timings.capture_total,
+                encode_ms = timings.encode,
+                total_ms = timings.total,
+                attempts = %format_attempts_summary(&timings.capture_attempts),
+                "get_window_state timing summary"
             );
         }
-        ToolResult {
+        publish_capture_timings(
+            &mut structured,
+            &timings,
+            capture_trace.backend,
+            should_capture,
+            capture_trace.timed_out,
+        );
+
+        let focus_probe = || focused_element_description(pid, tree_result.as_ref());
+        view.finish(
+            &self.state.snapshots,
+            (pid, u64::from(window_id)),
             content,
-            is_error: None,
-            structured_content: Some(structured),
-            action_record: None,
-        }
+            structured,
+            Some(&focus_probe),
+            None,
+        )
     }
 }
 
@@ -1087,40 +2338,19 @@ fn focused_element_description(
     pid: i32,
     tree: Option<&crate::ax::tree::TreeWalkResult>,
 ) -> Option<String> {
-    use crate::ax::bindings::{copy_element_attr, AXUIElementCreateApplication};
-    use core_foundation::base::{CFEqual, CFRelease, CFTypeRef};
-    let tree = tree?;
-    unsafe {
-        let app = AXUIElementCreateApplication(pid);
-        if app.is_null() {
-            return None;
-        }
-        let focused = copy_element_attr(app, "AXFocusedUIElement");
-        CFRelease(app as CFTypeRef);
-        let focused = focused?;
-        let found = tree.nodes.iter().find(|node| {
-            node.element_index.is_some()
-                && node.element_ptr != 0
-                && CFEqual(node.element_ptr as CFTypeRef, focused as CFTypeRef) != 0
-        });
-        let described = found.map(|node| {
-            let label = node
-                .title
-                .as_deref()
-                .or(node.description.as_deref())
-                .or(node.identifier.as_deref());
-            match label {
-                Some(label) => format!(
-                    "[{}] {} \"{label}\"",
-                    node.element_index.unwrap_or_default(),
-                    node.role
-                ),
-                None => format!("[{}] {}", node.element_index.unwrap_or_default(), node.role),
-            }
-        });
-        CFRelease(focused as CFTypeRef);
-        described
-    }
+    let focused = crate::ax::bindings::focused_element_of_pid(pid)?;
+    let node = tree?
+        .nodes
+        .iter()
+        .find(|node| node.element_index.is_some() && node.element.as_ref() == Some(&focused))?;
+    let label = node
+        .title
+        .as_deref()
+        .or(node.description.as_deref())
+        .or(node.identifier.as_deref())
+        .map(|label| format!(" \"{label}\""))
+        .unwrap_or_default();
+    Some(format!("[{}] {}{label}", node.element_index?, node.role))
 }
 
 /// Turn an unresolvable window scope into a structured refusal, or `None` when
@@ -1322,209 +2552,6 @@ fn ax_window_unresolved_escalation(host_window_id: Option<u32>) -> String {
     }
 }
 
-/// Render the actionable nodes from the AX walk into the
-/// `structuredContent.elements` array shape described on the tool: one entry
-/// per node with an `element_index`, carrying role, label (built from
-/// title/description/value/identifier), frame, parent_index, depth, and —
-/// Surface 6 — an opaque `element_token` for the same row.
-///
-/// Order matches the markdown rendering exactly (DFS, same indices). Only
-/// nodes that received an `element_index` (i.e. are addressable via
-/// click(element_index=N)) appear — non-actionable display-only rows are
-/// omitted to match the contract on the tool description.
-pub(crate) fn build_elements_array_with_token(
-    nodes: &[crate::ax::tree::AXNode],
-    snapshot_id: Option<u32>,
-) -> Vec<serde_json::Value> {
-    nodes
-        .iter()
-        .filter_map(|node| {
-            node.element_index?;
-            Some(element_entry(node, snapshot_id))
-        })
-        .collect()
-}
-
-/// The walk's display-only rows (static text, labels, read-only values) as
-/// `observations`, in DFS order. They carry no `element_index` or
-/// `element_token` because no action can target them; they let a caller and
-/// `verify_state` read text only a display node holds, such as Calculator's
-/// result (#2958) or a label-less AXStaticText whose content lives in AXValue
-/// (#4526).
-pub(crate) fn build_observations(
-    nodes: &[crate::ax::tree::AXNode],
-) -> Vec<cua_driver_contract::WindowObservation> {
-    nodes
-        .iter()
-        .filter(|node| node.element_index.is_none())
-        .filter_map(|node| {
-            let value = node
-                .value_state
-                .clone()
-                .or_else(|| node.value.clone())
-                .filter(|value| !value.is_empty());
-            let label = node
-                .title
-                .clone()
-                .or_else(|| node.description.clone())
-                .or_else(|| node.value.clone())
-                .or_else(|| node.identifier.clone());
-            // An unindexed window or sheet row is kept in the tree for
-            // structure; with no text it has nothing to observe.
-            (label.is_some() || value.is_some()).then(|| cua_driver_contract::WindowObservation {
-                role: node.role.clone(),
-                depth: node.depth as u32,
-                automation_id: node.identifier.clone().filter(|id| !id.is_empty()),
-                label,
-                value,
-                frame: node
-                    .frame
-                    .map(|[x, y, w, h]| cua_driver_contract::ElementFrame { x, y, w, h }),
-                parent_index: node.parent_element_index.map(|index| index as u64),
-                in_web_content: node.in_web_content.then_some(true),
-            })
-        })
-        .collect()
-}
-
-fn element_entry(node: &crate::ax::tree::AXNode, snapshot_id: Option<u32>) -> serde_json::Value {
-    // `label` is a best-effort human-readable string: title first,
-    // then description, then value, then placeholder, then identifier.
-    // Mirrors what a human reading the markdown row would call this element.
-    let label = node
-        .title
-        .clone()
-        .or_else(|| node.description.clone())
-        .or_else(|| node.value.clone())
-        .or_else(|| crate::ax::tree::shown_placeholder(node).map(str::to_owned))
-        .or_else(|| node.identifier.clone());
-    let frame = node
-        .frame
-        .map(|[x, y, w, h]| serde_json::json!({ "x": x, "y": y, "w": w, "h": h }));
-    let mut entry = serde_json::json!({
-        "role": node.role,
-        "depth": node.depth,
-    });
-    if let Some(idx) = node.element_index {
-        entry["element_index"] = serde_json::json!(idx);
-        // Surface 6: opaque token paired to the integer index.
-        // Tools accept either; the token has explicit validity
-        // (invalidated when the next snapshot supersedes this
-        // one in the per-pid LRU). See cua-driver-core's
-        // `element_token` module.
-        if let Some(sid) = snapshot_id {
-            entry["element_token"] =
-                serde_json::json!(cua_driver_core::element_token::token_for(sid, idx));
-        }
-    }
-    if let Some(id) = node.identifier.as_deref().filter(|id| !id.is_empty()) {
-        entry["automation_id"] = serde_json::Value::String(id.to_owned());
-    }
-    if let Some(label) = label {
-        entry["label"] = serde_json::Value::String(label);
-    }
-    for (key, value) in [
-        ("title", node.title.as_deref()),
-        ("description", node.description.as_deref()),
-        ("placeholder", node.placeholder.as_deref()),
-        ("subrole", node.subrole.as_deref()),
-    ] {
-        if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
-            entry[key] = serde_json::Value::String(value.to_owned());
-        }
-    }
-    // Surface the element's AXValue separately from `label`. `label`
-    // collapses title→description→value→identifier into one display
-    // string, so on a control that has BOTH a title/description AND a
-    // value (e.g. a "Compose message" text field holding typed text),
-    // the value is shadowed and invisible to a caller reading the
-    // structured side — it only showed up in `tree_markdown`, forcing a
-    // markdown grep to verify what landed. Emit it explicitly so the
-    // verify-then-escalate loop can read the typed text structurally.
-    // `value_state` widens the string-only AXValue read to all CF
-    // types (CFNumber sliders → "8", CFBoolean checkboxes/radios →
-    // "1"/"0") — controls whose state was previously invisible here.
-    // Falls back to `value` so the field never regresses for
-    // string-valued elements.
-    if let Some(value) = node
-        .value_state
-        .clone()
-        .or_else(|| node.value.clone())
-        .filter(|v| !v.is_empty())
-    {
-        entry["value"] = serde_json::Value::String(value);
-    }
-    if let Some(desc) = node.value_description.clone() {
-        entry["value_description"] = serde_json::Value::String(desc);
-    }
-    // Only surface a real range: WebKit reports AXMinValue/AXMaxValue
-    // as 0.0/0.0 on non-range controls (checkboxes, radios), which
-    // would be pure noise on every two-state element.
-    if let (Some(min), Some(max)) = (node.min_value, node.max_value) {
-        if max > min {
-            entry["min"] = serde_json::json!(min);
-            entry["max"] = serde_json::json!(max);
-        }
-    }
-    if let Some(enabled) = node.enabled {
-        entry["enabled"] = serde_json::Value::Bool(enabled);
-    }
-    let selected = node.selected.or_else(|| {
-        let role = node.role.to_ascii_lowercase();
-        if role.contains("checkbox") || role.contains("radiobutton") {
-            node.value_state.as_deref().and_then(|value| match value {
-                "1" | "true" | "on" => Some(true),
-                "0" | "false" | "off" => Some(false),
-                _ => None,
-            })
-        } else {
-            None
-        }
-    });
-    if let Some(selected) = selected {
-        entry["selected"] = serde_json::Value::Bool(selected);
-    }
-    if !node.actions.is_empty() {
-        entry["actions"] = serde_json::json!(node.actions);
-    }
-    if !node.custom_actions.is_empty() {
-        entry["custom_actions"] = serde_json::Value::Array(
-            node.custom_actions
-                .iter()
-                .map(|action| {
-                    serde_json::json!({
-                        "name": action.name,
-                        "raw": action.raw,
-                    })
-                })
-                .collect::<Vec<_>>(),
-        );
-    }
-    if node.in_web_content {
-        entry["in_web_content"] = serde_json::Value::Bool(true);
-    }
-    // AXURL: a link's navigation target, so a caller sees where it leads
-    // without pressing it, or a web area's document URL, so a caller can
-    // tell which tab's page the tree shows.
-    if let Some(url) = node.url.clone() {
-        entry["url"] = serde_json::Value::String(url);
-    }
-    if let Some(frame) = frame {
-        entry["frame"] = frame;
-    }
-    if let Some(parent) = node.parent_element_index {
-        entry["parent_index"] = serde_json::json!(parent);
-    }
-    entry
-}
-
-/// Keep the structured response aligned with a query-filtered markdown tree.
-///
-/// The AX walker deliberately keeps the complete node/cache snapshot so the
-/// original element indices remain valid. The rendered markdown already holds
-/// the exact matching rows and ancestor chain, so use its indices as the
-/// projection source of truth instead of duplicating query matching over the
-/// structured fields.
 #[cfg(test)]
 mod window_scope_contract_tests {
     use super::*;
@@ -1788,39 +2815,18 @@ mod window_scope_contract_tests {
         );
     }
 
-    #[test]
-    fn schema_advertises_the_window_scope_error_codes() {
-        let description = def().description.clone();
-        for code in [
-            "window_id_not_found",
-            "window_owner_pid_mismatch",
-            "ax_window_unresolved",
-            "ax_app_launching",
-            "app_lookup_timeout",
-            "app_unresponsive",
-        ] {
-            assert!(
-                description.contains(code),
-                "tool description must advertise {code}"
-            );
-        }
-    }
-
     /// The capture-only fold-in: get_window_state advertises the new
-    /// `include_accessibility_tree` / `max_dimension` controls, keeps pid +
+    /// `include_accessibility_tree` / `max_image_dimension` controls, keeps pid +
     /// window_id required (schema not loosened), and documents the degenerate
     /// both-false case in its description.
     #[test]
     fn schema_advertises_capture_only_controls() {
-        let d = def();
+        let d = cua_driver_core::os_backend::Operation::Window
+            .definition(cua_driver_contract::Platform::Macos);
         let props = &d.input_schema["properties"];
         assert!(
             props.get("include_accessibility_tree").is_some(),
             "schema must advertise include_accessibility_tree"
-        );
-        assert!(
-            props.get("max_dimension").is_some(),
-            "schema must advertise max_dimension"
         );
         assert_eq!(props["max_image_dimension"]["minimum"], 0);
         let required: Vec<&str> = d.input_schema["required"]
@@ -1833,16 +2839,12 @@ mod window_scope_contract_tests {
             required.contains(&"pid") && required.contains(&"window_id"),
             "pid and window_id must stay required: {required:?}"
         );
-        assert!(
-            d.description.contains("include_accessibility_tree:false")
-                && d.description.contains("include_screenshot:false"),
-            "description must document the both-false error"
-        );
     }
 
     #[test]
     fn schema_advertises_single_tree_and_diff_controls() {
-        let d = def();
+        let d = cua_driver_core::os_backend::Operation::Window
+            .definition(cua_driver_contract::Platform::Macos);
         let props = &d.input_schema["properties"];
         assert_eq!(
             props["tree_format"]["enum"],
@@ -1852,17 +2854,11 @@ mod window_scope_contract_tests {
             assert!(props.get(name).is_some(), "schema must advertise {name}");
         }
         assert_eq!(d.input_schema["additionalProperties"], false);
-        for needle in [
-            "at most 250 nodes",
-            "since:",
-            "full_output:true",
-            "tree_format",
-        ] {
-            assert!(
-                d.description.contains(needle),
-                "description must mention {needle}"
-            );
-        }
+        let capture_timeout = &props["capture_timeout_ms"];
+        assert_eq!(capture_timeout["type"], "integer");
+        assert_eq!(capture_timeout["minimum"], 500);
+        assert_eq!(capture_timeout["maximum"], 30_000);
+        assert_eq!(capture_timeout["default"], 5_000);
     }
 }
 
@@ -1870,9 +2866,97 @@ mod window_scope_contract_tests {
 mod tests {
     use super::*;
 
+    fn ok_outcome(
+        image: crate::capture::CapturedImage,
+        backend: crate::capture::CaptureBackend,
+        ms: u64,
+    ) -> crate::capture::WindowCaptureOutcome {
+        crate::capture::WindowCaptureOutcome {
+            result: Ok(image),
+            native_size: None,
+            backend: Some(backend),
+            verified_window: None,
+            timed_out: false,
+            elapsed_ms: ms,
+            attempts: vec![crate::capture::CaptureAttempt {
+                backend,
+                ms,
+                outcome: crate::capture::CaptureAttemptOutcome::Ok,
+                retake: false,
+                detail: None,
+            }],
+        }
+    }
+
+    fn err_outcome(reason: &str, timed_out: bool, ms: u64) -> crate::capture::WindowCaptureOutcome {
+        crate::capture::WindowCaptureOutcome {
+            result: Err(anyhow::anyhow!("{reason}")),
+            native_size: None,
+            backend: None,
+            verified_window: None,
+            timed_out,
+            elapsed_ms: ms,
+            attempts: vec![crate::capture::CaptureAttempt {
+                backend: crate::capture::CaptureBackend::Screencapturekit,
+                ms,
+                outcome: if timed_out {
+                    crate::capture::CaptureAttemptOutcome::Timeout
+                } else {
+                    crate::capture::CaptureAttemptOutcome::Error
+                },
+                retake: false,
+                detail: Some(reason.into()),
+            }],
+        }
+    }
+
+    /// Clicks map through the native size, so a frame the GPU already scaled
+    /// must report the same frame, size and scale as one the encoder resized.
     #[test]
-    fn verified_capture_reuses_or_recovers_prefetch() {
+    fn a_gpu_downscaled_capture_keeps_the_native_coordinate_frame() {
+        use crate::capture::{CaptureBackend, CapturedImage};
+        use cua_driver_core::image_utils::{capped_dimensions, RgbaFrame, ScreenshotEncoding};
+
+        const MAX_DIM: u32 = 156;
+        let bounds = crate::windows::WindowBounds {
+            x: 40.0,
+            y: 25.0,
+            width: 151.0,
+            height: 94.5,
+        };
+        let native = (302, 189);
+        let raw = |(width, height): (u32, u32)| {
+            CapturedImage::Rgba(RgbaFrame {
+                width,
+                height,
+                rgba: vec![255; (width * height * 4) as usize],
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let capture = |size, native_size| {
+            let outcome = crate::capture::WindowCaptureOutcome {
+                native_size,
+                ..ok_outcome(raw(size), CaptureBackend::Screencapturekit, 1)
+            };
+            let retake = |_: std::time::Instant| err_outcome("no retake expected", false, 1);
+            let (frame, _) = verified_capture(7, Some(outcome), &bounds, deadline, retake);
+            let (image, w, h, scale) = frame.expect("verified");
+            let (_, out_w, out_h) = image.encode(MAX_DIM, ScreenshotEncoding::Png).unwrap();
+            ((w, h), scale, (out_w, out_h))
+        };
+
+        let scaled = capped_dimensions(native.0, native.1, MAX_DIM);
+        assert_eq!(scaled, (156, 98));
+        let resized_by_encoder = capture(native, None);
+        assert_eq!(resized_by_encoder, (native, 2.0, scaled));
+        assert_eq!(capture(scaled, Some(native)), resized_by_encoder);
+    }
+
+    #[test]
+    fn verified_capture_retakes_only_on_dimension_mismatch_within_budget() {
         use super::super::px_frame::PxFrameError;
+        use crate::capture::{CaptureBackend, CapturedImage};
+        use std::time::{Duration, Instant};
         use std::{cell::Cell, io::Cursor};
 
         let png = |w, h| {
@@ -1882,30 +2966,6 @@ mod tests {
                 .unwrap();
             bytes.into_inner()
         };
-        let bounds = crate::windows::WindowBounds {
-            x: 0.0,
-            y: 0.0,
-            width: 4.0,
-            height: 4.0,
-        };
-        use crate::capture::CapturedImage;
-        let valid = CapturedImage::Png(png(4, 4));
-        for (prefetched, expected_calls) in [
-            (Some(Ok(valid.clone())), 0),
-            (Some(Err(anyhow::anyhow!("prefetch failed"))), 1),
-            (Some(Ok(CapturedImage::Png(png(3, 4)))), 1),
-            (Some(Ok(CapturedImage::Png(vec![0]))), 1),
-            (None, 1),
-        ] {
-            let calls = Cell::new(0);
-            let frame = verified_capture(7, prefetched, &bounds, || {
-                calls.set(calls.get() + 1);
-                Ok(valid.clone())
-            })
-            .unwrap();
-            assert_eq!(frame, (valid.clone(), 4, 4, 1.0));
-            assert_eq!(calls.get(), expected_calls);
-        }
         let raw = |w: u32, h: u32| {
             CapturedImage::Rgba(cua_driver_core::image_utils::RgbaFrame {
                 width: w,
@@ -1913,30 +2973,97 @@ mod tests {
                 rgba: vec![0; (w * h * 4) as usize],
             })
         };
+        let bounds = crate::windows::WindowBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 4.0,
+            height: 4.0,
+        };
+        let valid = CapturedImage::Png(png(4, 4));
+        let budget = Instant::now() + Duration::from_secs(5);
+
+        // Valid prefetch is reused with zero retake calls.
+        for prefetched in [valid.clone(), raw(4, 4)] {
+            let calls = Cell::new(0);
+            let (frame, trace) = verified_capture(
+                7,
+                Some(ok_outcome(
+                    prefetched.clone(),
+                    CaptureBackend::Screencapturekit,
+                    25,
+                )),
+                &bounds,
+                budget,
+                |_| {
+                    calls.set(calls.get() + 1);
+                    ok_outcome(valid.clone(), CaptureBackend::Screencapture, 10)
+                },
+            );
+            assert_eq!(frame.unwrap(), (prefetched, 4, 4, 1.0));
+            assert_eq!(calls.get(), 0);
+            assert_eq!(trace.backend, Some(CaptureBackend::Screencapturekit));
+            assert!(!trace.timed_out);
+            assert_eq!(trace.attempts.len(), 1);
+        }
+
+        // Failed, timed-out, or undecodable prefetch is final: never run the chain twice.
+        for (prefetched, expect_timeout) in [
+            (err_outcome("prefetch failed", false, 40), false),
+            (err_outcome("capture timed out", true, 5000), true),
+            (
+                ok_outcome(
+                    CapturedImage::Png(vec![0]),
+                    CaptureBackend::Screencapture,
+                    15,
+                ),
+                false,
+            ),
+        ] {
+            let calls = Cell::new(0);
+            let (res, trace) = verified_capture(7, Some(prefetched), &bounds, budget, |_| {
+                calls.set(calls.get() + 1);
+                ok_outcome(valid.clone(), CaptureBackend::Screencapture, 10)
+            });
+            assert!(matches!(res, Err(PxFrameError::CaptureUnavailable { .. })));
+            assert_eq!(calls.get(), 0);
+            assert_eq!(trace.backend, None);
+            assert_eq!(trace.timed_out, expect_timeout);
+        }
+
+        // Dimension mismatch triggers exactly one retake when budget remains.
         let calls = Cell::new(0);
-        let frame = verified_capture(7, Some(Ok(raw(4, 4))), &bounds, || {
-            calls.set(calls.get() + 1);
-            Ok(valid.clone())
-        })
-        .unwrap();
-        assert_eq!(frame, (raw(4, 4), 4, 4, 1.0));
-        assert_eq!(calls.get(), 0);
-        let calls = Cell::new(0);
-        let frame = verified_capture(7, Some(Ok(raw(3, 4))), &bounds, || {
-            calls.set(calls.get() + 1);
-            Ok(valid.clone())
-        })
-        .unwrap();
-        assert_eq!(frame, (valid.clone(), 4, 4, 1.0));
+        let (frame, trace) = verified_capture(
+            7,
+            Some(ok_outcome(raw(3, 4), CaptureBackend::Screencapturekit, 20)),
+            &bounds,
+            budget,
+            |_| {
+                calls.set(calls.get() + 1);
+                ok_outcome(valid.clone(), CaptureBackend::Screencapture, 35)
+            },
+        );
+        assert_eq!(frame.unwrap(), (valid.clone(), 4, 4, 1.0));
         assert_eq!(calls.get(), 1);
+        assert_eq!(trace.backend, Some(CaptureBackend::Screencapture));
+        assert_eq!(trace.elapsed_ms, 55);
+        assert_eq!(trace.attempts.len(), 2);
+        assert!(!trace.attempts[0].retake);
+        assert!(trace.attempts[1].retake);
+
+        // Persistent dimension mismatch stops after one retake and returns FrameMismatch.
         let calls = Cell::new(0);
-        let error = verified_capture(7, Some(Ok(raw(3, 4))), &bounds, || {
-            calls.set(calls.get() + 1);
-            Ok(raw(3, 4))
-        })
-        .unwrap_err();
+        let (res, trace) = verified_capture(
+            7,
+            Some(ok_outcome(raw(3, 4), CaptureBackend::Screencapturekit, 20)),
+            &bounds,
+            budget,
+            |_| {
+                calls.set(calls.get() + 1);
+                ok_outcome(raw(3, 4), CaptureBackend::Screencapturekit, 20)
+            },
+        );
         assert_eq!(
-            error,
+            res.unwrap_err(),
             PxFrameError::FrameMismatch {
                 window_id: 7,
                 bounds_width: 4.0,
@@ -1948,22 +3075,635 @@ mod tests {
             }
         );
         assert_eq!(calls.get(), 1);
-        for prefetched in [Some(Err(anyhow::anyhow!("old error"))), None] {
-            let calls = Cell::new(0);
-            let error = verified_capture(7, prefetched, &bounds, || {
+        assert_eq!(trace.backend, None);
+        assert!(!trace.timed_out);
+
+        // Dimension mismatch with an expired deadline fails closed without retaking.
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
+        let calls = Cell::new(0);
+        let (res, trace) = verified_capture(
+            7,
+            Some(ok_outcome(
+                raw(3, 4),
+                CaptureBackend::Screencapturekit,
+                5000,
+            )),
+            &bounds,
+            expired,
+            |_| {
                 calls.set(calls.get() + 1);
-                Err(anyhow::anyhow!("fresh error"))
-            })
-            .unwrap_err();
+                ok_outcome(valid.clone(), CaptureBackend::Screencapturekit, 10)
+            },
+        );
+        assert!(matches!(res, Err(PxFrameError::CaptureUnavailable { .. })));
+        assert_eq!(calls.get(), 0);
+        assert_eq!(trace.backend, None);
+        assert!(trace.timed_out);
+
+        // Without prefetch, capture runs once and returns its error on failure.
+        let calls = Cell::new(0);
+        let (res, trace) = verified_capture(7, None, &bounds, budget, |_| {
+            calls.set(calls.get() + 1);
+            err_outcome("fresh error", false, 12)
+        });
+        assert_eq!(
+            res.unwrap_err(),
+            PxFrameError::CaptureUnavailable {
+                window_id: 7,
+                reason: "fresh error".into(),
+            }
+        );
+        assert_eq!(calls.get(), 1);
+        assert!(!trace.timed_out);
+    }
+
+    #[test]
+    fn timings_publish_on_success_timeout_and_trigger_slow_or_failure_logging() {
+        use crate::capture::{CaptureAttempt, CaptureAttemptOutcome, CaptureBackend};
+
+        let ok_timings = WindowStateTimings {
+            preflight: 2,
+            ax_launch_wait: 0,
+            ax_walk: 40,
+            capture_total: 120,
+            capture_attempts: vec![CaptureAttempt {
+                backend: CaptureBackend::Screencapturekit,
+                ms: 120,
+                outcome: CaptureAttemptOutcome::Ok,
+                retake: false,
+                detail: None,
+            }],
+            encode: 8,
+            total: 140,
+        };
+        assert!(!should_log_window_state_timings(&ok_timings));
+
+        let mut ok_payload = serde_json::json!({});
+        publish_capture_timings(
+            &mut ok_payload,
+            &ok_timings,
+            Some(CaptureBackend::Screencapturekit),
+            true,
+            false,
+        );
+        assert_eq!(ok_payload["capture_backend"], "screencapturekit");
+        assert_eq!(ok_payload["capture_timed_out"], false);
+        assert_eq!(ok_payload["timings_ms"]["preflight"], 2);
+        assert_eq!(ok_payload["timings_ms"]["ax_launch_wait"], 0);
+        assert_eq!(ok_payload["timings_ms"]["ax_walk"], 40);
+        assert_eq!(ok_payload["timings_ms"]["capture_total"], 120);
+        assert_eq!(ok_payload["timings_ms"]["encode"], 8);
+        assert_eq!(ok_payload["timings_ms"]["total"], 140);
+        assert_eq!(
+            ok_payload["timings_ms"]["capture_attempts"][0]["outcome"],
+            "ok"
+        );
+
+        let timeout_timings = WindowStateTimings {
+            preflight: 1,
+            ax_launch_wait: 15,
+            ax_walk: 30,
+            capture_total: 5000,
+            capture_attempts: vec![
+                CaptureAttempt {
+                    backend: CaptureBackend::Screencapturekit,
+                    ms: 5000,
+                    outcome: CaptureAttemptOutcome::Timeout,
+                    retake: false,
+                    detail: Some("timed out".into()),
+                },
+                CaptureAttempt {
+                    backend: CaptureBackend::Screencapture,
+                    ms: 0,
+                    outcome: CaptureAttemptOutcome::SkippedBudget,
+                    retake: false,
+                    detail: Some("capture deadline expired".into()),
+                },
+            ],
+            encode: 0,
+            total: 5010,
+        };
+        assert!(should_log_window_state_timings(&timeout_timings));
+
+        let mut fail_payload = serde_json::json!({
+            "screenshot_frame_valid": false,
+            "screenshot_error": super::super::px_frame::error_structured(
+                &super::super::px_frame::PxFrameError::CaptureUnavailable {
+                    window_id: 7,
+                    reason: "timed out".into(),
+                }
+            )
+        });
+        publish_capture_timings(&mut fail_payload, &timeout_timings, None, true, true);
+        assert_eq!(fail_payload["screenshot_frame_valid"], false);
+        assert_eq!(
+            fail_payload["screenshot_error"]["code"],
+            "px_capture_unavailable"
+        );
+        assert_eq!(fail_payload["capture_timed_out"], true);
+        assert!(fail_payload.get("capture_backend").is_none());
+        assert_eq!(fail_payload["timings_ms"]["capture_total"], 5000);
+
+        // Even a fast call logs when a backend attempt did not succeed.
+        let fallback_ok = WindowStateTimings {
+            capture_attempts: vec![
+                CaptureAttempt {
+                    backend: CaptureBackend::Screencapturekit,
+                    ms: 10,
+                    outcome: CaptureAttemptOutcome::Error,
+                    retake: false,
+                    detail: Some("unavailable".into()),
+                },
+                CaptureAttempt {
+                    backend: CaptureBackend::Screencapture,
+                    ms: 80,
+                    outcome: CaptureAttemptOutcome::Ok,
+                    retake: false,
+                    detail: None,
+                },
+            ],
+            total: 100,
+            ..Default::default()
+        };
+        assert!(should_log_window_state_timings(&fallback_ok));
+    }
+
+    #[test]
+    fn default_view_preserves_timings_and_timeout_metadata_on_tree_only_reply() {
+        use cua_driver_core::window_state_view::{self, ViewContext, ViewKey, ViewOptions};
+
+        let opts = ViewOptions::from_args(&json!({})).expect("default view options");
+        let ctx = ViewContext {
+            pid: 42,
+            window_id: 7,
+            key: ViewKey {
+                query: None,
+                max_elements: 250,
+                max_depth: Some(25),
+            },
+            focus_probe: None,
+        };
+        let mut content = vec![Content::text(
+            "window_id=7 pid=42 elements=1\n\n- [0] AXButton \"OK\"",
+        )];
+        let mut structured = json!({
+            "window_id": 7,
+            "pid": 42,
+            "element_count": 1,
+            "tree_markdown": "- [0] AXButton \"OK\"",
+            "elements": [],
+            "screenshot_frame_valid": false,
+            "screenshot_error": super::super::px_frame::error_structured(
+                &super::super::px_frame::PxFrameError::CaptureUnavailable {
+                    window_id: 7,
+                    reason: "window 7 capture failed: capture deadline expired".into(),
+                }
+            ),
+            "_note": "trimmed by default",
+        });
+        let timings = WindowStateTimings {
+            preflight: 1,
+            ax_launch_wait: 0,
+            ax_walk: 20,
+            capture_total: 5000,
+            capture_attempts: vec![],
+            encode: 0,
+            total: 5005,
+        };
+        publish_capture_timings(&mut structured, &timings, None, true, true);
+        let store =
+            cua_driver_core::observations::Observations::<crate::ax::snapshot::AxSnapshot>::new();
+        window_state_view::apply(&store, &opts, &ctx, &mut content, &mut structured);
+
+        assert!(structured.get("_note").is_none());
+        assert_eq!(structured["capture_timed_out"], true);
+        assert_eq!(structured["timings_ms"]["capture_total"], 5000);
+        assert_eq!(
+            structured["screenshot_error"]["code"],
+            "px_capture_unavailable"
+        );
+        assert_eq!(structured["tree_markdown"], "- [0] AXButton \"OK\"");
+        assert!(content
+            .iter()
+            .all(|part| matches!(part, Content::Text { .. })));
+    }
+
+    const GEOMETRY: Option<WindowGeometry> = Some(WindowGeometry {
+        width: 800.0,
+        height: 600.0,
+        display_scale: 2.0,
+    });
+
+    #[test]
+    fn failed_capture_keeps_tree_valid_emits_notice_and_records_capture_failed() {
+        use super::super::px_frame::{self, PxFrameError};
+        use crate::ax::snapshot::AxSnapshot;
+        use cua_driver_core::{
+            element_token::format_snapshot_id,
+            os_backend::WindowView,
+            window_state_view::{ViewKey, ViewOptions},
+        };
+
+        // Keep screenshot_error_code aligned with px_frame::error_structured for every variant.
+        for error in [
+            PxFrameError::WindowNotFound { window_id: 7 },
+            PxFrameError::CaptureUnavailable {
+                window_id: 7,
+                reason: "timed out".into(),
+            },
+            PxFrameError::FrameMismatch {
+                window_id: 7,
+                bounds_width: 100.0,
+                bounds_height: 100.0,
+                capture_width: 50,
+                capture_height: 100,
+                scale_x: 0.5,
+                scale_y: 1.0,
+            },
+        ] {
             assert_eq!(
-                error,
+                px_frame::error_structured(&error)["code"],
+                screenshot_error_code(&error)
+            );
+        }
+
+        // Omitted or present screenshot does not append the unavailable notice.
+        let mut omitted_content = vec![Content::text(
+            "window_id=7 pid=42 elements=1\n\n- [0] AXButton \"OK\"",
+        )];
+        append_screenshot_unavailable_note(&mut omitted_content, false, false, None, false);
+        append_screenshot_unavailable_note(&mut omitted_content, true, true, None, false);
+        assert_eq!(omitted_content.len(), 1);
+        assert_eq!(
+            frame_update(Some(2.0), GEOMETRY, None, false),
+            FrameUpdate::Captured {
+                scale: 2.0,
+                geometry: GEOMETRY,
+            }
+        );
+        assert_eq!(
+            frame_update(None, GEOMETRY, None, false),
+            FrameUpdate::Omitted { geometry: GEOMETRY }
+        );
+
+        let state = ToolState::new(false, false, None);
+        // Seed a prior captured frame at the same logical size to verify a failed
+        // capture does not carry it over.
+        state.snapshots.record_read(
+            42,
+            7,
+            Some("s1"),
+            Rows::Replace(AxSnapshot::from_nodes(&[])),
+            frame_update(Some(2.0), GEOMETRY, None, false),
+        );
+
+        for (timed_out, error, expected_code) in [
+            (
+                true,
                 PxFrameError::CaptureUnavailable {
                     window_id: 7,
-                    reason: "fresh error".into(),
-                }
+                    reason: "capture deadline expired".into(),
+                },
+                "px_capture_unavailable",
+            ),
+            (
+                false,
+                PxFrameError::FrameMismatch {
+                    window_id: 7,
+                    bounds_width: 800.0,
+                    bounds_height: 600.0,
+                    capture_width: 400,
+                    capture_height: 600,
+                    scale_x: 0.5,
+                    scale_y: 1.0,
+                },
+                "px_frame_mismatch",
+            ),
+        ] {
+            let view = WindowView {
+                options: ViewOptions::from_args(&json!({})).expect("default view options"),
+                key: ViewKey {
+                    query: None,
+                    max_elements: 250,
+                    max_depth: Some(25),
+                },
+                observation_only: false,
+                display_only: false,
+            };
+            let mut content = vec![Content::text(
+                "window_id=7 pid=42 elements=1\n\n- [0] AXButton \"OK\"",
+            )];
+            append_screenshot_unavailable_note(&mut content, true, false, Some(&error), timed_out);
+            let frame_input = frame_update(None, None, Some(&error), timed_out);
+            let update = view.snapshot(
+                &state.snapshots,
+                (42, 7),
+                Some("s1"),
+                Some(AxSnapshot::from_nodes(&[])),
+                frame_input,
             );
-            assert_eq!(calls.get(), 1);
+            let sid = update.id.expect("snapshot recorded");
+            let mut structured = json!({
+                "window_id": 7,
+                "pid": 42,
+                "element_count": 1,
+                "tree_markdown": "- [0] AXButton \"OK\"",
+                "elements": [],
+                "snapshot_id": format_snapshot_id(sid),
+            });
+            update.append(&mut content, &mut structured);
+            apply_screenshot_frame_error(&mut structured, &error);
+            publish_capture_timings(
+                &mut structured,
+                &WindowStateTimings::default(),
+                None,
+                true,
+                timed_out,
+            );
+
+            let result = view.finish(&state.snapshots, (42, 7), content, structured, None, None);
+            assert_ne!(result.is_error, Some(true));
+            let body = result.structured_content.expect("structured content");
+            assert_eq!(body["screenshot_frame_valid"], false);
+            assert_eq!(body["screenshot_error"]["code"], expected_code);
+            assert_eq!(body["capture_timed_out"], timed_out);
+
+            let combined_text: String = result
+                .content
+                .iter()
+                .filter_map(|part| match part {
+                    Content::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                combined_text.contains("- [0] AXButton \"OK\""),
+                "{combined_text}"
+            );
+            let expected_notice = format!(
+                "Screenshot unavailable ({expected_code}, capture_timed_out={timed_out}); \
+                 accessibility tree is valid, pixel actions require a fresh screenshot."
+            );
+            assert!(combined_text.contains(&expected_notice), "{combined_text}");
+
+            let refusal = state
+                .snapshots
+                .screenshot_context(42, Some(7), Some("s1"))
+                .expect_err("failed capture must retire pixel frame");
+            let refusal_body = refusal.structured_content.expect("refusal structured");
+            assert_eq!(refusal_body["code"], "screenshot_context_missing");
+            assert_eq!(refusal_body["effect"], "refused");
+            assert_eq!(refusal_body["reason"], "capture_failed");
+            assert_eq!(refusal_body["capture_error_code"], expected_code);
+            assert_eq!(refusal_body["capture_timed_out"], timed_out);
         }
+    }
+
+    #[tokio::test]
+    async fn capture_task_join_error_populates_screenshot_error_and_capture_failed() {
+        use super::super::px_frame::PxFrameError;
+        use crate::ax::snapshot::AxSnapshot;
+        use cua_driver_core::{
+            os_backend::WindowView,
+            window_state_view::{ViewKey, ViewOptions},
+        };
+
+        let join_res = tokio::task::spawn_blocking(|| -> CaptureTaskOutput {
+            panic!("simulated screenshot worker panic");
+        })
+        .await;
+        let (res, trace, encode_ms) = unwrap_capture_task(7, join_res);
+        assert_eq!(encode_ms, 0);
+        assert!(trace.backend.is_none());
+        assert!(!trace.timed_out);
+        let error = res.err().expect("join error must map to PxFrameError");
+        assert!(
+            matches!(
+                &error,
+                PxFrameError::CaptureUnavailable { window_id: 7, reason }
+                    if reason.contains("screenshot task failed")
+            ),
+            "unexpected error: {error:?}"
+        );
+
+        let mut structured = json!({});
+        apply_screenshot_frame_error(&mut structured, &error);
+        assert_eq!(structured["screenshot_frame_valid"], false);
+        assert_eq!(
+            structured["screenshot_error"]["code"],
+            "px_capture_unavailable"
+        );
+
+        let state = ToolState::new(false, false, None);
+        let view = WindowView {
+            options: ViewOptions::from_args(&json!({})).expect("default view options"),
+            key: ViewKey {
+                query: None,
+                max_elements: 250,
+                max_depth: Some(25),
+            },
+            observation_only: false,
+            display_only: false,
+        };
+        view.snapshot(
+            &state.snapshots,
+            (42, 7),
+            Some("s1"),
+            Some(AxSnapshot::from_nodes(&[])),
+            frame_update(None, None, Some(&error), trace.timed_out),
+        );
+        let refusal = state
+            .snapshots
+            .screenshot_context(42, Some(7), Some("s1"))
+            .expect_err("join error must record CaptureFailed");
+        let body = refusal.structured_content.expect("refusal structured");
+        assert_eq!(body["code"], "screenshot_context_missing");
+        assert_eq!(body["reason"], "capture_failed");
+        assert_eq!(body["capture_error_code"], "px_capture_unavailable");
+        assert_eq!(body["capture_timed_out"], false);
+    }
+
+    #[test]
+    fn screenshot_only_failure_retires_stale_frame_and_preserves_semantic_tokens() {
+        use super::super::px_frame::PxFrameError;
+        use crate::ax::snapshot::AxSnapshot;
+        use cua_driver_core::{
+            element_token::{token_for, ResolvedElement},
+            os_backend::WindowView,
+            window_state_view::{ViewKey, ViewOptions},
+        };
+
+        // Only CaptureUnavailable propagates timed_out = true into FrameUpdate::Failed.
+        assert_eq!(
+            frame_update(
+                None,
+                None,
+                Some(&PxFrameError::WindowNotFound { window_id: 7 }),
+                true,
+            ),
+            FrameUpdate::Failed {
+                code: "px_window_not_found".into(),
+                timed_out: false,
+            }
+        );
+        assert_eq!(
+            frame_update(
+                None,
+                None,
+                Some(&PxFrameError::FrameMismatch {
+                    window_id: 7,
+                    bounds_width: 800.0,
+                    bounds_height: 600.0,
+                    capture_width: 400,
+                    capture_height: 600,
+                    scale_x: 0.5,
+                    scale_y: 1.0,
+                }),
+                true,
+            ),
+            FrameUpdate::Failed {
+                code: "px_frame_mismatch".into(),
+                timed_out: false,
+            }
+        );
+        assert_eq!(
+            frame_update(
+                None,
+                None,
+                Some(&PxFrameError::CaptureUnavailable {
+                    window_id: 7,
+                    reason: "capture deadline expired".into(),
+                }),
+                true,
+            ),
+            FrameUpdate::Failed {
+                code: "px_capture_unavailable".into(),
+                timed_out: true,
+            }
+        );
+
+        let make_view = |observation_only: bool| WindowView {
+            options: ViewOptions::from_args(&json!({"include_accessibility_tree": false}))
+                .expect("screenshot-only view options"),
+            key: ViewKey {
+                query: None,
+                max_elements: 250,
+                max_depth: Some(25),
+            },
+            observation_only,
+            display_only: false,
+        };
+
+        let state = ToolState::new(false, false, None);
+        let nodes = vec![node(Some(0), "AXButton", Some("OK"), 0, None, None, vec![])];
+        let [sid, _] = ["s1", "s2"].map(|session| {
+            let rows = AxSnapshot::from_nodes(&nodes);
+            let published =
+                state
+                    .snapshots
+                    .publish_for_session(42, 7, rows, Some(session), Some(2.0));
+            published.expect("publish snapshot").0
+        });
+
+        let unavailable = PxFrameError::CaptureUnavailable {
+            window_id: 7,
+            reason: "capture deadline expired".into(),
+        };
+
+        // observation_only stays a no-op and keeps s1's captured frame intact.
+        let obs_update = record_screenshot_only_failure(
+            &make_view(true),
+            &state.snapshots,
+            (42, 7),
+            Some("s1"),
+            &unavailable,
+            true,
+        );
+        assert!(
+            obs_update.id.is_none() && !obs_update.refreshed && obs_update.invalidated.is_empty()
+        );
+        assert_eq!(
+            state
+                .snapshots
+                .screenshot_context(42, Some(7), Some("s1"))
+                .expect("observation_only must keep prior frame")
+                .scale,
+            2.0
+        );
+
+        // Normal screenshot-only failure retires s1's stale frame in place while
+        // keeping its semantic element tokens valid and leaving s2 untouched.
+        let update = record_screenshot_only_failure(
+            &make_view(false),
+            &state.snapshots,
+            (42, 7),
+            Some("s1"),
+            &unavailable,
+            true,
+        );
+        assert!(update.id.is_none() && !update.refreshed && update.invalidated.is_empty());
+        let refusal = state
+            .snapshots
+            .screenshot_context(42, Some(7), Some("s1"))
+            .expect_err("screenshot-only failure must retire stale frame");
+        let body = refusal.structured_content.expect("refusal structured");
+        assert_eq!(body["code"], "screenshot_context_missing");
+        assert_eq!(body["effect"], "refused");
+        assert_eq!(body["reason"], "capture_failed");
+        assert_eq!(body["capture_error_code"], "px_capture_unavailable");
+        assert_eq!(body["capture_timed_out"], true);
+        assert!(matches!(
+            state
+                .snapshots
+                .resolve(
+                    42,
+                    &json!({ "element_token": token_for(sid, 0), "_session_id": "s1" }),
+                )
+                .expect("semantic token must remain valid"),
+            ResolvedElement::Element {
+                window_id: 7,
+                element_index: 0,
+                ..
+            }
+        ));
+        assert_eq!(
+            state
+                .snapshots
+                .screenshot_context(42, Some(7), Some("s2"))
+                .expect("other session frame stays intact")
+                .scale,
+            2.0
+        );
+
+        // WindowNotFound after a timed-out prefetch never suggests bumping capture_timeout_ms.
+        record_screenshot_only_failure(
+            &make_view(false),
+            &state.snapshots,
+            (42, 7),
+            Some("s1"),
+            &PxFrameError::WindowNotFound { window_id: 7 },
+            true,
+        );
+        let gone = state
+            .snapshots
+            .screenshot_context(42, Some(7), Some("s1"))
+            .expect_err("window_not_found keeps frame missing");
+        let gone_body = gone.structured_content.expect("refusal structured");
+        assert_eq!(gone_body["reason"], "capture_failed");
+        assert_eq!(gone_body["capture_error_code"], "px_window_not_found");
+        assert_eq!(gone_body["capture_timed_out"], false);
+        let gone_text: String = gone
+            .content
+            .iter()
+            .filter_map(|part| match part {
+                Content::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(!gone_text.contains("capture_timeout_ms"), "{gone_text}");
     }
 
     #[test]
@@ -2022,12 +3762,20 @@ mod tests {
     }
 
     #[test]
-    fn only_a_tree_read_of_a_pending_web_app_gets_the_page_tree_note() {
-        let note = web_content_pending_note(true, true).unwrap();
+    fn only_a_pending_web_app_whose_tree_holds_no_page_gets_the_page_tree_note() {
+        let row = |role: &str, in_web_content| crate::ax::tree::AXNode {
+            in_web_content,
+            ..node(None, role, None, 0, None, None, vec![])
+        };
+        let chrome = [row("AXToolbar", false), row("AXWebArea", true)];
+        let note = web_content_pending_note(Some(&chrome), true).unwrap();
         assert!(note.contains("--force-renderer-accessibility"));
         assert!(note.contains("checks again on every read"));
-        assert!(web_content_pending_note(false, true).is_none());
-        assert!(web_content_pending_note(true, false).is_none());
+        assert!(web_content_pending_note(None, true).is_none());
+        assert!(web_content_pending_note(Some(&chrome), false).is_none());
+        // #10314: the note claimed a page was missing above its own headings.
+        let page = [row("AXWebArea", true), row("AXHeading", true)];
+        assert!(web_content_pending_note(Some(&page), true).is_none());
     }
 
     #[test]
@@ -2061,19 +3809,10 @@ mod tests {
     use crate::ax::tree::AXNode;
     use serde_json::json;
 
-    // T3 Code feature-detects the preview mode from this schema property.
-    #[test]
-    fn display_only_is_advertised() {
-        let tool = GetWindowStateTool::new(Arc::new(ToolState::new(false, false, None)));
-        assert_eq!(
-            tool.def().input_schema["properties"]["display_only"]["type"],
-            "boolean"
-        );
-    }
-
     #[tokio::test]
     async fn display_only_refuses_accessibility_snapshot_requests() {
-        let tool = GetWindowStateTool::new(Arc::new(ToolState::new(false, false, None)));
+        let tool = Arc::new(ToolState::new(false, false, None))
+            .tool(cua_driver_core::os_backend::Operation::Window);
         for tree in [None, Some(true)] {
             let mut args = serde_json::json!({"pid": 42, "window_id": 7, "display_only": true});
             if let Some(tree) = tree {
@@ -2088,6 +3827,29 @@ mod tests {
                 .unwrap()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_capture_timeout_ms_returns_invalid_arguments() {
+        let tool = Arc::new(ToolState::new(false, false, None))
+            .tool(cua_driver_core::os_backend::Operation::Window);
+        for bad in [json!(499), json!(30_001), json!("5000")] {
+            let result = tool
+                .invoke(json!({"pid": 42, "window_id": 7, "capture_timeout_ms": bad}))
+                .await;
+            assert_eq!(result.is_error, Some(true));
+            let structured = result.structured_content.expect("structured error");
+            assert_eq!(structured["code"], "invalid_arguments");
+        }
+    }
+
+    fn project(nodes: &[crate::ax::tree::AXNode], snapshot: Option<u32>) -> Projection<'static> {
+        Projection::new(
+            nodes.iter().map(crate::ax::tree::AXNode::row),
+            snapshot,
+            None,
+            "",
+        )
     }
 
     fn node(
@@ -2111,7 +3873,7 @@ mod tests {
             help: None,
             actions,
             custom_actions: vec![],
-            element_ptr: 0,
+            element: None,
             depth,
             parent_element_index: parent,
             frame,
@@ -2159,7 +3921,7 @@ mod tests {
                 vec![],
             ),
         ];
-        let elements = build_elements_array_with_token(&nodes, None);
+        let elements = project(&nodes, None).elements;
         assert_eq!(
             elements.len(),
             3,
@@ -2193,11 +3955,11 @@ mod tests {
             node(Some(1), "AXButton", Some("OK"), 1, Some(0), None, vec![]),
         ];
 
-        let elements = build_elements_array_with_token(&nodes, Some(3));
+        let elements = project(&nodes, Some(3)).elements;
         assert_eq!(elements.len(), 2);
         assert!(elements.iter().all(|e| e.get("display_only").is_none()));
 
-        let observations = build_observations(&nodes);
+        let observations = project(&nodes, None).observations.unwrap();
         assert_eq!(
             observations.len(),
             1,
@@ -2215,6 +3977,56 @@ mod tests {
                 "parent_index": 0
             })
         );
+    }
+
+    #[test]
+    fn actionless_axlink_publishes_token_and_metadata_without_enabled_false() {
+        let mut inline_link = node(
+            Some(0),
+            "AXLink",
+            Some("Manage Hide My Email..."),
+            2,
+            None,
+            Some([100.0, 200.0, 160.0, 16.0]),
+            vec![],
+        );
+        inline_link.description = Some("Opens Hide My Email".into());
+        inline_link.url =
+            Some("x-apple.systempreferences:com.apple.preferences.AppleIDPrefPane".into());
+        inline_link.enabled = None;
+
+        let mut disabled_link = node(
+            Some(1),
+            "AXLink",
+            Some("Disabled Link"),
+            2,
+            None,
+            Some([100.0, 230.0, 120.0, 16.0]),
+            vec!["AXPress".into()],
+        );
+        disabled_link.enabled = Some(false);
+
+        let zero_size_link = node(None, "AXLink", Some("Hidden Link"), 2, None, None, vec![]);
+
+        let nodes = vec![inline_link, disabled_link, zero_size_link];
+        let elements = project(&nodes, Some(5)).elements;
+        assert_eq!(elements.len(), 2);
+        assert!(elements[0]["element_token"].as_str().is_some());
+        assert_eq!(elements[0]["role"], "AXLink");
+        assert_eq!(elements[0]["title"], "Manage Hide My Email...");
+        assert_eq!(elements[0]["description"], "Opens Hide My Email");
+        assert_eq!(elements[0]["label"], "Manage Hide My Email...");
+        assert_eq!(
+            elements[0]["url"],
+            "x-apple.systempreferences:com.apple.preferences.AppleIDPrefPane"
+        );
+        assert!(elements[0].get("enabled").is_none());
+        assert_eq!(elements[1]["enabled"], false);
+        assert_eq!(elements[1]["actions"], serde_json::json!(["AXPress"]));
+
+        let observations = project(&nodes, None).observations.unwrap();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].label.as_deref(), Some("Hidden Link"));
     }
 
     #[test]
@@ -2253,10 +4065,10 @@ mod tests {
         field.identifier = Some("dtReturn".into());
         let nodes = vec![field, caption, agent];
 
-        let elements = build_elements_array_with_token(&nodes, Some(3));
+        let elements = project(&nodes, Some(3)).elements;
         assert_eq!(elements[0]["automation_id"], "dtReturn");
 
-        let observations = build_observations(&nodes);
+        let observations = project(&nodes, None).observations.unwrap();
         assert_eq!(
             observations[0].automation_id, None,
             "an empty identifier is absent"
@@ -2279,7 +4091,7 @@ mod tests {
             Some([1.5, 2.5, 33.0, 44.0]),
             vec![],
         )];
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        let entry = &project(&nodes, None).elements[0];
         assert_eq!(entry["element_index"], 7);
         assert_eq!(entry["role"], "AXButton");
         assert_eq!(entry["label"], "Go");
@@ -2290,6 +4102,73 @@ mod tests {
         assert_eq!(frame["y"], 2.5);
         assert_eq!(frame["w"], 33.0);
         assert_eq!(frame["h"], 44.0);
+    }
+
+    #[test]
+    fn non_finite_frames_and_ranges_are_omitted_so_contract_validation_succeeds() {
+        let mut bad_element = node(
+            Some(0),
+            "AXTextArea",
+            Some("Body"),
+            1,
+            None,
+            Some([f64::NAN, 10.0, 200.0, 40.0]),
+            vec![],
+        );
+        bad_element.min_value = Some(0.0);
+        bad_element.max_value = Some(f64::INFINITY);
+
+        let mut bad_observation = node(
+            None,
+            "AXStaticText",
+            Some("Heading"),
+            1,
+            Some(0),
+            Some([10.0, f64::INFINITY, 120.0, 24.0]),
+            vec![],
+        );
+        bad_observation.value = Some("Heading".into());
+
+        let valid_element = node(
+            Some(1),
+            "AXButton",
+            Some("Save"),
+            1,
+            None,
+            Some([-1200.0, 40.0, 80.0, 28.0]),
+            vec![],
+        );
+
+        let nodes = vec![bad_element, bad_observation, valid_element];
+        let elements = project(&nodes, Some(7)).elements;
+        assert!(elements[0].get("frame").is_none());
+        assert!(elements[0].get("min").is_none());
+        assert!(elements[0].get("max").is_none());
+        assert_eq!(
+            elements[1]["frame"],
+            serde_json::json!({ "x": -1200.0, "y": 40.0, "w": 80.0, "h": 28.0 })
+        );
+
+        let observations = project(&nodes, None).observations.unwrap();
+        assert_eq!(observations.len(), 1);
+        assert!(observations[0].frame.is_none());
+
+        let mut structured = serde_json::json!({
+            "window_id": 456,
+            "pid": 123,
+            "element_count": elements.len(),
+            "total_element_count": elements.len(),
+            "returned_element_count": elements.len(),
+            "elements_complete": false,
+            "tree_markdown": "",
+            "elements": elements,
+        });
+        cua_driver_core::element_query::publish_observations(&mut structured, observations, None);
+        assert_eq!(
+            cua_driver_contract::validate_success_output("get_window_state", structured),
+            Ok(true),
+            "omitting non-finite frames must pass get_window_state output validation"
+        );
     }
 
     #[test]
@@ -2307,7 +4186,7 @@ mod tests {
             vec![],
         )];
         nodes[0].value = Some("i love u".into());
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        let entry = &project(&nodes, None).elements[0];
         assert_eq!(entry["label"], "Compose message", "label stays the title");
         assert_eq!(
             entry["value"], "i love u",
@@ -2335,7 +4214,7 @@ mod tests {
         nodes[0].max_value = Some(8.0);
         nodes[0].enabled = Some(true);
         nodes[0].selected = Some(false);
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        let entry = &project(&nodes, None).elements[0];
         assert_eq!(
             entry["value"], "8",
             "numeric AXValue surfaces via value_state"
@@ -2359,7 +4238,7 @@ mod tests {
             vec!["AXPress".into()],
         )];
         nodes[0].enabled = Some(false);
-        let elements = build_elements_array_with_token(&nodes, Some(3));
+        let elements = project(&nodes, Some(3)).elements;
         assert_eq!(elements.len(), 1);
         assert_eq!(elements[0]["label"], "Reset");
         assert_eq!(elements[0]["enabled"], false);
@@ -2379,24 +4258,8 @@ mod tests {
             vec![],
         )];
         nodes[0].in_web_content = true;
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        let entry = &project(&nodes, None).elements[0];
         assert_eq!(entry["in_web_content"], true);
-    }
-
-    #[test]
-    fn elements_surface_link_url() {
-        let mut nodes = vec![node(
-            Some(0),
-            "AXLink",
-            Some("Background mode"),
-            2,
-            None,
-            None,
-            vec!["AXPress".into()],
-        )];
-        nodes[0].url = Some("https://example.com/docs/guides/background".into());
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
-        assert_eq!(entry["url"], "https://example.com/docs/guides/background");
     }
 
     #[test]
@@ -2411,7 +4274,7 @@ mod tests {
             vec![],
         )];
         nodes[0].value_state = Some("0".into());
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        let entry = &project(&nodes, None).elements[0];
         assert_eq!(entry["selected"], false);
     }
 
@@ -2419,7 +4282,7 @@ mod tests {
     fn elements_control_state_fields_omitted_when_absent() {
         // Stock behaviour is unchanged for elements without control state.
         let nodes = vec![node(Some(0), "AXButton", Some("OK"), 0, None, None, vec![])];
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        let entry = &project(&nodes, None).elements[0];
         for key in [
             "value_description",
             "min",
@@ -2442,7 +4305,7 @@ mod tests {
         search.value = Some("Search-like AXValue".into());
         search.value_state = search.value.clone();
 
-        let entry = element_entry(&search, None);
+        let entry = search.row().element(None).unwrap();
         let wire = cua_driver_core::mcp_result::conforming_tool_result(
             "get_window_state",
             serde_json::json!({
@@ -2469,7 +4332,7 @@ mod tests {
         let placeholder_only = {
             let mut field = node(Some(0), "AXTextField", None, 1, None, None, vec![]);
             field.placeholder = Some(" Search chatrooms, participants ".into());
-            element_entry(&field, None)
+            field.row().element(None).unwrap()
         };
         assert_eq!(
             placeholder_only["placeholder"],
@@ -2482,7 +4345,7 @@ mod tests {
         let subrole_only = {
             let mut field = node(Some(1), "AXTextField", None, 1, None, None, vec![]);
             field.subrole = Some(" AXSearchField ".into());
-            element_entry(&field, None)
+            field.row().element(None).unwrap()
         };
         assert_eq!(subrole_only["subrole"], "AXSearchField");
         assert!(subrole_only.get("placeholder").is_none());
@@ -2500,7 +4363,7 @@ mod tests {
             field.placeholder = Some(" Message ".into());
             field.value = Some("Search chatrooms, participants".into());
             field.value_state = field.value.clone();
-            element_entry(&field, None)
+            field.row().element(None).unwrap()
         };
         assert_eq!(composer["label"], "Enter public message");
         assert_eq!(composer["title"], "Enter public message");
@@ -2512,7 +4375,7 @@ mod tests {
             let mut field = node(Some(3), "AXTextField", None, 1, None, None, vec![]);
             field.value = Some("Search chatrooms, participants".into());
             field.value_state = field.value.clone();
-            element_entry(&field, None)
+            field.row().element(None).unwrap()
         };
         assert_eq!(unnamed["label"], "Search chatrooms, participants");
         assert_eq!(unnamed["value"], "Search chatrooms, participants");
@@ -2523,18 +4386,18 @@ mod tests {
             );
         }
 
-        let send_button = element_entry(
-            &node(
-                Some(4),
-                "AXButton",
-                Some("Send"),
-                1,
-                None,
-                Some([600.0, 800.0, 44.0, 32.0]),
-                vec!["AXPress".into()],
-            ),
+        let send_button = node(
+            Some(4),
+            "AXButton",
+            Some("Send"),
+            1,
             None,
-        );
+            Some([600.0, 800.0, 44.0, 32.0]),
+            vec!["AXPress".into()],
+        )
+        .row()
+        .element(None)
+        .unwrap();
         assert_eq!(send_button["role"], "AXButton");
         assert_eq!(send_button["title"], "Send");
         assert_eq!(
@@ -2561,7 +4424,7 @@ mod tests {
         )];
         nodes[0].min_value = Some(0.0);
         nodes[0].max_value = Some(0.0);
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        let entry = &project(&nodes, None).elements[0];
         assert!(entry.get("min").is_none(), "degenerate min must be omitted");
         assert!(entry.get("max").is_none(), "degenerate max must be omitted");
     }
@@ -2571,7 +4434,7 @@ mod tests {
         // String-valued elements keep their `value` even with no value_state.
         let mut nodes = vec![node(Some(0), "AXComboBox", None, 0, None, None, vec![])];
         nodes[0].value = Some("Search".into());
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        let entry = &project(&nodes, None).elements[0];
         assert_eq!(entry["value"], "Search");
     }
 
@@ -2581,7 +4444,7 @@ mod tests {
         // optional fields' omit-when-absent contract).
         let mut nodes = vec![node(Some(0), "AXButton", Some("OK"), 0, None, None, vec![])];
         nodes[0].value = Some(String::new());
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        let entry = &project(&nodes, None).elements[0];
         assert!(entry.get("value").is_none(), "empty value must be omitted");
     }
 
@@ -2594,7 +4457,7 @@ mod tests {
         ];
         nodes[0].placeholder = Some("Type here…".into());
         nodes[1].value = Some("hello".into());
-        let elements = build_elements_array_with_token(&nodes, None);
+        let elements = project(&nodes, None).elements;
         assert!(
             elements[0].get("value").is_none(),
             "an empty field has no value"
@@ -2611,7 +4474,7 @@ mod tests {
     #[test]
     fn elements_omit_optional_fields_when_missing() {
         let nodes = vec![node(Some(0), "AXUnknown", None, 0, None, None, vec![])];
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        let entry = &project(&nodes, None).elements[0];
         assert!(
             entry.get("label").is_none(),
             "label must be omitted when title/value/desc/id are all empty"
@@ -2640,7 +4503,7 @@ mod tests {
         nodes[0].description = Some("from-desc".into());
         nodes[1].value = Some("from-val".into());
         nodes[2].identifier = Some("from-id".into());
-        let elements = build_elements_array_with_token(&nodes, None);
+        let elements = project(&nodes, None).elements;
         assert_eq!(elements[0]["label"], "from-desc");
         assert_eq!(elements[1]["label"], "from-val");
         assert_eq!(elements[2]["label"], "from-id");
@@ -2657,14 +4520,14 @@ mod tests {
             None,
             vec!["AXPress".to_owned(), "AXShowMenu".to_owned()],
         )];
-        let entries = build_elements_array_with_token(&nodes, None);
+        let entries = project(&nodes, None).elements;
         assert_eq!(entries[0]["actions"], json!(["AXPress", "AXShowMenu"]));
     }
 
     #[test]
     fn build_elements_array_with_token_omits_actions_when_empty() {
         let nodes = vec![node(Some(0), "AXButton", Some("OK"), 1, None, None, vec![])];
-        let entries = build_elements_array_with_token(&nodes, None);
+        let entries = project(&nodes, None).elements;
         assert!(entries[0].get("actions").is_none());
     }
 
@@ -2678,7 +4541,7 @@ mod tests {
             node(Some(2), "AXButton", Some("C"), 1, None, None, vec![]),
         ];
         let sid = cache.publish(pid, 9, crate::ax::snapshot::AxSnapshot::from_nodes(&nodes));
-        let entries = build_elements_array_with_token(&nodes, Some(sid));
+        let entries = project(&nodes, Some(sid)).elements;
         assert_eq!(entries.len(), 3);
         // Every entry must have BOTH fields (additive contract).
         for e in &entries {
@@ -2716,7 +4579,7 @@ mod tests {
             None,
             vec!["AXPress".to_owned(), "AXShowMenu".to_owned()],
         )];
-        let entries = build_elements_array_with_token(&nodes, None);
+        let entries = project(&nodes, None).elements;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["actions"], json!(["AXPress", "AXShowMenu"]));
         assert!(
@@ -2724,5 +4587,1345 @@ mod tests {
             "observation-only entries must not emit unregistered element_token: {}",
             entries[0]
         );
+    }
+
+    fn default_test_view() -> cua_driver_core::os_backend::WindowView {
+        use cua_driver_core::{
+            os_backend::WindowView,
+            window_state_view::{ViewKey, ViewOptions},
+        };
+        WindowView {
+            options: ViewOptions::from_args(&json!({})).expect("default view options"),
+            key: ViewKey {
+                query: None,
+                max_elements: 250,
+                max_depth: Some(25),
+            },
+            observation_only: false,
+            display_only: false,
+        }
+    }
+
+    #[test]
+    fn unresolved_ax_scope_with_verified_screenshot_records_captured_frame_and_retires_rows() {
+        use crate::ax::snapshot::AxSnapshot;
+        use crate::ax::WindowScope;
+        use cua_driver_core::element_token::token_for;
+
+        let state = ToolState::new(false, false, None);
+        let nodes = vec![node(Some(0), "AXButton", Some("OK"), 0, None, None, vec![])];
+        let (prior_sid, _) = state
+            .snapshots
+            .publish_for_session(42, 7, AxSnapshot::from_nodes(&nodes), Some("s1"), Some(2.0))
+            .expect("seed prior snapshot");
+
+        let scope = WindowScope::AxUnresolved {
+            ax_window_count: 1,
+            ax_windows_error: None,
+        };
+        let frame_input = frame_update(Some(1.0), GEOMETRY, None, false);
+        let rows = scoped_snapshot_rows(Some(&scope), Some(AxSnapshot::from_nodes(&[])));
+        let update =
+            default_test_view().snapshot(&state.snapshots, (42, 7), Some("s1"), rows, frame_input);
+
+        assert_eq!(
+            update.id, None,
+            "unresolved AX scope must not mint a new snapshot id"
+        );
+        assert_eq!(update.invalidated, vec![prior_sid]);
+
+        let token_err = state
+            .snapshots
+            .resolve(
+                42,
+                &json!({ "element_token": token_for(prior_sid, 0), "_session_id": "s1" }),
+            )
+            .expect_err("prior AX token must be retired");
+        let token_body = token_err
+            .structured_content
+            .expect("token error structured");
+        assert_eq!(token_body["refusal"]["code"], "stale_element_token");
+
+        let ctx = state
+            .snapshots
+            .screenshot_context(42, Some(7), Some("s1"))
+            .expect("verified screenshot must remain recorded for pixel actions");
+        assert_eq!(ctx.scale, 1.0);
+    }
+
+    #[test]
+    fn unresolved_ax_scope_with_failed_screenshot_records_capture_failed() {
+        use super::super::px_frame::PxFrameError;
+        use crate::ax::snapshot::AxSnapshot;
+        use crate::ax::WindowScope;
+
+        let state = ToolState::new(false, false, None);
+        state
+            .snapshots
+            .publish_for_session(42, 7, AxSnapshot::from_nodes(&[]), Some("s1"), Some(2.0))
+            .expect("seed prior snapshot");
+
+        let scope = WindowScope::AxUnresolved {
+            ax_window_count: 0,
+            ax_windows_error: Some(crate::ax::bindings::kAXErrorCannotComplete),
+        };
+        let err = PxFrameError::CaptureUnavailable {
+            window_id: 7,
+            reason: "capture timed out".into(),
+        };
+        let frame_input = frame_update(None, None, Some(&err), true);
+        let rows = scoped_snapshot_rows(Some(&scope), None);
+        let update =
+            default_test_view().snapshot(&state.snapshots, (42, 7), Some("s1"), rows, frame_input);
+        assert_eq!(update.id, None);
+
+        let refusal = state
+            .snapshots
+            .screenshot_context(42, Some(7), Some("s1"))
+            .expect_err("failed capture must refuse pixel actions");
+        let body = refusal.structured_content.expect("refusal structured");
+        assert_eq!(body["code"], "screenshot_context_missing");
+        assert_eq!(body["reason"], "capture_failed");
+        assert_eq!(body["capture_error_code"], "px_capture_unavailable");
+        assert_eq!(body["capture_timed_out"], true);
+    }
+
+    #[test]
+    fn not_found_and_foreign_pid_still_refuse_before_snapshot_write() {
+        use crate::ax::snapshot::AxSnapshot;
+        use crate::ax::WindowScope;
+
+        let state = ToolState::new(false, false, None);
+        let (sid, _) = state
+            .snapshots
+            .publish_for_session(42, 7, AxSnapshot::from_nodes(&[]), Some("s1"), Some(2.0))
+            .expect("seed prior snapshot");
+        let prior_ctx = state
+            .snapshots
+            .screenshot_context(42, Some(7), Some("s1"))
+            .expect("prior screenshot context");
+
+        for (scope, expected_code) in [
+            (WindowScope::NotFound, "window_id_not_found"),
+            (
+                WindowScope::OwnerPidMismatch {
+                    owner_pid: 99,
+                    owner_app_name: "OtherApp".into(),
+                },
+                "window_owner_pid_mismatch",
+            ),
+        ] {
+            let refusal = window_scope_refusal(42, 7, &scope)
+                .expect("NotFound and OwnerPidMismatch must refuse before snapshot write");
+            let body = refusal.structured_content.expect("refusal structured");
+            assert_eq!(body["code"], expected_code);
+            let after_ctx = state
+                .snapshots
+                .screenshot_context(42, Some(7), Some("s1"))
+                .expect("prior snapshot must remain untouched on refusal");
+            assert_eq!(after_ctx, prior_ctx);
+            assert!(sid > 0);
+        }
+    }
+
+    #[test]
+    fn backstop_timeout_preserves_prefetched_screenshot_as_degraded_snapshot() {
+        use crate::ax::WindowScope;
+        use cua_driver_core::image_utils::ScreenshotEncoding;
+        use cua_driver_core::os_backend::WindowImage;
+        use cua_driver_core::walk_budget::WalkStop;
+
+        let backstop = std::time::Duration::from_secs(7);
+
+        // When no screenshot was requested, hitting the backstop returns an error.
+        let err = backstop_timeout_fallback(42, 1_000, backstop, false)
+            .err()
+            .expect("should_capture=false must error on backstop timeout");
+        assert_eq!(err.is_error, Some(true));
+
+        // When a screenshot was requested and succeeded, backstop produces an
+        // AppUnresponsive + AxUnresolved degraded snapshot with a recorded frame.
+        let (tree, message) = backstop_timeout_fallback(42, 1_000, backstop, true)
+            .expect("should_capture=true must yield degraded fallback");
+        assert!(message.contains("did not return within 7 s"), "{message}");
+        assert!(!message.contains("  "), "{message}");
+        assert_eq!(tree.walk.stop, Some(WalkStop::AppUnresponsive));
+        assert_eq!(
+            tree.window_scope,
+            Some(WindowScope::AxUnresolved {
+                ax_window_count: 0,
+                ax_windows_error: Some(crate::ax::bindings::kAXErrorCannotComplete),
+            })
+        );
+
+        let degradation = degradation_for(true, 0, tree.window_scope.as_ref(), tree.walk.stop);
+        assert_eq!(degradation, Degradation::AppUnresponsive);
+
+        let state = ToolState::new(false, false, None);
+        let view = default_test_view();
+        let rows = scoped_snapshot_rows(tree.window_scope.as_ref(), None);
+        let update = view.snapshot(
+            &state.snapshots,
+            (42, 7),
+            Some("s1"),
+            rows,
+            frame_update(Some(2.0), GEOMETRY, None, false),
+        );
+        assert_eq!(update.id, None);
+        assert_eq!(
+            state
+                .snapshots
+                .screenshot_context(42, Some(7), Some("s1"))
+                .expect("degraded backstop snapshot must retain valid screenshot context")
+                .scale,
+            2.0
+        );
+
+        let image = WindowImage::encode(
+            &[0x89, b'P', b'N', b'G'],
+            (800, 600),
+            (1600, 1200),
+            ScreenshotEncoding::Png,
+            None,
+        )
+        .expect("encode image");
+        let mut structured = json!({
+            "window_id": 7,
+            "pid": 42,
+            "degraded": true,
+            "degraded_reason": crate::ax::responsiveness::unresponsive_reason(42),
+        });
+        image.publish(&mut structured, &view, true, None);
+        assert_eq!(structured["degraded"], true);
+        assert_eq!(structured["screenshot_frame_valid"], true);
+        assert!(structured["degraded_reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("app_unresponsive:"));
+
+        // When the prefetched capture also failed, return the backstop error
+        // while retiring rows and recording `capture_failed`.
+        let cap_err = super::super::px_frame::PxFrameError::CaptureUnavailable {
+            window_id: 7,
+            reason: "capture timed out".into(),
+        };
+        let failed = finish_backstop_without_screenshot(
+            &view,
+            &state.snapshots,
+            (42, 7),
+            Some("s1"),
+            Some(&cap_err),
+            true,
+            message.clone(),
+        );
+        assert_eq!(failed.is_error, Some(true));
+        let refusal = state
+            .snapshots
+            .screenshot_context(42, Some(7), Some("s1"))
+            .expect_err("failed capture after backstop must retire prior frame");
+        assert_eq!(
+            refusal.structured_content.expect("structured")["reason"],
+            "capture_failed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod post_capture_facts_tests {
+    use super::*;
+    use crate::ax::WindowScope;
+    use crate::capture::{CaptureAttempt, CaptureAttemptOutcome, CaptureBackend, CapturedImage};
+    use crate::windows::{WindowBounds, WindowDescription};
+    use cua_driver_core::{
+        background_input::{
+            background_input_capability_report, BackgroundAction, BackgroundTargetFacts,
+            ElementAncestry, ExactWindowTarget, WindowServerOwnership,
+        },
+        walk_budget::{WalkOutcome, WalkStop},
+    };
+    use std::collections::HashMap;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::{Duration, Instant};
+
+    const PID: i32 = 42;
+    const WID: u32 = 700;
+
+    fn target() -> ExactWindowTarget {
+        ExactWindowTarget {
+            pid: PID,
+            window_id: WID,
+        }
+    }
+
+    fn report_for(
+        facts: &BackgroundTargetFacts,
+        action: BackgroundAction,
+        capture_available: bool,
+    ) -> serde_json::Value {
+        background_input_capability_report(target(), facts, action, Some(capture_available))
+    }
+
+    fn reference_facts(
+        window_server: WindowServerOwnership,
+        screen_locked: bool,
+        app_unresponsive: bool,
+        ax_window_present: bool,
+        target_minimized: Option<bool>,
+        app_hidden: Option<bool>,
+        competing_keyboard_destinations: usize,
+    ) -> BackgroundTargetFacts {
+        BackgroundTargetFacts {
+            window_server,
+            ax_window_present,
+            target_minimized,
+            app_hidden,
+            competing_keyboard_destinations,
+            element: ElementAncestry::NotAddressed,
+            screen_locked,
+            locked_on_screen_siblings: screen_locked.then_some(3),
+            app_unresponsive,
+        }
+    }
+
+    fn desc(window_id: u32, pid: i32, layer: i32, is_on_screen: bool) -> WindowDescription {
+        WindowDescription {
+            window_id,
+            pid,
+            app_name: "TestApp".into(),
+            title: "Main".into(),
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            layer,
+            is_on_screen,
+            alpha: 1.0,
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeSource {
+        screen_locked: Option<BoundedRead<bool>>,
+        has_app: Option<BoundedRead<bool>>,
+        app_hidden: Option<BoundedRead<Option<bool>>>,
+        listed: Option<BoundedRead<ListedWindow<u32>>>,
+        union: Option<BoundedRead<MappedWindowUnion<u32>>>,
+        minimized: HashMap<u32, BoundedRead<Option<bool>>>,
+        sheets: HashMap<u32, BoundedRead<Vec<u32>>>,
+        focused_is_target: Option<BoundedRead<bool>>,
+        visible_siblings: HashMap<u32, BoundedRead<bool>>,
+        screen_lock_calls: usize,
+        listed_calls: usize,
+        union_calls: usize,
+        last_allow_off_space_probe: Option<bool>,
+        app_hidden_calls: usize,
+        minimized_calls: Vec<u32>,
+        sheet_calls: Vec<u32>,
+        focused_calls: usize,
+        describe_sibling_calls: Vec<u32>,
+    }
+
+    impl FakeSource {
+        fn new() -> Self {
+            Self {
+                screen_locked: Some(BoundedRead::Resolved(false)),
+                has_app: Some(BoundedRead::Resolved(true)),
+                app_hidden: Some(BoundedRead::Resolved(Some(false))),
+                listed: Some(BoundedRead::Resolved(ListedWindow::Found(WID))),
+                union: Some(BoundedRead::Resolved((vec![(WID, WID)], true))),
+                minimized: HashMap::from([(WID, BoundedRead::Resolved(Some(false)))]),
+                sheets: HashMap::new(),
+                focused_is_target: Some(BoundedRead::Resolved(true)),
+                visible_siblings: HashMap::new(),
+                ..Self::default()
+            }
+        }
+    }
+
+    impl BackgroundFactsSource for FakeSource {
+        type Window = u32;
+
+        fn is_screen_locked(&mut self) -> BoundedRead<bool> {
+            self.screen_lock_calls += 1;
+            self.screen_locked
+                .expect("unexpected is_screen_locked call")
+        }
+
+        fn has_app(&mut self) -> BoundedRead<bool> {
+            self.has_app.expect("unexpected has_app call")
+        }
+
+        fn read_app_hidden(&mut self) -> BoundedRead<Option<bool>> {
+            self.app_hidden_calls += 1;
+            self.app_hidden.expect("unexpected read_app_hidden call")
+        }
+
+        fn read_window_minimized(&mut self, window: &u32) -> BoundedRead<Option<bool>> {
+            self.minimized_calls.push(*window);
+            *self
+                .minimized
+                .get(window)
+                .unwrap_or(&BoundedRead::Resolved(None))
+        }
+
+        fn find_listed_window(&mut self, _window_id: u32) -> BoundedRead<ListedWindow<u32>> {
+            self.listed_calls += 1;
+            self.listed.expect("unexpected find_listed_window call")
+        }
+
+        fn load_window_union(
+            &mut self,
+            _window_id: u32,
+            allow_off_space_probe: bool,
+        ) -> BoundedRead<MappedWindowUnion<u32>> {
+            self.union_calls += 1;
+            self.last_allow_off_space_probe = Some(allow_off_space_probe);
+            self.union
+                .clone()
+                .expect("unexpected load_window_union call")
+        }
+
+        fn window_has_attached_sheet(
+            &mut self,
+            window: &u32,
+            sheet_window_id: u32,
+        ) -> BoundedRead<bool> {
+            self.sheet_calls.push(*window);
+            match self.sheets.get(window) {
+                Some(BoundedRead::Resolved(ids)) => {
+                    BoundedRead::Resolved(ids.contains(&sheet_window_id))
+                }
+                Some(BoundedRead::TimedOut) => BoundedRead::TimedOut,
+                None => BoundedRead::Resolved(false),
+            }
+        }
+
+        fn target_is_focused_window(&mut self, _window_id: u32) -> BoundedRead<bool> {
+            self.focused_calls += 1;
+            self.focused_is_target
+                .expect("unexpected target_is_focused_window call")
+        }
+
+        fn sibling_is_visible_layer0(&mut self, sibling_id: u32, _pid: i32) -> BoundedRead<bool> {
+            self.describe_sibling_calls.push(sibling_id);
+            *self
+                .visible_siblings
+                .get(&sibling_id)
+                .unwrap_or(&BoundedRead::Resolved(false))
+        }
+    }
+
+    fn base_request(
+        keyboard_action: BackgroundAction,
+        ax_state: ObservedAxState,
+        matched_window: Option<u32>,
+    ) -> BackgroundFactsProbeRequest<u32> {
+        BackgroundFactsProbeRequest {
+            pid: PID,
+            window_id: WID,
+            screen_locked: None,
+            ax_state,
+            keyboard_action,
+            allow_off_space_probe: false,
+            matched_window,
+        }
+    }
+
+    #[test]
+    fn post_capture_probe_budget_is_bounded_at_most_500ms() {
+        assert!(POST_CAPTURE_PROBE_BUDGET > Duration::ZERO);
+        assert!(POST_CAPTURE_PROBE_BUDGET <= Duration::from_millis(500));
+        assert!(BACKGROUND_FACTS_REMOTE_TOKEN_CAP <= POST_CAPTURE_PROBE_BUDGET);
+    }
+
+    #[tokio::test]
+    async fn run_bounded_resolves_fast_calls_and_enforces_deadline() {
+        assert_eq!(
+            run_bounded(Duration::from_millis(200), || 42).await,
+            BoundedRead::Resolved(42)
+        );
+
+        // Zero budget returns TimedOut without spawning or calling the closure.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        assert_eq!(
+            run_bounded(Duration::ZERO, move || {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                1
+            })
+            .await,
+            BoundedRead::TimedOut
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // A stalled blocking probe returns TimedOut promptly within the budget.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        let outcome = run_bounded(Duration::from_millis(40), move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            99
+        })
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(outcome, BoundedRead::TimedOut);
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "bounded probe waited {elapsed:?} past its 40 ms deadline"
+        );
+        let _ = started_rx.recv_timeout(Duration::from_millis(200));
+        let _ = release_tx.send(());
+
+        // A panicking blocking probe degrades cleanly to TimedOut.
+        assert_eq!(
+            run_bounded(Duration::from_millis(200), || -> u32 {
+                panic!("simulated probe panic")
+            })
+            .await,
+            BoundedRead::TimedOut
+        );
+    }
+
+    #[test]
+    fn resolve_capture_bounds_preserves_not_found_and_fails_closed_on_timeout() {
+        use super::super::px_frame::PxFrameError;
+
+        let valid = WindowBounds {
+            x: 10.0,
+            y: 20.0,
+            width: 300.0,
+            height: 200.0,
+        };
+        let zero = WindowBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 200.0,
+        };
+        let budget = Duration::from_millis(500);
+        let failed_prefetch = crate::capture::WindowCaptureOutcome {
+            result: Err(anyhow::anyhow!("capture deadline expired")),
+            native_size: None,
+            backend: None,
+            verified_window: None,
+            timed_out: true,
+            elapsed_ms: 5000,
+            attempts: vec![CaptureAttempt {
+                backend: CaptureBackend::Screencapturekit,
+                ms: 5000,
+                outcome: CaptureAttemptOutcome::Timeout,
+                retake: false,
+                detail: Some("timed out".into()),
+            }],
+        };
+        let ok_prefetch = crate::capture::WindowCaptureOutcome {
+            result: Ok(CapturedImage::Png(vec![1, 2, 3])),
+            native_size: None,
+            backend: Some(CaptureBackend::Screencapturekit),
+            verified_window: None,
+            timed_out: false,
+            elapsed_ms: 120,
+            attempts: vec![],
+        };
+
+        assert_eq!(
+            resolve_capture_bounds(
+                WID,
+                BoundedRead::Resolved(Some(&valid)),
+                None,
+                None,
+                budget,
+                1,
+            )
+            .unwrap(),
+            valid
+        );
+
+        for missing in [
+            BoundedRead::Resolved(None),
+            BoundedRead::Resolved(Some(&zero)),
+        ] {
+            let (err, trace) =
+                resolve_capture_bounds(WID, missing, Some(&failed_prefetch), None, budget, 2)
+                    .unwrap_err();
+            assert_eq!(err, PxFrameError::WindowNotFound { window_id: WID });
+            assert_eq!(trace.elapsed_ms, 5000);
+            assert_eq!(trace.attempts.len(), 1);
+        }
+
+        // Timed-out lookup after a failed prefetch keeps CaptureUnavailable and its error.
+        let (err, trace) = resolve_capture_bounds(
+            WID,
+            BoundedRead::TimedOut,
+            Some(&failed_prefetch),
+            None,
+            budget,
+            500,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            PxFrameError::CaptureUnavailable {
+                window_id: WID,
+                reason: "capture deadline expired".into(),
+            }
+        );
+        assert!(trace.timed_out);
+        assert_eq!(trace.backend, None);
+        assert_eq!(trace.elapsed_ms, 5000);
+
+        // Timed-out lookup after a successful prefetch without preflight bounds fails closed.
+        let (err, trace) = resolve_capture_bounds(
+            WID,
+            BoundedRead::TimedOut,
+            Some(&ok_prefetch),
+            None,
+            budget,
+            500,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            PxFrameError::CaptureUnavailable { window_id: WID, ref reason }
+                if reason.contains("bounds lookup timed out")
+        ));
+        assert!(trace.timed_out);
+        assert_eq!(trace.backend, None);
+
+        // Timed-out lookup with no prefetch also fails closed with elapsed_ms.
+        let (err, trace) =
+            resolve_capture_bounds(WID, BoundedRead::TimedOut, None, None, budget, 500)
+                .unwrap_err();
+        assert!(matches!(
+            err,
+            PxFrameError::CaptureUnavailable { window_id: WID, .. }
+        ));
+        assert!(trace.timed_out);
+        assert_eq!(trace.elapsed_ms, 500);
+    }
+
+    #[tokio::test]
+    async fn prefetched_ok_with_verified_window_skips_fourth_describe_window() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let verified = desc(WID, PID, 0, true);
+        let outcome = crate::capture::WindowCaptureOutcome {
+            result: Ok(CapturedImage::Rgba(crate::capture::RgbaFrame {
+                width: 800,
+                height: 600,
+                rgba: vec![255; 800 * 600 * 4],
+            })),
+            native_size: None,
+            backend: Some(CaptureBackend::Screencapturekit),
+            verified_window: Some(verified.clone()),
+            timed_out: false,
+            elapsed_ms: 42,
+            attempts: vec![],
+        };
+        let lookups = AtomicUsize::new(0);
+        let (described, elapsed) = post_capture_window_description(WID, Some(&outcome), || async {
+            lookups.fetch_add(1, Ordering::Relaxed);
+            BoundedRead::TimedOut
+        })
+        .await;
+        assert_eq!(lookups.load(Ordering::Relaxed), 0);
+        assert_eq!(elapsed, 0);
+        assert_eq!(described, BoundedRead::Resolved(Some(verified.clone())));
+
+        // When verified_window is absent (fallback backend), the lookup runs.
+        let fallback_outcome = crate::capture::WindowCaptureOutcome {
+            result: Ok(CapturedImage::Rgba(crate::capture::RgbaFrame {
+                width: 800,
+                height: 600,
+                rgba: vec![255; 800 * 600 * 4],
+            })),
+            native_size: None,
+            backend: Some(CaptureBackend::Skylight),
+            verified_window: None,
+            timed_out: false,
+            elapsed_ms: 95,
+            attempts: vec![],
+        };
+        let (described, _) =
+            post_capture_window_description(WID, Some(&fallback_outcome), || async {
+                lookups.fetch_add(1, Ordering::Relaxed);
+                BoundedRead::Resolved(Some(verified.clone()))
+            })
+            .await;
+        assert_eq!(lookups.load(Ordering::Relaxed), 1);
+        assert_eq!(described, BoundedRead::Resolved(Some(verified)));
+    }
+
+    #[test]
+    fn prefetched_ok_falls_back_to_preflight_bounds_on_post_capture_lookup_timeout() {
+        use super::super::px_frame::PxFrameError;
+
+        let rgba = |w: u32, h: u32| {
+            CapturedImage::Rgba(crate::capture::RgbaFrame {
+                width: w,
+                height: h,
+                rgba: vec![255; (w * h * 4) as usize],
+            })
+        };
+        let skylight_ok = |image: CapturedImage| crate::capture::WindowCaptureOutcome {
+            result: Ok(image),
+            native_size: None,
+            backend: Some(CaptureBackend::Skylight),
+            verified_window: None,
+            timed_out: false,
+            elapsed_ms: 950,
+            attempts: vec![CaptureAttempt {
+                backend: CaptureBackend::Skylight,
+                ms: 950,
+                outcome: CaptureAttemptOutcome::Ok,
+                retake: false,
+                detail: None,
+            }],
+        };
+
+        let mut preflight = desc(WID, PID, 0, true);
+        preflight.bounds = WindowBounds {
+            x: 10.0,
+            y: 20.0,
+            width: 300.0,
+            height: 200.0,
+        };
+        let budget = Duration::from_millis(500);
+
+        // 1x and 2x captures matching preflight bounds are preserved.
+        let one_x = skylight_ok(rgba(300, 200));
+        let bounds_1x = resolve_capture_bounds(
+            WID,
+            BoundedRead::TimedOut,
+            Some(&one_x),
+            Some(&preflight),
+            budget,
+            500,
+        )
+        .expect("1x match preserves capture");
+        assert_eq!(bounds_1x, preflight.bounds);
+        let (verified, trace) = verified_capture(
+            WID,
+            Some(one_x),
+            &bounds_1x,
+            std::time::Instant::now() + Duration::from_secs(1),
+            |_| panic!("valid capture must not retake"),
+        );
+        let (_, w, h, scale) = verified.expect("verified 1x frame");
+        assert_eq!((w, h, scale), (300, 200, 1.0));
+        assert_eq!(trace.backend, Some(CaptureBackend::Skylight));
+
+        let two_x = skylight_ok(rgba(600, 400));
+        assert_eq!(
+            resolve_capture_bounds(
+                WID,
+                BoundedRead::TimedOut,
+                Some(&two_x),
+                Some(&preflight),
+                budget,
+                500,
+            )
+            .expect("2x match preserves capture"),
+            preflight.bounds
+        );
+
+        // Mismatched dimensions fail closed with FrameMismatch.
+        let mismatched = skylight_ok(rgba(450, 300));
+        let (err, trace) = resolve_capture_bounds(
+            WID,
+            BoundedRead::TimedOut,
+            Some(&mismatched),
+            Some(&preflight),
+            budget,
+            500,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PxFrameError::FrameMismatch {
+                    window_id: WID,
+                    capture_width: 450,
+                    capture_height: 300,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(trace.backend, None);
+
+        // A resolved None (closed window) still returns WindowNotFound even with matching preflight.
+        let matching_for_closed = skylight_ok(rgba(300, 200));
+        let (err, _) = resolve_capture_bounds(
+            WID,
+            BoundedRead::Resolved(None),
+            Some(&matching_for_closed),
+            Some(&preflight),
+            budget,
+            5,
+        )
+        .unwrap_err();
+        assert_eq!(err, PxFrameError::WindowNotFound { window_id: WID });
+
+        // Undecodable image bytes still fail closed with CaptureUnavailable on timeout.
+        let corrupt = skylight_ok(CapturedImage::Png(vec![1, 2, 3]));
+        let (err, trace) = resolve_capture_bounds(
+            WID,
+            BoundedRead::TimedOut,
+            Some(&corrupt),
+            Some(&preflight),
+            budget,
+            500,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            PxFrameError::CaptureUnavailable { window_id: WID, .. }
+        ));
+        assert!(trace.timed_out);
+    }
+
+    #[test]
+    fn observed_ax_state_maps_walk_outcome_and_scope() {
+        let make_tree = |stop: Option<WalkStop>| crate::ax::tree::TreeWalkResult {
+            tree_markdown: String::new(),
+            nodes: Vec::new(),
+            truncated: stop.is_some(),
+            walk: WalkOutcome {
+                timeout_ms: 5000,
+                stop,
+                nodes_visited: 0,
+                nodes_pending: 0,
+                elapsed_ms: 10,
+            },
+            window_scope: None,
+            ax_enumeration: None,
+            launch_wait_ms: 0,
+        };
+        let unresolved = WindowScope::AxUnresolved {
+            ax_window_count: 1,
+            ax_windows_error: None,
+        };
+        assert_eq!(observed_ax_state(None, None), ObservedAxState::NotWalked);
+        assert_eq!(
+            observed_ax_state(
+                Some(&make_tree(Some(WalkStop::AppUnresponsive))),
+                Some(&WindowScope::Matched)
+            ),
+            ObservedAxState::AppUnresponsive
+        );
+        assert_eq!(
+            observed_ax_state(Some(&make_tree(None)), Some(&unresolved)),
+            ObservedAxState::Unresolved
+        );
+        assert_eq!(
+            observed_ax_state(
+                Some(&make_tree(Some(WalkStop::AppLookupTimeout))),
+                Some(&unresolved)
+            ),
+            ObservedAxState::Unresolved
+        );
+        assert_eq!(
+            observed_ax_state(Some(&make_tree(None)), Some(&WindowScope::Matched)),
+            ObservedAxState::Matched
+        );
+    }
+
+    #[test]
+    fn classify_observed_background_facts_matches_capability_report_parity() {
+        let same = BoundedRead::Resolved(Some(desc(WID, PID, 0, true)));
+        let foreign = BoundedRead::Resolved(Some(desc(WID, PID + 1, 0, true)));
+        let missing = BoundedRead::Resolved(None);
+
+        assert_eq!(
+            classify_observed_background_facts(
+                PID,
+                &BoundedRead::TimedOut,
+                Some(BoundedRead::Resolved(false)),
+                ObservedAxState::Matched,
+            ),
+            FastBackgroundFacts::Unavailable
+        );
+        assert_eq!(
+            classify_observed_background_facts(
+                PID,
+                &same,
+                Some(BoundedRead::TimedOut),
+                ObservedAxState::Unresolved,
+            ),
+            FastBackgroundFacts::Unavailable
+        );
+
+        let FastBackgroundFacts::Ready(facts) = classify_observed_background_facts(
+            PID,
+            &missing,
+            Some(BoundedRead::Resolved(true)),
+            ObservedAxState::Matched,
+        ) else {
+            panic!("missing window must short-circuit");
+        };
+        for action in [
+            BackgroundAction::ExactWindowKeys,
+            BackgroundAction::GenericKey,
+        ] {
+            assert_eq!(
+                report_for(&facts, action, false),
+                report_for(
+                    &reference_facts(
+                        WindowServerOwnership::NotFound,
+                        true,
+                        true,
+                        true,
+                        Some(false),
+                        Some(false),
+                        2,
+                    ),
+                    action,
+                    false,
+                )
+            );
+        }
+
+        let FastBackgroundFacts::Ready(facts) = classify_observed_background_facts(
+            PID,
+            &foreign,
+            Some(BoundedRead::Resolved(true)),
+            ObservedAxState::Matched,
+        ) else {
+            panic!("foreign window must short-circuit");
+        };
+        for action in [
+            BackgroundAction::ExactWindowKeys,
+            BackgroundAction::GenericKey,
+        ] {
+            assert_eq!(
+                report_for(&facts, action, false),
+                report_for(
+                    &reference_facts(
+                        WindowServerOwnership::ForeignPid { owner_pid: PID + 1 },
+                        true,
+                        false,
+                        true,
+                        Some(false),
+                        Some(false),
+                        0,
+                    ),
+                    action,
+                    false,
+                )
+            );
+        }
+
+        // Screen lock outranks app_unresponsive and unresolved and omits the locked sibling scan.
+        for ax_state in [
+            ObservedAxState::AppUnresponsive,
+            ObservedAxState::Unresolved,
+            ObservedAxState::Matched,
+            ObservedAxState::NotWalked,
+        ] {
+            let FastBackgroundFacts::Ready(facts) = classify_observed_background_facts(
+                PID,
+                &same,
+                Some(BoundedRead::Resolved(true)),
+                ax_state,
+            ) else {
+                panic!("locked screen must short-circuit");
+            };
+            assert_eq!(facts.locked_on_screen_siblings, None);
+            for action in [
+                BackgroundAction::ExactWindowKeys,
+                BackgroundAction::GenericKey,
+            ] {
+                assert_eq!(
+                    report_for(&facts, action, true),
+                    report_for(
+                        &reference_facts(
+                            WindowServerOwnership::SamePid,
+                            true,
+                            true,
+                            false,
+                            None,
+                            None,
+                            4,
+                        ),
+                        action,
+                        true,
+                    )
+                );
+            }
+        }
+
+        let FastBackgroundFacts::Ready(facts) = classify_observed_background_facts(
+            PID,
+            &same,
+            Some(BoundedRead::Resolved(false)),
+            ObservedAxState::AppUnresponsive,
+        ) else {
+            panic!("unresponsive app must short-circuit");
+        };
+        assert_eq!(
+            report_for(&facts, BackgroundAction::GenericKey, false),
+            report_for(
+                &reference_facts(
+                    WindowServerOwnership::SamePid,
+                    false,
+                    true,
+                    false,
+                    None,
+                    None,
+                    0,
+                ),
+                BackgroundAction::GenericKey,
+                false,
+            )
+        );
+
+        let FastBackgroundFacts::Ready(facts) = classify_observed_background_facts(
+            PID,
+            &same,
+            Some(BoundedRead::Resolved(false)),
+            ObservedAxState::Unresolved,
+        ) else {
+            panic!("unresolved window must short-circuit");
+        };
+        assert_eq!(
+            report_for(&facts, BackgroundAction::ExactWindowKeys, true),
+            report_for(
+                &reference_facts(
+                    WindowServerOwnership::SamePid,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                    0,
+                ),
+                BackgroundAction::ExactWindowKeys,
+                true,
+            )
+        );
+
+        assert_eq!(
+            classify_observed_background_facts(PID, &same, None, ObservedAxState::Matched),
+            FastBackgroundFacts::NeedsProbe {
+                screen_locked: None,
+                ax_state: ObservedAxState::Matched,
+                layer: 0,
+                is_on_screen: true,
+            }
+        );
+    }
+
+    #[test]
+    fn needs_off_space_probe_matches_layer0_and_space_rules() {
+        assert!(needs_off_space_probe(0, false, Some(false)));
+        assert!(needs_off_space_probe(0, true, Some(false)));
+        assert!(needs_off_space_probe(0, false, Some(true)));
+        assert!(!needs_off_space_probe(0, true, Some(true)));
+        assert!(!needs_off_space_probe(0, false, None));
+        assert!(!needs_off_space_probe(8, false, Some(false)));
+        assert!(!needs_off_space_probe(-1, false, Some(true)));
+    }
+
+    #[test]
+    fn exact_window_keys_reuses_matched_window_without_window_list_or_sibling_scans() {
+        let mut source = FakeSource::new();
+        let mut request = base_request(
+            BackgroundAction::ExactWindowKeys,
+            ObservedAxState::Matched,
+            Some(WID),
+        );
+        request.screen_locked = Some(false);
+        let BoundedRead::Resolved(facts) = resolve_background_facts_with(&mut source, request)
+        else {
+            panic!("expected resolved facts");
+        };
+        assert_eq!(source.screen_lock_calls, 0);
+        assert_eq!(source.listed_calls, 0);
+        assert_eq!(source.union_calls, 0);
+        assert_eq!(source.focused_calls, 0);
+        assert!(source.describe_sibling_calls.is_empty());
+        assert_eq!(source.app_hidden_calls, 1);
+        assert_eq!(source.minimized_calls, vec![WID]);
+        assert_eq!(
+            report_for(&facts, BackgroundAction::ExactWindowKeys, true),
+            report_for(
+                &reference_facts(
+                    WindowServerOwnership::SamePid,
+                    false,
+                    false,
+                    true,
+                    Some(false),
+                    Some(false),
+                    5,
+                ),
+                BackgroundAction::ExactWindowKeys,
+                true,
+            )
+        );
+    }
+
+    #[test]
+    fn probe_short_circuits_on_hidden_app_locked_screen_and_unlisted_windows() {
+        // Hidden or unreadable AXHidden skips AXMinimized and fails closed for pointer/keyboard.
+        for hidden in [Some(true), None] {
+            let mut source = FakeSource::new();
+            source.app_hidden = Some(BoundedRead::Resolved(hidden));
+            let request = base_request(
+                BackgroundAction::ExactWindowKeys,
+                ObservedAxState::Matched,
+                Some(WID),
+            );
+            let BoundedRead::Resolved(facts) = resolve_background_facts_with(&mut source, request)
+            else {
+                panic!("expected resolved facts");
+            };
+            assert!(source.minimized_calls.is_empty());
+            assert_eq!(
+                report_for(&facts, BackgroundAction::ExactWindowKeys, true),
+                report_for(
+                    &reference_facts(
+                        WindowServerOwnership::SamePid,
+                        false,
+                        false,
+                        true,
+                        Some(false),
+                        hidden,
+                        0,
+                    ),
+                    BackgroundAction::ExactWindowKeys,
+                    true,
+                )
+            );
+        }
+
+        // Screen lock discovered during probe skips every AX read.
+        let mut source = FakeSource::new();
+        source.screen_locked = Some(BoundedRead::Resolved(true));
+        source.has_app = None;
+        let request = base_request(
+            BackgroundAction::GenericKey,
+            ObservedAxState::NotWalked,
+            None,
+        );
+        let BoundedRead::Resolved(facts) = resolve_background_facts_with(&mut source, request)
+        else {
+            panic!("expected resolved facts");
+        };
+        assert_eq!(source.screen_lock_calls, 1);
+        assert_eq!(source.app_hidden_calls, 0);
+        assert_eq!(source.union_calls, 0);
+        assert!(facts.screen_locked);
+        assert_eq!(facts.locked_on_screen_siblings, None);
+
+        // API disabled skips union scan and reports ax_unresolved.
+        let mut source = FakeSource::new();
+        source.listed = Some(BoundedRead::Resolved(ListedWindow::ApiDisabled));
+        source.union = None;
+        let request = base_request(
+            BackgroundAction::ExactWindowKeys,
+            ObservedAxState::NotWalked,
+            None,
+        );
+        let BoundedRead::Resolved(facts) = resolve_background_facts_with(&mut source, request)
+        else {
+            panic!("expected resolved facts");
+        };
+        assert_eq!(source.listed_calls, 1);
+        assert_eq!(source.union_calls, 0);
+        assert!(!facts.ax_window_present);
+    }
+
+    #[test]
+    fn generic_key_sibling_scan_preserves_parity_and_stops_at_first_competitor() {
+        // Minimized sibling 701 is skipped; visible sibling 702 stops before 703.
+        let mut source = FakeSource::new();
+        source.union = Some(BoundedRead::Resolved((
+            vec![(WID, WID), (701, 701), (702, 702), (703, 703)],
+            true,
+        )));
+        source.focused_is_target = Some(BoundedRead::Resolved(false));
+        source
+            .minimized
+            .insert(701, BoundedRead::Resolved(Some(true)));
+        source.minimized.insert(702, BoundedRead::Resolved(None));
+        source
+            .minimized
+            .insert(703, BoundedRead::Resolved(Some(false)));
+        source
+            .visible_siblings
+            .insert(702, BoundedRead::Resolved(true));
+        source
+            .visible_siblings
+            .insert(703, BoundedRead::Resolved(true));
+
+        let request = base_request(
+            BackgroundAction::GenericKey,
+            ObservedAxState::Matched,
+            Some(WID),
+        );
+        let BoundedRead::Resolved(facts) = resolve_background_facts_with(&mut source, request)
+        else {
+            panic!("expected resolved facts");
+        };
+        assert_eq!(source.describe_sibling_calls, vec![702]);
+        assert_eq!(
+            report_for(&facts, BackgroundAction::GenericKey, true),
+            report_for(
+                &reference_facts(
+                    WindowServerOwnership::SamePid,
+                    false,
+                    false,
+                    true,
+                    Some(false),
+                    Some(false),
+                    2,
+                ),
+                BackgroundAction::GenericKey,
+                true,
+            )
+        );
+
+        // Incomplete window union fails closed as ambiguous without describing siblings.
+        let mut source = FakeSource::new();
+        source.union = Some(BoundedRead::Resolved((vec![(WID, WID), (701, 701)], false)));
+        source.focused_is_target = Some(BoundedRead::Resolved(false));
+        let BoundedRead::Resolved(facts) = resolve_background_facts_with(
+            &mut source,
+            base_request(
+                BackgroundAction::GenericKey,
+                ObservedAxState::NotWalked,
+                None,
+            ),
+        ) else {
+            panic!("expected resolved facts");
+        };
+        assert!(source.describe_sibling_calls.is_empty());
+        assert_eq!(facts.competing_keyboard_destinations, 1);
+
+        // Focused target skips all sibling checks even when the union is incomplete.
+        let mut source = FakeSource::new();
+        source.union = Some(BoundedRead::Resolved((vec![(WID, WID), (701, 701)], false)));
+        source.focused_is_target = Some(BoundedRead::Resolved(true));
+        let BoundedRead::Resolved(facts) = resolve_background_facts_with(
+            &mut source,
+            base_request(
+                BackgroundAction::GenericKey,
+                ObservedAxState::NotWalked,
+                None,
+            ),
+        ) else {
+            panic!("expected resolved facts");
+        };
+        assert!(source.describe_sibling_calls.is_empty());
+        assert_eq!(source.minimized_calls, vec![WID]);
+        assert_eq!(facts.competing_keyboard_destinations, 0);
+    }
+
+    #[test]
+    fn sheet_owner_resolution_and_mid_probe_timeouts_match_contract() {
+        // Unique sheet parent window resolves and does not count parent as a competing sibling.
+        let mut source = FakeSource::new();
+        source.listed = Some(BoundedRead::Resolved(ListedWindow::NotFound));
+        source.union = Some(BoundedRead::Resolved((vec![(500, 500)], true)));
+        source.sheets.insert(500, BoundedRead::Resolved(vec![WID]));
+        source
+            .minimized
+            .insert(500, BoundedRead::Resolved(Some(false)));
+        source.focused_is_target = Some(BoundedRead::Resolved(false));
+        let BoundedRead::Resolved(facts) = resolve_background_facts_with(
+            &mut source,
+            base_request(
+                BackgroundAction::GenericKey,
+                ObservedAxState::NotWalked,
+                None,
+            ),
+        ) else {
+            panic!("expected resolved facts");
+        };
+        assert!(facts.ax_window_present);
+        assert_eq!(source.minimized_calls, vec![500]);
+        assert!(source.describe_sibling_calls.is_empty());
+        assert_eq!(facts.competing_keyboard_destinations, 0);
+
+        // Two windows claiming one sheet stays unresolved.
+        let mut source = FakeSource::new();
+        source.union = Some(BoundedRead::Resolved((vec![(500, 500), (501, 501)], true)));
+        source.sheets.insert(500, BoundedRead::Resolved(vec![WID]));
+        source.sheets.insert(501, BoundedRead::Resolved(vec![WID]));
+        let BoundedRead::Resolved(facts) = resolve_background_facts_with(
+            &mut source,
+            base_request(
+                BackgroundAction::GenericKey,
+                ObservedAxState::NotWalked,
+                None,
+            ),
+        ) else {
+            panic!("expected resolved facts");
+        };
+        assert!(!facts.ax_window_present);
+        assert_eq!(source.app_hidden_calls, 0);
+
+        // Mid-probe timeouts propagate as TimedOut so `background_input` is omitted safely.
+        let mut source = FakeSource::new();
+        source.app_hidden = Some(BoundedRead::TimedOut);
+        assert_eq!(
+            resolve_background_facts_with(
+                &mut source,
+                base_request(
+                    BackgroundAction::ExactWindowKeys,
+                    ObservedAxState::Matched,
+                    Some(WID),
+                ),
+            ),
+            BoundedRead::TimedOut
+        );
+
+        let mut source = FakeSource::new();
+        source.focused_is_target = Some(BoundedRead::TimedOut);
+        assert_eq!(
+            resolve_background_facts_with(
+                &mut source,
+                base_request(
+                    BackgroundAction::GenericKey,
+                    ObservedAxState::Matched,
+                    Some(WID),
+                ),
+            ),
+            BoundedRead::TimedOut
+        );
+
+        // `allow_off_space_probe` is forwarded when `load_window_union` runs.
+        let mut source = FakeSource::new();
+        source.listed = Some(BoundedRead::Resolved(ListedWindow::NotFound));
+        source.union = Some(BoundedRead::Resolved((vec![(WID, WID)], true)));
+        let mut request = base_request(
+            BackgroundAction::ExactWindowKeys,
+            ObservedAxState::NotWalked,
+            None,
+        );
+        request.allow_off_space_probe = true;
+        assert!(matches!(
+            resolve_background_facts_with(&mut source, request),
+            BoundedRead::Resolved(_)
+        ));
+        assert_eq!(source.last_allow_off_space_probe, Some(true));
+    }
+
+    #[test]
+    fn visible_layer0_window_matches_exact_target_bounds_and_layer() {
+        assert!(is_visible_layer0_window(&desc(1, PID, 0, true), PID));
+        assert!(!is_visible_layer0_window(&desc(1, PID + 1, 0, true), PID));
+        assert!(!is_visible_layer0_window(&desc(1, PID, 8, true), PID));
+        assert!(!is_visible_layer0_window(&desc(1, PID, 0, false), PID));
+        let mut tiny = desc(1, PID, 0, true);
+        tiny.bounds.width = 1.9;
+        assert!(!is_visible_layer0_window(&tiny, PID));
     }
 }

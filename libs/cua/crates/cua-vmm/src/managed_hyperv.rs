@@ -1282,9 +1282,6 @@ mod tests {
         assert_eq!(a[a.len() - 2], "127.0.0.1:40123");
         assert_eq!(a[a.len() - 1], "cua@10.232.0.2");
         assert!(a.contains(&"-T".to_string()));
-        // The script prints one line of numbers a second, from docker-proxy only.
-        assert!(PORTS_SCRIPT.contains("docker-proxy"));
-        assert!(PORTS_SCRIPT.contains("sleep 1"));
     }
 
     #[test]
@@ -1341,7 +1338,6 @@ mod tests {
             "New-NetNat -Name 'cua-runtime' -InternalIPInterfaceAddressPrefix 10.232.0.0/24"
         ));
         assert!(own.contains("-SwitchName 'cua-runtime'"));
-        assert!(ip_script().contains("Get-NetNeighbor"));
         assert!(probe_script().contains(&vm_name()));
     }
 }

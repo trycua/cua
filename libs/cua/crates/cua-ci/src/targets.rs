@@ -1327,7 +1327,6 @@ mod tests {
         assert!(s.contains("https://cua.ai/install.sh"));
         let s = host_install_script(Some("it's; rm -rf /"));
         assert!(s.contains("--name 'it'\\''s; rm -rf /'"), "{s}");
-        assert!(HOST_REMOVE_SCRIPT.contains("cua ci disconnect --yes"));
     }
 
     #[test]

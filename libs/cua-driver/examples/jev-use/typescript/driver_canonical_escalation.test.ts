@@ -19,11 +19,11 @@ const cases: Case[] = [
       effect: 'refused',
       route: 'dom',
       error: {
-        code: 'browser_ref_stale',
+        code: 'browser_tab_not_found',
       },
     },
-    code: 'browser_ref_stale',
-    tool: 'browser_click',
+    code: 'browser_tab_not_found',
+    tool: 'browser_cdp',
   },
   {
     name: 'canonical_foreground_target',

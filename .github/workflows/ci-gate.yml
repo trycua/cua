@@ -16,6 +16,15 @@ permissions:
   pull-requests: read
   statuses: read
 
+concurrency:
+  # A push supersedes the gate for the previous head of this PR. Keep queue
+  # entries, metadata changes on the same head and reruns of old heads separate
+  # so they cannot cancel a required check for the current head.
+  group: >-
+    ci-gate-${{ github.event_name == 'pull_request' && github.run_attempt == 1 &&
+    (github.event.action == 'opened' || github.event.action == 'synchronize') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
+
 jobs:
   ci-gate:
     name: ci-gate
@@ -46,10 +55,19 @@ jobs:
           filter: blob:none
           sparse-checkout: |
             /.github/ci-areas.json
+            /.github/scripts/ci_gate_bench_image_catalog.py
+            /.github/scripts/ci_gate_driver_bound.py
+            /.github/scripts/ci_gate_main_merge.py
+            /.github/scripts/ci_gate_post_publish_installer.py
             /.github/scripts/ci_gate_scope.py
+            /.github/scripts/ci_gate_spaces_bundle_cua.py
             /.github/scripts/ci_graph.py
+            /.github/scripts/cua_driver_certification.py
+            /.github/scripts/cua_driver_e2e_gate_paths.py
+            /.github/scripts/cua_driver_release_pr_skip.py
             /.github/scripts/release_attribution.py
             /.github/scripts/release_queue_preflight.py
+            /.github/scripts/sync_cua_sandbox_driver_bound.py
             /.github/release-attribution-config.json
             /.github/releases/changelog-addenda.json
             /.github/flaky/quarantine.json
@@ -68,6 +86,7 @@ jobs:
             Cargo.toml
             package.json
             pnpm-workspace.yaml
+            ${{ github.event_name == 'merge_group' && '/.github/workflows/' || '' }}
           sparse-checkout-cone-mode: false
       - name: Scope the gate to the changed areas
         id: scope
@@ -97,12 +116,9 @@ jobs:
           # The files API stops at 3000 entries; a PR that large waits on everything.
           if (( $(wc -l < "$RUNNER_TEMP/files.txt") >= 3000 )); then echo ".github/too-many-files" > "$RUNNER_TEMP/files.txt"; fi
           python3 base/.github/scripts/ci_gate_scope.py --labels "$labels" --body-file "$RUNNER_TEMP/pr-body.txt" < "$RUNNER_TEMP/files.txt"
-      # A release PR is built from main at one moment. A pull request that merges before it does
-      # is in the tag but not in the changelog, and the release workflow's attribution preflight
-      # then fails after tagging (cua-driver-rs 0.47.20, #7483). The queue commit is main plus
-      # the release PR, so this runs the same check on it, from the base commit's scripts, and
-      # fails the required gate: the release PR leaves the queue and Release Please rebuilds it.
-      # It does not depend on CI_QUEUE_RUNS.
+      # Preflight the history that will be tagged, using trusted base scripts.
+      # For Driver that is the certified PR head. Other components ship the
+      # queue tree and must include intervening main commits in their changelog.
       - name: Find out whether the queued pull request is a release PR
         id: release_queue
         if: ${{ github.event_name == 'merge_group' }}
@@ -116,11 +132,26 @@ jobs:
           if [[ "$head" == "$GITHUB_REPOSITORY release-please--branches--"* ]]; then
             echo "release=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: Check out the queue commit with its history
+          if [[ "$head" == "$GITHUB_REPOSITORY release-please--branches--main--components--cua-driver-rs" ]]; then
+            echo "driver=true" >> "$GITHUB_OUTPUT"
+          fi
+      # Recheck both the queue delta and the PR's single metadata commit on
+      # its certified parent. The queue base may be newer than that parent.
+      - name: Require full desktop certification for the queued driver release
+        id: driver_certification
+        if: steps.release_queue.outputs.driver == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+          QUEUE_HEAD: ${{ github.event.merge_group.head_sha }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+        run: python3 base/.github/scripts/cua_driver_certification.py queue
+      - name: Check out the release candidate with its history
         if: ${{ steps.release_queue.outputs.release == 'true' }}
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           path: queue
+          ref: ${{ steps.driver_certification.outputs.release_head || github.event.merge_group.head_sha }}
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false
@@ -129,7 +160,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.merge_group.base_sha }}
-          HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          HEAD_SHA: ${{ steps.driver_certification.outputs.release_head || github.event.merge_group.head_sha }}
         run: |
           set -euo pipefail
           if ! python3 base/.github/scripts/release_queue_preflight.py \
@@ -137,28 +168,56 @@ jobs:
               --repository "$GITHUB_REPOSITORY" \
               --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" \
               --output-dir "$RUNNER_TEMP/release-manifests"; then
-            echo "::error title=release changelog is stale::main gained pull requests after this release PR was built, so its changelog would not list them and the release would fail after tagging. The release PR leaves the queue; Release Please rebuilds it. If it does not, dispatch Release: Prepare component releases."
+            echo "::error title=release changelog is stale::Attribution failed for the release candidate. Check the changelog and dispatch Release: Prepare component releases if a refresh is needed."
             exit 1
           fi
       # Every pull request needs a sign-off on its head commit. Which one depends on where the code lives:
       #  - A branch of this repository (members and agents, any author): a `local-ci` commit status, set
-      #    by `bin/ci --signoff` (or our Mac CI runner, which `ci-remote-sweep` starts for each such PR)
-      #    after a green quick run.
+      #    by `bin/ci --quick --signoff` or our Mac CI runner. A pure main merge can carry the
+      #    first parent's sign-off if the new head also passed CI: Quick (last step).
       #  - A fork (community): untrusted code, which never runs on our Macs. Its sign-off is a successful
       #    `CI: Quick` run (ci-quick.yml, `bin/ci --quick`) on the head commit in GitHub Actions: a
       #    pull_request job with a read-only token and no secrets.
-      # Neither the author, the labels nor the commit trailers decide anything here.
+      # Five pull requests are opened by release workflows, not people, so nobody signs them off on a Mac:
+      #  - Release Please pull requests need no sign-off (below).
+      #  - The cua-sandbox driver-bound pull request (release-please.yml, sync_cua_sandbox_driver_bound.py)
+      #    is signed off by the same `CI: Quick` run as a fork, and only when ci_gate_driver_bound.py,
+      #    read from the base commit like the selector, confirms all of it: the release App opened it from
+      #    automation/cua-sandbox-driver-bound in this repository into main, it is open and not a draft,
+      #    its head is the gated commit (or the queue ref names it), and it changes only the files that
+      #    script owns. Anything else, or any error, means the `local-ci` status.
+      #  - The post-publish Cua Driver installer promotion pull request (cd-rust-cua-driver.yml,
+      #    advance-installer-version) is likewise signed off by `CI: Quick` only when
+      #    ci_gate_post_publish_installer.py, read from the base commit, confirms the release App opened it
+      #    from post-publish-installer-<run id>-<attempt> in this repository into main, it is open and not
+      #    a draft, its head is the gated commit (or the queue ref names it), and it modifies only the
+      #    three installer bookkeeping files. Anything else, or any error, means the `local-ci` status.
+      #  - The Cua Spaces bundled cua version pull request (release-spaces-bundle-cua.yml) is likewise
+      #    signed off by `CI: Quick` only when ci_gate_spaces_bundle_cua.py, read from the base commit,
+      #    confirms the release App opened it from chore/cua-spaces-bundle-cua-<x.y.z> in this repository
+      #    into main, it is open and not a draft, its head is the gated commit (or the queue ref names it),
+      #    and it modifies only apps/cua-spaces-macos/BUNDLED_CUA_VERSION. Anything else, or any error,
+      #    means the `local-ci` status.
+      #  - The benchmark image catalog pull request (cd-bench-images.yml) is likewise signed off by
+      #    `CI: Quick` only when ci_gate_bench_image_catalog.py, read from the base commit, confirms the
+      #    release App opened it from chore/bench-(osworld|web)-catalog-<YYYYMMDD>-<sha7> in this
+      #    repository into main, it is open and not a draft, its head is the gated commit (or the queue
+      #    ref names it), and it modifies only libs/images/bench/<bench>/lock.json for that matching
+      #    benchmark (plus optionally libs/images/sandbox-images.json and libs/cua-bench/cua_bench/images.py).
+      #    Anything else, or any error, means the `local-ci` status.
+      # For every other pull request, members' and agents' alike, no opener, label, title or commit
+      # trailer changes the sign-off.
       # The requirement is report-only (a warning) until the repository variable REQUIRE_LOCAL_CI is
       # set to "true"; that variable is the one switch that makes a missing sign-off block the merge.
-      # A sign-off can take 20-40 minutes (a queued run on the Mac runner), so it is checked twice:
-      # here, once and without waiting, so a failure fails the gate at once; and after the other
-      # workflows have finished (the last step), where a still-missing sign-off is waited for.
+      # Fail fast on a red sign-off. Check again when the other workflows finish. A later
+      # successful status wakes a failed gate through ci-gate-recheck.yml.
       - name: Check the sign-off on the pull request (fail fast)
         id: signoff
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           REQUIRE_LOCAL_CI: ${{ vars.REQUIRE_LOCAL_CI }}
         run: |
           set -euo pipefail
@@ -168,8 +227,14 @@ jobs:
             [[ "$QUEUE_REF" =~ /pr-([0-9]+) ]] || { echo "::error::cannot read the pull request from $QUEUE_REF"; exit 1; }
             pr=${BASH_REMATCH[1]}
           fi
-          info=$(api "repos/$GITHUB_REPOSITORY/pulls/$pr" --jq '[.head.sha, (.head.repo.full_name // ""), .head.ref, ([.labels[].name] | join(","))] | @tsv')
-          IFS=$'\t' read -r sha head_repo head_ref pr_labels <<<"$info"
+          pr_json="$RUNNER_TEMP/signoff-pr.json"
+          api "repos/$GITHUB_REPOSITORY/pulls/$pr" > "$pr_json"
+          # One jq call per field: a tab-separated line shifts every later field when one is empty
+          # (a deleted fork has no head repository).
+          sha=${PR_HEAD_SHA:-$(jq -r '.head.sha' "$pr_json")}
+          head_repo=$(jq -r '.head.repo.full_name // ""' "$pr_json")
+          head_ref=$(jq -r '.head.ref // ""' "$pr_json")
+          pr_labels=$(jq -r '[.labels[].name] | join(",")' "$pr_json")
           # Release Please PRs are opened by the bot and have no local-ci sign-off: nobody runs bin/ci on
           # them. They are exempt only when all three hold: a branch of this repository (so a fork cannot
           # claim it), the release-please branch prefix and the `autorelease: pending` label. Every other
@@ -179,7 +244,43 @@ jobs:
             what="no sign-off (Release Please pull request)"
           elif [[ "$head_repo" == "$GITHUB_REPOSITORY" ]]; then
             kind=local
-            what="a successful local-ci status (bin/ci --quick, then bin/ci --signoff)"
+            what="a successful local-ci status (bin/ci --quick --signoff)"
+            # The driver-bound pull request: the base commit's script checks every condition (see
+            # above) and prints driver-bound only when all hold. A missing script or any error
+            # keeps the local-ci status.
+            if [[ "$head_ref" == automation/cua-sandbox-driver-bound ]]; then
+              verdict=$(python3 -I base/.github/scripts/ci_gate_driver_bound.py \
+                --repository "$GITHUB_REPOSITORY" --pr "$pr" --pr-json "$pr_json" \
+                --head-sha "${PR_HEAD_SHA:-}" --queue-ref "${QUEUE_REF:-}") || verdict=local
+              if [[ "$verdict" == driver-bound ]]; then
+                kind=driver-bound
+                what="a successful CI: Quick run (automated cua-sandbox driver-bound pull request)"
+              fi
+            elif [[ "$head_ref" == post-publish-installer-* ]]; then
+              verdict=$(python3 -I base/.github/scripts/ci_gate_post_publish_installer.py \
+                --repository "$GITHUB_REPOSITORY" --pr "$pr" --pr-json "$pr_json" \
+                --head-sha "${PR_HEAD_SHA:-}" --queue-ref "${QUEUE_REF:-}") || verdict=local
+              if [[ "$verdict" == post-publish-installer ]]; then
+                kind=post-publish-installer
+                what="a successful CI: Quick run (automated post-publish installer promotion pull request)"
+              fi
+            elif [[ "$head_ref" == chore/cua-spaces-bundle-cua-* ]]; then
+              verdict=$(python3 -I base/.github/scripts/ci_gate_spaces_bundle_cua.py \
+                --repository "$GITHUB_REPOSITORY" --pr "$pr" --pr-json "$pr_json" \
+                --head-sha "${PR_HEAD_SHA:-}" --queue-ref "${QUEUE_REF:-}") || verdict=local
+              if [[ "$verdict" == spaces-bundle-cua ]]; then
+                kind=spaces-bundle-cua
+                what="a successful CI: Quick run (automated Cua Spaces bundled cua pull request)"
+              fi
+            elif [[ "$head_ref" == chore/bench-*-catalog-* ]]; then
+              verdict=$(python3 -I base/.github/scripts/ci_gate_bench_image_catalog.py \
+                --repository "$GITHUB_REPOSITORY" --pr "$pr" --pr-json "$pr_json" \
+                --head-sha "${PR_HEAD_SHA:-}" --queue-ref "${QUEUE_REF:-}") || verdict=local
+              if [[ "$verdict" == bench-image-catalog ]]; then
+                kind=bench-image-catalog
+                what="a successful CI: Quick run (automated benchmark image catalog pull request)"
+              fi
+            fi
           else
             kind=fork
             what="a successful CI: Quick run (bin/ci --quick in GitHub Actions)"
@@ -191,7 +292,7 @@ jobs:
             exit 0
           fi
           if [[ "$kind" == local ]]; then
-            state=$(api "repos/$GITHUB_REPOSITORY/commits/$sha/statuses?per_page=100" --jq '[.[] | select(.context == "local-ci")][0].state // ""')
+            state=$(api --paginate "repos/$GITHUB_REPOSITORY/commits/$sha/statuses?per_page=100" --jq '.[] | select(.context == "local-ci") | .state' | sed -n '1p')
           else
             # The newest run only: an older one may have been cancelled by a newer push.
             state=$(api "repos/$GITHUB_REPOSITORY/actions/workflows/ci-quick.yml/runs?head_sha=$sha&event=pull_request&per_page=30" \
@@ -225,15 +326,15 @@ jobs:
             # Merge queue runs (CUA-3856): a workflow that ran on the queue commit (merge_group, on the
             # merged result) is judged in addition to the pull request's run, never instead of it, so a
             # queue run whose jobs were all skipped cannot hide a failing pull request run.
-            queue_sha=${QUEUE_SHA:-}
+            queue_sha=${QUEUE_SHA:?missing merge group head}
           fi
           # IGNORE_RE (from the scope step) names workflow files that belong only to areas this PR
           # did not touch. Empty means wait for every run.
           # contributor-attribution enforces the CLA, so the gate never waits on cla.yml.
-          scope_jq='(env.IGNORE_RE // "") == "" or ((.path | sub("@.*"; "") | split("/") | last) | test(env.IGNORE_RE) | not)'
+          scope_jq='(.path | test("claude-auto-fix|ci-release-reminder|review-cua-perception-candidates|(^|/)cla[.]yml($|@)") | not) and ((env.IGNORE_RE // "") == "" or ((.path | sub("@.*"; "") | split("/") | last) | test(env.IGNORE_RE) | not))'
           list_runs() {
             api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$1&per_page=100" \
-              --jq ".workflow_runs[] | select(.workflow_id != $GITHUB_WORKFLOW_ID and ($2) and (.path | test(\"claude-auto-fix|ci-release-reminder|review-cua-perception-candidates|/cla[.]yml($|@)\") | not) and ($scope_jq)) | [.workflow_id, .id, .name, .conclusion // \"\", .status, .created_at // \"\"] | @tsv"
+              --jq ".workflow_runs[] | select(.workflow_id != $GITHUB_WORKFLOW_ID and ($2) and ($scope_jq)) | [.workflow_id, .id, .name, .conclusion // \"\", .status, .created_at // \"\", (.path | sub(\"@.*\"; \"\") | split(\"/\") | last)] | @tsv"
           }
           runs() {
             local pr queue
@@ -242,18 +343,31 @@ jobs:
               [[ -z "$pr" ]] || printf '%s\n' "$pr"
               return 0
             fi
-            queue=$(list_runs "$queue_sha" '.event == "merge_group" and .conclusion != "skipped"') || return 1
+            # Include skipped runs for arrival tracking. They have no verdict.
+            queue=$(list_runs "$queue_sha" '.event == "merge_group"') || return 1
             # A queue run is its own row (workflow id + ":queue"), so the verdict reads both runs.
             { printf '%s\n' "$pr"
               awk -F'\t' 'BEGIN { OFS = FS } $1 != "" { $1 = $1 ":queue"; print }' <<<"$queue"
             } | sed '/^$/d'
           }
           GITHUB_WORKFLOW_ID=$(api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .workflow_id) || exit 1
-          # Two identical listings cannot prove every run has appeared, so no verdict is allowed
-          # before a fixed 120 s window. Runs for one event are created within 4 s of it (30 recent
-          # PRs); the window leaves 30x margin for slow fan-out. After it, a poll counts only when
-          # the run set equals the previous poll's and every run is completed. Poll fast while quick
-          # PRs finish, then back off: a long suite costs about 85 run listings an hour.
+          # Unlike path-filtered PRs, every merge_group trigger is unconditional.
+          # Read only the trigger declarations from the exact queued tree. The
+          # workflow tests check this inventory against parsed YAML. Apply the
+          # same trusted area exclusions as the Actions listing.
+          expected_queue=
+          if [[ -n "$queue_sha" ]]; then
+            expected_queue=$(git -C head grep -l '^  merge_group:' "$queue_sha" -- '.github/workflows/*.yml' '.github/workflows/*.yaml' |
+              sed 's|.*/||' | jq -Rr "{path: .} | select(.path != \"ci-gate.yml\" and ($scope_jq)) | .path") || exit 1
+            [[ -n "$expected_queue" ]] || { echo "::error::empty merge queue workflow inventory"; exit 1; }
+          fi
+          queue_ready() {
+            [[ -n "$queue_sha" ]] || return 0
+            local missing
+            missing=$(awk -F'\t' 'NR == FNR { if ($1 ~ /:queue$/) seen[$7] = 1; next }
+              !($0 in seen) {print}' <(printf '%s\n' "$current") - <<<"$expected_queue") || exit 1
+            [[ -z "$missing" ]] || { echo "Waiting for queue runs: $missing" >&2; return 1; }
+          }
           poll_interval() {
             local elapsed=$((SECONDS - started))
             if (( elapsed < 300 )); then echo 10
@@ -319,12 +433,14 @@ jobs:
             return 1
           }
           started=$SECONDS
-          sleep 120
+          # Give queue events at least 30 s to fan out, then require every
+          # expected run and two identical completed polls. PRs retain 120 s.
+          if [[ -n "$queue_sha" ]]; then sleep 30; else sleep 120; fi
           while :; do
           previous=
           while :; do
             current=$(runs) || exit 1
-            if [[ -n "$current" && "$current" == "$previous" ]] && awk -F'\t' '$5 != "completed" { exit 1 }' <<<"$current"; then
+            if [[ -n "$current" && "$current" == "$previous" ]] && awk -F'\t' '$5 != "completed" { exit 1 }' <<<"$current" && queue_ready; then
               break
             fi
             previous=$current
@@ -340,13 +456,19 @@ jobs:
           done
           failed=0
           again=0
+          iso_utc='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+          run_id_re='^[0-9]{1,18}$'
           for workflow in $(cut -f1 <<<"$current" | sort -u); do
             verdict=skipped
             name=$(awk -F'\t' -v w="$workflow" '$1 == w {print $3; exit}' <<<"$current")
             newest=1
+            approved_ts=
+            approved_id=
             # Newest first by creation time (then id); a row without a time sorts by id.
             for run in $(awk -F'\t' -v w="$workflow" '$1 == w {print $6 "\t" $2}' <<<"$current" | sort -t$'\t' -k1,1r -k2,2nr | cut -f2); do
               conclusion=$(awk -F'\t' -v r="$run" '$2 == r {print $4}' <<<"$current")
+              created_at=$(awk -F'\t' -v w="$workflow" -v r="$run" '$1 == w && $2 == r {print $6; exit}' <<<"$current")
+              if [[ "$workflow" == *:queue && "$conclusion" == skipped ]]; then continue; fi
               # A cancelled run that GitHub cancelled at creation through concurrency has a sibling run of the
               # same workflow on the same head created at the same moment or later (a labeled event right after
               # an opened one, #8869). That sibling is the run the concurrency group kept, and it is judged
@@ -354,7 +476,8 @@ jobs:
               # lone cancelled run, one with only an older sibling, or two cancelled runs still fail the gate.
               if [[ "$conclusion" == cancelled ]] && awk -F'\t' -v w="$workflow" -v r="$run" '
                   $1 == w && $2 == r { c = $6 }
-                  $1 == w && $2 != r && $4 != "cancelled" && $6 != "" { s[$2] = $6 }
+                  $1 == w && $2 != r && $4 != "cancelled" && $6 != "" &&
+                    (w !~ /:queue$/ || $4 != "skipped") { s[$2] = $6 }
                   END { if (c == "") exit 1; for (i in s) if (s[i] >= c) exit 0; exit 1 }' <<<"$current"; then
                 continue
               fi
@@ -363,7 +486,27 @@ jobs:
               jobs=$(api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=latest&per_page=100" \
                 --jq '.jobs[] | select(.conclusion != "skipped") | "\(.name)\t\(.conclusion)"') || exit 1
               if [[ -z "$jobs" ]]; then
-                [[ "$conclusion" =~ ^(success|skipped|neutral)$ ]] && continue
+                if [[ "$conclusion" =~ ^(success|skipped|neutral)$ ]]; then
+                  if [[ "$workflow" != *:queue && -z "$approved_ts" && "$created_at" =~ $iso_utc && "$run" =~ $run_id_re ]]; then
+                    approved_ts=${created_at//[-TZ:]/}
+                    approved_id=$run
+                  fi
+                  continue
+                fi
+                # When a fork PR fires multiple pull_request events on one head (for example opened then
+                # edited or labeled), approving the newest run leaves older duplicates completed with
+                # action_required and zero jobs. Ignore such an older duplicate once a newer PR run of
+                # the same workflow already completed success, skipped or neutral (with both UTC
+                # creation times known). Lone or newer action_required runs, missing or non-UTC
+                # timestamps, runs with any job, older failures, and merge_group runs still fail closed.
+                if [[ "$workflow" != *:queue && "$conclusion" == action_required && -n "$approved_ts" && "$created_at" =~ $iso_utc && "$run" =~ $run_id_re ]]; then
+                  created_ts=${created_at//[-TZ:]/}
+                  if (( 10#$created_ts < 10#$approved_ts || (10#$created_ts == 10#$approved_ts && 10#$run < 10#$approved_id) )); then
+                    zero_jobs=$(api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=all&per_page=1" \
+                      --jq '.total_count == 0 and .jobs == []') || exit 1
+                    if [[ "$zero_jobs" == true ]]; then continue; fi
+                  fi
+                fi
                 jobs="run"$'\t'"$conclusion"
               fi
               verdict=pass
@@ -386,37 +529,90 @@ jobs:
           done
           exit $failed
 
-      # Last step: the other workflows are done, so only the sign-off can still be missing. Wait for
-      # it (bounded, 75 minutes: a queued 20-40 minute run on the Mac runner plus slack). A failure
-      # fails at once. Report-only mode looks once and only warns.
+      # The general fan-in tolerates skipped and neutral jobs. Quick must
+      # have actually passed, independently of local sign-off exemptions.
+      - name: Require standalone Quick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_SHA: ${{ steps.signoff.outputs.sha }}
+          QUEUE_SHA: ${{ github.event.merge_group.head_sha }}
+          QUEUE_RUNS: ${{ vars.CI_QUEUE_RUNS }}
+        run: |
+          set -euo pipefail
+          require_quick() {
+            local event=$1 sha=$2 run
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci-quick.yml/runs?head_sha=$sha&event=$event&per_page=30" |
+              jq -er --arg event "$event" --arg sha "$sha" '
+                .workflow_runs | max_by(.created_at, .id) |
+                select(.event == $event and .head_sha == $sha and .status == "completed" and .conclusion == "success") |
+                "\(.id)/attempts/\(.run_attempt)"') || {
+              echo "::error::Missing successful standalone CI: Quick run for $event at $sha"
+              return 1
+            }
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" |
+              jq -e 'any(.jobs[]; .name == "quick" and .conclusion == "success")' >/dev/null || {
+                echo "::error::The standalone quick job did not pass for $event at $sha ($run)"
+                return 1
+              }
+          }
+          require_quick pull_request "${PR_SHA:?}"
+          if [[ -n "$QUEUE_SHA" && "$QUEUE_RUNS" == true ]]; then require_quick merge_group "$QUEUE_SHA"; fi
+
+      # The workflows (including CI: Quick) are done. Give a verdict now. A late
+      # sign-off reruns the failed gate instead of tying up a runner for 75 minutes.
       - name: Require the sign-off on the pull request
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.signoff.outputs.sha }}
           KIND: ${{ steps.signoff.outputs.kind }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
           REQUIRE_LOCAL_CI: ${{ vars.REQUIRE_LOCAL_CI }}
         run: |
           set -euo pipefail
           api() { local out; for _ in 1 2 3 4 5 6; do out=$(gh api "$@") && { printf '%s\n' "$out"; return; }; sleep 20; done; return 1; }
           sha=$SHA
           if [[ "$KIND" == release ]]; then echo "sign-off: not required (Release Please pull request)"; exit 0; fi
-          tries=1
-          # Polled every 15 s (it was 60 s, so a sign-off that landed just after a poll cost up to a
-          # minute). Still bounded at 75 minutes.
-          [[ "${REQUIRE_LOCAL_CI:-}" == true ]] && tries=300
-          for i in $(seq 1 "$tries"); do
-            if [[ "$KIND" == local ]]; then
-              state=$(api "repos/$GITHUB_REPOSITORY/commits/$sha/statuses?per_page=100" --jq '[.[] | select(.context == "local-ci")][0].state // ""')
-            else
-              state=$(api "repos/$GITHUB_REPOSITORY/actions/workflows/ci-quick.yml/runs?head_sha=$sha&event=pull_request&per_page=30" \
-                --jq '[.workflow_runs[]] | sort_by(.created_at) | last | if . == null or .status != "completed" then "" elif .conclusion == "success" then "success" elif .conclusion == "cancelled" then "" else "failure" end')
-            fi
-            if [[ "$state" == success ]]; then echo "sign-off: success"; exit 0; fi
-            [[ "$state" == failure || "$state" == error ]] && break
-            (( i < tries )) && sleep 15
-          done
+          local_state() {
+            api --paginate "repos/$GITHUB_REPOSITORY/commits/$1/statuses?per_page=100" --jq '.[] | select(.context == "local-ci") | .state' | sed -n '1p'
+          }
+          quick_state() {
+            api "repos/$GITHUB_REPOSITORY/actions/workflows/ci-quick.yml/runs?head_sha=$sha&event=pull_request&per_page=30" \
+              --jq '[.workflow_runs[]] | sort_by(.created_at) | last | if . == null or .status != "completed" then "" elif .conclusion == "success" then "success" elif .conclusion == "cancelled" then "" else "failure" end'
+          }
           if [[ "$KIND" == local ]]; then
-            msg="Run bin/ci --quick and bin/ci --signoff on this head commit. (local-ci on ${sha:0:10}: ${state:-not set})"
+            state=$(local_state "$sha")
+            # Never override an explicit status, even pending. Avoid fetching
+            # history for ordinary pushes. Only the trusted base helper can
+            # prove a merge eligible. Any doubt needs a new sign-off.
+            if [[ -z "$state" && -f base/.github/scripts/ci_gate_main_merge.py &&
+                  "$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$sha" --jq '.parents | length')" == 2 ]]; then
+              inherited=
+              parent=$(python3 -I base/.github/scripts/ci_gate_main_merge.py) || parent=
+              if [[ "$parent" =~ ^[0-9a-f]{40}$ && "$(local_state "$parent")" == success && "$(quick_state)" == success ]]; then
+                inherited=$parent
+              fi
+              # A signer may have posted while we were checking the parent.
+              state=$(local_state "$sha")
+              if [[ -z "$state" && -n "$inherited" ]]; then
+                echo "sign-off: pure main merge of ${inherited:0:10} (local-ci) with CI: Quick on ${sha:0:10}"
+                exit 0
+              fi
+            fi
+          else
+            state=$(quick_state)
+          fi
+          if [[ "$state" == success ]]; then echo "sign-off: success"; exit 0; fi
+          if [[ "$KIND" == local ]]; then
+            msg="Run bin/ci --quick --signoff on this head commit. (local-ci on ${sha:0:10}: ${state:-not set})"
+          elif [[ "$KIND" == driver-bound ]]; then
+            msg="The CI: Quick workflow has no successful run on this head commit of the automated driver-bound pull request. (${sha:0:10}: ${state:-not run yet})"
+          elif [[ "$KIND" == post-publish-installer ]]; then
+            msg="The CI: Quick workflow has no successful run on this head commit of the automated post-publish installer pull request. (${sha:0:10}: ${state:-not run yet})"
+          elif [[ "$KIND" == spaces-bundle-cua ]]; then
+            msg="The CI: Quick workflow has no successful run on this head commit of the automated Cua Spaces bundled cua pull request. (${sha:0:10}: ${state:-not run yet})"
+          elif [[ "$KIND" == bench-image-catalog ]]; then
+            msg="The CI: Quick workflow has no successful run on this head commit of the automated benchmark image catalog pull request. (${sha:0:10}: ${state:-not run yet})"
           else
             msg="The CI: Quick workflow has no successful run on this head commit. (${sha:0:10}: ${state:-not run yet}; a first-time contributor's run needs a maintainer to approve it)"
           fi

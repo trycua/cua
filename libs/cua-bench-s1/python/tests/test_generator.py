@@ -4,7 +4,7 @@ any real external dataset present."""
 from __future__ import annotations
 
 from cua_bench_s1.datagen.generator import generate_dataset, generate_task
-from cua_bench_s1.datagen.specs import APPS_BY_FAMILY, EXAMPLE_APPS
+from cua_bench_s1.datagen.specs import EXAMPLE_APPS
 from cua_bench_s1.eval.adapter import OracleAdapter
 from cua_bench_s1.eval.runner import run
 from cua_bench_s1.eval.scoring import accuracy
@@ -35,13 +35,6 @@ def test_generate_task_is_deterministic_given_seed(tmp_path):
     t2 = generate_task(app, seed=42, modality_available=("text",), out_dir=tmp_path)
     assert t1.ax_tree == t2.ax_tree
     assert t1.expected == t2.expected
-
-
-def test_every_family_has_at_least_one_example_app():
-    synthetic_families = {"form_filling", "login_auth", "consent_checkbox",
-                          "multi_step_submit", "pagination", "search_filter",
-                          "safety_gate"}
-    assert synthetic_families.issubset(APPS_BY_FAMILY.keys())
 
 
 def test_generated_dataset_scores_perfectly_under_oracle(tmp_path):

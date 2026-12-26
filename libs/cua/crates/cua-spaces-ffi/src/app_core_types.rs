@@ -10474,7 +10474,7 @@ pub struct AppMachinePageRow {
     pub online: bool,
     /// `macos`, `linux`, `windows`, or empty when unknown.
     pub os: String,
-    /// `local` (this machine) or `relay`.
+    /// `local` (this machine), `relay`, or `direct`.
     pub via: String,
     /// The machine this app runs on.
     pub current: bool,

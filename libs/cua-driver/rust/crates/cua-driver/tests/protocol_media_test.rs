@@ -3,9 +3,9 @@
 
 //! Image / capture / recording tool tests.
 //!
-//! zoom + the zoom→from_zoom click round trip, the recording session
+//! The recording session
 //! lifecycle (start/stop + action.json), recording screenshot capture,
-//! trajectory replay, click `debug_image_out`, and the `set_config`
+//! click `debug_image_out`, and the `set_config`
 //! screenshot-resize pipeline. Split out of the old monolithic
 //! `mcp_protocol_test.rs`; mac/windows pairs merge and branch only where
 //! assertions differ.
@@ -23,239 +23,6 @@ fn spawn_unrestricted() -> Option<RawDriver> {
         ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
         ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
     ])
-}
-
-#[test]
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-#[ignore = "host desktop: captures real windows (Screen Recording); see libs/cua-driver/tests/manual-e2e-allowlist.txt"]
-fn zoom_tool_returns_jpeg() {
-    //! Snapshot a visible window, zoom into it, and verify the result contains
-    //! a JPEG image. `zoom` crops the screenshot this session last captured, so
-    //! each attempt first takes a `get_window_state` screenshot on the same
-    //! connection. Skips gracefully if no windows are visible (headless
-    //! environment).
-    let Some(mut d) = RawDriver::spawn() else {
-        return;
-    };
-
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-
-    // List on-screen windows only — off-screen/minimized windows may not be capturable.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"list_windows","arguments":{"on_screen_only": true}}
-    }));
-    let resp = d.recv();
-    let windows = resp["result"]["structuredContent"]["windows"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-
-    // Try windows until one captures successfully.
-    let mut found_jpeg = false;
-    let mut tried = 0usize;
-    let mut zoom_errors: Vec<String> = Vec::new();
-    let mut successful_without_jpeg = false;
-    let error_text = |r: &serde_json::Value| {
-        r["result"]["content"]
-            .as_array()
-            .and_then(|items| items.iter().find_map(|c| c["text"].as_str()))
-            .unwrap_or("<no error text>")
-            .to_owned()
-    };
-    for win in windows.iter().take(5) {
-        let (Some(wid), Some(pid)) = (win["window_id"].as_u64(), win["pid"].as_u64()) else {
-            continue;
-        };
-        tried += 1;
-        let request_id = 2 + 2 * tried as u64;
-
-        // zoom crops this session's latest screenshot of the window.
-        d.send(&serde_json::json!({
-            "jsonrpc":"2.0","id": request_id,"method":"tools/call",
-            "params":{"name":"get_window_state","arguments":{
-                "pid": pid,
-                "window_id": wid,
-                "include_screenshot": true,
-                "include_accessibility_tree": false
-            }}
-        }));
-        let snapshot = d.recv();
-        if snapshot["result"]["isError"].as_bool().unwrap_or(false) {
-            zoom_errors.push(format!(
-                "window_id={wid}: get_window_state: {}",
-                error_text(&snapshot)
-            ));
-            continue;
-        }
-
-        // Window-relative pixels need this connection's current screenshot.
-        d.send(&serde_json::json!({
-            "jsonrpc":"2.0","id": 100 + tried as u64,"method":"tools/call",
-            "params":{"name":"get_window_state","arguments":{"pid": win["pid"], "window_id": wid}}
-        }));
-        d.recv();
-
-        d.send(&serde_json::json!({
-            "jsonrpc":"2.0","id": request_id + 1,"method":"tools/call",
-            "params":{"name":"zoom","arguments":{
-                "window_id": wid,
-                "pid": pid,
-                "x1": 0, "y1": 0, "x2": 100, "y2": 100
-            }}
-        }));
-        let r = d.recv();
-        if r["result"]["isError"].as_bool().unwrap_or(false) {
-            // This window might be off-screen or not capturable — try the next.
-            zoom_errors.push(format!("window_id={wid}: zoom: {}", error_text(&r)));
-            continue;
-        }
-        let content = r["result"]["content"].as_array().expect("content array");
-        found_jpeg = content.iter().any(|c| {
-            c["type"] == "image"
-                && c["mimeType"].as_str().unwrap_or("") == "image/jpeg"
-                && c["data"].as_str().map(|s| s.len() > 10).unwrap_or(false)
-        });
-        if !found_jpeg {
-            successful_without_jpeg = true;
-        }
-        if found_jpeg {
-            // Also verify structuredContent.
-            let sc = &r["result"]["structuredContent"];
-            assert!(
-                sc["width"].as_f64().unwrap_or(0.0) > 0.0,
-                "Expected positive width: {sc:?}"
-            );
-            assert!(
-                sc["height"].as_f64().unwrap_or(0.0) > 0.0,
-                "Expected positive height: {sc:?}"
-            );
-            assert_eq!(
-                sc["format"].as_str().unwrap_or(""),
-                "jpeg",
-                "Expected format=jpeg: {sc:?}"
-            );
-            break;
-        }
-    }
-
-    if tried == 0 {
-        eprintln!("No on-screen windows found — skipping zoom test");
-        return;
-    }
-    // A screenshot-only get_window_state that produces no content means the
-    // window capture itself failed, the same condition zoom reports as
-    // `screencapture failed`.
-    if !found_jpeg
-        && !successful_without_jpeg
-        && cfg!(target_os = "macos")
-        && !zoom_errors.is_empty()
-        && zoom_errors.iter().all(|e| {
-            e.contains("screencapture failed")
-                || e.contains("neither AX tree nor screenshot succeeded")
-        })
-    {
-        eprintln!(
-            "No visible windows were capturable by the raw unbundled test process — skipping zoom test. \
-             Errors: {}",
-            zoom_errors.join(" | ")
-        );
-        return;
-    }
-    assert!(
-        found_jpeg,
-        "Expected at least one window to return a valid JPEG from zoom. Errors: {}",
-        zoom_errors.join(" | ")
-    );
-}
-
-#[test]
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-#[ignore = "sends real input to a live desktop window; run with --ignored only on a disposable desktop"]
-fn zoom_from_zoom_click_round_trip() {
-    //! Verify the zoom → from_zoom click pipeline:
-    //! 1. click(from_zoom=true) with no zoom context returns the expected error.
-    //! 2. zoom() stores context; subsequent click(from_zoom=true) does NOT return
-    //!    that error (translation succeeded, even if the click itself may fail).
-    let Some(mut d) = RawDriver::spawn() else {
-        return;
-    };
-
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-
-    // List on-screen windows to find a target window and pid.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"list_windows","arguments":{"on_screen_only":true}}
-    }));
-    let resp = d.recv();
-    let wins = resp["result"]["structuredContent"]["windows"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let Some(win) = wins.iter().find(|w| w["pid"].as_i64().is_some()) else {
-        eprintln!("No on-screen windows — skipping from_zoom test");
-        return;
-    };
-    let window_id = win["window_id"].as_u64().unwrap();
-    let pid = win["pid"].as_i64().unwrap();
-
-    // Step 1: click with from_zoom=true and NO prior zoom context — expect error.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":3,"method":"tools/call",
-        "params":{"name":"click","arguments":{"pid": pid, "window_id": window_id, "x":10.0,"y":10.0,"from_zoom":true}}
-    }));
-    let resp = d.recv();
-    let is_err = resp["result"]["isError"].as_bool().unwrap_or(false);
-    let err_text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
-    assert!(
-        is_err,
-        "Expected error when from_zoom=true with no context, got: {resp:?}"
-    );
-    assert!(
-        err_text.contains("zoom coordinate context is missing"),
-        "Expected missing zoom context error, got: {err_text}"
-    );
-
-    // Step 2: read the window, then zoom on it to store context.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":40,"method":"tools/call",
-        "params":{"name":"get_window_state","arguments":{"pid": pid, "window_id": window_id}}
-    }));
-    d.recv();
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":4,"method":"tools/call",
-        "params":{"name":"zoom","arguments":{"window_id": window_id, "pid": pid, "x1":0,"y1":0,"x2":50,"y2":50}}
-    }));
-    let resp = d.recv();
-    if resp["result"]["isError"].as_bool().unwrap_or(false) {
-        // Window may not be capturable (e.g. system UI) — skip.
-        eprintln!("zoom failed — skipping from_zoom click test");
-        return;
-    }
-    if !cfg!(target_os = "windows") {
-        // Verify zoom returned structured content with width/height.
-        let sc = &resp["result"]["structuredContent"];
-        assert!(
-            sc["width"].as_u64().unwrap_or(0) > 0,
-            "zoom should return positive width: {sc:?}"
-        );
-    }
-
-    // Step 3: click with from_zoom=true — should NOT return the "no zoom context" error.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":5,"method":"tools/call",
-        "params":{"name":"click","arguments":{"pid": pid, "window_id": window_id, "x":10.0,"y":10.0,"from_zoom":true}}
-    }));
-    let resp = d.recv();
-    let err_text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
-    // Translation should succeed — if click fails it's for another reason (target app state), not missing context.
-    assert!(
-        !err_text.contains("zoom coordinate context is missing"),
-        "After zoom(), from_zoom click should have zoom context, got: {err_text}"
-    );
 }
 
 #[test]
@@ -292,12 +59,12 @@ fn recording_session() {
     if cfg!(target_os = "windows") {
         d.send(&serde_json::json!({
             "jsonrpc":"2.0","id":3,"method":"tools/call",
-            "params":{"name":"move_cursor","arguments":{"x":100.0,"y":200.0}}
+            "params":{"name":"click","arguments":{"button":"none","x":100.0,"y":200.0}}
         }));
     } else {
         d.send(&serde_json::json!({
             "jsonrpc":"2.0","id":3,"method":"tools/call",
-            "params":{"name":"set_agent_cursor_enabled","arguments":{"enabled":false}}
+            "params":{"name":"set_agent_cursor","arguments":{"session":"default","enabled":false}}
         }));
     }
     d.recv();
@@ -333,13 +100,10 @@ fn recording_session() {
     let content: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&action_path).unwrap()).unwrap();
     if cfg!(target_os = "windows") {
-        assert_eq!(content["tool"].as_str().unwrap_or(""), "move_cursor");
+        assert_eq!(content["tool"].as_str().unwrap_or(""), "click");
         assert_eq!(content["arguments"]["x"].as_f64().unwrap_or(0.0), 100.0);
     } else {
-        assert_eq!(
-            content["tool"].as_str().unwrap_or(""),
-            "set_agent_cursor_enabled"
-        );
+        assert_eq!(content["tool"].as_str().unwrap_or(""), "set_agent_cursor");
         assert_eq!(content["arguments"]["enabled"].as_bool(), Some(false));
     }
 
@@ -452,58 +216,6 @@ fn recording_screenshot_capture() {
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
-}
-
-#[test]
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-fn replay_trajectory() {
-    //! Write a minimal no-GUI trajectory, replay it, verify succeeded=1.
-    //! The test daemon deliberately starts with `--no-overlay`, so an
-    //! agent-cursor move would correctly refuse before exercising replay.
-    let Some(mut d) = spawn_unrestricted() else {
-        return;
-    };
-
-    let traj_dir =
-        std::env::temp_dir().join(format!("cua-driver-rs-replay-{}", std::process::id()));
-    let turn_dir = traj_dir.join("turn-00001");
-    std::fs::create_dir_all(&turn_dir).unwrap();
-    std::fs::write(
-        turn_dir.join("action.json"),
-        r#"{"tool":"start_session","arguments":{"session":"replay-protocol","capture_scope":"auto"}}"#,
-    )
-    .unwrap();
-
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"replay_trajectory","arguments":{
-            "dir": traj_dir.to_string_lossy(),
-            "delay_ms": 0
-        }}
-    }));
-    let resp = d.recv();
-    assert!(
-        !resp["result"]["isError"].as_bool().unwrap_or(false),
-        "replay error: {resp:?}"
-    );
-    let sc = &resp["result"]["structuredContent"];
-    assert_eq!(
-        sc["attempted"].as_u64().unwrap_or(0),
-        1,
-        "expected attempted=1"
-    );
-    assert_eq!(
-        sc["succeeded"].as_u64().unwrap_or(0),
-        1,
-        "expected succeeded=1"
-    );
-    assert_eq!(sc["failed"].as_u64().unwrap_or(99), 0, "expected failed=0");
-
-    drop(d);
-    let _ = std::fs::remove_dir_all(&traj_dir);
 }
 
 #[test]

@@ -65,15 +65,22 @@ delivery, scope, driver route, external oracles, and required behavior in
 `cases.jsonl`. `results.jsonl` records the observed behavior and derived test
 status. The Rust reporter validates both files and renders `summary.md`.
 
-The canonical OS runners also set
-`CUA_E2E_RECORDINGS_ROOT`. Every testkit `McpDriver` then records its full
-desktop trajectory to a unique directory containing `recording.mp4`, cursor
-samples, action JSON, per-turn screenshots, and a `trajectory.json` test-label
-manifest. Windows and Linux require
-FFmpeg; macOS uses the installed driver's ScreenCaptureKit backend. The runner
-validates each MP4 with `ffprobe` before reporting success. A separate Rust
-preflight verifies the desktop, fixture, AX tree, screenshot, and video
-lifecycle once before behavioral cells run.
+The canonical OS runners set `CUA_E2E_RECORDINGS_ROOT`. Each cell gets a
+unique trajectory directory with action JSON, per-turn screenshots and a
+`trajectory.json` manifest. Hosted runs set `CUA_E2E_VIDEO=retry` to record
+MP4s on retries, desktop preflight and tests that inspect video frames.
+Set `CUA_E2E_VIDEO=always` to record every attempt, the local default. The
+reporter requires the same turn evidence in both modes and checks every
+requested clip. Windows and Linux require FFmpeg. macOS uses the installed
+driver's ScreenCaptureKit backend.
+
+With `CUA_E2E_WARM_FIXTURES=1`, compatible shared web matrix cells can
+reuse the fixture process and daemon. Each cell gets a fresh document and
+the harness checks its state against the cold launch, verifies focus and
+rechecks accessibility before reuse. If the reset cannot be verified,
+the remaining cells launch cold. Wayland, lifecycle, child window and
+persistent editor cases stay cold. Set the variable to `0` to diagnose
+a failure with a fresh process for every cell.
 
 ## Running
 

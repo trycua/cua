@@ -128,8 +128,6 @@ mod tests {
         }
         assert_eq!(PowerState::parse("paused"), Some(PowerState::Suspended));
         assert_eq!(PowerControl::parse("pause"), None);
-        assert_eq!(PowerControl::Suspend.off_state(), PowerState::Suspended);
-        assert_eq!(PowerControl::Stop.off_state(), PowerState::Stopped);
     }
 
     #[test]

@@ -81,6 +81,7 @@ const pkg = require("./package.json");
 const { electronFuses } = require("./packaging/fuses.cjs");
 const { sign: signMac } = require("./packaging/sign-mac.cjs");
 const { normalizeModes } = require("./packaging/linux-permissions.cjs");
+const { stampLinuxBundlePin } = require("./packaging/linux-bundle-pin.cjs");
 const { packageArchs } = require("./packaging/archs.cjs");
 
 const version = env.CUA_SPACES_VERSION || pkg.version;
@@ -140,6 +141,8 @@ function nativeLayout(platform, arch) {
   const libraryFile = { darwin: "libcua_spaces_ffi.dylib", win32: "cua_spaces_ffi.dll", linux: "libcua_spaces_ffi.so" }[platform];
   const files = [libraryFile, "cua_node_runtime.node", platform === "win32" ? "cua.exe" : "cua"];
   if (platform === "linux") files.push(`cua-spacesd-linux-${spacesdArch[arch] ?? arch}`);
+  // Windows QEMU VMs route secure networking through cua-netgw.exe beside cua.exe (libs/cua/netgw).
+  if (platform === "win32") files.push("cua-netgw.exe");
   // Windows microVMs (QEMU on the Windows Hypervisor Platform) boot this static Linux init.
   if (platform === "win32" && spacesdArch[arch] === "x86_64") files.push("cua-microvm-init");
   return { libraryFile, files };
@@ -190,10 +193,25 @@ module.exports = {
           `run \`pnpm native -- --target <triple>\` for this arch first (libcua_spaces_ffi: ${libraryFile})`,
       );
     }
-    // Linux: folders 755 and files 755 or 644, whatever the build machine's
-    // umask, so the deb's /opt/Cua Spaces is writable by root alone and the
-    // Keyvault trusts its `cua` (packaging/linux-permissions.cjs).
-    if (context.electronPlatformName === "linux") normalizeModes(context.appOutDir);
+    // Linux: flip fuses before stamping the Keyvault bundle pin into `cua` so
+    // the pinned `cua-spaces-app` SHA-256 matches the final packaged binary
+    // (`doAddElectronFuses` is idempotent when PlatformPackager runs it next).
+    // Then set folders to 755 and files to 755 or 644, whatever the build
+    // machine's umask, so the deb's /opt/Cua Spaces stays writable by root
+    // alone (packaging/linux-permissions.cjs).
+    if (context.electronPlatformName === "linux") {
+      const fusesEnabled = process.env.CUA_SPACES_NO_FUSES !== "1";
+      if (fusesEnabled) {
+        if (typeof context.packager?.doAddElectronFuses !== "function") {
+          throw new Error("electron-builder packager is missing doAddElectronFuses; cannot flip Electron fuses before stamping the Linux Keyvault bundle pin");
+        }
+        await context.packager.doAddElectronFuses(context);
+      }
+      if (!missing.length) {
+        stampLinuxBundlePin(context.appOutDir, `${linuxId}-app`, { checkFuses: fusesEnabled });
+      }
+      normalizeModes(context.appOutDir);
+    }
     // Windows: electron-builder signs the app's executables and app.asar.unpacked,
     // not extraResources. The Keyvault knows Cua by its Authenticode publisher
     // (cua-keyvault `windows_signing`), so the daemon and the libraries beside it
@@ -280,7 +298,10 @@ module.exports = {
   },
 
   linux: {
-    executableName: linuxId,
+    // Distinct from `linuxId` so `/usr/bin/cua-spaces-app` does not collide with
+    // the `cua-spaces` CLI on PATH; `StartupWMClass`, desktop entry name, `.deb`
+    // package name, and polkit policy all stay on `linuxId`.
+    executableName: `${linuxId}-app`,
     // 32 to 512 px, symlinks to the Cua Spaces icons so each hicolor size is installed.
     icon: "packaging/linux-icons",
     // The tray glyphs (light for GNOME's dark top bar, dark for a light
@@ -317,9 +338,11 @@ module.exports = {
   // distros only ship with zlib1g-dev, so it does not start there.
   toolsets: { appimage: "1.0.3" },
   appImage: { artifactName: "Cua-Spaces-${version}-${arch}.AppImage" },
-  // The deb also installs the polkit action the Keyvault's confirmation asks
-  // the desktop for (packaging/ai.cua.spaces.policy; the AppImage cannot, so
-  // there the confirmation is unavailable and the Keyvault stays off).
+  // The deb also installs the polkit action (`ai.cua.spaces.keyvault`) the
+  // Keyvault's confirmation asks the desktop for (packaging/ai.cua.spaces.policy).
+  // FUSE-mounted AppImage peer trust is verified via the stamped bundle pin
+  // (packaging/linux-bundle-pin.cjs), while polkit confirmation for widening
+  // actions still requires the .deb policy action.
   deb: {
     artifactName: "cua-spaces_${version}_${arch}.deb",
     fpm: [

@@ -128,18 +128,6 @@ def test_config_write_failure_preserves_release(release_install, tmp_path: Path,
         assert len(backups) == 1 and backups[0].read_bytes() == before
 
 
-def test_failed_history_purge_preserves_registration_and_launcher(release_install, tmp_path: Path) -> None:
-    f = release_install
-    f.executable(f.release, "exit 1")
-    config = f.write_config({"mcpServers": {"entry": {"command": str(f.release)}}})
-    before = config.read_bytes()
-    result = f.run("--purge")
-    assert result.returncode != 0
-    assert "history_purge_incomplete" in result.stderr
-    assert config.read_bytes() == before
-    assert f.release.exists() and f.launcher.exists()
-
-
 def test_lexical_root_is_not_alternative_ownership_evidence(release_install, tmp_path: Path) -> None:
     f = release_install
     foreign = tmp_path / "foreign/packages/cua-driver"

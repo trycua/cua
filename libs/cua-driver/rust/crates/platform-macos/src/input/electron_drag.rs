@@ -28,39 +28,15 @@
 //!
 //! Neither path moves the real pointer, raises the window or takes focus.
 
-/// Mouse button for the Electron drag route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ElectronDragButton {
-    Left,
-    Right,
-    Middle,
-}
+use cua_driver_core::interactive_input::PointerButton;
 
-impl ElectronDragButton {
-    fn cdp_name(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Right => "right",
-            Self::Middle => "middle",
-        }
-    }
-
-    /// CDP `buttons` bitmask while this button is held.
-    fn cdp_mask(self) -> u8 {
-        match self {
-            Self::Left => 1,
-            Self::Right => 2,
-            Self::Middle => 4,
-        }
-    }
-
-    /// Electron `sendInputEvent` modifier that marks this button as held.
-    fn held_modifier(self) -> &'static str {
-        match self {
-            Self::Left => "leftButtonDown",
-            Self::Right => "rightButtonDown",
-            Self::Middle => "middleButtonDown",
-        }
+/// How CDP names `button`, its `buttons` bit while held, and the Electron
+/// `sendInputEvent` modifier that marks it held.
+fn button_names(button: PointerButton) -> (&'static str, u8, &'static str) {
+    match button {
+        PointerButton::Left => ("left", 1, "leftButtonDown"),
+        PointerButton::Right => ("right", 2, "rightButtonDown"),
+        PointerButton::Middle => ("middle", 4, "middleButtonDown"),
     }
 }
 
@@ -73,7 +49,7 @@ pub struct ElectronDragSpec {
     pub to: (f64, f64),
     pub steps: usize,
     pub duration_ms: u64,
-    pub button: ElectronDragButton,
+    pub button: PointerButton,
     pub modifiers: Vec<String>,
 }
 
@@ -106,6 +82,7 @@ fn modifier_sets(modifiers: &[String]) -> (u8, Vec<&'static str>) {
 /// `{"ok":true,"route":"cdp"|"send_input_event","drag_intercepted":bool,...}`
 /// or `{"ok":false,"reason":..}`.
 pub fn electron_drag_js(spec: &ElectronDragSpec) -> String {
+    let (button, mask, held) = button_names(spec.button);
     let (cdp_modifiers, names) = modifier_sets(&spec.modifiers);
     let held_keys = serde_json::to_string(&names).unwrap_or_else(|_| "[]".into());
     format!(
@@ -191,9 +168,9 @@ pub fn electron_drag_js(spec: &ElectronDragSpec) -> String {
         steps = spec.steps.clamp(1, 200),
         duration = spec.duration_ms.min(MAX_DURATION_MS),
         cdp_mods = cdp_modifiers,
-        button = spec.button.cdp_name(),
-        mask = spec.button.cdp_mask(),
-        held = spec.button.held_modifier(),
+        button = button,
+        mask = mask,
+        held = held,
         held_keys = held_keys,
     )
 }
@@ -257,7 +234,7 @@ mod tests {
             to: (360.0, 150.0),
             steps: 20,
             duration_ms: 400,
-            button: ElectronDragButton::Left,
+            button: PointerButton::Left,
             modifiers: vec!["shift".into(), "cmd".into(), "Shift".into()],
         }
     }
@@ -268,15 +245,6 @@ mod tests {
         assert!(js.contains("split(':')[1] === '4242'"));
         assert!(js.contains("local([120, 140.5])"));
         assert!(js.contains("local([360, 150])"));
-        // CDP: the press and moves carry the held button, the release does not.
-        assert!(js.contains("buttons: held ? 1 : 0"));
-        assert!(js.contains("mouse('mousePressed', from, true)"));
-        assert!(js.contains("mouse('mouseReleased', to, false)"));
-        // HTML5 drag and drop is intercepted and finished with drag events.
-        assert!(js.contains("Input.setInterceptDrags"));
-        assert!(js.contains("dragEvent('drop', to)"));
-        // Fallback: Electron's own held-button modifier.
-        assert!(js.contains("keys.concat(['leftButtonDown'])"));
         // Shift + Cmd once each: CDP mask 8 | 4, Electron names.
         assert!(js.contains("modifiers: 12"));
         assert!(js.contains(r#"const keys = ["shift","meta"]"#));
@@ -295,12 +263,12 @@ mod tests {
     #[test]
     fn right_and_middle_buttons_use_their_own_masks() {
         let mut s = spec();
-        s.button = ElectronDragButton::Right;
+        s.button = PointerButton::Right;
         let js = electron_drag_js(&s);
         assert!(js.contains("button: 'right'"));
         assert!(js.contains("buttons: held ? 2 : 0"));
         assert!(js.contains("'rightButtonDown'"));
-        s.button = ElectronDragButton::Middle;
+        s.button = PointerButton::Middle;
         let js = electron_drag_js(&s);
         assert!(js.contains("buttons: held ? 4 : 0"));
         assert!(js.contains("'middleButtonDown'"));

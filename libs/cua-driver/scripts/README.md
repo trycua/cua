@@ -89,8 +89,9 @@ Released installers show a telemetry notice before asking the installed binary
 to record anything. Telemetry is enabled by default and can be persistently
 disabled with `cua-driver telemetry disable`. Installation events use the same
 consent decision as routine events. A normal uninstall preserves the pseudonymous
-installation ID and preference for a future reinstall; use `--purge` on Unix,
-or set `CUA_DRIVER_RS_UNINSTALL_PURGE=1` on Windows, to delete them.
+installation ID and preference for a future reinstall. To delete them and
+local history files from older versions, use `--purge` on Unix or set
+`CUA_DRIVER_RS_UNINSTALL_PURGE=1` on Windows.
 
 Keep source commits host-owned. Verification machines should sync from this
 checkout and return artifacts, not push code.

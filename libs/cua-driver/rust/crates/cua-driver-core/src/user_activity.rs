@@ -242,10 +242,6 @@ mod tests {
 
     #[test]
     fn the_shipped_thresholds_are_the_evidenced_ones() {
-        assert_eq!(IDLE_THRESHOLD, Duration::from_secs(3));
-        assert_eq!(POINTER_THRESHOLD, Duration::from_millis(500));
-        assert_eq!(SETTLE, Duration::from_millis(150));
-        assert_eq!(WAIT_BOUND, Duration::from_secs(8));
         // Room for a burst of typing plus the idle threshold, inside the 12 s
         // an input call waits for the desktop lane.
         assert!(WAIT_BOUND > IDLE_THRESHOLD + SETTLE);

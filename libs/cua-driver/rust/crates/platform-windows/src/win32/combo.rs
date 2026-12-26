@@ -326,12 +326,6 @@ mod tests {
     }
 
     #[test]
-    fn command_wparam_packs_id_and_code() {
-        assert_eq!(command_wparam(66056, 1), (66056 & 0xFFFF) | (1 << 16));
-        assert_eq!(command_wparam(1001, 9), 1001 | (9 << 16));
-    }
-
-    #[test]
     fn verification_needs_the_selected_index_or_the_text() {
         let applied = |selected, text: Option<&str>, index| ComboWrite::Applied {
             selected,

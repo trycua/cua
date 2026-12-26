@@ -108,7 +108,7 @@ class ScopeTests(unittest.TestCase):
 
     def test_full_build_everywhere_else(self):
         for lane in LANES:
-            for event in ("schedule", "workflow_dispatch"):
+            for event in ("schedule", "workflow_dispatch", "merge_group"):
                 self.assertTrue(run(lane, ["docs/a.md"], event=event), (lane, event))
             # A push to main is scoped like a pull request; no listing fails closed.
             self.assertFalse(run(lane, ["docs/a.md"], event="push"), lane)
@@ -267,6 +267,58 @@ class WorkflowWiringTests(unittest.TestCase):
                 self.assertNotIn("paths", on[event] or {}, (lane, event))
                 self.assertNotIn("paths-ignore", on[event] or {}, (lane, event))
 
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed")
+    def test_push_scope_compares_the_whole_range_or_builds_in_full(self):
+        # Run the actual scope steps. A failed gh can still have written partial
+        # output, which must never be used to suppress a build.
+        stub = """
+gh() {
+  echo "$2" >> "$REQUESTS"
+  jq -r "${@: -1}" <<< "$RESPONSE"
+  return "$API_EXIT"
+}
+"""
+        before, sha = "a" * 40, "b" * 40
+        docs = [{"filename": "docs/a.md"}]
+        renamed = [{"filename": "docs/moved.swift", "previous_filename": "libs/cua/swift/Package.swift"}]
+        for lane in LANES:
+            step = self.load(lane)["jobs"]["changes"]["steps"][-1]
+            self.assertEqual(step["env"]["BEFORE"], "${{ github.event.before }}")
+            self.assertEqual(step["env"]["SHA"], "${{ github.sha }}")
+            self.assertEqual(step["env"]["FORCED"], "${{ github.event.forced }}")
+            for description, files, expected, overrides in (
+                ("unrelated", docs, ("false", "false"), {}),
+                ("shared input", [{"filename": "libs/cua/Cargo.lock"}], ("true", "true"), {}),
+                ("renamed out", renamed, ("true", "true"), {}),
+                ("TypeScript only", [{"filename": "examples/openkoalabot-example-ts/a.ts"}], ("false", "true"), {}),
+                ("force push", docs, ("true", "true"), {"FORCED": "true"}),
+                ("new branch", docs, ("true", "true"), {"BEFORE": "0" * 40}),
+                ("missing base", docs, ("true", "true"), {"BEFORE": ""}),
+                ("unavailable base", docs, ("true", "true"), {"API_EXIT": "1"}),
+                ("non-ancestor", docs, ("true", "true"), {"status": "diverged"}),
+                ("empty", [], ("true", "true"), {}),
+                ("truncated", docs * 300, ("true", "true"), {}),
+            ):
+                with self.subTest(lane=lane, case=description), tempfile.TemporaryDirectory() as tmp:
+                    output, requests = Path(tmp) / "output", Path(tmp) / "requests"
+                    payload = {"status": overrides.get("status", "ahead"), "files": files}
+                    env = {
+                        **os.environ, "EVENT": "push", "LABELS": "[]", "REPO": "test/repo",
+                        "BEFORE": before, "SHA": sha, "FORCED": "false", "API_EXIT": "0",
+                        "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": os.devnull,
+                        "REQUESTS": str(requests), "RESPONSE": json.dumps(payload), **overrides,
+                    }
+                    subprocess.run(["bash", "-e", "-c", stub + step["run"]], cwd=ROOT, env=env,
+                                   check=True, capture_output=True, text=True, timeout=10)
+                    actual = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                    self.assertEqual(actual["run"], expected[0])
+                    if lane == "openkoalabot":
+                        self.assertEqual(actual["typescript"], expected[1])
+                    if "BEFORE" in overrides or "FORCED" in overrides:
+                        self.assertFalse(requests.exists())
+                    else:
+                        self.assertEqual(requests.read_text().strip(), f"repos/test/repo/compare/{before}...{sha}?per_page=1")
+
     def test_actions_both_builds_run_are_inputs(self):
         for lane in LANES:
             self.assertTrue(scope.covered(lane, ".github/actions/setup-protoc/action.yml"), lane)
@@ -275,14 +327,6 @@ class WorkflowWiringTests(unittest.TestCase):
             uses = [s.get("uses") for j in jobs.values() for s in j.get("steps", [])]
             self.assertIn("./.github/actions/setup-protoc", uses)
             self.assertIn("./.github/actions/rust-cache", uses)
-
-    def test_scoped_on_main_full_nightly(self):
-        for lane in LANES:
-            on = self.load(lane)[True]
-            self.assertEqual(on["push"], {"branches": ["main"]})
-            self.assertEqual(len(on["schedule"]), 1)
-            self.assertRegex(on["schedule"][0]["cron"], r"^\d+ \d+ \* \* \*$")
-            self.assertIn("workflow_dispatch", on)
 
     @staticmethod
     def evaluate(condition, **context):
@@ -300,23 +344,6 @@ class WorkflowWiringTests(unittest.TestCase):
         # `skip` is the shared scope decision (ci-quick.yml); these scenarios are all in scope.
         return eval(expression, {"__builtins__": {}}, {"event_name": "pull_request", "skip": "false", **context})
 
-    def test_macos_job_waits_for_the_scope_job(self):
-        for lane in LANES:
-            jobs = self.load(lane)["jobs"]
-            changes = jobs["changes"]
-            self.assertEqual(changes["runs-on"], "ubuntu-24.04")
-            self.assertEqual(changes["outputs"]["run"], "${{ steps.scope.outputs.run }}")
-            script = changes["steps"][-1]["run"]
-            self.assertIn(f"check-manifests {lane}", script)
-            self.assertIn(f"scope {lane}", script)
-            # Only the quick stage (ci-quick.yml) comes before the scope job.
-            self.assertEqual(changes["needs"], "quick")
-            self.assertEqual(changes["if"], "${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' }}")
-            swift = jobs["swift"]
-            self.assertEqual(swift["needs"], ["quick", "changes"])
-            # The arm64 larger runner of the same macOS image (macos-26 is 3-core).
-            self.assertEqual(swift["runs-on"], "macos-26")
-
     def test_effective_job_conditions(self):
         # The scope decision is final, except that release-please branches skip the
         # job as they did before this change (release pull requests get the Swift
@@ -333,12 +360,10 @@ class WorkflowWiringTests(unittest.TestCase):
                         self.assertEqual(self.evaluate(jobs[job]["if"], **context), expected, (lane, job, head_ref, decision))
         self.assertEqual(self.load("openkoalabot")["jobs"]["typescript"]["needs"], ["quick", "changes"])
 
-    def test_no_other_job_in_the_infinite_canvas_workflow(self):
-        self.assertEqual(set(self.load("infinite-canvas")["jobs"]), {"quick", "changes", "swift", "bench"})
-
     def test_benchmark_never_runs_on_pull_requests(self):
         bench = self.load("infinite-canvas")["jobs"]["bench"]
         self.assertEqual(bench["needs"], ["quick", "changes"])
+        self.assertFalse(self.evaluate(bench["if"], run="false", head_ref="", event_name="push"))
         for event in ("pull_request",):
             self.assertFalse(self.evaluate(bench["if"], run="true", head_ref="feature/x", event_name=event))
         for event in ("push", "schedule", "workflow_dispatch"):

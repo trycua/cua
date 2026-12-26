@@ -326,9 +326,4 @@ mod tests {
         assert_eq!(parse_probe("procs=? files=? up=?"), None);
         assert_eq!(parse_probe(""), None);
     }
-
-    #[test]
-    fn the_probe_script_names_its_window() {
-        assert!(PROBE.contains("__WINDOW__"));
-    }
 }

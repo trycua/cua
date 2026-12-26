@@ -176,6 +176,11 @@ pub struct ContainerizationRuntime {
     /// cua's own services were seen running.
     ready: std::sync::atomic::AtomicBool,
     locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Serializes read-modify-write updates to `<root>/aliases.json`.
+    aliases_lock: std::sync::Mutex<()>,
+    /// Create attempt ids of warm-pool containers claimed in this process
+    /// (`container_id -> create_id`), since container labels are fixed at create.
+    claimed_creates: std::sync::Mutex<HashMap<String, String>>,
 }
 
 impl ContainerizationRuntime {
@@ -185,6 +190,8 @@ impl ContainerizationRuntime {
             setup: Mutex::new(()),
             ready: std::sync::atomic::AtomicBool::new(false),
             locks: std::sync::Mutex::new(HashMap::new()),
+            aliases_lock: std::sync::Mutex::new(()),
+            claimed_creates: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -403,9 +410,22 @@ impl ContainerizationRuntime {
 
     fn save_aliases(&self, aliases: &BTreeMap<String, String>) -> Result<()> {
         std::fs::create_dir_all(&self.cfg.root)?;
-        let tmp = self.cfg.root.join("aliases.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(aliases).unwrap_or_default())?;
-        std::fs::rename(tmp, self.aliases_path())?;
+        let data = serde_json::to_vec_pretty(aliases).unwrap_or_default();
+        host::write_atomic(&self.aliases_path(), &data)?;
+        Ok(())
+    }
+
+    /// Reads, modifies, and atomically persists `<root>/aliases.json` under
+    /// `self.aliases_lock` when `edit` returns `true`.
+    fn update_aliases(
+        &self,
+        edit: impl FnOnce(&mut BTreeMap<String, String>) -> bool,
+    ) -> Result<()> {
+        let _g = self.aliases_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut aliases = self.aliases();
+        if edit(&mut aliases) {
+            self.save_aliases(&aliases)?;
+        }
         Ok(())
     }
 
@@ -519,7 +539,9 @@ impl ContainerizationRuntime {
         };
         let ep = Self::endpoints_of(&c);
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        crate::probe::wait_all(name, &ep, probes, left).await?;
+        crate::probe::wait_all(name, &ep, probes, left)
+            .await
+            .map_err(|e| e.with_timeout(timeout))?;
         Ok(Self::instance(&c, name))
     }
 
@@ -756,7 +778,7 @@ impl ContainerizationRuntime {
             let body = cli::env_file(&spec.env).map_err(VmmError::invalid)?;
             let dir = self.cfg.root.join("run");
             std::fs::create_dir_all(&dir)?;
-            let p = dir.join(format!("{}.env", spec.name));
+            let p = dir.join(format!("{}.{}.env", spec.name, host::unique_suffix()));
             host::write_private(&p, body.as_bytes())?;
             Some(p)
         };
@@ -780,13 +802,23 @@ impl ContainerizationRuntime {
                 }
                 other => other,
             };
-            // A half-made container would hold the name.
-            let _ = self
-                .cli(
-                    &["delete".into(), "--force".into(), spec.name.clone()],
-                    QUICK,
-                )
-                .await;
+            // A half-made container would hold the name, unless another create owns it.
+            if let Some(want) = spec.labels.get(LABEL_CREATE).filter(|v| !v.is_empty()) {
+                if let Ok(c) = self.inspect(&spec.name).await
+                    && c.labels.get(LABEL_CREATE) == Some(want)
+                {
+                    let _ = self
+                        .cli(&["delete".into(), "--force".into(), c.id], QUICK)
+                        .await;
+                }
+            } else {
+                let _ = self
+                    .cli(
+                        &["delete".into(), "--force".into(), spec.name.clone()],
+                        QUICK,
+                    )
+                    .await;
+            }
             return Err(e);
         }
         Ok(())
@@ -903,6 +935,15 @@ impl Runtime for ContainerizationRuntime {
         let lock = self.lock_for(&spec.name);
         let _g = lock.lock().await;
         match self.inspect(&spec.name).await {
+            Ok(c)
+                if spec
+                    .labels
+                    .get(LABEL_CREATE)
+                    .filter(|v| !v.is_empty())
+                    .is_some_and(|want| c.labels.get(LABEL_CREATE) != Some(want)) =>
+            {
+                return Err(VmmError::AlreadyExists(spec.name.clone()));
+            }
             Ok(c) if c.status() == Status::Running => return Ok(Self::instance(&c, &spec.name)),
             Ok(c) => {
                 self.cli(&["start".into(), c.id], QUICK).await?;
@@ -973,8 +1014,16 @@ impl Runtime for ContainerizationRuntime {
             )));
         }
         self.ensure_ready().await?;
-        let lock = self.lock_for(member);
-        let _g = lock.lock().await;
+        // Both names locked, in a fixed order.
+        let mut names = [member, new_name];
+        names.sort_unstable();
+        let first = self.lock_for(names[0]);
+        let _g1 = first.lock().await;
+        let second = (names[0] != names[1]).then(|| self.lock_for(names[1]));
+        let _g2 = match &second {
+            Some(l) => Some(l.lock().await),
+            None => None,
+        };
         let c = self.inspect(member).await?;
         if c.status() != Status::Running {
             return Err(VmmError::invalid(format!(
@@ -987,10 +1036,17 @@ impl Runtime for ContainerizationRuntime {
             Ok(_) => return Err(VmmError::AlreadyExists(new_name.into())),
             Err(e) => return Err(e),
         }
-        let mut aliases = self.aliases();
-        aliases.remove(member);
-        aliases.insert(new_name.to_string(), c.id.clone());
-        self.save_aliases(&aliases)?;
+        self.update_aliases(|aliases| {
+            aliases.remove(member);
+            aliases.insert(new_name.to_string(), c.id.clone());
+            true
+        })?;
+        if let Some(cid) = identity.create_id.as_deref().filter(|v| !v.is_empty()) {
+            self.claimed_creates
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(c.id.clone(), cid.to_string());
+        }
         if let Some(bin) = self.bin() {
             let exec = ContainerizationExec {
                 bin,
@@ -1064,13 +1120,66 @@ impl Runtime for ContainerizationRuntime {
         let lock = self.lock_for(name);
         let _g = lock.lock().await;
         let c = self.inspect(name).await?;
+        let cid = c.id.clone();
         self.cli(&["delete".into(), "--force".into(), c.id], QUICK)
             .await?;
-        let mut aliases = self.aliases();
-        if aliases.remove(name).is_some() {
-            self.save_aliases(&aliases)?;
-        }
+        self.claimed_creates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&cid);
+        self.update_aliases(|aliases| aliases.remove(name).is_some())?;
         Ok(())
+    }
+
+    async fn delete_if_owned(&self, name: &str, create_id: &str) -> Result<DeleteOwned> {
+        if create_id.is_empty() {
+            return Ok(DeleteOwned::NotOwned);
+        }
+        if !self.services_ours().await {
+            return Ok(DeleteOwned::NotFound);
+        }
+        let lock = self.lock_for(name);
+        let _g = lock.lock().await;
+        let c = match self.inspect(name).await {
+            Ok(c) => c,
+            Err(VmmError::NotFound(_)) => return Ok(DeleteOwned::NotFound),
+            Err(e) => return Err(e),
+        };
+        let label_matches = c.labels.get(LABEL_CREATE).map(String::as_str) == Some(create_id);
+        let claimed_matches = self
+            .claimed_creates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&c.id)
+            .is_some_and(|v| v == create_id);
+        if !label_matches && !claimed_matches {
+            return Ok(DeleteOwned::NotOwned);
+        }
+        let cid = c.id.clone();
+        let outcome = match self
+            .cli(&["delete".into(), "--force".into(), c.id], QUICK)
+            .await
+        {
+            Ok(_) => DeleteOwned::Deleted,
+            Err(VmmError::NotFound(_)) => DeleteOwned::NotFound,
+            Err(VmmError::Command { stderr, .. }) if cli::not_found(&stderr) => {
+                DeleteOwned::NotFound
+            }
+            Err(e) => return Err(e),
+        };
+        self.claimed_creates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&cid);
+        let _ = self.update_aliases(|aliases| {
+            if aliases.get(name).is_some_and(|id| id == &cid) {
+                aliases.remove(name);
+                true
+            } else {
+                false
+            }
+        });
+        Ok(outcome)
     }
 
     async fn endpoints(&self, name: &str) -> Result<Endpoints> {

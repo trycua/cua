@@ -38,15 +38,13 @@ const MAX_SESSIONS: usize = 256;
 
 /// The hint text. Short, so it costs few tokens, and it names the read it
 /// saves: the agent's next move after an action is usually a re-read.
-pub const NUDGE: &str = "Send known next actions in one run_steps call with observe:{} \
-     (no separate read): it runs them in order, stops at the first failure and returns \
-     what changed.";
+pub const NUDGE: &str = "Batch known actions with run_steps and observe:{} for a final diff.";
 
 /// [`NUDGE`] with a ready call for the window the action targeted.
 fn nudge_for(pid: Option<&Value>, window_id: Option<&Value>) -> String {
     match (pid.filter(|v| v.is_i64()), window_id.filter(|v| v.is_u64())) {
         (Some(pid), Some(window_id)) => format!(
-            "{NUDGE} Ready: run_steps({{pid:{pid},window_id:{window_id},\
+            "{NUDGE} run_steps({{pid:{pid},window_id:{window_id},\
              steps:[{{click:{{role,name}}}},{{type_text:{{text}}}}],observe:{{}}}})"
         ),
         _ => NUDGE.to_owned(),
@@ -54,9 +52,8 @@ fn nudge_for(pid: Option<&Value>, window_id: Option<&Value>) -> String {
 }
 
 /// Action tools that count toward a streak: the ones `run_steps` can chain.
-/// `move_cursor` only moves the agent cursor, so it is left out.
 fn counts(tool: &str) -> bool {
-    crate::batch_tools::BATCHABLE_TOOLS.contains(&tool) && tool != "move_cursor"
+    crate::batch_tools::BATCHABLE_TOOLS.contains(&tool)
 }
 
 /// Tools that mean the agent already batches.
@@ -133,7 +130,7 @@ pub fn annotate(
     args: &Value,
     result: &mut ToolResult,
 ) {
-    if in_batch || result.is_error == Some(true) {
+    if in_batch || result.is_error == Some(true) || (tool == "click" && args["button"] == "none") {
         return;
     }
     if !note(session.unwrap_or(""), tool, Instant::now()) {
@@ -193,11 +190,11 @@ mod tests {
     }
 
     #[test]
-    fn reads_and_cursor_moves_neither_count_nor_break_a_streak() {
+    fn reads_neither_count_nor_break_a_streak() {
         let mut tracker = Tracker::default();
         let t0 = Instant::now();
         assert!(!tracker.note("s", "click", t0));
-        for tool in ["get_window_state", "list_windows", "move_cursor", "zoom"] {
+        for tool in ["get_window_state", "list_windows"] {
             assert!(!tracker.note("s", tool, t0));
         }
         assert!(tracker.note("s", "click", t0));

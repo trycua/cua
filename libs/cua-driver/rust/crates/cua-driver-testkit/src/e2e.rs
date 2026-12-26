@@ -113,7 +113,6 @@ pub enum Scope {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DriverRoute {
-    CaptureScopeGate,
     AxRead,
     WindowState,
     UiaInvoke,
@@ -307,6 +306,7 @@ pub enum RefusalCode {
     BringToFrontExactWindowUnverified,
     BackgroundUnavailable,
     BackgroundOccluded,
+    TargetOccluded,
     BackgroundUipiBlocked,
     BrowserRouteUnavailable,
     BrowserRequiresSetup,
@@ -314,16 +314,13 @@ pub enum RefusalCode {
     BrowserBindingStale,
     BrowserWrongTargetRefused,
     BrowserTabNotFound,
-    BrowserRefStale,
-    BrowserInputTrustUnavailable,
     BrowserConsentRequired,
     BrowserConsentRevoked,
-    BrowserReconnectExhausted,
-    BrowserInputIncomplete,
     BrowserActionUnavailable,
     ModifiedPointerUnavailable,
     WindowMinimized,
     ElementNotVisible,
+    AppUnresponsive,
     ForegroundUnavailable,
 }
 
@@ -335,6 +332,7 @@ impl RefusalCode {
             }
             "background_unavailable" => Some(Self::BackgroundUnavailable),
             "background_occluded" => Some(Self::BackgroundOccluded),
+            "target_occluded" => Some(Self::TargetOccluded),
             "background_uipi_blocked" => Some(Self::BackgroundUipiBlocked),
             "browser_route_unavailable" => Some(Self::BrowserRouteUnavailable),
             "browser_requires_setup" => Some(Self::BrowserRequiresSetup),
@@ -342,16 +340,13 @@ impl RefusalCode {
             "browser_binding_stale" => Some(Self::BrowserBindingStale),
             "browser_wrong_target_refused" => Some(Self::BrowserWrongTargetRefused),
             "browser_tab_not_found" => Some(Self::BrowserTabNotFound),
-            "browser_ref_stale" => Some(Self::BrowserRefStale),
-            "browser_input_trust_unavailable" => Some(Self::BrowserInputTrustUnavailable),
             "browser_consent_required" => Some(Self::BrowserConsentRequired),
             "browser_consent_revoked" => Some(Self::BrowserConsentRevoked),
-            "browser_reconnect_exhausted" => Some(Self::BrowserReconnectExhausted),
-            "browser_input_incomplete" => Some(Self::BrowserInputIncomplete),
             "browser_action_unavailable" => Some(Self::BrowserActionUnavailable),
             "modified_pointer_unavailable" => Some(Self::ModifiedPointerUnavailable),
             "window_minimized" => Some(Self::WindowMinimized),
             "element_not_visible" => Some(Self::ElementNotVisible),
+            "app_unresponsive" => Some(Self::AppUnresponsive),
             "foreground_unavailable" => Some(Self::ForegroundUnavailable),
             _ => None,
         }
@@ -1138,8 +1133,11 @@ pub fn recording_evidence(recording_dir: Option<&Path>) -> Evidence {
         });
     let artifact_dir = PathBuf::from("recordings").join(relative_dir);
     let path = |name: &str| artifact_dir.join(name).to_string_lossy().replace('\\', "/");
+    let video = read_json_value(&recording_dir.join("trajectory.json")).map_or(true, |manifest| {
+        manifest["behavior_video"]["requested"] != false
+    });
     Evidence {
-        video: Some(path("recording.mp4")),
+        video: video.then(|| path("recording.mp4")),
         trajectory: Some(path("trajectory.json")),
         screenshot: None,
         log: None,
@@ -1192,6 +1190,32 @@ pub fn validate_catalog(
     declarations: &[CaseSpec],
     results: &[CaseResult],
     artifact_root: Option<&Path>,
+    require_video: bool,
+) -> Result<ValidationSummary, Vec<String>> {
+    validate_catalog_evidence(
+        declarations,
+        results,
+        artifact_root,
+        require_video,
+        require_video,
+    )
+}
+
+/// Validate every trajectory, including state, screenshots and action truth.
+/// Video is additionally required for every row that requested a clip.
+pub fn validate_trajectory_catalog(
+    declarations: &[CaseSpec],
+    results: &[CaseResult],
+    artifact_root: Option<&Path>,
+) -> Result<ValidationSummary, Vec<String>> {
+    validate_catalog_evidence(declarations, results, artifact_root, true, false)
+}
+
+fn validate_catalog_evidence(
+    declarations: &[CaseSpec],
+    results: &[CaseResult],
+    artifact_root: Option<&Path>,
+    require_trajectory: bool,
     require_video: bool,
 ) -> Result<ValidationSummary, Vec<String>> {
     let mut errors = Vec::new();
@@ -1268,7 +1292,10 @@ pub fn validate_catalog(
             }
         }
 
-        if require_video {
+        let check_video = require_video
+            || result.evidence.video.is_some()
+            || cell_id == "window-agent-cursor-first-actions-video";
+        if require_trajectory && check_video {
             let Some(video) = result.evidence.video.as_deref() else {
                 errors.push(format!("missing video evidence: {cell_id}"));
                 continue;
@@ -1286,12 +1313,13 @@ pub fn validate_catalog(
                 }
             }
         }
-        if require_video {
+        if require_trajectory {
             match (artifact_root, recording_directory(&result.evidence)) {
                 (Some(root), Some(relative_dir)) => {
                     validate_turn_evidence(
                         &root.join(relative_dir),
                         cell_id,
+                        check_video,
                         case_requires_action_turn(&result.case),
                         result.observed_behavior,
                         &mut errors,
@@ -1365,7 +1393,7 @@ impl CatalogPolicy {
 fn case_requires_action_turn(case: &CaseSpec) -> bool {
     !matches!(
         case.driver_route,
-        DriverRoute::CaptureScopeGate | DriverRoute::AxRead | DriverRoute::WindowState
+        DriverRoute::AxRead | DriverRoute::WindowState
     ) && case.action != "screenshot"
 }
 
@@ -1380,6 +1408,7 @@ fn recording_directory(evidence: &Evidence) -> Option<&Path> {
 fn validate_turn_evidence(
     recording_dir: &Path,
     cell_id: &str,
+    check_video: bool,
     require_turn: bool,
     observed_behavior: ObservedBehavior,
     errors: &mut Vec<String>,
@@ -1389,6 +1418,11 @@ fn validate_turn_evidence(
     match read_json_value(&trajectory) {
         Ok(manifest) => {
             state_disabled = manifest["accessibility_tree"] == "disabled";
+            if (manifest["behavior_video"]["requested"] != false) != check_video {
+                errors.push(format!(
+                    "trajectory video requirement mismatch for {cell_id}"
+                ));
+            }
             if manifest["behavior_video"]["status"] != "finalized" {
                 errors.push(format!(
                     "behavioral video phase is not finalized for {cell_id}: {}",
@@ -1401,7 +1435,8 @@ fn validate_turn_evidence(
             if !matches!(
                 (started, baseline, finalized),
                 (Some(started), Some(baseline), Some(finalized))
-                    if baseline.saturating_sub(started) >= 250 && finalized >= baseline
+                    if baseline >= started && finalized >= baseline
+                        && (!check_video || baseline - started >= 250)
             ) {
                 errors.push(format!(
                     "behavioral video boundary timestamps are invalid for {cell_id}"
@@ -1503,9 +1538,10 @@ fn validate_one_turn(
             .and_then(|value| value[phase][kind]["classification"].as_str())
     };
     let tool = action.as_ref().and_then(|value| value["tool"].as_str());
-    let private_existing_profile_prepare = action.as_ref().is_some_and(|value| {
-        value["tool"].as_str() == Some("browser_prepare")
-            && value["arguments"]["strategy"]["kind"].as_str() == Some("existing_profile")
+    let private_turn = action.as_ref().is_some_and(|value| {
+        value["tool"].as_str() == Some("browser_cdp")
+            || (value["tool"].as_str() == Some("browser_prepare")
+                && value["arguments"]["strategy"]["kind"].as_str() == Some("existing_profile"))
     });
     let successful_restore = action.as_ref().is_some_and(|value| {
         value["result_summary"]
@@ -1527,8 +1563,7 @@ fn validate_one_turn(
         .as_ref()
         .is_some_and(|value| value["after"]["state"]["status"].as_str() == Some("captured"));
     let expected_unavailable_screenshot = |phase: &str| {
-        (private_existing_profile_prepare
-            && classification(phase, "screenshot") == Some("privacy_suppressed"))
+        (private_turn && classification(phase, "screenshot") == Some("privacy_suppressed"))
             || (tool == Some("bring_to_front")
                 && ((phase == "before"
                     && classification(phase, "screenshot") == Some("target_minimized"))
@@ -1572,7 +1607,7 @@ fn validate_one_turn(
         );
     }
 
-    let state_expected = !private_existing_profile_prepare
+    let state_expected = !private_turn
         && action
             .as_ref()
             .and_then(|value| value["arguments"]["pid"].as_i64())
@@ -1643,12 +1678,10 @@ fn validate_one_turn(
             "invalid semantic-click classification for {cell_id}/{turn_name}: action does not prove a single semantic dispatch without a point"
         ));
     }
-    if action.as_ref().is_some_and(|value| {
-        matches!(
-            value["tool"].as_str(),
-            Some("click" | "double_click" | "right_click")
-        )
-    }) {
+    if action
+        .as_ref()
+        .is_some_and(cua_driver_core::recording_loader::is_recorded_click)
+    {
         let refused_before_target_resolution = action.as_ref().is_some_and(|value| {
             value["result_error"].as_bool() == Some(true)
                 && value.get("click_point").is_none()
@@ -2677,6 +2710,14 @@ mod tests {
     }
 
     #[test]
+    fn an_unresponsive_app_is_a_refusal_code() {
+        assert_eq!(
+            RefusalCode::from_driver_code("app_unresponsive"),
+            Some(RefusalCode::AppUnresponsive)
+        );
+    }
+
+    #[test]
     fn desktop_refusal_is_limited_to_the_modified_pointer_limitation() {
         assert_eq!(
             RefusalCode::from_driver_code("modified_pointer_unavailable"),
@@ -2809,6 +2850,26 @@ mod tests {
     }
 
     #[test]
+    fn trajectory_only_still_requires_per_turn_evidence_and_explicit_video_policy() {
+        let (root, case, mut result, turn) = complete_turn_fixture();
+        let dir = turn.parent().unwrap();
+        std::fs::remove_file(dir.join("recording.mp4")).unwrap();
+        result.evidence.video = None;
+        let cases = &[case];
+        let rows = &[result];
+        assert!(super::validate_trajectory_catalog(cases, rows, Some(root.path())).is_err());
+        let file = dir.join("trajectory.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        manifest["behavior_video"]["requested"] = false.into();
+        manifest["behavior_video"]["baseline_ready_at_unix_ms"] = 100.into();
+        std::fs::write(&file, manifest.to_string()).unwrap();
+        super::validate_trajectory_catalog(cases, rows, Some(root.path())).unwrap();
+        assert!(validate_catalog(cases, rows, Some(root.path()), true).is_err());
+        std::fs::remove_file(turn.join("action.json")).unwrap();
+        assert!(super::validate_trajectory_catalog(cases, rows, Some(root.path())).is_err());
+    }
+
+    #[test]
     fn validator_rejects_unreached_behavior_video_boundary() {
         let (root, case, result, turn) = complete_turn_fixture();
         let recording = turn.parent().expect("turn has recording parent");
@@ -2931,22 +2992,6 @@ mod tests {
         assert!(errors
             .iter()
             .any(|error| error.contains("missing turn evidence")));
-    }
-
-    #[test]
-    fn strict_capture_scope_gate_does_not_invent_an_action_turn() {
-        let case = CaseSpec::delivered(
-            "window-scope-gate",
-            "desktop",
-            "x11",
-            "window_scope_gate",
-            Targeting::Px,
-            Delivery::NotApplicable,
-            Scope::Window,
-            DriverRoute::CaptureScopeGate,
-            vec![OracleKind::Protocol],
-        );
-        assert!(!case_requires_action_turn(&case));
     }
 
     #[test]
@@ -3231,10 +3276,53 @@ mod tests {
         )
         .expect("rewrite non-private action");
         let errors = validate_catalog(&[case], &[result], Some(root.path()), true)
-            .expect_err("privacy suppression is limited to existing-profile consent turns");
+            .expect_err("privacy suppression is limited to private browser turns");
         assert!(errors
             .iter()
             .any(|error| error.contains("classified privacy_suppressed")));
+    }
+
+    #[test]
+    fn validator_accepts_private_browser_cdp_turn() {
+        let (root, case, result, turn) = complete_turn_fixture();
+        std::fs::write(
+            turn.join("action.json"),
+            br#"{
+                "tool":"browser_cdp",
+                "arguments":{
+                    "method":"Runtime.evaluate"
+                }
+            }"#,
+        )
+        .expect("write private cdp action");
+        std::fs::write(
+            turn.join("evidence.json"),
+            br#"{
+                "schema":"cua-turn-evidence/v1",
+                "before":{"state":{"status":"not_applicable","classification":"no_target_pid"},"screenshot":{"status":"unavailable","classification":"privacy_suppressed"}},
+                "after":{"state":{"status":"not_applicable","classification":"no_target_pid"},"screenshot":{"status":"unavailable","classification":"privacy_suppressed"}},
+                "click":{"status":"not_applicable","classification":"no_target_pid"}
+            }"#,
+        )
+        .expect("write private cdp evidence");
+        for file in [
+            "before.png",
+            "after.png",
+            "screenshot.png",
+            "before_state.json",
+            "after_state.json",
+            "app_state.json",
+        ] {
+            std::fs::remove_file(turn.join(file)).expect("remove private visual evidence");
+        }
+
+        validate_catalog(
+            std::slice::from_ref(&case),
+            std::slice::from_ref(&result),
+            Some(root.path()),
+            true,
+        )
+        .expect("private browser_cdp turns must not persist visual state");
     }
 
     #[test]

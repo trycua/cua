@@ -481,6 +481,44 @@ mod parity_tests {
     }
 
     #[test]
+    fn options_from_fills_catalog_os_when_request_omits_it() {
+        let make = |image: &str, os: Option<&str>| {
+            let req = crate::CreateRequest {
+                location: Some("local".into()),
+                image: image.into(),
+                os: os.map(str::to_string),
+                ..Default::default()
+            };
+            crate::runtime::options_from(
+                req,
+                cua_sandbox_core::ProviderKind::Local,
+                cua_sandbox_core::placement::Kind::Auto,
+                cua_sandbox_core::placement::Runtime::Auto,
+            )
+            .unwrap()
+            .os
+        };
+        for (image, want) in [
+            ("ghcr.io/trycua/windows:11", "windows"),
+            ("vm:ghcr.io/trycua/windows:11", "windows"),
+            ("ghcr.io/trycua/windows:10", "windows"),
+            ("ghcr.io/trycua/windows:2022", "windows"),
+            ("ghcr.io/trycua/windows:2025", "windows"),
+            ("ghcr.io/trycua/macos:26", "macos"),
+            ("lume:ghcr.io/trycua/macos:26", "macos"),
+            ("disk:/tmp/windows.qcow2", "linux"),
+            ("python:3.12-slim", "linux"),
+        ] {
+            assert_eq!(make(image, None), want, "image={image}");
+            assert_eq!(make(image, Some("   ")), want, "blank os image={image}");
+        }
+        assert_eq!(
+            make("registry.example/custom:1", Some("windows")),
+            "windows"
+        );
+    }
+
+    #[test]
     fn files_travels_in_a_create_request_and_a_bad_word_is_refused() {
         for (keep, word) in [(None, ""), (Some(true), "keep"), (Some(false), "discard")] {
             let req = crate::CreateRequest {

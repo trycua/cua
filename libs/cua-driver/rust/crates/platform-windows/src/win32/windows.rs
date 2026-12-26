@@ -29,9 +29,9 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW, GetWindow, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, GW_OWNER,
+    EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW, GetGUIThreadInfo, GetWindow,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE, GW_OWNER,
 };
 
 #[derive(Debug, Clone)]
@@ -49,18 +49,36 @@ pub struct WindowInfo {
     pub minimized: bool,
 }
 
+#[derive(Clone, Copy)]
+enum WindowFilter {
+    Process(Option<u32>),
+    OwnedBy(u64),
+}
+
+impl WindowFilter {
+    fn accepts(self, pid: u32, owner: impl FnOnce() -> Option<u64>) -> bool {
+        match self {
+            Self::Process(filter) => filter.is_none_or(|wanted| wanted == pid),
+            // A blocking dialog can live in a different process.
+            Self::OwnedBy(hwnd) => owner() == Some(hwnd),
+        }
+    }
+}
+
 struct EnumState {
-    windows: Vec<WindowInfo>,
+    filter: WindowFilter,
+    windows: Mutex<Vec<WindowInfo>>,
 }
 
 /// List top-level visible windows in z-order, front first. If `filter_pid`
 /// is Some, only that process's windows.
 pub fn list_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
     let mut windows = merge_top_level_windows(
-        enumerate_via_enum_windows(),
+        enumerate_via_enum_windows(WindowFilter::Process(filter_pid)),
         top_level_handles(),
-        immersive_window_info,
+        |hwnd| immersive_window_info(hwnd, filter_pid),
     );
+    // Recheck the record. An HWND can be recycled after the early filter.
     if let Some(pid) = filter_pid {
         windows.retain(|w| w.pid == pid);
     }
@@ -103,9 +121,15 @@ fn top_level_handles() -> Vec<u64> {
 
 /// A window `EnumWindows` skipped, kept only while it is actually shown:
 /// visible, titled, not minimized and not cloaked.
-fn immersive_window_info(hwnd: u64) -> Option<WindowInfo> {
+fn immersive_window_info(hwnd: u64, filter_pid: Option<u32>) -> Option<WindowInfo> {
     let native = HWND(hwnd as *mut _);
-    if unsafe { IsIconic(native) }.as_bool() || window_is_cloaked(native) != Some(false) {
+    // FindWindowEx also returns invisible helper windows. Don't make a
+    // compositor round trip for each one on every live window-set check.
+    if !unsafe { IsWindowVisible(native) }.as_bool()
+        || filter_pid.is_some_and(|pid| window_owner_pid(hwnd) != Some(pid))
+        || unsafe { IsIconic(native) }.as_bool()
+        || window_is_cloaked(native) != Some(false)
+    {
         return None;
     }
     window_info_with_state(hwnd, false, Some(false))
@@ -113,7 +137,7 @@ fn immersive_window_info(hwnd: u64) -> Option<WindowInfo> {
 
 /// Immersive flyouts need positive evidence that they are uncloaked.
 /// For ordinary windows a failed DWM query leaves visibility unchanged.
-fn window_is_cloaked(hwnd: HWND) -> Option<bool> {
+pub(crate) fn window_is_cloaked(hwnd: HWND) -> Option<bool> {
     let mut cloaked = 0u32;
     unsafe {
         DwmGetWindowAttribute(
@@ -187,6 +211,28 @@ fn exact_window_from_probe(
     probe(hwnd).filter(|window| window.pid == pid && window.hwnd == hwnd)
 }
 
+/// The effective DPI of the monitor showing `hwnd`'s top-level window.
+pub(crate) fn window_monitor_dpi(hwnd: HWND) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+    let (mut x, mut y) = (0, 0);
+    unsafe {
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let window = if root.is_invalid() { hwnd } else { root };
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid() {
+            return None;
+        }
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y).ok()?;
+    }
+    Some((x, y))
+}
+
+pub(crate) fn window_display_scale(hwnd: u64) -> Option<f64> {
+    window_monitor_dpi(HWND(hwnd as *mut _)).map(|(x, _)| f64::from(x) / 96.0)
+}
+
 /// Return the native owner of one exact HWND without enumerating Win32 or UIA.
 pub(crate) fn window_owner_pid(hwnd: u64) -> Option<u32> {
     let hwnd = HWND(hwnd as *mut _);
@@ -209,10 +255,12 @@ struct PostActionForegroundRelation {
     ownership_reaches_target: bool,
     actual_is_prior_owner: bool,
     click_dismissed_unowned_target: bool,
+    opened_by_click: bool,
 }
 
 fn post_action_foreground_allowed(relation: PostActionForegroundRelation) -> bool {
     relation.click_dismissed_unowned_target
+        || (relation.opened_by_click && relation.actual_live && relation.same_pid)
         || (relation.actual_live
             && relation.actual_visible
             && relation.same_pid
@@ -252,10 +300,30 @@ fn owner_chain_reaches_target(
     false
 }
 
+/// An owner snapshot can include an enabled dialog's own controls. A
+/// disabled owner must never make another window a valid input target.
+pub(crate) fn in_enabled_owned_dialog(pid: u32, owner: u64, control: u64) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+
+    let target = HWND(control as *mut _);
+    let root = unsafe { GetAncestor(target, GA_ROOT) };
+    let dialog = root.0 as u64;
+    dialog != 0
+        && dialog != owner
+        && window_owner_pid(owner) == Some(pid)
+        && window_owner_pid(control) == Some(pid)
+        && window_owner_pid(dialog) == Some(pid)
+        && unsafe { IsWindowVisible(root) }.as_bool()
+        && unsafe { IsWindowEnabled(root) }.as_bool()
+        && unsafe { IsWindowEnabled(target) }.as_bool()
+        && owner_chain_reaches_target(owner, dialog, window_owner)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ForegroundTarget {
     hwnd: u64,
-    pid: u32,
+    pub(crate) pid: u32,
     owner: Option<u64>,
 }
 
@@ -286,15 +354,65 @@ pub(crate) fn foreground_matches_target_or_owned_window(
     target: ForegroundTarget,
     actual: u64,
 ) -> bool {
-    foreground_matches(target, actual, false)
+    foreground_matches(target, actual, None)
 }
 
 /// [`foreground_matches_target_or_owned_window`] after a click, which may also
 /// dismiss the owned modal by hiding it. A click that destroys or hides an
 /// unowned target leaves no owner for the foreground to return to, so Windows
 /// may activate any window; the dismissal is the click's observed effect.
-pub(crate) fn foreground_after_click_matches(target: ForegroundTarget, actual: u64) -> bool {
-    foreground_matches(target, actual, true)
+///
+/// So is a window of the same process that was not visible before the click,
+/// owned or not: a chat's image viewer, an independent form, or the hidden
+/// window behind a tray menu (#10297). `visible_before` is what
+/// [`visible_windows`] returned right before the click.
+pub(crate) fn foreground_after_click_matches(
+    target: ForegroundTarget,
+    visible_before: &[u64],
+    actual: u64,
+) -> bool {
+    foreground_matches(target, actual, Some(visible_before))
+}
+
+/// The visible top-level windows of `pid`, titled or not.
+pub(crate) fn visible_windows(pid: u32) -> Vec<u64> {
+    struct Search {
+        pid: u32,
+        found: Vec<u64>,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, search: LPARAM) -> BOOL {
+        let search = &mut *(search.0 as *mut Search);
+        if IsWindowVisible(hwnd).as_bool() {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == search.pid {
+                search.found.push(hwnd.0 as u64);
+            }
+        }
+        TRUE
+    }
+    let mut search = Search {
+        pid,
+        found: Vec::new(),
+    };
+    // SAFETY: `search` outlives the synchronous enumeration that writes to it.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize)) };
+    search.found
+}
+
+/// Whether the thread of `hwnd` is showing a menu.
+fn shows_menu(hwnd: HWND) -> bool {
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is a writable struct of the declared size.
+    unsafe {
+        let thread = GetWindowThreadProcessId(hwnd, None);
+        thread != 0
+            && GetGUIThreadInfo(thread, &mut info).is_ok()
+            && (info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)).0 != 0
+    }
 }
 
 /// The window that owns `hwnd` (`GW_OWNER`), which is a dialog's main window.
@@ -308,7 +426,7 @@ pub(crate) fn window_owner(hwnd: u64) -> Option<u64> {
 /// `(window_id, title)`. These are separate `window_id`s in `list_windows`
 /// whose UIA elements appear in the owner's tree.
 pub(crate) fn owned_windows(owner: u64) -> Vec<(u64, String)> {
-    enumerate_via_enum_windows()
+    enumerate_via_enum_windows(WindowFilter::OwnedBy(owner))
         .into_iter()
         .filter(|window| window_owner(window.hwnd) == Some(owner))
         .map(|window| (window.hwnd, window.title))
@@ -321,7 +439,12 @@ pub(crate) fn window_closed_or_hidden(hwnd: u64) -> bool {
     !unsafe { IsWindow(Some(native)) }.as_bool() || !unsafe { IsWindowVisible(native) }.as_bool()
 }
 
-fn foreground_matches(target: ForegroundTarget, actual: u64, after_click: bool) -> bool {
+fn foreground_matches(
+    target: ForegroundTarget,
+    actual: u64,
+    visible_before_click: Option<&[u64]>,
+) -> bool {
+    let after_click = visible_before_click.is_some();
     let current_target_pid = window_owner_pid(target.hwnd);
     let actual_pid = window_owner_pid(actual);
     let actual_hwnd = HWND(actual as *mut _);
@@ -350,6 +473,10 @@ fn foreground_matches(target: ForegroundTarget, actual: u64, after_click: bool) 
         ownership_reaches_target,
         actual_is_prior_owner: target.owner == Some(actual),
         click_dismissed_unowned_target: after_click && target_dismissed && target.owner.is_none(),
+        opened_by_click: visible_before_click.is_some_and(|before| {
+            // A tray menu is shown by a window that itself stays hidden.
+            !before.contains(&actual) && (actual_visible || shows_menu(actual_hwnd))
+        }),
     })
 }
 
@@ -391,40 +518,37 @@ fn window_info_with_state(hwnd: u64, minimized: bool, cloaked: Option<bool>) -> 
 }
 
 pub(crate) fn list_windows_via_win32(filter_pid: Option<u32>) -> Vec<WindowInfo> {
-    let mut windows = enumerate_via_enum_windows();
-    if let Some(pid) = filter_pid {
-        windows.retain(|window| window.pid == pid);
-    }
-    windows
+    enumerate_via_enum_windows(WindowFilter::Process(filter_pid))
 }
 
-/// Walk `EnumWindows` and collect every visible, non-empty-titled
-/// top-level window. No pid filter is applied here — the caller does that on
-/// the merged list.
-fn enumerate_via_enum_windows() -> Vec<WindowInfo> {
-    let state = Mutex::new(EnumState {
-        windows: Vec::new(),
-    });
-    let state_ptr = &state as *const Mutex<EnumState> as isize;
+/// Filter before reading titles and DWM bounds. A focused lookup still
+/// follows the complete desktop Z order, including minimized windows.
+fn enumerate_via_enum_windows(filter: WindowFilter) -> Vec<WindowInfo> {
+    let state = EnumState {
+        filter,
+        windows: Mutex::new(Vec::new()),
+    };
+    let state_ptr = &state as *const EnumState as isize;
     unsafe {
         let _ = EnumWindows(Some(enum_windows_cb), LPARAM(state_ptr));
     }
-    state.into_inner().unwrap().windows
+    state.windows.into_inner().unwrap()
 }
 
 unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let state = &*(lparam.0 as *const Mutex<EnumState>);
+    let state = &*(lparam.0 as *const EnumState);
 
     // Invisible helper windows are not user-addressable. Iconic windows are:
     // retain them with explicit state so callers can restore them.
     if IsWindowVisible(hwnd).0 == 0 {
         return TRUE;
     }
-    let minimized = IsIconic(hwnd).0 != 0;
-
-    // Get pid.
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if !state.filter.accepts(pid, || window_owner(hwnd.0 as u64)) {
+        return TRUE;
+    }
+    let minimized = IsIconic(hwnd).0 != 0;
 
     // Get title (skip empty).
     let title_len = GetWindowTextLengthW(hwnd);
@@ -445,7 +569,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let (x, y, w, h) = get_window_bounds(hwnd);
     let cloaked = window_is_cloaked(hwnd);
 
-    state.lock().unwrap().windows.push(WindowInfo {
+    state.windows.lock().unwrap().push(WindowInfo {
         hwnd: hwnd.0 as u64,
         pid,
         title,
@@ -493,6 +617,96 @@ fn window_class_name(hwnd: HWND) -> String {
     }
 }
 
+impl crate::packaged_launch::LaunchWindow for WindowInfo {
+    fn hwnd(&self) -> u64 {
+        self.hwnd
+    }
+
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn is_on_screen(&self) -> bool {
+        self.is_on_screen
+    }
+
+    fn is_minimized(&self) -> bool {
+        self.minimized
+    }
+}
+
+struct Win32PackagedPollOps;
+
+impl crate::packaged_launch::PackagedPollOps<WindowInfo> for Win32PackagedPollOps {
+    fn resolve_host_frame(&mut self, app_pid: u32) -> Option<WindowInfo> {
+        resolve_uwp_host_window(app_pid)
+    }
+
+    fn list_pid_windows(&mut self, pid: u32) -> Vec<WindowInfo> {
+        list_windows(Some(pid))
+    }
+
+    fn list_all_windows(&mut self) -> Vec<WindowInfo> {
+        list_windows(None)
+    }
+
+    fn descendant_pids(&mut self, root_pid: u32) -> Vec<u32> {
+        super::apps::list_descendants(root_pid)
+    }
+
+    fn window_class(&mut self, hwnd: u64) -> String {
+        window_class_name(HWND(hwnd as *mut _))
+    }
+
+    fn hosted_app_pid(&mut self, host_pid: u32, frame_hwnd: u64) -> Option<u32> {
+        hosted_app_pid(host_pid, frame_hwnd)
+    }
+
+    fn process_aumid(&mut self, pid: u32) -> Option<String> {
+        super::apps::process_package_identity(pid).app_user_model_id
+    }
+
+    fn is_process_exited(&mut self, pid: u32) -> bool {
+        super::apps::is_process_exited(pid)
+    }
+
+    fn is_window_uncloaked(&mut self, hwnd: u64) -> bool {
+        window_is_cloaked(HWND(hwnd as *mut _)) == Some(false)
+    }
+}
+
+/// Reuse an already-running, OS-attested packaged-app instance matching `aumid`
+/// when `policy` permits it; otherwise snapshot pre-launch top-level HWNDs from
+/// the same listing and invoke `launch_uwp` (#9430).
+pub(crate) fn launch_or_reuse_packaged_app(
+    aumid: &str,
+    args: &str,
+    policy: crate::packaged_launch::PackagedReusePolicy,
+) -> windows::core::Result<crate::packaged_launch::PackagedActivation<WindowInfo>> {
+    let mut ops = Win32PackagedPollOps;
+    crate::packaged_launch::reuse_or_activate_packaged(aumid, policy, &mut ops, || {
+        crate::launch_uwp::launch_uwp(aumid, args)
+    })
+}
+
+/// Run one packaged-app launch poll across hosted frames, directly owned
+/// windows, transitive descendants, and OS-attested same-AUMID sibling
+/// processes so standalone, framed, and brokered launches stop waiting as soon
+/// as their window appears (#9740).
+pub(crate) fn probe_packaged_launch_windows(
+    activated_pid: u32,
+    aumid: &str,
+    pre_launch_hwnds: &HashSet<u64>,
+) -> crate::packaged_launch::PackagedPollOutcome<WindowInfo> {
+    let request = crate::packaged_launch::PackagedPollRequest {
+        activated_pid,
+        aumid,
+        pre_launch_hwnds,
+    };
+    let mut ops = Win32PackagedPollOps;
+    crate::packaged_launch::poll_packaged_launch_once(&request, &mut ops)
+}
+
 /// Resolve a packaged-app (UWP) process id to the `ApplicationFrameWindow`
 /// that actually hosts it.
 ///
@@ -523,11 +737,13 @@ fn window_class_name(hwnd: HWND) -> String {
 /// reparents the app's `CoreWindow` under the frame, and that child window's
 /// `GetWindowThreadProcessId` reports the **app** pid (the child stays owned
 /// by the app process even though it lives under the AFH frame). We therefore
-/// walk every visible top-level `ApplicationFrameWindow`, scan its child
-/// windows, and return the first frame that owns a child whose process id
-/// equals `app_pid`. This keys off OS-level window parentage rather than a raw
-/// HWND/pid the caller cached, so it stays correct across the HWND churn UWP
-/// activations exhibit in the first moments after launch.
+/// walk every visible, uncloaked top-level `ApplicationFrameWindow` in z-order,
+/// verify via [`hosted_app_pid`] that it is owned by the trusted system
+/// `ApplicationFrameHost.exe` and hosts a `CoreWindow` child whose process id
+/// equals `app_pid` (and differs from the host pid), require a non-empty title,
+/// and return the first match. This keys off OS-level window parentage rather
+/// than a raw HWND/pid the caller cached, so it stays correct across the HWND
+/// churn UWP activations exhibit in the first moments after launch.
 ///
 /// Returns `None` if no hosting frame is found yet (the frame can lag the
 /// process by a few hundred ms — callers should retry) or if `app_pid` is 0
@@ -538,55 +754,46 @@ pub fn resolve_uwp_host_window(app_pid: u32) -> Option<WindowInfo> {
     }
 
     struct FrameScan {
-        /// pid we're hunting for among each frame's child windows.
+        /// pid we're hunting for among each frame's hosted `CoreWindow` child.
         target_app_pid: u32,
-        /// Set to the hosting frame's HWND once a child match is found.
-        matched_frame: Option<HWND>,
+        /// Populated with the first verified hosting frame's metadata.
+        matched_frame: Option<WindowInfo>,
     }
 
-    // Outer pass: every top-level ApplicationFrameWindow. For each, an inner
-    // EnumChildWindows pass looks for a child owned by `target_app_pid`.
+    // Outer pass: every visible, non-iconic, uncloaked `ApplicationFrameWindow`
+    // in z-order. Verify `hosted_app_pid` (trusted `<System32>\ApplicationFrameHost.exe`
+    // owner + `CoreWindow` child with `child_pid != host_pid`) inside the
+    // callback so a spoofed or untitled frame higher in z-order cannot shadow
+    // the real frame.
     unsafe extern "system" fn frame_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let scan = &mut *(lparam.0 as *mut FrameScan);
 
         if IsWindowVisible(hwnd).0 == 0 || IsIconic(hwnd).0 != 0 {
             return TRUE;
         }
-        // Only ApplicationFrameHost frames host UWP CoreWindows; skip the rest
-        // cheaply before paying for a child enumeration.
-        if window_class_name(hwnd) != "ApplicationFrameWindow" {
+        // Only uncloaked ApplicationFrameHost frames host active UWP
+        // CoreWindows; skip the rest cheaply before paying for host/child
+        // verification (suspended/closed frames remain visible but cloaked).
+        if window_class_name(hwnd) != crate::packaged_launch::APPLICATION_FRAME_WINDOW_CLASS
+            || window_is_cloaked(hwnd) == Some(true)
+        {
             return TRUE;
         }
 
-        // Inner pass: does this frame own a child window belonging to the
-        // launched app process?
-        struct ChildScan {
-            target_app_pid: u32,
-            found: bool,
-        }
-        unsafe extern "system" fn child_cb(child: HWND, lparam: LPARAM) -> BOOL {
-            let cs = &mut *(lparam.0 as *mut ChildScan);
-            let mut child_pid: u32 = 0;
-            GetWindowThreadProcessId(child, Some(&mut child_pid));
-            if child_pid == cs.target_app_pid {
-                cs.found = true;
-                return windows::Win32::Foundation::FALSE; // stop enumerating children
-            }
-            TRUE
+        let mut afh_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut afh_pid));
+        let frame_hwnd = hwnd.0 as u64;
+        if afh_pid == 0 || hosted_app_pid(afh_pid, frame_hwnd) != Some(scan.target_app_pid) {
+            return TRUE;
         }
 
-        let mut child_scan = ChildScan {
-            target_app_pid: scan.target_app_pid,
-            found: false,
-        };
-        let _ = EnumChildWindows(
-            Some(hwnd),
-            Some(child_cb),
-            LPARAM(&mut child_scan as *mut ChildScan as isize),
-        );
-
-        if child_scan.found {
-            scan.matched_frame = Some(hwnd);
+        // Build `WindowInfo` via `window_info_with_state` so empty or
+        // whitespace-only titles are rejected and `is_on_screen` is computed
+        // through `window_is_on_screen(false, Some(false), w, h)`.
+        if let Some(info) =
+            window_info_with_state(frame_hwnd, false, Some(false)).filter(|w| w.pid == afh_pid)
+        {
+            scan.matched_frame = Some(info);
             return windows::Win32::Foundation::FALSE; // stop enumerating frames
         }
         TRUE
@@ -600,39 +807,7 @@ pub fn resolve_uwp_host_window(app_pid: u32) -> Option<WindowInfo> {
         let _ = EnumWindows(Some(frame_cb), LPARAM(&mut scan as *mut FrameScan as isize));
     }
 
-    let frame = scan.matched_frame?;
-
-    // Build the WindowInfo for the frame itself: its HWND is what the caller
-    // drives, and its owning pid is the AFH pid (what get_window_state will
-    // validate `window_id` against and what list_windows reports for it).
-    let mut afh_pid: u32 = 0;
-    unsafe { GetWindowThreadProcessId(frame, Some(&mut afh_pid)) };
-
-    let title = unsafe {
-        let len = GetWindowTextLengthW(frame);
-        if len == 0 {
-            String::new()
-        } else {
-            let mut buf = vec![0u16; (len + 1) as usize];
-            GetWindowTextW(frame, &mut buf);
-            let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            String::from_utf16_lossy(&buf[..n])
-        }
-    };
-
-    let (x, y, w, h) = get_window_bounds(frame);
-
-    Some(WindowInfo {
-        hwnd: frame.0 as u64,
-        pid: afh_pid,
-        title,
-        x,
-        y,
-        width: w,
-        height: h,
-        is_on_screen: true,
-        minimized: false,
-    })
+    scan.matched_frame
 }
 
 /// Resolve the real packaged-app process hosted by a specific
@@ -695,26 +870,122 @@ pub fn resolve_uwp_app_pid(host_pid: u32, frame_hwnd: u64) -> Option<u32> {
 /// so another process cannot borrow an app's identity by giving its own
 /// window the frame class and reparenting that app's window under it.
 pub(crate) fn hosted_app_pid(host_pid: u32, frame_hwnd: u64) -> Option<u32> {
-    let host = crate::history::process_executable_path(host_pid)?;
-    let trusted = crate::browser_platform::system_directory_path()
-        .ok()?
-        .join("ApplicationFrameHost.exe");
-    if !host
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&trusted.to_string_lossy())
-    {
+    let host = super::apps::process_executable_path(host_pid)?;
+    let trusted = system_directory()?.join("ApplicationFrameHost.exe");
+    if !host.eq_ignore_ascii_case(&trusted.to_string_lossy()) {
         return None;
     }
     resolve_uwp_app_pid(host_pid, frame_hwnd)
+}
+
+fn system_directory() -> Option<std::path::PathBuf> {
+    let mut buffer = [0u16; 260];
+    // SAFETY: the buffer outlives the call, which reports the size it needs.
+    let length = unsafe {
+        windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut buffer))
+    };
+    let path = buffer
+        .get(..length as usize)
+        .filter(|path| !path.is_empty())?;
+    Some(String::from_utf16_lossy(path).into())
+}
+
+fn trusted_windows_directory() -> Option<String> {
+    use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+    // Query the shared Windows directory from the OS rather than `SYSTEMROOT`
+    // or a per-user Terminal Services override; fail closed on error.
+    let mut buffer = vec![0u16; 32_768];
+    let length = unsafe { GetSystemWindowsDirectoryW(Some(buffer.as_mut_slice())) } as usize;
+    if length == 0 || length >= buffer.len() {
+        return None;
+    }
+    let dir = std::path::PathBuf::from(String::from_utf16_lossy(&buffer[..length]));
+    let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+    canonical.to_str().map(str::to_owned)
+}
+
+/// Only the system's own `<WindowsDir>\explorer.exe` is trusted for a
+/// `CabinetWClass` handoff, preventing another process that registers the same
+/// window class from being resolved as File Explorer.
+fn is_explorer_cabinet_window(hwnd: HWND, expected_pid: Option<u32>, windows_dir: &str) -> bool {
+    let class = crate::explorer_handoff::EXPLORER_WINDOW_CLASS;
+    if window_class_name(hwnd) != class || window_is_cloaked(hwnd) == Some(true) {
+        return false;
+    }
+    let raw_hwnd = hwnd.0 as usize as u64;
+    crate::explorer_handoff::is_verified_explorer_owner_with(
+        window_owner_pid(raw_hwnd),
+        expected_pid,
+        windows_dir,
+        super::apps::process_executable_path,
+        |pid| window_owner_pid(raw_hwnd) == Some(pid) && window_class_name(hwnd) == class,
+    )
+}
+
+/// Snapshot visible, uncloaked top-level `CabinetWClass` handles owned by
+/// `<WindowsDir>\explorer.exe` before launching `explorer.exe`. Returns `None`
+/// if the Windows directory or `EnumWindows` cannot be queried so callers fail
+/// closed instead of mistaking a pre-existing window for the new one.
+pub(crate) fn snapshot_visible_explorer_windows() -> Option<HashSet<u64>> {
+    struct SnapshotState {
+        windows_dir: String,
+        hwnds: HashSet<u64>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam.0 as *mut SnapshotState);
+        if IsWindowVisible(hwnd).0 != 0
+            && is_explorer_cabinet_window(hwnd, None, &state.windows_dir)
+        {
+            state.hwnds.insert(hwnd.0 as usize as u64);
+        }
+        TRUE
+    }
+    let mut state = SnapshotState {
+        windows_dir: trusted_windows_directory()?,
+        hwnds: HashSet::new(),
+    };
+    unsafe { EnumWindows(Some(cb), LPARAM(&mut state as *mut SnapshotState as isize)) }.ok()?;
+    Some(state.hwnds)
+}
+
+/// Select newly opened File Explorer windows from a front-to-back listing,
+/// binding to the frontmost matching window's owning pid.
+fn select_new_explorer_windows(
+    windows: Vec<WindowInfo>,
+    pre_launch_hwnds: &HashSet<u64>,
+    mut is_explorer_cabinet: impl FnMut(&WindowInfo) -> bool,
+) -> Option<(u32, Vec<WindowInfo>)> {
+    let mut new_windows = windows
+        .into_iter()
+        .filter(|w| !pre_launch_hwnds.contains(&w.hwnd) && is_explorer_cabinet(w));
+    let first = new_windows.next()?;
+    let owner_pid = first.pid;
+    let mut owned = vec![first];
+    owned.extend(new_windows.filter(|w| w.pid == owner_pid));
+    Some((owner_pid, owned))
+}
+
+/// Find newly opened, uncloaked `CabinetWClass` window(s) owned by
+/// `<WindowsDir>\explorer.exe` after a delegating `explorer.exe` launch.
+pub(crate) fn find_new_explorer_windows(
+    pre_launch_hwnds: &HashSet<u64>,
+) -> Option<(u32, Vec<WindowInfo>)> {
+    let windows_dir = trusted_windows_directory()?;
+    select_new_explorer_windows(list_windows_via_win32(None), pre_launch_hwnds, |w| {
+        is_explorer_cabinet_window(HWND(w.hwnd as *mut _), Some(w.pid), &windows_dir)
+    })
 }
 
 #[cfg(test)]
 mod exact_window_tests {
     use super::{
         exact_window_from_probe, lookup_window_for_pid_with, merge_top_level_windows,
-        owner_chain_reaches_target, post_action_foreground_allowed, target_dismissed,
-        window_is_on_screen, PidWindowLookup, PostActionForegroundRelation, WindowInfo,
+        owner_chain_reaches_target, post_action_foreground_allowed, select_new_explorer_windows,
+        target_dismissed, window_is_on_screen, PidWindowLookup, PostActionForegroundRelation,
+        WindowInfo,
     };
+    use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn window(pid: u32, hwnd: u64) -> WindowInfo {
@@ -729,6 +1000,46 @@ mod exact_window_tests {
             is_on_screen: true,
             minimized: false,
         }
+    }
+
+    #[test]
+    fn explorer_selection_excludes_pre_existing_and_non_explorer_windows() {
+        let pre = HashSet::from([0x1001, 0x1002]);
+        let listed = vec![
+            window(999, 0x3001),
+            window(4567, 0x2003),
+            window(4567, 0x1001),
+            window(4567, 0x1002),
+        ];
+        let (pid, wins) = select_new_explorer_windows(listed, &pre, |w| w.pid == 4567).unwrap();
+        assert_eq!(pid, 4567);
+        assert_eq!(
+            wins.into_iter().map(|w| w.hwnd).collect::<Vec<_>>(),
+            [0x2003]
+        );
+        assert!(select_new_explorer_windows(
+            vec![window(4567, 0x1001), window(999, 0x3001)],
+            &pre,
+            |w| w.pid == 4567
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn explorer_selection_binds_to_frontmost_owner_pid() {
+        let pre = HashSet::from([0x1001]);
+        let listed = vec![
+            window(6789, 0x2004),
+            window(4567, 0x2005),
+            window(6789, 0x2006),
+        ];
+        let (pid, wins) =
+            select_new_explorer_windows(listed, &pre, |w| matches!(w.pid, 4567 | 6789)).unwrap();
+        assert_eq!(pid, 6789);
+        assert_eq!(
+            wins.into_iter().map(|w| w.hwnd).collect::<Vec<_>>(),
+            [0x2004, 0x2006]
+        );
     }
 
     #[test]
@@ -765,6 +1076,18 @@ mod exact_window_tests {
 
         let missing = lookup_window_for_pid_with(42, 0x1234, |_, _| None, Vec::new);
         assert!(matches!(missing, PidWindowLookup::Missing));
+    }
+
+    #[test]
+    fn process_filter_skips_unrelated_windows_but_owner_filter_keeps_foreign_dialogs() {
+        use super::WindowFilter::{OwnedBy, Process};
+        let unused = || panic!("PID filtering needs no owner lookup");
+        assert!(Process(None).accepts(42, unused));
+        assert!(Process(Some(42)).accepts(42, unused));
+        assert!(!Process(Some(42)).accepts(7, unused));
+        assert!(OwnedBy(0x1234).accepts(7, || Some(0x1234)));
+        assert!(!OwnedBy(0x1234).accepts(42, || Some(0x4321)));
+        assert!(!OwnedBy(0x1234).accepts(42, || None));
     }
 
     #[test]
@@ -812,7 +1135,26 @@ mod exact_window_tests {
             ownership_reaches_target,
             actual_is_prior_owner: false,
             click_dismissed_unowned_target: false,
+            opened_by_click: false,
         }
+    }
+
+    /// #10297: `new Form().Show()`, a chat's image viewer or a tray menu.
+    #[test]
+    fn an_unowned_window_the_click_opened_in_the_same_process_is_allowed() {
+        let mut opened = relation(false, true, false);
+        assert!(!post_action_foreground_allowed(opened));
+        opened.opened_by_click = true;
+        assert!(post_action_foreground_allowed(opened));
+        // The window behind a tray menu is hidden.
+        opened.actual_visible = false;
+        assert!(post_action_foreground_allowed(opened));
+        // Another process came to the front by itself.
+        opened.same_pid = false;
+        assert!(!post_action_foreground_allowed(opened));
+        opened.same_pid = true;
+        opened.actual_live = false;
+        assert!(!post_action_foreground_allowed(opened));
     }
 
     #[test]

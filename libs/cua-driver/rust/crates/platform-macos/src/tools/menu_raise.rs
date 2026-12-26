@@ -16,7 +16,7 @@
 //! in the open menu, so refusing it would leave the agent unable to use it.
 //! Pressing it opens the menu, and the raise lasts the same frame or two
 //! before the key-focus guard puts the user's window back. That is allowed
-//! only when it cannot interrupt the user: [`defer_menu_button`] first waits,
+//! only when it cannot interrupt the user: [`defer_menu_button_with_windows`] first waits,
 //! for a bounded time, until the user has stopped using the mouse and
 //! keyboard (`cua_driver_core::user_activity`), and returns the retryable
 //! `user_busy` result if they have not.
@@ -25,6 +25,7 @@ use cua_driver_core::protocol::ToolResult;
 use cua_driver_core::user_activity;
 
 use crate::ax::bindings::{copy_action_names, copy_string_attr, AXUIElementRef};
+use crate::key_focus_guard::menu_would_raise;
 
 /// `reason` of a refused popup (popup button, `<select>`).
 pub(super) const POPUP_MENU_WOULD_RAISE: &str = "popup_menu_would_raise_window";
@@ -116,19 +117,29 @@ pub(super) fn refusal(
 /// [`user_activity::WAIT_BOUND`]. `None`: go ahead (the menu raises nothing, or
 /// the user is idle). `Some`: the user stayed busy, so nothing is sent and the
 /// caller returns this `user_busy` result.
-fn defer_menu_button(
+fn defer_menu_button_with_windows(
     pid: i32,
     window_id: u32,
     element_index: Option<usize>,
     element: AXUIElementRef,
+    mut windows: Option<&mut crate::windows::OnScreenWindows>,
+    waited: Option<&mut bool>,
 ) -> Option<ToolResult> {
     if super::set_value::popup_menu_is_open(element)
-        || !crate::key_focus_guard::menu_open_would_raise(pid, window_id)
+        || !menu_would_raise(pid, window_id, windows.as_deref_mut())
     {
         return None;
     }
+    if let Some(flag) = waited {
+        *flag = true;
+    }
+    // Waiting for user idle can span seconds; drop any cached pre-action
+    // snapshot so downstream checks observe fresh window state afterwards.
+    if let Some(cache) = windows {
+        cache.clear();
+    }
     let policy = user_activity::Policy::DEFAULT;
-    match user_activity::wait_until_idle(&policy, crate::focus_arbiter::user_activity) {
+    match user_activity::wait_until_idle(&policy, crate::hid_activity::user_activity) {
         user_activity::Outcome::Idle { .. } => None,
         user_activity::Outcome::Busy { waited } => Some(user_activity::busy_result(
             &format!(
@@ -154,20 +165,83 @@ pub(super) fn describe(element_index: Option<usize>, role: &str, label: &str) ->
 /// that would open a menu raising `window_id` over another app's window: the
 /// menu of a popup button, or the context menu of an element that advertises
 /// `AXShowMenu`. `context` is true for a right-click or show-menu.
-pub(super) fn background_menu_refusal(
+/// Like [`background_menu_refusal_for_role_with_windows`], setting `*waited` to
+/// `true` if a menu-button check blocked waiting for user idle.
+pub(super) fn background_menu_refusal_with_windows_tracked(
     pid: i32,
     window_id: u32,
     element_index: Option<usize>,
     element: AXUIElementRef,
     context: bool,
+    windows: Option<&mut crate::windows::OnScreenWindows>,
+    waited: &mut bool,
 ) -> Option<ToolResult> {
-    if unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXMenuButton") {
-        return defer_menu_button(pid, window_id, element_index, element);
+    let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
+    background_menu_refusal_inner(
+        pid,
+        window_id,
+        element_index,
+        element,
+        &role,
+        context,
+        windows,
+        Some(waited),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn background_menu_refusal_for_role_with_windows(
+    pid: i32,
+    window_id: u32,
+    element_index: Option<usize>,
+    element: AXUIElementRef,
+    role: &str,
+    context: bool,
+    windows: Option<&mut crate::windows::OnScreenWindows>,
+) -> Option<ToolResult> {
+    background_menu_refusal_inner(
+        pid,
+        window_id,
+        element_index,
+        element,
+        role,
+        context,
+        windows,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn background_menu_refusal_inner(
+    pid: i32,
+    window_id: u32,
+    element_index: Option<usize>,
+    element: AXUIElementRef,
+    role: &str,
+    context: bool,
+    mut windows: Option<&mut crate::windows::OnScreenWindows>,
+    waited: Option<&mut bool>,
+) -> Option<ToolResult> {
+    if role == "AXMenuButton" {
+        return defer_menu_button_with_windows(
+            pid,
+            window_id,
+            element_index,
+            element,
+            windows,
+            waited,
+        );
     }
-    if let Some(refusal) =
-        super::set_value::background_popup_open_refusal(pid, window_id, element_index, element)
-    {
-        return Some(refusal);
+    if role == "AXPopUpButton" {
+        if let Some(refusal) = super::set_value::background_popup_open_refusal_with_windows(
+            pid,
+            window_id,
+            element_index,
+            element,
+            windows.as_deref_mut(),
+        ) {
+            return Some(refusal);
+        }
     }
     // A web page's elements all advertise AXShowMenu, and a right-click there
     // is a DOM contextmenu event the page may or may not answer with a menu:
@@ -184,15 +258,14 @@ pub(super) fn background_menu_refusal(
         || !unsafe { copy_action_names(element) }
             .iter()
             .any(|action| action == "AXShowMenu")
-        || !crate::key_focus_guard::menu_open_would_raise(pid, window_id)
+        || !menu_would_raise(pid, window_id, windows)
     {
         return None;
     }
-    let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
     Some(refusal(
         pid,
         window_id,
-        &describe(element_index, &role, &label(element)),
+        &describe(element_index, role, &label(element)),
         Menu::Context,
         "right-clicking",
         None,

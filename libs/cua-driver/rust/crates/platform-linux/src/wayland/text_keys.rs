@@ -266,6 +266,296 @@ pub(in crate::wayland) fn modifier_chords(map: &xkb::Keymap, group: u32) -> Vec<
     chords
 }
 
+/// A modifier a chord can hold, and what each keyboard route calls it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::wayland) enum Modifier {
+    Ctrl,
+    Shift,
+    Alt,
+    Logo,
+}
+
+impl Modifier {
+    /// The modifier `key` names, in any case.
+    pub(in crate::wayland) fn named(key: &str) -> Option<Self> {
+        Some(match key.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => Self::Ctrl,
+            "alt" => Self::Alt,
+            "shift" => Self::Shift,
+            "super" | "meta" | "cmd" | "command" | "win" | "windows" => Self::Logo,
+            _ => return None,
+        })
+    }
+
+    /// The name `wtype -M` and the nested compositor's control socket take.
+    pub(in crate::wayland) fn name(self) -> &'static str {
+        match self {
+            Self::Ctrl => "ctrl",
+            Self::Shift => "shift",
+            Self::Alt => "alt",
+            Self::Logo => "logo",
+        }
+    }
+
+    /// Its left key's evdev code (`KEY_LEFTCTRL` and so on).
+    pub(in crate::wayland) fn key(self) -> u32 {
+        match self {
+            Self::Ctrl => 29,
+            Self::Shift => 42,
+            Self::Alt => 56,
+            Self::Logo => 125,
+        }
+    }
+
+    /// Its keysym's name.
+    fn keysym(self) -> &'static str {
+        match self {
+            Self::Ctrl => "Control_L",
+            Self::Shift => "Shift_L",
+            Self::Alt => "Alt_L",
+            Self::Logo => "Super_L",
+        }
+    }
+
+    /// Its name in an XKB keymap.
+    pub(in crate::wayland) fn in_keymap(self) -> &'static str {
+        match self {
+            Self::Ctrl => xkb::MOD_NAME_CTRL,
+            Self::Shift => xkb::MOD_NAME_SHIFT,
+            Self::Alt => xkb::MOD_NAME_ALT,
+            Self::Logo => xkb::MOD_NAME_LOGO,
+        }
+    }
+
+    /// Its bit in the standard evdev keymap, where the real modifiers are
+    /// Shift, Lock, Control and Mod1 to Mod5.
+    fn bit(self) -> u32 {
+        match self {
+            Self::Shift => 1,
+            Self::Ctrl => 1 << 2,
+            Self::Alt => 1 << 3,
+            Self::Logo => 1 << 6,
+        }
+    }
+}
+
+/// Split a `keys` array into the modifiers it holds and its final key, the one
+/// non-modifier in the list.
+pub(in crate::wayland) fn partition_modifiers(
+    keys: &[String],
+) -> anyhow::Result<(Vec<Modifier>, String)> {
+    let final_key = keys
+        .iter()
+        .rev()
+        .find(|key| Modifier::named(key).is_none())
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("hotkey requires at least one non-modifier key"))?;
+    let modifiers = keys.iter().filter_map(|key| Modifier::named(key)).collect();
+    Ok((modifiers, final_key))
+}
+
+/// One physical key of a chord going down or up, and the modifiers held after
+/// it as a mask of the standard evdev keymap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ChordKey {
+    pub(super) code: u32,
+    pub(super) pressed: bool,
+    pub(super) held: u32,
+}
+
+/// A chord as balanced key transitions: each modifier down once, the key down
+/// and up, and the modifiers up in reverse. A modifier that is also the final
+/// key is pressed only as that key.
+pub(super) fn chord(modifiers: &[Modifier], code: u32) -> Vec<ChordKey> {
+    let mut held: Vec<Modifier> = Vec::with_capacity(modifiers.len());
+    for modifier in modifiers {
+        if !held.contains(modifier) && modifier.key() != code {
+            held.push(*modifier);
+        }
+    }
+    let mask = |held: &[Modifier]| held.iter().fold(0, |mask, held| mask | held.bit());
+    let transition = |code, pressed, held| ChordKey {
+        code,
+        pressed,
+        held,
+    };
+    let down = (0..held.len()).map(|at| transition(held[at].key(), true, mask(&held[..=at])));
+    let up = (0..held.len())
+        .rev()
+        .map(|at| transition(held[at].key(), false, mask(&held[..at])));
+    let all = mask(&held);
+    down.chain([transition(code, true, all), transition(code, false, all)])
+        .chain(up)
+        .collect()
+}
+
+/// The keysym of a chord's final key. A letter names its key whatever its
+/// case, as the virtual-keyboard chord route reads it: `ctrl+A` is `ctrl+a`,
+/// and Shift is held only when asked for.
+pub(super) fn chord_keysym(key: &str) -> String {
+    match key.as_bytes() {
+        [letter] if letter.is_ascii_alphabetic() => key.to_ascii_lowercase(),
+        _ => key_to_keysym(key),
+    }
+}
+
+/// Map cua key names to X keysym names that `wtype -k` understands. Unknown
+/// values pass through (single characters and valid keysym names work as-is).
+pub(super) fn key_to_keysym(key: &str) -> String {
+    if let Some(modifier) = Modifier::named(key) {
+        return modifier.keysym().to_owned();
+    }
+    match key.to_lowercase().as_str() {
+        "enter" | "return" => "Return",
+        "tab" => "Tab",
+        "esc" | "escape" => "Escape",
+        "space" => "space",
+        "backspace" => "BackSpace",
+        "delete" | "del" => "Delete",
+        "up" => "Up",
+        "down" => "Down",
+        "left" => "Left",
+        "right" => "Right",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" | "page_up" => "Prior",
+        "pagedown" | "page_down" => "Next",
+        _ => return key.to_string(),
+    }
+    .to_string()
+}
+
+/// Map cua key names to Linux evdev keycodes for the libei `press_key` path
+/// (libei emulates raw evdev, not X keysyms). Mirrors [`key_to_keysym`] but
+/// emits `linux/input-event-codes.h` values. Returns `None` for keys with no
+/// known mapping so the caller can fail loudly.
+pub(super) fn key_to_evdev(key: &str) -> Option<u32> {
+    if let Some(modifier) = Modifier::named(key) {
+        return Some(modifier.key());
+    }
+    let code = match key.to_lowercase().as_str() {
+        "enter" | "return" => 28,        // KEY_ENTER
+        "tab" => 15,                     // KEY_TAB
+        "esc" | "escape" => 1,           // KEY_ESC
+        "space" => 57,                   // KEY_SPACE
+        "backspace" => 14,               // KEY_BACKSPACE
+        "delete" | "del" => 111,         // KEY_DELETE
+        "up" => 103,                     // KEY_UP
+        "down" => 108,                   // KEY_DOWN
+        "left" => 105,                   // KEY_LEFT
+        "right" => 106,                  // KEY_RIGHT
+        "home" => 102,                   // KEY_HOME
+        "end" => 107,                    // KEY_END
+        "pageup" | "page_up" => 104,     // KEY_PAGEUP
+        "pagedown" | "page_down" => 109, // KEY_PAGEDOWN
+        // Raw evdev shortcuts need physical punctuation keys too (e.g. Ctrl+,).
+        // Shifted symbols require an explicit Shift modifier; mapping them to
+        // an unshifted key here would silently emit a different shortcut.
+        "-" | "minus" | "dash" => 12,            // KEY_MINUS
+        "=" | "equal" | "equals" => 13,          // KEY_EQUAL
+        "[" | "bracketleft" => 26,               // KEY_LEFTBRACE
+        "]" | "bracketright" => 27,              // KEY_RIGHTBRACE
+        ";" | "semicolon" => 39,                 // KEY_SEMICOLON
+        "'" | "apostrophe" | "quoteright" => 40, // KEY_APOSTROPHE
+        "`" | "grave" | "quoteleft" => 41,       // KEY_GRAVE
+        "\\" | "backslash" => 43,                // KEY_BACKSLASH
+        "," | "comma" => 51,                     // KEY_COMMA
+        "." | "period" | "dot" => 52,            // KEY_DOT
+        "/" | "slash" => 53,                     // KEY_SLASH
+        // Letters a-z. evdev codes follow the QWERTY scancode layout, not the
+        // alphabet, so each is listed explicitly (linux/input-event-codes.h).
+        "a" => 30, // KEY_A
+        "b" => 48, // KEY_B
+        "c" => 46, // KEY_C
+        "d" => 32, // KEY_D
+        "e" => 18, // KEY_E
+        "f" => 33, // KEY_F
+        "g" => 34, // KEY_G
+        "h" => 35, // KEY_H
+        "i" => 23, // KEY_I
+        "j" => 36, // KEY_J
+        "k" => 37, // KEY_K
+        "l" => 38, // KEY_L
+        "m" => 50, // KEY_M
+        "n" => 49, // KEY_N
+        "o" => 24, // KEY_O
+        "p" => 25, // KEY_P
+        "q" => 16, // KEY_Q
+        "r" => 19, // KEY_R
+        "s" => 31, // KEY_S
+        "t" => 20, // KEY_T
+        "u" => 22, // KEY_U
+        "v" => 47, // KEY_V
+        "w" => 17, // KEY_W
+        "x" => 45, // KEY_X
+        "y" => 21, // KEY_Y
+        "z" => 44, // KEY_Z
+        // Digits. KEY_1=2 .. KEY_9=10, KEY_0=11 (input-event-codes.h).
+        "1" => 2,  // KEY_1
+        "2" => 3,  // KEY_2
+        "3" => 4,  // KEY_3
+        "4" => 5,  // KEY_4
+        "5" => 6,  // KEY_5
+        "6" => 7,  // KEY_6
+        "7" => 8,  // KEY_7
+        "8" => 9,  // KEY_8
+        "9" => 10, // KEY_9
+        "0" => 11, // KEY_0
+        // Function keys. KEY_F1=59 .. KEY_F10=68, then KEY_F11=87, KEY_F12=88.
+        "f1" => 59,
+        "f2" => 60,
+        "f3" => 61,
+        "f4" => 62,
+        "f5" => 63,
+        "f6" => 64,
+        "f7" => 65,
+        "f8" => 66,
+        "f9" => 67,
+        "f10" => 68,
+        "f11" => 87,
+        "f12" => 88,
+        _ => return None,
+    };
+    Some(code)
+}
+
+/// The evdev code of the US-layout key that types ASCII `byte`, and whether
+/// Shift is held. `None` for a character no US key types.
+pub(super) fn us_key(byte: u8) -> Option<(u32, bool)> {
+    let unshifted = match byte {
+        b'\n' => "enter",
+        b'\t' => "tab",
+        b' ' => "space",
+        b'_' => "-",
+        b'+' => "=",
+        b'{' => "[",
+        b'}' => "]",
+        b':' => ";",
+        b'"' => "'",
+        b'~' => "`",
+        b'|' => "\\",
+        b'<' => ",",
+        b'>' => ".",
+        b'?' => "/",
+        b'!' => "1",
+        b'@' => "2",
+        b'#' => "3",
+        b'$' => "4",
+        b'%' => "5",
+        b'^' => "6",
+        b'&' => "7",
+        b'*' => "8",
+        b'(' => "9",
+        b')' => "0",
+        _ => {
+            let code = key_to_evdev(char::from(byte).encode_utf8(&mut [0; 4]))?;
+            return Some((code, byte.is_ascii_uppercase()));
+        }
+    };
+    let shift = !matches!(byte, b'\n' | b'\t' | b' ');
+    Some((key_to_evdev(unshifted)?, shift))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,5 +595,91 @@ mod tests {
             .find(|entry| entry.starts_with("libxkbcommon.so.0 "))
             .expect("the test binary links libxkbcommon");
         assert!(!xkb.contains("Name: V_1.0.0 "), "{xkb}");
+    }
+
+    #[test]
+    fn chord_uses_physical_digit7_and_balanced_modifiers() {
+        let transitions = chord(
+            &[Modifier::Ctrl, Modifier::Shift],
+            key_to_evdev("7").unwrap(),
+        );
+        let expected = [
+            (29, true, 4),
+            (42, true, 5),
+            (8, true, 5),
+            (8, false, 5),
+            (42, false, 4),
+            (29, false, 0),
+        ]
+        .map(|(code, pressed, held)| ChordKey {
+            code,
+            pressed,
+            held,
+        });
+        assert_eq!(transitions, expected);
+    }
+
+    #[test]
+    fn a_chord_letter_names_its_key_in_either_case() {
+        assert_eq!(super::chord_keysym("A"), "a");
+        assert_eq!(super::chord_keysym("enter"), "Return");
+        assert_eq!(super::chord_keysym("F5"), "F5");
+    }
+
+    #[test]
+    fn punctuation_shortcuts_preserve_modifiers_without_implicit_shift() {
+        for (keys, expected_mods, physical_key) in [
+            (
+                vec!["Ctrl", ","],
+                vec![Modifier::Ctrl],
+                evdev::Key::KEY_COMMA,
+            ),
+            (
+                vec!["Ctrl", "Comma"],
+                vec![Modifier::Ctrl],
+                evdev::Key::KEY_COMMA,
+            ),
+            (
+                vec!["Ctrl", "/"],
+                vec![Modifier::Ctrl],
+                evdev::Key::KEY_SLASH,
+            ),
+            (
+                vec!["Ctrl", "Shift", "/"],
+                vec![Modifier::Ctrl, Modifier::Shift],
+                evdev::Key::KEY_SLASH,
+            ),
+        ] {
+            let keys = keys.into_iter().map(String::from).collect::<Vec<_>>();
+            let (mods, key) = partition_modifiers(&keys).unwrap();
+            assert_eq!(mods, expected_mods);
+            assert_eq!(key_to_evdev(&key), Some(u32::from(physical_key.code())));
+        }
+
+        for shifted in ["?", ":", "+"] {
+            assert_eq!(key_to_evdev(shifted), None);
+        }
+    }
+
+    #[test]
+    fn standalone_modifiers_map_to_native_keyboard_keys() {
+        for (aliases, keysym, evdev) in [
+            (&["ctrl", "control"][..], "Control_L", 29),
+            (&["alt"][..], "Alt_L", 56),
+            (&["shift"][..], "Shift_L", 42),
+            (
+                &["super", "meta", "cmd", "command", "win", "windows"][..],
+                "Super_L",
+                125,
+            ),
+        ] {
+            for alias in aliases {
+                for key in [alias.to_string(), alias.to_uppercase()] {
+                    assert_eq!(key_to_keysym(&key), keysym, "wtype key {key}");
+                    assert_eq!(key_to_evdev(&key), Some(evdev), "libei key {key}");
+                }
+            }
+        }
+        assert_eq!(key_to_keysym("Super_R"), "Super_R");
     }
 }

@@ -27,6 +27,10 @@ const RELEASE_FUSES = {
   grantFileProtocolExtraPrivileges: { index: 7, on: false },
 };
 
+// @electron/fuses' sentinel; the wire follows it: version, length, one byte per fuse.
+const FUSE_SENTINEL = Buffer.from("dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX");
+const FUSE_STATE = { 0x30: "off", 0x31: "on", 0x72: "removed", 0x90: "inherit" };
+
 /** `electronFuses` for electron-builder. `resetAdHocSignature`: re-sign an
  * unsigned macOS build ad hoc after the flip, so it still launches. */
 function electronFuses({ resetAdHocSignature }) {
@@ -35,4 +39,29 @@ function electronFuses({ resetAdHocSignature }) {
   return out;
 }
 
-module.exports = { RELEASE_FUSES, electronFuses };
+/** The fuse wire in `buf`: `{ version, states }` (one word per fuse), or null. */
+function readWire(buf) {
+  const at = buf.indexOf(FUSE_SENTINEL);
+  if (at < 0 || at + FUSE_SENTINEL.length + 2 > buf.length) return null;
+  const version = buf[at + FUSE_SENTINEL.length];
+  const length = buf[at + FUSE_SENTINEL.length + 1];
+  const start = at + FUSE_SENTINEL.length + 2;
+  if (start + length > buf.length) return null;
+  const states = [...buf.subarray(start, start + length)].map((b) => FUSE_STATE[b] ?? `0x${b.toString(16)}`);
+  return { version, states };
+}
+
+/** Problems with one build's wire (empty when it is as RELEASE_FUSES says). */
+function checkWire(wire) {
+  if (!wire) return ["no fuse wire found"];
+  if (wire.version !== 1) return [`fuse wire version ${wire.version}, expected 1`];
+  const problems = [];
+  for (const [name, { index, on }] of Object.entries(RELEASE_FUSES)) {
+    const want = on ? "on" : "off";
+    const got = wire.states[index] ?? "missing";
+    if (got !== want) problems.push(`${name}: ${got}, expected ${want}`);
+  }
+  return problems;
+}
+
+module.exports = { FUSE_SENTINEL, RELEASE_FUSES, electronFuses, readWire, checkWire };

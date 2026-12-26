@@ -3,7 +3,7 @@
 ---- MODULE recording ----
 \* The runtime's trajectory recorder: RecordingSession and enum Recorder in
 \* cua-driver-core/src/recording.rs (:634), and the idle-TTL stop in
-\* cua-driver-sdk/src/runtime.rs. Two sessions A and B share one recorder.
+\* cua-driver-core/src/driver_surface.rs. Two sessions A and B share one recorder.
 \* Directories are numbered by start. The cursor sampler (and video, when it
 \* started) is the recording's media.
 \*
@@ -13,8 +13,8 @@
 \*   DirFirst           the new directory is created before the old one is torn down
 \*   IdleByGen          the idle-TTL stop names the generation it read
 \*
-\* Check with TLC (tla2tools.jar), from this directory:
-\*   java -cp tla2tools.jar tlc2.TLC -config recording.cfg recording.tla
+\* Check with EveryState:
+\*   everystate -config recording.cfg recording.tla
 \*     the code: every invariant holds
 \*   ... -config recording_restart.cfg   RC3 fails: A starts, B starts
 \*   ... -config recording_dirfail.cfg   RC4 fails: a start whose directory fails
@@ -53,14 +53,14 @@ Stop == /\ enabled' = FALSE /\ owner' = "none" /\ media' = "none"
 \* stop(StopBy::Anyone) (:900): manual stop and runtime shutdown; Stop is finalize (:665)
 StopAnyone == enabled /\ Stop /\ UNCHANGED <<gen, ended, hooked, turn, idle>>
 \* session end: tombstone first, then the "recording" hook runs stop(StopBy::Owner(s))
-\* (cua-driver-sdk/src/runtime.rs:697)
+\* (DriverSurface::open in cua-driver-core/src/driver_surface.rs)
 SessionEnds(s) == /\ ~ended[s] /\ ended' = [ended EXCEPT ![s] = TRUE]
                   /\ UNCHANGED <<enabled, owner, gen, media, hooked, dirs, turn, idle>>
 EndHook(s) == /\ ended[s] /\ ~hooked[s] /\ hooked' = [hooked EXCEPT ![s] = TRUE]
               /\ IF enabled /\ owner = s THEN Stop ELSE UNCHANGED <<enabled, owner, media, dirs>>
               /\ UNCHANGED <<gen, ended, turn, idle>>
 \* The idle-TTL thread reads current_state().generation, then calls
-\* stop(StopBy::Generation(g)) in a separate call (cua-driver-sdk/src/runtime.rs:614-620).
+\* stop(StopBy::Generation(g)) in a separate call (DriverSurface::maintain).
 IdleRead == /\ enabled /\ idle.phase = "none"
             /\ idle' = [phase |-> "read", read |-> gen, hit |-> 0]
             /\ UNCHANGED <<enabled, owner, gen, media, ended, hooked, dirs, turn>>

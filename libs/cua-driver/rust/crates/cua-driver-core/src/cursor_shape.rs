@@ -113,13 +113,6 @@ pub fn current_system_cursor_shape() -> SystemCursorShape {
 mod tests {
     use super::*;
 
-    /// The derived default is the ordinary arrow. Unsupported platforms never
-    /// reach it: they report `Unknown` (see the next test).
-    #[test]
-    fn default_variant_is_default_arrow() {
-        assert_eq!(SystemCursorShape::default(), SystemCursorShape::Default);
-    }
-
     /// With no probe installed the accessor must say so rather than guess.
     /// This runs in a fresh test process for platforms whose adapter is not
     /// linked into this crate's tests (which is all of them: core never

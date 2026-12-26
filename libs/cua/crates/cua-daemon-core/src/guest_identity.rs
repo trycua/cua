@@ -406,6 +406,7 @@ mod tests {
         let id = ClaimIdentity {
             token: Some("t-123".into()),
             hostname: Some("box".into()),
+            create_id: None,
         };
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let a = init_request(&id, now);

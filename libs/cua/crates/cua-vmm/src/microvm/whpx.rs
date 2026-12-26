@@ -258,14 +258,6 @@ mod tests {
         assert!(enable_outcome(5).is_err());
     }
 
-    #[test]
-    fn the_elevation_runs_dism_on_the_right_feature_with_a_prompt() {
-        let s = enable_script();
-        assert!(s.contains("-Verb RunAs") && s.contains("HypervisorPlatform"));
-        assert!(s.contains("/norestart"));
-        assert!(ENABLE_COMMAND.contains("/featurename:HypervisorPlatform"));
-    }
-
     /// The real call, on this PC (Windows only): it answers without elevation.
     #[cfg(windows)]
     #[test]

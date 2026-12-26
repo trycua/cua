@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use cua_driver_core::{
     protocol::Request,
-    recording::RecordingSession,
-    recording_tools::StartRecordingTool,
     server::{handle_request_with_transport_session, ToolProvider},
-    tool::Tool,
 };
 use serde_json::{json, Value};
 
@@ -24,8 +21,12 @@ impl ToolProvider for CaptureProvider {
         true
     }
 
-    fn tools_list(&self) -> Value {
-        json!({"tools": []})
+    async fn tools_list(&self) -> Value {
+        self.admission_inventory().into_owned()
+    }
+
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, Value> {
+        std::borrow::Cow::Owned(json!({"tools": []}))
     }
 
     async fn invoke_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
@@ -54,15 +55,6 @@ async fn dispatch(provider: &CaptureProvider, id: u64, name: &str, arguments: Va
     let request = tool_call(id, name, arguments);
     let _ =
         handle_request_with_transport_session(request, json!(id), provider, "transport-1").await;
-}
-
-#[test]
-fn start_recording_contract_accepts_a_public_session_label() {
-    let tool = StartRecordingTool::new(Arc::new(RecordingSession::new()));
-    assert_eq!(
-        tool.def().input_schema["properties"]["session"]["type"],
-        "string"
-    );
 }
 
 #[tokio::test]

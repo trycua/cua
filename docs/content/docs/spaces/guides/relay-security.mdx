@@ -225,14 +225,11 @@ every subsequent teleport delivery to it.
   `relay:` Space from such an image unless you explicitly acknowledge the
   risk for that one delivery. Republishing the guest image is what makes
   the refusal go away, by making the delivery sealed instead. The
-  **Keyvault site-login password path** (typed directly into a page via
-  `browser_type`) is **gated the same way, but not yet sealed**: a saved
-  password still crosses the relay as a plain request argument when you
-  acknowledge the risk, since there is no practical way yet to seal a single
-  driver-call argument the way a whole bundle upload is sealed. Treat an
-  acknowledged site-login sign-in into a `relay:` Space the same as you
-  would treat typing that password into any other network request that
-  crosses a proxy you do not control, until this page says otherwise.
+  **Keyvault site-login password path** uses `browser_cdp` with
+  `Runtime.callFunctionOn` on the approved origin. The same relay gate
+  applies. A password sent as a driver argument is still visible to the
+  relay if you acknowledge that risk. Use a direct connection when the
+  relay must not see the password.
 </Callout>
 
 **Local and direct Spaces, and connections over the mesh, are unaffected

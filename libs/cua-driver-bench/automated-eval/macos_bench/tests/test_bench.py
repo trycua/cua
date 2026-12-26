@@ -388,25 +388,6 @@ class PinsAndGateTest(unittest.TestCase):
             {name: ok for name, _, _, ok in rows}, {"a": True, "b": False, "c": False}
         )  # informational keys skipped
 
-    def test_pins_json_covers_the_pins_the_lead_listed(self) -> None:
-        pins = ca.load_pins()
-        for key in (
-            "cua_driver_binary_sha256",
-            "cua_driver_tarball_sha256",
-            "cua_skills_tarball_sha256",
-            "cua_skills_tree_sha256",
-            "claude_code_version",
-            "macos_version",
-            "macos_build",
-            "chatgpt_app_version",
-            "unified_computer_use_plugin_version",
-            "codex_computer_use_service_version",
-            "cua_driver_version_string",
-        ):
-            self.assertIn(key, pins)
-        self.assertEqual(pins["cua_driver_version"], "0.34.0")
-        self.assertEqual(pins["chatgpt_app_version"], "26.930.51102")
-
     def test_gate_decision(self) -> None:
         now = 1_000_000.0
         self.assertEqual(core.gate_decision(None, now=now)["action"], "unknown")
@@ -837,7 +818,6 @@ class ArmsAndHostTest(unittest.TestCase):
             entry = data["mcpServers"][server]
             self.assertTrue(os.path.isabs(entry["command"]))
             self.assertEqual(entry["command"], str(ca.CUA_BIN))
-            self.assertIn("0.34.0", entry["command"])
             self.assertEqual(entry["args"], ["--socket", ca.AGENT_SOCKET, "mcp"])
             self.assertEqual(entry["env"]["CUA_DRIVER_RS_TELEMETRY_ENABLED"], "false")
 

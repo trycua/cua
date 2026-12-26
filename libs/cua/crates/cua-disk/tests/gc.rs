@@ -107,6 +107,7 @@ fn qemu_sandbox(l: &Layout, name: &str, backing: &Path) {
         pinned: false,
         bulk: false,
         tpm: false,
+        create_id: None,
     };
     std::fs::write(dir.join("state.json"), serde_json::to_vec(&st).unwrap()).unwrap();
 }
@@ -905,6 +906,7 @@ impl Bases {
             kind,
             source: Some(source.into()),
             created_at: pulled.duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            create_id: None,
             last_used: None,
         };
         std::fs::create_dir_all(self.owned.dir()).unwrap();

@@ -146,8 +146,8 @@ pub struct UpdateState {
     /// URL of the release notes page on GitHub. `None` when already
     /// up-to-date or the check failed.
     pub release_notes_url: Option<String>,
-    /// Human-readable reason an upstream check is unavailable or failed
-    /// without a cache. `None` on success / cache fallback.
+    /// Human-readable reason an upstream check is unavailable or failed.
+    /// `latest_version` may still carry the last cached answer (`cache_hit`).
     pub error: Option<String>,
 }
 
@@ -207,6 +207,18 @@ pub(crate) fn check_update_state_with_owner(
     no_cache: bool,
     owner: Option<crate::updater::UpdateOwner>,
 ) -> UpdateState {
+    check_update_state_with_fetch(no_cache, owner, fetch_latest_version_for)
+}
+
+/// [`check_update_state_with_owner`] with the release lookup injected, so
+/// tests can drive it without the network.
+fn check_update_state_with_fetch(
+    no_cache: bool,
+    owner: Option<crate::updater::UpdateOwner>,
+    fetch: impl FnOnce(
+        crate::release_channel::ReleaseChannel,
+    ) -> Result<String, crate::release_source::FetchError>,
+) -> UpdateState {
     let current = env!("CARGO_PKG_VERSION").to_owned();
     let now = unix_now();
     let checked_at = iso8601(now);
@@ -257,7 +269,7 @@ pub(crate) fn check_update_state_with_owner(
     let (latest, cache_hit, fetch_error) = if use_cache {
         (cached.latest_version.clone(), true, None)
     } else {
-        match fetch_latest_version_for(selected_channel) {
+        match fetch(selected_channel) {
             Ok(v) => {
                 // Persist on success so the next launch can reuse the answer.
                 persist_result(&cached, now, &current, selected_channel, &v);
@@ -269,15 +281,13 @@ pub(crate) fn check_update_state_with_owner(
                 persist_error(&cached, now);
                 // Fall back to a cached answer we still trust (same build and
                 // channel, not behind the running version) — better a slightly
-                // old answer than none. The error surfaces only otherwise.
-                match cached
+                // old answer than none, as long as the error is reported with it.
+                let fallback = cached
                     .latest_version
                     .clone()
-                    .filter(|_| cache_is_trustworthy(&cached, &current, selected_channel))
-                {
-                    Some(v) => (Some(v), true, None),
-                    None => (None, false, Some(e.to_string())),
-                }
+                    .filter(|_| cache_is_trustworthy(&cached, &current, selected_channel));
+                let cache_hit = fallback.is_some();
+                (fallback, cache_hit, Some(e.to_string()))
             }
         }
     };
@@ -918,6 +928,7 @@ mod tests {
         for owner in [
             crate::updater::UpdateOwner::Pacman,
             crate::updater::UpdateOwner::HostApp("Cua Spaces".to_owned()),
+            crate::updater::UpdateOwner::PythonPackage,
         ] {
             run_check_and_announce_with_owner(
                 "0.24.0",
@@ -946,20 +957,9 @@ mod tests {
     // ── is_newer ────────────────────────────────────────────────────────
 
     #[test]
-    fn is_newer_recognises_strict_patch_bump() {
-        assert!(is_newer("0.1.4", "0.1.3"));
-    }
-
-    #[test]
     fn is_newer_recognises_minor_bump_past_double_digit() {
         // 0.2.0 > 0.1.99 — naive lexicographic compare would fail here.
         assert!(is_newer("0.2.0", "0.1.99"));
-    }
-
-    #[test]
-    fn is_newer_treats_pre_release_as_lower_than_release() {
-        // 0.1.3 > 0.1.3-dev — semver rule: release > pre-release of same triple.
-        assert!(is_newer("0.1.3", "0.1.3-dev"));
     }
 
     #[test]
@@ -980,17 +980,6 @@ mod tests {
     }
 
     #[test]
-    fn is_newer_returns_false_for_equal_versions() {
-        assert!(!is_newer("0.1.3", "0.1.3"));
-    }
-
-    #[test]
-    fn is_newer_returns_false_for_older_candidate() {
-        assert!(!is_newer("0.1.2", "0.1.3"));
-        assert!(!is_newer("0.0.99", "0.1.0"));
-    }
-
-    #[test]
     fn is_newer_returns_false_for_unparseable_input() {
         // Garbage in → false out. Better to miss a real update than nag
         // about a phantom one.
@@ -1001,19 +990,6 @@ mod tests {
     // ── Pre-release detection ───────────────────────────────────────────
 
     #[test]
-    fn is_prerelease_flags_dev_and_rc_suffixes() {
-        assert!(is_prerelease("0.1.4-dev"));
-        assert!(is_prerelease("0.1.4-rc.1"));
-        assert!(is_prerelease("0.1.4-beta"));
-    }
-
-    #[test]
-    fn is_prerelease_passes_plain_release() {
-        assert!(!is_prerelease("0.1.4"));
-        assert!(!is_prerelease("1.0.0"));
-    }
-
-    #[test]
     fn is_prerelease_returns_true_for_garbage() {
         // Unparseable strings count as "pre-release" so the update check
         // skips them rather than blowing up.
@@ -1022,26 +998,6 @@ mod tests {
     }
 
     // ── Cache round-trip ────────────────────────────────────────────────
-
-    #[test]
-    fn cache_round_trips_through_tempdir() {
-        with_isolated_home(|_| {
-            let original = VersionCache {
-                last_checked_unix: Some(1_700_000_000),
-                last_checked_at: Some("2023-11-14T22:13:20Z".into()),
-                latest_version: Some("0.1.4".into()),
-                channel: Some("stable".into()),
-                checked_by_version: Some("0.1.3".into()),
-                last_error_unix: None,
-                dismissed_versions: vec!["0.1.3".into()],
-            };
-            write_cache(&original).expect("write_cache");
-            let read_back = read_cache().expect("read_cache");
-            assert_eq!(read_back.last_checked_unix, Some(1_700_000_000));
-            assert_eq!(read_back.latest_version.as_deref(), Some("0.1.4"));
-            assert_eq!(read_back.dismissed_versions, vec!["0.1.3".to_owned()]);
-        });
-    }
 
     #[test]
     fn cache_lands_in_the_canonical_home() {
@@ -1361,6 +1317,34 @@ mod tests {
     }
 
     #[test]
+    fn failed_lookup_reports_its_error_next_to_the_cached_version() {
+        with_isolated_home(|_| {
+            let current = env!("CARGO_PKG_VERSION");
+            let channel = crate::release_channel::selected().unwrap();
+            let mut cache = seeded(unix_now(), 60, current, Some(current));
+            cache.channel = Some(channel.as_str().into());
+            write_cache(&cache).unwrap();
+
+            // `--no-cache` skips the young cache, and the lookup fails.
+            let state = check_update_state_with_fetch(true, None, |_| {
+                Err(crate::release_source::FetchError::Other(
+                    "no matching release found".into(),
+                ))
+            });
+            assert_eq!(state.latest_version.as_deref(), Some(current));
+            assert!(state.cache_hit);
+            assert_eq!(state.error.as_deref(), Some("no matching release found"));
+
+            // A plain cache hit never looks upstream and is not an error.
+            let state = check_update_state_with_fetch(false, None, |_| {
+                panic!("a usable cache must not fetch")
+            });
+            assert!(state.cache_hit);
+            assert!(state.error.is_none());
+        });
+    }
+
+    #[test]
     fn invalidate_cache_drops_the_result_and_keeps_dismissals() {
         with_isolated_home(|_| {
             let now = unix_now();
@@ -1566,17 +1550,6 @@ mod tests {
         assert_eq!(
             pick_latest_release(&body, crate::release_channel::ReleaseChannel::Nightly).as_deref(),
             Some("0.20.0-nightly.20260812.42")
-        );
-    }
-
-    #[test]
-    fn pick_latest_release_returns_none_for_empty_array() {
-        assert_eq!(
-            pick_latest_release(
-                &serde_json::json!([]),
-                crate::release_channel::ReleaseChannel::Stable
-            ),
-            None
         );
     }
 

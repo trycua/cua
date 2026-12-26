@@ -28,11 +28,8 @@ use std::{
 };
 
 use core_graphics::{
-    event::{
-        CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
-        ScrollEventUnit,
-    },
-    event_source::{CGEventSource, CGEventSourceStateID},
+    event::{CGEvent, CGEventFlags, CGEventTapLocation, EventField, ScrollEventUnit},
+    event_source::CGEventSource,
     geometry::CGPoint,
 };
 use foreign_types::ForeignType;
@@ -44,6 +41,7 @@ const SCROLL_MOMENTUM_PHASE_FIELD: u32 = 123;
 // The event, batch, receipt and error types are the cross-platform contract
 // in `cua_driver_core::interactive_input`; this module is the macOS native
 // session behind it.
+use super::mouse::{button_number, mouse_event, post_mouse_event, PointerKind, WindowStamp};
 use cua_driver_core::interactive_input::extract_integral;
 pub use cua_driver_core::interactive_input::{
     GesturePhase, InteractiveDeliveryMode, InteractiveInputBatch, InteractiveInputError,
@@ -68,16 +66,6 @@ pub struct InteractiveInputConfig {
 }
 
 impl InteractiveInputConfig {
-    pub fn persistent_foreground(pid: i32, window_id: u32) -> Self {
-        Self {
-            pid,
-            window_id,
-            region: None,
-            delivery_mode: InteractiveDeliveryMode::PersistentForeground,
-            queue_capacity: 32,
-        }
-    }
-
     /// A display region (global logical points) with HID delivery.
     pub fn display(x: f64, y: f64, width: f64, height: f64) -> Self {
         Self {
@@ -200,9 +188,8 @@ fn target_window_bounds(config: &InteractiveInputConfig) -> Result<crate::window
             height,
         });
     }
-    crate::windows::all_windows()
-        .into_iter()
-        .find(|window| window.window_id == config.window_id && window.pid == config.pid)
+    crate::windows::describe_window(config.window_id)
+        .filter(|window| window.pid == config.pid && window.layer == 0)
         .map(|window| window.bounds)
         .ok_or_else(|| {
             InteractiveInputError::InvalidTarget(format!(
@@ -221,12 +208,10 @@ fn run_worker(
     receiver: Receiver<WorkItem>,
     ready: mpsc::Sender<Result<()>>,
 ) {
-    let source = match CGEventSource::new(CGEventSourceStateID::HIDSystemState) {
+    let source = match super::source::agent_event_source() {
         Ok(source) => source,
-        Err(_) => {
-            let _ = ready.send(Err(InteractiveInputError::Native(
-                "CGEventSource::new failed".to_owned(),
-            )));
+        Err(error) => {
+            let _ = ready.send(Err(InteractiveInputError::Native(error.to_string())));
             return;
         }
     };
@@ -400,13 +385,13 @@ impl NativeInputState {
         let effective_button = button
             .or(self.pressed_button)
             .unwrap_or(PointerButton::Left);
-        let (event_type, cg_button) =
-            if phase == PointerPhase::Move && button.is_none() && self.pressed_button.is_none() {
-                (CGEventType::MouseMoved, CGMouseButton::Left)
-            } else {
-                pointer_event_type(phase, effective_button)
-            };
-        let event = CGEvent::new_mouse_event(self.source.clone(), event_type, point, cg_button)
+        let kind = match phase {
+            PointerPhase::Move if button.or(self.pressed_button).is_none() => PointerKind::Move,
+            PointerPhase::Move => PointerKind::Dragged,
+            PointerPhase::Down => PointerKind::Down,
+            PointerPhase::Up | PointerPhase::Cancel => PointerKind::Up,
+        };
+        let event = mouse_event(&self.source, effective_button, kind, point)
             .map_err(|_| native("pointer event creation failed"))?;
         event.set_flags(modifier_flags(modifiers));
 
@@ -475,16 +460,7 @@ impl NativeInputState {
         if self.is_foreground() {
             event.post(CGEventTapLocation::HID);
         } else {
-            super::mouse::post_mouse_event(
-                self.config.pid,
-                &event,
-                Some(window_local),
-                Some(self.config.window_id),
-                Some(self.click_group_id),
-                0,
-                0,
-                0,
-            );
+            self.post_to_window(&event, window_local, 0, 0, 0);
         }
         Ok(())
     }
@@ -528,17 +504,34 @@ impl NativeInputState {
         if self.is_foreground() {
             event.post(CGEventTapLocation::HID);
         } else {
-            super::mouse::post_mouse_event(
-                self.config.pid,
+            let (click_state, subtype) = if click { (1, 3) } else { (0, 0) };
+            self.post_to_window(
                 event,
-                Some(window_local),
-                Some(self.config.window_id),
-                Some(self.click_group_id),
-                i64::from(click),
-                pointer_button_number(button),
-                if click { 3 } else { 0 },
+                window_local,
+                click_state,
+                button_number(button),
+                subtype,
             );
         }
+    }
+
+    fn post_to_window(
+        &self,
+        event: &CGEvent,
+        location: (f64, f64),
+        click_state: i64,
+        button: i64,
+        subtype: i64,
+    ) {
+        let stamp = WindowStamp {
+            wid: self.config.window_id,
+            location,
+            gesture: self.click_group_id,
+            click_state,
+            button,
+            subtype,
+        };
+        post_mouse_event(self.config.pid, event, stamp);
     }
 
     fn is_foreground(&self) -> bool {
@@ -559,46 +552,6 @@ fn modifier_flags(modifiers: &[Modifier]) -> CGEventFlags {
                     Modifier::Function => CGEventFlags::CGEventFlagSecondaryFn,
                 }
         })
-}
-
-fn pointer_event_type(phase: PointerPhase, button: PointerButton) -> (CGEventType, CGMouseButton) {
-    match (phase, button) {
-        (PointerPhase::Down, PointerButton::Left) => {
-            (CGEventType::LeftMouseDown, CGMouseButton::Left)
-        }
-        (PointerPhase::Up | PointerPhase::Cancel, PointerButton::Left) => {
-            (CGEventType::LeftMouseUp, CGMouseButton::Left)
-        }
-        (PointerPhase::Move, PointerButton::Left) => {
-            (CGEventType::LeftMouseDragged, CGMouseButton::Left)
-        }
-        (PointerPhase::Down, PointerButton::Right) => {
-            (CGEventType::RightMouseDown, CGMouseButton::Right)
-        }
-        (PointerPhase::Up | PointerPhase::Cancel, PointerButton::Right) => {
-            (CGEventType::RightMouseUp, CGMouseButton::Right)
-        }
-        (PointerPhase::Move, PointerButton::Right) => {
-            (CGEventType::RightMouseDragged, CGMouseButton::Right)
-        }
-        (PointerPhase::Down, PointerButton::Middle) => {
-            (CGEventType::OtherMouseDown, CGMouseButton::Center)
-        }
-        (PointerPhase::Up | PointerPhase::Cancel, PointerButton::Middle) => {
-            (CGEventType::OtherMouseUp, CGMouseButton::Center)
-        }
-        (PointerPhase::Move, PointerButton::Middle) => {
-            (CGEventType::OtherMouseDragged, CGMouseButton::Center)
-        }
-    }
-}
-
-fn pointer_button_number(button: PointerButton) -> i64 {
-    match button {
-        PointerButton::Left => 0,
-        PointerButton::Right => 1,
-        PointerButton::Middle => 2,
-    }
 }
 
 fn text_event_chunks(text: &str) -> Vec<Vec<u16>> {
@@ -685,7 +638,7 @@ mod tests {
         // A secondary display left of the main one, at 1440x900 points.
         let config = InteractiveInputConfig::display(-1440.0, 0.0, 1440.0, 900.0);
         let bounds = target_window_bounds(&config).unwrap();
-        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        let source = crate::input::source::agent_event_source().unwrap();
         let state = NativeInputState::new(config, source, bounds);
         let (point, local) = state.resolve_point(0.5, 0.25).unwrap();
         assert_eq!((point.x, point.y), (-720.0, 225.0));

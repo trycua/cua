@@ -137,9 +137,9 @@ impl MotionConfig {
     }
 
     /// Apply the `style`, `timing` and `effects` fields of a
-    /// `set_agent_cursor_motion` call. Absent or null fields keep their
+    /// `set_agent_cursor` call. Absent or null fields keep their
     /// current value; inside `effects`, `null` restores the style default.
-    /// Apply the motion fields of `set_agent_cursor_motion` (also the
+    /// Apply the motion fields of `set_agent_cursor` (also the
     /// `cursor_motion` of `start_session`) on top of `self`. Omitted or null
     /// fields keep their current value; an invalid style, timing or effect is
     /// an error that names the allowed values.
@@ -235,7 +235,7 @@ impl MotionConfig {
         }
     }
 
-    /// The `motion` object echoed by `set_agent_cursor_motion` and
+    /// The `motion` object echoed by `set_agent_cursor` and
     /// `get_agent_cursor_state` on every platform.
     pub fn output_json(&self) -> Value {
         let effects = self.resolved_effects();

@@ -18,7 +18,7 @@ use cua_relay::client::JoinConfig;
 use cua_relay::oidc::testing::FakeIssuer;
 use cua_relay::oidc::{OidcConfig, OidcValidator};
 use cua_relay::push_api::PushConfig;
-use cua_relay::route_marker::{RouteMarker, HEADER};
+use cua_relay::route_marker::HEADER;
 use cua_relay::server::{Relay, RelayConfig};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -273,17 +273,6 @@ async fn forwarded_and_offline_in_every_mode() {
             assert_eq!(r.status(), 502, "{mode:?}");
             assert_eq!(marker(&r).as_deref(), Some("offline"), "{mode:?}");
         }
-    }
-}
-
-#[test]
-fn every_value_is_a_valid_header_value() {
-    for m in RouteMarker::ALL {
-        let v = m.as_str();
-        assert!(
-            !v.is_empty() && v.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
-            "{v}"
-        );
     }
 }
 

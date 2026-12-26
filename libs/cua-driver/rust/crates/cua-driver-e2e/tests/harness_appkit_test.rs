@@ -227,7 +227,7 @@ fn snapshot_elements(driver: &mut McpDriver, pid: u32, window_id: u64) -> ToolRe
         serde_json::json!({
             "pid": pid as i64,
             "window_id": window_id,
-            "capture_mode": "ax"
+
         }),
     )
 }
@@ -440,8 +440,8 @@ fn harness_appkit_exact_activation_with_agent_cursor() {
                 let snapshot = snapshot_elements(&mut peer, pid, wid);
                 assert!(!snapshot.is_error(), "peer snapshot: {}", snapshot.text());
                 let motion = peer.call(
-                    "set_agent_cursor_motion",
-                    serde_json::json!({"idle_hide_ms": 0, "glide_duration_ms": 0}),
+                    "set_agent_cursor",
+                    serde_json::json!({"motion": {"idle_hide_ms": 0, "glide_duration_ms": 0}}),
                 );
                 assert!(!motion.is_error(), "cursor motion: {}", motion.text());
                 let deadline = std::time::Instant::now() + Duration::from_secs(60);
@@ -451,8 +451,8 @@ fn harness_appkit_exact_activation_with_agent_cursor() {
                     && std::time::Instant::now() < deadline
                 {
                     let moved = peer.call(
-                        "move_cursor",
-                        serde_json::json!({
+                        "click",
+                        serde_json::json!({"button":"none",
                             "target": {"kind": "window", "pid": pid, "window_id": wid},
                             "x": x,
                             "y": 100
@@ -2566,8 +2566,8 @@ fn harness_appkit_disabled_control_is_published_and_its_press_refused() {
                 let token = &element["element_token"];
                 let writers = [
                     ("set_value", serde_json::json!({ "value": "1" })),
-                    ("right_click", serde_json::json!({})),
-                    ("double_click", serde_json::json!({})),
+                    ("click", serde_json::json!({"button":"right"})),
+                    ("click", serde_json::json!({"count":2})),
                     ("click", serde_json::json!({ "button": "middle" })),
                     ("type_text", serde_json::json!({ "text": "x" })),
                 ];
@@ -2647,9 +2647,9 @@ fn harness_appkit_foreground_from_the_background_rereads_enablement_after_activa
                 Some("active_only=click"),
             ),
             (
-                "double_click",
+                "click",
                 "btn-active-only",
-                serde_json::json!({}),
+                serde_json::json!({"count":2}),
                 Some("active_only=double_click"),
             ),
             (
@@ -2664,7 +2664,12 @@ fn harness_appkit_foreground_from_the_background_rereads_enablement_after_activa
                 serde_json::json!({ "text": "ok" }),
                 Some("active_only=text:ok"),
             ),
-            ("double_click", "chk-disabled", serde_json::json!({}), None),
+            (
+                "click",
+                "chk-disabled",
+                serde_json::json!({"count":2}),
+                None,
+            ),
             (
                 "click",
                 "chk-disabled",
@@ -3008,6 +3013,93 @@ fn harness_appkit_foreground_key_reaches_an_attached_sheet() {
     );
 }
 
+/// With a sheet open, the sheet is the app's focused window and its parent
+/// stays main (#10054). A background menu command aimed at the sheet runs. A
+/// menu shortcut aimed at the parent is refused and names the sheet. The
+/// command uses `invoke_menu` because a shortcut aimed at a Save panel goes to
+/// the panel, not to the app's menu.
+#[test]
+#[ignore]
+fn harness_appkit_background_menu_command_runs_under_a_sheet() {
+    run_case_with(
+        native_background_case(
+            "appkit",
+            "save_sheet_menu",
+            Targeting::Ax,
+            DriverRoute::MacosAxAction,
+        ),
+        Harness::launch_with_save_sheet,
+        |pid, wid, driver| {
+            let (_, passed) = run_with_background_oracles(
+                driver,
+                TargetWindow {
+                    pid,
+                    native_id: wid,
+                },
+                |driver| {
+                    open_save_sheet(driver, pid, wid);
+                    let sheet_id = save_sheet_window_id(driver, pid, wid);
+
+                    let refused = driver.call(
+                        "press_key",
+                        serde_json::json!({
+                            "pid": pid as i64,
+                            "window_id": wid,
+                            "key": "j", "modifiers": ["ctrl", "cmd"],
+                            "delivery_mode": "background"
+                        }),
+                    );
+                    assert!(
+                        refused.is_error()
+                            && refused.structured()["code"] == "window_not_key"
+                            && refused.structured()["key_window_id"] == sheet_id,
+                        "a shortcut aimed at the window under sheet {sheet_id}: {}",
+                        refused.raw
+                    );
+                    let before = snapshot_elements(driver, pid, wid);
+                    assert!(
+                        before.tree_text().contains("menu_action=none"),
+                        "the refused shortcut ran its command:\n{}",
+                        before.tree_text()
+                    );
+
+                    let sent = driver.call(
+                        "invoke_menu",
+                        serde_json::json!({
+                            "pid": pid as i64,
+                            "window_id": sheet_id,
+                            "path": ["Window", "Record Command"]
+                        }),
+                    );
+                    assert!(
+                        !sent.is_error(),
+                        "a menu command aimed at the sheet: {}",
+                        sent.raw
+                    );
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    loop {
+                        let after = snapshot_elements(driver, pid, wid);
+                        if after
+                            .tree_text()
+                            .contains("menu_action=window_record_command")
+                        {
+                            break;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "the menu command did not reach the fixture:\n{}",
+                            after.tree_text()
+                        );
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                },
+            )
+            .unwrap_or_else(|error| panic!("background desktop contract failed: {error}"));
+            Observation::delivered_with_fixture_state(passed)
+        },
+    );
+}
+
 /// Resolve the native AppKit button from a screenshot-space PX target, then
 /// deliver through the background-safe AX hit-test bridge while another app
 /// remains fully foreground.
@@ -3030,18 +3122,6 @@ fn harness_appkit_counter_px_background() {
             );
             let pre = snapshot_elements(driver, pid, wid);
             let (x, y, width, height) = element_pixel_frame(&pre, "btn-increment");
-            let zoom = driver.call(
-                "zoom",
-                serde_json::json!({
-                    "pid": pid as i64, "window_id": wid,
-                    "x1": x, "y1": y, "x2": x + width, "y2": y + height
-                }),
-            );
-            assert!(
-                !zoom.is_error(),
-                "create owned zoom context: {}",
-                zoom.text()
-            );
             let small_width = pre.structured()["screenshot_width"]
                 .as_u64()
                 .expect("small screenshot width");
@@ -3062,19 +3142,19 @@ fn harness_appkit_counter_px_background() {
                     > small_width
             );
             // Snapshots belong to the session that read them, so the driver's own
-            // frame and zoom stay valid after another client reads the window. A
+            // frame stays valid after another client reads the window. A
             // third client that never read it holds no frame and must be refused.
             let mut stranger = driver
                 .spawn_peer_unrecorded()
                 .expect("start a client that has not read the window");
             for (tool, args) in [
                 (
-                    "double_click",
-                    serde_json::json!({"pid":pid as i64,"window_id":wid,"x":x,"y":y,"delivery_mode":"foreground"}),
+                    "click",
+                    serde_json::json!({"count":2, "pid":pid as i64,"window_id":wid,"x":x,"y":y,"delivery_mode":"foreground"}),
                 ),
                 (
-                    "right_click",
-                    serde_json::json!({"pid":pid as i64,"window_id":wid,"x":x,"y":y,"delivery_mode":"foreground"}),
+                    "click",
+                    serde_json::json!({"button":"right", "pid":pid as i64,"window_id":wid,"x":x,"y":y,"delivery_mode":"foreground"}),
                 ),
                 (
                     "scroll",
@@ -3090,23 +3170,6 @@ fn harness_appkit_counter_px_background() {
                     stale.structured()["code"],
                     "screenshot_context_missing",
                     "{tool} must refuse another client's screenshot transform"
-                );
-            }
-            for (tool, args) in [
-                (
-                    "click",
-                    serde_json::json!({"pid":pid as i64,"window_id":wid,"x":1.0,"y":1.0,"from_zoom":true,"delivery_mode":"foreground"}),
-                ),
-                (
-                    "drag",
-                    serde_json::json!({"pid":pid as i64,"window_id":wid,"from_x":1.0,"from_y":1.0,"to_x":2.0,"to_y":2.0,"from_zoom":true,"duration_ms":0,"steps":1,"delivery_mode":"foreground"}),
-                ),
-            ] {
-                let stale = stranger.call(tool, args);
-                assert_eq!(
-                    stale.structured()["code"],
-                    "zoom_context_missing",
-                    "{tool} must refuse a zoom bound to the replaced snapshot"
                 );
             }
             let stale = stranger.call(
@@ -3161,8 +3224,8 @@ fn harness_appkit_right_click_px_foreground() {
             let pre = snapshot_elements(driver, pid, wid);
             let (x, y, width, height) = element_pixel_frame(&pre, "btn-clicktarget");
             let response = driver.call(
-                "right_click",
-                serde_json::json!({
+                "click",
+                serde_json::json!({"button":"right",
                     "pid": pid as i64,
                     "window_id": wid,
                     "x": x + width / 2.0,
@@ -3198,8 +3261,8 @@ fn harness_appkit_right_click_px_background() {
             let pre = snapshot_elements(driver, pid, wid);
             let (x, y, width, height) = element_pixel_frame(&pre, "btn-clicktarget");
             let response = driver.call(
-                "right_click",
-                serde_json::json!({
+                "click",
+                serde_json::json!({"button":"right",
                     "pid": pid as i64,
                     "window_id": wid,
                     "x": x + width / 2.0,
@@ -3237,8 +3300,8 @@ fn harness_appkit_double_click_px_foreground() {
             let pre = snapshot_elements(driver, pid, wid);
             let (x, y, width, height) = element_pixel_frame(&pre, "btn-clicktarget");
             let response = driver.call(
-                "double_click",
-                serde_json::json!({
+                "click",
+                serde_json::json!({"count":2,
                     "pid": pid as i64,
                     "window_id": wid,
                     "x": x + width / 2.0,
@@ -3274,8 +3337,8 @@ fn harness_appkit_double_click_px_background() {
             let pre = snapshot_elements(driver, pid, wid);
             let (x, y, width, height) = element_pixel_frame(&pre, "btn-clicktarget");
             let response = driver.call(
-                "double_click",
-                serde_json::json!({
+                "click",
+                serde_json::json!({"count":2,
                     "pid": pid as i64,
                     "window_id": wid,
                     "x": x + width / 2.0,
@@ -3484,13 +3547,20 @@ fn run_background_menu_refusal(
 #[test]
 #[ignore]
 fn harness_appkit_popup_set_value_background_never_raises_the_window() {
+    popup_set_value_in_the_background("popup_set_value", false);
+}
+
+/// The same after a background press, which can leave the app counting itself
+/// active with no key window (#9823).
+#[test]
+#[ignore]
+fn harness_appkit_popup_set_value_background_after_a_press() {
+    popup_set_value_in_the_background("popup_set_value_after_press", true);
+}
+
+fn popup_set_value_in_the_background(action: &str, press_first: bool) {
     run_case(
-        native_background_case(
-            "appkit",
-            "popup_set_value",
-            Targeting::Ax,
-            DriverRoute::MacosAxValue,
-        ),
+        native_background_case("appkit", action, Targeting::Ax, DriverRoute::MacosAxValue),
         |pid, wid, driver| {
             let (set, passed) = run_with_background_oracles(
                 driver,
@@ -3505,6 +3575,20 @@ fn harness_appkit_popup_set_value_background_never_raises_the_window() {
                         "popup fixture missing:\n{}",
                         pre.tree_text()
                     );
+                    let pre = if press_first {
+                        let press = driver.call(
+                            "click",
+                            serde_json::json!({
+                                "pid": pid as i64,
+                                "window_id": wid,
+                                "element_token": element_token_by_id(&pre, "btn-increment")
+                            }),
+                        );
+                        assert!(!press.is_error(), "press failed: {}", press.raw);
+                        snapshot_elements(driver, pid, wid)
+                    } else {
+                        pre
+                    };
                     let set = driver.call(
                         "set_value",
                         serde_json::json!({
@@ -3624,8 +3708,8 @@ fn harness_appkit_context_menu_background_never_raises_the_window() {
         "context_menu_would_raise_window",
         |driver, pid, wid, token| {
             driver.call(
-                "right_click",
-                serde_json::json!({
+                "click",
+                serde_json::json!({"button":"right",
                     "pid": pid as i64,
                     "window_id": wid,
                     "element_token": token

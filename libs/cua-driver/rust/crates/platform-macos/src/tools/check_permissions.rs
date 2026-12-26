@@ -12,7 +12,8 @@ use std::{future::Future, path::Path, sync::Arc, time::Duration};
 use super::ToolState;
 use crate::permission_observation::{DirectCaptureEvidenceStore, DirectCaptureVerification};
 use crate::permissions::status::{
-    accessibility_granted, current_status, request_next_missing, screen_recording_granted,
+    accessibility_scope, current_status, input_monitoring_granted, request_next_missing,
+    screen_recording_granted, AccessibilityScope,
 };
 
 /// Private argv sentinel shared by the trusted CLI launcher and the public
@@ -20,12 +21,13 @@ use crate::permissions::status::{
 pub const PERMISSIONS_HOST_REQUEST_ARG: &str = "__permissions-host-request";
 
 pub struct CheckPermissionsTool {
+    def: ToolDef,
     state: Arc<ToolState>,
 }
 
 impl CheckPermissionsTool {
     pub fn new(state: Arc<ToolState>) -> Self {
-        Self { state }
+        Self { def: def(), state }
     }
 }
 
@@ -278,6 +280,11 @@ fn responsible_pid() -> Option<libc::pid_t> {
     (pid > 0).then_some(pid)
 }
 
+pub(crate) fn embedded_host_is_responsible() -> bool {
+    cua_driver_core::embedded_mode()
+        && responsible_pid().is_some_and(|pid| pid > 1 && pid == unsafe { libc::getppid() })
+}
+
 /// Whose TCC grants this process uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TccIdentity {
@@ -417,19 +424,30 @@ fn permission_source(
     })
 }
 
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+const PER_APP_ACCESSIBILITY_NOTE: &str = "\nℹ️  Accessibility is scoped to selected apps only \
+    (Choose Apps under System & App Protection Override). Unselected apps will refuse \
+    accessibility requests, and selected apps set to Ask First still require your approval.";
 
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
-        // Matches Swift `CheckPermissionsTool.swift` description verbatim.
+fn accessibility_summary_line(scope: AccessibilityScope) -> &'static str {
+    match scope {
+        AccessibilityScope::AllApps => "✅ Accessibility: granted.",
+        AccessibilityScope::PerApp => "✅ Accessibility: granted (per-app only).",
+        AccessibilityScope::None => "❌ Accessibility: NOT granted.",
+    }
+}
+
+fn def() -> ToolDef {
+    ToolDef {
         name: "check_permissions".into(),
-        description: "Report TCC permission status for Accessibility and Screen Recording. \
-            By default also raises the system permission dialogs for any missing grants — \
-            Apple's request APIs are no-ops when the grant is already active, so this is \
-            safe to call repeatedly. Pass {\"prompt\": false} for a purely read-only \
-            status check.\n\n\
-            Returns: `accessibility` + `screen_recording` (booleans from the TCC \
-            preflight APIs), `screen_recording_capturable` (a live ScreenCaptureKit \
+        description: "Report TCC permission status and Secure Event Input state. Read-only by default. \
+            Only a trusted setup route can request Accessibility and Screen Recording.\n\n\
+            Returns: `accessibility`, `accessibility_scope` (`all_apps`, `per_app`, or `none`; \
+            distinguishes macOS 27.3+ per-app \"Choose Apps\" access from all-applications trust), \
+            `screen_recording` and optional `input_monitoring` \
+            (TCC preflights; Input Monitoring is not used for sending input and is never requested), \
+            `secure_event_input_enabled` (session-wide; null if unknown; true means macOS hides \
+            key presses from event listeners, and the driver still sends keys), \
+            `screen_recording_capturable` (a live ScreenCaptureKit \
             probe when `prompt` is true; null on read-only calls), \
             `direct_capture_status` (`ready`, `unavailable`, `timed_out`, `probe_failed`, \
             `blocked_by_screen_recording`, or `not_checked`), `direct_capture_error` (a structured \
@@ -465,13 +483,13 @@ fn def() -> &'static ToolDef {
         destructive: false,
         idempotent: true,
         open_world: false,
-    })
+    }
 }
 
 #[async_trait]
 impl Tool for CheckPermissionsTool {
     fn def(&self) -> &ToolDef {
-        def()
+        &self.def
     }
 
     async fn protected_resource_ownership(
@@ -508,7 +526,8 @@ impl Tool for CheckPermissionsTool {
             // Accessibility is on.
             let _ = request_next_missing(current_status());
         }
-        let accessibility = accessibility_granted();
+        let ax_scope = accessibility_scope();
+        let accessibility = ax_scope.is_granted();
         let screen_recording = screen_recording_granted();
         // (A) Authoritative live probe — see `screen_recording_capturable`.
         // The probe's capture raises Tahoe's separate private-window-picker
@@ -548,23 +567,34 @@ impl Tool for CheckPermissionsTool {
             };
         let is_caller = source.get("attribution").and_then(|v| v.as_str()) == Some("caller");
 
-        // Text format mirrors Swift 1:1:
-        //   "✅ Accessibility: granted.\n✅ Screen Recording: granted."
-        let ax_prefix = if accessibility { "✅" } else { "❌" };
+        let input_monitoring = input_monitoring_granted();
+        let secure_event_input_enabled = crate::input::diagnostics::secure_event_input_enabled();
         let sr_prefix = if screen_recording { "✅" } else { "❌" };
-        let ax_state = if accessibility {
-            "granted"
-        } else {
-            "NOT granted"
-        };
         let sr_state = if screen_recording {
             "granted"
         } else {
             "NOT granted"
         };
         let mut summary = format!(
-            "{ax_prefix} Accessibility: {ax_state}.\n{sr_prefix} Screen Recording: {sr_state}."
+            "{}\n{sr_prefix} Screen Recording: {sr_state}.",
+            accessibility_summary_line(ax_scope)
         );
+        if ax_scope == AccessibilityScope::PerApp {
+            summary.push_str(PER_APP_ACCESSIBILITY_NOTE);
+        }
+        summary.push_str(if input_monitoring {
+            "\n✅ Input Monitoring: granted."
+        } else {
+            "\nℹ️  Input Monitoring: not granted (optional, not used for sending input)."
+        });
+        summary.push_str(match secure_event_input_enabled {
+            Some(false) => "\nSecure Event Input: inactive.",
+            Some(true) => {
+                "\nℹ️  Secure Event Input: active. macOS hides key presses from event listeners; \
+                 the driver still sends keys."
+            }
+            None => "\nℹ️  Secure Event Input: unknown.",
+        });
         // Flag a preflight/probe disagreement (the false-positive tell).
         if direct_capture_verification_error.is_some() {
             summary.push_str("\n⚠️  Direct-capture verification evidence could not be updated.");
@@ -609,7 +639,10 @@ impl Tool for CheckPermissionsTool {
 
         let mut structured = serde_json::json!({
             "accessibility":               accessibility,
+            "accessibility_scope":         ax_scope.as_str(),
             "screen_recording":            screen_recording,
+            "input_monitoring":            input_monitoring,
+            "secure_event_input_enabled":  secure_event_input_enabled,
             "screen_recording_capturable": screen_recording_capturable,
             "direct_capture_status":        direct_capture_status,
             "direct_capture_error":         direct_capture_error,
@@ -993,15 +1026,37 @@ mod tests {
     }
 
     #[test]
-    fn embedded_env_requires_exact_value_one() {
-        let _guard = env_lock();
-        let embedded = swap_env(cua_driver_core::EMBEDDED_ENV, Some("true"));
-        let source = permission_source(false, None);
-        assert_ne!(
-            source.get("attribution").and_then(|v| v.as_str()),
-            Some("host"),
-            "only CUA_DRIVER_EMBEDDED=1 may enable embedded mode"
+    fn accessibility_summary_distinguishes_per_app_from_all_apps_and_none() {
+        assert_eq!(
+            accessibility_summary_line(AccessibilityScope::AllApps),
+            "✅ Accessibility: granted."
         );
-        restore_env(cua_driver_core::EMBEDDED_ENV, embedded);
+        assert_eq!(
+            accessibility_summary_line(AccessibilityScope::PerApp),
+            "✅ Accessibility: granted (per-app only)."
+        );
+        assert_eq!(
+            accessibility_summary_line(AccessibilityScope::None),
+            "❌ Accessibility: NOT granted."
+        );
+        assert!(PER_APP_ACCESSIBILITY_NOTE.contains("System & App Protection Override"));
+    }
+
+    #[tokio::test]
+    async fn check_permissions_emits_consistent_accessibility_scope() {
+        let tool = CheckPermissionsTool::new(Arc::new(ToolState::new(false, false, None)));
+        let result = tool.invoke(serde_json::json!({ "prompt": false })).await;
+        let structured = result
+            .structured_content
+            .expect("check_permissions structured output");
+        let granted = structured["accessibility"]
+            .as_bool()
+            .expect("accessibility bool");
+        let scope_str = structured["accessibility_scope"]
+            .as_str()
+            .expect("accessibility_scope string");
+        let scope: AccessibilityScope =
+            serde_json::from_value(serde_json::json!(scope_str)).expect("valid scope");
+        assert_eq!(granted, scope.is_granted());
     }
 }

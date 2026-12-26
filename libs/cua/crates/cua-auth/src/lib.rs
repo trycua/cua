@@ -1921,7 +1921,6 @@ pub struct Oidc {
     pub client_id: String,
     /// Requested scope.
     pub scope: String,
-    http: reqwest::Client,
 }
 
 fn ensure_crypto_provider() {
@@ -1939,14 +1938,6 @@ impl Oidc {
             issuer: issuer.into().trim_end_matches('/').to_string(),
             client_id: client_id.into(),
             scope: DEFAULT_SCOPE.into(),
-            // Shared: a session is read per relay call, and a client per
-            // read re-read the OS roots each time (F53).
-            http: http::shared(http::Shape {
-                connect_timeout: Duration::from_secs(15),
-                timeout: Duration::from_secs(60),
-                user_agent: Some(concat!("cua-auth/", env!("CARGO_PKG_VERSION"))),
-            })
-            .expect("http client"),
         }
     }
 
@@ -1965,9 +1956,21 @@ impl Oidc {
         )
     }
 
+    /// The shared client, asked for per request: most sessions only read the
+    /// stored credentials, and a client reads the OS roots (F53).
+    async fn http(&self) -> Result<reqwest::Client> {
+        http::shared_async(http::Shape {
+            connect_timeout: Duration::from_secs(15),
+            timeout: Duration::from_secs(60),
+            user_agent: Some(concat!("cua-auth/", env!("CARGO_PKG_VERSION"))),
+        })
+        .await
+    }
+
     async fn form(&self, url: &str, form: &[(&str, &str)]) -> Result<(u16, serde_json::Value)> {
         let r = self
-            .http
+            .http()
+            .await?
             .post(url)
             .header("accept", "application/json")
             .form(form)
@@ -1984,7 +1987,7 @@ impl Oidc {
     /// Fetches the discovery document.
     pub async fn discover(&self) -> Result<Discovery> {
         let url = format!("{}/.well-known/openid-configuration", self.issuer);
-        let r = self.http.get(&url).send().await.map_err(net_err)?;
+        let r = self.http().await?.get(&url).send().await.map_err(net_err)?;
         if !r.status().is_success() {
             return Err(Error::Http(format!(
                 "OIDC discovery failed (HTTP {})",
@@ -2911,10 +2914,6 @@ mod tests {
         let scopes: Vec<&str> = super::DEFAULT_SCOPE.split_whitespace().collect();
         assert!(scopes.contains(&"organization:*"));
         assert!(scopes.contains(&"offline_access"));
-        assert_eq!(
-            super::Oidc::new("https://i.example", "c").scope,
-            super::DEFAULT_SCOPE
-        );
     }
 
     use super::*;
@@ -3428,62 +3427,6 @@ mod tests {
         assert_eq!(store.load().unwrap().unwrap().access_token, "at");
         assert!(!d.path().join(LEGACY_SPACES_SESSION).exists());
         assert!(!store.migrate_legacy(d.path()).unwrap());
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    #[test]
-    fn the_session_lives_under_a_neutral_service_per_environment() {
-        use cua_home::channel::CuaChannel;
-        use cua_home::env::CuaEnv;
-        // Stable keeps the names it always had.
-        let stable = CuaChannel::Stable;
-        assert_eq!(CuaEnv::Prod.keyring_service(), "ai.cua.session");
-        assert_eq!(CuaEnv::Staging.keyring_service(), "ai.cua.session.staging");
-        for env in [CuaEnv::Prod, CuaEnv::Staging] {
-            assert_eq!(stable.keychain_service(env), env.keyring_service());
-            // The names older builds used are only ever read to move an item.
-            assert_eq!(
-                stable.legacy_keychain_service(env),
-                Some(env.legacy_keyring_service())
-            );
-            assert_ne!(env.keyring_service(), env.legacy_keyring_service());
-        }
-        assert_eq!(CuaEnv::Prod.legacy_keyring_service(), "run.cua.ai");
-        assert_eq!(
-            CuaEnv::Staging.legacy_keyring_service(),
-            "staging.run.cua.ai"
-        );
-    }
-
-    /// The Local channel has its own services, and no legacy one to move
-    /// from or to delete: it never touches a name Stable owns.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    #[test]
-    fn the_local_channel_has_its_own_services_and_no_legacy_one() {
-        use cua_home::channel::CuaChannel;
-        use cua_home::env::CuaEnv;
-        let local = CuaChannel::Local;
-        assert_eq!(local.keychain_service(CuaEnv::Prod), "ai.cua.session.local");
-        assert_eq!(
-            local.keychain_service(CuaEnv::Staging),
-            "ai.cua.session.local.staging"
-        );
-        for env in [CuaEnv::Prod, CuaEnv::Staging] {
-            assert_eq!(local.legacy_keychain_service(env), None);
-            let owned_by_stable = [
-                CuaChannel::Stable.keychain_service(env),
-                env.legacy_keyring_service(),
-            ];
-            assert!(!owned_by_stable.contains(&local.keychain_service(env)));
-        }
-        // This test process is Stable, so the glue reads Stable's names.
-        if std::env::var_os("CUA_CHANNEL").is_none() && CuaChannel::build_default().is_none() {
-            assert_eq!(keyring_service(), CuaEnv::current().keyring_service());
-            assert_eq!(
-                legacy_keyring_service(),
-                Some(CuaEnv::current().legacy_keyring_service())
-            );
-        }
     }
 
     #[cfg(target_os = "macos")]

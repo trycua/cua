@@ -48,6 +48,15 @@ jobs:
       force: ${{ inputs.force || false }}
 
   build:
+    # GitHub validates the permissions of even the skipped stable-only
+    # acknowledgement job. Only that callee job asks to write statuses.
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+      issues: write
+      pull-requests: read
+      statuses: write
     needs: plan
     if: needs.plan.outputs.should_build == 'true'
     uses: ./.github/workflows/cd-rust-cua-driver.yml

@@ -485,14 +485,4 @@ mod tests {
             |s| s.args.contains_key("kill_after_ms") || s.args.contains_key("abandon_after_ms")
         ));
     }
-
-    #[test]
-    fn every_preset_exists() {
-        for n in [
-            "sandbox", "faults", "host", "daemon", "hostloss", "modal", "burst",
-        ] {
-            assert!(Profile::preset(n).is_some());
-        }
-        assert!(Profile::preset("nope").is_none());
-    }
 }

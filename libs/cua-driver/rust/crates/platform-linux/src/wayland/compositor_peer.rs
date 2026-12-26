@@ -6,32 +6,22 @@
 //! An IPC socket and `WAYLAND_DISPLAY` must name the same compositor process
 //! before IPC identity or geometry is applied to Wayland input or pixels.
 
-use anyhow::{bail, Context, Result};
-use std::os::fd::RawFd;
-use std::path::PathBuf;
-use std::time::Duration;
+use anyhow::{Context, Result};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
-/// Process id of a same-user socket peer.
-pub(super) fn peer_pid(fd: RawFd) -> Result<libc::pid_t> {
-    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let result = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    if result != 0
-        || len as usize != std::mem::size_of::<libc::ucred>()
-        || cred.pid <= 0
-        || cred.uid != unsafe { libc::geteuid() }
-    {
-        bail!("could not verify same-user compositor peer");
+pub(super) use crate::proc_fs::peer_pid;
+use crate::wayland_display::{resolve_socket_path, IpcCompositor, IpcSocketState};
+
+pub(super) fn connect_unix(path: &Path, timeout: Duration) -> std::io::Result<UnixStream> {
+    if timeout.is_zero() {
+        return Err(std::io::ErrorKind::TimedOut.into());
     }
-    Ok(cred.pid)
+    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+    socket.connect_timeout(&socket2::SockAddr::unix(path)?, timeout)?;
+    Ok(socket.into())
 }
 
 /// Bound the socket connection as well as protocol dispatch. Inherited
@@ -46,28 +36,232 @@ pub(super) fn wayland_connection_with_timeout(
 
 /// A raw client socket to the `WAYLAND_DISPLAY` compositor, for a peer check
 /// before a Wayland client (in or out of process) uses it.
-pub(super) fn wayland_socket_with_timeout(
-    timeout: Duration,
-) -> Result<std::os::unix::net::UnixStream> {
-    if std::env::var_os("WAYLAND_SOCKET").is_some() {
-        bail!("compositor observation requires a named WAYLAND_DISPLAY socket");
+pub(super) fn wayland_socket_with_timeout(timeout: Duration) -> Result<UnixStream> {
+    let path = resolve_socket_path(
+        std::env::var_os("WAYLAND_SOCKET").is_some(),
+        std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+    )?;
+    connect_unix(&path, timeout).with_context(|| {
+        format!(
+            "could not connect to WAYLAND_DISPLAY socket {}; verify the Wayland compositor is \
+             running and WAYLAND_DISPLAY is exported",
+            path.display()
+        )
+    })
+}
+
+/// Bounded reachability probe for a compositor IPC socket without sending any
+/// request bytes, distinguishing a live same-user listener from a missing/dead
+/// socket (`NotFound` / `ConnectionRefused`) or an inconclusive error.
+pub(super) fn probe_ipc_socket(path: &Path) -> IpcSocketState {
+    if !path.is_absolute() {
+        return IpcSocketState::Inconclusive;
     }
-    let display =
-        PathBuf::from(std::env::var_os("WAYLAND_DISPLAY").context("missing WAYLAND_DISPLAY")?);
-    let path = if display.is_absolute() {
-        display
-    } else {
-        if display.components().count() != 1 {
-            bail!("invalid WAYLAND_DISPLAY socket name");
+    let timeout =
+        cua_driver_core::desktop_state::foreground::operation_deadline(Duration::from_millis(200))
+            .saturating_duration_since(Instant::now());
+    match connect_unix(path, timeout) {
+        Ok(stream) => {
+            if peer_pid(stream.as_raw_fd()).is_ok() {
+                IpcSocketState::Live
+            } else {
+                IpcSocketState::Inconclusive
+            }
         }
-        let runtime =
-            PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").context("missing XDG_RUNTIME_DIR")?);
-        if !runtime.is_absolute() {
-            bail!("XDG_RUNTIME_DIR must be absolute");
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            IpcSocketState::Absent
         }
-        runtime.join(display)
-    };
-    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-    socket.connect_timeout(&socket2::SockAddr::unix(path)?, timeout)?;
-    Ok(socket.into())
+        Err(_) => IpcSocketState::Inconclusive,
+    }
+}
+
+/// Only conclusive observations survive a call. A missing socket on another
+/// desktop or a different live peer rules an adapter out. Timeouts stay
+/// retryable, and losing a known adapter never enables a less specific route.
+#[derive(Default)]
+pub(super) struct Session {
+    peers: std::collections::HashMap<IpcCompositor, Option<libc::pid_t>>,
+    pub kwin: bool,
+    pub shell: bool,
+    pub kwin_helper: bool,
+    pub foreign_toplevel: bool,
+    /// Last delivered virtual motion, in layout coordinates. This is only
+    /// metadata and cannot establish the user's actual pointer position.
+    pub last_motion: Option<(i32, i32)>,
+}
+
+pub(super) fn session() -> std::sync::MutexGuard<'static, Session> {
+    use std::sync::{LazyLock, Mutex};
+    static SESSION: LazyLock<Mutex<Session>> = LazyLock::new(Default::default);
+    SESSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Session {
+    fn verified(
+        &mut self,
+        compositor: IpcCompositor,
+        ipc: libc::pid_t,
+        display: libc::pid_t,
+        declared: bool,
+    ) -> Result<()> {
+        use IpcCompositor::*;
+        if ipc != display {
+            // A declared Sway desktop treats even a foreign socket as an
+            // error. A nested compositor can inherit a Hyprland signature.
+            if compositor != Sway || !declared {
+                self.peers.entry(compositor).or_insert(None);
+            }
+            anyhow::bail!(
+                "{} is served by pid {ipc} but WAYLAND_DISPLAY by pid {display}",
+                compositor.socket_env_var()
+            );
+        }
+        let pinned = self
+            .peers
+            .entry(compositor)
+            .or_insert(Some(ipc))
+            .context("IPC socket belongs to another desktop")?;
+        if matches!(compositor, Niri | Umbriel) && pinned != ipc {
+            anyhow::bail!(
+                "{} was recognised as pid {pinned}, but the compositor is now pid {ipc}",
+                compositor.label()
+            );
+        }
+        Ok(())
+    }
+
+    fn failed(&mut self, compositor: IpcCompositor, declared: bool, error: &anyhow::Error) {
+        use std::io::{Error, ErrorKind};
+        if !declared
+            && error.downcast_ref::<Error>().is_some_and(|e| {
+                matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)
+            })
+        {
+            self.peers.entry(compositor).or_insert(None);
+        }
+    }
+}
+
+impl IpcCompositor {
+    pub(super) fn known(self) -> Option<bool> {
+        session().peers.get(&self).map(Option::is_some)
+    }
+
+    pub(super) fn peer(self) -> Result<libc::pid_t> {
+        session()
+            .peers
+            .get(&self)
+            .copied()
+            .flatten()
+            .with_context(|| format!("{} session has not been recognised", self.label()))
+    }
+
+    pub(super) fn remaining(self, deadline: Instant) -> Result<Duration> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("{} IPC timed out", self.label()),
+            )
+            .into());
+        }
+        Ok(left)
+    }
+
+    pub(super) fn connect(self, path: &Path, deadline: Instant) -> Result<UnixStream> {
+        if self != Self::Sway && !path.is_absolute() {
+            anyhow::bail!("{} must be an absolute path", self.socket_env_var());
+        }
+        Ok(connect_unix(path, self.remaining(deadline)?)?)
+    }
+
+    pub(super) fn checked(
+        self,
+        stream: Result<UnixStream>,
+        declared: bool,
+        deadline: Instant,
+    ) -> Result<UnixStream> {
+        let stream = stream.inspect_err(|error| session().failed(self, declared, error))?;
+        let ipc = peer_pid(stream.as_raw_fd())?;
+        let display = wayland_socket_with_timeout(self.remaining(deadline)?)?;
+        let display = peer_pid(display.as_raw_fd())?;
+        session().verified(self, ipc, display, declared)?;
+        Ok(stream)
+    }
+
+    pub(super) fn detect(
+        self,
+        stream: Result<UnixStream>,
+        declared: bool,
+        deadline: Instant,
+    ) -> bool {
+        if let Err(error) = self.checked(stream, declared, deadline) {
+            tracing::debug!(?self, %error, "compositor IPC probe failed");
+        }
+        self.known() != Some(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+    use IpcCompositor::*;
+
+    #[test]
+    fn same_peer_is_required_and_losing_a_known_session_does_not_enable_fallback() {
+        for backend in [Niri, Umbriel, Sway, Hyprland] {
+            let mut session = Session::default();
+            session.verified(backend, 20, 20, false).unwrap();
+            assert!(session.verified(backend, 20, 30, false).is_err());
+            session.failed(backend, false, &Error::from(ErrorKind::NotFound).into());
+            assert_eq!(session.peers[&backend], Some(20));
+            if matches!(backend, Niri | Umbriel) {
+                assert!(session
+                    .verified(backend, 40, 40, false)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("recognised as pid 20"));
+            }
+        }
+    }
+
+    #[test]
+    fn foreign_socket_and_inconclusive_probe_have_different_fallback_rules() {
+        for backend in [Niri, Umbriel, Sway, Hyprland] {
+            for kind in [
+                ErrorKind::TimedOut,
+                ErrorKind::PermissionDenied,
+                ErrorKind::ConnectionRefused,
+                ErrorKind::NotFound,
+            ] {
+                for declared in [true, false] {
+                    let mut session = Session::default();
+                    session.failed(backend, declared, &Error::from(kind).into());
+                    let unrelated = !declared
+                        && matches!(kind, ErrorKind::ConnectionRefused | ErrorKind::NotFound);
+                    assert_eq!(session.peers.contains_key(&backend), unrelated);
+                }
+            }
+            for declared in [true, false] {
+                let mut session = Session::default();
+                let err = session.verified(backend, 10, 20, declared).unwrap_err();
+                assert!(err
+                    .to_string()
+                    .contains("pid 10 but WAYLAND_DISPLAY by pid 20"));
+                assert_eq!(
+                    session.peers.contains_key(&backend),
+                    backend != Sway || !declared
+                );
+            }
+        }
+    }
 }

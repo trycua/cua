@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.7](https://github.com/trycua/cua/compare/lume-v0.11.6...lume-v0.11.7) (2026-12-26)
+
+
+### Bug Fixes
+
+* **lume:** fail the installer when launchd does not load its LaunchAgent ([#10542](https://github.com/trycua/cua/issues/10542)) ([588e166](https://github.com/trycua/cua/commit/588e1662772d24f7b02445964772df5dbcf8f52c))
+
 ## [0.11.6](https://github.com/trycua/cua/compare/lume-v0.11.5...lume-v0.11.6) (2026-12-26)
 
 

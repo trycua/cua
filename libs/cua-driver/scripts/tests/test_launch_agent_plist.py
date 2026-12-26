@@ -102,7 +102,7 @@ def _golden_agent_stack_parts() -> tuple[str, list[str]]:
     return function.group(0), calls
 
 
-def test_golden_agent_stack_driver_launch_agent_is_interactive(tmp_path: Path) -> None:
+def test_golden_agent_stack_launch_agents_are_interactive(tmp_path: Path) -> None:
     function, calls = _golden_agent_stack_parts()
     agents = tmp_path / "LaunchAgents"
     srv = tmp_path / "cua-server"
@@ -133,14 +133,13 @@ mkdir -p "$AGENTS" "$SRV"
         "StandardErrorPath": f"{srv}/com.trycua.cua-driver-local.err.log",
     }
 
-    # The sibling spacesd agent is out of scope for this change and keeps its
-    # existing plist.
     spacesd = _load_plist(agents / "com.trycua.spacesd.plist")
     assert spacesd == {
         "Label": "com.trycua.spacesd",
         "ProgramArguments": ["/bin/bash", f"{srv}/start_spacesd.sh"],
         "RunAtLoad": True,
         "KeepAlive": True,
+        "ProcessType": "Interactive",
         "StandardOutPath": f"{srv}/com.trycua.spacesd.out.log",
         "StandardErrorPath": f"{srv}/com.trycua.spacesd.err.log",
     }

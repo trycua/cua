@@ -1080,16 +1080,7 @@ fn set_value_blocking(
             result => result,
         }
     } else {
-        // Default path: write AXValue directly. Numeric controls (AXSlider /
-        // AXStepper) reject a CFString with -25201 and need a CFNumber; text
-        // fields take a CFString. Try numeric first when the value parses as a
-        // number, then fall back to a string write.
-        // Numeric target carried through so we can step toward it if the
-        // direct writes are rejected (SwiftUI AXSlider rejects every AXValue
-        // write with -25200 yet exposes a readable AXValue + increment/decrement
-        // actions).
-        let numeric_target = value.trim().parse::<f64>().ok();
-        let numeric = numeric_target.is_some();
+        // Default path: write AXValue directly.
         // Read the value before writing so an unchanged field can be reported as
         // idempotent rather than silently indistinguishable from a fresh write.
         let read = || unsafe {
@@ -1097,6 +1088,21 @@ fn set_value_blocking(
             copy_string_attr(element, "AXValue")
         };
         let before = read();
+        // Numeric controls (AXSlider / AXStepper) reject a CFString with
+        // -25201 and need a CFNumber; a Chromium text input reports success
+        // for a CFNumber write and empties itself. So the value goes as a
+        // number only to an element that holds one, with a string write as
+        // the fallback.
+        // Numeric target carried through so we can step toward it if the
+        // direct writes are rejected (SwiftUI AXSlider rejects every AXValue
+        // write with -25200 yet exposes a readable AXValue + increment/decrement
+        // actions).
+        let numeric_target = value
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|_| unsafe { holds_number(element) });
+        let numeric = numeric_target.is_some();
         let read_back = || {
             let after = read();
             let (verified, changed) =
@@ -1200,6 +1206,12 @@ fn set_value_blocking(
             ))
         })
     }
+}
+
+/// Whether `element`'s AXValue is a CFNumber or CFBoolean (sliders, steppers,
+/// checkboxes), so a write must be a CFNumber too.
+unsafe fn holds_number(element: AXUIElementRef) -> bool {
+    copy_bool_attr(element, "AXValue").is_some()
 }
 
 /// A terminal that commits `AXValue` writes to its pty (kitty) reads blank

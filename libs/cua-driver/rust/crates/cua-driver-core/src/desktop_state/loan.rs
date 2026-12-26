@@ -320,8 +320,11 @@ impl Loan {
             Event::Menu(w, true) if affects_target(w) => {
                 return self.revoke("target opened a menu")
             }
-            Event::Close(w) if w.id == target.id => {
+            Event::Close(w) if w.id != 0 && target.matches_notice(w) => {
                 self.release = Release::Interrupted;
+                if self.phase == Phase::Acquiring {
+                    return self.revoke("target closed");
+                }
                 return self.yield_focus();
             }
             // A cleared selection, an unassigned modal/menu or a changed
@@ -331,6 +334,7 @@ impl Loan {
             Event::Modal(w) | Event::Menu(w, true) if w.pid == 0 => return,
             Event::Configure(w) if w.id == target.id => return,
             Event::Open(w) if affects_target(w) => return,
+            Event::Close(w) if affects_target(w) && (w.id == 0 || w.id == target.id) => return,
             Event::Focus(w) => {
                 let matches = |want: Window| {
                     (w.id == 0 || w.id == want.id)
@@ -475,7 +479,15 @@ impl Dispatch {
         if self.stopped().is_some() {
             return Instant::now().min(deadline);
         }
-        let end = self.on_loan(|loan| loan.deadline()).flatten();
+        let end = self
+            .on_loan(|loan| {
+                if loan.busy && loan.release == Release::Interrupted {
+                    Some(Instant::now())
+                } else {
+                    loan.deadline()
+                }
+            })
+            .flatten();
         end.map_or(deadline, |end| end.min(deadline))
     }
 
@@ -1201,6 +1213,106 @@ mod tests {
     }
 
     #[test]
+    fn close_matching_requires_nonzero_id_and_compatible_pid() {
+        let unrelated = Window { pid: 99, id: 100 };
+        let third = Window { pid: 99, id: 101 };
+        let zero_id_other = Window { pid: 99, id: 0 };
+        let zero_id_same = Window { id: 0, ..TARGET };
+        let mismatched_pid = Window { pid: 99, ..TARGET };
+
+        for target in [TARGET, Window { id: 0, ..TARGET }] {
+            for close in [unrelated, zero_id_other, zero_id_same, mismatched_pid] {
+                let mut held = loan(Instant::now());
+                held.target = target;
+                held.observe(Event::Close(close), 1);
+                assert_eq!(held.phase, Phase::Holding, "{target:?} vs {close:?}");
+                assert_eq!(held.release, Release::Request, "{target:?} vs {close:?}");
+                if close == zero_id_same || (close == mismatched_pid && target.id != 0) {
+                    assert_eq!(held.ticket, 0, "{target:?} vs {close:?}");
+                } else {
+                    assert_eq!(held.ticket, 1, "{target:?} vs {close:?}");
+                }
+                assert!(
+                    held.owner.stopped.get().is_none(),
+                    "{target:?} vs {close:?}"
+                );
+            }
+        }
+
+        // An unrelated close leaves the loan intact so a later focus move still revokes.
+        let mut held = loan(Instant::now());
+        held.observe(Event::Close(unrelated), 1);
+        assert_eq!(held.phase, Phase::Holding);
+        held.observe(Event::Focus(third), 2);
+        assert_eq!(held.phase, Phase::Draining);
+        assert!(held.owner.stopped.get().is_some());
+
+        // A zero-ID close on target.pid clears cached focus without advancing
+        // the ticket, and a later matching focus cannot repair it.
+        let hub = DesktopState::default();
+        hub.publish(Event::Focus(TARGET));
+        let mut held = loan(Instant::now());
+        held.ticket = 1;
+        hub.lock().loan = Some(held);
+        hub.publish(Event::Close(zero_id_same));
+        let snap = hub.snapshot();
+        assert_eq!(snap.focus, None);
+        assert_eq!(snap.epoch, 2);
+        assert_eq!(hub.lock().loan.as_ref().unwrap().ticket, 1);
+        hub.publish(Event::Focus(TARGET));
+        assert_eq!(hub.snapshot().epoch, 3);
+        assert_eq!(hub.lock().loan.as_ref().unwrap().ticket, 1);
+
+        // A sibling nonzero-ID close on target.pid preserves cached focus and
+        // advances the ticket so Dispatch::permit does not revoke the loan.
+        let sibling = Window {
+            id: TARGET.id + 1,
+            pid: TARGET.pid,
+        };
+        let hub = DesktopState::default();
+        hub.publish(Event::Focus(TARGET));
+        let mut held = loan(Instant::now());
+        held.ticket = 1;
+        hub.lock().loan = Some(held);
+        hub.publish(Event::Close(sibling));
+        let snap = hub.snapshot();
+        assert_eq!(snap.focus, Some(TARGET));
+        assert_eq!(snap.epoch, 2);
+        {
+            let state = hub.lock();
+            let held = state.loan.as_ref().unwrap();
+            assert_eq!(held.phase, Phase::Holding);
+            assert_eq!(held.release, Release::Request);
+            assert_eq!(held.ticket, 2);
+            assert!(held.owner.stopped.get().is_none());
+        }
+
+        // Missing PID on a matching nonzero id still interrupts a held loan,
+        // and immediately revokes an acquiring loan without advancing ticket.
+        let missing_pid = Window { pid: 0, ..TARGET };
+        let mut held = loan(Instant::now());
+        held.observe(Event::Close(missing_pid), 1);
+        assert_eq!(held.phase, Phase::Draining);
+        assert_eq!(held.release, Release::Interrupted);
+        assert_eq!(held.ticket, 0);
+        assert!(held.owner.stopped.get().is_none());
+
+        for close in [TARGET, missing_pid] {
+            let mut acquiring = loan(Instant::now());
+            acquiring.phase = Phase::Acquiring;
+            acquiring.observe(Event::Close(close), 1);
+            assert_eq!(acquiring.phase, Phase::Draining, "{close:?}");
+            assert_eq!(acquiring.release, Release::Interrupted, "{close:?}");
+            assert_eq!(acquiring.ticket, 0, "{close:?}");
+            assert_eq!(
+                acquiring.owner.stopped.get().copied(),
+                Some("target closed"),
+                "{close:?}"
+            );
+        }
+    }
+
+    #[test]
     fn repaint_is_only_a_wake_and_unrelated_events_cannot_refresh_stale_proof() {
         let hub = DesktopState::default();
         hub.lock().loan = Some(loan(Instant::now()));
@@ -1608,6 +1720,145 @@ mod tests {
                 })
                 .unwrap_err();
             assert_eq!(error.to_string(), "input interrupted: target closed");
+        })
+        .await
+        .unwrap();
+
+        // Holding + busy + Close: check() called before worker.checked() reports "target closed",
+        // and limit() short-circuits immediately while the worker is still active.
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Background, |_| Ok(())).unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            desktop().publish(Event::Close(TARGET));
+            assert!(desktop()
+                .lock()
+                .loan
+                .as_ref()
+                .unwrap()
+                .owner
+                .stopped
+                .get()
+                .is_none());
+            let far = Instant::now() + Duration::from_secs(10);
+            let limit = Dispatch::current().limit(far);
+            assert!(limit < far && limit <= Instant::now());
+            let err = Dispatch::current().check().unwrap_err();
+            assert!(err.to_string().contains("target closed"), "{err:#}");
+            let err = worker.checked(desktop().snapshot().epoch).unwrap_err();
+            assert!(err.to_string().contains("target closed"), "{err:#}");
+            drop(worker);
+        })
+        .await
+        .unwrap();
+
+        // Holding + busy + Close: admit() and worker.run() report "target closed".
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Background, |_| Ok(())).unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            desktop().publish(Event::Close(TARGET));
+            let err = Dispatch::current().admit().unwrap_err();
+            assert!(err.to_string().contains("target closed"), "{err:#}");
+            drop(worker);
+        })
+        .await
+        .unwrap();
+
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Background, |_| Ok(())).unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            desktop().publish(Event::Close(TARGET));
+            let err = worker
+                .run(|| -> Result<()> { panic!("body ran") })
+                .unwrap_err();
+            assert!(err.to_string().contains("target closed"), "{err:#}");
+            drop(worker);
+        })
+        .await
+        .unwrap();
+
+        // Acquiring + Close immediately latches owner.stopped and short-circuits limit().
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Background, |_| Ok(())).unwrap();
+            desktop().publish(Event::Close(TARGET));
+            assert_eq!(
+                desktop()
+                    .lock()
+                    .loan
+                    .as_ref()
+                    .unwrap()
+                    .owner
+                    .stopped
+                    .get()
+                    .copied(),
+                Some("target closed")
+            );
+            let far = Instant::now() + Duration::from_secs(10);
+            let limit = Dispatch::current().limit(far);
+            assert!(limit < far && limit <= Instant::now());
+            drop(worker);
+        })
+        .await
+        .unwrap();
+
+        // Holding + busy + Close followed by drop(worker) without check/admit
+        // leaves the request alive for the next target.
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Background, |_| Ok(())).unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            desktop().publish(Event::Close(TARGET));
+            assert!(desktop()
+                .lock()
+                .loan
+                .as_ref()
+                .unwrap()
+                .owner
+                .stopped
+                .get()
+                .is_none());
+            drop(worker);
+            Dispatch::current().prepare(other, false).await.unwrap();
+        })
+        .await
+        .unwrap();
+
+        // prepare(other, true) drains a Borrowed loan whose watch_handback armed
+        // mid-request after Close.
+        let (tx, rx) = oneshot::channel();
+        request(async {
+            let worker =
+                Worker::begin_with_modal_guard(TARGET, PRIOR, Mode::Borrowed, move |release| {
+                    desktop().publish(Event::Focus(PRIOR));
+                    tx.send(release).unwrap();
+                    Ok(Some(Box::new(|_| panic!("drained handback check ran"))))
+                })
+                .unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            drop(worker);
+            desktop().publish(Event::Close(TARGET));
+            let release = tokio::time::timeout(Duration::from_secs(1), rx)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(release, Release::Interrupted);
+            loop {
+                let notified = desktop().wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let phase = desktop().lock().loan.as_ref().map(|l| l.phase);
+                if matches!(phase, Some(Phase::Watching(_))) {
+                    break;
+                }
+                assert!(
+                    phase.is_some(),
+                    "expected handback guard to arm before draining"
+                );
+                tokio::time::timeout(Duration::from_secs(1), notified)
+                    .await
+                    .unwrap();
+            }
+            Dispatch::current().prepare(other, true).await.unwrap();
+            assert!(desktop().lock().loan.is_none());
+            assert!(Dispatch::current().check().is_ok());
         })
         .await
         .unwrap();

@@ -632,6 +632,8 @@ fn press_background(
     )
 }
 
+/// A covered page ignores posted keys, so the arrow is refused there. It steps
+/// the select once the page is visible behind the foreground window.
 #[test]
 #[ignore]
 fn harness_electron_arrow_steps_focused_select() {
@@ -666,12 +668,21 @@ fn harness_electron_arrow_steps_focused_select() {
             token.replace(select);
         },
         |pid, wid, driver, journal| {
-            for (key, value) in [("down", "blue"), ("up", "green")] {
-                let pressed = press_background(driver, pid, wid, &token.borrow(), key);
-                assert!(!pressed.is_error(), "{key} failed: {}", pressed.raw);
-                let state = wait_for_journal_value(journal, "cbo-color", value);
-                assert_eq!(state["lbl-combo-value"]["text"], format!("color={value}"));
-            }
+            let covered = press_background(driver, pid, wid, &token.borrow(), "down");
+            assert!(covered.is_error(), "covered down sent: {}", covered.raw);
+            assert_eq!(covered.structured()["code"], "background_occluded");
+            // The covered page publishes about once a second.
+            std::thread::sleep(Duration::from_millis(2500));
+            assert_eq!(journal.snapshot()["cbo-color"]["value"], "green");
+
+            with_page_uncovered(wid, || {
+                for (key, value) in [("down", "blue"), ("up", "green")] {
+                    let pressed = press_background(driver, pid, wid, &token.borrow(), key);
+                    assert!(!pressed.is_error(), "{key} failed: {}", pressed.raw);
+                    let state = wait_for_journal_value(journal, "cbo-color", value);
+                    assert_eq!(state["lbl-combo-value"]["text"], format!("color={value}"));
+                }
+            });
         },
         |(), passed| Observation::delivered_with_fixture_state(passed),
     );
@@ -768,10 +779,54 @@ fn wait_for_top_window((x, y): (i32, i32), expected: HWND, what: &str) {
     }
 }
 
-/// A pixel scroll reaches a visible page behind another foreground window. The
-/// foreground sentinel keeps covering one corner of the page during the scroll,
-/// which shows that the page was not raised, then covers all of it again for the
-/// usual oracles.
+/// Run `action` while the page is visible but not foreground. The foreground
+/// sentinel keeps covering one corner of the page, which shows that the action
+/// did not raise it, then covers all of it again for the usual oracles.
+fn with_page_uncovered(wid: u64, action: impl FnOnce()) {
+    let page = HWND(wid as *mut _);
+    let sentinel = unsafe { GetForegroundWindow() };
+    assert_ne!(sentinel, page);
+    let target = window_rect(page);
+    let mut maximized = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetWindowPlacement(sentinel, &mut maximized) }.expect("read the sentinel");
+    // Unmaximize the sentinel onto the page's top right corner.
+    let mut cornered = maximized;
+    cornered.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+    cornered.rcNormalPosition = RECT {
+        left: target.right - 200,
+        top: target.top,
+        right: target.right + 60,
+        bottom: target.top + 200,
+    };
+    unsafe { SetWindowPlacement(sentinel, &cornered) }.expect("uncover the page");
+    let middle = (
+        target.left.midpoint(target.right),
+        target.top.midpoint(target.bottom),
+    );
+    let corner = (target.right - 20, target.top + 100);
+    wait_for_top_window(middle, page, "the page is still covered");
+    wait_for_top_window(corner, sentinel, "the sentinel left the page");
+    // Chromium resumes a page shortly after it becomes visible.
+    std::thread::sleep(Duration::from_secs(1));
+
+    action();
+
+    let top = unsafe {
+        let point = POINT {
+            x: corner.0,
+            y: corner.1,
+        };
+        GetAncestor(WindowFromPoint(point), GA_ROOT)
+    };
+    assert_eq!(top, sentinel, "the page was raised");
+    unsafe { SetWindowPlacement(sentinel, &maximized) }.expect("cover the page again");
+    wait_for_top_window(middle, sentinel, "the sentinel does not cover the page");
+}
+
+/// A pixel scroll reaches a visible page behind another foreground window.
 #[test]
 #[ignore]
 fn harness_electron_scroll_px_background_visible() {
@@ -804,69 +859,32 @@ fn harness_electron_scroll_px_background_visible() {
         },
         |pid, wid, driver, journal| {
             assert_eq!(journal.snapshot()["scroll-tall"]["scrollTop"], 0);
-            let page = HWND(wid as *mut _);
-            let sentinel = unsafe { GetForegroundWindow() };
-            assert_ne!(sentinel, page);
-            let target = window_rect(page);
-            let mut maximized = WINDOWPLACEMENT {
-                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-                ..Default::default()
-            };
-            unsafe { GetWindowPlacement(sentinel, &mut maximized) }.expect("read the sentinel");
-            // Unmaximize the sentinel onto the page's top right corner.
-            let mut cornered = maximized;
-            cornered.showCmd = SW_SHOWNOACTIVATE.0 as u32;
-            cornered.rcNormalPosition = RECT {
-                left: target.right - 200,
-                top: target.top,
-                right: target.right + 60,
-                bottom: target.top + 200,
-            };
-            unsafe { SetWindowPlacement(sentinel, &cornered) }.expect("uncover the page");
-            let middle = (
-                target.left.midpoint(target.right),
-                target.top.midpoint(target.bottom),
-            );
-            let corner = (target.right - 20, target.top + 100);
-            wait_for_top_window(middle, page, "the page is still covered");
-            wait_for_top_window(corner, sentinel, "the sentinel left the page");
-            // Chromium resumes a page shortly after it becomes visible.
-            std::thread::sleep(Duration::from_secs(1));
-
-            let (x, y) = point.get();
-            let scrolled = driver.call(
-                "scroll",
-                serde_json::json!({
-                    "pid": pid, "window_id": wid, "x": x, "y": y,
-                    "direction": "down", "by": "page", "amount": 2,
-                    "delivery_mode": "background"
-                }),
-            );
-            assert!(!scrolled.is_error(), "scroll failed: {}", scrolled.raw);
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while journal.snapshot()["scroll-tall"]["scrollTop"]
-                .as_f64()
-                .unwrap_or(0.0)
-                <= 0.0
-            {
-                assert!(
-                    Instant::now() < deadline,
-                    "the page did not scroll: {}; response={}",
-                    journal.snapshot()["scroll-tall"],
-                    scrolled.raw
+            with_page_uncovered(wid, || {
+                let (x, y) = point.get();
+                let scrolled = driver.call(
+                    "scroll",
+                    serde_json::json!({
+                        "pid": pid, "window_id": wid, "x": x, "y": y,
+                        "direction": "down", "by": "page", "amount": 2,
+                        "delivery_mode": "background"
+                    }),
                 );
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            let top = unsafe {
-                let point = POINT {
-                    x: corner.0,
-                    y: corner.1,
-                };
-                GetAncestor(WindowFromPoint(point), GA_ROOT)
-            };
-            assert_eq!(top, sentinel, "the page was raised");
-            unsafe { SetWindowPlacement(sentinel, &maximized) }.expect("cover the page again");
-            wait_for_top_window(middle, sentinel, "the sentinel does not cover the page");
+                assert!(!scrolled.is_error(), "scroll failed: {}", scrolled.raw);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while journal.snapshot()["scroll-tall"]["scrollTop"]
+                    .as_f64()
+                    .unwrap_or(0.0)
+                    <= 0.0
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the page did not scroll: {}; response={}",
+                        journal.snapshot()["scroll-tall"],
+                        scrolled.raw
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
         },
         |(), passed| Observation::delivered_with_fixture_state(passed),
     );

@@ -178,7 +178,7 @@ impl BackgroundPixelFocus {
         // focus record causes, so the frontmost app can be read right away.
         // The next action keeps the distance this wait gave it.
         if self.confirmed {
-            crate::input::order::FAST_CLICK.note();
+            crate::input::order::note_fast_click(self.pid);
         } else {
             std::thread::sleep(crate::input::order::SETTLE);
         }

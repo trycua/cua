@@ -316,9 +316,10 @@ it:
 
 - `type_text` and `press_key` wait up to 500 ms for the clicked text field to
   report the keyboard focus. This applies when the click had a `window_id`.
-- A wheel event, a window or display screenshot, an accessibility tree read,
-  and keys for anything but a text field start no sooner than 165 ms after the
-  click.
+- A wheel event, a display screenshot, and keys for anything but a text field
+  start no sooner than 165 ms after the click.
+- `get_window_state` starts no sooner than 165 ms after a click in the same app.
+  A click in another app does not delay it.
 - Any other background action starts no sooner than 50 ms after the click.
 - A click starts no sooner than 165 ms after the last key or wheel event.
 

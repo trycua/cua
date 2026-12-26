@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 
 use cua_driver_core::pacing::{fixed_waits, poll_until};
 
-use crate::ax::bindings::{copy_bool_attr, copy_string_attr, element_at_screen_position};
+use crate::ax::bindings::{copy_bool_attr, copy_string_attr, Ax};
+use crate::ax::responsiveness::MIN_AX_MESSAGING_TIMEOUT_SECONDS;
 
 /// A click older than this has been handled or never will be.
 const RECENT: Duration = Duration::from_secs(2);
@@ -76,8 +77,9 @@ pub(crate) fn await_field(pid: i32, window_id: Option<u32>) {
         return;
     };
     // Ends on the focus, or when no text field is there to wait for.
+    let deadline = Instant::now() + FOCUS_WAIT;
     let field = poll_until(FOCUS_WAIT, FOCUS_POLL, || {
-        let focused = field_has_focus(pid, press);
+        let focused = field_has_focus(pid, press, deadline);
         (focused != Some(false)).then_some(focused)
     });
     if field == Some(None) {
@@ -85,10 +87,19 @@ pub(crate) fn await_field(pid: i32, window_id: Option<u32>) {
     }
 }
 
+/// The longest one read may take, in seconds: a hung app must not hold the
+/// keys past `deadline`.
+fn read_timeout(deadline: Instant, now: Instant) -> f32 {
+    let left = deadline.saturating_duration_since(now).as_secs_f32();
+    left.max(MIN_AX_MESSAGING_TIMEOUT_SECONDS)
+}
+
 /// Whether the enabled text field under the click has the focus; `None` when
 /// none is there. The hit-test also makes a web page bring its tree up to date.
-fn field_has_focus(pid: i32, press: Press) -> Option<bool> {
-    let element = element_at_screen_position(pid, press.point.0, press.point.1)?;
+fn field_has_focus(pid: i32, press: Press, deadline: Instant) -> Option<bool> {
+    let app = Ax::app_within(pid, read_timeout(deadline, Instant::now()))?;
+    let element = app.at(press.point.0, press.point.1)?;
+    element.set_timeout(read_timeout(deadline, Instant::now()));
     // SAFETY: the element is live until this function returns.
     unsafe {
         let is_field = copy_string_attr(*element, "AXRole")
@@ -111,8 +122,35 @@ pub(crate) struct LastPost(Mutex<Option<Instant>>);
 
 /// Key and wheel events.
 pub(crate) static KEY_OR_WHEEL: LastPost = LastPost(Mutex::new(None));
-/// Clicks sent without their fixed waits.
+/// Clicks sent without their fixed waits. Post through [`note_fast_click`].
 pub(crate) static FAST_CLICK: LastPost = LastPost(Mutex::new(None));
+/// The same clicks per app, for reads: they run beside actions on other apps,
+/// and must not wait for those.
+static FAST_CLICKS: Mutex<Vec<(i32, Instant)>> = Mutex::new(Vec::new());
+
+/// Remember a click just posted to `pid` without its fixed waits.
+pub(crate) fn note_fast_click(pid: i32) {
+    FAST_CLICK.note();
+    let now = Instant::now();
+    let mut clicks = FAST_CLICKS.lock().unwrap_or_else(|e| e.into_inner());
+    clicks.retain(|(app, at)| *app != pid && now.duration_since(*at) < DISTANCE);
+    clicks.push((pid, now));
+}
+
+/// Wait, without blocking a thread, until a click just posted to `pid` is
+/// [`DISTANCE`] old, before that app is read.
+pub(crate) async fn before_read(pid: i32) {
+    let left = read_wait(pid, Instant::now());
+    if !left.is_zero() {
+        tokio::time::sleep(left).await;
+    }
+}
+
+fn read_wait(pid: i32, now: Instant) -> Duration {
+    let clicks = FAST_CLICKS.lock().unwrap_or_else(|e| e.into_inner());
+    let last = clicks.iter().find(|(app, _)| *app == pid);
+    time_left(last.map(|(_, at)| *at), DISTANCE, now)
+}
 
 impl LastPost {
     /// Remember that such an event was just posted.
@@ -131,25 +169,11 @@ impl LastPost {
     }
 
     fn sleep_until(&self, distance: Duration) {
-        let left = self.left(distance);
+        let last = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let left = time_left(last, distance, Instant::now());
         if !left.is_zero() {
             std::thread::sleep(left);
         }
-    }
-
-    /// Wait, without blocking a thread, until `distance` has passed since the
-    /// last such event.
-    pub(crate) async fn passed(&self, distance: Duration) {
-        let left = self.left(distance);
-        if !left.is_zero() {
-            tokio::time::sleep(left).await;
-        }
-    }
-
-    /// What is left of `distance` since the last such event.
-    fn left(&self, distance: Duration) -> Duration {
-        let last = *self.0.lock().unwrap_or_else(|e| e.into_inner());
-        time_left(last, distance, Instant::now())
     }
 }
 
@@ -177,6 +201,24 @@ mod tests {
         assert!(take(-71, None, now()).is_some(), "keys sent to the app");
         note_click(-71, 5, (1.0, 2.0));
         assert_eq!(take(-71, Some(5), now() + RECENT), None);
+    }
+
+    #[test]
+    fn a_read_waits_only_for_a_click_in_its_own_app() {
+        note_fast_click(-73);
+        let now = Instant::now();
+        assert!(!read_wait(-73, now).is_zero());
+        assert!(read_wait(-74, now).is_zero(), "another app is read at once");
+        assert!(read_wait(-73, now + DISTANCE).is_zero());
+        note_fast_click(-74);
+        assert!(!read_wait(-73, now).is_zero(), "a later click elsewhere");
+    }
+
+    #[test]
+    fn a_read_of_the_clicked_field_ends_with_the_focus_wait() {
+        let now = Instant::now();
+        assert_eq!(read_timeout(now + FOCUS_WAIT, now), 0.5);
+        assert_eq!(read_timeout(now, now), MIN_AX_MESSAGING_TIMEOUT_SECONDS);
     }
 
     #[test]

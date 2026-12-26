@@ -567,7 +567,7 @@ impl BackgroundPacing {
     /// on an inactive app's window unless the view accepts the first mouse.
     /// Without gaps, the gesture first keeps its distance from earlier keys.
     fn for_active(pid: i32) -> Self {
-        let pace = Self::when(app_reports_active(pid) == Some(true));
+        let pace = Self::when(|| app_reports_active(pid) == Some(true));
         if pace == Self::Confirmed {
             order::KEY_OR_WHEEL.keep_distance();
         }
@@ -577,11 +577,11 @@ impl BackgroundPacing {
     /// For right clicks, middle clicks and wheel events, which inactive
     /// windows take as well: the target only has to be answering.
     fn for_responsive(pid: i32) -> Self {
-        Self::when(app_reports_active(pid).is_some())
+        Self::when(|| app_reports_active(pid).is_some())
     }
 
-    fn when(confirmed: bool) -> Self {
-        if confirmed && !pacing::fixed_waits() {
+    fn when(confirmed: impl FnOnce() -> bool) -> Self {
+        if !pacing::fixed_waits() && confirmed() {
             Self::Confirmed
         } else {
             Self::Fixed
@@ -982,7 +982,7 @@ pub fn click_pid(
         strict_timer::wait(Duration::from_millis(step.delay_after_ms));
     }
     if unpaced {
-        order::FAST_CLICK.note();
+        order::note_fast_click(pid);
     }
     Ok(true)
 }
@@ -2341,8 +2341,8 @@ mod tests {
 
     #[test]
     fn pacing_is_fixed_unless_the_target_was_confirmed() {
-        assert_eq!(BackgroundPacing::when(false), BackgroundPacing::Fixed);
-        assert_eq!(BackgroundPacing::when(true), BackgroundPacing::Confirmed);
+        assert_eq!(BackgroundPacing::when(|| false), BackgroundPacing::Fixed);
+        assert_eq!(BackgroundPacing::when(|| true), BackgroundPacing::Confirmed);
         // No process has this pid, so nothing can answer for it.
         assert_eq!(BackgroundPacing::for_active(-1), BackgroundPacing::Fixed);
         assert_eq!(

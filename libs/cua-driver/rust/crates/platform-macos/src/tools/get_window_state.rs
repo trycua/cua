@@ -1936,9 +1936,7 @@ impl super::backend::Native {
         let max_dim = max_image_dimension.unwrap_or(effective_max_dim);
         // Read nothing before a click that was just sent has been handled. The
         // time limits below start after this.
-        crate::input::order::FAST_CLICK
-            .passed(crate::input::order::DISTANCE)
-            .await;
+        crate::input::order::before_read(pid).await;
         let capture_budget = std::time::Duration::from_millis(capture_timeout_ms);
         let preflight_started = std::time::Instant::now();
         let preflight_budget =

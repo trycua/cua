@@ -24,6 +24,7 @@ use foreign_types::ForeignType;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use super::held_inputs::{self, HeldInput, HeldInputs, Hold};
 use super::keyboard::{modifier_flags, with_global_modifier_keys};
 use super::skylight::{set_integer_field, set_window_location};
 use super::source::agent_event_source;
@@ -292,10 +293,17 @@ pub(crate) fn click_desktop_with_windows(
                 anyhow::Ok(event)
             });
             let (down, up) = (down?, up?);
-            Dispatch::current().admit()?;
-            dispatch_mouse_event(PostRoute::Hid, 0, &down);
+            let hold = held_inputs::press(
+                held_inputs::tracker(),
+                HeldInput::Button(button, (x, y)),
+                || Dispatch::current().admit(),
+                || {
+                    dispatch_mouse_event(PostRoute::Hid, 0, &down);
+                    Ok(())
+                },
+            )?;
             strict_timer::wait(pacing::click_gap());
-            dispatch_mouse_event(PostRoute::Hid, 0, &up);
+            hold.release(|| dispatch_mouse_event(PostRoute::Hid, 0, &up));
             if click_state < count {
                 strict_timer::wait(pacing::multi_click_gap());
             }
@@ -1142,14 +1150,14 @@ pub fn drag_foreground(
     let _invalidate_frontmost = InvalidateFrontmostOnDrop;
     with_global_modifier_keys(drag.modifiers, |flags| {
         let dispatch = Dispatch::current();
+        let mut steps_left = drag.steps.max(1);
         play_drag(
+            held_inputs::tracker(),
+            drag.button,
             foreground_drag_events(from, to, drag.steps),
             || dispatch.admit(),
             |spec| {
                 let point = CGPoint::new(spec.point.0, spec.point.1);
-                if spec.kind == PointerKind::Up {
-                    sleep(Duration::from_millis(50));
-                }
                 let (button, click_state) = match spec.kind {
                     PointerKind::Move => (PointerButton::Left, 0),
                     _ => (drag.button, 1),
@@ -1176,6 +1184,11 @@ pub fn drag_foreground(
                 PointerKind::Dragged => {
                     observe(spec.point.0, spec.point.1);
                     sleep(step_delay);
+                    steps_left -= 1;
+                    if steps_left == 0 {
+                        // Let the target process the last drag before the up.
+                        sleep(Duration::from_millis(50));
+                    }
                 }
                 PointerKind::Up => {}
             },
@@ -1198,33 +1211,56 @@ struct ForegroundDragEvent {
 /// Once down is posted, an error, unwind or revoked lease still owes
 /// one up at the last accepted position, never at the requested destination.
 fn play_drag(
+    tracker: Option<&HeldInputs>,
+    button: PointerButton,
     events: Vec<ForegroundDragEvent>,
     mut admit: impl FnMut() -> anyhow::Result<()>,
     post: impl FnMut(ForegroundDragEvent) -> anyhow::Result<()>,
     mut after: impl FnMut(ForegroundDragEvent),
 ) -> anyhow::Result<()> {
-    struct Button<F: FnMut(ForegroundDragEvent) -> anyhow::Result<()>> {
-        held: Option<ForegroundDragEvent>,
+    struct Pointer<'a, F: FnMut(ForegroundDragEvent) -> anyhow::Result<()>> {
+        /// The last down or drag posted.
+        held: Option<(ForegroundDragEvent, Hold<'a>)>,
         post: F,
     }
-    impl<F: FnMut(ForegroundDragEvent) -> anyhow::Result<()>> Drop for Button<F> {
-        fn drop(&mut self) {
-            if let Some(last) = self.held {
-                let _ = (self.post)(ForegroundDragEvent {
+    impl<F: FnMut(ForegroundDragEvent) -> anyhow::Result<()>> Pointer<'_, F> {
+        fn release(&mut self) -> anyhow::Result<()> {
+            let Some((last, hold)) = self.held.take() else {
+                return Ok(());
+            };
+            hold.release(|| {
+                (self.post)(ForegroundDragEvent {
                     kind: PointerKind::Up,
                     delta: (0, 0),
                     ..last
-                });
-            }
+                })
+            })
+            .unwrap_or(Ok(()))
         }
     }
-    let mut button = Button { held: None, post };
-    for spec in events {
-        if spec.kind != PointerKind::Up {
-            admit()?;
+    impl<F: FnMut(ForegroundDragEvent) -> anyhow::Result<()>> Drop for Pointer<'_, F> {
+        fn drop(&mut self) {
+            let _ = self.release();
         }
-        (button.post)(spec)?;
-        button.held = matches!(spec.kind, PointerKind::Down | PointerKind::Dragged).then_some(spec);
+    }
+    let mut pointer = Pointer { held: None, post };
+    for spec in events {
+        match (spec.kind, &mut pointer.held) {
+            (PointerKind::Up, _) => pointer.release()?,
+            (PointerKind::Dragged, Some((last, hold))) => {
+                hold.drag(spec.point, &mut admit, || (pointer.post)(spec))?;
+                *last = spec;
+            }
+            (PointerKind::Down, _) => {
+                let input = HeldInput::Button(button, spec.point);
+                let hold = held_inputs::press(tracker, input, &mut admit, || (pointer.post)(spec))?;
+                pointer.held = Some((spec, hold));
+            }
+            (PointerKind::Move | PointerKind::Dragged, _) => {
+                admit()?;
+                (pointer.post)(spec)?;
+            }
+        }
         after(spec);
     }
     Ok(())
@@ -1639,6 +1675,8 @@ mod tests {
         let mut sent = Vec::new();
         let mut calls = 0;
         let result = play_drag(
+            None,
+            PointerButton::Left,
             foreground_drag_events((1., 1.), (9., 9.), 4),
             || {
                 calls += 1;
@@ -1653,6 +1691,44 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(sent, [(Move, 1.), (Down, 1.), (Dragged, 3.), (Up, 3.)]);
+    }
+
+    #[test]
+    fn a_drag_the_kill_switch_released_posts_no_second_up() {
+        use PointerKind::*;
+        let tracker = HeldInputs::new();
+        let sent = std::cell::RefCell::new(Vec::new());
+        let stopped = std::cell::Cell::new(false);
+        let result = play_drag(
+            Some(&tracker),
+            PointerButton::Left,
+            foreground_drag_events((1., 1.), (9., 9.), 4),
+            || {
+                anyhow::ensure!(!stopped.get(), "stopped");
+                Ok(())
+            },
+            |event| {
+                sent.borrow_mut().push((event.kind, event.point.0));
+                Ok(())
+            },
+            |event| {
+                // The person presses Escape twice while the drag is at 3.
+                if event.point.0 == 3. {
+                    stopped.set(true);
+                    tracker.release_all_with(|up| match up {
+                        HeldInput::Button(PointerButton::Left, point) => {
+                            sent.borrow_mut().push((Up, point.0))
+                        }
+                        other => panic!("released {other:?}"),
+                    });
+                }
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            *sent.borrow(),
+            [(Move, 1.), (Down, 1.), (Dragged, 3.), (Up, 3.)]
+        );
     }
 
     #[test]
@@ -1917,6 +1993,8 @@ mod tests {
         let mut sent_deltas = Vec::new();
         let mut calls = 0;
         let _ = play_drag(
+            None,
+            PointerButton::Left,
             events,
             || {
                 calls += 1;

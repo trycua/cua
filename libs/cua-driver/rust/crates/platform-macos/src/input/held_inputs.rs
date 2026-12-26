@@ -4,371 +4,265 @@
 //! What the driver is holding down on the global HID queue, and how to let go
 //! of all of it at once.
 //!
-//! A modifier or a mouse button held on the HID queue is held for the person
-//! too: a stuck Command turns their next keystroke into a shortcut. Each
-//! gesture already releases what it pressed when it ends or fails. This is the
-//! second line for the kill switch: the gesture's thread may be asleep between
-//! two events when the person presses Escape twice, so the listener releases
-//! everything itself, at once, and the gesture's own release afterwards is a
-//! harmless repeat.
+//! A key or a mouse button held on the HID queue is held for the person too: a
+//! stuck Command turns their next keystroke into a shortcut. Each gesture
+//! releases what it pressed when it ends or fails, but its thread may be asleep
+//! between two events when the person presses Escape twice. So the listener
+//! releases everything itself, at once. Both releases claim the same [`Hold`]
+//! under one lock, so each down gets exactly one up.
 //!
-//! Only HID-queue holds are tracked. Input posted to one process is not held
-//! for anyone else, and its gesture stops at its next event.
+//! Nothing is tracked unless the kill switch is armed. Only HID-queue holds
+//! are: input posted to one process is not held for anyone else, and its
+//! gesture stops at its next event. An interactive session is the person's own
+//! input and is not tracked either.
 
-use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard};
 
-use core_graphics::event::{CGEvent, CGEventFlags, CGEventType, CGMouseButton};
+use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
 use core_graphics::geometry::CGPoint;
+use cua_driver_core::interactive_input::PointerButton;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum HeldMouseButton {
-    Left,
-    Right,
-    Middle,
+use super::{
+    mouse::{self, PointerKind},
+    source::agent_event_source,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum HeldInput {
+    /// A mouse button and the last point it was posted at.
+    Button(PointerButton, (f64, f64)),
+    /// A virtual keycode.
+    Key(u16),
 }
 
-/// What [`HeldInputsTracker::release_all_with`] let go of.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct ReleasedInputs {
-    /// Each button with the last point it was known to be at.
-    pub buttons: Vec<(HeldMouseButton, (f64, f64))>,
-    /// Modifier virtual keycodes.
-    pub modifiers: Vec<u16>,
-    /// Release events the OS accepted.
-    pub posted: usize,
-}
-
-impl ReleasedInputs {
-    pub fn is_empty(&self) -> bool {
-        self.buttons.is_empty() && self.modifiers.is_empty()
-    }
-}
-
-/// Where release events go. The live one posts to the HID queue; tests record.
-pub trait ReleasePoster {
-    fn mouse_up(&self, button: HeldMouseButton, point: (f64, f64)) -> bool;
-    fn modifier_up(&self, key_code: u16) -> bool;
-}
-
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Held {
-    /// Advances on every release-all. A guard made before one owns nothing
-    /// afterwards, so it cannot take a newer gesture's hold away.
-    generation: u64,
-    /// Hold count and last known point, per button.
-    buttons: BTreeMap<HeldMouseButton, (usize, (f64, f64))>,
-    /// Hold count per modifier keycode.
-    modifiers: BTreeMap<u16, usize>,
+    next_id: u64,
+    /// In the order they went down.
+    inputs: Vec<(u64, HeldInput)>,
 }
 
-#[derive(Debug, Default)]
-pub struct HeldInputsTracker {
-    held: Mutex<Held>,
+#[derive(Debug)]
+pub(super) struct HeldInputs(Mutex<Held>);
+
+static HID_QUEUE: HeldInputs = HeldInputs::new();
+
+/// The inputs held on the global HID queue, when a kill switch could need them.
+pub(super) fn tracker() -> Option<&'static HeldInputs> {
+    cua_driver_core::preemption::armed().map(|_| &HID_QUEUE)
 }
 
-impl HeldInputsTracker {
-    pub fn new() -> Self {
-        Self::default()
+impl HeldInputs {
+    pub(super) const fn new() -> Self {
+        Self(Mutex::new(Held {
+            next_id: 0,
+            inputs: Vec::new(),
+        }))
     }
 
     fn lock(&self) -> MutexGuard<'_, Held> {
-        self.held
+        self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Track modifiers for as long as the returned guard lives.
-    pub fn hold_modifiers(&self, key_codes: impl IntoIterator<Item = u16>) -> HeldInputsGuard<'_> {
-        let mut modifiers: Vec<u16> = Vec::new();
+    /// Let go of everything with `up`: buttons first, where each was last at,
+    /// then keys, last pressed first. Returns what was held.
+    pub(super) fn release_all_with(&self, mut up: impl FnMut(HeldInput)) -> Vec<HeldInput> {
         let mut held = self.lock();
-        for key_code in key_codes {
-            if !modifiers.contains(&key_code) {
-                *held.modifiers.entry(key_code).or_insert(0) += 1;
-                modifiers.push(key_code);
-            }
-        }
-        HeldInputsGuard {
-            tracker: self,
-            generation: held.generation,
-            button: None,
-            modifiers,
-        }
-    }
-
-    /// Track a mouse button for as long as the returned guard lives.
-    pub fn hold_button(&self, button: HeldMouseButton, point: (f64, f64)) -> HeldInputsGuard<'_> {
-        let mut held = self.lock();
-        let entry = held.buttons.entry(button).or_insert((0, point));
-        entry.0 += 1;
-        entry.1 = point;
-        HeldInputsGuard {
-            tracker: self,
-            generation: held.generation,
-            button: Some(button),
-            modifiers: Vec::new(),
-        }
-    }
-
-    /// Buttons and modifier keycodes held right now.
-    pub fn snapshot(&self) -> (Vec<HeldMouseButton>, Vec<u16>) {
-        let held = self.lock();
-        (
-            held.buttons.keys().copied().collect(),
-            held.modifiers.keys().copied().collect(),
-        )
-    }
-
-    /// Let go of everything: buttons first, at the point each was last at,
-    /// then modifiers. The tracker is empty afterwards, so a second call and
-    /// the guards still alive post nothing more.
-    pub fn release_all_with(&self, poster: &impl ReleasePoster) -> ReleasedInputs {
-        let (buttons, modifiers) = {
-            let mut held = self.lock();
-            held.generation += 1;
-            (
-                std::mem::take(&mut held.buttons),
-                std::mem::take(&mut held.modifiers),
-            )
-        };
-        let mut released = ReleasedInputs::default();
-        for (button, (_, point)) in buttons {
-            released.posted += usize::from(poster.mouse_up(button, point));
-            released.buttons.push((button, point));
-        }
-        for key_code in modifiers.into_keys() {
-            released.posted += usize::from(poster.modifier_up(key_code));
-            released.modifiers.push(key_code);
-        }
+        let (mut released, keys): (Vec<_>, Vec<_>) = std::mem::take(&mut held.inputs)
+            .into_iter()
+            .rev()
+            .map(|(_, input)| input)
+            .partition(|input| matches!(input, HeldInput::Button(..)));
+        released.extend(keys);
+        released.iter().copied().for_each(&mut up);
         released
     }
 }
 
-/// Keeps inputs tracked while a gesture holds them. Dropping it after
-/// [`HeldInputsTracker::release_all_with`] already ran changes nothing.
-#[must_use = "the inputs stop being tracked when this is dropped"]
-pub struct HeldInputsGuard<'a> {
-    tracker: &'a HeldInputsTracker,
-    generation: u64,
-    button: Option<HeldMouseButton>,
-    modifiers: Vec<u16>,
+/// Post the down of `input` once `admit` allows it, and track it from then on.
+///
+/// `admit` and `post` run under the tracker's lock. A stop is on record before
+/// the listener releases anything, so a down is either posted in time to be
+/// released or refused.
+pub(super) fn press<'a>(
+    tracker: Option<&'a HeldInputs>,
+    input: HeldInput,
+    admit: impl FnOnce() -> anyhow::Result<()>,
+    post: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<Hold<'a>> {
+    let mut held = tracker.map(|tracker| (tracker, tracker.lock()));
+    admit()?;
+    post()?;
+    Ok(Hold(held.as_mut().map(|(tracker, held)| {
+        let id = held.next_id;
+        held.next_id += 1;
+        held.inputs.push((id, input));
+        (*tracker, id)
+    })))
 }
 
-impl HeldInputsGuard<'_> {
-    /// The held button moved. Ignored once it was released.
-    pub fn update_point(&self, point: (f64, f64)) {
-        if let Some(button) = self.button {
-            let mut held = self.tracker.lock();
-            if held.generation != self.generation {
-                return;
-            }
-            if let Some(entry) = held.buttons.get_mut(&button) {
-                entry.1 = point;
-            }
-        }
+/// One input that is down. Whoever pressed it calls [`Hold::release`].
+#[must_use = "a hold that is not released leaves its input down"]
+pub(super) struct Hold<'a>(Option<(&'a HeldInputs, u64)>);
+
+impl Hold<'_> {
+    /// Post a move of the held button to `point`, unless it was let go of.
+    pub(super) fn drag(
+        &self,
+        point: (f64, f64),
+        admit: impl FnOnce() -> anyhow::Result<()>,
+        post: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let Some((tracker, id)) = self.0 else {
+            admit()?;
+            return post();
+        };
+        let mut held = tracker.lock();
+        admit()?;
+        let Some((_, HeldInput::Button(_, at))) =
+            held.inputs.iter_mut().find(|(held, _)| *held == id)
+        else {
+            anyhow::bail!("the button was already released");
+        };
+        post()?;
+        *at = point;
+        Ok(())
+    }
+
+    /// Post the up, unless the kill switch already did.
+    pub(super) fn release<T>(self, post: impl FnOnce() -> T) -> Option<T> {
+        let Some((tracker, id)) = self.0 else {
+            return Some(post());
+        };
+        let mut held = tracker.lock();
+        let index = held.inputs.iter().position(|(held, _)| *held == id)?;
+        held.inputs.remove(index);
+        Some(post())
     }
 }
 
-impl Drop for HeldInputsGuard<'_> {
-    fn drop(&mut self) {
-        let mut held = self.tracker.lock();
-        if held.generation != self.generation {
-            return;
-        }
-        if let Some(button) = self.button {
-            if let Some(entry) = held.buttons.get_mut(&button) {
-                entry.0 -= 1;
-                if entry.0 == 0 {
-                    held.buttons.remove(&button);
-                }
-            }
-        }
-        for key_code in &self.modifiers {
-            if let Some(count) = held.modifiers.get_mut(key_code) {
-                *count -= 1;
-                if *count == 0 {
-                    held.modifiers.remove(key_code);
-                }
-            }
-        }
-    }
-}
-
-/// The tracker for the global HID queue.
-pub fn global_held_inputs() -> &'static HeldInputsTracker {
-    static TRACKER: OnceLock<HeldInputsTracker> = OnceLock::new();
-    TRACKER.get_or_init(HeldInputsTracker::new)
-}
-
-/// Posts tagged releases to the HID queue, so the listener that asked for them
-/// does not take them for the person's.
-struct HidReleasePoster;
-
-impl ReleasePoster for HidReleasePoster {
-    fn mouse_up(&self, button: HeldMouseButton, point: (f64, f64)) -> bool {
-        let (event_type, cg_button) = match button {
-            HeldMouseButton::Left => (CGEventType::LeftMouseUp, CGMouseButton::Left),
-            HeldMouseButton::Right => (CGEventType::RightMouseUp, CGMouseButton::Right),
-            HeldMouseButton::Middle => (CGEventType::OtherMouseUp, CGMouseButton::Center),
-        };
-        let Ok(source) = super::source::agent_event_source() else {
-            return false;
-        };
-        let point = CGPoint::new(point.0, point.1);
-        let Ok(event) = CGEvent::new_mouse_event(source, event_type, point, cg_button) else {
-            return false;
-        };
-        event.set_flags(CGEventFlags::CGEventFlagNull);
-        post_release(&event)
-    }
-
-    fn modifier_up(&self, key_code: u16) -> bool {
-        let Ok(source) = super::source::agent_event_source() else {
-            return false;
-        };
-        let Ok(event) = CGEvent::new_keyboard_event(source, key_code, false) else {
-            return false;
-        };
-        event.set_flags(CGEventFlags::CGEventFlagNull);
-        post_release(&event)
-    }
-}
-
-fn post_release(event: &CGEvent) -> bool {
+/// Post the up of `input` to the HID queue, tagged as the driver's, so the
+/// listener that asked for it does not take it for the person's.
+fn post_up(input: HeldInput) {
     // A unit test must never put input on the desktop it runs on.
     if cfg!(test) {
-        return false;
+        return;
     }
-    event.post(core_graphics::event::CGEventTapLocation::HID);
-    true
+    let Ok(source) = agent_event_source() else {
+        return;
+    };
+    let event = match input {
+        HeldInput::Button(button, (x, y)) => CGEvent::new_mouse_event(
+            source,
+            mouse::event_type(button, PointerKind::Up),
+            CGPoint::new(x, y),
+            mouse::cg_button(button),
+        ),
+        HeldInput::Key(key_code) => CGEvent::new_keyboard_event(source, key_code, false),
+    };
+    if let Ok(event) = event {
+        event.set_flags(CGEventFlags::CGEventFlagNull);
+        event.post(CGEventTapLocation::HID);
+    }
 }
 
-/// Release every mouse button and modifier the driver holds on the HID queue.
-pub fn release_all_held_inputs() -> ReleasedInputs {
-    global_held_inputs().release_all_with(&HidReleasePoster)
+/// Release every key and mouse button the driver holds on the HID queue.
+pub(super) fn release_all() -> Vec<HeldInput> {
+    HID_QUEUE.release_all_with(post_up)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use HeldInput::{Button, Key};
 
-    const COMMAND: u16 = 55;
-    const SHIFT: u16 = 56;
+    const COMMAND: HeldInput = Key(55);
+    const SHIFT: HeldInput = Key(56);
 
-    #[derive(Debug, PartialEq)]
-    enum Posted {
-        MouseUp(HeldMouseButton, (f64, f64)),
-        ModifierUp(u16),
+    fn down(tracker: &HeldInputs, input: HeldInput) -> Hold<'_> {
+        press(Some(tracker), input, || Ok(()), || Ok(())).unwrap()
     }
 
-    #[derive(Default)]
-    struct Recorder(RefCell<Vec<Posted>>);
-
-    impl ReleasePoster for Recorder {
-        fn mouse_up(&self, button: HeldMouseButton, point: (f64, f64)) -> bool {
-            self.0.borrow_mut().push(Posted::MouseUp(button, point));
-            true
-        }
-        fn modifier_up(&self, key_code: u16) -> bool {
-            self.0.borrow_mut().push(Posted::ModifierUp(key_code));
-            true
-        }
+    fn release_all(tracker: &HeldInputs) -> Vec<HeldInput> {
+        let mut ups = Vec::new();
+        let released = tracker.release_all_with(|input| ups.push(input));
+        assert_eq!(released, ups);
+        ups
     }
 
     #[test]
-    fn a_gesture_that_ends_normally_leaves_nothing_to_release() {
-        let tracker = HeldInputsTracker::new();
-        {
-            let _modifiers = tracker.hold_modifiers([COMMAND, SHIFT]);
-            let _button = tracker.hold_button(HeldMouseButton::Left, (1.0, 2.0));
-            assert_eq!(
-                tracker.snapshot(),
-                (vec![HeldMouseButton::Left], vec![COMMAND, SHIFT])
-            );
-        }
-        assert_eq!(tracker.snapshot(), (vec![], vec![]));
-        let recorder = Recorder::default();
-        let released = tracker.release_all_with(&recorder);
-        assert!(released.is_empty());
-        assert_eq!(released.posted, 0);
-        assert!(recorder.0.borrow().is_empty());
+    fn each_hold_gets_one_up_whoever_releases_first() {
+        // The gesture first.
+        let tracker = HeldInputs::new();
+        let hold = down(&tracker, COMMAND);
+        assert!(hold.release(|| ()).is_some());
+        assert_eq!(release_all(&tracker), []);
+
+        // The kill switch first.
+        let hold = down(&tracker, COMMAND);
+        assert_eq!(release_all(&tracker), [COMMAND]);
+        assert!(hold.release(|| ()).is_none(), "posted a second up");
+        assert_eq!(release_all(&tracker), []);
     }
 
     #[test]
-    fn release_lets_go_of_the_button_where_it_last_was_then_the_modifiers() {
-        let tracker = HeldInputsTracker::new();
-        let _modifiers = tracker.hold_modifiers([SHIFT, COMMAND, SHIFT]);
-        let button = tracker.hold_button(HeldMouseButton::Left, (10.0, 20.0));
-        button.update_point((55.0, 66.0));
+    fn a_hold_from_before_a_release_does_not_drop_a_newer_one() {
+        let tracker = HeldInputs::new();
+        let stale = down(&tracker, COMMAND);
+        release_all(&tracker);
+        let _current = down(&tracker, COMMAND);
+        assert!(stale.release(|| ()).is_none());
+        assert_eq!(release_all(&tracker), [COMMAND]);
+    }
 
-        let recorder = Recorder::default();
-        let released = tracker.release_all_with(&recorder);
-        assert_eq!(
-            *recorder.0.borrow(),
-            vec![
-                Posted::MouseUp(HeldMouseButton::Left, (55.0, 66.0)),
-                Posted::ModifierUp(COMMAND),
-                Posted::ModifierUp(SHIFT),
-            ]
+    #[test]
+    fn a_down_that_was_not_posted_is_not_held() {
+        let tracker = HeldInputs::new();
+        let refused = press(
+            Some(&tracker),
+            COMMAND,
+            || anyhow::bail!("stopped"),
+            || panic!("posted a refused down"),
         );
-        assert_eq!(
-            released.buttons,
-            vec![(HeldMouseButton::Left, (55.0, 66.0))]
+        assert!(refused.is_err());
+        let failed = press(
+            Some(&tracker),
+            COMMAND,
+            || Ok(()),
+            || anyhow::bail!("no event"),
         );
-        assert_eq!(released.modifiers, vec![COMMAND, SHIFT]);
-        assert_eq!(released.posted, 3);
+        assert!(failed.is_err());
+        assert_eq!(release_all(&tracker), []);
     }
 
     #[test]
-    fn a_second_release_and_the_gestures_own_cleanup_post_nothing_more() {
-        let tracker = HeldInputsTracker::new();
-        let modifiers = tracker.hold_modifiers([COMMAND]);
-        let button = tracker.hold_button(HeldMouseButton::Right, (1.0, 1.0));
-        let recorder = Recorder::default();
-        tracker.release_all_with(&recorder);
-        assert_eq!(recorder.0.borrow().len(), 2);
-
-        // The gesture carries on for a moment before it notices.
-        button.update_point((9.0, 9.0));
-        drop(button);
-        drop(modifiers);
-        assert_eq!(tracker.snapshot(), (vec![], vec![]));
-        assert!(tracker.release_all_with(&recorder).is_empty());
-        assert_eq!(recorder.0.borrow().len(), 2);
+    fn buttons_go_up_where_they_last_were_and_before_the_keys() {
+        let tracker = HeldInputs::new();
+        let _shift = down(&tracker, SHIFT);
+        let _command = down(&tracker, COMMAND);
+        let button = down(&tracker, Button(PointerButton::Left, (10.0, 20.0)));
+        button.drag((55.0, 66.0), || Ok(()), || Ok(())).unwrap();
+        assert!(button
+            .drag((99.0, 99.0), || anyhow::bail!("stopped"), || Ok(()))
+            .is_err());
+        assert_eq!(
+            release_all(&tracker),
+            [Button(PointerButton::Left, (55.0, 66.0)), COMMAND, SHIFT]
+        );
+        assert!(button
+            .drag(
+                (1.0, 1.0),
+                || Ok(()),
+                || panic!("dragged a released button")
+            )
+            .is_err());
     }
 
     #[test]
-    fn a_modifier_two_gestures_hold_stays_held_until_both_end() {
-        let tracker = HeldInputsTracker::new();
-        let first = tracker.hold_modifiers([COMMAND]);
-        let second = tracker.hold_modifiers([COMMAND]);
-        drop(first);
-        assert_eq!(tracker.snapshot().1, vec![COMMAND]);
-        drop(second);
-        assert!(tracker.snapshot().1.is_empty());
-    }
-
-    #[test]
-    fn a_guard_from_before_a_release_does_not_drop_a_newer_hold() {
-        let tracker = HeldInputsTracker::new();
-        let stale = tracker.hold_modifiers([COMMAND]);
-        tracker.release_all_with(&Recorder::default());
-        let _current = tracker.hold_modifiers([COMMAND]);
-        drop(stale);
-        let recorder = Recorder::default();
-        tracker.release_all_with(&recorder);
-        assert_eq!(*recorder.0.borrow(), vec![Posted::ModifierUp(COMMAND)]);
-    }
-
-    #[test]
-    fn the_live_poster_never_posts_from_a_unit_test() {
-        let tracker = HeldInputsTracker::new();
-        let _modifiers = tracker.hold_modifiers([COMMAND]);
-        let _button = tracker.hold_button(HeldMouseButton::Left, (0.0, 0.0));
-        let released = tracker.release_all_with(&HidReleasePoster);
-        assert_eq!(released.modifiers, vec![COMMAND]);
-        assert_eq!(released.buttons.len(), 1);
-        assert_eq!(released.posted, 0);
+    fn an_unarmed_hold_always_posts_its_own_up() {
+        let hold = press(None, COMMAND, || Ok(()), || Ok(())).unwrap();
+        assert!(hold.release(|| ()).is_some());
     }
 }

@@ -146,13 +146,46 @@ fn valid_window_info(window: &crate::windows::WindowDescription, pid: Option<i32
     pid.is_none_or(|pid| window.pid == pid) && window.bounds.width > 0. && window.bounds.height > 0.
 }
 
+fn cached_dimensions_eligible(info: &crate::windows::WindowDescription, foreground: bool) -> bool {
+    foreground || (info.layer == 0 && info.is_on_screen && info.alpha > 0.0)
+}
+
+fn cached_dimensions_for_window_with(
+    info: &crate::windows::WindowDescription,
+    foreground: bool,
+    cached: impl FnOnce(&crate::windows::WindowDescription) -> Option<(u32, u32)>,
+    is_open_save_panel: impl FnOnce(&crate::windows::WindowDescription) -> bool,
+) -> Option<(u32, u32)> {
+    if !cached_dimensions_eligible(info, foreground) {
+        return None;
+    }
+    let dims = cached(info)?;
+    if !foreground && is_open_save_panel(info) {
+        return None;
+    }
+    Some(dims)
+}
+
+/// Reuse `capture::cached_window_dimensions` (which validates exact
+/// `WindowCaptureIdentity`: mode, PID, layer, visibility, bounds, display, and
+/// backing scale) in both foreground and background modes. In background mode,
+/// off-screen, non-layer-0, transparent, and Open/Save panel windows still fall
+/// through to `computed_window_size` / `capture_window_dimensions` to preserve
+/// `#2237` and `#9254` guarantees.
+fn cached_dimensions_for_window(info: &crate::windows::WindowDescription) -> Option<(u32, u32)> {
+    cached_dimensions_for_window_with(
+        info,
+        cua_driver_core::desktop_state::DesktopMode::foreground(),
+        crate::capture::cached_window_dimensions,
+        crate::windows::is_open_save_panel,
+    )
+}
+
 fn resolve_frame_for_info(
     window_id: u32,
     info: &crate::windows::WindowDescription,
 ) -> Result<(WindowPxFrame, bool), PxFrameError> {
-    let cached = cua_driver_core::desktop_state::DesktopMode::foreground()
-        .then(|| crate::capture::cached_window_dimensions(info))
-        .flatten();
+    let cached = cached_dimensions_for_window(info);
     resolve_frame_for_info_with(
         window_id,
         info,
@@ -406,13 +439,9 @@ pub(crate) async fn resolve_or_refuse_with_on_screen(
         let (frame, info, listed) = resolve_with_on_screen_via(
             Some(pid),
             window_id,
-            crate::windows::on_screen_descriptions,
+            crate::windows::shared_on_screen_descriptions,
             crate::windows::describe_window,
-            |info| {
-                cua_driver_core::desktop_state::DesktopMode::foreground()
-                    .then(|| crate::capture::cached_window_dimensions(info))
-                    .flatten()
-            },
+            cached_dimensions_for_window,
             crate::capture::computed_window_size,
             |info| capture_window_dimensions(window_id, info),
         )?;
@@ -655,6 +684,92 @@ mod tests {
             )
             .unwrap_err(),
             PxFrameError::WindowNotFound { window_id: 0 }
+        );
+    }
+
+    #[test]
+    fn background_mode_reuses_validated_cached_dimensions_and_rejects_unsafe_windows() {
+        let make = |layer, is_on_screen, alpha| crate::windows::WindowDescription {
+            window_id: 77,
+            pid: 42,
+            app_name: "App".into(),
+            title: "Main".into(),
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer,
+            is_on_screen,
+            alpha,
+        };
+
+        // Normal on-screen layer-0 window in background mode hits cached dimensions
+        // and skips both `computed_window_size` and `capture_window_dimensions`.
+        let normal = make(0, true, 1.0);
+        let dims =
+            cached_dimensions_for_window_with(&normal, false, |_| Some((800, 600)), |_| false);
+        assert_eq!(dims, Some((800, 600)));
+        let (resolved, captured) = resolve_frame_for_info_with(
+            77,
+            &normal,
+            || dims,
+            || panic!("must not call computed_window_size on cached hit"),
+            || panic!("must not capture on cached hit"),
+        )
+        .expect("resolved from cached dimensions");
+        assert!(!captured);
+        assert_eq!(resolved.scale, 2.0);
+        assert_eq!(resolved.native_size, (800, 600));
+
+        // Mismatched cached dimensions (e.g. parent-sized frame) still fail closed.
+        let mismatch = resolve_frame_for_info_with(
+            77,
+            &normal,
+            || cached_dimensions_for_window_with(&normal, false, |_| Some((1920, 960)), |_| false),
+            || panic!("must not fall back on incoherent cached dimensions"),
+            || panic!("must not capture on incoherent cached dimensions"),
+        );
+        assert!(matches!(mismatch, Err(PxFrameError::FrameMismatch { .. })));
+
+        // Cache miss (identity mismatch in `cached_window_dimensions`) skips `is_open_save_panel`.
+        assert_eq!(
+            cached_dimensions_for_window_with(
+                &normal,
+                false,
+                |_| None,
+                |_| panic!("must not probe Open/Save panel on cache miss"),
+            ),
+            None
+        );
+
+        // Non-layer-0, off-screen, transparent, and Open/Save panel windows are
+        // ineligible for background cached-dimension reuse.
+        for unsafe_win in [make(3, true, 1.0), make(0, false, 1.0), make(0, true, 0.0)] {
+            assert_eq!(
+                cached_dimensions_for_window_with(
+                    &unsafe_win,
+                    false,
+                    |_| panic!("ineligible background window must skip cached lookup"),
+                    |_| false,
+                ),
+                None
+            );
+            // Foreground mode preserves existing unconditional cached reuse.
+            assert_eq!(
+                cached_dimensions_for_window_with(
+                    &unsafe_win,
+                    true,
+                    |_| Some((800, 600)),
+                    |_| true
+                ),
+                Some((800, 600))
+            );
+        }
+        assert_eq!(
+            cached_dimensions_for_window_with(&normal, false, |_| Some((800, 600)), |_| true),
+            None
         );
     }
 }

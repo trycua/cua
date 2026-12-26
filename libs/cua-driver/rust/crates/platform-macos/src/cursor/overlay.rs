@@ -1111,6 +1111,10 @@ fn on_appkit<T: Send, F: FnOnce() -> T + Send>(work: F) -> T {
 
 unsafe fn dispose_surface(surface: DisplaySurface) {
     use objc2::msg_send;
+    // Drop any coalesced pending update for this layer before releasing its
+    // window so a follow-up main-queue commit scheduled behind `on_appkit`
+    // cannot dereference a disposed `CALayer`.
+    LAYER_COMMIT_COALESCER.cancel_layer(surface.layer_ptr);
     let win = surface.win_ptr as *mut objc2::runtime::AnyObject;
     let _: () = msg_send![win, orderOut: std::ptr::null::<objc2::runtime::AnyObject>()];
     let _: () = msg_send![win, close];
@@ -1251,6 +1255,7 @@ fn render_loop(
     // What an overlay without a cursor to follow stays above.
     let mut last_pinned: Option<u64> = None;
     let mut owner: Option<CursorKey> = None;
+    let promoted_owner: PromotedOwner = Arc::new(Mutex::new(None));
     let mut last_display_check = Instant::now();
 
     loop {
@@ -1304,8 +1309,8 @@ fn render_loop(
         // target wins.
         let had_theme_wait = theme_frame_wait.is_some();
         let (
-            mut pinned_wid,
-            mut raise_unpinned,
+            pinned_wid,
+            raise_unpinned,
             had_msg,
             had_dirty_msg,
             hover_changed,
@@ -1360,6 +1365,22 @@ fn render_loop(
                         for rs in map.cursors.values_mut() {
                             hover_changed |= rs.core.update_session_badge_hover(pointer);
                         }
+                    }
+                    if last_key.is_none() && !refit {
+                        if let Some((req, key)) = promoted_owner
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                        {
+                            if req == show_request && map.cursors.contains_key(&key) {
+                                owner = Some(key);
+                            }
+                        }
+                    } else {
+                        promoted_owner
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
                     }
                     let previous_owner = owner.take();
                     let displays: Vec<SurfaceGeometry> =
@@ -1469,34 +1490,26 @@ fn render_loop(
         }
         // A pinned show waits until its target is in the window stack, and is
         // retried on every wake until AppKit confirms it.
+        let mut fallback_candidates = Vec::new();
         let show_pending = has_pixels && !ordered_in;
         if show_pending {
             show_request += 1;
             OVERLAY_ORDER.store((show_request << 2) | SHOW_REQUESTED, Ordering::Release);
-            // The owner's target closed: show for another painting cursor
-            // whose target is live, or a standalone one, instead.
-            if let Some(wid) = pinned_wid {
-                let stack = stack_without_overlays();
-                if !target_in_stack(wid, &stack) {
-                    let candidates: Vec<(CursorKey, Option<u64>)> = OVERLAY
-                        .read(|map| {
-                            let displays = || surfaces.iter().map(|s| s.geometry);
-                            map.cursors
-                                .iter()
-                                .rev()
-                                .filter(|(_, rs)| cursor_paints_on_a_display(rs, displays()))
-                                .map(|(k, rs)| (k.clone(), rs.core.pinned_wid))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if let Some((key, pin)) =
-                        showable_pin(candidates, |wid| target_in_stack(wid, &stack))
-                    {
-                        owner = Some(key);
-                        pinned_wid = pin;
-                        raise_unpinned = pin.is_none();
-                    }
-                }
+            // If the owner's target closed, `reorder_cb` promotes another
+            // painting cursor whose target is live (or a standalone one) using
+            // the single authoritative live stack read on the main queue.
+            if pinned_wid.is_some() {
+                fallback_candidates = OVERLAY
+                    .read(|map| {
+                        let displays = || surfaces.iter().map(|s| s.geometry);
+                        map.cursors
+                            .iter()
+                            .rev()
+                            .filter(|(_, rs)| cursor_paints_on_a_display(rs, displays()))
+                            .map(|(k, rs)| (k.clone(), rs.core.pinned_wid))
+                            .collect()
+                    })
+                    .unwrap_or_default();
             }
         }
 
@@ -1515,6 +1528,8 @@ fn render_loop(
                 MacZOrderEnforcer {
                     win_ptrs: win_ptrs(&surfaces),
                     request,
+                    fallback_candidates,
+                    promoted_owner: show_pending.then(|| Arc::clone(&promoted_owner)),
                 }
                 .reassert(pinned_wid);
                 may_be_ordered_in = true;
@@ -1554,17 +1569,172 @@ fn hardware_cursor_position() -> Option<(f64, f64)> {
     Some((location.x, location.y))
 }
 
-/// Place `contents` (`(image, frame, scale)`) on the tile `CALayer` via
-/// `dispatch_async(main_queue, ...)`; `None` clears it.
-fn dispatch_set_layer_contents(
-    layer_ptr: usize,
-    contents: Option<(RetainedCgImage, [f64; 4], f64)>,
-) {
-    type Payload = (usize, Option<(RetainedCgImage, [f64; 4], f64)>);
-    // Box the payload for the C callback. The owned `RetainedCgImage` drops
-    // (calling `CGImageRelease`) after `CATransaction::commit`.
-    let payload = Box::new((layer_ptr, contents));
+type LayerContents = (RetainedCgImage, [f64; 4], f64);
 
+struct LayerCommitState<T> {
+    in_flight: bool,
+    pending: Vec<(usize, T)>,
+}
+
+/// Coalesces per-layer updates so at most one commit callback is queued or
+/// running on `_dispatch_main_q` at a time. Newer frames replace stale pending
+/// frames for the same display layer while preserving the latest update for
+/// every display and guaranteeing the final frame is always delivered.
+struct LayerCommitCoalescer<T> {
+    state: Mutex<LayerCommitState<T>>,
+}
+
+impl<T> LayerCommitCoalescer<T> {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(LayerCommitState {
+                in_flight: false,
+                pending: Vec::new(),
+            }),
+        }
+    }
+
+    /// Store the latest update for `layer_ptr` and return `true` when the
+    /// caller must schedule the sole in-flight commit callback.
+    fn enqueue(&self, layer_ptr: usize, contents: T) -> bool {
+        let displaced = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let replaced = if let Some((_, slot)) =
+                state.pending.iter_mut().find(|(ptr, _)| *ptr == layer_ptr)
+            {
+                Some(std::mem::replace(slot, contents))
+            } else {
+                state.pending.push((layer_ptr, contents));
+                None
+            };
+            let should_schedule = !state.in_flight;
+            if should_schedule {
+                state.in_flight = true;
+            }
+            (replaced, should_schedule)
+        };
+        // Drop any displaced `RetainedCgImage` outside the mutex.
+        drop(displaced.0);
+        displaced.1
+    }
+
+    /// Remove any pending (not yet drained) update for `layer_ptr`.
+    fn cancel_layer(&self, layer_ptr: usize) {
+        let removed = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .pending
+                .iter()
+                .position(|(ptr, _)| *ptr == layer_ptr)
+                .map(|idx| state.pending.swap_remove(idx))
+        };
+        drop(removed);
+    }
+
+    fn take_pending_or_finish(&self) -> Option<Vec<(usize, T)>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.pending.is_empty() {
+            state.in_flight = false;
+            None
+        } else {
+            Some(std::mem::take(&mut state.pending))
+        }
+    }
+
+    fn complete_or_reschedule(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.pending.is_empty() {
+            state.in_flight = false;
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Drain one coalesced batch, execute `apply`, and either release the
+    /// in-flight slot (if no newer update arrived) or call `schedule` once to
+    /// deliver the latest update without starving the main queue.
+    fn drain_one(&self, apply: impl FnOnce(Vec<(usize, T)>), schedule: impl FnOnce()) {
+        struct FinishGuard<'a, T, F: FnOnce()> {
+            coalescer: &'a LayerCommitCoalescer<T>,
+            schedule: Option<F>,
+        }
+        impl<T, F: FnOnce()> Drop for FinishGuard<'_, T, F> {
+            fn drop(&mut self) {
+                if self.coalescer.complete_or_reschedule() {
+                    if let Some(schedule) = self.schedule.take() {
+                        schedule();
+                    }
+                }
+            }
+        }
+        let Some(batch) = self.take_pending_or_finish() else {
+            return;
+        };
+        let _guard = FinishGuard {
+            coalescer: self,
+            schedule: Some(schedule),
+        };
+        apply(batch);
+    }
+
+    #[cfg(test)]
+    fn is_in_flight(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+    }
+}
+
+static LAYER_COMMIT_COALESCER: LayerCommitCoalescer<Option<LayerContents>> =
+    LayerCommitCoalescer::new();
+
+fn apply_layer_contents_batch(batch: Vec<(usize, Option<LayerContents>)>) {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    unsafe {
+        // A standalone layer animates frame and contents changes by default.
+        let _: () = msg_send![class!(CATransaction), begin];
+        let _: () = msg_send![class!(CATransaction), setDisableActions: true];
+        for (layer_ptr, contents) in &batch {
+            let layer = *layer_ptr as *mut AnyObject;
+            if layer.is_null() {
+                continue;
+            }
+            let cg_id = match contents.as_ref() {
+                Some((image, [x, top, w, h], scale)) => {
+                    let root: *mut AnyObject = msg_send![layer, superlayer];
+                    if root.is_null() {
+                        continue;
+                    }
+                    let flipped: bool = msg_send![root, isGeometryFlipped];
+                    let bounds: NSRect = msg_send![root, bounds];
+                    let y = if flipped {
+                        *top
+                    } else {
+                        bounds.size.height - top - h
+                    };
+                    let frame = NSRect::new(NSPoint::new(*x, y), NSSize::new(*w, *h));
+                    let _: () = msg_send![layer, setContentsScale: *scale];
+                    let _: () = msg_send![layer, setFrame: frame];
+                    // setContents: expects an `id` (type '@'), not a raw void pointer.
+                    // CGImageRef is toll-free bridged to NSObject.
+                    image.as_ptr() as *mut AnyObject
+                }
+                None => std::ptr::null_mut::<AnyObject>(),
+            };
+            let _: () = msg_send![layer, setContents: cg_id];
+        }
+        let _: () = msg_send![class!(CATransaction), commit];
+    }
+    // Release retained `CGImage` handles after `CATransaction::commit`.
+    drop(batch);
+}
+
+fn schedule_layer_commit() {
     // GCD symbols from libdispatch (part of the macOS system library stubs).
     // `dispatch_get_main_queue()` is an inline C function; the underlying
     // symbol is `_dispatch_main_q`, a *struct* (not a pointer).
@@ -1581,48 +1751,25 @@ fn dispatch_set_layer_contents(
         );
     }
 
-    unsafe extern "C" fn set_contents_cb(ctx: *mut c_void) {
-        use objc2::runtime::AnyObject;
-        use objc2::{class, msg_send};
-        use objc2_foundation::{NSPoint, NSRect, NSSize};
-
-        let (layer_ptr, contents): Payload = *Box::from_raw(ctx as *mut Payload);
-        let layer = layer_ptr as *mut AnyObject;
-        // A standalone layer animates frame and contents changes by default.
-        let _: () = msg_send![class!(CATransaction), begin];
-        let _: () = msg_send![class!(CATransaction), setDisableActions: true];
-        let cg_id = match contents.as_ref() {
-            Some((image, [x, top, w, h], scale)) => {
-                let root: *mut AnyObject = msg_send![layer, superlayer];
-                let flipped: bool = msg_send![root, isGeometryFlipped];
-                let bounds: NSRect = msg_send![root, bounds];
-                let y = if flipped {
-                    *top
-                } else {
-                    bounds.size.height - top - h
-                };
-                let frame = NSRect::new(NSPoint::new(*x, y), NSSize::new(*w, *h));
-                let _: () = msg_send![layer, setContentsScale: *scale];
-                let _: () = msg_send![layer, setFrame: frame];
-                // setContents: expects an `id` (type '@'), not a raw void pointer.
-                // CGImageRef is toll-free bridged to NSObject.
-                image.as_ptr() as *mut AnyObject
-            }
-            None => std::ptr::null_mut::<AnyObject>(),
-        };
-        let _: () = msg_send![layer, setContents: cg_id];
-        let _: () = msg_send![class!(CATransaction), commit];
-        drop(contents);
+    unsafe extern "C" fn set_contents_cb(_ctx: *mut c_void) {
+        LAYER_COMMIT_COALESCER.drain_one(apply_layer_contents_batch, schedule_layer_commit);
     }
 
     unsafe {
         // &_dispatch_main_q is the queue pointer (same as dispatch_get_main_queue()).
         let main_queue = &raw const _dispatch_main_q as *const c_void;
-        dispatch_async_f(
-            main_queue,
-            Box::into_raw(payload) as *mut c_void,
-            set_contents_cb,
-        );
+        dispatch_async_f(main_queue, std::ptr::null_mut(), set_contents_cb);
+    }
+}
+
+/// Place `contents` (`(image, frame, scale)`) on the tile `CALayer` via a
+/// single in-flight `dispatch_async(main_queue, ...)` commit; `None` clears it.
+fn dispatch_set_layer_contents(
+    layer_ptr: usize,
+    contents: Option<(RetainedCgImage, [f64; 4], f64)>,
+) {
+    if LAYER_COMMIT_COALESCER.enqueue(layer_ptr, contents) {
+        schedule_layer_commit();
     }
 }
 
@@ -1792,10 +1939,95 @@ fn stack_without_overlays() -> Vec<crate::windows::WindowInfo> {
     windows
 }
 
+type PromotedOwner = Arc<Mutex<Option<(u64, CursorKey)>>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedPinAction {
+    Order {
+        order: PinOrder,
+        promoted: Option<CursorKey>,
+    },
+    RaiseUnpinned {
+        promoted: CursorKey,
+    },
+    Skip,
+}
+
+/// Resolve the ordering action for `target_wid` (or the first live/standalone
+/// show fallback) using at most one live `fetch_stack` lookup and at most one
+/// `frontmost` lookup.
+fn resolve_pin_with_stack(
+    target_wid: u64,
+    fallback_candidates: &[(CursorKey, Option<u64>)],
+    fetch_stack: impl FnOnce() -> Vec<crate::windows::WindowInfo>,
+    frontmost: impl FnOnce() -> Option<i32>,
+) -> ResolvedPinAction {
+    if target_wid == 0 && fallback_candidates.is_empty() {
+        return ResolvedPinAction::Skip;
+    }
+    let windows = fetch_stack();
+    if target_wid != 0 && target_in_stack(target_wid, &windows) {
+        return match plan_pin_order(target_wid, frontmost(), &windows) {
+            Some(order) => ResolvedPinAction::Order {
+                order,
+                promoted: None,
+            },
+            None => ResolvedPinAction::Skip,
+        };
+    }
+    if let Some((key, pin)) = showable_pin(fallback_candidates.iter().cloned(), |wid| {
+        target_in_stack(wid, &windows)
+    }) {
+        return match pin {
+            Some(alt_wid) => match plan_pin_order(alt_wid, frontmost(), &windows) {
+                Some(order) => ResolvedPinAction::Order {
+                    order,
+                    promoted: Some(key),
+                },
+                None => ResolvedPinAction::Skip,
+            },
+            None => ResolvedPinAction::RaiseUnpinned { promoted: key },
+        };
+    }
+    ResolvedPinAction::Skip
+}
+
+fn record_promoted_owner(
+    promoted_owner: Option<&PromotedOwner>,
+    request: Option<u64>,
+    key: Option<CursorKey>,
+) {
+    let (Some(slot), Some(req), Some(key)) = (promoted_owner, request, key) else {
+        return;
+    };
+    if OVERLAY_ORDER.load(Ordering::Acquire) == ((req << 2) | SHOW_REQUESTED) {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((req, key));
+    }
+}
+
+struct PinDispatchPayload {
+    win_ptrs: Vec<usize>,
+    target_wid: u64,
+    request: Option<u64>,
+    fallback_candidates: Vec<(CursorKey, Option<u64>)>,
+    promoted_owner: Option<PromotedOwner>,
+}
+
 /// Order every overlay window above `target_wid` in one main-queue
 /// operation, so a show settles once for all displays.
-fn dispatch_pin_above(win_ptrs: Vec<usize>, target_wid: u64, request: Option<u64>) {
+fn dispatch_pin_above(
+    win_ptrs: Vec<usize>,
+    target_wid: u64,
+    request: Option<u64>,
+    fallback_candidates: Vec<(CursorKey, Option<u64>)>,
+    promoted_owner: Option<PromotedOwner>,
+) {
     use std::ffi::c_void;
+
+    if target_wid == 0 && fallback_candidates.is_empty() {
+        settle_show(request, false);
+        return;
+    }
 
     #[link(name = "System", kind = "framework")]
     extern "C" {
@@ -1808,62 +2040,79 @@ fn dispatch_pin_above(win_ptrs: Vec<usize>, target_wid: u64, request: Option<u64
     }
 
     unsafe extern "C" fn reorder_cb(ctx: *mut c_void) {
-        let (win_ptrs, target_wid, request): (Vec<usize>, u64, Option<u64>) =
-            *Box::from_raw(ctx as *mut (Vec<usize>, u64, Option<u64>));
-        // Re-evaluate against the live stack on the main queue: the target or
-        // frontmost anchor can close, or a background target can transiently
-        // rise above the frontmost app, between the render thread's snapshot
-        // and this callback. Ordering against a stale number would still lift
-        // the overlay above the user's front app.
-        let windows = stack_without_overlays();
-        let Some(order) = plan_pin_order(target_wid, crate::apps::frontmost_pid(), &windows) else {
-            settle_show(request, false);
-            return;
-        };
-        for win_ptr in win_ptrs {
-            let win = win_ptr as *mut objc2::runtime::AnyObject;
-            match order {
-                PinOrder::Above {
-                    target_wid,
-                    raise_front,
-                } => {
-                    // relativeTo: takes NSInteger (i64 on 64-bit).
-                    let _: () = objc2::msg_send![
-                        win,
-                        orderWindow: NS_WINDOW_ABOVE relativeTo: target_wid as i64
-                    ];
+        let PinDispatchPayload {
+            win_ptrs,
+            target_wid,
+            request,
+            fallback_candidates,
+            promoted_owner,
+        } = *Box::from_raw(ctx as *mut PinDispatchPayload);
+        // Perform the single authoritative live stack check on the main queue:
+        // AppKit orders a window relative to an unknown window number above
+        // every window of its level, and the target or frontmost anchor can
+        // change between the render thread and this callback.
+        match resolve_pin_with_stack(
+            target_wid,
+            &fallback_candidates,
+            stack_without_overlays,
+            crate::apps::frontmost_pid,
+        ) {
+            ResolvedPinAction::Order { order, promoted } => {
+                for win_ptr in win_ptrs {
+                    let win = win_ptr as *mut objc2::runtime::AnyObject;
+                    match order {
+                        PinOrder::Above {
+                            target_wid,
+                            raise_front,
+                        } => {
+                            // relativeTo: takes NSInteger (i64 on 64-bit).
+                            let _: () = objc2::msg_send![
+                                win,
+                                orderWindow: NS_WINDOW_ABOVE relativeTo: target_wid as i64
+                            ];
 
-                    // Tahoe can leave a normal-level transparent window behind an
-                    // already-frontmost cross-process target even after the relative
-                    // ordering request. `orderFrontRegardless` does not activate the
-                    // driver app. Use it only when the exact target is already the
-                    // frontmost visible normal window, so background browser actions
-                    // do not put the overlay above the user's foreground app.
-                    if raise_front {
-                        let _: () = objc2::msg_send![win, orderFrontRegardless];
+                            // Tahoe can leave a normal-level transparent window behind an
+                            // already-frontmost cross-process target even after the relative
+                            // ordering request. `orderFrontRegardless` does not activate the
+                            // driver app. Use it only when the exact target is already the
+                            // frontmost visible normal window, so background browser actions
+                            // do not put the overlay above the user's foreground app.
+                            if raise_front {
+                                let _: () = objc2::msg_send![win, orderFrontRegardless];
+                            }
+                        }
+                        PinOrder::Below { anchor_wid } => {
+                            let _: () = objc2::msg_send![
+                                win,
+                                orderWindow: NS_WINDOW_BELOW relativeTo: anchor_wid as i64
+                            ];
+                        }
                     }
                 }
-                PinOrder::Below { anchor_wid } => {
-                    let _: () = objc2::msg_send![
-                        win,
-                        orderWindow: NS_WINDOW_BELOW relativeTo: anchor_wid as i64
-                    ];
+                record_promoted_owner(promoted_owner.as_ref(), request, promoted);
+                settle_show(request, true);
+            }
+            ResolvedPinAction::RaiseUnpinned { promoted } => {
+                for win_ptr in win_ptrs {
+                    let win = win_ptr as *mut objc2::runtime::AnyObject;
+                    let _: () = objc2::msg_send![win, orderFrontRegardless];
                 }
+                record_promoted_owner(promoted_owner.as_ref(), request, Some(promoted));
+                settle_show(request, true);
+            }
+            ResolvedPinAction::Skip => {
+                settle_show(request, false);
             }
         }
-        settle_show(request, true);
     }
 
-    let windows = stack_without_overlays();
-    // A target that closed or left the screen (a dialog the action dismissed)
-    // has no place in the stack: AppKit orders a window relative to an unknown
-    // window number above every window of its level, which put the agent
-    // cursor over the user's front app. Keep the current order instead.
-    if target_wid == 0 || !target_in_stack(target_wid, &windows) {
-        settle_show(request, false);
-        return;
-    }
-    let payload = Box::new((win_ptrs, target_wid, request));
+    let payload = Box::new(PinDispatchPayload {
+        win_ptrs,
+        target_wid,
+        request,
+        fallback_candidates,
+        promoted_owner,
+    });
     unsafe {
         let main_queue = &raw const _dispatch_main_q as *const c_void;
         dispatch_async_f(
@@ -1889,12 +2138,20 @@ struct MacZOrderEnforcer {
     win_ptrs: Vec<usize>,
     /// The show request this ordering settles; `None` for a repin.
     request: Option<u64>,
+    fallback_candidates: Vec<(CursorKey, Option<u64>)>,
+    promoted_owner: Option<PromotedOwner>,
 }
 
 impl ZOrderEnforcer for MacZOrderEnforcer {
     fn reassert(&self, target: Option<u64>) {
         if let Some(wid) = target {
-            dispatch_pin_above(self.win_ptrs.clone(), wid, self.request);
+            dispatch_pin_above(
+                self.win_ptrs.clone(),
+                wid,
+                self.request,
+                self.fallback_candidates.clone(),
+                self.promoted_owner.clone(),
+            );
         }
         // target = None → no-op; see struct doc comment.
     }
@@ -3133,5 +3390,147 @@ mod tests {
             assert_eq!(CGImageGetHeight(cloned.as_ptr()), 24);
         }
         drop(cloned);
+    }
+
+    #[test]
+    fn layer_commit_coalescer_drops_stale_frames_and_delivers_final_frame() {
+        let coalescer: LayerCommitCoalescer<u32> = LayerCommitCoalescer::new();
+        assert!(!coalescer.is_in_flight());
+
+        // Burst of 5 frames for display 1 and 2 frames for display 2 before the
+        // first main-queue callback runs: only 1 callback is scheduled.
+        assert!(coalescer.enqueue(0x100, 1));
+        assert!(coalescer.is_in_flight());
+        assert!(!coalescer.enqueue(0x100, 2));
+        assert!(!coalescer.enqueue(0x200, 10));
+        assert!(!coalescer.enqueue(0x100, 3));
+        assert!(!coalescer.enqueue(0x200, 20));
+        assert!(!coalescer.enqueue(0x100, 4));
+        assert!(!coalescer.enqueue(0x100, 5));
+
+        // While the first callback is applying (5, 20), newer frames (6, 7)
+        // arrive on display 1; the coalescer schedules exactly one follow-up.
+        let mut delivered: Vec<Vec<(usize, u32)>> = Vec::new();
+        let mut rescheduled = 0usize;
+        coalescer.drain_one(
+            |mut batch| {
+                batch.sort_by_key(|(ptr, _)| *ptr);
+                delivered.push(batch);
+                assert!(!coalescer.enqueue(0x100, 6));
+                assert!(!coalescer.enqueue(0x100, 7));
+            },
+            || rescheduled += 1,
+        );
+        assert_eq!(rescheduled, 1);
+        assert!(coalescer.is_in_flight());
+        assert_eq!(delivered, vec![vec![(0x100, 5), (0x200, 20)]]);
+
+        // Follow-up delivers only the final frame 7 and releases `in_flight`.
+        coalescer.drain_one(|batch| delivered.push(batch), || rescheduled += 1);
+        assert_eq!(rescheduled, 1);
+        assert!(!coalescer.is_in_flight());
+        assert_eq!(
+            delivered,
+            vec![vec![(0x100, 5), (0x200, 20)], vec![(0x100, 7)]]
+        );
+
+        // Cancelling a disposed layer drops its pending update safely and lets
+        // the scheduled callback exit cleanly without touching the layer.
+        assert!(coalescer.enqueue(0x300, 99));
+        coalescer.cancel_layer(0x300);
+        let mut apply_calls = 0usize;
+        coalescer.drain_one(|_| apply_calls += 1, || rescheduled += 1);
+        assert_eq!(apply_calls, 0);
+        assert_eq!(rescheduled, 1);
+        assert!(!coalescer.is_in_flight());
+
+        // Subsequent frame after idle schedules again cleanly.
+        assert!(coalescer.enqueue(0x400, 123));
+        coalescer.drain_one(|batch| delivered.push(batch), || rescheduled += 1);
+        assert_eq!(delivered.last(), Some(&vec![(0x400, 123)]));
+        assert!(!coalescer.is_in_flight());
+    }
+
+    #[test]
+    fn resolve_pin_with_stack_queries_window_stack_at_most_once() {
+        // Zero target with no fallbacks skips without querying WindowServer.
+        assert_eq!(
+            resolve_pin_with_stack(
+                0,
+                &[],
+                || panic!("must not query stack for zero target with no fallbacks"),
+                || panic!("must not query frontmost pid"),
+            ),
+            ResolvedPinAction::Skip
+        );
+
+        // Live target uses one stack read and does not promote a fallback.
+        let mut stack_calls = 0usize;
+        let stack = vec![window(10, 42, 0), window(20, 99, 1)];
+        let action = resolve_pin_with_stack(
+            10,
+            &[("sessB".to_owned(), Some(20))],
+            || {
+                stack_calls += 1;
+                stack.clone()
+            },
+            || Some(99),
+        );
+        assert_eq!(stack_calls, 1);
+        assert_eq!(
+            action,
+            ResolvedPinAction::Order {
+                order: PinOrder::Above {
+                    target_wid: 10,
+                    raise_front: false,
+                },
+                promoted: None,
+            }
+        );
+
+        // Missing target falls back to a live pinned candidate in the same single stack read.
+        let mut fallback_stack_calls = 0usize;
+        let fallback_action = resolve_pin_with_stack(
+            999,
+            &[
+                ("sessA".to_owned(), Some(999)),
+                ("sessB".to_owned(), Some(20)),
+            ],
+            || {
+                fallback_stack_calls += 1;
+                stack.clone()
+            },
+            || Some(99),
+        );
+        assert_eq!(fallback_stack_calls, 1);
+        assert_eq!(
+            fallback_action,
+            ResolvedPinAction::Order {
+                order: PinOrder::Above {
+                    target_wid: 20,
+                    raise_front: true,
+                },
+                promoted: Some("sessB".to_owned()),
+            }
+        );
+
+        // Missing target with only a standalone fallback raises unpinned in one stack read.
+        let mut standalone_calls = 0usize;
+        let standalone = resolve_pin_with_stack(
+            999,
+            &[("sessC".to_owned(), None)],
+            || {
+                standalone_calls += 1;
+                stack
+            },
+            || panic!("standalone fallback does not need frontmost pid"),
+        );
+        assert_eq!(standalone_calls, 1);
+        assert_eq!(
+            standalone,
+            ResolvedPinAction::RaiseUnpinned {
+                promoted: "sessC".to_owned(),
+            }
+        );
     }
 }

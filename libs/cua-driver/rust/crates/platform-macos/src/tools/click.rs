@@ -46,6 +46,84 @@ use super::action_common::{
 use super::pixel_route::PixelClickRoute;
 use super::ToolState;
 
+/// Threshold above which `click` emits a `warn`-level timing summary.
+/// Fast clicks stay at `debug` level; `ActionResult` enforces a closed output
+/// schema (`additionalProperties: false`), so `timings_ms` is emitted via
+/// structured tracing rather than added to `structured_content`.
+const SLOW_CLICK_LOG_MS: u64 = 1_000;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+struct ClickTimings {
+    aim: u64,
+    menu_check: u64,
+    hit_test: u64,
+    popup_and_route: u64,
+    focus_enter: u64,
+    deliver: u64,
+    focus_restore: u64,
+    watch_detect: u64,
+    total: u64,
+}
+
+fn elapsed_ms(started: std::time::Instant) -> u64 {
+    started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+fn should_log_slow_click_timings(timings: &ClickTimings) -> bool {
+    timings.total > SLOW_CLICK_LOG_MS
+}
+
+fn log_click_timings(
+    pid: i32,
+    window_id: Option<u32>,
+    kind: &str,
+    foreground: bool,
+    ok: bool,
+    timings: &ClickTimings,
+) {
+    if should_log_slow_click_timings(timings) {
+        let timings_json = serde_json::to_string(timings).unwrap_or_default();
+        tracing::warn!(
+            pid,
+            window_id = ?window_id,
+            kind,
+            foreground,
+            ok,
+            aim_ms = timings.aim,
+            menu_check_ms = timings.menu_check,
+            hit_test_ms = timings.hit_test,
+            popup_and_route_ms = timings.popup_and_route,
+            focus_enter_ms = timings.focus_enter,
+            deliver_ms = timings.deliver,
+            focus_restore_ms = timings.focus_restore,
+            watch_detect_ms = timings.watch_detect,
+            total_ms = timings.total,
+            timings_ms = %timings_json,
+            "click timing summary"
+        );
+    } else if tracing::enabled!(tracing::Level::DEBUG) {
+        let timings_json = serde_json::to_string(timings).unwrap_or_default();
+        tracing::debug!(
+            pid,
+            window_id = ?window_id,
+            kind,
+            foreground,
+            ok,
+            aim_ms = timings.aim,
+            menu_check_ms = timings.menu_check,
+            hit_test_ms = timings.hit_test,
+            popup_and_route_ms = timings.popup_and_route,
+            focus_enter_ms = timings.focus_enter,
+            deliver_ms = timings.deliver,
+            focus_restore_ms = timings.focus_restore,
+            watch_detect_ms = timings.watch_detect,
+            total_ms = timings.total,
+            timings_ms = %timings_json,
+            "click timing summary"
+        );
+    }
+}
+
 /// The completed dispatch path, not proof of focus or the click's effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ElementPointerDelivery {
@@ -703,12 +781,24 @@ impl super::backend::Native {
                     recorded: _,
                 },
         } = input;
+        let call_started = std::time::Instant::now();
         if desktop {
             let point = point.expect("desktop click requires a point");
-            return self
-                .desktop_click(&call, point, &button, count, modifiers)
+            let mut timings = ClickTimings::default();
+            let result = self
+                .desktop_click(&call, point, &button, count, modifiers, &mut timings)
                 .await
                 .unwrap_or_else(|refusal| refusal);
+            timings.total = elapsed_ms(call_started);
+            log_click_timings(
+                0,
+                None,
+                "desktop",
+                true,
+                result.is_error != Some(true),
+                &timings,
+            );
+            return result;
         }
 
         let pid = pid as i32;
@@ -762,10 +852,46 @@ impl super::backend::Native {
             let state = self.state.clone();
             // The worker keeps the desktop lane and the retained element through
             // dispatch and handback, even if the async caller goes away.
+            let element_started = std::time::Instant::now();
             let (aim, origin, snapshot) = match spawn_blocking(move || click.run(&state)).await {
                 Ok(Ok(link)) => link,
-                Ok(Err(done)) => return done,
-                Err(e) => return ToolResult::error(format!("Task error: {e}")),
+                Ok(Err(done)) => {
+                    let deliver = elapsed_ms(element_started);
+                    let timings = ClickTimings {
+                        deliver,
+                        total: elapsed_ms(call_started),
+                        ..ClickTimings::default()
+                    };
+                    log_click_timings(
+                        pid,
+                        Some(wid),
+                        "element",
+                        delivery_mode.is_foreground(),
+                        done.is_error != Some(true),
+                        &timings,
+                    );
+                    return done;
+                }
+                Err(e) => {
+                    let timings = ClickTimings {
+                        deliver: elapsed_ms(element_started),
+                        total: elapsed_ms(call_started),
+                        ..ClickTimings::default()
+                    };
+                    log_click_timings(
+                        pid,
+                        Some(wid),
+                        "element",
+                        delivery_mode.is_foreground(),
+                        false,
+                        &timings,
+                    );
+                    return ToolResult::error(format!("Task error: {e}"));
+                }
+            };
+            let timings = ClickTimings {
+                aim: elapsed_ms(element_started),
+                ..ClickTimings::default()
             };
             let click = PixelClickRequest {
                 pid,
@@ -780,14 +906,36 @@ impl super::backend::Native {
                 element: Some(origin),
                 snapshot,
             };
-            return self.dispatch_pixel_click(click).await;
+            return self
+                .dispatch_pixel_click(click, "element_pixel", call_started, timings)
+                .await;
         }
 
         let point = point.expect("a click has an element or a point");
+        let aim_started = std::time::Instant::now();
         let aimed = self.aim_at_pixel(&call, pid, window_id, point, debug_image_out);
         let (aim, snapshot) = match aimed.await {
             Ok(aimed) => aimed,
-            Err(refusal) => return refusal,
+            Err(refusal) => {
+                let timings = ClickTimings {
+                    aim: elapsed_ms(aim_started),
+                    total: elapsed_ms(call_started),
+                    ..ClickTimings::default()
+                };
+                log_click_timings(
+                    pid,
+                    window_id,
+                    "pixel",
+                    delivery_mode.is_foreground(),
+                    false,
+                    &timings,
+                );
+                return refusal;
+            }
+        };
+        let timings = ClickTimings {
+            aim: elapsed_ms(aim_started),
+            ..ClickTimings::default()
         };
         let click = PixelClickRequest {
             pid,
@@ -802,7 +950,8 @@ impl super::backend::Native {
             element: None,
             snapshot,
         };
-        self.dispatch_pixel_click(click).await
+        self.dispatch_pixel_click(click, "pixel", call_started, timings)
+            .await
     }
 
     /// Click a point of the desktop screenshot, whatever window is there.
@@ -817,6 +966,7 @@ impl super::backend::Native {
         button: &str,
         count: usize,
         modifiers: Vec<String>,
+        timings: &mut ClickTimings,
     ) -> Result<ToolResult, ToolResult> {
         let (x, y) = match call.capture_id.as_deref() {
             Some(capture_id) => {
@@ -832,6 +982,8 @@ impl super::backend::Native {
             let cursor_key = super::cursor_tools::resolve_cursor_key(call);
             show_press(&self.state, &cursor_key, (x, y), None);
         }
+        crate::windows::invalidate_window_description_cache();
+        let deliver_started = std::time::Instant::now();
         let pointer = button_named(button).unwrap_or(PointerButton::Left);
         let prompt = call.prompt;
         let clicked = run_input("desktop-scope click", move || {
@@ -852,6 +1004,7 @@ impl super::backend::Native {
             )
         })
         .await;
+        timings.deliver = elapsed_ms(deliver_started);
         apps::invalidate_frontmost_pid_cache();
         clicked?;
         let button_label = match button {
@@ -956,13 +1109,37 @@ impl super::backend::Native {
     /// advertise no `AXPress`, so both paths use the same background
     /// focus-without-raise prologue, popup/occlusion refusals, foreground HID
     /// escalation, focus restoration, and honest unverifiable result contract.
-    async fn dispatch_pixel_click(&self, req: PixelClickRequest) -> ToolResult {
-        self.click_pixel(req)
+    async fn dispatch_pixel_click(
+        &self,
+        req: PixelClickRequest,
+        kind: &str,
+        call_started: std::time::Instant,
+        mut timings: ClickTimings,
+    ) -> ToolResult {
+        let pid = req.pid;
+        let window_id = req.aim.window.map(|(wid, _)| wid);
+        let foreground = req.delivery_mode.is_foreground() && window_id.is_some();
+        let result = self
+            .click_pixel(req, &mut timings)
             .await
-            .unwrap_or_else(|refusal| refusal)
+            .unwrap_or_else(|refusal| refusal);
+        timings.total = elapsed_ms(call_started);
+        log_click_timings(
+            pid,
+            window_id,
+            kind,
+            foreground,
+            result.is_error != Some(true),
+            &timings,
+        );
+        result
     }
 
-    async fn click_pixel(&self, req: PixelClickRequest) -> Result<ToolResult, ToolResult> {
+    async fn click_pixel(
+        &self,
+        req: PixelClickRequest,
+        timings: &mut ClickTimings,
+    ) -> Result<ToolResult, ToolResult> {
         let PixelClickRequest {
             pid,
             aim,
@@ -988,14 +1165,20 @@ impl super::backend::Native {
         // the cursor is already sandwiched correctly while it glides in.
         // Both PX deliveries below (AX hit-test and routed events) share
         // this glide, so the cursor shows whichever one lands the click.
-        if let Some(wid) = window_id.filter(|_| Dispatch::draw_cursor()) {
+        let pinned_window = if let Some(wid) = window_id.filter(|_| Dispatch::draw_cursor()) {
             overlay(cursor_overlay::OverlayCommand::PinAbove(wid.into()));
-        }
+            Some(wid)
+        } else {
+            None
+        };
 
         let mut under_point = None;
         if let Some(wid) = background_wid {
+            let menu_started = std::time::Instant::now();
             let context = button == "right";
-            under_point = refuse_menu_at(&mut snapshot, pid, wid, (x, y), context).await?;
+            let checked = refuse_menu_at(&mut snapshot, pid, wid, (x, y), context).await;
+            timings.menu_check = elapsed_ms(menu_started);
+            under_point = checked?;
         }
         if Dispatch::draw_cursor() {
             show_press(&self.state, &cursor_key, (x, y), None);
@@ -1011,9 +1194,12 @@ impl super::backend::Native {
         if let Some(wid) = background_wid
             .filter(|_| should_run_px_hit_test(origin.is_some(), &button, count, &modifiers))
         {
+            let hit_started = std::time::Instant::now();
             let focus_only = action == "focus";
-            match press_under_point(&mut snapshot, pid, wid, (x, y), focus_only, under_point).await
-            {
+            let pressed =
+                press_under_point(&mut snapshot, pid, wid, (x, y), focus_only, under_point).await;
+            timings.hit_test = elapsed_ms(hit_started);
+            match pressed {
                 Ok(result) => {
                     overlay(cursor_overlay::OverlayCommand::ClickPulse { x, y });
                     return Ok(result);
@@ -1035,11 +1221,19 @@ impl super::backend::Native {
 
         // The AX hit-test above presses a popup's own element when AX puts
         // it in this window (Chrome's omnibox rows). A routed event cannot.
+        let popup_route_started = std::time::Instant::now();
         if let Some(wid) = background_wid {
             snapshot.invalidate_on_screen_if_epoch_changed();
             let windows = std::mem::take(snapshot.on_screen_mut());
-            *snapshot.on_screen_mut() =
-                super::refuse_point_under_own_popup_with_windows(pid, wid, x, y, windows).await?;
+            let checked =
+                super::refuse_point_under_own_popup_with_windows(pid, wid, x, y, windows).await;
+            match checked {
+                Ok(windows) => *snapshot.on_screen_mut() = windows,
+                Err(refusal) => {
+                    timings.popup_and_route = elapsed_ms(popup_route_started);
+                    return Err(refusal);
+                }
+            }
         }
         // Background delivery cannot satisfy a toolkit that reads the
         // hardware pointer; refuse before any activation or dispatch.
@@ -1048,7 +1242,10 @@ impl super::backend::Native {
         } else {
             super::pixel_route::PointerGesture::Other
         };
-        let route = super::pixel_route::resolve(pid, fg, window_id, "mouse_click", gesture).await?;
+        let resolved_route =
+            super::pixel_route::resolve(pid, fg, window_id, "mouse_click", gesture).await;
+        timings.popup_and_route = elapsed_ms(popup_route_started);
+        let route = resolved_route?;
         let activation_policy = pixel_activation_policy(&button, fg, window_id.is_some(), route);
 
         // A pixel click can land on a "Sign In" button that opens a sheet or a
@@ -1079,6 +1276,7 @@ impl super::backend::Native {
 
         // A raw click can open a menu (a popup drawn without AX, a canvas
         // context menu); keep the user's key focus if it does.
+        let focus_enter_started = std::time::Instant::now();
         let key_focus = if fg || current_front == Some(pid) {
             None
         } else {
@@ -1095,6 +1293,7 @@ impl super::backend::Native {
                 .and_then(|wid| snapshot.cached_window_description(wid))
                 .is_some_and(|window| window.pid == pid),
             focused_window: snapshot.cached_focused_window().map(|window| window.own),
+            pinned_window,
         };
         let mut focus = None;
         if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
@@ -1111,12 +1310,14 @@ impl super::backend::Native {
                 focus = match entered.await {
                     Ok(focus) => Some(focus),
                     Err(refusal) => {
+                        timings.focus_enter = elapsed_ms(focus_enter_started);
                         restore_focus(None, key_focus).await;
                         return Err(refusal);
                     }
                 };
             }
         }
+        timings.focus_enter = elapsed_ms(focus_enter_started);
         let focus_without_raise = focus.as_ref().is_some_and(|focus| focus.without_raise);
         if focus_without_raise {
             // Focus-without-raise posted an activation record and slept to let
@@ -1155,6 +1356,8 @@ impl super::backend::Native {
             known_front,
             focus_without_raise,
         );
+        crate::windows::invalidate_window_description_cache();
+        let deliver_started = std::time::Instant::now();
         let result = KEY_FOCUS
             .suppressed_with_front(
                 (activation_policy == PixelActivationPolicy::SuppressTarget).then_some(pid),
@@ -1165,10 +1368,15 @@ impl super::backend::Native {
                 || spawn_blocking(move || post.deliver()),
             )
             .await;
+        timings.deliver = elapsed_ms(deliver_started);
 
         apps::invalidate_frontmost_pid_cache();
+        let restore_started = std::time::Instant::now();
         restore_focus(focus, key_focus).await;
+        timings.focus_restore = elapsed_ms(restore_started);
+        let watch_started = std::time::Instant::now();
         let changes = watch.detect_async().await;
+        timings.watch_detect = elapsed_ms(watch_started);
         apps::invalidate_frontmost_pid_cache();
 
         let result = result.map_err(|e| ToolResult::error(format!("Task error: {e}")))?;
@@ -4150,5 +4358,35 @@ mod tests {
         .structured_content
         .expect("structured refusal");
         assert_eq!(mismatch_body["code"], "window_pid_mismatch");
+    }
+
+    #[test]
+    fn click_timings_serialize_and_gate_slow_warning() {
+        let fast = ClickTimings {
+            aim: 4,
+            menu_check: 2,
+            hit_test: 8,
+            popup_and_route: 3,
+            focus_enter: 5,
+            deliver: 6,
+            focus_restore: 51,
+            watch_detect: 1,
+            total: SLOW_CLICK_LOG_MS,
+        };
+        assert!(!should_log_slow_click_timings(&fast));
+        let rendered = serde_json::to_value(fast).expect("serialize click timings");
+        assert_eq!(rendered["aim"], 4);
+        assert_eq!(rendered["popup_and_route"], 3);
+        assert_eq!(rendered["focus_enter"], 5);
+        assert_eq!(rendered["deliver"], 6);
+        assert_eq!(rendered["focus_restore"], 51);
+        assert_eq!(rendered["watch_detect"], 1);
+        assert_eq!(rendered["total"], SLOW_CLICK_LOG_MS);
+
+        let slow = ClickTimings {
+            total: SLOW_CLICK_LOG_MS + 1,
+            ..fast
+        };
+        assert!(should_log_slow_click_timings(&slow));
     }
 }

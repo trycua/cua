@@ -82,6 +82,7 @@ pub(crate) struct WindowEnumeration {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WindowCacheFence {
     all_generation: u64,
+    list_generation: u64,
     window_event_seq: u64,
     snapshot_seq: u64,
 }
@@ -89,6 +90,7 @@ struct WindowCacheFence {
 #[derive(Debug, Clone)]
 pub(crate) struct WindowCacheStamp {
     fence: WindowCacheFence,
+    extra_list_fence: Option<WindowCacheFence>,
     window_ids: Vec<u32>,
 }
 
@@ -128,10 +130,24 @@ pub(crate) const WINDOW_DESCRIPTION_CACHE_OBSERVED_TTL: Duration =
     crate::capture::SHAREABLE_CONTENT_CACHE_TTL;
 /// Maximum number of cached `WindowDescription` entries retained (LRU eviction).
 pub(crate) const WINDOW_DESCRIPTION_CACHE_CAPACITY: usize = 64;
+/// Short observer-backed coalesce window for complete ordered window-list
+/// snapshots shared across `list_windows` and
+/// `px_frame::resolve_or_refuse_with_on_screen`. Only used once display,
+/// `NSWorkspace`, and active-Space observers are installed, and invalidated
+/// immediately on any window/app/focus/space/display event, `DesktopState`
+/// epoch change, or mutation.
+pub(crate) const WINDOW_LIST_SNAPSHOT_TTL: Duration = Duration::from_millis(500);
 /// Upper bound on retained per-window invalidation sequence entries. Evicting
 /// the oldest entry advances `min_evicted_window_event_seq` so older in-flight
 /// batches still fail closed instead of growing memory without bound.
 const WINDOW_GENERATION_CACHE_CAPACITY: usize = WINDOW_DESCRIPTION_CACHE_CAPACITY * 16;
+
+type DesktopEpochStamp = (bool, u64, u64);
+
+fn current_desktop_epoch() -> DesktopEpochStamp {
+    let snap = cua_driver_core::desktop_state::desktop().snapshot();
+    (snap.connected, snap.windows_epoch, snap.epoch)
+}
 
 #[cfg(test)]
 pub(crate) static WINDOW_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -164,18 +180,29 @@ struct CachedWindowDescription {
     snapshot_seq: u64,
 }
 
+#[derive(Clone)]
+struct CachedWindowList {
+    descriptions: std::sync::Arc<[WindowDescription]>,
+    recorded_at: Instant,
+    fence: WindowCacheFence,
+    desktop_epoch: DesktopEpochStamp,
+}
+
 struct WindowDescriptionCache {
     ttl: Duration,
     observed_ttl: Duration,
     observers_installed: bool,
     capacity: usize,
     all_generation: u64,
+    list_generation: u64,
     window_event_seq: u64,
     min_evicted_window_event_seq: u64,
     window_generations: HashMap<u32, u64>,
     next_seq: u64,
     next_snapshot_seq: u64,
     entries: HashMap<u32, CachedWindowDescription>,
+    full_list: Option<CachedWindowList>,
+    on_screen_list: Option<CachedWindowList>,
 }
 
 impl WindowDescriptionCache {
@@ -190,12 +217,15 @@ impl WindowDescriptionCache {
             observers_installed: false,
             capacity,
             all_generation: 0,
+            list_generation: 0,
             window_event_seq: 0,
             min_evicted_window_event_seq: 0,
             window_generations: HashMap::new(),
             next_seq: 0,
             next_snapshot_seq: 0,
             entries: HashMap::new(),
+            full_list: None,
+            on_screen_list: None,
         }
     }
 
@@ -226,6 +256,7 @@ impl WindowDescriptionCache {
     fn alloc_snapshot_seq(&mut self) -> u64 {
         let Some(next) = self.next_snapshot_seq.checked_add(1) else {
             self.all_generation = self.all_generation.wrapping_add(1);
+            self.invalidate_lists();
             self.window_event_seq = 0;
             self.min_evicted_window_event_seq = 0;
             self.window_generations.clear();
@@ -241,9 +272,23 @@ impl WindowDescriptionCache {
         let snapshot_seq = self.alloc_snapshot_seq();
         WindowCacheFence {
             all_generation: self.all_generation,
+            list_generation: self.list_generation,
             window_event_seq: self.window_event_seq,
             snapshot_seq,
         }
+    }
+
+    fn is_list_fence_valid(&self, expected: WindowCacheFence) -> bool {
+        self.observers_installed
+            && self.all_generation == expected.all_generation
+            && self.list_generation == expected.list_generation
+            && self.window_event_seq == expected.window_event_seq
+    }
+
+    fn invalidate_lists(&mut self) {
+        self.list_generation = self.list_generation.wrapping_add(1);
+        self.full_list = None;
+        self.on_screen_list = None;
     }
 
     fn window_token(&self, window_id: u32) -> (u64, u64) {
@@ -268,6 +313,7 @@ impl WindowDescriptionCache {
 
     fn invalidate_all(&mut self) {
         self.all_generation = self.all_generation.wrapping_add(1);
+        self.invalidate_lists();
         self.entries.clear();
         self.window_generations.clear();
         self.min_evicted_window_event_seq = self.window_event_seq;
@@ -276,6 +322,7 @@ impl WindowDescriptionCache {
     fn bump_window_generation(&mut self, window_id: u32) -> bool {
         let Some(next) = self.window_event_seq.checked_add(1) else {
             self.all_generation = self.all_generation.wrapping_add(1);
+            self.invalidate_lists();
             self.window_event_seq = 0;
             self.min_evicted_window_event_seq = 0;
             self.window_generations.clear();
@@ -299,6 +346,7 @@ impl WindowDescriptionCache {
     }
 
     fn invalidate_window(&mut self, window_id: u32) {
+        self.invalidate_lists();
         if self.bump_window_generation(window_id) {
             self.entries.remove(&window_id);
         }
@@ -345,12 +393,22 @@ impl WindowDescriptionCache {
                 .entries
                 .get(&description.window_id)
                 .is_none_or(|existing| existing.snapshot_seq <= expected_fence.snapshot_seq)
+                && self.entries.remove(&description.window_id).is_some()
             {
-                self.entries.remove(&description.window_id);
+                self.invalidate_lists();
             }
             return;
         }
-        self.insert_unchecked(description, expected_fence.snapshot_seq, now);
+        let changed = match self.entries.get(&description.window_id) {
+            Some(existing) if existing.snapshot_seq <= expected_fence.snapshot_seq => {
+                existing.description != description
+            }
+            Some(_) => false,
+            None => self.list_lacks_window(description.window_id, expected_fence.snapshot_seq),
+        };
+        if self.insert_unchecked(description, expected_fence.snapshot_seq, now) && changed {
+            self.invalidate_lists();
+        }
     }
 
     fn insert_batch_at(
@@ -428,6 +486,84 @@ impl WindowDescriptionCache {
             if let Some(entry) = self.entries.get_mut(&window_id) {
                 if entry.snapshot_seq <= expected_fence.snapshot_seq && now > entry.inserted_at {
                     entry.inserted_at = now;
+                }
+            }
+        }
+        self.refresh_list_timestamp_at(expected_fence, now);
+    }
+
+    fn list_lacks_window(&self, window_id: u32, snapshot_seq: u64) -> bool {
+        [self.full_list.as_ref(), self.on_screen_list.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|list| {
+                list.fence.snapshot_seq < snapshot_seq
+                    && !list.descriptions.iter().any(|d| d.window_id == window_id)
+            })
+    }
+
+    fn record_list_at(
+        &mut self,
+        on_screen_only: bool,
+        descriptions: std::sync::Arc<[WindowDescription]>,
+        expected_fence: WindowCacheFence,
+        desktop_epoch: DesktopEpochStamp,
+        now: Instant,
+    ) -> bool {
+        if descriptions.is_empty() || !self.is_list_fence_valid(expected_fence) {
+            return false;
+        }
+        let slot = if on_screen_only {
+            &mut self.on_screen_list
+        } else {
+            &mut self.full_list
+        };
+        if slot
+            .as_ref()
+            .is_some_and(|existing| existing.fence.snapshot_seq > expected_fence.snapshot_seq)
+        {
+            return false;
+        }
+        *slot = Some(CachedWindowList {
+            descriptions,
+            recorded_at: now,
+            fence: expected_fence,
+            desktop_epoch,
+        });
+        true
+    }
+
+    fn get_list_at(
+        &self,
+        on_screen_only: bool,
+        desktop_epoch: DesktopEpochStamp,
+        now: Instant,
+    ) -> Option<std::sync::Arc<[WindowDescription]>> {
+        if !self.observers_installed {
+            return None;
+        }
+        let entry = if on_screen_only {
+            self.on_screen_list.as_ref()?
+        } else {
+            self.full_list.as_ref()?
+        };
+        if entry.desktop_epoch != desktop_epoch {
+            return None;
+        }
+        let age = now
+            .checked_duration_since(entry.recorded_at)
+            .unwrap_or(Duration::ZERO);
+        (age < WINDOW_LIST_SNAPSHOT_TTL).then(|| std::sync::Arc::clone(&entry.descriptions))
+    }
+
+    fn refresh_list_timestamp_at(&mut self, expected_fence: WindowCacheFence, now: Instant) {
+        if !self.is_list_fence_valid(expected_fence) {
+            return;
+        }
+        for slot in [&mut self.full_list, &mut self.on_screen_list] {
+            if let Some(entry) = slot.as_mut() {
+                if entry.fence == expected_fence && now > entry.recorded_at {
+                    entry.recorded_at = now;
                 }
             }
         }
@@ -588,29 +724,42 @@ fn record_window_description(description: &WindowDescription, expected_fence: Wi
     lock_window_description_cache().insert_at(description.clone(), expected_fence, now);
 }
 
-fn record_window_descriptions(
+fn record_window_descriptions_and_list(
     descriptions: Vec<WindowDescription>,
     expected_fence: WindowCacheFence,
     full_snapshot_ids: Option<&std::collections::HashSet<u32>>,
-) {
-    if descriptions.is_empty() && full_snapshot_ids.is_none() {
-        return;
+    list: Option<(bool, std::sync::Arc<[WindowDescription]>, DesktopEpochStamp)>,
+) -> bool {
+    if descriptions.is_empty() && full_snapshot_ids.is_none() && list.is_none() {
+        return false;
     }
     let now = Instant::now();
-    lock_window_description_cache().insert_batch_at(
-        descriptions,
-        expected_fence,
-        now,
-        full_snapshot_ids,
-    );
+    let mut cache = lock_window_description_cache();
+    if !descriptions.is_empty() || full_snapshot_ids.is_some() {
+        cache.insert_batch_at(descriptions, expected_fence, now, full_snapshot_ids);
+    }
+    match list {
+        Some((on_screen_only, items, desktop_epoch)) => {
+            cache.record_list_at(on_screen_only, items, expected_fence, desktop_epoch, now)
+        }
+        None => false,
+    }
 }
 
 fn refresh_window_description_timestamps(stamp: &WindowCacheStamp) {
-    if stamp.window_ids.is_empty() {
-        return;
-    }
     let now = Instant::now();
-    lock_window_description_cache().refresh_timestamps_at(stamp.fence, &stamp.window_ids, now);
+    let mut cache = lock_window_description_cache();
+    cache.refresh_timestamps_at(stamp.fence, &stamp.window_ids, now);
+    if let Some(extra_fence) = stamp.extra_list_fence {
+        cache.refresh_list_timestamp_at(extra_fence, now);
+    }
+}
+
+/// Discard cached full/on-screen window-list snapshots and advance
+/// `list_generation` without flushing per-window ownership entries (used when
+/// focus/activation changes may alter z-order without changing window PIDs).
+pub(crate) fn invalidate_window_list_snapshots() {
+    lock_window_description_cache().invalidate_lists();
 }
 
 /// Immediately discard all cached `WindowDescription` entries and advance the
@@ -637,6 +786,13 @@ pub(crate) struct InvalidateWindowCacheGuard;
 impl InvalidateWindowCacheGuard {
     pub(crate) fn new() -> Self {
         invalidate_window_description_cache();
+        Self
+    }
+
+    /// Invalidate only when the guard drops (on return, cancellation, or
+    /// unwind), allowing pre-action framing to reuse a fresh observer-backed
+    /// window-list snapshot while still flushing the cache once the action ends.
+    pub(crate) fn on_drop() -> Self {
         Self
     }
 }
@@ -675,7 +831,11 @@ pub(crate) fn seed_expired_descriptions_with_stamp_for_test(
     let window_ids: Vec<u32> = descriptions.iter().map(|d| d.window_id).collect();
     let past = Instant::now() - (cache.effective_ttl() + Duration::from_secs(1));
     cache.insert_batch_at(descriptions, fence, past, None);
-    WindowCacheStamp { fence, window_ids }
+    WindowCacheStamp {
+        fence,
+        extra_list_fence: None,
+        window_ids,
+    }
 }
 
 // ── Internal CGWindowInfo parsing ─────────────────────────────────────────────
@@ -814,10 +974,29 @@ pub(crate) fn pid_layer0_windows_with_space_snapshot(pid: i32) -> WindowEnumerat
         true,
         false,
         true,
+        false,
     )
 }
 
 pub(crate) fn pid_windows_with_space_snapshot(pid: i32, on_screen_only: bool) -> WindowEnumeration {
+    pid_windows_with_space_snapshot_inner(pid, on_screen_only, false)
+}
+
+/// Like [`pid_windows_with_space_snapshot`], reusing a fresh observer-backed
+/// `WindowDescriptionCache` list snapshot when available (and querying live
+/// whenever the cached snapshot holds no windows for `pid`).
+pub(crate) fn shared_pid_windows_with_space_snapshot(
+    pid: i32,
+    on_screen_only: bool,
+) -> WindowEnumeration {
+    pid_windows_with_space_snapshot_inner(pid, on_screen_only, true)
+}
+
+fn pid_windows_with_space_snapshot_inner(
+    pid: i32,
+    on_screen_only: bool,
+    reuse_cached_list: bool,
+) -> WindowEnumeration {
     let on_screen = if on_screen_only {
         kCGWindowListOptionOnScreenOnly
     } else {
@@ -830,6 +1009,7 @@ pub(crate) fn pid_windows_with_space_snapshot(pid: i32, on_screen_only: bool) ->
         true,
         true,
         !on_screen_only,
+        reuse_cached_list,
     )
 }
 
@@ -1256,18 +1436,35 @@ impl ActionWindowSnapshot {
     }
 
     /// Discard cached state after a sleeping or mutating step (AX mutation,
-    /// focus-without-raise activation, key-scope record post, or retry pause).
+    /// focus-without-raise activation, key-scope record post, or retry pause),
+    /// and flush the process-wide `WindowDescriptionCache` so subsequent reads
+    /// cannot reuse pre-mutation window lists or descriptions.
     pub(crate) fn invalidate_after_mutation(&mut self) {
         self.descriptions.clear();
         self.front_process = None;
         self.on_screen.clear();
         self.focused_window = None;
+        invalidate_window_description_cache();
     }
 }
 
 /// Every on-screen window, front to back, as WindowServer describes it.
 pub(crate) fn on_screen_descriptions() -> Vec<WindowDescription> {
     descriptions(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements)
+}
+
+/// Like [`on_screen_descriptions`], reusing a fresh observer-backed on-screen
+/// `WindowDescriptionCache` snapshot when available for the current
+/// `DesktopState` epoch and falling back to a live read otherwise.
+pub(crate) fn shared_on_screen_descriptions() -> Vec<WindowDescription> {
+    ensure_window_description_observers();
+    let desktop_epoch = current_desktop_epoch();
+    if let Some(cached) =
+        lock_window_description_cache().get_list_at(true, desktop_epoch, Instant::now())
+    {
+        return cached.to_vec();
+    }
+    on_screen_descriptions()
 }
 
 /// Frontmost on-screen layer-0 window id of `pid` from a front-to-back
@@ -1282,40 +1479,62 @@ pub(crate) fn frontmost_visible_layer0_window_id(
         .map(|w| w.window_id)
 }
 
+fn is_standard_list_options(options: u32) -> bool {
+    options == kCGWindowListExcludeDesktopElements
+        || options == (kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements)
+}
+
 /// Every window `options` selects, as WindowServer describes it.
 fn descriptions(options: u32) -> Vec<WindowDescription> {
+    descriptions_with_fence(options).0
+}
+
+fn descriptions_with_fence(options: u32) -> (Vec<WindowDescription>, Option<WindowCacheFence>) {
     use core_foundation::{
         array::CFArray,
         base::{CFTypeRef, TCFType},
     };
-    let cache_fence = (options & kCGWindowListExcludeDesktopElements != 0).then(|| {
+    let cache_ctx = (options & kCGWindowListExcludeDesktopElements != 0).then(|| {
         ensure_window_description_observers();
-        window_description_cache_fence()
+        let desktop_epoch = current_desktop_epoch();
+        (window_description_cache_fence(), desktop_epoch)
     });
     #[cfg(test)]
     THREAD_FULL_WINDOW_LIST_CALLS.with(|c| c.set(c.get() + 1));
     let raw_ref = unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) };
     if raw_ref.is_null() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let raw: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(raw_ref as _) };
     let parsed: Vec<WindowDescription> = raw
         .iter()
         .filter_map(|item| parse_description(*item))
         .collect();
-    if let Some(fence) = cache_fence {
-        let track_full_snapshot = options == kCGWindowListExcludeDesktopElements
-            && lock_window_description_cache().len_raw() > 0;
+    let mut recorded_fence = None;
+    if let Some((fence, desktop_epoch)) = cache_ctx {
+        let (has_entries, observers_installed) = {
+            let cache = lock_window_description_cache();
+            (cache.len_raw() > 0, cache.observers_installed)
+        };
+        let track_full_snapshot = options == kCGWindowListExcludeDesktopElements && has_entries;
         let (batch, full_snapshot_ids) = collect_description_cache_batch(
             &parsed,
             track_full_snapshot,
             WINDOW_DESCRIPTION_CACHE_CAPACITY,
         );
-        if !batch.is_empty() || full_snapshot_ids.is_some() {
-            record_window_descriptions(batch, fence, full_snapshot_ids.as_ref());
+        let list = (observers_installed && is_standard_list_options(options) && !parsed.is_empty())
+            .then(|| {
+                (
+                    options & kCGWindowListOptionOnScreenOnly != 0,
+                    std::sync::Arc::from(parsed.as_slice()),
+                    desktop_epoch,
+                )
+            });
+        if record_window_descriptions_and_list(batch, fence, full_snapshot_ids.as_ref(), list) {
+            recorded_fence = Some(fence);
         }
     }
-    parsed
+    (parsed, recorded_fence)
 }
 
 fn collect_description_cache_batch(
@@ -1673,8 +1892,9 @@ impl LayerFilter {
 }
 
 /// The windows `list_windows` reports without a pid: normal windows and
-/// modal panels, with the Space snapshot.
-pub(crate) fn listed_windows_with_space_snapshot(on_screen_only: bool) -> WindowEnumeration {
+/// modal panels, with the Space snapshot, sharing a fresh observer-backed
+/// `WindowDescriptionCache` list snapshot when available.
+pub(crate) fn shared_listed_windows_with_space_snapshot(on_screen_only: bool) -> WindowEnumeration {
     let on_screen = if on_screen_only {
         kCGWindowListOptionOnScreenOnly
     } else {
@@ -1687,6 +1907,7 @@ pub(crate) fn listed_windows_with_space_snapshot(on_screen_only: bool) -> Window
         true,
         true,
         !on_screen_only,
+        true,
     )
 }
 
@@ -1825,7 +2046,7 @@ fn enumerate_windows(
     pid_filter: Option<i32>,
     spaces: bool,
 ) -> WindowEnumeration {
-    enumerate_windows_inner(options, layers, pid_filter, spaces, true, false)
+    enumerate_windows_inner(options, layers, pid_filter, spaces, true, false, false)
 }
 
 fn should_fetch_live_z_order(options: u32, live_z_order: bool) -> bool {
@@ -1862,6 +2083,37 @@ fn accumulate_cache_candidate(
     }
 }
 
+fn window_info_from_description(description: WindowDescription) -> WindowInfo {
+    WindowInfo {
+        window_id: description.window_id,
+        pid: description.pid,
+        app_name: description.app_name,
+        title: description.title,
+        bounds: description.bounds,
+        layer: description.layer,
+        z_index: None,
+        is_on_screen: description.is_on_screen,
+        current_space_id: None,
+        on_current_space: None,
+        space_ids: None,
+        kind: WindowKind::Normal,
+    }
+}
+
+/// Filter out a cached list snapshot when `pid_filter` is present and the
+/// snapshot contains no windows for that PID, so callers polling for a newly
+/// launched app's first window always read live from WindowServer.
+fn cached_list_matches_pid_filter(
+    cached: Option<std::sync::Arc<[WindowDescription]>>,
+    pid_filter: Option<i32>,
+) -> Option<std::sync::Arc<[WindowDescription]>> {
+    match (cached, pid_filter) {
+        (Some(list), Some(wanted)) if !list.iter().any(|d| d.pid == wanted) => None,
+        (cached, _) => cached,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn enumerate_windows_inner(
     options: u32,
     layers: LayerFilter,
@@ -1869,6 +2121,7 @@ fn enumerate_windows_inner(
     spaces: bool,
     live_z_order: bool,
     retain_all_descriptions: bool,
+    reuse_cached_list: bool,
 ) -> WindowEnumeration {
     use core_foundation::{
         array::CFArray,
@@ -1883,86 +2136,136 @@ fn enumerate_windows_inner(
         .and_then(|query| query.current_space_id());
 
     ensure_window_description_observers();
-    let cache_fence = window_description_cache_fence();
-    #[cfg(test)]
-    THREAD_FULL_WINDOW_LIST_CALLS.with(|c| c.set(c.get() + 1));
-    let raw_ref = unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) };
-    if raw_ref.is_null() {
-        return WindowEnumeration {
-            windows: vec![],
-            current_space_id,
-            all_descriptions: None,
-            cache_stamp: None,
-        };
-    }
+    let on_screen_only = options & kCGWindowListOptionOnScreenOnly != 0;
+    let is_standard_list = is_standard_list_options(options);
+    let desktop_epoch = current_desktop_epoch();
+    let retain_all = should_retain_all_descriptions(options, retain_all_descriptions);
 
-    let raw: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(raw_ref as _) };
+    let cached_list = if reuse_cached_list && is_standard_list {
+        cached_list_matches_pid_filter(
+            lock_window_description_cache().get_list_at(
+                on_screen_only,
+                desktop_epoch,
+                Instant::now(),
+            ),
+            pid_filter,
+        )
+    } else {
+        None
+    };
+
     let mut results = Vec::new();
     let mut cache_on_screen = Vec::new();
     let mut cache_off_screen = Vec::new();
-    let track_full_snapshot = pid_filter.is_none()
-        && options & kCGWindowListOptionOnScreenOnly == 0
-        && options & kCGWindowListExcludeDesktopElements != 0
-        && lock_window_description_cache().len_raw() > 0;
-    let mut full_snapshot_ids =
-        track_full_snapshot.then(|| std::collections::HashSet::with_capacity(raw.len() as usize));
-    let mut all_descriptions = should_retain_all_descriptions(options, retain_all_descriptions)
-        .then(|| Vec::with_capacity(raw.len() as usize));
+    let mut full_snapshot_ids = None;
+    let mut all_descriptions = None;
+    let mut parsed_for_cache: Option<Vec<WindowDescription>> = None;
+    let mut cache_fence = None;
 
-    for item in raw.iter() {
-        let Some(description) = parse_description(*item) else {
-            continue;
-        };
-        let admitted = layers.admits(&description)
-            && pid_filter.is_none_or(|wanted| wanted == description.pid);
-        accumulate_cache_candidate(
-            &description,
-            admitted,
-            full_snapshot_ids.as_mut(),
-            &mut cache_on_screen,
-            &mut cache_off_screen,
-            WINDOW_DESCRIPTION_CACHE_CAPACITY,
-        );
-        if let Some(all) = &mut all_descriptions {
+    if let Some(cached) = cached_list {
+        for description in cached.iter() {
+            let admitted = layers.admits(description)
+                && pid_filter.is_none_or(|wanted| wanted == description.pid);
             if admitted {
-                all.push(description.clone());
-            } else {
-                all.push(description);
+                results.push(window_info_from_description(description.clone()));
+            }
+        }
+        if retain_all {
+            all_descriptions = Some(cached.to_vec());
+        }
+    } else {
+        let fence = window_description_cache_fence();
+        cache_fence = Some(fence);
+        #[cfg(test)]
+        THREAD_FULL_WINDOW_LIST_CALLS.with(|c| c.set(c.get() + 1));
+        let raw_ref = unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) };
+        if raw_ref.is_null() {
+            return WindowEnumeration {
+                windows: vec![],
+                current_space_id,
+                all_descriptions: None,
+                cache_stamp: None,
+            };
+        }
+
+        let raw: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(raw_ref as _) };
+        let (has_entries, observers_installed) = {
+            let cache = lock_window_description_cache();
+            (cache.len_raw() > 0, cache.observers_installed)
+        };
+        let track_full_snapshot = pid_filter.is_none()
+            && !on_screen_only
+            && options & kCGWindowListExcludeDesktopElements != 0
+            && has_entries;
+        full_snapshot_ids = track_full_snapshot
+            .then(|| std::collections::HashSet::with_capacity(raw.len() as usize));
+        let capture_all = retain_all || (is_standard_list && observers_installed);
+        let mut captured_all = capture_all.then(|| Vec::with_capacity(raw.len() as usize));
+
+        for item in raw.iter() {
+            let Some(description) = parse_description(*item) else {
+                continue;
+            };
+            let admitted = layers.admits(&description)
+                && pid_filter.is_none_or(|wanted| wanted == description.pid);
+            accumulate_cache_candidate(
+                &description,
+                admitted,
+                full_snapshot_ids.as_mut(),
+                &mut cache_on_screen,
+                &mut cache_off_screen,
+                WINDOW_DESCRIPTION_CACHE_CAPACITY,
+            );
+            if let Some(all) = &mut captured_all {
+                if admitted {
+                    all.push(description.clone());
+                } else {
+                    all.push(description);
+                    continue;
+                }
+            } else if !admitted {
                 continue;
             }
-        } else if !admitted {
-            continue;
+            results.push(window_info_from_description(description));
         }
-        let WindowDescription {
-            window_id,
-            pid,
-            app_name,
-            title,
-            bounds,
-            layer,
-            is_on_screen,
-            ..
-        } = description;
 
-        results.push(WindowInfo {
-            window_id,
-            pid,
-            app_name,
-            title,
-            bounds,
-            layer,
-            z_index: None,
-            is_on_screen,
-            current_space_id: None,
-            on_current_space: None,
-            space_ids: None,
-            kind: WindowKind::Normal,
-        });
+        if let Some(all) = captured_all {
+            if is_standard_list && observers_installed && !all.is_empty() {
+                if retain_all {
+                    all_descriptions = Some(all.clone());
+                }
+                parsed_for_cache = Some(all);
+            } else if retain_all {
+                all_descriptions = Some(all);
+            }
+        }
     }
 
+    let mut extra_list_fence = None;
     if live_z_order {
         let live_front_to_back = if should_fetch_live_z_order(options, live_z_order) {
-            on_screen_window_ids(options)
+            if reuse_cached_list && options == kCGWindowListExcludeDesktopElements {
+                let (cached_on_screen, observers_installed) = {
+                    let cache = lock_window_description_cache();
+                    (
+                        cache.get_list_at(true, desktop_epoch, Instant::now()),
+                        cache.observers_installed,
+                    )
+                };
+                if let Some(list) = cached_on_screen {
+                    list.iter().map(|w| w.window_id).collect()
+                } else if observers_installed {
+                    let (list, fence) = descriptions_with_fence(
+                        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+                    );
+                    extra_list_fence = fence;
+                    list.into_iter().map(|w| w.window_id).collect()
+                } else {
+                    on_screen_window_ids(options)
+                }
+            } else {
+                on_screen_window_ids(options)
+            }
         } else {
             results.iter().map(|w| w.window_id).collect()
         };
@@ -1990,14 +2293,24 @@ fn enumerate_windows_inner(
     // Stamp the cache after z-order and Space metadata resolution complete so
     // slow post-enumeration queries do not consume the TTL before returning;
     // `cache_fence` still guards against any concurrent invalidation.
+    // Cache hits intentionally return `cache_stamp: None` so repeated reads
+    // never extend the snapshot TTL indefinitely.
     let mut cache_stamp = None;
-    if !cache_on_screen.is_empty() || !cache_off_screen.is_empty() || full_snapshot_ids.is_some() {
+    if let Some(fence) = cache_fence {
         cache_on_screen.extend(cache_off_screen);
         let window_ids: Vec<u32> = cache_on_screen.iter().map(|d| d.window_id).collect();
-        record_window_descriptions(cache_on_screen, cache_fence, full_snapshot_ids.as_ref());
-        if !window_ids.is_empty() {
+        let list = parsed_for_cache
+            .map(|items| (on_screen_only, std::sync::Arc::from(items), desktop_epoch));
+        let recorded_list = record_window_descriptions_and_list(
+            cache_on_screen,
+            fence,
+            full_snapshot_ids.as_ref(),
+            list,
+        );
+        if !window_ids.is_empty() || recorded_list || extra_list_fence.is_some() {
             cache_stamp = Some(WindowCacheStamp {
-                fence: cache_fence,
+                fence,
+                extra_list_fence,
                 window_ids,
             });
         }
@@ -3787,6 +4100,9 @@ mod tests {
             is_on_screen: true,
             alpha: 1.0,
         };
+        let _serial = WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut snap = ActionWindowSnapshot::default();
         assert_eq!(snap.cached_front_process_pid(), None);
         assert_eq!(snap.cached_window_description(42), None);
@@ -3879,6 +4195,9 @@ mod tests {
 
     #[test]
     fn action_window_snapshot_focused_window_requires_connected_and_matching_epoch() {
+        let _serial = WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let focused = crate::ax::exact_target::AxWindowId::window(55);
         let mut snap = ActionWindowSnapshot::default();
         assert_eq!(snap.cached_focused_window_at(true, 10), None);
@@ -4780,5 +5099,117 @@ mod tests {
         for id in 1..=10 {
             assert!(cache.get_at(id, t0 + Duration::from_millis(40)).is_some());
         }
+    }
+
+    #[test]
+    fn window_list_snapshots_require_observers_and_invalidate_immediately() {
+        let t0 = Instant::now();
+        let epoch = (true, 4, 12);
+        let mut cache = WindowDescriptionCache::new(WINDOW_DESCRIPTION_CACHE_TTL, 16);
+        let items: std::sync::Arc<[WindowDescription]> = std::sync::Arc::from(vec![
+            sample_cached_desc(10, 42, 0, true),
+            sample_cached_desc(20, 99, 0, true),
+        ]);
+
+        // Before observers are installed, list snapshots are neither stored nor served.
+        let pre_fence = cache.fence();
+        assert!(!cache.record_list_at(true, std::sync::Arc::clone(&items), pre_fence, epoch, t0));
+        assert!(cache.get_list_at(true, epoch, t0).is_none());
+
+        // After observers are installed, on-screen and full lists are stored separately
+        // and served within WINDOW_LIST_SNAPSHOT_TTL for the matching desktop epoch.
+        cache.mark_observers_installed();
+        let fence = cache.fence();
+        assert!(cache.record_list_at(true, std::sync::Arc::clone(&items), fence, epoch, t0));
+        assert!(cache.get_list_at(false, epoch, t0).is_none());
+        let hit = cache
+            .get_list_at(true, epoch, t0 + Duration::from_millis(100))
+            .expect("fresh on-screen snapshot");
+        assert_eq!(hit.len(), 2);
+
+        // Changing connected/windows_epoch/epoch misses immediately.
+        assert!(cache.get_list_at(true, (false, 4, 12), t0).is_none());
+        assert!(cache.get_list_at(true, (true, 5, 12), t0).is_none());
+        assert!(cache.get_list_at(true, (true, 4, 13), t0).is_none());
+
+        // Expiring past WINDOW_LIST_SNAPSHOT_TTL misses.
+        assert!(cache
+            .get_list_at(true, epoch, t0 + WINDOW_LIST_SNAPSHOT_TTL)
+            .is_none());
+
+        // `invalidate_lists` (focus change) drops list snapshots without dropping per-window entries.
+        let entry_fence = cache.fence();
+        cache.insert_at(sample_cached_desc(10, 42, 0, true), entry_fence, t0);
+        let list_fence = cache.fence();
+        assert!(cache.record_list_at(true, std::sync::Arc::clone(&items), list_fence, epoch, t0));
+        cache.invalidate_lists();
+        assert!(cache.get_list_at(true, epoch, t0).is_none());
+        assert!(cache.get_at(10, t0).is_some());
+
+        // A stale in-flight snapshot captured before `invalidate_lists` cannot write back.
+        assert!(!cache.record_list_at(true, std::sync::Arc::clone(&items), list_fence, epoch, t0));
+
+        // Single-window invalidation (move/resize/create/destroy) drops list snapshots.
+        let list_fence2 = cache.fence();
+        assert!(cache.record_list_at(true, std::sync::Arc::clone(&items), list_fence2, epoch, t0));
+        cache.invalidate_window(10);
+        assert!(cache.get_list_at(true, epoch, t0).is_none());
+        assert!(!cache.record_list_at(true, std::sync::Arc::clone(&items), list_fence2, epoch, t0));
+
+        // `invalidate_all` clears both list snapshots and entries.
+        let list_fence3 = cache.fence();
+        assert!(cache.record_list_at(false, std::sync::Arc::clone(&items), list_fence3, epoch, t0));
+        cache.invalidate_all();
+        assert!(cache.get_list_at(false, epoch, t0).is_none());
+
+        // Slower earlier snapshot_seq cannot overwrite a newer snapshot.
+        let slow_fence = cache.fence();
+        let fast_fence = cache.fence();
+        let newer: std::sync::Arc<[WindowDescription]> =
+            std::sync::Arc::from(vec![sample_cached_desc(30, 77, 0, true)]);
+        assert!(cache.record_list_at(true, std::sync::Arc::clone(&newer), fast_fence, epoch, t0));
+        assert!(!cache.record_list_at(true, std::sync::Arc::clone(&items), slow_fence, epoch, t0));
+        assert_eq!(cache.get_list_at(true, epoch, t0).unwrap()[0].window_id, 30);
+
+        // Live single-window update showing changed bounds invalidates list snapshots.
+        let update_fence = cache.fence();
+        cache.insert_at(sample_cached_desc(30, 77, 0, true), update_fence, t0);
+        let list_fence4 = cache.fence();
+        assert!(cache.record_list_at(true, std::sync::Arc::clone(&newer), list_fence4, epoch, t0));
+        let mut moved = sample_cached_desc(30, 77, 0, true);
+        moved.bounds.x = 250.0;
+        let move_fence = cache.fence();
+        cache.insert_at(moved, move_fence, t0 + Duration::from_millis(5));
+        assert!(cache
+            .get_list_at(true, epoch, t0 + Duration::from_millis(5))
+            .is_none());
+
+        // `pid_filter` bypasses cached lists that contain no windows for the requested PID.
+        assert!(
+            cached_list_matches_pid_filter(Some(std::sync::Arc::clone(&items)), Some(42)).is_some()
+        );
+        assert!(
+            cached_list_matches_pid_filter(Some(std::sync::Arc::clone(&items)), Some(1234))
+                .is_none()
+        );
+        assert!(cached_list_matches_pid_filter(Some(items), None).is_some());
+
+        // `InvalidateWindowCacheGuard::on_drop` keeps entries alive until drop, then clears them.
+        let _serial = WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        const WID: u32 = 0x7FFF_0501;
+        record_window_description_for_test(sample_cached_desc(WID, 42, 0, true));
+        {
+            let _guard = InvalidateWindowCacheGuard::on_drop();
+            assert!(cached_window_description(WID).is_some());
+        }
+        assert!(cached_window_description(WID).is_none());
+
+        // `ActionWindowSnapshot::invalidate_after_mutation` also flushes the global cache.
+        record_window_description_for_test(sample_cached_desc(WID, 42, 0, true));
+        let mut action_snap = ActionWindowSnapshot::default();
+        action_snap.invalidate_after_mutation();
+        assert!(cached_window_description(WID).is_none());
     }
 }

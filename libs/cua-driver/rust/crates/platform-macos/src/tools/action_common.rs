@@ -69,6 +69,16 @@ pub(super) struct KnownTarget {
     /// WindowServer said that the target window belongs to the target app.
     pub(super) owner_verified: bool,
     pub(super) focused_window: Option<u32>,
+    /// Window id the caller already sent `PinAbove` for in this gesture.
+    pub(super) pinned_window: Option<u32>,
+}
+
+fn should_pin_overlay_after_enter(
+    wid: u32,
+    already_pinned: Option<u32>,
+    draw_cursor: bool,
+) -> bool {
+    draw_cursor && already_pinned != Some(wid)
 }
 
 /// The user's focus around one raw background pixel gesture (click, drag) on a
@@ -127,10 +137,16 @@ impl BackgroundPixelFocus {
         if !focus.without_raise && skylight::windowserver_connection_invalid() {
             return Err(super::windowserver_connection_refusal(pid, Some(wid)));
         }
-        crate::cursor::overlay::send_command(
-            cursor_key.to_owned(),
-            cursor_overlay::OverlayCommand::PinAbove(wid.into()),
-        );
+        if should_pin_overlay_after_enter(
+            wid,
+            known.pinned_window,
+            cua_driver_core::desktop_state::Dispatch::draw_cursor(),
+        ) {
+            crate::cursor::overlay::send_command(
+                cursor_key.to_owned(),
+                cursor_overlay::OverlayCommand::PinAbove(wid.into()),
+            );
+        }
         Ok(focus)
     }
 
@@ -214,7 +230,7 @@ fn user_focus_needs_restore(
 
 #[cfg(test)]
 mod tests {
-    use super::user_focus_needs_restore;
+    use super::{should_pin_overlay_after_enter, user_focus_needs_restore};
 
     /// Bench v2: re-posting the focus record to a user window that stayed key
     /// re-activated the user's app after every background pixel click.
@@ -227,5 +243,14 @@ mod tests {
         assert!(!user_focus_needs_restore(false, false, 7, unread));
         assert!(user_focus_needs_restore(true, false, 7, unread));
         assert!(user_focus_needs_restore(true, true, 7, unread));
+    }
+
+    #[test]
+    fn background_focus_enter_skips_redundant_pin_for_same_window() {
+        assert!(!should_pin_overlay_after_enter(42, Some(42), true));
+        assert!(!should_pin_overlay_after_enter(42, None, false));
+        assert!(!should_pin_overlay_after_enter(42, Some(7), false));
+        assert!(should_pin_overlay_after_enter(42, None, true));
+        assert!(should_pin_overlay_after_enter(42, Some(7), true));
     }
 }

@@ -420,11 +420,25 @@ unsafe extern "C" fn changed(
     }));
 }
 
+/// Ignore AX events for `cua-driver`'s own process or registered cursor-overlay
+/// windows so ordering/updating the overlay never bumps `DesktopState` epochs
+/// or flushes `WindowDescriptionCache`.
+fn should_ignore_overlay_ax_event(
+    pid: u32,
+    window_id: u64,
+    is_overlay: impl FnOnce(u32) -> bool,
+) -> bool {
+    pid == std::process::id() || (window_id != 0 && u32::try_from(window_id).is_ok_and(is_overlay))
+}
+
 fn handle_raw_event(raw: RawAxEvent) {
     if !is_current_generation(raw.generation) {
         return;
     }
     let pid = raw.pid;
+    if pid == std::process::id() {
+        return;
+    }
     let element = raw.element;
     let _timeout = element
         .as_deref()
@@ -434,6 +448,9 @@ fn handle_raw_event(raw: RawAxEvent) {
         .and_then(|el| unsafe { bindings::ax_get_window_id(*el) })
         .unwrap_or_default()
         .into();
+    if should_ignore_overlay_ax_event(pid, id, crate::cursor::overlay::is_overlay_window) {
+        return;
+    }
     let window = Window { pid, id };
     let is_window = || {
         element
@@ -1157,5 +1174,15 @@ mod tests {
         seed(0x7FFF_0302);
         invalidate_cache_for_ax_notification("AXSheetCreated", 0x7FFF_0302, false);
         assert!(crate::windows::cached_window_description(0x7FFF_0302).is_none());
+    }
+
+    #[test]
+    fn overlay_and_own_pid_ax_events_are_ignored() {
+        let own_pid = std::process::id();
+        assert!(should_ignore_overlay_ax_event(own_pid, 0, |_| false));
+        assert!(should_ignore_overlay_ax_event(own_pid, 42, |_| false));
+        assert!(should_ignore_overlay_ax_event(own_pid + 1, 99, |id| id == 99));
+        assert!(!should_ignore_overlay_ax_event(own_pid + 1, 100, |id| id == 99));
+        assert!(!should_ignore_overlay_ax_event(own_pid + 1, 0, |id| id == 0));
     }
 }

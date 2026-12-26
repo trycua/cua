@@ -2597,7 +2597,6 @@ impl ToolRegistry {
         // Asking for consent, waiting for a lane and capturing the turn all
         // take time in which the person may have used the machine.
         let lane_refusal = lane_refusal.or_else(|| yield_to_person(&public_args));
-        // Input that arrives while a read runs must not count as seen.
         let observation = preemption
             .as_ref()
             .filter(|_| crate::preemption::is_observation_tool(name))
@@ -2605,7 +2604,7 @@ impl ToolRegistry {
                 (
                     preemption,
                     dispatch.clone(),
-                    preemption.interruption_revision(),
+                    preemption.begin_observation(dispatch.preemption_caller()),
                 )
             });
         let click = pending_turn
@@ -2636,9 +2635,10 @@ impl ToolRegistry {
             (Some(call), None) => call.scope(invoke).await,
             (None, None) => invoke.await,
         };
-        if let Some((preemption, dispatch, revision)) = observation {
-            if result.is_error != Some(true) {
-                preemption.record_observation(dispatch.preemption_caller(), revision);
+        if let Some((preemption, dispatch, observation)) = observation {
+            // A request the person stopped cannot clear the stop itself.
+            if result.is_error != Some(true) && dispatch.check_request(preemption).is_ok() {
+                preemption.record_observation(dispatch.preemption_caller(), observation);
             }
         }
         if result.is_error != Some(true) && !crate::authorization::desktop_metadata(name, &args) {

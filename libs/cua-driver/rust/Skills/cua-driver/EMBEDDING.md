@@ -302,8 +302,9 @@ gesture has moved the pointer by then), so no event is ever sent twice.
 | Drag | It is active | `duration_ms`, 30 ms after the press, 50 ms at the drop point, and up to 100 ms after the release to notice a drag-and-drop session |
 | Right click, middle click, wheel | It answers | None |
 
-Left and right clicks in Java (AWT) windows, and left clicks without a
-`window_id`, always keep the fixed waits between their events.
+These clicks always keep the fixed waits between their events: left and right
+clicks in Java (AWT) windows, left clicks in GTK 3 apps, and left clicks
+without a `window_id`.
 
 A drag also waits before its release while the user holds a mouse button, for at
 most 2 seconds. WebKit reads the held buttons from the hardware and would take

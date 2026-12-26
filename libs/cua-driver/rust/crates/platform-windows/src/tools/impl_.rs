@@ -194,7 +194,7 @@ pub(crate) fn resolve_onscreen_point_with_scroll(
     Err(element_not_visible(message))
 }
 
-fn element_not_visible(message: String) -> ToolResult {
+pub(super) fn element_not_visible(message: String) -> ToolResult {
     ToolResult::error(message.clone()).with_structured(json!({
         "status": "refused",
         "code": "element_not_visible",

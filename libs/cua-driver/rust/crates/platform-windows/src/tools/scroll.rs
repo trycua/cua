@@ -6,6 +6,24 @@ use cua_driver_core::protocol::ToolResult;
 
 use super::impl_::bitmap_to_screen;
 
+// An indexed action may already have reached the UIA provider. Never
+// substitute a posted wheel for it, even when a point was also supplied.
+fn explicit_wheel_point(indexed: bool, window: Option<u64>, hwnd: u64, x: f64, y: f64) -> bool {
+    !indexed && window == Some(hwnd) && x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0
+}
+
+#[test]
+fn background_wheel_never_replays_an_indexed_scroll_or_guesses_a_window() {
+    assert!(explicit_wheel_point(false, Some(7), 7, 0.0, 1.5));
+    assert!(!explicit_wheel_point(true, Some(7), 7, 0.0, 1.5));
+    assert!(!explicit_wheel_point(false, None, 7, 0.0, 1.5));
+    assert!(!explicit_wheel_point(false, Some(8), 7, 0.0, 1.5));
+    for invalid in [-0.1, f64::NAN, f64::INFINITY] {
+        assert!(!explicit_wheel_point(false, Some(7), 7, invalid, 1.5));
+        assert!(!explicit_wheel_point(false, Some(7), 7, 0.0, invalid));
+    }
+}
+
 impl super::backend::Native {
     pub(super) async fn deliver_scroll(
         &self,
@@ -160,11 +178,71 @@ impl super::backend::Native {
             }
         }
 
-        if delivery.is_background() && point.is_some() {
-            return crate::input::delivery::background_unavailable_error(
+        let ticks = if by == ScrollBy::Page {
+            ticks * 3
+        } else {
+            ticks
+        };
+        if let Some((x, y)) = point.filter(|_| delivery.is_background()) {
+            // WM_*SCROLL addresses the window's scrollbar. Chromium instead
+            // needs a wheel message for the specific panel under this point.
+            if !explicit_wheel_point(elem_idx.is_some(), window_id, hwnd, x, y)
+                || !crate::input::is_chromium_target_window(hwnd)
+            {
+                return crate::input::delivery::background_unavailable_error(
+                    hwnd,
+                    EventKind::MouseScroll,
+                );
+            }
+            let (px, py) = match super::scroll_coordinates::window_bitmap_point(
+                &self.state.snapshots,
+                &call,
+                pid,
                 hwnd,
-                EventKind::MouseScroll,
-            );
+                x,
+                y,
+            ) {
+                Ok(point) => point,
+                Err(refusal) => return refusal,
+            };
+            let Some(origin) = crate::capture::window_capture_origin(hwnd) else {
+                return ToolResult::error("Window origin unavailable. No wheel sent.");
+            };
+            let (Some(sx), Some(sy)) = (origin.0.checked_add(px), origin.1.checked_add(py)) else {
+                return ToolResult::error("Invalid wheel point. No input sent.");
+            };
+            if let Some(refusal) = super::impl_::refuse_if_window_unanswered(hwnd, "scroll").await {
+                return refusal;
+            }
+            let _guard = match super::impl_::background_guard(Some(hwnd), true).await {
+                Ok(guard) => guard,
+                Err(refusal) => return refusal,
+            };
+            let receiver = match crate::input::mouse::wheel_receiver(hwnd, pid, sx, sy) {
+                Ok(receiver) => receiver,
+                Err(e) => return ToolResult::error(e.to_string()),
+            };
+            super::impl_::position_keyboard_cursor(
+                &self.state,
+                &call,
+                hwnd,
+                Some((sx.into(), sy.into())),
+            )
+            .await;
+            let result = cua_driver_core::desktop_state::spawn_blocking(move || {
+                anyhow::ensure!(
+                    crate::capture::window_capture_origin(hwnd) == Some(origin),
+                    "Window moved. No wheel sent."
+                );
+                crate::input::mouse::post_wheel(hwnd, pid, receiver, (sx, sy), ticks, horizontal)
+            })
+            .await;
+            return match result {
+                Ok(Ok(())) => ToolResult::text("Posted a wheel event at the requested window point. Check the scroll position.")
+                    .with_structured(serde_json::json!({"path":"post_message","effect":"unverifiable","delivery_mode":"background"})),
+                Ok(Err(e)) => ToolResult::error(e.to_string()),
+                Err(e) => ToolResult::error(format!("Wheel outcome unknown: {e}. Check the target before continuing.")),
+            };
         }
 
         // delivery_mode:"background" — WM_VSCROLL/HSCROLL is silently dropped by
@@ -188,11 +266,6 @@ impl super::backend::Native {
         // desktop-scope wheel branch above; `by` (line/page) folds into the tick
         // count (page ≈ 3 detents).
         if delivery == DeliveryMode::Foreground {
-            let ticks = if by == ScrollBy::Page {
-                ticks * 3
-            } else {
-                ticks
-            };
             let center = if let Some((x, y)) = point {
                 let (x, y) = match super::scroll_coordinates::window_bitmap_point(
                     &self.state.snapshots,

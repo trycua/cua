@@ -1054,6 +1054,96 @@ where
     .map_err(|_| ())
 }
 
+/// Read the retained Chromium control again, without a global hit test that
+/// could select an occluding app. No messages are posted from the UIA worker.
+pub(crate) fn chromium_target_bounded(
+    pid: u32,
+    hwnd: u64,
+    target: &RetainedElement,
+    kind: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID,
+) -> Result<Option<(i32, i32)>, ()> {
+    use windows::Win32::UI::Accessibility::{
+        ExpandCollapseState_Collapsed, IUIAutomationExpandCollapsePattern,
+        UIA_ComboBoxControlTypeId, UIA_ExpandCollapsePatternId,
+        UIA_IsTextPatternAvailablePropertyId,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+    read_element_bounded(
+        pid,
+        target,
+        "Chromium target",
+        ELEMENT_READ_TIMEOUT,
+        move |retained| {
+            // SAFETY: read_element_bounded owns a reference on this COM thread.
+            let element = std::mem::ManuallyDrop::new(unsafe {
+                IUIAutomationElement::from_raw(retained.as_ptr() as *mut _)
+            });
+            let native = HWND(retained.nearest_native_window_handle()? as *mut _);
+            unsafe {
+                if GetAncestor(native, GA_ROOT) != HWND(hwnd as *mut _)
+                    || element.CurrentProcessId().ok()? != pid as i32
+                    || element.CurrentControlType().ok()? != kind
+                    || !element.CurrentIsEnabled().ok()?.as_bool()
+                    || element.CurrentIsOffscreen().ok()?.as_bool()
+                {
+                    return None;
+                }
+                if kind == UIA_ComboBoxControlTypeId {
+                    let expand: IUIAutomationExpandCollapsePattern = element
+                        .GetCurrentPattern(UIA_ExpandCollapsePatternId)
+                        .ok()?
+                        .cast()
+                        .ok()?;
+                    // A failed pattern lookup is not evidence of a non-editable
+                    // select. Require an explicit false from the provider.
+                    let text = element
+                        .GetCurrentPropertyValueEx(UIA_IsTextPatternAvailablePropertyId, true)
+                        .ok()?;
+                    if element.CurrentIsPassword().ok()?.as_bool()
+                        || element.CurrentFrameworkId().ok()? != "Chrome"
+                        || super::variant_bool(&text)?
+                        || expand.CurrentExpandCollapseState().ok()?
+                            != ExpandCollapseState_Collapsed
+                        || !element.CurrentHasKeyboardFocus().ok()?.as_bool()
+                    {
+                        return None;
+                    }
+                }
+                let point = control_center(element.CurrentBoundingRectangle().ok()?)?;
+                crate::input::point_in_window_bounds(hwnd, point.0, point.1).then_some(point)
+            }
+        },
+    )
+}
+
+fn control_center(rect: windows::Win32::Foundation::RECT) -> Option<(i32, i32)> {
+    (rect.right > rect.left && rect.bottom > rect.top).then(|| {
+        (
+            rect.left.midpoint(rect.right),
+            rect.top.midpoint(rect.bottom),
+        )
+    })
+}
+
+#[test]
+fn button_center_tracks_the_settled_layout_and_rejects_empty_bounds() {
+    use windows::Win32::Foundation::RECT;
+    let initial = RECT {
+        left: -220,
+        top: 338,
+        right: -152,
+        bottom: 372,
+    };
+    let settled = RECT {
+        top: 302,
+        bottom: 336,
+        ..initial
+    };
+    assert_eq!(control_center(initial), Some((-186, 355)));
+    assert_eq!(control_center(settled), Some((-186, 319)));
+    assert_eq!(control_center(RECT::default()), None);
+}
+
 /// `element`'s live `IsEnabled` within [`ELEMENT_READ_TIMEOUT`].
 pub(crate) fn element_is_enabled_bounded(
     pid: u32,

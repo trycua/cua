@@ -1025,6 +1025,43 @@ impl super::backend::Native {
             {
                 return refusal;
             }
+            // An opening dialog can finish animating after the snapshot. Use
+            // the retained button's live center for both the pulse and the post.
+            let explicit = explicit_action_pattern(&action, plain_click);
+            let button_target = admitted.as_ref().filter(|target| {
+                delivery.is_background()
+                    && plain_click
+                    && explicit.is_none()
+                    && !target.read_while_minimized
+                    && target.cached_control_type() == Some(UIA_ButtonControlTypeId)
+                    && crate::input::is_chromium_target_window(hwnd)
+            });
+            let (cx, cy) = if let Some(target) = button_target.cloned() {
+                let read = spawn_blocking(move || {
+                    crate::uia::windows_enum::chromium_target_bounded(
+                        pid,
+                        hwnd,
+                        &target,
+                        UIA_ButtonControlTypeId,
+                    )
+                })
+                .await;
+                let live = match read {
+                    Ok(Ok(Some(point))) => point,
+                    Ok(Ok(None)) => return super::impl_::element_not_visible(format!(
+                        "Button [{idx}] moved out of view or is unavailable. No click was sent. Refresh the window state."
+                    )),
+                    _ => return app_unresponsive_refusal(format!(
+                        "Button [{idx}] did not answer the bounds check. No click was sent."
+                    )),
+                };
+                if live != (cx, cy) {
+                    record_moved_aim(hwnd, live.0, live.1);
+                }
+                live
+            } else {
+                (cx, cy)
+            };
             // Step 3: click pulse + actual click.
             crate::overlay::send_command(
                 cursor_key.clone(),
@@ -1040,7 +1077,6 @@ impl super::backend::Native {
             // even when foreground delivery was allowed; this reliably opens
             // WPF/WinUI menus and tree nodes whose visual click target is
             // transient or scroll-adjusted.
-            let explicit = explicit_action_pattern(&action, plain_click);
             if let (Some((pattern, path)), Some(element)) = (explicit, admitted.clone()) {
                 let (name, _, outcome) =
                     match spawn_blocking(move || pattern.run(element, hwnd)).await {
@@ -1194,7 +1230,7 @@ impl super::backend::Native {
                 && count == 1
                 && crate::input::is_chromium_target_window(hwnd)
             {
-                // This route posts at the cached center without
+                // This route posts at the element center without
                 // `resolve_onscreen_point_with_scroll`, so check it here.
                 if admitted
                     .as_ref()
@@ -1247,10 +1283,30 @@ impl super::backend::Native {
                         return *background_click_refusal(refusal, &failed_calls, idx);
                     }
                 }
+                if button_target.is_some() {
+                    if let Some(refusal) =
+                        super::impl_::refuse_blocked_window(pid, hwnd, button_target, "click")
+                            .or_else(|| {
+                                super::impl_::refuse_covered_control(
+                                    hwnd,
+                                    idx,
+                                    button_target,
+                                    cx,
+                                    cy,
+                                )
+                            })
+                    {
+                        return refusal;
+                    }
+                }
                 let posted = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
+                        anyhow::ensure!(
+                            crate::win32::window_owner_pid(hwnd) == Some(pid),
+                            "Click target changed. No click was sent."
+                        );
                         crate::input::post_click_screen(hwnd, cx, cy, count, &btn)
                     }
                 })

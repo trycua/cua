@@ -30,7 +30,7 @@
 //! keyed tag only ([`crate::ident`]).
 
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
 use crate::server::Relay;
@@ -53,13 +53,10 @@ fn failed(step: &str, error: impl std::fmt::Display) -> String {
 /// repeatable). See the module docs.
 pub(crate) async fn erase(
     State(relay): State<Relay>,
+    _auth: crate::hosted::InternalAuth,
     Path(sub): Path<String>,
     RawQuery(query): RawQuery,
-    headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = crate::hosted::require_internal(&relay, &headers) {
-        return r;
-    }
     let sub = sub.trim().to_owned();
     if sub.is_empty() || sub.len() > MAX_SUB || sub.chars().any(char::is_control) {
         return (StatusCode::BAD_REQUEST, "invalid account id").into_response();

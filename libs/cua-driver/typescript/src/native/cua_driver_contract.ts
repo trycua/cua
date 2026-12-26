@@ -4708,8 +4708,9 @@ export type WindowElement = {
     min?: number,
     max?: number,
     /**
-     * macOS only, from `AXURL`: a link's navigation target, or a web
-     * area's document URL. Windows and Linux omit this.
+     * A link's navigation target, or a web document's URL. macOS reads it
+     * from `AXURL`, Linux from the AT-SPI Hyperlink and Document interfaces.
+     * Windows omits this.
      */
     url?: string
 }

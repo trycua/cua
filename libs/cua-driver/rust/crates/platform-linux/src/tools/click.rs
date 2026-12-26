@@ -116,7 +116,7 @@ mod token_window_scope_tests {
             selected: None,
             focused: None,
             description: None,
-            document_uri: None,
+            url: None,
             actions: Vec::new(),
             element_key: 0,
             identity: Some(identity(path)),

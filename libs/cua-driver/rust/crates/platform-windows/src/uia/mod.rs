@@ -268,41 +268,61 @@ unsafe fn invoke_menu_element(element_ptr: usize, final_segment: bool) -> Result
     Err("element exposes no usable native menu pattern".into())
 }
 
-/// Resolve and invoke an exact application menu path from fresh UIA state at
-/// every hop. No cached element index survives a menu mutation.
-pub fn invoke_menu_path(hwnd: u64, path: &[String]) -> Result<(), String> {
-    for depth in 0..path.len() {
-        let nodes = WalkNodes::read(hwnd);
-        let matches = exact_menu_path_matches(&nodes, &path[..=depth]);
-        let target_index = match matches.as_slice() {
-            [index] => *index,
-            [] => {
-                return Err(format!(
-                    "menu path segment {depth} was not found; read the window with get_window_state for \
-                     the exact menu titles"
-                ));
-            }
-            _ => {
-                return Err(format!(
-                    "menu path segment {depth} is ambiguous; read the window with get_window_state for \
-                     the exact menu titles"
-                ));
-            }
-        };
-        let target = &nodes[target_index];
-        let error = if target.enabled == Some(false) {
-            Some(format!("menu path segment {depth} is disabled"))
-        } else if target.msaa_role.is_some() {
-            Some(format!(
-                "menu path segment {depth} is exposed only through MSAA, not UI Automation"
-            ))
-        } else {
-            unsafe { invoke_menu_element(target.element_ptr, depth + 1 == path.len()) }.err()
-        };
-        drop(nodes);
-        if let Some(error) = error {
-            return Err(format!("menu path segment {depth}: {error}"));
+/// The one enabled node that `path` names at `depth`.
+fn usable_menu_segment(nodes: &[UiaNode], path: &[String], depth: usize) -> Result<usize, String> {
+    let index = match exact_menu_path_matches(nodes, &path[..=depth]).as_slice() {
+        [index] => *index,
+        matches => {
+            let problem = if matches.is_empty() {
+                "was not found"
+            } else {
+                "is ambiguous"
+            };
+            return Err(format!(
+                "menu path segment {depth} {problem}; read the window with get_window_state for \
+                 the exact menu titles"
+            ));
         }
+    };
+    if nodes[index].enabled == Some(false) {
+        return Err(format!(
+            "menu path segment {depth}: menu path segment {depth} is disabled"
+        ));
+    }
+    if nodes[index].msaa_role.is_some() {
+        return Err(format!(
+            "menu path segment {depth}: menu path segment {depth} is exposed only through MSAA, \
+             not UI Automation"
+        ));
+    }
+    Ok(index)
+}
+
+/// Resolve and invoke an exact application menu path from fresh UIA state at
+/// every hop. No cached element index survives a menu mutation. A segment that
+/// cannot be used yet is read once more at `settled_by`, since a window that
+/// just came forward may still be enabling its commands.
+pub fn invoke_menu_path(
+    hwnd: u64,
+    path: &[String],
+    settled_by: std::time::Instant,
+) -> Result<(), String> {
+    for depth in 0..path.len() {
+        let mut nodes = WalkNodes::read(hwnd);
+        let mut target = usable_menu_segment(&nodes, path, depth);
+        let left = settled_by.saturating_duration_since(std::time::Instant::now());
+        if target.is_err() && !left.is_zero() {
+            drop(nodes);
+            std::thread::sleep(left);
+            nodes = WalkNodes::read(hwnd);
+            target = usable_menu_segment(&nodes, path, depth);
+        }
+        let invoked = target.and_then(|index| {
+            unsafe { invoke_menu_element(nodes[index].element_ptr, depth + 1 == path.len()) }
+                .map_err(|error| format!("menu path segment {depth}: {error}"))
+        });
+        drop(nodes);
+        invoked?;
         if depth + 1 != path.len() {
             std::thread::sleep(std::time::Duration::from_millis(80));
         }

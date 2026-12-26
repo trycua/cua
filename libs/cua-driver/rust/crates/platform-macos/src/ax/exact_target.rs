@@ -15,8 +15,8 @@ use cua_driver_core::background_input::{
 };
 
 use super::bindings::{
-    ancestry, attr_is_absent, ax_get_window_id, copy_ax_window_union, copy_bool_attr,
-    copy_children, copy_children_checked, copy_children_limited, copy_element_attr,
+    ancestry, attr_is_absent, ax_get_window_id, copy_ax_window_union, copy_ax_window_union_checked,
+    copy_bool_attr, copy_children, copy_children_checked, copy_children_limited, copy_element_attr,
     copy_string_attr, focused_element_of_pid, AXUIElementRef, Ax,
 };
 use crate::windows::{describe_window, WindowOwner};
@@ -553,9 +553,13 @@ unsafe fn ax_window_records(
     app: AXUIElementRef,
     pid: i32,
     window_id: u32,
-) -> (Vec<AxWindowRecord>, bool) {
-    let (windows, complete) = copy_ax_window_union(app, pid, Some(window_id));
-    let records = windows
+) -> (Vec<AxWindowRecord>, bool, bool) {
+    let union = copy_ax_window_union_checked(app, pid, Some(window_id));
+    if union.api_disabled {
+        return (Vec::new(), false, true);
+    }
+    let records = union
+        .windows
         .into_iter()
         .filter_map(|window| {
             Some(AxWindowRecord {
@@ -564,7 +568,14 @@ unsafe fn ax_window_records(
             })
         })
         .collect();
-    (records, complete)
+    (records, union.complete, false)
+}
+
+fn accessibility_denied_from_ax(
+    api_disabled: bool,
+    scope: impl FnOnce() -> crate::permissions::AccessibilityScope,
+) -> Option<cua_driver_core::background_input::AccessibilityDeniedScope> {
+    api_disabled.then(|| scope().to_denied_scope())
 }
 
 /// The AX window the requested CGWindowID is judged as: itself when AX lists
@@ -749,18 +760,23 @@ pub(crate) fn gather_background_facts_with_window(
         .is_some_and(|app| unsafe { super::responsiveness::app_unresponsive(**app) });
     let mut records = Vec::new();
     let mut all_windows_read = false;
+    let mut api_disabled = false;
     let mut ax_target = window_id;
     let mut app_hidden = None;
     let mut element = element_ptr.map(|_| ElementAncestry::Unproven);
     let mut focused_window_id = None;
     // SAFETY: the caller guarantees element_ptr stays retained.
-    if let Some(app) = app.filter(|_| !app_unresponsive) {
+    if let Some(app) = app.as_ref().filter(|_| !app_unresponsive) {
         unsafe {
-            let app = *app;
             // Electron/Chromium apps may need per-process-lifetime enablement
             // before their AX windows and subtrees are materialized.
-            super::enablement::ensure_chromium_ax_enabled(pid, app);
-            (records, all_windows_read) = ax_window_records(app, pid, window_id);
+            super::enablement::ensure_chromium_ax_enabled(pid, **app);
+            (records, all_windows_read, api_disabled) = ax_window_records(**app, pid, window_id);
+        }
+    }
+    if let Some(app) = app.filter(|_| !app_unresponsive && !api_disabled) {
+        unsafe {
+            let app = *app;
             // A sheet's own id stands for the window it is attached to: AX
             // lists only that window, and the sheet's elements resolve to it.
             ax_target = ax_target_window(window_id, &records, || windows_with_sheets(app, pid));
@@ -782,6 +798,8 @@ pub(crate) fn gather_background_facts_with_window(
                 .and_then(|window| owning_window_id(*window));
         }
     }
+    let accessibility_denied =
+        accessibility_denied_from_ax(api_disabled, crate::permissions::accessibility_scope);
 
     let target = records.iter().find(|record| record.window_id == ax_target);
     let target_is_key =
@@ -832,6 +850,7 @@ pub(crate) fn gather_background_facts_with_window(
             screen_locked,
             locked_on_screen_siblings,
             app_unresponsive,
+            accessibility_denied,
         },
         described,
     )
@@ -927,6 +946,7 @@ mod tests {
             screen_locked: false,
             locked_on_screen_siblings: None,
             app_unresponsive: false,
+            accessibility_denied: None,
         };
         decide_background_input(
             ExactWindowTarget {
@@ -936,6 +956,64 @@ mod tests {
             &facts,
             action,
         )
+    }
+
+    #[test]
+    fn api_disabled_maps_each_accessibility_scope_to_accessibility_denied_refusal() {
+        use crate::permissions::AccessibilityScope;
+
+        assert_eq!(
+            super::accessibility_denied_from_ax(false, || panic!("scope must not be probed")),
+            None
+        );
+
+        let cases = [
+            (
+                AccessibilityScope::PerApp,
+                "not selected or set to Ask First",
+            ),
+            (
+                AccessibilityScope::None,
+                "Accessibility is not granted for this process",
+            ),
+            (
+                AccessibilityScope::AllApps,
+                "appears granted for all applications",
+            ),
+        ];
+        for (scope, expected_phrase) in cases {
+            let denied = super::accessibility_denied_from_ax(true, || scope);
+            let facts = BackgroundTargetFacts {
+                window_server: WindowServerOwnership::SamePid,
+                ax_window_present: false,
+                target_minimized: None,
+                app_hidden: None,
+                competing_keyboard_destinations: 0,
+                element: ElementAncestry::NotAddressed,
+                screen_locked: false,
+                locked_on_screen_siblings: None,
+                app_unresponsive: false,
+                accessibility_denied: denied,
+            };
+            let decision = decide_background_input(
+                ExactWindowTarget {
+                    pid: 42,
+                    window_id: 700,
+                },
+                &facts,
+                BackgroundAction::WindowPointer,
+            );
+            let BackgroundInputDecision::Refuse(refusal) = decision else {
+                panic!("expected refusal for {scope:?}, got {decision:?}");
+            };
+            assert_eq!(refusal.code, refusal_codes::ACCESSIBILITY_DENIED);
+            assert_eq!(refusal.advice, None);
+            assert!(
+                refusal.reason.contains(expected_phrase),
+                "{scope:?}: {}",
+                refusal.reason
+            );
+        }
     }
 
     const KEYBOARD_ACTIONS: [BackgroundAction; 2] =

@@ -208,7 +208,9 @@ impl Operation {
                     list_windows. window_owner_pid_mismatch gives owner_pid (Open/Save panels may have another \
                     owner). For ax_window_unresolved or ax_app_launching retry the read. A popup's ax_host_window_id \
                     identifies its tree. Closed menus expose only titles. Use invoke_menu for a known path.\n\nFor \
-                    app_unresponsive wait and read again. For screen_locked wake and unlock the Mac first. \
+                    app_unresponsive wait and read again. For accessibility_denied do not retry or front the window: \
+                    check accessibility_scope via check_permissions and ask the user to allow the app (or All \
+                    Applications) in System Settings. For screen_locked wake and unlock the Mac first. \
                     Foreground input would reach the lock screen. px_frame_mismatch and px_capture_unavailable omit \
                     the image but leave AX data valid.",
             },

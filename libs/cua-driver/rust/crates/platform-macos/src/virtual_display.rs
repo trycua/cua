@@ -832,9 +832,27 @@ mod tests {
             "serial {serial} stayed in the online display list"
         );
 
-        let next = create(1440, 1000, "Cua serial reuse regression").unwrap();
+        let next = create(1600, 900, "Cua serial reuse regression").unwrap();
         restore.owned.push(next.display_id);
         assert_eq!(CGDisplay::new(next.display_id).serial_number(), serial);
+        assert_eq!((next.width, next.height), (1600.0, 900.0));
+        assert!(!CGDisplay::new(next.display_id).is_in_mirror_set());
+
+        let current = SavedLayout::capture().unwrap();
+        assert_eq!(current.main, restore.layout.main);
+        for saved in &restore.layout.displays {
+            let actual = current
+                .displays
+                .iter()
+                .find(|d| d.info.display_id == saved.info.display_id)
+                .unwrap();
+            assert_eq!(actual.info, saved.info);
+            assert_eq!(actual.mirror_of, saved.mirror_of);
+            assert!(saved_mode_matches(
+                saved.mode.as_ref(),
+                actual.mode.as_ref()
+            ));
+        }
     }
 
     fn screen(id: u32, x: f64, y: f64, width: f64, height: f64) -> DisplayInfo {

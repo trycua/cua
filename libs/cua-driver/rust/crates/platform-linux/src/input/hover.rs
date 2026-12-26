@@ -213,8 +213,12 @@ pub fn send_virtual_pointer_hover(
         let probe = probe_after_sync(display)?;
         check_point(&probe, hover.target_window, hover.x, hover.y)?;
         let saved = probe.focus_pair();
-        let ids =
-            ensure_hover_master_for_session(display, &mut pool, &key, crate::desktop::kde_x11())?;
+        let ids = ensure_hover_master_for_session(
+            display,
+            &mut pool,
+            &key,
+            crate::desktop::unsafe_mpx_hotplug_x11(),
+        )?;
         observe_hover(
             req,
             display,

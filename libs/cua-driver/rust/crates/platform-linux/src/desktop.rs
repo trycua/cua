@@ -187,6 +187,45 @@ fn kde_x11_from(var: impl Fn(&str) -> Option<OsString>) -> bool {
     (explicit_x11 || set("DISPLAY")) && kde
 }
 
+/// Whether this is a Cinnamon session on X11, read fresh with the same
+/// session-type rules as [`kde_x11`]. Mint and Cinnamon name the desktop
+/// `Cinnamon` or `X-Cinnamon`.
+pub(crate) fn cinnamon_x11() -> bool {
+    cinnamon_x11_from(|name| std::env::var_os(name))
+}
+
+fn cinnamon_x11_from(var: impl Fn(&str) -> Option<OsString>) -> bool {
+    let text = |name| var(name).and_then(|value| value.into_string().ok());
+    let set = |name| text(name).is_some_and(|value| !value.trim().is_empty());
+    let session_type = text("XDG_SESSION_TYPE");
+    let explicit_x11 = session_type
+        .as_deref()
+        .is_some_and(|value| value.eq_ignore_ascii_case("x11"));
+    let explicit_wayland = session_type
+        .as_deref()
+        .is_some_and(|value| value.eq_ignore_ascii_case("wayland"));
+    if explicit_wayland || (!explicit_x11 && set("WAYLAND_DISPLAY")) {
+        return false;
+    }
+    let names_cinnamon = |name| {
+        text(name).is_some_and(|value| {
+            value.split([':', ';', ',']).map(str::trim).any(|token| {
+                token.eq_ignore_ascii_case("cinnamon") || token.eq_ignore_ascii_case("x-cinnamon")
+            })
+        })
+    };
+    let cinnamon = names_cinnamon("XDG_CURRENT_DESKTOP")
+        || names_cinnamon("XDG_SESSION_DESKTOP")
+        || names_cinnamon("DESKTOP_SESSION");
+    (explicit_x11 || set("DISPLAY")) && cinnamon
+}
+
+/// X11 desktops whose shell can crash when a new XI2 master or uinput slave
+/// is hotplugged. Creating the device is itself the dangerous operation.
+pub(crate) fn unsafe_mpx_hotplug_x11() -> bool {
+    kde_x11() || cinnamon_x11()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,6 +432,83 @@ mod tests {
         ];
         for (vars, expected) in table {
             assert_eq!(kde_x11(vars), *expected, "{vars:?}");
+        }
+    }
+
+    #[test]
+    fn cinnamon_on_x11_is_named_by_any_desktop_variable_unless_the_session_is_wayland() {
+        let cinnamon_x11 = |vars: &[(&str, &str)]| cinnamon_x11_from(env(vars));
+        let table: &[(&[(&str, &str)], bool)] = &[
+            (
+                &[
+                    ("XDG_SESSION_TYPE", "x11"),
+                    ("XDG_CURRENT_DESKTOP", "X-Cinnamon"),
+                    ("DISPLAY", ":0"),
+                ],
+                true,
+            ),
+            (
+                &[
+                    ("XDG_CURRENT_DESKTOP", "Cinnamon"),
+                    ("DISPLAY", ":0"),
+                    ("WAYLAND_DISPLAY", " "),
+                ],
+                true,
+            ),
+            (
+                &[("XDG_SESSION_DESKTOP", "cinnamon"), ("DISPLAY", ":1")],
+                true,
+            ),
+            (
+                &[
+                    ("DESKTOP_SESSION", "linuxmint;X-Cinnamon"),
+                    ("DISPLAY", ":0"),
+                ],
+                true,
+            ),
+            (
+                &[
+                    ("XDG_CURRENT_DESKTOP", "LinuxMint:X-Cinnamon"),
+                    ("DISPLAY", ":0"),
+                ],
+                true,
+            ),
+            (
+                &[
+                    ("XDG_SESSION_TYPE", "wayland"),
+                    ("XDG_CURRENT_DESKTOP", "X-Cinnamon"),
+                    ("DISPLAY", ":0"),
+                ],
+                false,
+            ),
+            (
+                &[
+                    ("XDG_CURRENT_DESKTOP", "X-Cinnamon"),
+                    ("DISPLAY", ":0"),
+                    ("WAYLAND_DISPLAY", "wayland-0"),
+                ],
+                false,
+            ),
+            (
+                &[
+                    ("XDG_SESSION_TYPE", "x11"),
+                    ("XDG_CURRENT_DESKTOP", "GNOME"),
+                    ("DISPLAY", ":0"),
+                ],
+                false,
+            ),
+            (&[("XDG_CURRENT_DESKTOP", "X-Cinnamon")], false),
+            (
+                &[
+                    ("XDG_SESSION_TYPE", "x11"),
+                    ("XDG_CURRENT_DESKTOP", "KDE"),
+                    ("DISPLAY", ":0"),
+                ],
+                false,
+            ),
+        ];
+        for (vars, expected) in table {
+            assert_eq!(cinnamon_x11(vars), *expected, "{vars:?}");
         }
     }
 

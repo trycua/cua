@@ -328,7 +328,7 @@ impl Session {
     ) -> Result<&mut Master> {
         let id = &self.id;
         let pool = &mut *self.pool;
-        let ids = pool.ensure_master(req, display, id, crate::desktop::kde_x11())?;
+        let ids = pool.ensure_master(req, display, id, crate::desktop::unsafe_mpx_hotplug_x11())?;
         if pool.masters[id].keyboard.is_none() {
             let keyboard = plugged_keyboard(req, display, id, ids, pool)?;
             pool.masters.get_mut(id).expect("ensured master").keyboard = Some(keyboard);

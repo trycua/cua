@@ -626,12 +626,13 @@ pub(crate) fn uinput_accessible() -> bool {
 
 pub fn real_pointer_input_available() -> bool {
     // KDE Plasma 6 / Qt 6.11 applications on X11 can crash session-wide when
-    // an ephemeral uinput pointer is hotplugged into Xorg. Foreground input
-    // does not need that device: XTEST after activation still works. Do not
-    // even probe /dev/uinput there. Creating the device is itself the
-    // dangerous operation; a later fallback is too late once Xorg has
-    // announced the hotplug to Qt clients.
-    if crate::desktop::kde_x11() {
+    // an ephemeral uinput pointer is hotplugged into Xorg. Cinnamon/muffin
+    // can SIGSEGV on the same XI2 master-add. Foreground input does not need
+    // that device: XTEST after activation still works. Do not even probe
+    // /dev/uinput there. Creating the device is itself the dangerous
+    // operation; a later fallback is too late once Xorg has announced the
+    // hotplug to the desktop shell.
+    if crate::desktop::unsafe_mpx_hotplug_x11() {
         return false;
     }
 
@@ -682,7 +683,12 @@ impl Mpx {
         display: *mut x11::xlib::Display,
         cursor_id: &str,
     ) -> Result<(MasterPointerIds, &mut VirtualDevice)> {
-        let ids = self.ensure_master(req, display, cursor_id, crate::desktop::kde_x11())?;
+        let ids = self.ensure_master(
+            req,
+            display,
+            cursor_id,
+            crate::desktop::unsafe_mpx_hotplug_x11(),
+        )?;
         Ok((ids, self.pointer(cursor_id)?))
     }
 }

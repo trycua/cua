@@ -6,7 +6,6 @@
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolRegistry},
-    tool_args::ArgsExt,
     window_target::{PidOnlyWindowTargetGuard, WindowTargetCandidate, WindowTargetCandidates},
 };
 use serde_json::{json, Value};
@@ -4155,28 +4154,9 @@ pub(crate) fn build_registry_with_provider_and_overlay(
     let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
     let state = ToolState::new_with_capture_service(r.capture_service(), cursor_overlay_enabled);
     r.set_observations(state.snapshots.clone());
-    crate::recording_hooks::install();
-    if crate::wayland::compositor::records_desktop() {
-        let recording_state = Arc::downgrade(&state);
-        r.recording
-            .set_pixel_point_fn(move |args, window_id, pid, mut x, mut y| {
-                let state = recording_state.upgrade()?;
-                if let Some(pid) = pid {
-                    let pid = u32::try_from(pid).ok()?;
-                    // Match the action's screenshot scale before mapping into the recording.
-                    if let Ok(ratio) = screenshot_scale(
-                        &state,
-                        &cua_driver_core::call::Call::parse(args),
-                        pid,
-                        args.opt_u64("window_id"),
-                    ) {
-                        x *= ratio;
-                        y *= ratio;
-                    }
-                }
-                crate::recording_hooks::desktop_pixel_recording_point(window_id, pid, x, y)
-            });
-    }
+    cua_driver_core::video::set_video_backend_factory(Box::new(
+        crate::recording_hooks::LinuxVideoBackendFactory,
+    ));
     cursor_overlay::tools::bind_sessions(
         &mut r,
         state.cursor_registry.clone(),

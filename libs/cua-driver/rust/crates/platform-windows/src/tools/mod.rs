@@ -10,7 +10,7 @@
 use cua_driver_core::tool::ToolRegistry;
 
 #[cfg(target_os = "windows")]
-mod backend;
+pub(crate) mod backend;
 #[cfg(target_os = "windows")]
 mod bring_to_front;
 #[cfg(any(target_os = "windows", test))]
@@ -50,6 +50,9 @@ mod set_value;
 mod set_window_frame;
 #[cfg(target_os = "windows")]
 mod type_text;
+
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) use impl_::ToolState;
 
 pub fn build_registry() -> ToolRegistry {
     build_registry_with_provider(None, false, None)

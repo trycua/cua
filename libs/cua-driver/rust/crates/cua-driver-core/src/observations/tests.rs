@@ -32,11 +32,11 @@ fn all_entry_points_use_the_same_snapshot_and_retire_it_together() {
         assert_eq!(store.target_pid(&args).unwrap(), 42);
         assert!(owner(&args).live);
         assert_eq!(
-            recorded_element::<Payload>(42, &args, false, |_, _, _| panic!("no geometry")),
+            recorded_element(&store, 42, &args, false, |_, _, _| panic!("no geometry")),
             Some((7, None))
         );
         assert_eq!(
-            recorded_element::<Payload>(42, &args, true, |_, i, value| Some((
+            recorded_element(&store, 42, &args, true, |_, i, value| Some((
                 i as f64,
                 value as f64
             ))),
@@ -47,7 +47,7 @@ fn all_entry_points_use_the_same_snapshot_and_retire_it_together() {
         assert!(!owner(&args).live);
         assert!(store.target_pid(&args).is_err());
         assert_eq!(
-            recorded_element::<Payload>(42, &args, true, |_, _, _| panic!("retired")),
+            recorded_element(&store, 42, &args, true, |_, _, _| panic!("retired")),
             None
         );
     });

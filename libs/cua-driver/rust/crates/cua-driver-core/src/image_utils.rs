@@ -521,10 +521,7 @@ pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
 /// Tilde-expands `~` in `path` to `$HOME` (or `%USERPROFILE%` via the same
 /// env-var name on Windows).
 pub fn write_crosshair_png(png_bytes: &[u8], cx: f64, cy: f64, path: &str) -> Result<()> {
-    let mut img = decode_png_to_rgba8(png_bytes)?;
-    validate_crosshair_point(&img, cx, cy)?;
-    draw_crosshair(&mut img, cx, cy);
-
+    let marked = crosshair_png_bytes(png_bytes, cx, cy)?;
     let path = if let Some(rest) = path.strip_prefix('~') {
         let home = std::env::var("HOME")
             .or_else(|_| std::env::var("USERPROFILE"))
@@ -540,22 +537,31 @@ pub fn write_crosshair_png(png_bytes: &[u8], cx: f64, cy: f64, path: &str) -> Re
     } else {
         path.to_owned()
     };
-    img.save_with_format(&path, ImageFormat::Png)?;
+    std::fs::write(&path, marked)?;
     Ok(())
 }
 
-/// Draw a red crosshair at pixel (cx, cy) and return the modified PNG bytes.
-/// Used by the recording subsystem's click-marker callback to produce
-/// `click.png` without a temp file.
+/// Draw a red crosshair at pixel (cx, cy) of a PNG and return the new PNG.
 pub fn crosshair_png_bytes(png_bytes: &[u8], cx: f64, cy: f64) -> Result<Vec<u8>> {
-    let mut img = decode_png_to_rgba8(png_bytes)?;
+    mark_and_encode(decode_png_to_rgba8(png_bytes)?, cx, cy)
+}
+
+/// [`crosshair_png_bytes`] on pixels that are still in memory: the same bytes
+/// without decoding the PNG they were encoded to.
+pub fn crosshair_png(frame: RgbaFrame, cx: f64, cy: f64) -> Result<Vec<u8>> {
+    let img = ImageBuffer::from_raw(frame.width, frame.height, frame.rgba)
+        .ok_or_else(|| anyhow!("invalid RGBA buffer"))?;
+    mark_and_encode(img, cx, cy)
+}
+
+fn mark_and_encode(
+    mut img: ImageBuffer<image::Rgba<u8>, Vec<u8>>,
+    cx: f64,
+    cy: f64,
+) -> Result<Vec<u8>> {
     validate_crosshair_point(&img, cx, cy)?;
     draw_crosshair(&mut img, cx, cy);
-
-    let mut out = Vec::new();
-    DynamicImage::ImageRgba8(img)
-        .write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)?;
-    Ok(out)
+    encode_rgba_to_png(&img, img.width(), img.height())
 }
 
 fn validate_crosshair_point(
@@ -880,6 +886,18 @@ mod tests {
         let (w, h) = png_dimensions(&resized).unwrap();
         assert_eq!(w, 50);
         assert_eq!(h, 25);
+    }
+
+    #[test]
+    fn crosshair_on_raw_pixels_is_byte_identical_to_the_png_round_trip() {
+        let frame = gradient_frame(120, 90);
+        let png = encode_rgba_to_png(&frame.rgba, frame.width, frame.height).unwrap();
+        for (x, y) in [(0.0, 0.0), (60.4, 45.6), (119.0, 89.0)] {
+            let marked = crosshair_png(frame.clone(), x, y).unwrap();
+            assert_eq!(marked, crosshair_png_bytes(&png, x, y).unwrap());
+            assert_ne!(marked, png);
+        }
+        assert!(crosshair_png(frame, 120.0, 0.0).is_err());
     }
 
     #[test]

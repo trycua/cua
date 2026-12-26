@@ -1199,6 +1199,17 @@ pub trait Tool: Send + Sync {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult;
+
+    /// [`Self::invoke`] for a call whose turn is being recorded. `click` is
+    /// the recorded click, for a tool that may move its aim before it
+    /// dispatches; a tool that wraps another one passes it on.
+    async fn invoke_recorded(
+        &self,
+        args: Value,
+        _click: Option<Arc<crate::recording::DispatchClick>>,
+    ) -> ToolResult {
+        self.invoke(args).await
+    }
 }
 
 struct RuntimeCleanup(Option<Box<dyn FnOnce() + Send + Sync>>);
@@ -1716,7 +1727,7 @@ impl ToolRegistry {
     /// Register the platform-independent recording tools.
     /// Call this after all platform tools have been registered.
     pub fn register_recording_tools(&mut self) {
-        crate::recording_tools::register(self, self.recording.clone());
+        crate::recording::tools::register(self, self.recording.clone());
     }
 
     /// Register the platform-independent session lifecycle tools.
@@ -2369,7 +2380,6 @@ impl ToolRegistry {
             args = public_args.clone();
             platform_args(&mut args, &identity, context, evidence);
         }
-        let recording_args = recording_args_for(name, &public_args);
         if has_adapter("desktop_input")
             && (!runtime_proves_driver_owned || context.capability_manifest().is_some())
         {
@@ -2569,8 +2579,9 @@ impl ToolRegistry {
         if lane_refusal.is_none() {
             crate::desktop_capture_scale::map_desktop_args_for_dispatch(&mut args);
         }
-        let pending_turn = should_record
+        let pending_turn = (should_record && self.recording.is_armed())
             .then(|| {
+                let recording_args = recording_args_for(name, &public_args);
                 // Beginning a turn captures the target's accessibility state:
                 // a bounded walk that waits on a worker thread and may retry
                 // after a sleep, so it must not hold an async worker.
@@ -2617,6 +2628,9 @@ impl ToolRegistry {
         if name != "end_session" && !passive_permissions_check {
             crate::tool_activity::note_tool_activity();
         }
+        let click = pending_turn
+            .as_ref()
+            .and_then(crate::recording::PendingTurn::dispatch_click);
         let invoke = async {
             if is_physical_desktop_action(name) {
                 dispatch.start_action(target);
@@ -2626,7 +2640,7 @@ impl ToolRegistry {
             dispatch
                 .for_target(target)
                 .scope(async {
-                    let invoke = tool.invoke(args.clone());
+                    let invoke = tool.invoke_recorded(args.clone(), click);
                     if cua_driver_contract::is_desktop_action_result_tool(name) {
                         self.action_cursor
                             .observe(identity.owner(), args["pid"].as_u64(), invoke)
@@ -2637,15 +2651,11 @@ impl ToolRegistry {
                 })
                 .await
         };
-        let mut result =
-            crate::recording::scope_dispatch_click_capture(pending_turn.as_ref(), async {
-                match (&input_admission.desktop, lane_refusal) {
-                    (_, Some(refusal)) => refusal,
-                    (Some(call), None) => call.scope(invoke).await,
-                    (None, None) => invoke.await,
-                }
-            })
-            .await;
+        let mut result = match (&input_admission.desktop, lane_refusal) {
+            (_, Some(refusal)) => refusal,
+            (Some(call), None) => call.scope(invoke).await,
+            (None, None) => invoke.await,
+        };
         if result.is_error != Some(true) && !crate::authorization::desktop_metadata(name, &args) {
             if name == "get_desktop_state" {
                 crate::desktop_capture_scale::record_desktop_state(

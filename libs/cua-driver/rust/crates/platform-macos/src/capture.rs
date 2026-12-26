@@ -3464,7 +3464,7 @@ pub fn screenshot_display_bytes() -> anyhow::Result<Vec<u8>> {
     screenshot_display_image()?.into_png()
 }
 
-fn screenshot_display_image() -> anyhow::Result<CapturedImage> {
+pub(crate) fn screenshot_display_image() -> anyhow::Result<CapturedImage> {
     refuse_without_direct_capture_consent()?;
     display_capture_with(
         screencapture_disabled(),

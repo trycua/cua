@@ -116,11 +116,6 @@ pub mod post_action_wait;
 pub mod process;
 pub mod protocol;
 pub mod recording;
-pub mod recording_fast_forward;
-pub mod recording_loader;
-pub mod recording_render;
-pub mod recording_tools;
-pub mod recording_zoom;
 pub mod recovery_hint;
 pub mod screen_lock;
 #[cfg(feature = "script")]
@@ -147,8 +142,6 @@ pub mod ui_tree_revision;
 pub mod unfocused_text;
 pub mod unsupported_platform;
 pub mod user_activity;
-pub mod video;
-pub mod video_ffmpeg;
 pub mod walk_budget;
 pub mod walk_defaults;
 pub mod window_inspection;
@@ -157,4 +150,4 @@ pub mod window_state_view;
 pub mod window_target;
 
 pub use cua_driver_contract::TOOL_INVOCATION_FAILED_CODE;
-pub use recording::RecordingSession;
+pub use recording::{video, RecordingSession};

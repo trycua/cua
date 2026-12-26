@@ -302,10 +302,13 @@ impl Desktop {
         )
     }
 
-    pub(crate) fn capture_window(self, xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
-        self.capture_window_image_with_overlay_report(xid, pid)?
-            .0
-            .into_png()
+    pub(crate) fn capture_window(
+        self,
+        xid: u64,
+        pid: Option<u32>,
+    ) -> anyhow::Result<CapturedImage> {
+        self.capture_window_image_with_overlay_report(xid, pid)
+            .map(|(image, _)| image)
     }
 
     pub(crate) fn capture_window_image_with_overlay_report(

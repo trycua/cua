@@ -990,6 +990,7 @@ impl super::backend::Native {
                     modifiers,
                     action,
                     debug_image_out,
+                    recorded: _,
                 },
         } = input;
         let capture_id = call.capture_id.as_deref();

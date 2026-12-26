@@ -666,9 +666,19 @@ impl super::backend::Native {
                     count,
                     modifiers,
                     action,
+                    recorded,
                     ..
                 },
         } = input;
+        // The recorder already photographed the point the call named. When
+        // scrolling moved it, show where the input lands instead.
+        let record_moved_aim = |hwnd: u64, x: i32, y: i32| {
+            if let Some(recorded) = &recorded {
+                recorded.capture(hwnd, i64::from(pid), || {
+                    crate::capture::screenshot_window_click_target(hwnd, x, y)
+                });
+            }
+        };
         let delivery = call.delivery;
         let cursor_key = resolve_cursor_key(&call);
         if desktop {
@@ -1125,7 +1135,7 @@ impl super::backend::Native {
                     Err(result) => return result,
                 };
                 if (cx, cy) != recorded_center {
-                    crate::recording_hooks::capture_dispatch_click_target(hwnd, pid, cx, cy);
+                    record_moved_aim(hwnd, cx, cy);
                 }
                 if let Some(refusal) =
                     super::impl_::refuse_covered_control(hwnd, idx, admitted.as_ref(), cx, cy)
@@ -1379,10 +1389,8 @@ impl super::backend::Native {
                 BackgroundElementClick::Post { x, y, failed_calls } => (x, y, failed_calls, false),
                 BackgroundElementClick::Refused(refusal) => return *refusal,
             };
-            // Return to the dispatch task before capturing: task-local recording
-            // context does not propagate into the blocking scroll resolver.
             if (x, y) != (cx, cy) {
-                crate::recording_hooks::capture_dispatch_click_target(hwnd, pid, x, y);
+                record_moved_aim(hwnd, x, y);
             }
             let btn = button.clone();
             let action_name = if btn == "right" {

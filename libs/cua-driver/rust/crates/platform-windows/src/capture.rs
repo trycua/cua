@@ -570,16 +570,16 @@ pub fn screenshot_window_bytes(hwnd: u64) -> Result<Vec<u8>> {
     screenshot_window_image_with_source(hwnd).and_then(|(image, ..)| image.into_png())
 }
 
-/// Capture a window by HWND. Returns `(png_bytes, occluded_flag)` — the
+/// Capture a window by HWND. Returns `(image, occluded_flag)` — the
 /// boolean is `true` when the capture had to fall through to the
 /// screen-region BitBlt path AND another window was visibly covering the
 /// target at sample time. In that case the bitmap reflects the COVERING
 /// window's pixels, not the target's. Callers that surface the image to a
 /// user / LLM should attach an explicit warning. See `target_is_obscured`
 /// for the sampling heuristic.
-pub fn screenshot_window_bytes_with_occlusion(hwnd: u64) -> Result<(Vec<u8>, bool)> {
+pub(crate) fn screenshot_window_image_with_occlusion(hwnd: u64) -> Result<(CapturedImage, bool)> {
     let (image, source, _) = screenshot_window_mapped(hwnd)?;
-    Ok((image.into_png()?, source.occluded()))
+    Ok((image, source.occluded()))
 }
 
 /// Capture a window by HWND as raw RGBA pixels so callers with a size cap

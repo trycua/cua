@@ -1,24 +1,22 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+mod support;
+
 use cua_driver_core::action_record::{
     ActionEffect, ActionExecutionRecord, ActionTransport, ActualDelivery, RequestedDelivery,
 };
-use cua_driver_core::recording::{
-    set_ax_snapshot_fn, set_element_bounds_fn, set_screenshot_fn, RecordingCaller,
-    RecordingSession, StopBy,
-};
+use cua_driver_core::recording::{RecordingCaller, RecordingSession, StopBy};
 use serde_json::{json, Value};
+use std::time::Duration;
 
 #[test]
 fn macos_semantic_activation_without_a_point_preserves_truth_without_a_marker() {
-    let png = cua_driver_core::image_utils::encode_rgba_to_png(&[255; 16], 2, 2).unwrap();
-    set_screenshot_fn(move |_, _| Some(png.clone()));
-    set_ax_snapshot_fn(|_, _| Some(br#"{"fixture":"semantic-activation"}"#.to_vec()));
-    set_element_bounds_fn(|_, _, _| None);
-
     let directory = tempfile::tempdir().unwrap();
     let recording = RecordingSession::new();
+    support::observe_white_window(&recording, Duration::ZERO, |_, _, _| {
+        Some(br#"{"fixture":"semantic-activation"}"#.to_vec())
+    });
     recording
         .start(directory.path().to_str().unwrap(), false, None)
         .unwrap();

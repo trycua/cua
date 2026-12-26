@@ -10,7 +10,7 @@
 use cua_driver_core::tool::ToolRegistry;
 
 #[cfg(target_os = "linux")]
-mod backend;
+pub(crate) mod backend;
 #[cfg(target_os = "linux")]
 mod bring_to_front;
 #[cfg(target_os = "linux")]

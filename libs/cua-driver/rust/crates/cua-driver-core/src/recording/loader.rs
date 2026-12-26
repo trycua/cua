@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::recording_fast_forward::TurnSpan;
-use crate::recording_zoom::ClickEvent;
+use super::fast_forward::TurnSpan;
+use super::zoom::ClickEvent;
 
 // ── public types ─────────────────────────────────────────────────────────────
 
@@ -118,7 +118,7 @@ fn load_session_metadata(
 /// absolute last resort.
 fn probe_video_dimensions(video_path: &Path) -> Option<(u32, u32)> {
     use std::process::Command;
-    let ffprobe = crate::video_ffmpeg::find_ffprobe()?;
+    let ffprobe = super::video::ffmpeg::find_ffprobe()?;
     let out = Command::new(ffprobe)
         .args([
             "-v",

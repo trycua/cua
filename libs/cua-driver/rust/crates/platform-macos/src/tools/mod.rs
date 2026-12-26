@@ -4,7 +4,7 @@
 //! MCP tool implementations for macOS.
 
 mod agent_display;
-mod backend;
+pub(crate) mod backend;
 mod bring_to_front;
 mod calc_cell;
 mod capture_binding;
@@ -1939,10 +1939,10 @@ pub(crate) fn register_all_with_overlay_reason(
         let bindings = state.capture_bindings.clone();
         registry.retain_runtime_cleanup(move || bindings.retire_runtime());
     }
-    // Share the element cache with the recording-hook layer so it can
-    // resolve element_index → window-local screenshot coords for click.png.
     cua_driver_core::observations::register_runtime_store(&state.snapshots);
-    crate::recording_hooks::install();
+    cua_driver_core::video::set_video_backend_factory(Box::new(
+        crate::video_sckit::SckitVideoBackendFactory,
+    ));
 
     let sessions = state.session_config.clone();
     let bindings = state.capture_bindings.clone();

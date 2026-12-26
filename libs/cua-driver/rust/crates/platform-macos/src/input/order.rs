@@ -120,18 +120,28 @@ pub(crate) const DISTANCE: Duration = Duration::from_millis(165);
 /// How long a background click used to wait after its last event.
 pub(crate) const SETTLE: Duration = Duration::from_millis(50);
 
-/// An event, and the distance that reads, wheel events and keys keep from it.
+/// An event, and until when reads, wheel events and keys keep their distance.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Post {
     at: Instant,
-    distance: Duration,
+    until: Instant,
 }
 
 impl Post {
-    /// What is left of `distance`, or of the event's own if that is shorter.
-    fn left(self, distance: Duration, now: Instant) -> Duration {
-        let distance = distance.min(self.distance);
-        distance.saturating_sub(now.duration_since(self.at))
+    /// An event at `at` that follows `earlier`. It never ends the distance to
+    /// `earlier` sooner.
+    fn after(earlier: Option<Self>, at: Instant, distance: Duration) -> Self {
+        let until = at + distance;
+        let until = earlier.map_or(until, |earlier| earlier.until.max(until));
+        Self { at, until }
+    }
+
+    fn distance_left(self, now: Instant) -> Duration {
+        self.until.saturating_duration_since(now)
+    }
+
+    fn settle_left(self, now: Instant) -> Duration {
+        (self.at + SETTLE).saturating_duration_since(now)
     }
 }
 
@@ -151,10 +161,11 @@ static FAST_CLICKS: Mutex<Vec<(i32, Post)>> = Mutex::new(Vec::new());
 /// drag, [`SETTLE`] for a right or middle click.
 pub(crate) fn note_fast_click(pid: i32, distance: Duration) {
     let now = Instant::now();
-    let post = Post { at: now, distance };
-    *FAST_CLICK.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(post);
+    FAST_CLICK.note_at(now, distance);
     let mut clicks = FAST_CLICKS.lock().unwrap_or_else(|e| e.into_inner());
-    clicks.retain(|(app, old)| *app != pid && !old.left(DISTANCE, now).is_zero());
+    let earlier = clicks.iter().find(|(app, _)| *app == pid);
+    let post = Post::after(earlier.map(|(_, post)| *post), now, distance);
+    clicks.retain(|(app, old)| *app != pid && !old.distance_left(now).is_zero());
     clicks.push((pid, post));
 }
 
@@ -170,31 +181,33 @@ pub(crate) async fn before_read(pid: i32) {
 fn read_wait(pid: i32, now: Instant) -> Duration {
     let clicks = FAST_CLICKS.lock().unwrap_or_else(|e| e.into_inner());
     let click = clicks.iter().find(|(app, _)| *app == pid);
-    click.map_or(Duration::ZERO, |(_, post)| post.left(DISTANCE, now))
+    click.map_or(Duration::ZERO, |(_, post)| post.distance_left(now))
 }
 
 impl LastPost {
     /// Remember that such an event was just posted.
     pub(crate) fn note(&self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Post {
-            at: Instant::now(),
-            distance: DISTANCE,
-        });
+        self.note_at(Instant::now(), DISTANCE);
     }
 
-    /// Sleep for what is left of [`DISTANCE`] since the last such event.
+    fn note_at(&self, at: Instant, distance: Duration) {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *last = Some(Post::after(*last, at, distance));
+    }
+
+    /// Sleep for what is left of the distance to the last such event.
     pub(crate) fn keep_distance(&self) {
-        self.sleep_until(DISTANCE);
+        self.sleep(Post::distance_left);
     }
 
     /// Sleep for what is left of [`SETTLE`] since the last such event.
     pub(crate) fn settle(&self) {
-        self.sleep_until(SETTLE);
+        self.sleep(Post::settle_left);
     }
 
-    fn sleep_until(&self, distance: Duration) {
+    fn sleep(&self, left: fn(Post, Instant) -> Duration) {
         let last = *self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let left = last.map_or(Duration::ZERO, |post| post.left(distance, Instant::now()));
+        let left = last.map_or(Duration::ZERO, |post| left(post, Instant::now()));
         if !left.is_zero() {
             std::thread::sleep(left);
         }
@@ -244,24 +257,34 @@ mod tests {
 
     #[test]
     fn the_distance_counts_from_the_last_event() {
-        let at = Instant::now();
+        let start = Instant::now();
         let ms = Duration::from_millis;
-        let left = Post {
-            at,
-            distance: DISTANCE,
-        };
-        assert_eq!(left.left(DISTANCE, at), ms(165));
-        assert_eq!(left.left(DISTANCE, at + ms(100)), ms(65));
-        assert_eq!(left.left(DISTANCE, at + ms(500)), ms(0));
-        assert_eq!(left.left(SETTLE, at), ms(50));
-        let right = Post {
-            at,
-            distance: SETTLE,
-        };
+        let left = Post::after(None, start, DISTANCE);
+        assert_eq!(left.distance_left(start), ms(165));
+        assert_eq!(left.distance_left(start + ms(100)), ms(65));
+        assert_eq!(left.distance_left(start + ms(500)), ms(0));
+        assert_eq!(left.settle_left(start), ms(50));
+        let right = Post::after(None, start, SETTLE);
+        assert_eq!(right.distance_left(start), ms(50));
+    }
+
+    #[test]
+    fn a_right_click_does_not_end_the_distance_to_a_left_click() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let left = Post::after(None, start, DISTANCE);
+        let soon = start + ms(60);
+        let right = Post::after(Some(left), soon, SETTLE);
+        assert_eq!(right.distance_left(soon), ms(105));
+        assert_eq!(right.settle_left(soon), ms(50));
+        let late = start + ms(150);
         assert_eq!(
-            right.left(DISTANCE, at),
-            ms(50),
-            "a right click settles sooner"
+            Post::after(Some(left), late, SETTLE).distance_left(late),
+            ms(50)
         );
+
+        note_fast_click(-75, DISTANCE);
+        note_fast_click(-75, SETTLE);
+        assert!(read_wait(-75, Instant::now()) > SETTLE);
     }
 }

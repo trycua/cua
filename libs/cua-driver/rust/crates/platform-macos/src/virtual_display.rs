@@ -156,7 +156,15 @@ pub fn create(width: u32, height: u32, name: &str) -> Result<DisplayInfo, String
             return Err("CGVirtualDisplay returned display id 0".into());
         }
         rollback.set_display_id(id);
+        wait_for_online(id)?;
+        ensure_size(&handle, id, width, height)?;
         let info = layout.extend(id)?;
+        if !has_size(&info, width, height) {
+            return Err(format!(
+                "macOS set agent display {id} to {}x{} instead of {width}x{height}",
+                info.width, info.height
+            ));
+        }
         rollback.disarm();
         Ok((handle, info))
     })();
@@ -517,7 +525,6 @@ impl SavedLayout {
     }
 
     fn extend(&self, id: u32) -> Result<DisplayInfo, String> {
-        wait_for_online(id)?;
         self.apply(Some(id))?;
         self.check_saved_displays()?;
         let actual = bounds_of(id);
@@ -649,6 +656,24 @@ fn wait_for_online(id: u32) -> Result<(), String> {
     .ok_or_else(|| format!("agent display {id} did not come online"))
 }
 
+fn has_size(info: &DisplayInfo, width: u32, height: u32) -> bool {
+    info.width == f64::from(width) && info.height == f64::from(height)
+}
+
+// macOS remembers the mode last used by a serial and restores it over the
+// requested one when both fit the new display. Applying the settings again
+// once the display is online makes the requested mode stick.
+fn ensure_size(handle: &Handle, id: u32, width: u32, height: u32) -> Result<(), String> {
+    if has_size(&bounds_of(id), width, height) {
+        return Ok(());
+    }
+    unsafe { apply_mode(&handle.0, width, height)? };
+    poll_until(DISPLAY_WAIT_TIMEOUT, DISPLAY_WAIT_POLL, || {
+        has_size(&bounds_of(id), width, height).then_some(())
+    })
+    .ok_or_else(|| format!("agent display {id} did not switch to {width}x{height}"))
+}
+
 fn wait_for_offline(id: u32) -> bool {
     poll_until(DISPLAY_WAIT_TIMEOUT, DISPLAY_WAIT_POLL, || {
         (!CGDisplay::new(id).is_online()).then_some(())
@@ -746,9 +771,8 @@ fn classes() -> Result<Classes, String> {
 unsafe fn build(width: u32, height: u32, name: &str, serial: u32) -> Result<Handle, String> {
     let Classes {
         descriptor: descriptor_class,
-        settings: settings_class,
-        mode: mode_class,
         display: display_class,
+        ..
     } = classes()?;
 
     let descriptor: Retained<AnyObject> = msg_send_id![descriptor_class, new];
@@ -774,7 +798,16 @@ unsafe fn build(width: u32, height: u32, name: &str, serial: u32) -> Result<Hand
     let display: Option<Retained<AnyObject>> =
         msg_send_id![msg_send_id![display_class, alloc], initWithDescriptor: &*descriptor];
     let display = display.ok_or("CGVirtualDisplay initWithDescriptor failed")?;
+    apply_mode(&display, width, height)?;
+    Ok(Handle(display))
+}
 
+unsafe fn apply_mode(display: &AnyObject, width: u32, height: u32) -> Result<(), String> {
+    let Classes {
+        settings: settings_class,
+        mode: mode_class,
+        ..
+    } = classes()?;
     let settings: Retained<AnyObject> = msg_send_id![settings_class, new];
     let hidpi: u32 = 0;
     let _: () = msg_send![&*settings, setHiDPI: hidpi];
@@ -786,11 +819,11 @@ unsafe fn build(width: u32, height: u32, name: &str, serial: u32) -> Result<Hand
     ];
     let modes = NSArray::from_vec(vec![mode]);
     let _: () = msg_send![&*settings, setModes: &*modes];
-    let applied: bool = msg_send![&*display, applySettings: &*settings];
+    let applied: bool = msg_send![display, applySettings: &*settings];
     if !applied {
         return Err("CGVirtualDisplay applySettings failed".into());
     }
-    Ok(Handle(display))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -818,7 +851,8 @@ mod tests {
             layout: SavedLayout::capture().unwrap(),
             owned: Vec::new(),
         };
-        let first = create(1440, 1000, "Cua serial reuse regression").unwrap();
+        // Same aspect ratio, so macOS can restore the first size on the second.
+        let first = create(1280, 800, "Cua serial reuse regression").unwrap();
         restore.owned.push(first.display_id);
         let serial = CGDisplay::new(first.display_id).serial_number();
         remove(first.display_id).unwrap();
@@ -832,10 +866,10 @@ mod tests {
             "serial {serial} stayed in the online display list"
         );
 
-        let next = create(1600, 900, "Cua serial reuse regression").unwrap();
+        let next = create(1440, 900, "Cua serial reuse regression").unwrap();
         restore.owned.push(next.display_id);
         assert_eq!(CGDisplay::new(next.display_id).serial_number(), serial);
-        assert_eq!((next.width, next.height), (1600.0, 900.0));
+        assert_eq!((next.width, next.height), (1440.0, 900.0));
         assert!(!CGDisplay::new(next.display_id).is_in_mirror_set());
 
         let current = SavedLayout::capture().unwrap();

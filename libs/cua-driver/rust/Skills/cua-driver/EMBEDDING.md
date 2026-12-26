@@ -318,16 +318,16 @@ While it is on, an action the driver refuses has sent nothing. The result's
   already handed over runs to its end.
 - **What it leaves alone.** An interactive input session passes on input that a
   person sends, so it keeps running.
-- **Browsers and apps.** `browser_prepare`, `launch_app`, `kill_app` and the
-  `browser_cdp` commands that act on a page are refused only after a double
-  Escape. They do not wait for the person to stop using the machine.
+- **Browsers and apps.** Preparing a browser, commands that act on a page,
+  `launch_app` and `kill_app` are refused only after a double Escape. They do not
+  wait for the person to stop using the machine.
 - **How a session continues.** It has to be refused with `double_escape_abort`
   and then read the window with `get_window_state` or `get_desktop_state`, or a
-  page with `browser_cdp` (`Accessibility.getFullAXTree` or
-  `Page.captureScreenshot`). After a page read, an action addressed by pixel
-  still needs a read of the window. Each session does this for itself, and so
-  does each connection that uses it. A `cua-driver call` without a `session` is
-  a new session every time, so it stays refused: name one to continue.
+  browser page (`Accessibility.getFullAXTree` or `Page.captureScreenshot`).
+  After a page read, an action addressed by pixel still needs a read of the
+  window. Each session does this for itself, and so does each connection that
+  uses it. A `cua-driver call` without a `session` is a new session every time,
+  so it stays refused: name one to continue.
 - **Secure input.** While an app has macOS secure input on, for example in a
   password field, macOS does not report key presses to the driver. A double
   Escape is not seen then.

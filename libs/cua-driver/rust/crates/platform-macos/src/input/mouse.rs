@@ -966,7 +966,7 @@ pub fn click_pid(
             let pace = BackgroundPacing::for_responsive(pid);
             if pace == BackgroundPacing::Confirmed {
                 order::KEY_OR_WHEEL.settle();
-                unpaced = Some(order::RIGHT_SETTLE);
+                unpaced = Some(pacing::mouse_primer_settle() + pacing::click_gap());
             }
             (
                 background_route(),
@@ -999,7 +999,8 @@ pub fn click_pid(
         strict_timer::wait(Duration::from_millis(step.delay_after_ms));
     }
     if let Some(distance) = unpaced {
-        // Gaps the host asked for count towards the distance.
+        // The distance is the fixed waits that were left out. Gaps the host
+        // asked for were not.
         let waited = steps.iter().map(|step| step.delay_after_ms).sum();
         let distance = distance.saturating_sub(Duration::from_millis(waited));
         order::note_fast_click(pid, distance);

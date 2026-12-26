@@ -550,6 +550,27 @@ fn default_window_for_pid_in(
 
 /// The caller holds the desktop lane and retains any addressed element.
 /// Outcome of an admitted background exact-target gate.
+/// Cooperative wall-clock budget for one exact-target background gate.
+pub(crate) const GATE_COOPERATIVE_BUDGET: std::time::Duration =
+    cua_driver_core::background_retry::RetryPolicy::DEFAULT.unresponsive_budget;
+const GATE_HARD_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+/// Hard async ceiling over the cooperative budget (gives cooperative AX/lock
+/// timeouts first shot while bounding any stalled native IPC).
+pub(crate) const GATE_HARD_DEADLINE: std::time::Duration =
+    GATE_COOPERATIVE_BUDGET.saturating_add(GATE_HARD_GRACE);
+pub(crate) const WINDOWSERVER_BUSY: &str = "windowserver_busy";
+const GATE_FLIGHTS_MAX_IDLE: usize = 8;
+
+/// Log-only timing and stop telemetry collected from a background gate call.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GateTelemetry {
+    pub(crate) gathers: u32,
+    pub(crate) ax_ms: Option<u64>,
+    pub(crate) lock_ms: Option<u64>,
+    pub(crate) stop: Option<&'static str>,
+}
+
+/// Outcome of an admitted background exact-target gate.
 pub(crate) struct BackgroundGateOutcome {
     pub(crate) under_lock: bool,
     /// True when the gate retried at least once (i.e. paused between gathers).
@@ -566,6 +587,12 @@ pub(crate) struct BackgroundGateOutcome {
     pub(crate) gate_windows_epoch: u64,
     /// Final `BackgroundTargetFacts` gathered for the admitted decision.
     pub(crate) facts: cua_driver_core::background_input::BackgroundTargetFacts,
+    /// Total AX sub-phase duration across gathers (ms, log-only).
+    pub(crate) ax_ms: u64,
+    /// Total screen-lock probe duration across gathers (ms, log-only).
+    pub(crate) lock_ms: u64,
+    /// Optional stop label if an earlier cooperative stop occurred (log-only).
+    pub(crate) stop: Option<&'static str>,
 }
 
 /// A refused background gate, with the facts that decided it.
@@ -575,6 +602,12 @@ pub(crate) struct BackgroundGateRefusal {
     pub(crate) facts: cua_driver_core::background_input::BackgroundTargetFacts,
     /// Total gathers performed, including the initial attempt.
     pub(crate) gathers: u32,
+    /// Total AX sub-phase duration across gathers (ms, log-only).
+    pub(crate) ax_ms: u64,
+    /// Total screen-lock probe duration across gathers (ms, log-only).
+    pub(crate) lock_ms: u64,
+    /// Optional stop label describing the refusal (log-only).
+    pub(crate) stop: Option<&'static str>,
 }
 
 /// AX-side background facts gathered concurrently with `px_frame` resolution
@@ -588,6 +621,370 @@ pub(crate) struct PreGatheredAx {
     pub(crate) epoch: u64,
     pub(crate) windows_epoch: u64,
     pub(crate) started: std::time::Instant,
+    pub(crate) ipc_stop: Option<crate::ax::responsiveness::AxIpcStop>,
+    pub(crate) lock_probe_timed_out: bool,
+    pub(crate) ax_ms: u64,
+    pub(crate) lock_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GateRunError {
+    Busy { phase: u8, saw_unresponsive: bool },
+    TimedOut { phase: u8, saw_unresponsive: bool },
+    Panicked,
+}
+
+struct PidGateSlot {
+    flight: Arc<cua_driver_core::single_flight::SingleFlight>,
+    phase: Arc<std::sync::atomic::AtomicU8>,
+    saw_unresponsive: Arc<std::sync::atomic::AtomicBool>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct GateFlightsInner {
+    slots: std::collections::HashMap<i32, PidGateSlot>,
+    seq: u64,
+}
+
+struct GateFlights {
+    inner: std::sync::Mutex<GateFlightsInner>,
+}
+
+impl GateFlights {
+    fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(GateFlightsInner::default()),
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn acquire(
+        &self,
+        pid: i32,
+    ) -> Result<
+        (
+            cua_driver_core::single_flight::SingleFlightPermit,
+            Arc<std::sync::atomic::AtomicU8>,
+            Arc<std::sync::atomic::AtomicBool>,
+        ),
+        (u8, bool),
+    > {
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.slots.contains_key(&pid) {
+            while inner.slots.len() >= GATE_FLIGHTS_MAX_IDLE {
+                let Some(evict_pid) = inner
+                    .slots
+                    .iter()
+                    .filter(|(_, slot)| !slot.flight.is_in_flight())
+                    .min_by_key(|(_, slot)| slot.last_used)
+                    .map(|(&p, _)| p)
+                else {
+                    break;
+                };
+                inner.slots.remove(&evict_pid);
+            }
+        }
+        inner.seq = inner.seq.wrapping_add(1);
+        let seq = inner.seq;
+        let slot = inner.slots.entry(pid).or_insert_with(|| PidGateSlot {
+            flight: Arc::new(cua_driver_core::single_flight::SingleFlight::new(
+                std::time::Duration::ZERO,
+            )),
+            phase: Arc::new(AtomicU8::new(crate::ax::exact_target::GATE_PHASE_INIT)),
+            saw_unresponsive: Arc::new(AtomicBool::new(false)),
+            last_used: seq,
+        });
+        slot.last_used = seq;
+        match slot.flight.try_acquire_for(pid as u64) {
+            Ok(permit) => {
+                slot.phase
+                    .store(crate::ax::exact_target::GATE_PHASE_INIT, Ordering::Release);
+                slot.saw_unresponsive.store(false, Ordering::Release);
+                Ok((
+                    permit,
+                    Arc::clone(&slot.phase),
+                    Arc::clone(&slot.saw_unresponsive),
+                ))
+            }
+            Err(_) => Err((
+                slot.phase.load(Ordering::Acquire),
+                slot.saw_unresponsive.load(Ordering::Acquire),
+            )),
+        }
+    }
+}
+
+static GATE_FLIGHTS: std::sync::LazyLock<GateFlights> = std::sync::LazyLock::new(GateFlights::new);
+
+struct ExpireOnDrop(Option<cua_driver_core::single_flight::SingleFlightDeadline>);
+
+impl ExpireOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ExpireOnDrop {
+    fn drop(&mut self) {
+        if let Some(deadline) = self.0.take() {
+            deadline.expire();
+        }
+    }
+}
+
+async fn run_gate_bounded_on<T, F>(
+    flights: &GateFlights,
+    pid: i32,
+    hard_budget: std::time::Duration,
+    work: F,
+) -> Result<T, GateRunError>
+where
+    T: Send + 'static,
+    F: FnOnce(
+            Arc<std::sync::atomic::AtomicBool>,
+            Arc<std::sync::atomic::AtomicU8>,
+            Arc<std::sync::atomic::AtomicBool>,
+        ) -> T
+        + Send
+        + 'static,
+{
+    if hard_budget.is_zero() {
+        let (permit, _, _) =
+            flights
+                .acquire(pid)
+                .map_err(|(phase, saw_unresponsive)| GateRunError::Busy {
+                    phase,
+                    saw_unresponsive,
+                })?;
+        drop(permit);
+        return Err(GateRunError::TimedOut {
+            phase: crate::ax::exact_target::GATE_PHASE_INIT,
+            saw_unresponsive: false,
+        });
+    }
+    run_gate_bounded_until(flights, pid, tokio::time::sleep(hard_budget), work).await
+}
+
+async fn run_gate_bounded_until<T, D, F>(
+    flights: &GateFlights,
+    pid: i32,
+    deadline_fut: D,
+    work: F,
+) -> Result<T, GateRunError>
+where
+    T: Send + 'static,
+    D: std::future::Future<Output = ()>,
+    F: FnOnce(
+            Arc<std::sync::atomic::AtomicBool>,
+            Arc<std::sync::atomic::AtomicU8>,
+            Arc<std::sync::atomic::AtomicBool>,
+        ) -> T
+        + Send
+        + 'static,
+{
+    use std::sync::atomic::Ordering;
+    let (permit, phase, saw_unresponsive) =
+        flights
+            .acquire(pid)
+            .map_err(|(phase, saw_unresponsive)| GateRunError::Busy {
+                phase,
+                saw_unresponsive,
+            })?;
+    let mut expire = ExpireOnDrop(Some(permit.deadline()));
+    let cancel = permit.timeout_flag();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let worker_phase = Arc::clone(&phase);
+    let worker_unresponsive = Arc::clone(&saw_unresponsive);
+    tokio::task::spawn_blocking(move || {
+        // Declare `tx` before `permit` so reverse drop order releases the
+        // `SingleFlight` slot before the receiver observes completion or panic.
+        let tx = tx;
+        let permit = permit;
+        let out = work(cancel, worker_phase, worker_unresponsive);
+        drop(permit);
+        let _ = tx.send(out);
+    });
+    tokio::select! {
+        biased;
+        res = rx => {
+            expire.disarm();
+            match res {
+                Ok(value) => Ok(value),
+                Err(_) => Err(GateRunError::Panicked),
+            }
+        }
+        _ = deadline_fut => {
+            drop(expire);
+            Err(GateRunError::TimedOut {
+                phase: phase.load(Ordering::Acquire),
+                saw_unresponsive: saw_unresponsive.load(Ordering::Acquire),
+            })
+        }
+    }
+}
+
+/// Run a blocking background-gate worker under the per-PID [`SingleFlight`]
+/// gate with a cancel-safe `hard_budget` ceiling. Dropping the returned future
+/// mid-await expires the gate's deadline immediately so retries for `pid` fail
+/// closed without leaking extra blocked threads.
+pub(crate) async fn run_gate_bounded<T, F>(
+    pid: i32,
+    hard_budget: std::time::Duration,
+    work: F,
+) -> Result<T, GateRunError>
+where
+    T: Send + 'static,
+    F: FnOnce(
+            Arc<std::sync::atomic::AtomicBool>,
+            Arc<std::sync::atomic::AtomicU8>,
+            Arc<std::sync::atomic::AtomicBool>,
+        ) -> T
+        + Send
+        + 'static,
+{
+    run_gate_bounded_on(&GATE_FLIGHTS, pid, hard_budget, work).await
+}
+
+pub(crate) fn gate_run_error_stop(err: GateRunError) -> &'static str {
+    use crate::ax::exact_target::{GATE_PHASE_AX, GATE_PHASE_SESSION_LOCK};
+    match err {
+        GateRunError::Busy { .. } => "slot_busy",
+        GateRunError::TimedOut {
+            phase,
+            saw_unresponsive,
+        } => {
+            if saw_unresponsive || phase == GATE_PHASE_AX {
+                "hard_timeout_ax"
+            } else if phase == GATE_PHASE_SESSION_LOCK {
+                "hard_timeout_lock"
+            } else {
+                "hard_timeout_ws"
+            }
+        }
+        GateRunError::Panicked => "hard_timeout_ws",
+    }
+}
+
+fn windowserver_busy_refusal(
+    pid: i32,
+    window_id: u32,
+    reason: &str,
+) -> cua_driver_core::protocol::ToolResult {
+    cua_driver_core::protocol::ToolResult::error(format!(
+        "Background input refused ({WINDOWSERVER_BUSY}): {reason}"
+    ))
+    .with_structured(serde_json::json!({
+        "code": WINDOWSERVER_BUSY,
+        "effect": "refused",
+        "retryable": true,
+        "pid": pid,
+        "window_id": window_id,
+        "reason": reason,
+    }))
+}
+
+pub(crate) fn gate_run_error_to_refusal(
+    pid: i32,
+    window_id: u32,
+    err: GateRunError,
+) -> cua_driver_core::protocol::ToolResult {
+    use crate::ax::exact_target::{GATE_PHASE_AX, GATE_PHASE_SESSION_LOCK};
+    use cua_driver_core::background_input::{refusal_codes, BackgroundRefusal};
+    match err {
+        GateRunError::Busy {
+            phase,
+            saw_unresponsive,
+        } if saw_unresponsive || phase == GATE_PHASE_AX => background_refusal_result(
+            pid,
+            window_id,
+            &BackgroundRefusal {
+                code: refusal_codes::APP_UNRESPONSIVE,
+                reason: format!(
+                    "an earlier accessibility check for pid {pid} is still stalled;                      refusing fail-closed without sending input"
+                ),
+                advice: None,
+            },
+        ),
+        GateRunError::TimedOut {
+            phase,
+            saw_unresponsive,
+        } if saw_unresponsive || phase == GATE_PHASE_AX => background_refusal_result(
+            pid,
+            window_id,
+            &BackgroundRefusal {
+                code: refusal_codes::APP_UNRESPONSIVE,
+                reason: format!(
+                    "accessibility check for pid {pid} window {window_id} exceeded the                      {:.1} s background gate deadline; refusing fail-closed without sending input",
+                    GATE_HARD_DEADLINE.as_secs_f64()
+                ),
+                advice: None,
+            },
+        ),
+        GateRunError::Busy { phase, .. } => {
+            let detail = if phase == GATE_PHASE_SESSION_LOCK {
+                "an earlier session lock-state check is still stalled"
+            } else {
+                "an earlier WindowServer/gate check is still in flight"
+            };
+            windowserver_busy_refusal(
+                pid,
+                window_id,
+                &format!("{detail} for pid {pid}; refusing fail-closed without sending input"),
+            )
+        }
+        GateRunError::TimedOut { phase, .. } => {
+            let detail = if phase == GATE_PHASE_SESSION_LOCK {
+                "session lock-state probe"
+            } else {
+                "WindowServer lookup"
+            };
+            windowserver_busy_refusal(
+                pid,
+                window_id,
+                &format!(
+                    "{detail} for pid {pid} window {window_id} exceeded the {:.1} s                      background gate deadline; refusing fail-closed without sending input",
+                    GATE_HARD_DEADLINE.as_secs_f64()
+                ),
+            )
+        }
+        GateRunError::Panicked => windowserver_busy_refusal(
+            pid,
+            window_id,
+            &format!(
+                "background gate worker for pid {pid} window {window_id} exited unexpectedly;                  refusing fail-closed without sending input"
+            ),
+        ),
+    }
+}
+
+fn gate_retry_budget() -> std::time::Duration {
+    let policy = cua_driver_core::background_retry::RetryPolicy::DEFAULT;
+    policy.unresponsive_budget.max(policy.unproven_budget)
+}
+
+fn empty_fail_closed_facts(
+    has_element: bool,
+) -> cua_driver_core::background_input::BackgroundTargetFacts {
+    use cua_driver_core::background_input::{
+        BackgroundTargetFacts, ElementAncestry, WindowServerOwnership,
+    };
+    BackgroundTargetFacts {
+        window_server: WindowServerOwnership::NotFound,
+        ax_window_present: false,
+        target_minimized: None,
+        app_hidden: None,
+        competing_keyboard_destinations: 0,
+        element: if has_element {
+            ElementAncestry::Unproven
+        } else {
+            ElementAncestry::NotAddressed
+        },
+        screen_locked: false,
+        locked_on_screen_siblings: None,
+        app_unresponsive: false,
+    }
 }
 
 fn action_counts_competing_keyboard(
@@ -603,6 +1000,13 @@ fn action_counts_competing_keyboard(
 impl From<BackgroundGateRefusal> for cua_driver_core::protocol::ToolResult {
     fn from(refused: BackgroundGateRefusal) -> Self {
         let target = refused.target;
+        if refused.refusal.code == WINDOWSERVER_BUSY {
+            return windowserver_busy_refusal(
+                target.pid,
+                target.window_id,
+                &refused.refusal.reason,
+            );
+        }
         background_refusal_result(target.pid, target.window_id, &refused.refusal)
     }
 }
@@ -641,19 +1045,71 @@ fn decide_background_window_with_ax(
     initial_ax: Option<PreGatheredAx>,
     allow_cached_window: bool,
 ) -> Result<BackgroundGateOutcome, BackgroundGateRefusal> {
+    decide_background_window_with_bounds(
+        pid,
+        window_id,
+        element_ptr,
+        action,
+        locked_input,
+        initial_window,
+        initial_ax,
+        allow_cached_window,
+        None,
+        None,
+        None,
+    )
+}
+
+fn lock_probe_timeout_refusal() -> cua_driver_core::background_input::BackgroundRefusal {
+    cua_driver_core::background_input::BackgroundRefusal {
+        code: WINDOWSERVER_BUSY,
+        reason: "could not verify screen lock state within the background gate budget;                  refusing fail-closed without sending input"
+            .to_owned(),
+        advice: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decide_background_window_with_bounds(
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    action: cua_driver_core::background_input::BackgroundAction,
+    locked_input: bool,
+    initial_window: Option<crate::windows::WindowDescription>,
+    initial_ax: Option<PreGatheredAx>,
+    allow_cached_window: bool,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    phase: Option<Arc<std::sync::atomic::AtomicU8>>,
+    saw_unresponsive: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<BackgroundGateOutcome, BackgroundGateRefusal> {
     use cua_driver_core::background_input::{
         decide_background_input_under_lock, BackgroundInputDecision, ElementAncestry,
         ExactWindowTarget,
     };
+    use std::sync::atomic::{AtomicBool, Ordering};
     let target = ExactWindowTarget { pid, window_id };
+    let lock_timed_out = Arc::new(AtomicBool::new(false));
+    let cancel_for_decide = cancel.clone();
+    let lock_for_decide = Arc::clone(&lock_timed_out);
     let mut source = LiveFactSource::for_action(pid, window_id, element_ptr, action, locked_input)
         .with_initial_window(initial_window)
         .with_initial_ax(initial_ax)
-        .with_allow_cached_window(allow_cached_window);
+        .with_allow_cached_window(allow_cached_window)
+        .with_bounds(cancel, phase, saw_unresponsive, Some(lock_timed_out));
     let (facts, decision, report) = cua_driver_core::background_retry::decide_with_retry(
         &mut source,
         cua_driver_core::background_retry::RetryPolicy::DEFAULT,
         |facts| {
+            if lock_for_decide.load(Ordering::Acquire) && !facts.app_unresponsive {
+                return BackgroundInputDecision::Refuse(lock_probe_timeout_refusal());
+            }
+            if cancel_for_decide
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+            {
+                return BackgroundInputDecision::Refuse(lock_probe_timeout_refusal());
+            }
             if locked_input && facts.screen_locked {
                 return decide_background_input_under_lock(target, facts, action);
             }
@@ -674,6 +1130,13 @@ fn decide_background_window_with_ax(
         },
     );
     let under_lock = locked_input && facts.screen_locked;
+    let stop = if source.last_lock_probe_timed_out && !facts.app_unresponsive {
+        Some("hard_timeout_lock")
+    } else if source.last_ipc_stop == Some(crate::ax::responsiveness::AxIpcStop::Timeout) {
+        Some("ax_timeout")
+    } else {
+        None
+    };
     match decision {
         BackgroundInputDecision::Execute { .. } => Ok(BackgroundGateOutcome {
             under_lock,
@@ -684,12 +1147,18 @@ fn decide_background_window_with_ax(
             gate_epoch: source.last_epoch,
             gate_windows_epoch: source.last_windows_epoch,
             facts,
+            ax_ms: source.total_ax_ms,
+            lock_ms: source.total_lock_ms,
+            stop,
         }),
         BackgroundInputDecision::Refuse(refusal) => Err(BackgroundGateRefusal {
             target,
             refusal,
             facts,
             gathers: report.gathers,
+            ax_ms: source.total_ax_ms,
+            lock_ms: source.total_lock_ms,
+            stop,
         }),
     }
 }
@@ -847,6 +1316,11 @@ pub(crate) struct LiveFactSource {
     count_competing_keyboard: bool,
     count_locked_siblings: bool,
     started: std::time::Instant,
+    deadline: std::time::Instant,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    phase: Option<Arc<std::sync::atomic::AtomicU8>>,
+    saw_unresponsive: Option<Arc<std::sync::atomic::AtomicBool>>,
+    lock_timed_out_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Optional `WindowDescription` reused on the first gather attempt.
     initial_window: Option<crate::windows::WindowDescription>,
     /// Optional AX-side facts gathered concurrently for the first attempt.
@@ -857,6 +1331,10 @@ pub(crate) struct LiveFactSource {
     last_window: Option<crate::windows::WindowDescription>,
     last_focused_window: Option<crate::ax::exact_target::AxWindowId>,
     last_window_from_cache: bool,
+    last_lock_probe_timed_out: bool,
+    last_ipc_stop: Option<crate::ax::responsiveness::AxIpcStop>,
+    total_ax_ms: u64,
+    total_lock_ms: u64,
     last_epoch: u64,
     last_windows_epoch: u64,
     last_connected: bool,
@@ -865,19 +1343,29 @@ pub(crate) struct LiveFactSource {
 
 impl LiveFactSource {
     pub(crate) fn new(pid: i32, window_id: u32, element_ptr: Option<usize>) -> Self {
+        let started = std::time::Instant::now();
         Self {
             pid,
             window_id,
             element_ptr,
             count_competing_keyboard: true,
             count_locked_siblings: true,
-            started: std::time::Instant::now(),
+            started,
+            deadline: started + gate_retry_budget(),
+            cancel: None,
+            phase: None,
+            saw_unresponsive: None,
+            lock_timed_out_flag: None,
             initial_window: None,
             initial_ax: None,
             allow_cached_window: false,
             last_window: None,
             last_focused_window: None,
             last_window_from_cache: false,
+            last_lock_probe_timed_out: false,
+            last_ipc_stop: None,
+            total_ax_ms: 0,
+            total_lock_ms: 0,
             last_epoch: 0,
             last_windows_epoch: 0,
             last_connected: false,
@@ -896,6 +1384,7 @@ impl LiveFactSource {
     fn with_initial_ax(mut self, initial_ax: Option<PreGatheredAx>) -> Self {
         if let Some(ref pre) = initial_ax {
             self.started = pre.started;
+            self.deadline = pre.started + gate_retry_budget();
         }
         self.initial_ax = initial_ax;
         self
@@ -903,6 +1392,20 @@ impl LiveFactSource {
 
     fn with_allow_cached_window(mut self, allow: bool) -> Self {
         self.allow_cached_window = allow;
+        self
+    }
+
+    fn with_bounds(
+        mut self,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        phase: Option<Arc<std::sync::atomic::AtomicU8>>,
+        saw_unresponsive: Option<Arc<std::sync::atomic::AtomicBool>>,
+        lock_timed_out_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Self {
+        self.cancel = cancel;
+        self.phase = phase;
+        self.saw_unresponsive = saw_unresponsive;
+        self.lock_timed_out_flag = lock_timed_out_flag;
         self
     }
 
@@ -924,13 +1427,33 @@ impl LiveFactSource {
 impl cua_driver_core::background_retry::FactSource for LiveFactSource {
     fn gather(&mut self) -> cua_driver_core::background_input::BackgroundTargetFacts {
         use cua_driver_core::background_input::WindowServerOwnership;
+        use std::sync::atomic::Ordering;
+        self.last_lock_probe_timed_out = false;
+        if let Some(ref flag) = self.lock_timed_out_flag {
+            flag.store(false, Ordering::Release);
+        }
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Acquire))
+        {
+            return empty_fail_closed_facts(self.element_ptr.is_some());
+        }
         if let Some(pre) = self.initial_ax.take() {
             self.allow_cached_window = false;
             let window = self
                 .initial_window
                 .take()
                 .filter(|w| w.window_id == self.window_id)
-                .or_else(|| crate::windows::describe_window(self.window_id));
+                .or_else(|| {
+                    if let Some(ref phase) = self.phase {
+                        phase.store(
+                            crate::ax::exact_target::GATE_PHASE_WINDOWSERVER,
+                            Ordering::Release,
+                        );
+                    }
+                    crate::windows::describe_window(self.window_id)
+                });
             let facts = crate::ax::exact_target::assemble_background_facts(
                 self.pid,
                 window.as_ref(),
@@ -939,6 +1462,20 @@ impl cua_driver_core::background_retry::FactSource for LiveFactSource {
             self.last_window = window;
             self.last_focused_window = pre.focused_window;
             self.last_window_from_cache = false;
+            self.last_lock_probe_timed_out = pre.lock_probe_timed_out;
+            self.last_ipc_stop = pre.ipc_stop;
+            self.total_ax_ms = self.total_ax_ms.saturating_add(pre.ax_ms);
+            self.total_lock_ms = self.total_lock_ms.saturating_add(pre.lock_ms);
+            if pre.lock_probe_timed_out {
+                if let Some(ref flag) = self.lock_timed_out_flag {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            if facts.app_unresponsive {
+                if let Some(ref flag) = self.saw_unresponsive {
+                    flag.store(true, Ordering::Release);
+                }
+            }
             self.last_epoch = pre.epoch;
             self.last_windows_epoch = pre.windows_epoch;
             self.last_connected = pre.connected;
@@ -967,18 +1504,36 @@ impl cua_driver_core::background_retry::FactSource for LiveFactSource {
             },
         );
         let allow_cached_window = std::mem::take(&mut self.allow_cached_window);
-        let gathered = crate::ax::exact_target::gather_background_facts_with_window_and_cache(
-            self.pid,
-            self.window_id,
-            self.element_ptr,
-            self.count_competing_keyboard,
-            self.count_locked_siblings,
-            reused_window,
-            allow_cached_window,
-        );
+        let gathered =
+            crate::ax::exact_target::gather_background_facts_with_window_and_cache_within(
+                self.pid,
+                self.window_id,
+                self.element_ptr,
+                self.count_competing_keyboard,
+                self.count_locked_siblings,
+                reused_window,
+                allow_cached_window,
+                Some(self.deadline),
+                self.cancel.as_deref(),
+                self.phase.as_deref(),
+            );
         self.last_window = gathered.window;
         self.last_focused_window = gathered.focused_window;
         self.last_window_from_cache = gathered.window_from_cache;
+        self.last_lock_probe_timed_out = gathered.lock_probe_timed_out;
+        self.last_ipc_stop = gathered.ipc_stop;
+        self.total_ax_ms = self.total_ax_ms.saturating_add(gathered.ax_ms);
+        self.total_lock_ms = self.total_lock_ms.saturating_add(gathered.lock_ms);
+        if gathered.lock_probe_timed_out {
+            if let Some(ref flag) = self.lock_timed_out_flag {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        if gathered.facts.app_unresponsive {
+            if let Some(ref flag) = self.saw_unresponsive {
+                flag.store(true, Ordering::Release);
+            }
+        }
         self.last_epoch = snap.epoch;
         self.last_windows_epoch = snap.windows_epoch;
         self.last_connected = snap.connected;
@@ -989,7 +1544,23 @@ impl cua_driver_core::background_retry::FactSource for LiveFactSource {
         self.started.elapsed()
     }
     fn pause(&mut self, duration: std::time::Duration) {
-        std::thread::sleep(duration);
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        let end = (Instant::now() + duration).min(self.deadline);
+        loop {
+            if self
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+            {
+                return;
+            }
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(25)));
+        }
     }
 }
 
@@ -1251,13 +1822,23 @@ pub(crate) async fn refuse_point_under_own_popup_with_windows(
     mut windows: crate::windows::OnScreenWindows,
 ) -> Result<crate::windows::OnScreenWindows, cua_driver_core::protocol::ToolResult> {
     let (cover, windows) = tokio::task::spawn_blocking(move || {
-        let cover = crate::windows::same_app_surface_over_in(
-            windows.get_or_capture(),
-            pid,
-            window_id,
-            x,
-            y,
-        );
+        let cover = if let Some(slice) = windows.as_deref() {
+            crate::windows::same_app_surface_over_in(slice, pid, window_id, x, y)
+        } else {
+            match crate::windows::same_app_surface_over_targeted(pid, window_id, x, y) {
+                crate::windows::TargetedPopupCheck::Clear => None,
+                crate::windows::TargetedPopupCheck::Covered(cover) => Some(cover),
+                crate::windows::TargetedPopupCheck::FallbackRequired => {
+                    crate::windows::same_app_surface_over_in(
+                        windows.get_or_capture(),
+                        pid,
+                        window_id,
+                        x,
+                        y,
+                    )
+                }
+            }
+        };
         (cover, windows)
     })
     .await
@@ -1412,6 +1993,7 @@ pub(crate) async fn gate_background_window(
         initial_window,
         None,
         false,
+        None,
     )
     .await
 }
@@ -1426,6 +2008,7 @@ async fn gate_background_window_inner(
     initial_window: Option<crate::windows::WindowDescription>,
     initial_ax: Option<PreGatheredAx>,
     allow_cached_window: bool,
+    telemetry: Option<&mut GateTelemetry>,
 ) -> Result<
     Result<BackgroundGateOutcome, BackgroundGateRefusal>,
     cua_driver_core::protocol::ToolResult,
@@ -1435,7 +2018,7 @@ async fn gate_background_window_inner(
         .filter(|pre| !locked_input && pre.count_competing_keyboard == needs_competing_keyboard);
     if element_ptr.is_none() && !locked_input {
         if let (Some(desc), Some(pre)) = (&initial_window, &initial_ax) {
-            if desc.window_id == window_id {
+            if desc.window_id == window_id && !pre.lock_probe_timed_out && pre.ipc_stop.is_none() {
                 use cua_driver_core::background_input::{
                     decide_background_input, BackgroundInputDecision, ExactWindowTarget,
                 };
@@ -1458,30 +2041,64 @@ async fn gate_background_window_inner(
                         gate_epoch: pre.epoch,
                         gate_windows_epoch: pre.windows_epoch,
                         facts,
+                        ax_ms: pre.ax_ms,
+                        lock_ms: pre.lock_ms,
+                        stop: None,
                     }));
                 }
             }
         }
     }
+    let started = initial_ax
+        .as_ref()
+        .map_or_else(std::time::Instant::now, |pre| pre.started);
+    let remaining_hard =
+        (started + GATE_HARD_DEADLINE).saturating_duration_since(std::time::Instant::now());
+    if remaining_hard.is_zero() {
+        let saw_unresponsive = initial_ax.as_ref().is_some_and(|p| p.ax.app_unresponsive);
+        let err = GateRunError::TimedOut {
+            phase: if saw_unresponsive {
+                crate::ax::exact_target::GATE_PHASE_AX
+            } else {
+                crate::ax::exact_target::GATE_PHASE_WINDOWSERVER
+            },
+            saw_unresponsive,
+        };
+        if let Some(t) = telemetry {
+            t.stop = Some(gate_run_error_stop(err));
+        }
+        return Err(gate_run_error_to_refusal(pid, window_id, err));
+    }
     let element_guard =
         element_ptr.map(|ptr| unsafe { crate::ax::snapshot::RetainedElement::retain(ptr) });
-    tokio::task::spawn_blocking(move || {
-        decide_background_window_with_ax(
-            pid,
-            window_id,
-            element_guard.as_ref().map(|guard| guard.as_ptr()),
-            action,
-            locked_input,
-            initial_window,
-            initial_ax,
-            allow_cached_window,
-        )
-    })
+    run_gate_bounded(
+        pid,
+        remaining_hard,
+        move |cancel, phase, saw_unresponsive| {
+            // Keep `element_guard` owned inside the worker until exit so a hard
+            // timeout cannot drop the `AXUIElementRef` under an in-flight IPC.
+            let _keep_element = &element_guard;
+            decide_background_window_with_bounds(
+                pid,
+                window_id,
+                element_guard.as_ref().map(|guard| guard.as_ptr()),
+                action,
+                locked_input,
+                initial_window,
+                initial_ax,
+                allow_cached_window,
+                Some(cancel),
+                Some(phase),
+                Some(saw_unresponsive),
+            )
+        },
+    )
     .await
-    .map_err(|error| {
-        cua_driver_core::protocol::ToolResult::error(format!(
-            "Could not gather exact-target facts for pid {pid} window {window_id}: {error}"
-        ))
+    .map_err(|err| {
+        if let Some(t) = telemetry {
+            t.stop = Some(gate_run_error_stop(err));
+        }
+        gate_run_error_to_refusal(pid, window_id, err)
     })
 }
 
@@ -1499,7 +2116,7 @@ pub(crate) async fn gate_from_snapshot_with_cached_window(
     locked_input: bool,
     allow_cached_window: bool,
 ) -> Result<bool, cua_driver_core::protocol::ToolResult> {
-    let mut gathers = 0u32;
+    let mut telemetry = GateTelemetry::default();
     gate_from_snapshot_inner(
         snapshot,
         pid,
@@ -1509,14 +2126,14 @@ pub(crate) async fn gate_from_snapshot_with_cached_window(
         locked_input,
         None,
         allow_cached_window,
-        &mut gathers,
+        &mut telemetry,
     )
     .await
 }
 
 /// Like [`gate_from_snapshot_with_cached_window`], optionally reusing AX facts gathered
-/// concurrently with `px_frame` and recording the total gather count into
-/// `gathers_out` on both admission and refusal.
+/// concurrently with `px_frame` and recording gather/sub-phase telemetry into
+/// `telemetry` on admission, refusal, and hard timeout.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn gate_from_snapshot_with_ax(
     snapshot: &mut crate::windows::ActionWindowSnapshot,
@@ -1526,7 +2143,7 @@ pub(crate) async fn gate_from_snapshot_with_ax(
     action: cua_driver_core::background_input::BackgroundAction,
     locked_input: bool,
     initial_ax: Option<PreGatheredAx>,
-    gathers_out: &mut u32,
+    telemetry: &mut GateTelemetry,
 ) -> Result<bool, cua_driver_core::protocol::ToolResult> {
     gate_from_snapshot_inner(
         snapshot,
@@ -1537,7 +2154,7 @@ pub(crate) async fn gate_from_snapshot_with_ax(
         locked_input,
         initial_ax,
         false,
-        gathers_out,
+        telemetry,
     )
     .await
 }
@@ -1552,7 +2169,7 @@ async fn gate_from_snapshot_inner(
     locked_input: bool,
     initial_ax: Option<PreGatheredAx>,
     allow_cached_window: bool,
-    gathers_out: &mut u32,
+    telemetry: &mut GateTelemetry,
 ) -> Result<bool, cua_driver_core::protocol::ToolResult> {
     let window = snapshot.cached_window_description(window_id).cloned();
     let gate = gate_background_window_inner(
@@ -1564,15 +2181,22 @@ async fn gate_from_snapshot_inner(
         window,
         initial_ax,
         allow_cached_window,
+        Some(telemetry),
     );
     let outcome = match gate.await? {
         Ok(outcome) => outcome,
         Err(refusal) => {
-            *gathers_out = refusal.gathers;
+            telemetry.gathers = refusal.gathers;
+            telemetry.ax_ms = Some(refusal.ax_ms);
+            telemetry.lock_ms = Some(refusal.lock_ms);
+            telemetry.stop = refusal.stop;
             return Err(refusal.into());
         }
     };
-    *gathers_out = outcome.gathers;
+    telemetry.gathers = outcome.gathers;
+    telemetry.ax_ms = Some(outcome.ax_ms);
+    telemetry.lock_ms = Some(outcome.lock_ms);
+    telemetry.stop = outcome.stop;
     if outcome.retried {
         snapshot.invalidate_after_mutation();
     }
@@ -3198,5 +3822,219 @@ mod element_disabled_tests {
             "disconnected desktop must clear and reject cached on_screen slice even with matching epochs"
         );
         assert!(disconnected.as_deref().is_none());
+    }
+
+    #[tokio::test]
+    async fn gate_flights_enforces_hard_timeout_phase_busy_isolation_and_cancel_safety() {
+        use super::{
+            gate_run_error_stop, gate_run_error_to_refusal, run_gate_bounded_on,
+            run_gate_bounded_until, GateFlights, GateRunError, WINDOWSERVER_BUSY,
+        };
+        use crate::ax::exact_target::{
+            GATE_PHASE_AX, GATE_PHASE_SESSION_LOCK, GATE_PHASE_WINDOWSERVER,
+        };
+        use cua_driver_core::background_input::refusal_codes;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let flights = Arc::new(GateFlights::new());
+
+        // 1. Timeout in each phase expires the deadline and maps to the right refusal.
+        for (phase_tag, saw_unresp, expected_code, expected_stop, expect_retryable) in [
+            (
+                GATE_PHASE_AX,
+                false,
+                refusal_codes::APP_UNRESPONSIVE,
+                "hard_timeout_ax",
+                false,
+            ),
+            (
+                GATE_PHASE_WINDOWSERVER,
+                false,
+                WINDOWSERVER_BUSY,
+                "hard_timeout_ws",
+                true,
+            ),
+            (
+                GATE_PHASE_SESSION_LOCK,
+                false,
+                WINDOWSERVER_BUSY,
+                "hard_timeout_lock",
+                true,
+            ),
+            (
+                GATE_PHASE_SESSION_LOCK,
+                true,
+                refusal_codes::APP_UNRESPONSIVE,
+                "hard_timeout_ax",
+                false,
+            ),
+        ] {
+            let pid = 1000 + i32::from(phase_tag) * 10 + i32::from(saw_unresp);
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let saw_cancel = Arc::new(AtomicBool::new(false));
+            let saw_cancel_w = Arc::clone(&saw_cancel);
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+            let err = run_gate_bounded_until(
+                &flights,
+                pid,
+                async move {
+                    let _ = entered_rx.await;
+                },
+                move |cancel, phase, unresponsive| {
+                    phase.store(phase_tag, Ordering::Release);
+                    unresponsive.store(saw_unresp, Ordering::Release);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    saw_cancel_w.store(cancel.load(Ordering::Acquire), Ordering::SeqCst);
+                    let _ = done_tx.send(());
+                    1u32
+                },
+            )
+            .await
+            .expect_err("blocked worker must time out");
+            assert_eq!(gate_run_error_stop(err), expected_stop);
+            let refusal = gate_run_error_to_refusal(pid, 77, err);
+            let body = refusal.structured_content.expect("structured refusal");
+            assert_eq!(body["code"], expected_code);
+            assert_eq!(body["effect"], "refused");
+            assert!(body.get("escalation").is_none());
+            if expect_retryable {
+                assert_eq!(body["retryable"], true);
+            }
+
+            // Concurrent second call for the same busy PID refuses immediately without spawning.
+            let busy = run_gate_bounded_on(&flights, pid, Duration::from_secs(1), |_, _, _| {
+                panic!("busy PID must not spawn a second worker");
+            })
+            .await
+            .expect_err("busy PID must be rejected");
+            assert!(matches!(busy, GateRunError::Busy { .. }));
+            assert_eq!(gate_run_error_stop(busy), "slot_busy");
+
+            // Different PID succeeds immediately while `pid` is wedged.
+            let other =
+                run_gate_bounded_on(&flights, pid + 1, Duration::from_secs(2), |_, _, _| 9u32)
+                    .await
+                    .expect("unrelated PID must stay unblocked");
+            assert_eq!(other, 9);
+
+            let _ = release_tx.send(());
+            done_rx.await.expect("worker exits");
+            assert!(saw_cancel.load(Ordering::SeqCst));
+        }
+
+        // 2. Dropping the future mid-await triggers `SingleFlightDeadline::expire()`.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let saw_cancel_w = Arc::clone(&saw_cancel);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let flights_c = Arc::clone(&flights);
+        let task = tokio::spawn(async move {
+            run_gate_bounded_on(
+                &flights_c,
+                2222,
+                Duration::from_secs(30),
+                move |cancel, _, _| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    saw_cancel_w.store(cancel.load(Ordering::Acquire), Ordering::SeqCst);
+                    let _ = done_tx.send(());
+                },
+            )
+            .await
+        });
+        entered_rx.await.expect("worker started");
+        task.abort();
+        let _ = task.await;
+        let _ = release_tx.send(());
+        done_rx.await.expect("worker exits after drop");
+        assert!(saw_cancel.load(Ordering::SeqCst));
+
+        // 3. Idle eviction keeps slots bounded at GATE_FLIGHTS_MAX_IDLE (8).
+        for p in 3000..3015 {
+            assert_eq!(
+                run_gate_bounded_on(&flights, p, Duration::from_secs(2), move |_, _, _| p)
+                    .await
+                    .unwrap(),
+                p
+            );
+        }
+        assert!(flights.inner.lock().unwrap().slots.len() <= super::GATE_FLIGHTS_MAX_IDLE);
+    }
+
+    #[test]
+    fn lock_probe_timeout_and_live_fact_source_cancellation_fail_closed() {
+        use super::{
+            gate_retry_budget, lock_probe_timeout_refusal, BackgroundGateRefusal, LiveFactSource,
+            PreGatheredAx, WINDOWSERVER_BUSY,
+        };
+        use cua_driver_core::background_input::{ExactWindowTarget, WindowServerOwnership};
+        use cua_driver_core::background_retry::FactSource;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let refusal = BackgroundGateRefusal {
+            target: ExactWindowTarget {
+                pid: 42,
+                window_id: 7,
+            },
+            refusal: lock_probe_timeout_refusal(),
+            facts: super::empty_fail_closed_facts(false),
+            gathers: 1,
+            ax_ms: 0,
+            lock_ms: 1000,
+            stop: Some("hard_timeout_lock"),
+        };
+        assert_eq!(refusal.refusal.advice, None);
+        let result: cua_driver_core::protocol::ToolResult = refusal.into();
+        let body = result.structured_content.expect("structured refusal");
+        assert_eq!(body["code"], WINDOWSERVER_BUSY);
+        assert_eq!(body["retryable"], true);
+        assert!(body.get("escalation").is_none());
+
+        // LiveFactSource sets deadline = started + 5_000 ms, preserves it from `PreGatheredAx`,
+        // and aborts `gather` and `pause` immediately when `cancel` is set.
+        let earlier = Instant::now() - Duration::from_secs(2);
+        let cancel = Arc::new(AtomicBool::new(true));
+        let pre = PreGatheredAx {
+            ax: crate::ax::exact_target::AxBackgroundFacts {
+                ax_window_present: true,
+                target_minimized: Some(false),
+                app_hidden: Some(false),
+                competing_keyboard_destinations: 0,
+                element: cua_driver_core::background_input::ElementAncestry::NotAddressed,
+                screen_locked: false,
+                locked_on_screen_siblings: None,
+                app_unresponsive: false,
+            },
+            focused_window: None,
+            count_competing_keyboard: false,
+            connected: true,
+            epoch: 1,
+            windows_epoch: 1,
+            started: earlier,
+            ipc_stop: None,
+            lock_probe_timed_out: false,
+            ax_ms: 5,
+            lock_ms: 1,
+        };
+        let mut source = LiveFactSource::new(42, 7, None)
+            .with_initial_ax(Some(pre))
+            .with_bounds(Some(Arc::clone(&cancel)), None, None, None);
+        assert_eq!(source.deadline, earlier + gate_retry_budget());
+        let facts = source.gather();
+        assert!(!facts.ax_window_present);
+        assert_eq!(facts.window_server, WindowServerOwnership::NotFound);
+
+        let before_pause = Instant::now();
+        source.pause(Duration::from_secs(5));
+        assert!(before_pause.elapsed() < Duration::from_secs(1));
+        assert!(cancel.load(Ordering::Acquire));
     }
 }

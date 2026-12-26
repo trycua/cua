@@ -131,13 +131,14 @@ pub fn decide_with_retry<S: FactSource>(
         match transient_cause(&facts, &refusal) {
             Some(Transient::Unresponsive) => {
                 unresponsive_seen = true;
-                if elapsed < policy.unresponsive_budget {
+                if elapsed.saturating_add(policy.unresponsive_pause) < policy.unresponsive_budget {
                     source.pause(policy.unresponsive_pause);
                     continue;
                 }
             }
             Some(Transient::Unproven)
-                if regathers < policy.unproven_regathers && elapsed < policy.unproven_budget =>
+                if regathers < policy.unproven_regathers
+                    && elapsed.saturating_add(policy.unproven_pause) < policy.unproven_budget =>
             {
                 regathers += 1;
                 source.pause(policy.unproven_pause);
@@ -417,5 +418,37 @@ mod tests {
         assert_eq!(code(&decision), refusal_codes::MINIMIZED_OR_HIDDEN);
         assert_eq!(report.gathers, 1);
         assert_eq!(report.waited, Duration::from_millis(5_000));
+    }
+
+    #[test]
+    fn retry_stops_without_pausing_when_elapsed_plus_pause_reaches_budget() {
+        // Unresponsive: 4_900 + 250 >= 5_000 and exact boundary 4_750 + 250 == 5_000.
+        for cost_ms in [4_750, 4_900] {
+            let mut script = Script::new(vec![frozen(), good()], cost_ms);
+            let (decision, report) = run(&mut script, BackgroundAction::WindowPointer);
+            assert_eq!(code(&decision), refusal_codes::APP_UNRESPONSIVE);
+            assert_eq!(report.gathers, 1);
+            assert_eq!(report.waited, Duration::from_millis(cost_ms));
+            assert_eq!(script.now, Duration::from_millis(cost_ms));
+        }
+        // Unresponsive just below boundary: 4_749 + 250 < 5_000 still retries once.
+        let mut script = Script::new(vec![frozen(), good()], 4_749);
+        let (decision, report) = run(&mut script, BackgroundAction::WindowPointer);
+        assert!(decision.is_execute());
+        assert_eq!(report.gathers, 2);
+
+        // Unproven: 4_900 + 100 == 5_000 and 4_950 + 100 > 5_000 stop without pausing.
+        let unreadable = BackgroundTargetFacts {
+            app_hidden: None,
+            ..good()
+        };
+        for cost_ms in [4_900, 4_950] {
+            let mut script = Script::new(vec![unreadable.clone(), good()], cost_ms);
+            let (decision, report) = run(&mut script, BackgroundAction::WindowPointer);
+            assert_eq!(code(&decision), refusal_codes::MINIMIZED_OR_HIDDEN);
+            assert_eq!(report.gathers, 1);
+            assert_eq!(report.waited, Duration::from_millis(cost_ms));
+            assert_eq!(script.now, Duration::from_millis(cost_ms));
+        }
     }
 }

@@ -14,13 +14,85 @@ use cua_driver_core::background_input::{
     BackgroundTargetFacts, ElementAncestry, WindowServerOwnership,
 };
 
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::{Duration, Instant};
+
+use super::batch::read_window_minimized_and_frame;
 use super::bindings::{
-    ancestry, attr_is_absent, ax_get_window_id, copy_ax_window_union,
-    copy_ax_window_union_from_listed, copy_ax_windows_or_error, copy_bool_attr, copy_children,
-    copy_children_checked, copy_children_limited, copy_element_attr, copy_string_attr,
-    focused_element_of_pid, AXError, AXUIElementRef, Ax,
+    ancestry, attr_is_absent, ax_get_window_id, ax_get_window_id_checked, bool_of,
+    copy_ax_window_union, copy_ax_window_union_from_listed_within, copy_ax_windows_or_error,
+    copy_children, copy_children_checked, copy_children_limited, copy_element_attr,
+    copy_string_attr, element_of, focused_element_of_pid, read_attr, AXError, AXUIElementRef, Ax,
+};
+use super::enablement::{
+    ensure_chromium_ax_enabled_within, ChromiumEnablement, WebContentWaitBudget,
+};
+use super::responsiveness::{
+    apply_messaging_timeout, classify_ipc_error, AxIpcStop, ElementTimeoutReset, RawTimeoutReset,
+    AX_MESSAGING_TIMEOUT_SECONDS,
 };
 use crate::windows::{describe_window, WindowOwner};
+
+/// Shared phase tags recorded while a bounded background gate worker runs so a
+/// hard timeout reports an accurate `app_unresponsive` vs `windowserver_busy`
+/// refusal.
+pub(crate) const GATE_PHASE_INIT: u8 = 0;
+pub(crate) const GATE_PHASE_AX: u8 = 1;
+pub(crate) const GATE_PHASE_WINDOWSERVER: u8 = 2;
+pub(crate) const GATE_PHASE_SESSION_LOCK: u8 = 3;
+
+const DEFAULT_SCREEN_LOCK_BOUND: Duration = Duration::from_millis(5_000);
+const DEGRADED_SCREEN_LOCK_BOUND: Duration = Duration::from_millis(1_000);
+const OPTIONAL_FOCUSED_WINDOW_HEADROOM: Duration = Duration::from_millis(200);
+const SHEETS_PROBE_CAP: Duration = Duration::from_millis(300);
+const AX_FRAME_MATCH_TOLERANCE_PT: f64 = 0.5;
+
+/// Whether a live AX window frame `[x, y, width, height]` agrees with cached
+/// WindowServer `bounds` within `0.5 pt` on all four components.
+pub(crate) fn ax_frame_matches_bounds(
+    ax_frame: [f64; 4],
+    bounds: &crate::windows::WindowBounds,
+) -> bool {
+    let [ax_x, ax_y, ax_w, ax_h] = ax_frame;
+    [
+        ax_x,
+        ax_y,
+        ax_w,
+        ax_h,
+        bounds.x,
+        bounds.y,
+        bounds.width,
+        bounds.height,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+        && ax_w > 0.0
+        && ax_h > 0.0
+        && bounds.width > 0.0
+        && bounds.height > 0.0
+        && (ax_x - bounds.x).abs() <= AX_FRAME_MATCH_TOLERANCE_PT
+        && (ax_y - bounds.y).abs() <= AX_FRAME_MATCH_TOLERANCE_PT
+        && (ax_w - bounds.width).abs() <= AX_FRAME_MATCH_TOLERANCE_PT
+        && (ax_h - bounds.height).abs() <= AX_FRAME_MATCH_TOLERANCE_PT
+}
+
+fn set_phase(phase: Option<&AtomicU8>, value: u8) {
+    if let Some(phase) = phase {
+        phase.store(value, Ordering::Release);
+    }
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Acquire))
+}
+
+fn cancelled_or_expired(
+    cancel: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+    now: Instant,
+) -> bool {
+    is_cancelled(cancel) || deadline.is_some_and(|d| now >= d)
+}
 
 /// Bounded `AXParent` ascent used when an element does not expose `AXWindow`.
 const MAX_ANCESTRY_DEPTH: usize = 40;
@@ -218,35 +290,106 @@ pub(crate) unsafe fn owning_window_id_with_timeout(
 ///
 /// `window` must be a valid `AXUIElementRef` for the duration of the call.
 pub(crate) unsafe fn attached_sheets(window: AXUIElementRef) -> Vec<Ax> {
+    attached_sheets_within(window, None)
+}
+
+unsafe fn attached_sheets_within(window: AXUIElementRef, deadline: Option<Instant>) -> Vec<Ax> {
     let mut sheets = Vec::new();
     let mut parents: Vec<Ax> = Ax::retain(window).into_iter().collect();
     for _ in 0..MAX_SHEET_NESTING {
-        parents = parents
-            .iter()
-            .flat_map(|parent| copy_children(**parent))
-            .filter(is_sheet)
-            .collect();
-        if parents.is_empty() {
+        let mut next_parents = Vec::new();
+        for parent in &parents {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return sheets;
+            }
+            if apply_messaging_timeout(**parent, deadline, AX_MESSAGING_TIMEOUT_SECONDS).is_none() {
+                return sheets;
+            }
+            let _reset = deadline.map(|_| RawTimeoutReset::new(**parent));
+            for child in copy_children(**parent) {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return sheets;
+                }
+                if apply_messaging_timeout(*child, deadline, AX_MESSAGING_TIMEOUT_SECONDS).is_none()
+                {
+                    return sheets;
+                }
+                let sheet = {
+                    let _reset = deadline.map(|_| ElementTimeoutReset::new(&child));
+                    is_sheet(&child)
+                };
+                if sheet {
+                    next_parents.push(child);
+                }
+            }
+        }
+        if next_parents.is_empty() {
             break;
         }
-        sheets.extend(parents.iter().cloned());
+        sheets.extend(next_parents.iter().cloned());
+        parents = next_parents;
     }
     sheets
 }
 
-/// `(window, sheets attached to it)` for every window of the app.
-unsafe fn windows_with_sheets(app: AXUIElementRef, pid: i32) -> Vec<(u32, Vec<u32>)> {
-    copy_ax_window_union(app, pid, None)
-        .0
-        .iter()
-        .filter_map(|window| {
-            let sheets = attached_sheets(**window);
-            Some((
-                window_id_of(window)?,
-                sheets.iter().filter_map(window_id_of).collect(),
-            ))
-        })
-        .collect()
+/// `(window, sheets attached to it)` for every window of the app, capped to
+/// `caller_deadline.min(now + 300 ms)`.
+unsafe fn windows_with_sheets_within(
+    app: AXUIElementRef,
+    pid: i32,
+    caller_deadline: Option<Instant>,
+) -> Vec<(u32, Vec<u32>)> {
+    let now = Instant::now();
+    let cap = now + SHEETS_PROBE_CAP;
+    let deadline = caller_deadline.map_or(cap, |d| d.min(cap));
+    if now >= deadline {
+        return Vec::new();
+    }
+    let listed = {
+        if apply_messaging_timeout(app, Some(deadline), AX_MESSAGING_TIMEOUT_SECONDS).is_none() {
+            return Vec::new();
+        }
+        let _reset = RawTimeoutReset::new(app);
+        copy_ax_windows_or_error(app)
+            .map(|windows| windows.into_iter().map(|window| (window, None)).collect())
+    };
+    let union = copy_ax_window_union_from_listed_within(pid, listed, None, Some(deadline));
+    let mut out = Vec::new();
+    for (window, cached_id) in union.windows {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let sheets = attached_sheets_within(*window, Some(deadline));
+        let wid = match cached_id {
+            Some(id) => id,
+            None => {
+                if apply_messaging_timeout(*window, Some(deadline), AX_MESSAGING_TIMEOUT_SECONDS)
+                    .is_none()
+                {
+                    break;
+                }
+                let _reset = ElementTimeoutReset::new(&window);
+                let Some(id) = window_id_of(&window) else {
+                    continue;
+                };
+                id
+            }
+        };
+        let mut sheet_ids = Vec::new();
+        for sheet in &sheets {
+            if apply_messaging_timeout(**sheet, Some(deadline), AX_MESSAGING_TIMEOUT_SECONDS)
+                .is_none()
+            {
+                break;
+            }
+            let _reset = ElementTimeoutReset::new(sheet);
+            if let Some(sid) = window_id_of(sheet) {
+                sheet_ids.push(sid);
+            }
+        }
+        out.push((wid, sheet_ids));
+    }
+    out
 }
 
 fn role_of(element: &Ax) -> Option<String> {
@@ -554,44 +697,78 @@ struct AxWindowRecord {
     minimized: Option<bool>,
 }
 
-/// Outcome of resolving AX window records for [`gather_ax_background_facts`].
-struct AxWindowRecordsRead<F> {
+/// Outcome of resolving AX window records for [`gather_ax_background_facts_within`].
+struct AxWindowRecordsRead<W, F = W> {
     records: Vec<AxWindowRecord>,
     complete: bool,
     /// `AXFocusedWindow` returned by `full_union`, when the union ran and read
     /// it, so the caller can reuse it instead of issuing a second IPC.
     focused_window: Option<F>,
+    /// The matched target `AXWindow` handle (when found), enabling zero-IPC
+    /// `CFEqual` comparison against `AXFocusedWindow`.
+    target_window: Option<W>,
+    /// Batched live `[x, y, width, height]` frame read alongside `AXMinimized`
+    /// on the direct `AXWindows` target-only fast path when requested.
+    target_frame: Option<[f64; 4]>,
+    stop: Option<AxIpcStop>,
 }
 
-/// Pure core of target-only vs full-union AX window record collection.
-///
-/// When `!count_competing_keyboard` (`WindowPointer`, `AxSemantic`,
-/// `ExactWindowKeys`), scans `AXWindows` in order and stops as soon as
-/// `window_id` is matched, skipping `full_union` (`AXChildren`,
-/// `AXMainWindow`, `AXFocusedUIElement`, remote-token probe) and reading
-/// `AXMinimized` only for the target window without invoking
-/// `_AXUIElementGetWindow` a second time. Falls back to `full_union` only when
-/// `count_competing_keyboard` is true, `AXWindows` errored, or `window_id` is
-/// absent from `AXWindows`, forwarding any already-resolved window ids so
-/// `_AXUIElementGetWindow` is still called at most once per listed element.
-fn resolve_ax_window_records_with<W, F>(
+/// Pure core of target-only vs full-union AX window record collection,
+/// stopping immediately whenever an IPC hits a deadline or unresponsive timeout.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn resolve_ax_window_records_within<C, W, F>(
+    ctx: &mut C,
     listed: Result<Vec<W>, AXError>,
     window_id: u32,
     count_competing_keyboard: bool,
-    mut read_window_id: impl FnMut(&W) -> Option<u32>,
-    mut read_minimized: impl FnMut(&W) -> Option<bool>,
+    read_target_frame: bool,
+    mut should_stop: impl FnMut(&mut C) -> bool,
+    mut read_window_id: impl FnMut(&mut C, &W) -> Result<Option<u32>, AxIpcStop>,
+    mut read_minimized: impl FnMut(&mut C, &W) -> Result<Option<bool>, AxIpcStop>,
+    mut read_minimized_and_frame: impl FnMut(
+        &mut C,
+        &W,
+    ) -> Result<(Option<bool>, Option<[f64; 4]>), AxIpcStop>,
     full_union: impl FnOnce(
+        &mut C,
         Result<Vec<(W, Option<Option<u32>>)>, AXError>,
     ) -> (Vec<(W, Option<u32>)>, bool, Option<F>),
-) -> AxWindowRecordsRead<F> {
+) -> AxWindowRecordsRead<W, F> {
+    let stopped = |stop| AxWindowRecordsRead {
+        records: Vec::new(),
+        complete: false,
+        focused_window: None,
+        target_window: None,
+        target_frame: None,
+        stop: Some(stop),
+    };
     let forwarded = if !count_competing_keyboard {
         match listed {
             Ok(windows) => {
                 let mut mapped = Vec::with_capacity(windows.len());
                 for window in windows {
-                    let id = read_window_id(&window);
+                    if should_stop(ctx) {
+                        return stopped(AxIpcStop::Timeout);
+                    }
+                    let id = match read_window_id(ctx, &window) {
+                        Ok(id) => id,
+                        Err(stop) => return stopped(stop),
+                    };
                     if id == Some(window_id) {
-                        let minimized = read_minimized(&window);
+                        if should_stop(ctx) {
+                            return stopped(AxIpcStop::Timeout);
+                        }
+                        let (minimized, target_frame) = if read_target_frame {
+                            match read_minimized_and_frame(ctx, &window) {
+                                Ok(pair) => pair,
+                                Err(stop) => return stopped(stop),
+                            }
+                        } else {
+                            match read_minimized(ctx, &window) {
+                                Ok(minimized) => (minimized, None),
+                                Err(stop) => return stopped(stop),
+                            }
+                        };
                         return AxWindowRecordsRead {
                             records: vec![AxWindowRecord {
                                 window_id,
@@ -599,6 +776,9 @@ fn resolve_ax_window_records_with<W, F>(
                             }],
                             complete: false,
                             focused_window: None,
+                            target_window: Some(window),
+                            target_frame,
+                            stop: None,
                         };
                     }
                     mapped.push((window, Some(id)));
@@ -611,54 +791,69 @@ fn resolve_ax_window_records_with<W, F>(
         listed.map(|windows| windows.into_iter().map(|w| (w, None)).collect())
     };
 
-    let (union_windows, complete, focused_window) = full_union(forwarded);
+    if should_stop(ctx) {
+        return stopped(AxIpcStop::Timeout);
+    }
+    let (union_windows, complete, focused_window) = full_union(ctx, forwarded);
     let target_in_union = union_windows.iter().any(|(_, id)| *id == Some(window_id));
-    let records = union_windows
-        .into_iter()
-        .filter_map(|(window, id)| {
-            let id = id?;
-            // Skip sibling `AXMinimized` reads when `!count_competing_keyboard`
-            // and `window_id` itself is in the union (so `ax_target_window`
-            // will not remap it onto an owning sheet parent).
-            let minimized = if count_competing_keyboard || !target_in_union || id == window_id {
-                read_minimized(&window)
-            } else {
-                None
-            };
-            Some(AxWindowRecord {
-                window_id: id,
-                minimized,
-            })
-        })
-        .collect();
+    let mut records = Vec::new();
+    let mut target_window = None;
+    for (window, id) in union_windows {
+        let Some(id) = id else {
+            continue;
+        };
+        let minimized = if count_competing_keyboard || !target_in_union || id == window_id {
+            if should_stop(ctx) {
+                return stopped(AxIpcStop::Timeout);
+            }
+            match read_minimized(ctx, &window) {
+                Ok(minimized) => minimized,
+                Err(stop) => return stopped(stop),
+            }
+        } else {
+            None
+        };
+        if id == window_id && target_window.is_none() {
+            target_window = Some(window);
+        }
+        records.push(AxWindowRecord {
+            window_id: id,
+            minimized,
+        });
+    }
     AxWindowRecordsRead {
         records,
         complete,
         focused_window,
+        target_window,
+        target_frame: None,
+        stop: None,
     }
 }
 
-/// Map the application's AX windows from an already-fetched `AXWindows` read.
-/// Uses the target-only fast path when `!count_competing_keyboard` and
-/// `window_id` is present in `listed`; otherwise runs
-/// [`copy_ax_window_union_from_listed`] without repeating
-/// `_AXUIElementGetWindow`.
-unsafe fn ax_window_records_from_listed(
-    pid: i32,
-    listed: Result<Vec<Ax>, AXError>,
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+fn resolve_ax_window_records_with<W, F>(
+    listed: Result<Vec<W>, AXError>,
     window_id: u32,
     count_competing_keyboard: bool,
-) -> AxWindowRecordsRead<Ax> {
-    resolve_ax_window_records_with(
+    mut read_window_id: impl FnMut(&W) -> Option<u32>,
+    mut read_minimized: impl FnMut(&W) -> Option<bool>,
+    full_union: impl FnOnce(
+        Result<Vec<(W, Option<Option<u32>>)>, AXError>,
+    ) -> (Vec<(W, Option<u32>)>, bool, Option<F>),
+) -> AxWindowRecordsRead<W, F> {
+    resolve_ax_window_records_within(
+        &mut (),
         listed,
         window_id,
         count_competing_keyboard,
-        window_id_of,
-        |window| copy_bool_attr(**window, "AXMinimized"),
-        |forwarded| {
-            let union = copy_ax_window_union_from_listed(pid, forwarded, Some(window_id));
-            (union.windows, union.complete, union.focused_window)
-        },
+        false,
+        |()| false,
+        |(), w| Ok(read_window_id(w)),
+        |(), w| Ok(read_minimized(w)),
+        |(), _| unreachable!("read_target_frame is false"),
+        |(), forwarded| full_union(forwarded),
     )
 }
 
@@ -850,108 +1045,552 @@ pub(crate) fn assemble_background_facts(
     }
 }
 
-/// Gather the AX and screen-lock facts for `(pid, window_id)` without issuing
-/// `describe_window`. Times `copy_ax_windows_or_error` directly instead of
-/// running a separate `AXUIElementGetAttributeValueCount("AXWindows")`
-/// pre-probe, and takes the target-only fast path when
-/// `!count_competing_keyboard` and `window_id` is in `AXWindows`.
-pub(crate) fn gather_ax_background_facts(
+/// Full result of [`gather_ax_background_facts_within`].
+#[derive(Debug, Clone)]
+pub(crate) struct AxGatherOutcome {
+    pub(crate) ax: AxBackgroundFacts,
+    pub(crate) focused_window: Option<AxWindowId>,
+    /// `true` when the matched AX window is `window_id` itself (not remapped
+    /// onto an owning sheet parent) and no IPC stop occurred.
+    pub(crate) ax_target_exact: bool,
+    /// Live `[x, y, width, height]` frame read alongside `AXMinimized` when
+    /// `read_target_frame` was requested and `window_id` matched in `AXWindows`.
+    pub(crate) target_frame: Option<[f64; 4]>,
+    pub(crate) ipc_stop: Option<AxIpcStop>,
+    pub(crate) lock_probe_timed_out: bool,
+    pub(crate) ax_ms: u64,
+    pub(crate) lock_ms: u64,
+}
+
+enum AxListError {
+    Stop(AxIpcStop),
+    Other(AXError),
+}
+
+trait AxGatherOps {
+    type Window: PartialEq;
+    fn now(&self) -> Instant;
+    fn has_app(&self) -> bool;
+    fn ensure_chromium(&mut self, deadline: Option<Instant>) -> ChromiumEnablement;
+    fn list_windows(&mut self, deadline: Option<Instant>)
+        -> Result<Vec<Self::Window>, AxListError>;
+    fn read_window_id(
+        &mut self,
+        window: &Self::Window,
+        deadline: Option<Instant>,
+    ) -> Result<Option<u32>, AxIpcStop>;
+    fn read_minimized(
+        &mut self,
+        window: &Self::Window,
+        deadline: Option<Instant>,
+    ) -> Result<Option<bool>, AxIpcStop>;
+    fn read_minimized_and_frame(
+        &mut self,
+        window: &Self::Window,
+        deadline: Option<Instant>,
+    ) -> Result<(Option<bool>, Option<[f64; 4]>), AxIpcStop>;
+    #[allow(clippy::type_complexity)]
+    fn full_union(
+        &mut self,
+        listed: Result<Vec<(Self::Window, Option<Option<u32>>)>, AXError>,
+        deadline: Option<Instant>,
+    ) -> (Vec<(Self::Window, Option<u32>)>, bool, Option<Self::Window>);
+    fn windows_with_sheets(&mut self, deadline: Option<Instant>) -> Vec<(u32, Vec<u32>)>;
+    fn read_app_hidden(&mut self, deadline: Option<Instant>) -> Result<Option<bool>, AxIpcStop>;
+    fn read_element_ancestry(&mut self) -> ElementAncestry;
+    fn read_focused_window(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Self::Window>, AxIpcStop>;
+    fn owning_window_id(
+        &mut self,
+        window: &Self::Window,
+        deadline: Option<Instant>,
+    ) -> Option<AxWindowId>;
+    fn ax_mapped_window_rows(
+        &mut self,
+        records: &[AxWindowRecord],
+        ax_target: u32,
+    ) -> Vec<WindowServerRow>;
+    fn screen_locked_cached(&mut self) -> bool;
+    fn screen_locked_fresh_bounded(&mut self, timeout: Duration) -> Option<bool>;
+    fn locked_on_screen_siblings(&mut self, window_id: u32) -> Option<usize>;
+}
+
+struct LiveAxGatherOps {
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
-    count_competing_keyboard: bool,
-    count_locked_siblings: bool,
-) -> (AxBackgroundFacts, Option<AxWindowId>) {
-    super::responsiveness::install_default_messaging_timeout();
-    let app = (pid > 0).then(|| Ax::app(pid)).flatten();
-    let mut app_unresponsive = false;
-    let mut records = Vec::new();
-    let mut all_windows_read = false;
-    let mut ax_target = window_id;
-    let mut app_hidden = None;
-    let mut element = element_ptr.map(|_| ElementAncestry::Unproven);
-    let mut focused_window_id = None;
-    // SAFETY: the caller guarantees element_ptr stays retained.
-    if let Some(app_ax) = app {
+    app: Option<AXUIElementRef>,
+}
+
+impl AxGatherOps for LiveAxGatherOps {
+    type Window = Ax;
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn has_app(&self) -> bool {
+        self.app.is_some()
+    }
+
+    fn ensure_chromium(&mut self, deadline: Option<Instant>) -> ChromiumEnablement {
+        let Some(app) = self.app else {
+            return ChromiumEnablement::Immediate;
+        };
         unsafe {
-            let app = *app_ax;
-            // Electron/Chromium apps may need per-process-lifetime enablement
-            // before their AX windows and subtrees are materialized.
-            if matches!(
-                super::enablement::ensure_chromium_ax_enabled_within(
-                    pid,
-                    app,
-                    None,
-                    super::enablement::WebContentWaitBudget::FullWindow,
-                ),
-                super::enablement::ChromiumEnablement::Stopped(
-                    super::responsiveness::AxIpcStop::AppUnresponsive
-                )
-            ) {
-                app_unresponsive = true;
-            }
-            if !app_unresponsive {
-                // Time the real `AXWindows` read directly instead of issuing a
-                // separate `AXUIElementGetAttributeValueCount("AXWindows")`
-                // pre-probe: saves one AX IPC on every healthy call and avoids
-                // a duplicate timeout when the application is blocked.
-                app_ax.set_timeout(super::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS);
-                let started = std::time::Instant::now();
-                let listed = copy_ax_windows_or_error(app);
-                let elapsed = started.elapsed();
-                if let Err(err) = listed.as_ref() {
-                    app_unresponsive = super::responsiveness::waited_out_timeout(*err, elapsed);
-                }
-                if !app_unresponsive {
-                    let read = ax_window_records_from_listed(
-                        pid,
-                        listed,
-                        window_id,
-                        count_competing_keyboard,
-                    );
-                    records = read.records;
-                    all_windows_read = read.complete;
-                    let reused_focused = read.focused_window;
-                    // A sheet's own id stands for the window it is attached to:
-                    // AX lists only that window, and the sheet's elements
-                    // resolve to it.
-                    ax_target =
-                        ax_target_window(window_id, &records, || windows_with_sheets(app, pid));
-                    app_hidden = copy_bool_attr(app, "AXHidden");
-                    element = element_ptr.map(|ptr| {
-                        let element = ptr as AXUIElementRef;
-                        let window = element_window_id(element);
-                        // A menu-bar item has no window ancestor: the menu bar
-                        // hangs off the application. It still belongs to this
-                        // app.
-                        let in_menu_bar = window.is_none() && element_in_app_menu_bar(app, element);
-                        // A Catalyst pop-up's menu draws in a window of its own
-                        // and names none; the target window still lists it.
-                        let in_listed_menu = window.is_none()
-                            && !in_menu_bar
-                            && in_menu_listed_by_window(app, pid, window_id, element);
-                        element_ancestry(window, in_menu_bar, in_listed_menu, window_id)
-                    });
-                    focused_window_id = reused_focused
-                        .or_else(|| copy_element_attr(app, "AXFocusedWindow"))
-                        .and_then(|window| owning_window_id(*window));
+            ensure_chromium_ax_enabled_within(
+                self.pid,
+                app,
+                deadline,
+                WebContentWaitBudget::CallerDeadline,
+            )
+        }
+    }
+
+    fn list_windows(&mut self, deadline: Option<Instant>) -> Result<Vec<Ax>, AxListError> {
+        let Some(app) = self.app else {
+            return Ok(Vec::new());
+        };
+        unsafe {
+            let Some(applied) =
+                apply_messaging_timeout(app, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+            else {
+                return Err(AxListError::Stop(AxIpcStop::Timeout));
+            };
+            let started = Instant::now();
+            match copy_ax_windows_or_error(app) {
+                Ok(windows) => Ok(windows),
+                Err(err) => {
+                    if let Some(ipc_stop) = classify_ipc_error(
+                        err,
+                        started.elapsed(),
+                        applied,
+                        deadline,
+                        Instant::now(),
+                    ) {
+                        Err(AxListError::Stop(ipc_stop))
+                    } else {
+                        Err(AxListError::Other(err))
+                    }
                 }
             }
         }
     }
 
+    fn read_window_id(
+        &mut self,
+        window: &Ax,
+        deadline: Option<Instant>,
+    ) -> Result<Option<u32>, AxIpcStop> {
+        unsafe {
+            let Some(applied) =
+                apply_messaging_timeout(**window, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+            else {
+                return Err(AxIpcStop::Timeout);
+            };
+            let _reset = deadline.map(|_| RawTimeoutReset::new(**window));
+            let started = Instant::now();
+            match ax_get_window_id_checked(**window) {
+                Ok(id) => Ok(id),
+                Err(err) => {
+                    if let Some(ipc_stop) = classify_ipc_error(
+                        err,
+                        started.elapsed(),
+                        applied,
+                        deadline,
+                        Instant::now(),
+                    ) {
+                        Err(ipc_stop)
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_minimized(
+        &mut self,
+        window: &Ax,
+        deadline: Option<Instant>,
+    ) -> Result<Option<bool>, AxIpcStop> {
+        unsafe {
+            let Some(applied) =
+                apply_messaging_timeout(**window, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+            else {
+                return Err(AxIpcStop::Timeout);
+            };
+            let _reset = deadline.map(|_| RawTimeoutReset::new(**window));
+            let started = Instant::now();
+            match read_attr(**window, "AXMinimized") {
+                Ok(value) => Ok(value.as_ref().and_then(bool_of)),
+                Err(err) => {
+                    if let Some(ipc_stop) = classify_ipc_error(
+                        err,
+                        started.elapsed(),
+                        applied,
+                        deadline,
+                        Instant::now(),
+                    ) {
+                        Err(ipc_stop)
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_minimized_and_frame(
+        &mut self,
+        window: &Ax,
+        deadline: Option<Instant>,
+    ) -> Result<(Option<bool>, Option<[f64; 4]>), AxIpcStop> {
+        let mut stop = None;
+        let pair = unsafe { read_window_minimized_and_frame(**window, deadline, &mut stop) };
+        match stop {
+            Some(ipc_stop) => Err(ipc_stop),
+            None => Ok(pair),
+        }
+    }
+
+    fn full_union(
+        &mut self,
+        listed: Result<Vec<(Ax, Option<Option<u32>>)>, AXError>,
+        deadline: Option<Instant>,
+    ) -> (Vec<(Ax, Option<u32>)>, bool, Option<Ax>) {
+        let union = unsafe {
+            copy_ax_window_union_from_listed_within(
+                self.pid,
+                listed,
+                Some(self.window_id),
+                deadline,
+            )
+        };
+        (union.windows, union.complete, union.focused_window)
+    }
+
+    fn windows_with_sheets(&mut self, deadline: Option<Instant>) -> Vec<(u32, Vec<u32>)> {
+        let Some(app) = self.app else {
+            return Vec::new();
+        };
+        unsafe { windows_with_sheets_within(app, self.pid, deadline) }
+    }
+
+    fn read_app_hidden(&mut self, deadline: Option<Instant>) -> Result<Option<bool>, AxIpcStop> {
+        let Some(app) = self.app else {
+            return Ok(None);
+        };
+        unsafe {
+            let Some(applied) =
+                apply_messaging_timeout(app, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+            else {
+                return Err(AxIpcStop::Timeout);
+            };
+            let started = Instant::now();
+            match read_attr(app, "AXHidden") {
+                Ok(value) => Ok(value.as_ref().and_then(bool_of)),
+                Err(err) => {
+                    if let Some(ipc_stop) = classify_ipc_error(
+                        err,
+                        started.elapsed(),
+                        applied,
+                        deadline,
+                        Instant::now(),
+                    ) {
+                        Err(ipc_stop)
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_element_ancestry(&mut self) -> ElementAncestry {
+        let (Some(app), Some(ptr)) = (self.app, self.element_ptr) else {
+            return ElementAncestry::Unproven;
+        };
+        unsafe {
+            let element = ptr as AXUIElementRef;
+            let window = element_window_id(element);
+            let in_menu_bar = window.is_none() && element_in_app_menu_bar(app, element);
+            let in_listed_menu = window.is_none()
+                && !in_menu_bar
+                && in_menu_listed_by_window(app, self.pid, self.window_id, element);
+            element_ancestry(window, in_menu_bar, in_listed_menu, self.window_id)
+        }
+    }
+
+    fn read_focused_window(&mut self, deadline: Option<Instant>) -> Result<Option<Ax>, AxIpcStop> {
+        let Some(app) = self.app else {
+            return Ok(None);
+        };
+        unsafe {
+            let Some(applied) =
+                apply_messaging_timeout(app, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+            else {
+                return Err(AxIpcStop::Timeout);
+            };
+            let started = Instant::now();
+            match read_attr(app, "AXFocusedWindow") {
+                Ok(value) => Ok(value.as_ref().and_then(|v| element_of(v))),
+                Err(err) => {
+                    if let Some(ipc_stop) = classify_ipc_error(
+                        err,
+                        started.elapsed(),
+                        applied,
+                        deadline,
+                        Instant::now(),
+                    ) {
+                        Err(ipc_stop)
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    }
+
+    fn owning_window_id(&mut self, window: &Ax, deadline: Option<Instant>) -> Option<AxWindowId> {
+        unsafe {
+            let applied =
+                apply_messaging_timeout(**window, deadline, AX_MESSAGING_TIMEOUT_SECONDS)?;
+            let _reset = RawTimeoutReset::new(**window);
+            owning_window_id_with_timeout(**window, applied)
+        }
+    }
+
+    fn ax_mapped_window_rows(
+        &mut self,
+        records: &[AxWindowRecord],
+        ax_target: u32,
+    ) -> Vec<WindowServerRow> {
+        ax_mapped_window_rows(records, ax_target).collect()
+    }
+
+    fn screen_locked_cached(&mut self) -> bool {
+        crate::session::screen_locked()
+    }
+
+    fn screen_locked_fresh_bounded(&mut self, timeout: Duration) -> Option<bool> {
+        crate::session::screen_locked_fresh_bounded(timeout)
+    }
+
+    fn locked_on_screen_siblings(&mut self, window_id: u32) -> Option<usize> {
+        locked_on_screen_siblings(
+            window_id,
+            crate::windows::pid_on_screen_windows_any_layer(self.pid),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_ax_background_facts_with<O: AxGatherOps>(
+    ops: &mut O,
+    pid: i32,
+    window_id: u32,
+    has_element: bool,
+    count_competing_keyboard: bool,
+    count_locked_siblings: bool,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    phase: Option<&AtomicU8>,
+    read_target_frame: bool,
+) -> AxGatherOutcome {
+    let ax_started = ops.now();
+    let mut app_unresponsive = false;
+    let mut stop: Option<AxIpcStop> = None;
+    let mut records = Vec::new();
+    let mut all_windows_read = false;
+    let mut ax_target = window_id;
+    let mut app_hidden = None;
+    let mut element = has_element.then_some(ElementAncestry::Unproven);
+    let mut focused_window_id = None;
+    let mut target_frame = None;
+
+    if ops.has_app() {
+        set_phase(phase, GATE_PHASE_AX);
+        if cancelled_or_expired(cancel, deadline, ops.now()) {
+            stop = Some(AxIpcStop::Timeout);
+        }
+        if stop.is_none() {
+            match ops.ensure_chromium(deadline) {
+                ChromiumEnablement::Stopped(AxIpcStop::AppUnresponsive) => {
+                    app_unresponsive = true;
+                    stop = Some(AxIpcStop::AppUnresponsive);
+                }
+                ChromiumEnablement::Stopped(AxIpcStop::Timeout) => {
+                    stop = Some(AxIpcStop::Timeout);
+                }
+                _ => {}
+            }
+        }
+        let listed = if stop.is_none() {
+            if cancelled_or_expired(cancel, deadline, ops.now()) {
+                stop = Some(AxIpcStop::Timeout);
+                None
+            } else {
+                match ops.list_windows(deadline) {
+                    Ok(windows) => Some(Ok(windows)),
+                    Err(AxListError::Stop(ipc_stop)) => {
+                        if ipc_stop == AxIpcStop::AppUnresponsive {
+                            app_unresponsive = true;
+                        }
+                        stop = Some(ipc_stop);
+                        None
+                    }
+                    Err(AxListError::Other(err)) => Some(Err(err)),
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(listed) = listed {
+            let read = resolve_ax_window_records_within(
+                ops,
+                listed,
+                window_id,
+                count_competing_keyboard,
+                read_target_frame,
+                |ops| cancelled_or_expired(cancel, deadline, ops.now()),
+                |ops, w| ops.read_window_id(w, deadline),
+                |ops, w| ops.read_minimized(w, deadline),
+                |ops, w| ops.read_minimized_and_frame(w, deadline),
+                |ops, forwarded| ops.full_union(forwarded, deadline),
+            );
+            if let Some(ipc_stop) = read.stop {
+                if ipc_stop == AxIpcStop::AppUnresponsive {
+                    app_unresponsive = true;
+                }
+                stop = Some(ipc_stop);
+            } else if cancelled_or_expired(cancel, deadline, ops.now())
+                && !read.complete
+                && read.records.is_empty()
+            {
+                stop = Some(AxIpcStop::Timeout);
+            } else {
+                records = read.records;
+                all_windows_read = read.complete;
+                let reused_focused = read.focused_window;
+                let matched_target = read.target_window;
+                target_frame = read.target_frame;
+
+                if records.iter().all(|record| record.window_id != window_id) {
+                    if cancelled_or_expired(cancel, deadline, ops.now()) {
+                        stop = Some(AxIpcStop::Timeout);
+                    } else {
+                        ax_target = ax_target_window(window_id, &records, || {
+                            ops.windows_with_sheets(deadline)
+                        });
+                    }
+                }
+                if stop.is_none() {
+                    if cancelled_or_expired(cancel, deadline, ops.now()) {
+                        stop = Some(AxIpcStop::Timeout);
+                    } else {
+                        match ops.read_app_hidden(deadline) {
+                            Ok(hidden) => app_hidden = hidden,
+                            Err(ipc_stop) => {
+                                if ipc_stop == AxIpcStop::AppUnresponsive {
+                                    app_unresponsive = true;
+                                }
+                                stop = Some(ipc_stop);
+                            }
+                        }
+                    }
+                }
+                if stop.is_none() && has_element {
+                    if cancelled_or_expired(cancel, deadline, ops.now()) {
+                        stop = Some(AxIpcStop::Timeout);
+                    } else {
+                        element = Some(ops.read_element_ancestry());
+                    }
+                }
+                if stop.is_none() {
+                    let focused_el = if let Some(reused) = reused_focused {
+                        Some(reused)
+                    } else if !count_competing_keyboard {
+                        let has_headroom = !is_cancelled(cancel)
+                            && deadline.is_none_or(|d| {
+                                d.saturating_duration_since(ops.now())
+                                    >= OPTIONAL_FOCUSED_WINDOW_HEADROOM
+                            });
+                        if has_headroom {
+                            match ops.read_focused_window(deadline) {
+                                Ok(win) => win,
+                                Err(AxIpcStop::AppUnresponsive) => {
+                                    app_unresponsive = true;
+                                    stop = Some(AxIpcStop::AppUnresponsive);
+                                    None
+                                }
+                                Err(AxIpcStop::Timeout) => None,
+                            }
+                        } else {
+                            None
+                        }
+                    } else if cancelled_or_expired(cancel, deadline, ops.now()) {
+                        stop = Some(AxIpcStop::Timeout);
+                        None
+                    } else {
+                        match ops.read_focused_window(deadline) {
+                            Ok(win) => win,
+                            Err(ipc_stop) => {
+                                if ipc_stop == AxIpcStop::AppUnresponsive {
+                                    app_unresponsive = true;
+                                }
+                                stop = Some(ipc_stop);
+                                None
+                            }
+                        }
+                    };
+                    if stop.is_none() {
+                        if let Some(focused) = focused_el {
+                            if matched_target.as_ref().is_some_and(|t| t == &focused) {
+                                focused_window_id = Some(AxWindowId::window(window_id));
+                            } else if !cancelled_or_expired(cancel, deadline, ops.now()) {
+                                focused_window_id = ops.owning_window_id(&focused, deadline);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if stop.is_some() {
+        // Fail closed on any early stop so an unproven target is never admitted.
+        records.clear();
+        app_hidden = None;
+        target_frame = None;
+        focused_window_id = None;
+        if has_element {
+            element = Some(ElementAncestry::Unproven);
+        }
+    }
+
+    let ax_ms = ops
+        .now()
+        .saturating_duration_since(ax_started)
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+
     let target = records.iter().find(|record| record.window_id == ax_target);
+    let ax_target_exact = target.is_some() && ax_target == window_id && stop.is_none();
     let target_is_key =
         target.is_some() && focused_window_id.is_some_and(|focused| focused.is(window_id));
-    let competing_keyboard_destinations = if count_competing_keyboard {
+    let competing_keyboard_destinations = if count_competing_keyboard && stop.is_none() {
+        let rows = if target_is_key {
+            Vec::new()
+        } else {
+            set_phase(phase, GATE_PHASE_WINDOWSERVER);
+            ops.ax_mapped_window_rows(&records, ax_target)
+        };
         competing_destinations_or_unproven(
-            count_competing_keyboard_destinations(
-                pid,
-                ax_target,
-                ax_mapped_window_rows(&records, ax_target),
-                &records,
-                target_is_key,
-            ),
+            count_competing_keyboard_destinations(pid, ax_target, rows, &records, target_is_key),
             all_windows_read,
             target_is_key,
         )
@@ -959,27 +1598,66 @@ pub(crate) fn gather_ax_background_facts(
         0
     };
 
-    // Avoid issuing a synchronous `CGSessionCopyCurrentDictionary` IPC on every
-    // unlocked action when AX already found the target window. Read fresh when
-    // `locked_input` is set, when the target is absent from AX (a locked
-    // session hides every app's `AXWindows`), or when the app is unresponsive;
-    // otherwise consult the event-invalidated screen-lock cache.
-    let screen_locked = if count_locked_siblings || target.is_none() || app_unresponsive {
-        crate::session::screen_locked_fresh()
-    } else {
-        crate::session::screen_locked()
+    let lock_started = ops.now();
+    let mut lock_probe_timed_out = false;
+    let remaining_for_lock = |now: Instant| {
+        deadline.map_or(DEFAULT_SCREEN_LOCK_BOUND, |d| {
+            d.saturating_duration_since(now)
+        })
     };
+    let probe_bounded = |ops: &mut O, budget: Duration| {
+        if budget.is_zero() {
+            None
+        } else {
+            ops.screen_locked_fresh_bounded(budget)
+        }
+    };
+    let screen_locked = if is_cancelled(cancel) {
+        lock_probe_timed_out = !app_unresponsive && (count_locked_siblings || target.is_none());
+        false
+    } else if count_locked_siblings {
+        set_phase(phase, GATE_PHASE_SESSION_LOCK);
+        let budget = remaining_for_lock(ops.now());
+        match probe_bounded(ops, budget) {
+            Some(locked) => locked,
+            None => {
+                lock_probe_timed_out = true;
+                false
+            }
+        }
+    } else if app_unresponsive {
+        set_phase(phase, GATE_PHASE_SESSION_LOCK);
+        let budget = remaining_for_lock(ops.now()).min(DEGRADED_SCREEN_LOCK_BOUND);
+        probe_bounded(ops, budget).unwrap_or(false)
+    } else if target.is_none() {
+        set_phase(phase, GATE_PHASE_SESSION_LOCK);
+        let budget = remaining_for_lock(ops.now()).min(DEGRADED_SCREEN_LOCK_BOUND);
+        match probe_bounded(ops, budget) {
+            Some(locked) => locked,
+            None => {
+                lock_probe_timed_out = true;
+                false
+            }
+        }
+    } else {
+        set_phase(phase, GATE_PHASE_SESSION_LOCK);
+        ops.screen_locked_cached()
+    };
+    let lock_ms = ops
+        .now()
+        .saturating_duration_since(lock_started)
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+
     let locked_on_screen_siblings = if screen_locked && count_locked_siblings {
-        locked_on_screen_siblings(
-            window_id,
-            crate::windows::pid_on_screen_windows_any_layer(pid),
-        )
+        set_phase(phase, GATE_PHASE_WINDOWSERVER);
+        ops.locked_on_screen_siblings(window_id)
     } else {
         None
     };
 
-    (
-        AxBackgroundFacts {
+    AxGatherOutcome {
+        ax: AxBackgroundFacts {
             ax_window_present: target.is_some(),
             target_minimized: target.and_then(|record| record.minimized),
             app_hidden,
@@ -989,8 +1667,79 @@ pub(crate) fn gather_ax_background_facts(
             locked_on_screen_siblings,
             app_unresponsive,
         },
-        focused_window_id,
+        focused_window: focused_window_id,
+        ax_target_exact,
+        target_frame,
+        ipc_stop: stop,
+        lock_probe_timed_out,
+        ax_ms,
+        lock_ms,
+    }
+}
+
+/// Gather the AX and screen-lock facts for `(pid, window_id)` cooperatively
+/// bounded by `deadline` and `cancel`, optionally batching `AXPosition` and
+/// `AXSize` alongside `AXMinimized` when `read_target_frame` is `true`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gather_ax_background_facts_within(
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    count_competing_keyboard: bool,
+    count_locked_siblings: bool,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    phase: Option<&AtomicU8>,
+    read_target_frame: bool,
+) -> AxGatherOutcome {
+    super::responsiveness::install_default_messaging_timeout();
+    let app_ax = (pid > 0).then(|| Ax::app(pid)).flatten();
+    let _reset = app_ax
+        .as_ref()
+        .filter(|_| deadline.is_some())
+        .map(ElementTimeoutReset::new);
+    let mut ops = LiveAxGatherOps {
+        pid,
+        window_id,
+        element_ptr,
+        app: app_ax.as_ref().map(|ax| **ax),
+    };
+    gather_ax_background_facts_with(
+        &mut ops,
+        pid,
+        window_id,
+        element_ptr.is_some(),
+        count_competing_keyboard,
+        count_locked_siblings,
+        deadline,
+        cancel,
+        phase,
+        read_target_frame,
     )
+}
+
+/// Gather the AX and screen-lock facts for `(pid, window_id)` without issuing
+/// `describe_window`. Delegates to [`gather_ax_background_facts_within`].
+#[cfg(test)]
+pub(crate) fn gather_ax_background_facts(
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    count_competing_keyboard: bool,
+    count_locked_siblings: bool,
+) -> (AxBackgroundFacts, Option<AxWindowId>) {
+    let outcome = gather_ax_background_facts_within(
+        pid,
+        window_id,
+        element_ptr,
+        count_competing_keyboard,
+        count_locked_siblings,
+        None,
+        None,
+        None,
+        false,
+    );
+    (outcome.ax, outcome.focused_window)
 }
 
 /// Candidate observer-backed `WindowDescription` paired with its cache
@@ -1048,6 +1797,10 @@ pub(crate) struct GatheredBackgroundFacts {
     pub(crate) window: Option<crate::windows::WindowDescription>,
     pub(crate) focused_window: Option<AxWindowId>,
     pub(crate) window_from_cache: bool,
+    pub(crate) ipc_stop: Option<AxIpcStop>,
+    pub(crate) lock_probe_timed_out: bool,
+    pub(crate) ax_ms: u64,
+    pub(crate) lock_ms: u64,
 }
 
 /// Like [`gather_background_facts_with_window`], optionally reusing a fresh
@@ -1064,6 +1817,35 @@ pub(crate) fn gather_background_facts_with_window_and_cache(
     count_locked_siblings: bool,
     initial_window: Option<crate::windows::WindowDescription>,
     allow_cached_window: bool,
+) -> GatheredBackgroundFacts {
+    gather_background_facts_with_window_and_cache_within(
+        pid,
+        window_id,
+        element_ptr,
+        count_competing_keyboard,
+        count_locked_siblings,
+        initial_window,
+        allow_cached_window,
+        None,
+        None,
+        None,
+    )
+}
+
+/// [`gather_background_facts_with_window_and_cache`] cooperatively bounded by
+/// `deadline`, `cancel`, and `phase`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gather_background_facts_with_window_and_cache_within(
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    count_competing_keyboard: bool,
+    count_locked_siblings: bool,
+    initial_window: Option<crate::windows::WindowDescription>,
+    allow_cached_window: bool,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    phase: Option<&AtomicU8>,
 ) -> GatheredBackgroundFacts {
     let mut snap_before = None;
     let mut expected_obs_gen = None;
@@ -1101,18 +1883,32 @@ pub(crate) fn gather_background_facts_with_window_and_cache(
         None
     };
 
-    let (described, ax, focused_window, window_from_cache) = resolve_background_window_with(
+    let (described, ax, meta, window_from_cache) = resolve_background_window_with(
         pid,
         window_id,
         initial_window,
         speculative,
         || {
-            gather_ax_background_facts(
+            let outcome = gather_ax_background_facts_within(
                 pid,
                 window_id,
                 element_ptr,
                 count_competing_keyboard,
                 count_locked_siblings,
+                deadline,
+                cancel,
+                phase,
+                false,
+            );
+            (
+                outcome.ax,
+                (
+                    outcome.focused_window,
+                    outcome.ipc_stop,
+                    outcome.lock_probe_timed_out,
+                    outcome.ax_ms,
+                    outcome.lock_ms,
+                ),
             )
         },
         |token| {
@@ -1128,13 +1924,24 @@ pub(crate) fn gather_background_facts_with_window_and_cache(
                 && crate::windows::window_description_invalidation_token(window_id) == token
         },
         || crate::windows::invalidate_window_description(window_id),
-        || describe_window(window_id),
+        || {
+            if is_cancelled(cancel) {
+                return None;
+            }
+            set_phase(phase, GATE_PHASE_WINDOWSERVER);
+            describe_window(window_id)
+        },
     );
+    let (focused_window, ipc_stop, lock_probe_timed_out, ax_ms, lock_ms) = meta;
     GatheredBackgroundFacts {
         facts: assemble_background_facts(pid, described.as_ref(), ax),
         window: described,
         focused_window,
         window_from_cache,
+        ipc_stop,
+        lock_probe_timed_out,
+        ax_ms,
+        lock_ms,
     }
 }
 
@@ -2083,6 +2890,332 @@ mod tests {
             );
             assert!(!from_cache);
             assert_eq!(*order.borrow(), vec!["live", "ax"]);
+        }
+    }
+
+    #[test]
+    fn ax_frame_matches_bounds_checks_tolerance_and_validity() {
+        use super::ax_frame_matches_bounds;
+        let bounds = crate::windows::WindowBounds {
+            x: 100.0,
+            y: 200.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        assert!(ax_frame_matches_bounds(
+            [100.0, 200.0, 800.0, 600.0],
+            &bounds
+        ));
+        assert!(ax_frame_matches_bounds(
+            [100.5, 199.5, 800.5, 599.5],
+            &bounds
+        ));
+        assert!(!ax_frame_matches_bounds(
+            [100.6, 200.0, 800.0, 600.0],
+            &bounds
+        ));
+        assert!(!ax_frame_matches_bounds(
+            [100.0, 201.0, 800.0, 600.0],
+            &bounds
+        ));
+        assert!(!ax_frame_matches_bounds(
+            [100.0, 200.0, 801.0, 600.0],
+            &bounds
+        ));
+        assert!(!ax_frame_matches_bounds(
+            [f64::NAN, 200.0, 800.0, 600.0],
+            &bounds
+        ));
+        assert!(!ax_frame_matches_bounds(
+            [100.0, 200.0, 0.0, 600.0],
+            &bounds
+        ));
+        let zero_bounds = crate::windows::WindowBounds {
+            width: 0.0,
+            ..bounds
+        };
+        assert!(!ax_frame_matches_bounds(
+            [100.0, 200.0, 800.0, 600.0],
+            &zero_bounds
+        ));
+    }
+
+    #[test]
+    fn gather_ax_within_enforces_deadline_cfequal_and_bounded_lock_probe() {
+        use super::{
+            gather_ax_background_facts_with, AxGatherOps, AxListError, AxWindowId, AxWindowRecord,
+            ChromiumEnablement, WindowServerRow,
+        };
+        use crate::ax::responsiveness::AxIpcStop;
+        use std::time::{Duration, Instant};
+
+        struct FakeOps {
+            now: Instant,
+            chromium: ChromiumEnablement,
+            chromium_calls: usize,
+            list_result: Option<Result<Vec<u32>, AxListError>>,
+            list_calls: usize,
+            id_stop: Option<AxIpcStop>,
+            hidden_calls: usize,
+            focused_calls: usize,
+            focused: Option<u32>,
+            owning_calls: usize,
+            frame: Option<[f64; 4]>,
+            lock_fresh: Option<bool>,
+            lock_fresh_calls: usize,
+            lock_cached: bool,
+            lock_cached_calls: usize,
+            sheets: Vec<(u32, Vec<u32>)>,
+        }
+
+        impl FakeOps {
+            fn new(now: Instant) -> Self {
+                Self {
+                    now,
+                    chromium: ChromiumEnablement::Immediate,
+                    chromium_calls: 0,
+                    list_result: Some(Ok(vec![10])),
+                    list_calls: 0,
+                    id_stop: None,
+                    hidden_calls: 0,
+                    focused_calls: 0,
+                    focused: Some(10),
+                    owning_calls: 0,
+                    frame: Some([0.0, 0.0, 400.0, 300.0]),
+                    lock_fresh: Some(false),
+                    lock_fresh_calls: 0,
+                    lock_cached: false,
+                    lock_cached_calls: 0,
+                    sheets: Vec::new(),
+                }
+            }
+        }
+
+        impl AxGatherOps for FakeOps {
+            type Window = u32;
+            fn now(&self) -> Instant {
+                self.now
+            }
+            fn has_app(&self) -> bool {
+                true
+            }
+            fn ensure_chromium(&mut self, _: Option<Instant>) -> ChromiumEnablement {
+                self.chromium_calls += 1;
+                match &self.chromium {
+                    ChromiumEnablement::Stopped(s) => ChromiumEnablement::Stopped(*s),
+                    _ => ChromiumEnablement::Immediate,
+                }
+            }
+            fn list_windows(&mut self, _: Option<Instant>) -> Result<Vec<u32>, AxListError> {
+                self.list_calls += 1;
+                self.list_result.take().unwrap_or_else(|| Ok(Vec::new()))
+            }
+            fn read_window_id(
+                &mut self,
+                w: &u32,
+                _: Option<Instant>,
+            ) -> Result<Option<u32>, AxIpcStop> {
+                if let Some(s) = self.id_stop {
+                    return Err(s);
+                }
+                Ok(Some(*w))
+            }
+            fn read_minimized(
+                &mut self,
+                _: &u32,
+                _: Option<Instant>,
+            ) -> Result<Option<bool>, AxIpcStop> {
+                Ok(Some(false))
+            }
+            fn read_minimized_and_frame(
+                &mut self,
+                _: &u32,
+                _: Option<Instant>,
+            ) -> Result<(Option<bool>, Option<[f64; 4]>), AxIpcStop> {
+                Ok((Some(false), self.frame))
+            }
+            fn full_union(
+                &mut self,
+                _: Result<Vec<(u32, Option<Option<u32>>)>, crate::ax::bindings::AXError>,
+                _: Option<Instant>,
+            ) -> (Vec<(u32, Option<u32>)>, bool, Option<u32>) {
+                (Vec::new(), true, None)
+            }
+            fn windows_with_sheets(&mut self, _: Option<Instant>) -> Vec<(u32, Vec<u32>)> {
+                self.sheets.clone()
+            }
+            fn read_app_hidden(&mut self, _: Option<Instant>) -> Result<Option<bool>, AxIpcStop> {
+                self.hidden_calls += 1;
+                Ok(Some(false))
+            }
+            fn read_element_ancestry(&mut self) -> ElementAncestry {
+                ElementAncestry::ProvenDescendant
+            }
+            fn read_focused_window(
+                &mut self,
+                _: Option<Instant>,
+            ) -> Result<Option<u32>, AxIpcStop> {
+                self.focused_calls += 1;
+                Ok(self.focused)
+            }
+            fn owning_window_id(&mut self, w: &u32, _: Option<Instant>) -> Option<AxWindowId> {
+                self.owning_calls += 1;
+                Some(AxWindowId::window(*w))
+            }
+            fn ax_mapped_window_rows(
+                &mut self,
+                _: &[AxWindowRecord],
+                _: u32,
+            ) -> Vec<WindowServerRow> {
+                Vec::new()
+            }
+            fn screen_locked_cached(&mut self) -> bool {
+                self.lock_cached_calls += 1;
+                self.lock_cached
+            }
+            fn screen_locked_fresh_bounded(&mut self, _: Duration) -> Option<bool> {
+                self.lock_fresh_calls += 1;
+                self.lock_fresh
+            }
+            fn locked_on_screen_siblings(&mut self, _: u32) -> Option<usize> {
+                Some(0)
+            }
+        }
+
+        // Legacy wrapper returns fail-closed facts for an invalid pid.
+        let (invalid_ax, invalid_focus) =
+            super::gather_ax_background_facts(-1, 10, None, false, false);
+        assert!(!invalid_ax.ax_window_present);
+        assert_eq!(invalid_focus, None);
+
+        let t0 = Instant::now();
+
+        // 1. Already-elapsed deadline: 0 AX IPCs, fail-closed `ax_window_present = false`.
+        let mut ops = FakeOps::new(t0);
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            false,
+            Some(t0),
+            None,
+            None,
+            true,
+        );
+        assert_eq!(ops.chromium_calls, 0);
+        assert_eq!(ops.list_calls, 0);
+        assert_eq!(ops.lock_fresh_calls, 0);
+        assert!(!out.ax.ax_window_present);
+        assert!(!out.ax.app_unresponsive);
+        assert_eq!(out.ipc_stop, Some(AxIpcStop::Timeout));
+        assert!(out.lock_probe_timed_out);
+
+        // 2. Chromium enablement Stopped(Timeout) stops before AXWindows without marking unresponsive.
+        let mut ops = FakeOps::new(t0);
+        ops.chromium = ChromiumEnablement::Stopped(AxIpcStop::Timeout);
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            false,
+            Some(t0 + Duration::from_secs(2)),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(ops.list_calls, 0);
+        assert!(!out.ax.app_unresponsive);
+        assert!(!out.ax.ax_window_present);
+        assert_eq!(out.ipc_stop, Some(AxIpcStop::Timeout));
+
+        // 3. _AXUIElementGetWindow AppUnresponsive skips AXHidden and AXFocusedWindow;
+        //    timed-out lock probe keeps app_unresponsive without lock_probe_timed_out.
+        let mut ops = FakeOps::new(t0);
+        ops.id_stop = Some(AxIpcStop::AppUnresponsive);
+        ops.lock_fresh = None;
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            false,
+            Some(t0 + Duration::from_secs(2)),
+            None,
+            None,
+            false,
+        );
+        assert!(out.ax.app_unresponsive);
+        assert!(!out.ax.ax_window_present);
+        assert_eq!(ops.hidden_calls, 0);
+        assert_eq!(ops.focused_calls, 0);
+        assert!(!out.lock_probe_timed_out);
+        assert!(!out.ax.screen_locked);
+
+        // 4. Optional AXFocusedWindow skipped when remaining < 200 ms.
+        let mut ops = FakeOps::new(t0);
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            false,
+            Some(t0 + Duration::from_millis(100)),
+            None,
+            None,
+            true,
+        );
+        assert!(out.ax.ax_window_present);
+        assert!(out.ax_target_exact);
+        assert_eq!(ops.focused_calls, 0);
+        assert_eq!(ops.owning_calls, 0);
+        assert_eq!(out.focused_window, None);
+        assert_eq!(out.target_frame, Some([0.0, 0.0, 400.0, 300.0]));
+
+        // 5. Focused == matched target short-circuits owning_window_id (CFEqual).
+        let mut ops = FakeOps::new(t0);
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            false,
+            Some(t0 + Duration::from_secs(2)),
+            None,
+            None,
+            true,
+        );
+        assert_eq!(ops.focused_calls, 1);
+        assert_eq!(ops.owning_calls, 0);
+        assert_eq!(out.focused_window, Some(AxWindowId::window(10)));
+        assert_eq!(ops.lock_cached_calls, 1);
+        assert_eq!(ops.lock_fresh_calls, 0);
+
+        // 6. Lock probe timeout with target.is_none() or count_locked_siblings sets lock_probe_timed_out.
+        for (list, locked_siblings) in [(vec![], false), (vec![10], true)] {
+            let mut ops = FakeOps::new(t0);
+            ops.list_result = Some(Ok(list));
+            ops.lock_fresh = None;
+            let out = gather_ax_background_facts_with(
+                &mut ops,
+                42,
+                10,
+                false,
+                false,
+                locked_siblings,
+                Some(t0 + Duration::from_secs(2)),
+                None,
+                None,
+                false,
+            );
+            assert!(out.lock_probe_timed_out);
+            assert!(!out.ax.screen_locked);
         }
     }
 }

@@ -183,11 +183,24 @@ fn resolve(pid: Option<i32>, window_id: u32) -> Result<WindowPxFrame, PxFrameErr
     resolve_with_info(pid, window_id).map(|(frame, _, _)| frame)
 }
 
-fn valid_window_info(window: &crate::windows::WindowDescription, pid: Option<i32>) -> bool {
-    pid.is_none_or(|pid| window.pid == pid) && window.bounds.width > 0. && window.bounds.height > 0.
+pub(crate) fn valid_window_info(
+    window: &crate::windows::WindowDescription,
+    pid: Option<i32>,
+) -> bool {
+    let b = &window.bounds;
+    pid.is_none_or(|pid| window.pid == pid)
+        && b.x.is_finite()
+        && b.y.is_finite()
+        && b.width.is_finite()
+        && b.height.is_finite()
+        && b.width > 0.
+        && b.height > 0.
 }
 
-fn cached_dimensions_eligible(info: &crate::windows::WindowDescription, foreground: bool) -> bool {
+pub(crate) fn cached_dimensions_eligible(
+    info: &crate::windows::WindowDescription,
+    foreground: bool,
+) -> bool {
     foreground || (info.layer == 0 && info.is_on_screen && info.alpha > 0.0)
 }
 
@@ -245,6 +258,60 @@ fn cached_dimensions_for_window(
         || crate::capture::refuse_without_direct_capture_consent().is_ok(),
         crate::permissions::status::screen_recording_granted_cached,
     )
+}
+
+/// Attempt to resolve `window_id`'s pixel frame from cached dimensions or
+/// display-computed dimensions without issuing a screenshot capture. Returns
+/// `Ok(None)` when a live capture is required (double miss or background guard
+/// failure), `Err(WindowNotFound)` for degenerate bounds, and
+/// `Err(FrameMismatch)` when cached dimensions disagree with `info.bounds`.
+pub(crate) fn try_resolve_frame_without_capture(
+    window_id: u32,
+    info: &crate::windows::WindowDescription,
+) -> Result<Option<(WindowPxFrame, PxFrameSource)>, PxFrameError> {
+    try_resolve_frame_without_capture_with(
+        window_id,
+        info,
+        || cached_dimensions_for_window(info),
+        || crate::capture::computed_window_size(info),
+    )
+}
+
+fn try_resolve_frame_without_capture_with(
+    window_id: u32,
+    info: &crate::windows::WindowDescription,
+    cached_size: impl FnOnce() -> CachedDimensionsLookup,
+    computed_size: impl FnOnce() -> Option<((u32, u32), f64)>,
+) -> Result<Option<(WindowPxFrame, PxFrameSource)>, PxFrameError> {
+    if !valid_window_info(info, None) {
+        return Err(PxFrameError::WindowNotFound { window_id });
+    }
+    match cached_size() {
+        CachedDimensionsLookup::Hit(native_size) => {
+            let bounds = info.bounds.clone();
+            let scale = validate_capture_frame(window_id, &bounds, native_size.0, native_size.1)?;
+            Ok(Some((
+                WindowPxFrame {
+                    bounds,
+                    scale,
+                    native_size,
+                },
+                PxFrameSource::Cached,
+            )))
+        }
+        CachedDimensionsLookup::Miss => match computed_size() {
+            Some((native_size, scale)) => Ok(Some((
+                WindowPxFrame {
+                    bounds: info.bounds.clone(),
+                    scale,
+                    native_size,
+                },
+                PxFrameSource::Computed,
+            ))),
+            None => Ok(None),
+        },
+        CachedDimensionsLookup::GuardFailed => Ok(None),
+    }
 }
 
 fn resolve_frame_for_info(
@@ -325,60 +392,6 @@ fn capture_window_dimensions(
         window_id,
         reason: e.to_string(),
     })
-}
-
-type ResolvedOnScreenFrame = (
-    WindowPxFrame,
-    PxFrameSource,
-    crate::windows::WindowDescription,
-    Option<Vec<crate::windows::WindowDescription>>,
-);
-
-fn resolve_with_on_screen_via(
-    pid: Option<i32>,
-    window_id: u32,
-    list_on_screen: impl FnOnce() -> Vec<crate::windows::WindowDescription>,
-    describe: impl FnOnce(u32) -> Option<crate::windows::WindowDescription>,
-    cached_size: impl FnOnce(&crate::windows::WindowDescription) -> CachedDimensionsLookup,
-    computed_size: impl FnOnce(&crate::windows::WindowDescription) -> Option<((u32, u32), f64)>,
-    capture_size: impl FnOnce(&crate::windows::WindowDescription) -> Result<(u32, u32), PxFrameError>,
-) -> Result<ResolvedOnScreenFrame, PxFrameError> {
-    if window_id == 0 {
-        return Err(PxFrameError::WindowNotFound { window_id });
-    }
-    let listed = list_on_screen();
-    let (info, from_listed) = match listed
-        .iter()
-        .find(|w| w.window_id == window_id && w.layer >= 0)
-        .cloned()
-    {
-        Some(info) => (info, true),
-        None => (
-            describe(window_id).ok_or(PxFrameError::WindowNotFound { window_id })?,
-            false,
-        ),
-    };
-    if !valid_window_info(&info, pid) {
-        return Err(PxFrameError::WindowNotFound { window_id });
-    }
-    let (frame, source) = resolve_frame_for_info_with(
-        window_id,
-        &info,
-        || cached_size(&info),
-        || computed_size(&info),
-        || capture_size(&info),
-    )?;
-    // Discard `listed` whenever we fell back to a screenshot capture (which
-    // may have blocked/yielded) or to `describe_window` (meaning `window_id`
-    // was absent from `listed` at layer >= 0), so downstream occlusion checks
-    // always read fresh.
-    let captured = source == PxFrameSource::Captured;
-    Ok((
-        frame,
-        source,
-        info,
-        (from_listed && !captured).then_some(listed),
-    ))
 }
 
 /// The shared refusal for a pixel action whose window cannot be framed.
@@ -497,54 +510,6 @@ pub(crate) async fn resolve_or_refuse_with_info_and_source(
     }
 }
 
-/// Like [`resolve_or_refuse_with_info_and_source`], capturing
-/// `on_screen_descriptions()` once and extracting `window_id` from it so
-/// background pixel clicks do not issue separate `describe_window` and
-/// `on_screen_descriptions` IPCs.
-///
-/// Falls back to `describe_window` when `window_id` is absent from the
-/// on-screen layer `>= 0` list, and returns an empty `OnScreenWindows` if a
-/// screenshot capture or `describe_window` fallback was needed.
-pub(crate) async fn resolve_or_refuse_with_on_screen(
-    pid: i32,
-    window_id: u32,
-) -> Result<
-    (
-        WindowPxFrame,
-        PxFrameSource,
-        crate::windows::WindowDescription,
-        crate::windows::OnScreenWindows,
-    ),
-    ToolResult,
-> {
-    match cua_driver_core::desktop_state::spawn_blocking(move || {
-        let snap = cua_driver_core::desktop_state::desktop().snapshot();
-        let stamp = (snap.windows_epoch, snap.epoch);
-        let (frame, source, info, listed) = resolve_with_on_screen_via(
-            Some(pid),
-            window_id,
-            crate::windows::on_screen_descriptions,
-            crate::windows::describe_window,
-            cached_dimensions_for_window,
-            crate::capture::computed_window_size,
-            |info| capture_window_dimensions(window_id, info),
-        )?;
-        let on_screen = match listed {
-            Some(windows) => crate::windows::OnScreenWindows::from_captured(windows, stamp),
-            None => crate::windows::OnScreenWindows::default(),
-        };
-        Ok((frame, source, info, on_screen))
-    })
-    .await
-    {
-        Ok(Ok(resolved)) => Ok(resolved),
-        Ok(Err(e)) => Err(refusal(&e)),
-        Err(e) => Err(ToolResult::error(format!(
-            "window frame lookup for window_id {window_id} failed: {e}. Not dispatching."
-        ))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,130 +611,6 @@ mod tests {
                 .unwrap()
                 .contains("list_windows"),
             "the refusal must name the retry path"
-        );
-    }
-
-    #[test]
-    fn px_frame_with_on_screen_reuses_listed_window_and_falls_back_for_offscreen() {
-        let make = |id, pid, layer, is_on_screen| crate::windows::WindowDescription {
-            window_id: id,
-            pid,
-            app_name: "App".into(),
-            title: "Main".into(),
-            bounds: WindowBounds {
-                x: 10.0,
-                y: 20.0,
-                width: 400.0,
-                height: 300.0,
-            },
-            layer,
-            is_on_screen,
-            alpha: 1.0,
-        };
-
-        // On-screen layer-0 window: 1 list call, 0 describe calls, snapshot retained.
-        let mut list_calls = 0usize;
-        let on_screen = make(10, 42, 0, true);
-        let (frame, source, info, kept) = resolve_with_on_screen_via(
-            Some(42),
-            10,
-            || {
-                list_calls += 1;
-                vec![on_screen.clone()]
-            },
-            |_| panic!("must not call describe_window when window is listed at layer >= 0"),
-            |_| CachedDimensionsLookup::Miss,
-            |_| Some(((800, 600), 2.0)),
-            |_| panic!("must not capture when computed_window_size succeeds"),
-        )
-        .expect("resolved from on-screen list");
-        assert_eq!(list_calls, 1);
-        assert_eq!(source, PxFrameSource::Computed);
-        assert_eq!(frame.scale, 2.0);
-        assert_eq!(info.window_id, 10);
-        assert_eq!(kept.as_ref().map(Vec::len), Some(1));
-
-        // Capture fallback discards the pre-capture on-screen list.
-        let (_, capture_source, _, kept_after_capture) = resolve_with_on_screen_via(
-            Some(42),
-            10,
-            || vec![on_screen.clone()],
-            |_| panic!("must not call describe_window"),
-            |_| CachedDimensionsLookup::Miss,
-            |_| None,
-            |_| Ok((800, 600)),
-        )
-        .expect("resolved via capture");
-        assert_eq!(capture_source, PxFrameSource::Captured);
-        assert!(kept_after_capture.is_none());
-
-        // Off-screen window falls back to describe_window and discards the list.
-        let mut describe_calls = 0usize;
-        let off_screen = make(11, 42, 0, false);
-        let (_, _, info, kept_offscreen) = resolve_with_on_screen_via(
-            Some(42),
-            11,
-            Vec::new,
-            |id| {
-                describe_calls += 1;
-                assert_eq!(id, 11);
-                Some(off_screen.clone())
-            },
-            |_| CachedDimensionsLookup::Miss,
-            |_| Some(((400, 300), 1.0)),
-            |_| panic!("no capture expected"),
-        )
-        .expect("resolved via describe_window fallback");
-        assert_eq!(describe_calls, 1);
-        assert_eq!(info.window_id, 11);
-        assert!(kept_offscreen.is_none());
-
-        // layer < 0 entry in the list falls back to describe_window.
-        let mut neg_describe_calls = 0usize;
-        let neg_layer = make(12, 42, -1, true);
-        let _ = resolve_with_on_screen_via(
-            Some(42),
-            12,
-            || vec![neg_layer.clone()],
-            |_| {
-                neg_describe_calls += 1;
-                Some(neg_layer.clone())
-            },
-            |_| CachedDimensionsLookup::Miss,
-            |_| Some(((400, 300), 1.0)),
-            |_| panic!("no capture expected"),
-        )
-        .expect("resolved layer < 0 via describe_window");
-        assert_eq!(neg_describe_calls, 1);
-
-        // Foreign pid refuses with WindowNotFound.
-        assert_eq!(
-            resolve_with_on_screen_via(
-                Some(99),
-                10,
-                || vec![on_screen],
-                |_| None,
-                |_| CachedDimensionsLookup::Miss,
-                |_| Some(((800, 600), 2.0)),
-                |_| panic!("no capture expected"),
-            )
-            .unwrap_err(),
-            PxFrameError::WindowNotFound { window_id: 10 }
-        );
-
-        // Zero window id refuses without calling list_on_screen.
-        assert_eq!(
-            resolve_with_on_screen_via(
-                Some(42),
-                0,
-                || panic!("zero id must not query on-screen list"),
-                |_| panic!("zero id must not call describe_window"),
-                |_| CachedDimensionsLookup::Miss,
-                |_| None,
-                |_| panic!("no capture expected"),
-            )
-            .unwrap_err(),
-            PxFrameError::WindowNotFound { window_id: 0 }
         );
     }
 
@@ -1087,5 +928,89 @@ mod tests {
         )
         .expect("computed after unverified cached miss");
         assert_eq!(source, PxFrameSource::Computed);
+    }
+
+    #[test]
+    fn try_resolve_frame_without_capture_covers_cached_computed_miss_guard_and_errors() {
+        let normal = crate::windows::WindowDescription {
+            window_id: 77,
+            pid: 42,
+            app_name: "App".into(),
+            title: "Main".into(),
+            bounds: WindowBounds {
+                x: 10.0,
+                y: 20.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+
+        let (frame, source) = try_resolve_frame_without_capture_with(
+            77,
+            &normal,
+            || CachedDimensionsLookup::Hit((800, 600)),
+            || panic!("computed_size must not run on cached hit"),
+        )
+        .expect("cached hit succeeds")
+        .expect("resolved without capture");
+        assert_eq!(source, PxFrameSource::Cached);
+        assert_eq!(frame.scale, 2.0);
+        assert_eq!(frame.native_size, (800, 600));
+
+        let (frame, source) = try_resolve_frame_without_capture_with(
+            77,
+            &normal,
+            || CachedDimensionsLookup::Miss,
+            || Some(((400, 300), 1.0)),
+        )
+        .expect("computed hit succeeds")
+        .expect("resolved without capture");
+        assert_eq!(source, PxFrameSource::Computed);
+        assert_eq!(frame.scale, 1.0);
+        assert_eq!(frame.native_size, (400, 300));
+
+        assert!(try_resolve_frame_without_capture_with(
+            77,
+            &normal,
+            || CachedDimensionsLookup::Miss,
+            || None,
+        )
+        .expect("double miss returns Ok(None)")
+        .is_none());
+
+        assert!(try_resolve_frame_without_capture_with(
+            77,
+            &normal,
+            || CachedDimensionsLookup::GuardFailed,
+            || panic!("computed_size must not run after GuardFailed"),
+        )
+        .expect("guard failure returns Ok(None)")
+        .is_none());
+
+        assert!(matches!(
+            try_resolve_frame_without_capture_with(
+                77,
+                &normal,
+                || CachedDimensionsLookup::Hit((500, 300)),
+                || panic!("computed_size must not run on cached mismatch"),
+            ),
+            Err(PxFrameError::FrameMismatch { window_id: 77, .. })
+        ));
+
+        let mut degenerate = normal;
+        degenerate.bounds.width = f64::NAN;
+        assert_eq!(
+            try_resolve_frame_without_capture_with(
+                77,
+                &degenerate,
+                || panic!("degenerate bounds must fail before cached lookup"),
+                || panic!("degenerate bounds must fail before computed lookup"),
+            )
+            .unwrap_err(),
+            PxFrameError::WindowNotFound { window_id: 77 }
+        );
     }
 }

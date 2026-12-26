@@ -116,11 +116,11 @@ fn unanswered(message: Value, answered: &mut HashMap<String, usize>) -> Option<V
             .collect();
         return (!pending.is_empty()).then_some(Value::Array(pending));
     }
-    if let Some(remaining) = request_id(&message).and_then(|id| answered.get_mut(&id)) {
-        if *remaining > 0 {
-            *remaining -= 1;
-            return None;
-        }
+    if let Some(remaining) = request_id(&message).and_then(|id| answered.get_mut(&id))
+        && *remaining > 0
+    {
+        *remaining -= 1;
+        return None;
     }
     Some(message)
 }

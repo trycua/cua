@@ -205,11 +205,18 @@ impl super::backend::Native {
                 Ok(point) => point,
                 Err(refusal) => return refusal,
             };
+            let refuse = |cause: String| {
+                crate::input::delivery::background_unavailable_error_with_cause(
+                    hwnd,
+                    EventKind::MouseScroll,
+                    cause,
+                )
+            };
             let Some(origin) = crate::capture::window_capture_origin(hwnd) else {
-                return ToolResult::error("Window origin unavailable. No wheel sent.");
+                return refuse("Window origin unavailable. No wheel sent.".into());
             };
             let (Some(sx), Some(sy)) = (origin.0.checked_add(px), origin.1.checked_add(py)) else {
-                return ToolResult::error("Invalid wheel point. No input sent.");
+                return refuse("Invalid wheel point. No input sent.".into());
             };
             if let Some(refusal) = super::impl_::refuse_if_window_unanswered(hwnd, "scroll").await {
                 return refusal;
@@ -220,7 +227,7 @@ impl super::backend::Native {
             };
             let receiver = match crate::input::mouse::wheel_receiver(hwnd, pid, sx, sy) {
                 Ok(receiver) => receiver,
-                Err(e) => return ToolResult::error(e.to_string()),
+                Err(e) => return refuse(e.to_string()),
             };
             super::impl_::position_keyboard_cursor(
                 &self.state,
@@ -229,6 +236,11 @@ impl super::backend::Native {
                 Some((sx.into(), sy.into())),
             )
             .await;
+            // A covered Chromium page ignores the posted wheel. Check after the
+            // glide, which gives another window time to cover this one.
+            if crate::input::delivery::chromium_window_is_occluded(hwnd) {
+                return crate::input::delivery::background_occluded_chromium_error(hwnd, "scroll");
+            }
             let result = cua_driver_core::desktop_state::spawn_blocking(move || {
                 anyhow::ensure!(
                     crate::capture::window_capture_origin(hwnd) == Some(origin),
@@ -240,8 +252,15 @@ impl super::backend::Native {
             return match result {
                 Ok(Ok(())) => ToolResult::text("Posted a wheel event at the requested window point. Check the scroll position.")
                     .with_structured(serde_json::json!({"path":"post_message","effect":"unverifiable","delivery_mode":"background"})),
-                Ok(Err(e)) => ToolResult::error(e.to_string()),
-                Err(e) => ToolResult::error(format!("Wheel outcome unknown: {e}. Check the target before continuing.")),
+                Ok(Err(e)) => refuse(e.to_string()),
+                Err(e) => crate::input::delivery::background_injection_error(
+                    hwnd,
+                    EventKind::MouseScroll,
+                    &crate::input::inject::StrokeInterrupted(format!(
+                        "the wheel outcome is unknown ({e}); check the scroll position first"
+                    ))
+                    .into(),
+                ),
             };
         }
 

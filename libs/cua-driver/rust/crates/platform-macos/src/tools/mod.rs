@@ -626,9 +626,11 @@ fn decide_background_window(
         locked_input,
         initial_window,
         None,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decide_background_window_with_ax(
     pid: i32,
     window_id: u32,
@@ -637,6 +639,7 @@ fn decide_background_window_with_ax(
     locked_input: bool,
     initial_window: Option<crate::windows::WindowDescription>,
     initial_ax: Option<PreGatheredAx>,
+    allow_cached_window: bool,
 ) -> Result<BackgroundGateOutcome, BackgroundGateRefusal> {
     use cua_driver_core::background_input::{
         decide_background_input_under_lock, BackgroundInputDecision, ElementAncestry,
@@ -645,7 +648,8 @@ fn decide_background_window_with_ax(
     let target = ExactWindowTarget { pid, window_id };
     let mut source = LiveFactSource::for_action(pid, window_id, element_ptr, action, locked_input)
         .with_initial_window(initial_window)
-        .with_initial_ax(initial_ax);
+        .with_initial_ax(initial_ax)
+        .with_allow_cached_window(allow_cached_window);
     let (facts, decision, report) = cua_driver_core::background_retry::decide_with_retry(
         &mut source,
         cua_driver_core::background_retry::RetryPolicy::DEFAULT,
@@ -847,8 +851,12 @@ pub(crate) struct LiveFactSource {
     initial_window: Option<crate::windows::WindowDescription>,
     /// Optional AX-side facts gathered concurrently for the first attempt.
     initial_ax: Option<PreGatheredAx>,
+    /// Allow the first attempt to reuse a fresh observer-backed
+    /// `WindowDescriptionCache` entry once live `AXWindows` confirms ownership.
+    allow_cached_window: bool,
     last_window: Option<crate::windows::WindowDescription>,
     last_focused_window: Option<crate::ax::exact_target::AxWindowId>,
+    last_window_from_cache: bool,
     last_epoch: u64,
     last_windows_epoch: u64,
     last_connected: bool,
@@ -866,8 +874,10 @@ impl LiveFactSource {
             started: std::time::Instant::now(),
             initial_window: None,
             initial_ax: None,
+            allow_cached_window: false,
             last_window: None,
             last_focused_window: None,
+            last_window_from_cache: false,
             last_epoch: 0,
             last_windows_epoch: 0,
             last_connected: false,
@@ -891,6 +901,11 @@ impl LiveFactSource {
         self
     }
 
+    fn with_allow_cached_window(mut self, allow: bool) -> Self {
+        self.allow_cached_window = allow;
+        self
+    }
+
     fn for_action(
         pid: i32,
         window_id: u32,
@@ -910,6 +925,7 @@ impl cua_driver_core::background_retry::FactSource for LiveFactSource {
     fn gather(&mut self) -> cua_driver_core::background_input::BackgroundTargetFacts {
         use cua_driver_core::background_input::WindowServerOwnership;
         if let Some(pre) = self.initial_ax.take() {
+            self.allow_cached_window = false;
             let window = self
                 .initial_window
                 .take()
@@ -922,11 +938,17 @@ impl cua_driver_core::background_retry::FactSource for LiveFactSource {
             );
             self.last_window = window;
             self.last_focused_window = pre.focused_window;
+            self.last_window_from_cache = false;
             self.last_epoch = pre.epoch;
             self.last_windows_epoch = pre.windows_epoch;
             self.last_connected = pre.connected;
             self.last_window_same_pid = facts.window_server == WindowServerOwnership::SamePid;
             return facts;
+        }
+        if std::mem::take(&mut self.last_window_from_cache) {
+            crate::windows::invalidate_window_description(self.window_id);
+            self.last_window = None;
+            self.last_window_same_pid = false;
         }
         let snap = cua_driver_core::desktop_state::desktop().snapshot();
         let reused_window = reusable_retry_window(
@@ -944,22 +966,24 @@ impl cua_driver_core::background_retry::FactSource for LiveFactSource {
                 windows_epoch: snap.windows_epoch,
             },
         );
-        let (facts, window, focused_window) =
-            crate::ax::exact_target::gather_background_facts_with_window(
-                self.pid,
-                self.window_id,
-                self.element_ptr,
-                self.count_competing_keyboard,
-                self.count_locked_siblings,
-                reused_window,
-            );
-        self.last_window = window;
-        self.last_focused_window = focused_window;
+        let allow_cached_window = std::mem::take(&mut self.allow_cached_window);
+        let gathered = crate::ax::exact_target::gather_background_facts_with_window_and_cache(
+            self.pid,
+            self.window_id,
+            self.element_ptr,
+            self.count_competing_keyboard,
+            self.count_locked_siblings,
+            reused_window,
+            allow_cached_window,
+        );
+        self.last_window = gathered.window;
+        self.last_focused_window = gathered.focused_window;
+        self.last_window_from_cache = gathered.window_from_cache;
         self.last_epoch = snap.epoch;
         self.last_windows_epoch = snap.windows_epoch;
         self.last_connected = snap.connected;
-        self.last_window_same_pid = facts.window_server == WindowServerOwnership::SamePid;
-        facts
+        self.last_window_same_pid = gathered.facts.window_server == WindowServerOwnership::SamePid;
+        gathered.facts
     }
     fn elapsed(&mut self) -> std::time::Duration {
         self.started.elapsed()
@@ -1019,47 +1043,115 @@ pub(crate) fn window_keyboard_action(
 /// `Ok(None)` when no window is addressed or the SPIs are missing (keys go
 /// where they always did). `Err` carries the refusal text: no key may be
 /// posted, it could reach a sibling window.
+/// Optional epoch-validated intra-request hints passed into
+/// [`acquire_key_scope_with_hints`].
+#[derive(Default)]
+pub(crate) struct KeyScopeHints {
+    pub(crate) focused_window: Option<(crate::ax::exact_target::AxWindowId, u64)>,
+    pub(crate) focused_element_window: Option<(Option<u32>, crate::windows::FocusedElementStamp)>,
+    pub(crate) on_screen: Option<crate::windows::OnScreenWindows>,
+}
+
+fn validate_on_screen_hint(
+    on_screen: &mut crate::windows::OnScreenWindows,
+    connected: bool,
+    windows_epoch: u64,
+    epoch: u64,
+) -> Option<&[crate::windows::WindowDescription]> {
+    if connected {
+        on_screen.clear_if_stale((windows_epoch, epoch));
+        on_screen.as_deref()
+    } else {
+        on_screen.clear();
+        None
+    }
+}
+
+/// Per-step timings recorded inside [`acquire_key_scope_with_hints`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct KeyScopeTimings {
+    pub(crate) toolkit_detect_ms: u64,
+    pub(crate) key_scope_enter_ms: u64,
+}
+
+fn duration_ms(started: std::time::Instant) -> u64 {
+    started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
 pub(crate) fn key_scope(
     pid: i32,
     window_id: Option<u32>,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, String> {
-    key_scope_with_focused(pid, window_id, None)
+    key_scope_with_hints(pid, window_id, KeyScopeHints::default()).map(|(scope, _)| scope)
 }
 
-fn key_scope_with_focused(
+fn key_scope_with_hints(
     pid: i32,
     window_id: Option<u32>,
-    cached_focused: Option<(crate::ax::exact_target::AxWindowId, u64)>,
-) -> Result<Option<crate::input::skylight::WindowKeyScope>, String> {
+    hints: KeyScopeHints,
+) -> Result<
+    (
+        Option<crate::input::skylight::WindowKeyScope>,
+        KeyScopeTimings,
+    ),
+    String,
+> {
+    let mut timings = KeyScopeTimings::default();
     match window_id {
         Some(wid) if crate::input::skylight::is_focus_without_raise_available() => {
             // GTK 3 on Quartz routes keys through the window of the event
             // only while `NSApp` is active, so its app is told it is active
             // (without being raised) before its window is made key.
+            let toolkit_started = std::time::Instant::now();
             let toolkit = crate::input::pointer_toolkit::detect(pid);
+            timings.toolkit_detect_ms = duration_ms(toolkit_started);
+            let enter_started = std::time::Instant::now();
             let activation = (toolkit
                 == Some(crate::input::pointer_toolkit::PointerReadingToolkit::GdkQuartz))
             .then(|| crate::input::appkit_activation::hold_active(pid, wid))
             .transpose()?;
-            let initial_focused = if activation.is_some() {
-                None
+            let mut on_screen = hints.on_screen.unwrap_or_default();
+            let entry_hints = if activation.is_some() {
+                crate::input::skylight::KeyScopeEntryHints::default()
             } else {
-                cached_focused.and_then(|(window, epoch)| {
-                    let snap = cua_driver_core::desktop_state::desktop().snapshot();
+                let snap = cua_driver_core::desktop_state::desktop().snapshot();
+                let focus_obs = u32::try_from(pid)
+                    .ok()
+                    .and_then(crate::events::active_focused_element_observer_state);
+                let focused_window = hints.focused_window.and_then(|(window, epoch)| {
                     (snap.connected && snap.epoch == epoch).then_some(window)
-                })
+                });
+                let focused_element_window =
+                    hints.focused_element_window.and_then(|(ew, stamp)| {
+                        stamp
+                            .matches(pid, snap.connected, snap.epoch, focus_obs)
+                            .then_some(ew)
+                    });
+                let validated_on_screen = validate_on_screen_hint(
+                    &mut on_screen,
+                    snap.connected,
+                    snap.windows_epoch,
+                    snap.epoch,
+                );
+                crate::input::skylight::KeyScopeEntryHints {
+                    focused_window,
+                    focused_element_window,
+                    on_screen: validated_on_screen,
+                    allow_primed_cache: true,
+                }
             };
-            let mut scope = crate::input::skylight::enter_exact_window_key_with_focused(
+            let mut scope = crate::input::skylight::enter_exact_window_key_with_hints(
                 pid as libc::pid_t,
                 wid,
-                initial_focused,
+                entry_hints,
             )?;
             if let Some(lease) = activation {
                 scope.hold_activation(lease);
             }
-            Ok(Some(scope))
+            timings.key_scope_enter_ms = duration_ms(enter_started);
+            Ok((Some(scope), timings))
         }
-        _ => Ok(None),
+        _ => Ok((None, timings)),
     }
 }
 
@@ -1071,23 +1163,31 @@ pub(crate) async fn acquire_key_scope(
     window_id: Option<u32>,
     foreground: bool,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
-    acquire_key_scope_with_focused(pid, window_id, foreground, None).await
+    acquire_key_scope_with_hints(pid, window_id, foreground, KeyScopeHints::default())
+        .await
+        .map(|(scope, _)| scope)
 }
 
-/// Like [`acquire_key_scope`], reusing `cached_focused` on the initial
-/// `AXFocusedWindow` read when the desktop observer stays connected at the same
-/// epoch.
-pub(crate) async fn acquire_key_scope_with_focused(
+/// Like [`acquire_key_scope`], reusing epoch-validated intra-request hints on
+/// the initial attempt and returning split `toolkit_detect` / `key_scope_enter`
+/// timings.
+pub(crate) async fn acquire_key_scope_with_hints(
     pid: i32,
     window_id: Option<u32>,
     foreground: bool,
-    cached_focused: Option<(crate::ax::exact_target::AxWindowId, u64)>,
-) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
+    hints: KeyScopeHints,
+) -> Result<
+    (
+        Option<crate::input::skylight::WindowKeyScope>,
+        KeyScopeTimings,
+    ),
+    cua_driver_core::protocol::ToolResult,
+> {
     let Some(wid) = window_id.filter(|_| !foreground) else {
-        return Ok(None);
+        return Ok((None, KeyScopeTimings::default()));
     };
-    match tokio::task::spawn_blocking(move || {
-        key_scope_or_refusal_with_focused(pid, wid, cached_focused)
+    match cua_driver_core::desktop_state::spawn_blocking(move || {
+        key_scope_or_refusal_with_hints(pid, wid, hints)
     })
     .await
     {
@@ -1104,16 +1204,22 @@ pub(crate) fn key_scope_or_refusal(
     pid: i32,
     wid: u32,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
-    key_scope_or_refusal_with_focused(pid, wid, None)
+    key_scope_or_refusal_with_hints(pid, wid, KeyScopeHints::default()).map(|(scope, _)| scope)
 }
 
-fn key_scope_or_refusal_with_focused(
+fn key_scope_or_refusal_with_hints(
     pid: i32,
     wid: u32,
-    cached_focused: Option<(crate::ax::exact_target::AxWindowId, u64)>,
-) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
-    match key_scope_with_focused(pid, Some(wid), cached_focused) {
-        Ok(scope) => Ok(scope),
+    hints: KeyScopeHints,
+) -> Result<
+    (
+        Option<crate::input::skylight::WindowKeyScope>,
+        KeyScopeTimings,
+    ),
+    cua_driver_core::protocol::ToolResult,
+> {
+    match key_scope_with_hints(pid, Some(wid), hints) {
+        Ok(pair) => Ok(pair),
         Err(_) if crate::input::skylight::windowserver_connection_invalid() => {
             Err(windowserver_connection_refusal(pid, Some(wid)))
         }
@@ -1297,7 +1403,7 @@ pub(crate) async fn gate_background_window(
     Result<BackgroundGateOutcome, BackgroundGateRefusal>,
     cua_driver_core::protocol::ToolResult,
 > {
-    gate_background_window_with_ax(
+    gate_background_window_inner(
         pid,
         window_id,
         element_ptr,
@@ -1305,11 +1411,13 @@ pub(crate) async fn gate_background_window(
         locked_input,
         initial_window,
         None,
+        false,
     )
     .await
 }
 
-pub(crate) async fn gate_background_window_with_ax(
+#[allow(clippy::too_many_arguments)]
+async fn gate_background_window_inner(
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
@@ -1317,6 +1425,7 @@ pub(crate) async fn gate_background_window_with_ax(
     locked_input: bool,
     initial_window: Option<crate::windows::WindowDescription>,
     initial_ax: Option<PreGatheredAx>,
+    allow_cached_window: bool,
 ) -> Result<
     Result<BackgroundGateOutcome, BackgroundGateRefusal>,
     cua_driver_core::protocol::ToolResult,
@@ -1365,6 +1474,7 @@ pub(crate) async fn gate_background_window_with_ax(
             locked_input,
             initial_window,
             initial_ax,
+            allow_cached_window,
         )
     })
     .await
@@ -1376,18 +1486,21 @@ pub(crate) async fn gate_background_window_with_ax(
 }
 
 /// Gates an action the caller already described through `snapshot`, and gives
-/// the snapshot the window facts the gate read. Returns whether the keys go
-/// out under a lock.
-pub(crate) async fn gate_from_snapshot(
+/// the snapshot the window facts the gate read. When `allow_cached_window` is
+/// `true`, optionally reuses a fresh observer-backed `WindowDescriptionCache`
+/// entry on the first attempt once live `AXWindows` confirms `window_id`
+/// belongs to `pid`. Returns whether the keys go out under a lock.
+pub(crate) async fn gate_from_snapshot_with_cached_window(
     snapshot: &mut crate::windows::ActionWindowSnapshot,
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
     action: cua_driver_core::background_input::BackgroundAction,
     locked_input: bool,
+    allow_cached_window: bool,
 ) -> Result<bool, cua_driver_core::protocol::ToolResult> {
     let mut gathers = 0u32;
-    gate_from_snapshot_with_ax(
+    gate_from_snapshot_inner(
         snapshot,
         pid,
         window_id,
@@ -1395,12 +1508,13 @@ pub(crate) async fn gate_from_snapshot(
         action,
         locked_input,
         None,
+        allow_cached_window,
         &mut gathers,
     )
     .await
 }
 
-/// Like [`gate_from_snapshot`], optionally reusing AX facts gathered
+/// Like [`gate_from_snapshot_with_cached_window`], optionally reusing AX facts gathered
 /// concurrently with `px_frame` and recording the total gather count into
 /// `gathers_out` on both admission and refusal.
 #[allow(clippy::too_many_arguments)]
@@ -1414,8 +1528,34 @@ pub(crate) async fn gate_from_snapshot_with_ax(
     initial_ax: Option<PreGatheredAx>,
     gathers_out: &mut u32,
 ) -> Result<bool, cua_driver_core::protocol::ToolResult> {
+    gate_from_snapshot_inner(
+        snapshot,
+        pid,
+        window_id,
+        element_ptr,
+        action,
+        locked_input,
+        initial_ax,
+        false,
+        gathers_out,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn gate_from_snapshot_inner(
+    snapshot: &mut crate::windows::ActionWindowSnapshot,
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    action: cua_driver_core::background_input::BackgroundAction,
+    locked_input: bool,
+    initial_ax: Option<PreGatheredAx>,
+    allow_cached_window: bool,
+    gathers_out: &mut u32,
+) -> Result<bool, cua_driver_core::protocol::ToolResult> {
     let window = snapshot.cached_window_description(window_id).cloned();
-    let gate = gate_background_window_with_ax(
+    let gate = gate_background_window_inner(
         pid,
         window_id,
         element_ptr,
@@ -1423,6 +1563,7 @@ pub(crate) async fn gate_from_snapshot_with_ax(
         locked_input,
         window,
         initial_ax,
+        allow_cached_window,
     );
     let outcome = match gate.await? {
         Ok(outcome) => outcome,
@@ -3024,5 +3165,38 @@ mod element_disabled_tests {
         let structured = result.structured_content.expect("structured");
         assert_eq!(structured["code"], "element_disabled");
         assert!(structured.get("escalation").is_none(), "{structured}");
+    }
+
+    #[test]
+    fn validate_on_screen_hint_requires_connected_and_matching_epochs() {
+        let win = crate::windows::WindowDescription {
+            window_id: 7,
+            pid: 42,
+            app_name: "Demo".into(),
+            title: "Main".into(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        let mut connected =
+            crate::windows::OnScreenWindows::from_captured(vec![win.clone()], (3, 7));
+        assert_eq!(
+            validate_on_screen_hint(&mut connected, true, 3, 7).map(<[_]>::len),
+            Some(1)
+        );
+        assert!(validate_on_screen_hint(&mut connected, true, 4, 7).is_none());
+
+        let mut disconnected = crate::windows::OnScreenWindows::from_captured(vec![win], (3, 7));
+        assert!(
+            validate_on_screen_hint(&mut disconnected, false, 3, 7).is_none(),
+            "disconnected desktop must clear and reject cached on_screen slice even with matching epochs"
+        );
+        assert!(disconnected.as_deref().is_none());
     }
 }

@@ -50,8 +50,12 @@ const OVERFLOW_COALESCE_BATCH: usize = 64;
 
 const NOTIFICATIONS: &[&str] = &[
     "AXFocusedWindowChanged",
+    "AXFocusedUIElementChanged",
+    "AXMainWindowChanged",
     "AXApplicationActivated",
     "AXApplicationDeactivated",
+    "AXWindowMiniaturized",
+    "AXWindowDeminiaturized",
     "AXMoved",
     "AXResized",
     "AXWindowCreated",
@@ -66,10 +70,21 @@ struct ActiveObserver {
     observer_addr: usize,
     generation: u64,
     pid: u32,
+    subscribed: bool,
+    attached: bool,
+    deactivated_registered: bool,
+    sheet_created_registered: bool,
+    miniaturized_registered: bool,
+    deminiaturized_registered: bool,
+    main_window_registered: bool,
+    menus_registered: bool,
+    geometry_registered: bool,
+    focused_element_registered: bool,
 }
 
 static ACTIVE_OBSERVER: Mutex<Option<ActiveObserver>> = Mutex::new(None);
 static CURRENT_GENERATION: AtomicU64 = AtomicU64::new(0);
+static FOCUSED_UI_ELEMENT_EPOCH: AtomicU64 = AtomicU64::new(0);
 static DISPATCH_OVERFLOW_DROPPED: AtomicU64 = AtomicU64::new(0);
 static FINALIZED_ON_MAIN_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -77,9 +92,91 @@ fn is_current_generation(generation: u64) -> bool {
     CURRENT_GENERATION.load(Ordering::Acquire) == generation
 }
 
+/// Advance the monotonic counter tracking intra-request `AXFocusedUIElement`
+/// validity. Lock-free and safe to call from `CFRunLoopGetMain()` or under any
+/// cache invalidation hook without nesting mutexes.
+pub(crate) fn invalidate_focused_ui_element_epoch() {
+    FOCUSED_UI_ELEMENT_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
 fn lookup_active_observer(observer_addr: usize) -> Option<ActiveObserver> {
     let guard = ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner());
     guard.filter(|active| active.observer_addr == observer_addr)
+}
+
+fn mark_active_observer_attached(observer_addr: usize, generation: u64) {
+    let mut guard = ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(active) = guard.as_mut() {
+        if active.observer_addr == observer_addr
+            && active.generation == generation
+            && active.subscribed
+            && is_current_generation(generation)
+        {
+            active.attached = true;
+        }
+    }
+}
+
+/// Generation of the active, attached, subscribed `AXObserver` for `pid` when
+/// it registered every focus/sheet/minimize/main-window/menu notification
+/// required to invalidate `PrimedKeyWindows`, or `None` otherwise.
+pub(crate) fn active_primed_observer_generation(pid: u32) -> Option<u64> {
+    let guard = ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .filter(|active| {
+            active.pid == pid
+                && active.subscribed
+                && active.attached
+                && active.deactivated_registered
+                && active.sheet_created_registered
+                && active.miniaturized_registered
+                && active.deminiaturized_registered
+                && active.main_window_registered
+                && active.menus_registered
+                && is_current_generation(active.generation)
+        })
+        .map(|active| active.generation)
+}
+
+/// `(pid, generation)` of the currently active, attached, subscribed
+/// `AXObserver` when it registered both `AXMoved` and `AXResized`, or `None`
+/// otherwise.
+pub(crate) fn current_geometry_observer() -> Option<(u32, u64)> {
+    let guard = ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .filter(|active| {
+            active.subscribed
+                && active.attached
+                && active.geometry_registered
+                && is_current_generation(active.generation)
+        })
+        .map(|active| (active.pid, active.generation))
+}
+
+/// Generation of the active, attached, subscribed `AXObserver` for `pid` when
+/// it registered both `AXMoved` and `AXResized`, or `None` otherwise.
+pub(crate) fn active_geometry_observer_generation(pid: u32) -> Option<u64> {
+    current_geometry_observer()
+        .filter(|&(active_pid, _)| active_pid == pid)
+        .map(|(_, generation)| generation)
+}
+
+/// `(observer_generation, focused_ui_element_epoch)` for `pid` when its active,
+/// attached, subscribed `AXObserver` registered `AXFocusedUIElementChanged`, or
+/// `None` otherwise.
+pub(crate) fn active_focused_element_observer_state(pid: u32) -> Option<(u64, u64)> {
+    let guard = ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner());
+    let active = (*guard).filter(|active| {
+        active.pid == pid
+            && active.subscribed
+            && active.attached
+            && active.focused_element_registered
+            && is_current_generation(active.generation)
+    })?;
+    Some((
+        active.generation,
+        FOCUSED_UI_ELEMENT_EPOCH.load(Ordering::SeqCst),
+    ))
 }
 
 fn clear_active_observer(observer_addr: usize) {
@@ -197,7 +294,12 @@ impl OverflowReporter {
     }
 }
 
-fn try_enqueue_event<T>(tx: &mpsc::SyncSender<T>, event: T, overflow_dropped: &AtomicU64) {
+fn try_enqueue_event<T>(
+    tx: &mpsc::SyncSender<T>,
+    event: T,
+    overflow_dropped: &AtomicU64,
+    on_drop: impl FnOnce(),
+) {
     if let Err(mpsc::TrySendError::Full(event)) = tx.try_send(event) {
         // Record the overflow before retrying so `run_dispatch_loop` cannot
         // drain the queue, observe 0, sleep in `recv()`, and strand the wake.
@@ -215,6 +317,11 @@ fn try_enqueue_event<T>(tx: &mpsc::SyncSender<T>, event: T, overflow_dropped: &A
                     Err(observed) => current = observed,
                 }
             }
+        } else {
+            // Invalidate non-IPC caches immediately on drop instead of waiting
+            // for `run_dispatch_loop` to drain up to `OVERFLOW_COALESCE_BATCH`
+            // potentially blocking events.
+            on_drop();
         }
     }
 }
@@ -289,7 +396,9 @@ fn dispatch_sender() -> Option<&'static mpsc::SyncSender<RawAxEvent>> {
                 .name("cua-ax-dispatch".into())
                 .spawn(move || {
                     run_dispatch_loop(rx, &DISPATCH_OVERFLOW_DROPPED, handle_raw_event, || {
+                        invalidate_focused_ui_element_epoch();
                         crate::windows::invalidate_window_description_cache();
+                        crate::input::skylight::invalidate_primed_key_windows();
                         desktop().notice(Event::WindowList, None);
                     });
                 }) {
@@ -361,7 +470,12 @@ pub(crate) fn adopt_observed_window(info: &crate::windows::WindowDescription) {
 
 fn invalidate_cache_for_ax_notification(name: &str, window_id: u64, is_non_window_role: bool) {
     match name {
-        "AXMoved" | "AXResized" | "AXUIElementDestroyed" | "AXWindowCreated" => {
+        "AXMoved"
+        | "AXResized"
+        | "AXWindowMiniaturized"
+        | "AXWindowDeminiaturized"
+        | "AXUIElementDestroyed"
+        | "AXWindowCreated" => {
             if is_non_window_role {
                 return;
             }
@@ -423,8 +537,11 @@ unsafe extern "C" fn changed(
         let Some(active) = lookup_active_observer(observer as usize) else {
             return;
         };
-        let element = unsafe { Ax::retain(element) };
         let name = unsafe { CFString::wrap_under_get_rule(name) }.to_string();
+        if note_ax_notification_in_callback(active.pid, name.as_str()) {
+            return;
+        }
+        let element = unsafe { Ax::retain(element) };
         let event = RawAxEvent {
             generation: active.generation,
             pid: active.pid,
@@ -432,9 +549,50 @@ unsafe extern "C" fn changed(
             name,
         };
         if let Some(tx) = dispatch_sender() {
-            try_enqueue_event(tx, event, &DISPATCH_OVERFLOW_DROPPED);
+            try_enqueue_event(tx, event, &DISPATCH_OVERFLOW_DROPPED, || {
+                invalidate_focused_ui_element_epoch();
+                crate::windows::invalidate_window_description_cache();
+                crate::input::skylight::invalidate_primed_key_windows();
+            });
+        } else {
+            invalidate_focused_ui_element_epoch();
+            crate::windows::invalidate_window_description_cache();
+            crate::input::skylight::invalidate_primed_key_windows();
         }
     }));
+}
+
+/// Apply synchronous, non-IPC invalidations on `CFRunLoopGetMain()` so focus
+/// changes and primed-window invalidations do not wait behind queued blocking
+/// events on `cua-ax-dispatch`. Returns `true` when the notification is fully
+/// handled here and should not be enqueued (`AXFocusedUIElementChanged`).
+fn note_ax_notification_in_callback(pid: u32, name: &str) -> bool {
+    let own = pid == std::process::id();
+    if name == "AXFocusedUIElementChanged" {
+        if !own {
+            invalidate_focused_ui_element_epoch();
+        }
+        return true;
+    }
+    if !own {
+        if !matches!(name, "AXMoved" | "AXResized") {
+            invalidate_focused_ui_element_epoch();
+        }
+        if matches!(
+            name,
+            "AXApplicationDeactivated"
+                | "AXFocusedWindowChanged"
+                | "AXMainWindowChanged"
+                | "AXWindowMiniaturized"
+                | "AXWindowDeminiaturized"
+                | "AXSheetCreated"
+                | "AXMenuOpened"
+                | "AXMenuClosed"
+        ) {
+            crate::input::skylight::invalidate_primed_key_windows();
+        }
+    }
+    false
 }
 
 /// Ignore AX events for `cua-driver`'s own process or registered cursor-overlay
@@ -491,16 +649,29 @@ fn handle_raw_event(raw: RawAxEvent) {
             if should_ignore_overlay_ax_event(pid, id, crate::cursor::overlay::is_overlay_window) {
                 return;
             }
+            crate::input::skylight::invalidate_primed_key_windows();
             crate::cursor::overlay::request_repin();
             Event::Focus(Window { pid, id })
         }
-        "AXApplicationActivated" | "AXApplicationDeactivated" => {
+        "AXApplicationActivated" => {
             crate::apps::invalidate_frontmost_pid_cache();
             Event::Configure(Window { pid, id: 0 })
         }
-        "AXFocusedWindowChanged" => {
+        "AXApplicationDeactivated" => {
+            crate::apps::invalidate_frontmost_pid_cache();
+            crate::input::skylight::invalidate_primed_key_windows();
+            Event::Configure(Window { pid, id: 0 })
+        }
+        "AXFocusedWindowChanged" | "AXMainWindowChanged" => {
+            crate::input::skylight::invalidate_primed_key_windows();
             crate::cursor::overlay::request_repin();
             Event::Configure(Window { pid, id: 0 })
+        }
+        "AXWindowMiniaturized" | "AXWindowDeminiaturized" => {
+            invalidate_cache_for_ax_notification(raw.name.as_str(), id, false);
+            crate::input::skylight::invalidate_primed_key_windows();
+            crate::cursor::overlay::request_repin();
+            Event::Configure(window)
         }
         // `_AXUIElementGetWindow` maps child controls (e.g. DOM text nodes
         // reflowing while typing in Electron) to their enclosing window id,
@@ -527,6 +698,7 @@ fn handle_raw_event(raw: RawAxEvent) {
                 .as_deref()
                 .and_then(|el| unsafe { bindings::copy_bool_attr(*el, "AXModal") });
             if ax_modal == Some(true) {
+                crate::input::skylight::invalidate_primed_key_windows();
                 crate::cursor::overlay::request_repin();
                 Event::Modal(window)
             } else {
@@ -535,9 +707,11 @@ fn handle_raw_event(raw: RawAxEvent) {
                     .then(|| crate::windows::describe_window(window_id))
                     .flatten()
                 else {
+                    crate::input::skylight::invalidate_primed_key_windows();
                     return;
                 };
                 let Some(rect) = rounded_bounds(&info) else {
+                    crate::input::skylight::invalidate_primed_key_windows();
                     return;
                 };
                 if desktop().is_open(id) || rect.2 < 2 || rect.3 < 2 {
@@ -551,6 +725,7 @@ fn handle_raw_event(raw: RawAxEvent) {
                     }
                     return;
                 }
+                crate::input::skylight::invalidate_primed_key_windows();
                 if is_current_generation(raw.generation) {
                     crate::cursor::overlay::request_repin();
                     desktop().notice(Event::Open(window), Some(rect));
@@ -578,6 +753,7 @@ fn handle_raw_event(raw: RawAxEvent) {
                 if exists {
                     return;
                 }
+                crate::input::skylight::invalidate_primed_key_windows();
                 Event::Close(window)
             } else {
                 // A destroyed element can no longer report its role or window,
@@ -597,8 +773,14 @@ fn handle_raw_event(raw: RawAxEvent) {
                 return;
             }
         }
-        "AXMenuOpened" => Event::Menu(window, true),
-        "AXMenuClosed" => Event::Menu(window, false),
+        "AXMenuOpened" => {
+            crate::input::skylight::invalidate_primed_key_windows();
+            Event::Menu(window, true)
+        }
+        "AXMenuClosed" => {
+            crate::input::skylight::invalidate_primed_key_windows();
+            Event::Menu(window, false)
+        }
         // Attached sheets (such as NSAlert) can raise their parent window
         // without emitting AXWindowCreated. Publish a stacking/inventory wake
         // so watchers re-read native state promptly without emitting an
@@ -606,6 +788,7 @@ fn handle_raw_event(raw: RawAxEvent) {
         // or revoking an active focus loan.
         "AXSheetCreated" => {
             invalidate_cache_for_ax_notification("AXSheetCreated", id, false);
+            crate::input::skylight::invalidate_primed_key_windows();
             crate::cursor::overlay::request_repin();
             Event::WindowList
         }
@@ -666,6 +849,7 @@ fn apply_id_less_destroy(pid: u32, outcome: IdLessDestroy, publish: impl Fn(Wind
     match outcome {
         IdLessDestroy::Churn => {}
         IdLessDestroy::Vanished(ids) => {
+            crate::input::skylight::invalidate_primed_key_windows();
             for id in ids {
                 if let Ok(window_id) = u32::try_from(id) {
                     crate::windows::invalidate_window_description(window_id);
@@ -675,6 +859,7 @@ fn apply_id_less_destroy(pid: u32, outcome: IdLessDestroy, publish: impl Fn(Wind
         }
         IdLessDestroy::Unresolved => {
             crate::windows::invalidate_window_description_cache();
+            crate::input::skylight::invalidate_primed_key_windows();
             publish(Window { pid, id: 0 });
         }
     }
@@ -717,6 +902,7 @@ fn watch_on_desktop(
             return;
         }
         crate::window_change_detector::invalidate_known_windows();
+        crate::input::skylight::invalidate_primed_key_windows();
         seed_and_adopt_from_cache(target_desktop, target);
         run_subscribe(pid, ready);
     });
@@ -772,6 +958,7 @@ fn teardown_observer(
     //    observer. Safe against address reuse because `observer` stays alive
     //    until the finalizer below releases it on OS thread 0.
     CURRENT_GENERATION.fetch_add(1, Ordering::AcqRel);
+    crate::input::skylight::invalidate_primed_key_windows();
     if let Some(aborted) = aborted {
         aborted.store(true, Ordering::Release);
     }
@@ -840,6 +1027,16 @@ fn subscribe(pid: u32, ready: Ready) {
     };
 
     let mut subscribed = true;
+    let mut deactivated_registered = false;
+    let mut sheet_created_registered = false;
+    let mut miniaturized_registered = false;
+    let mut deminiaturized_registered = false;
+    let mut main_window_registered = false;
+    let mut menu_opened_registered = false;
+    let mut menu_closed_registered = false;
+    let mut moved_registered = false;
+    let mut resized_registered = false;
+    let mut focused_element_registered = false;
     let mut registered = Vec::with_capacity(NOTIFICATIONS.len());
     {
         let _timeout = unsafe { ScopedMessagingTimeout::new(*app, AX_SUBSCRIBE_TIMEOUT_SECONDS) };
@@ -854,6 +1051,19 @@ fn subscribe(pid: u32, ready: Ready) {
             };
             if status == bindings::kAXErrorSuccess {
                 registered.push(name);
+                match name {
+                    "AXApplicationDeactivated" => deactivated_registered = true,
+                    "AXSheetCreated" => sheet_created_registered = true,
+                    "AXWindowMiniaturized" => miniaturized_registered = true,
+                    "AXWindowDeminiaturized" => deminiaturized_registered = true,
+                    "AXMainWindowChanged" => main_window_registered = true,
+                    "AXMenuOpened" => menu_opened_registered = true,
+                    "AXMenuClosed" => menu_closed_registered = true,
+                    "AXMoved" => moved_registered = true,
+                    "AXResized" => resized_registered = true,
+                    "AXFocusedUIElementChanged" => focused_element_registered = true,
+                    _ => {}
+                }
             }
             if matches!(
                 name,
@@ -879,11 +1089,27 @@ fn subscribe(pid: u32, ready: Ready) {
     let generation = CURRENT_GENERATION
         .fetch_add(1, Ordering::AcqRel)
         .wrapping_add(1);
+    // Install the callback-lookup record with `attached = false` so early
+    // `changed()` invocations delivered as soon as `CFRunLoopAddSource` runs
+    // are not dropped, while `active_*_observer_*` helpers stay fail-closed
+    // until both `CFRunLoopAddSource` and `ready.up(subscribed, ...)` succeed.
     *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveObserver {
         observer_addr,
         generation,
         pid,
+        subscribed,
+        attached: false,
+        deactivated_registered,
+        sheet_created_registered,
+        miniaturized_registered,
+        deminiaturized_registered,
+        main_window_registered,
+        menus_registered: menu_opened_registered && menu_closed_registered,
+        geometry_registered: moved_registered && resized_registered,
+        focused_element_registered,
     });
+    invalidate_focused_ui_element_epoch();
+    crate::input::skylight::invalidate_primed_key_windows();
 
     // FIFO ordering on `_dispatch_main_q` guarantees every
     // `___AXObserverAddNotificationAndCheckRemote_block_invoke` enqueued above
@@ -911,10 +1137,18 @@ fn subscribe(pid: u32, ready: Ready) {
     let attached = attach_rx.recv_timeout(MAIN_QUEUE_ATTACH_TIMEOUT).is_ok();
 
     if attached {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stopped);
         let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
         if ready.up(subscribed, move || {
+            stop_flag.store(true, Ordering::Release);
             let _ = stop_tx.try_send(());
         }) {
+            if subscribed && !stopped.load(Ordering::Acquire) {
+                invalidate_focused_ui_element_epoch();
+                crate::input::skylight::invalidate_primed_key_windows();
+                mark_active_observer_attached(observer_addr, generation);
+            }
             let _ = stop_rx.recv();
         }
     } else {
@@ -1162,20 +1396,24 @@ mod tests {
         let generation = CURRENT_GENERATION
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
-        *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveObserver {
+        let expected = ActiveObserver {
             observer_addr: 0x1234,
             generation,
             pid: 42,
-        });
+            subscribed: false,
+            attached: false,
+            deactivated_registered: false,
+            sheet_created_registered: false,
+            miniaturized_registered: false,
+            deminiaturized_registered: false,
+            main_window_registered: false,
+            menus_registered: false,
+            geometry_registered: false,
+            focused_element_registered: false,
+        };
+        *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(expected);
 
-        assert_eq!(
-            lookup_active_observer(0x1234),
-            Some(ActiveObserver {
-                observer_addr: 0x1234,
-                generation,
-                pid: 42,
-            })
-        );
+        assert_eq!(lookup_active_observer(0x1234), Some(expected));
         assert_eq!(lookup_active_observer(0x5678), None);
         assert!(is_current_generation(generation));
 
@@ -1227,11 +1465,19 @@ mod tests {
     fn dispatch_loop_recovers_from_panic_and_coalesces_overflow() {
         let (tx, rx) = mpsc::sync_channel::<u32>(2);
         let overflow = AtomicU64::new(0);
+        let immediate_drops = AtomicU64::new(0);
         // Queue 1 (ok), 2 (panics), then overflow 3, 4, 5 while full.
         for item in 1..=5 {
-            try_enqueue_event(&tx, item, &overflow);
+            try_enqueue_event(&tx, item, &overflow, || {
+                immediate_drops.fetch_add(1, Ordering::AcqRel);
+            });
         }
         assert_eq!(overflow.load(Ordering::Acquire), 3);
+        assert_eq!(
+            immediate_drops.load(Ordering::Acquire),
+            3,
+            "on_drop must fire immediately on every overflow drop before the dispatch loop drains"
+        );
 
         let seen = Mutex::new(Vec::new());
         let wakes = AtomicU64::new(0);
@@ -1481,5 +1727,251 @@ mod tests {
         assert!(should_ignore_overlay_ax_event(own_pid + 1, 99, |id| id == 99));
         assert!(!should_ignore_overlay_ax_event(own_pid + 1, 100, |id| id == 99));
         assert!(!should_ignore_overlay_ax_event(own_pid + 1, 0, |id| id == 0));
+    }
+
+    #[test]
+    fn id_less_destroy_invalidates_primed_key_windows_only_on_vanished_or_unresolved() {
+        let _cache_guard = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = crate::input::skylight::thread_primed_invalidations_for_test();
+        apply_id_less_destroy(42, IdLessDestroy::Churn, |_| {});
+        assert_eq!(
+            crate::input::skylight::thread_primed_invalidations_for_test(),
+            before
+        );
+
+        apply_id_less_destroy(42, IdLessDestroy::Vanished(vec![7]), |_| {});
+        assert_eq!(
+            crate::input::skylight::thread_primed_invalidations_for_test(),
+            before + 1
+        );
+
+        apply_id_less_destroy(42, IdLessDestroy::Unresolved, |_| {});
+        assert_eq!(
+            crate::input::skylight::thread_primed_invalidations_for_test(),
+            before + 2
+        );
+    }
+
+    #[test]
+    fn active_observer_generation_helpers_check_pid_attach_subscribe_and_flags() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = CURRENT_GENERATION
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let full = ActiveObserver {
+            observer_addr: 1,
+            generation,
+            pid: 42,
+            subscribed: true,
+            attached: true,
+            deactivated_registered: true,
+            sheet_created_registered: true,
+            miniaturized_registered: true,
+            deminiaturized_registered: true,
+            main_window_registered: true,
+            menus_registered: true,
+            geometry_registered: true,
+            focused_element_registered: true,
+        };
+
+        // Unattached (before CFRunLoopAddSource + ready.up) returns None for all helpers.
+        *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveObserver {
+            attached: false,
+            ..full
+        });
+        assert_eq!(active_primed_observer_generation(42), None);
+        assert_eq!(active_geometry_observer_generation(42), None);
+        assert_eq!(active_focused_element_observer_state(42), None);
+        assert_eq!(current_geometry_observer(), None);
+
+        // Unsubscribed stays None even after mark_active_observer_attached.
+        *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveObserver {
+            subscribed: false,
+            attached: false,
+            ..full
+        });
+        mark_active_observer_attached(1, generation);
+        assert_eq!(active_primed_observer_generation(42), None);
+        assert_eq!(active_geometry_observer_generation(42), None);
+        assert_eq!(active_focused_element_observer_state(42), None);
+
+        // Subscribed + mark_active_observer_attached activates all helpers.
+        *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveObserver {
+            attached: false,
+            ..full
+        });
+        mark_active_observer_attached(1, generation);
+        assert_eq!(active_primed_observer_generation(42), Some(generation));
+        assert_eq!(active_primed_observer_generation(43), None);
+        assert_eq!(active_geometry_observer_generation(42), Some(generation));
+        assert_eq!(current_geometry_observer(), Some((42, generation)));
+        let (obs_gen, focus_epoch_0) =
+            active_focused_element_observer_state(42).expect("focused element observer active");
+        assert_eq!(obs_gen, generation);
+
+        // Clearing any single primed-required flag disables primed helper only.
+        for missing in [
+            ActiveObserver {
+                deactivated_registered: false,
+                ..full
+            },
+            ActiveObserver {
+                sheet_created_registered: false,
+                ..full
+            },
+            ActiveObserver {
+                miniaturized_registered: false,
+                ..full
+            },
+            ActiveObserver {
+                deminiaturized_registered: false,
+                ..full
+            },
+            ActiveObserver {
+                main_window_registered: false,
+                ..full
+            },
+            ActiveObserver {
+                menus_registered: false,
+                ..full
+            },
+        ] {
+            *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(missing);
+            assert_eq!(active_primed_observer_generation(42), None);
+            assert_eq!(active_geometry_observer_generation(42), Some(generation));
+        }
+
+        // Clearing geometry or focused_element flags disables only their respective helper.
+        *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveObserver {
+            geometry_registered: false,
+            ..full
+        });
+        assert_eq!(active_geometry_observer_generation(42), None);
+        assert_eq!(active_primed_observer_generation(42), Some(generation));
+
+        *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveObserver {
+            focused_element_registered: false,
+            ..full
+        });
+        assert_eq!(active_focused_element_observer_state(42), None);
+        assert_eq!(active_primed_observer_generation(42), Some(generation));
+
+        // Bumping focused element epoch is reflected immediately.
+        *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(full);
+        invalidate_focused_ui_element_epoch();
+        let (_, focus_epoch_1) =
+            active_focused_element_observer_state(42).expect("focused element observer active");
+        assert_ne!(focus_epoch_0, focus_epoch_1);
+
+        // Advancing CURRENT_GENERATION invalidates all three helpers immediately.
+        CURRENT_GENERATION.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(active_primed_observer_generation(42), None);
+        assert_eq!(active_geometry_observer_generation(42), None);
+        assert_eq!(active_focused_element_observer_state(42), None);
+
+        *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = prev;
+    }
+
+    #[test]
+    fn callback_invalidates_focused_element_and_primed_caches_synchronously() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = CURRENT_GENERATION
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let foreign_pid = std::process::id().wrapping_add(1).max(2);
+        *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveObserver {
+            observer_addr: 0x4321,
+            generation,
+            pid: foreign_pid,
+            subscribed: true,
+            attached: true,
+            deactivated_registered: true,
+            sheet_created_registered: true,
+            miniaturized_registered: true,
+            deminiaturized_registered: true,
+            main_window_registered: true,
+            menus_registered: true,
+            geometry_registered: true,
+            focused_element_registered: true,
+        });
+
+        let focus_before = active_focused_element_observer_state(foreign_pid)
+            .expect("active")
+            .1;
+        let primed_before = crate::input::skylight::thread_primed_invalidations_for_test();
+        unsafe {
+            let name = CFString::new("AXFocusedUIElementChanged");
+            changed(
+                0x4321 as CFTypeRef,
+                std::ptr::null_mut(),
+                name.as_concrete_TypeRef(),
+                std::ptr::null_mut(),
+            );
+        }
+        let focus_after = active_focused_element_observer_state(foreign_pid)
+            .expect("active")
+            .1;
+        assert_ne!(focus_before, focus_after);
+        assert_eq!(
+            crate::input::skylight::thread_primed_invalidations_for_test(),
+            primed_before,
+            "AXFocusedUIElementChanged must not invalidate PrimedKeyWindows"
+        );
+
+        // Own-process AXFocusedUIElementChanged is consumed without bumping epochs.
+        assert!(note_ax_notification_in_callback(
+            std::process::id(),
+            "AXFocusedUIElementChanged"
+        ));
+        assert_eq!(
+            active_focused_element_observer_state(foreign_pid)
+                .expect("active")
+                .1,
+            focus_after
+        );
+
+        // Focus/minimize/sheet/menu notifications invalidate PrimedKeyWindows immediately.
+        for note in [
+            "AXApplicationDeactivated",
+            "AXFocusedWindowChanged",
+            "AXMainWindowChanged",
+            "AXWindowMiniaturized",
+            "AXWindowDeminiaturized",
+            "AXSheetCreated",
+            "AXMenuOpened",
+            "AXMenuClosed",
+        ] {
+            let before = crate::input::skylight::thread_primed_invalidations_for_test();
+            assert!(!note_ax_notification_in_callback(foreign_pid, note));
+            assert_eq!(
+                crate::input::skylight::thread_primed_invalidations_for_test(),
+                before + 1,
+                "{note} must invalidate PrimedKeyWindows immediately in callback"
+            );
+        }
+
+        // Geometry notifications do not invalidate PrimedKeyWindows or focused element epoch.
+        let before_p = crate::input::skylight::thread_primed_invalidations_for_test();
+        let before_f = active_focused_element_observer_state(foreign_pid)
+            .expect("active")
+            .1;
+        assert!(!note_ax_notification_in_callback(foreign_pid, "AXMoved"));
+        assert!(!note_ax_notification_in_callback(foreign_pid, "AXResized"));
+        assert_eq!(
+            crate::input::skylight::thread_primed_invalidations_for_test(),
+            before_p
+        );
+        assert_eq!(
+            active_focused_element_observer_state(foreign_pid)
+                .expect("active")
+                .1,
+            before_f
+        );
+
+        *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = prev;
     }
 }

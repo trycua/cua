@@ -138,6 +138,7 @@ fn repin_on_application_activation(activated_pid: i32, own_pid: i32) {
     // delivered first never reads the pre-activation frontmost pid.
     crate::apps::invalidate_frontmost_pid_cache();
     if activated_pid != own_pid {
+        crate::input::skylight::invalidate_primed_key_windows();
         request_repin();
     }
 }

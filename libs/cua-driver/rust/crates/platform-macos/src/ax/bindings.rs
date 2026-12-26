@@ -673,7 +673,10 @@ fn raise_focused_window_of_pid_here(pid: i32) -> bool {
             return false;
         };
         window.set_timeout(TIMEOUT_SECONDS);
-        perform_action(*window, "AXRaise") == kAXErrorSuccess
+        crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
+        let ok = perform_action(*window, "AXRaise") == kAXErrorSuccess;
+        crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
+        ok
     }
 }
 
@@ -696,9 +699,11 @@ fn raise_exact_window_of_pid_here(pid: i32, window_id: u32) -> bool {
         let Some(target) = Ax::app(pid).and_then(|app| listed_window(*app, window_id)) else {
             return false;
         };
+        crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
         let raised = perform_action(*target, "AXRaise") == kAXErrorSuccess;
         let main = set_bool_attr_true(*target, "AXMain") == kAXErrorSuccess;
         let focused = set_bool_attr_true(*target, "AXFocused") == kAXErrorSuccess;
+        crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
         raised || main || focused
     }
 }

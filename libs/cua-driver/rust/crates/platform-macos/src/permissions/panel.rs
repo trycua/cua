@@ -684,7 +684,9 @@ unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOu
     let _: () = msg_send![window, setFrameOrigin: guide_origin(visible, views_h)];
     let _: () = msg_send![window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
     let _: () = msg_send![window, orderFrontRegardless];
+    crate::input::skylight::invalidate_primed_key_windows();
     let _: () = msg_send![app, activateIgnoringOtherApps: true];
+    crate::input::skylight::invalidate_primed_key_windows();
     crate::apps::invalidate_frontmost_pid_cache();
 
     let timer = schedule_timer(target, TICK.as_secs_f64(), objc2::sel!(pollTick:));

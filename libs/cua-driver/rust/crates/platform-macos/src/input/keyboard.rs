@@ -5,14 +5,18 @@
 //! with fallback to the public CGEvent::post_to_pid.
 
 use core_graphics::{
-    event::{CGEvent, CGEventFlags},
+    event::{CGEvent, CGEventFlags, EventField},
     event_source::CGEventSource,
 };
 use cua_driver_core::{desktop_state::Dispatch, security_prompt::PromptInput};
 use foreign_types::ForeignType;
 use std::sync::{Arc, Mutex};
 
-use super::{input_source, source::agent_event_source};
+use super::{
+    held_inputs::{self, HeldInput, HeldInputs, Hold},
+    input_source,
+    source::agent_event_source,
+};
 
 const SCREEN_SHARING_BUNDLE_ID: &str = "com.apple.ScreenSharing";
 const IOS_SIMULATOR_BUNDLE_ID: &str = "com.apple.iphonesimulator";
@@ -333,9 +337,10 @@ pub fn press_key_global(prompt: PromptInput, key: &str, modifiers: &[&str]) -> a
     // The HID queue reaches the frontmost app, which may be Screen Sharing.
     let key_code = target_key_code(crate::apps::frontmost_pid(), key, modifiers)?;
     with_global_modifier_keys(modifiers, |flags| {
-        post_global_key(key_code, true, flags)?;
-        key_gap_sleep();
-        post_global_key(key_code, false, flags)
+        press_hid_key(
+            &key_event(key_code, true, flags)?,
+            &key_event(key_code, false, flags)?,
+        )
     })
 }
 
@@ -368,23 +373,56 @@ pub(super) fn with_global_modifier_keys<T>(
     modifiers: &[&str],
     gesture: impl FnOnce(CGEventFlags) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let keys = modifier_keys(modifiers);
-    let mut flags = CGEventFlags::CGEventFlagNull;
-    let mut held = 0;
-    let pressed = keys.iter().try_for_each(|&(code, flag)| {
-        post_global_key(code, true, flags | flag)?;
-        flags |= flag;
-        held += 1;
-        key_gap_sleep();
-        Ok(())
-    });
-    let result = pressed.and_then(|()| gesture(flags));
-    for &(code, flag) in keys[..held].iter().rev() {
-        flags.remove(flag);
-        let _ = post_global_key(code, false, flags);
-        key_gap_sleep();
-    }
+    hold_modifier_keys(
+        &modifier_keys(modifiers),
+        CGEventFlags::CGEventFlagNull,
+        gesture,
+    )
+}
+
+/// `held` is the flags of the modifiers already down.
+fn hold_modifier_keys<T>(
+    keys: &[(u16, CGEventFlags)],
+    held: CGEventFlags,
+    gesture: impl FnOnce(CGEventFlags) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let Some((&(code, flag), rest)) = keys.split_first() else {
+        return gesture(held);
+    };
+    let down = key_event(code, true, held | flag)?;
+    let up = key_event(code, false, held)?;
+    let hold = hold_hid_key(&down)?;
+    key_gap_sleep();
+    let result = hold_modifier_keys(rest, held | flag, gesture);
+    hold.release(|| post_hid_key(&up));
+    key_gap_sleep();
     result
+}
+
+/// Post an admitted key-down to the global HID queue. The key is down for the
+/// person too, so the kill switch releases it if this gesture has not.
+fn hold_hid_key(down: &CGEvent) -> anyhow::Result<Hold<'static>> {
+    held_inputs::press(
+        held_inputs::tracker(),
+        HeldInput::Key(event_key_code(down)),
+        || Dispatch::current().admit(),
+        || {
+            post_hid_key(down);
+            Ok(())
+        },
+    )
+}
+
+/// Press and release one key on the global HID queue.
+fn press_hid_key(down: &CGEvent, up: &CGEvent) -> anyhow::Result<()> {
+    let hold = hold_hid_key(down)?;
+    key_gap_sleep();
+    hold.release(|| post_hid_key(up));
+    Ok(())
+}
+
+fn event_key_code(event: &CGEvent) -> u16 {
+    event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16
 }
 
 /// Hand one key event to the global HID queue.
@@ -437,14 +475,6 @@ pub(crate) mod hid_sink {
     }
 }
 
-fn post_global_key(key_code: u16, key_down: bool, flags: CGEventFlags) -> anyhow::Result<()> {
-    if key_down {
-        Dispatch::current().admit()?;
-    }
-    post_hid_key(&key_event(key_code, key_down, flags)?);
-    Ok(())
-}
-
 fn modifier_key_code_and_flag(modifier: &str) -> Option<(u16, CGEventFlags)> {
     match modifier.to_lowercase().as_str() {
         "cmd" | "command" | "super" | "meta" | "win" => {
@@ -471,10 +501,7 @@ pub fn type_text_global(
     let source = agent_event_source()?;
     for ch in text.chars() {
         let (down, up) = char_key_events(&source, ch)?;
-        Dispatch::current().admit()?;
-        post_hid_key(&down);
-        key_gap_sleep();
-        post_hid_key(&up);
+        press_hid_key(&down, &up)?;
         std::thread::sleep(std::time::Duration::from_millis(inter_char_delay_ms).max(key_gap()));
     }
     Ok(())
@@ -549,31 +576,38 @@ pub fn press_key_bare_global(
 fn post_chord(events: &[CGEvent]) -> anyhow::Result<()> {
     let dispatch = Dispatch::current();
     play_chord(
+        held_inputs::tracker(),
         events,
-        || dispatch.admit(),
-        |event| {
-            post_hid_key(event);
-            key_gap_sleep();
-        },
+        &event_key_code,
+        &mut || dispatch.admit(),
+        &mut |event| post_hid_key(event),
+        &key_gap_sleep,
     )
 }
 
-/// Both physical-text and bare chords are prebuilt in mirrored order.
-/// On interruption send only the ups corresponding to downs already posted.
+/// Both physical-text and bare chords are prebuilt in mirrored order: the
+/// first event's up is the last. On interruption send only the ups of downs
+/// already posted, and of those only the ones the kill switch has not.
 fn play_chord<T>(
+    tracker: Option<&HeldInputs>,
     events: &[T],
-    mut admit: impl FnMut() -> anyhow::Result<()>,
-    mut post: impl FnMut(&T),
+    key_code: &impl Fn(&T) -> u16,
+    admit: &mut impl FnMut() -> anyhow::Result<()>,
+    post: &mut impl FnMut(&T),
+    pause: &impl Fn(),
 ) -> anyhow::Result<()> {
     debug_assert_eq!(events.len() % 2, 0);
-    let mut held = 0;
-    let result = events[..events.len() / 2].iter().try_for_each(|event| {
-        admit()?;
-        post(event);
-        held += 1;
+    let [down, inner @ .., up] = events else {
+        return Ok(());
+    };
+    let hold = held_inputs::press(tracker, HeldInput::Key(key_code(down)), &mut *admit, || {
+        post(down);
         Ok(())
-    });
-    events[events.len() - held..].iter().for_each(post);
+    })?;
+    pause();
+    let result = play_chord(tracker, inner, key_code, admit, post, pause);
+    hold.release(|| post(up));
+    pause();
     result
 }
 
@@ -1277,13 +1311,16 @@ mod tests {
             let mut attempts = 0;
             let mut sent = Vec::new();
             let result = play_chord(
+                None,
                 &[1, 2, 3, -3, -2, -1],
-                || {
+                &|key: &i32| key.unsigned_abs() as u16,
+                &mut || {
                     attempts += 1;
                     anyhow::ensure!(attempts <= allowed, "focus lost");
                     Ok(())
                 },
-                |key| sent.push(*key),
+                &mut |key| sent.push(*key),
+                &|| {},
             );
             assert_eq!(result.is_ok(), allowed == 3);
             assert_eq!(
@@ -1293,6 +1330,33 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn a_chord_the_kill_switch_released_posts_no_second_up() {
+        let tracker = HeldInputs::new();
+        let sent = std::cell::RefCell::new(Vec::new());
+        let result = play_chord(
+            Some(&tracker),
+            &[1, 2, 3, -3, -2, -1],
+            &|key: &i32| key.unsigned_abs() as u16,
+            &mut || {
+                anyhow::ensure!(sent.borrow().len() < 2, "stopped");
+                Ok(())
+            },
+            &mut |key| sent.borrow_mut().push(*key),
+            &|| {
+                // The person presses Escape twice while two keys are down.
+                if sent.borrow().len() == 2 {
+                    tracker.release_all_with(|up| match up {
+                        HeldInput::Key(code) => sent.borrow_mut().push(-i32::from(code)),
+                        button => panic!("released {button:?}"),
+                    });
+                }
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(*sent.borrow(), [1, 2, -2, -1]);
     }
 
     #[test]

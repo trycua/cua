@@ -143,14 +143,14 @@ impl Native {
             ));
         }
         // Background app: try the hover routes that leave the real pointer alone.
-        let chromium = tokio::task::spawn_blocking(move || {
+        let chromium = spawn_blocking(move || {
             super::type_text::is_chromium_identity(
                 &crate::apps::bundle_id_for_pid(pid).unwrap_or_default(),
             )
         })
         .await
         .unwrap_or(false);
-        let ax = tokio::task::spawn_blocking(move || {
+        let ax = spawn_blocking(move || {
             crate::input::hover::reveal_alternate_ui(pid, wid, screen_x, screen_y)
         })
         .await
@@ -190,7 +190,7 @@ impl Native {
                 call,
             ));
         }
-        if tokio::task::spawn_blocking(move || crate::browser::is_electron(pid))
+        if spawn_blocking(move || crate::browser::is_electron(pid))
             .await
             .unwrap_or(false)
         {

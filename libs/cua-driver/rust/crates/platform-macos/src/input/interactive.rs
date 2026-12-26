@@ -282,12 +282,16 @@ impl NativeInputState {
         if self.config.delivery_mode == InteractiveDeliveryMode::PersistentForeground
             && crate::apps::frontmost_pid() != Some(self.config.pid)
         {
-            if !crate::input::skylight::set_front_process_persistently(
-                self.config.pid as libc::pid_t,
-                self.config.window_id,
-            ) {
-                crate::apps::activate_pid(self.config.pid);
-            }
+            // This session passes on what a person does, so a stop does not
+            // reach it.
+            cua_driver_core::desktop_state::outside_stop(|| {
+                if !crate::input::skylight::set_front_process_persistently(
+                    self.config.pid as libc::pid_t,
+                    self.config.window_id,
+                ) {
+                    crate::apps::activate_pid(self.config.pid);
+                }
+            });
             // Paid once when opening the session, never on the event hot path.
             thread::sleep(std::time::Duration::from_millis(40));
         }

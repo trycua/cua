@@ -1458,6 +1458,7 @@ impl ToolRegistry {
                 crate::agent_cursor::forget_input_origin(session_id);
                 crate::desktop_capture_scale::forget_session(session_id);
                 crate::coordinate_space::forget_session(session_id);
+                crate::preemption::forget_caller(session_id);
                 // An idle sweep only pauses a session: the same label can be
                 // started again and still owns what it launched. A later
                 // terminal end reruns this hook and drops it.
@@ -2072,7 +2073,7 @@ impl ToolRegistry {
                 .await
                 .unwrap_or_else(|error| ToolResult::error(error.to_string()))
         } else {
-            invoke.await
+            crate::desktop_state::stoppable(invoke).await
         }
     }
 
@@ -2178,6 +2179,33 @@ impl ToolRegistry {
                     return result;
                 }
             }
+        }
+
+        // The person at the machine comes first. Armed only where an adapter
+        // can tell their input from the driver's own; otherwise this is `None`
+        // and dispatch is unchanged. Checked here so a refusal prompts for no
+        // consent and holds no lane, and again just before the tool runs.
+        let preemption = crate::preemption::armed();
+        let mut dispatch = crate::desktop_state::Dispatch::current().for_tool(name, &args);
+        if preemption.is_some() && dispatch.preemption_caller().is_none() {
+            // A nested call counts as the caller of the request it belongs to.
+            dispatch = dispatch.with_preemption_caller(identity.preemption_caller().into());
+        }
+        let yield_to_person = |args: &Value| {
+            let preemption = preemption.as_ref()?;
+            let caller = dispatch.preemption_caller();
+            let action = if is_physical_desktop_action(name) {
+                preemption.check_action(args, caller)
+            } else if crate::preemption::is_stop_only(name, args) {
+                preemption.check_stop(caller)
+            } else {
+                return None;
+            };
+            let request = dispatch.check_request(preemption);
+            Some(request.and(action).err()?.to_tool_result())
+        };
+        if let Some(refusal) = yield_to_person(&public_args) {
+            return refusal;
         }
 
         let active_adapters =
@@ -2451,7 +2479,6 @@ impl ToolRegistry {
             None
         };
         let start_ms = now_ms();
-        let dispatch = crate::desktop_state::Dispatch::current().for_tool(name, &args);
         let cursor_event = if dispatch.cursor_enabled() {
             crate::cursor_events::begin_tool(name, &args)
         } else {
@@ -2572,6 +2599,14 @@ impl ToolRegistry {
         if name != "end_session" && !passive_permissions_check {
             crate::tool_activity::note_tool_activity();
         }
+        // Asking for consent, waiting for a lane and capturing the turn all
+        // take time in which the person may have used the machine.
+        let lane_refusal = lane_refusal.or_else(|| yield_to_person(&public_args));
+        let observation = preemption.as_ref().and_then(|preemption| {
+            let sight = crate::preemption::Sight::of(name, &args)?;
+            let observation = preemption.begin_observation(dispatch.preemption_caller(), sight);
+            Some((preemption, dispatch.clone(), observation))
+        });
         let click = pending_turn
             .as_ref()
             .and_then(crate::recording::PendingTurn::dispatch_click);
@@ -2600,6 +2635,20 @@ impl ToolRegistry {
             (Some(call), None) => call.scope(invoke).await,
             (None, None) => invoke.await,
         };
+        if let Some((preemption, dispatch, observation)) = observation {
+            // A browser refusal is a result, but shows nothing. And a request
+            // the person stopped cannot clear the stop itself.
+            let refused = result
+                .structured_content
+                .as_ref()
+                .is_some_and(|data| data["status"] == "refused");
+            if result.is_error != Some(true)
+                && !refused
+                && dispatch.check_request(preemption).is_ok()
+            {
+                preemption.record_observation(dispatch.preemption_caller(), observation);
+            }
+        }
         if result.is_error != Some(true) && !crate::authorization::desktop_metadata(name, &args) {
             if name == "get_desktop_state" {
                 crate::desktop_capture_scale::record_desktop_state(

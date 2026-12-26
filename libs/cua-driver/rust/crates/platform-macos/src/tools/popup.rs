@@ -10,9 +10,11 @@
 //! would raise the window, so the item is chosen in the closed popup by typing
 //! its title.
 
+use std::cell::OnceCell;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use cua_driver_core::desktop_state::desktop;
+use cua_driver_core::desktop_state::{check_abort, desktop, outside_stop, Dispatch};
 use cua_driver_core::pacing::poll_until;
 use cua_driver_core::protocol::ToolResult;
 
@@ -528,7 +530,7 @@ fn select_appkit_popup_by_type_select(
     let previous_focus = crate::ax::exact_target::focused_element_in_window(pid, window_id);
     let miss = |miss| {
         if let Some(previous) = &previous_focus {
-            let _ = crate::input::ax_actions::focus_element(**previous as usize);
+            outside_stop(|| crate::input::ax_actions::focus_element(**previous as usize)).ok();
         }
         miss
     };
@@ -637,24 +639,65 @@ fn select_chromium_popup_by_typeahead(
 }
 
 /// The `AXPress` that opens a popup's menu, on its own thread. Dropping it
-/// waits for the press, so no AX call outlives the tool call.
-struct OpeningPress(Option<std::thread::JoinHandle<()>>);
+/// waits for the press, so no AX call outlives the tool call. The press belongs
+/// to the request that asked for it, and is not sent once that is stopped.
+struct OpeningPress {
+    press: Option<std::thread::JoinHandle<()>>,
+    /// The thread's one answer, given right before the press: whether it goes
+    /// out.
+    admission: mpsc::Receiver<bool>,
+    sent: OnceCell<bool>,
+}
 
 impl OpeningPress {
     fn start(popup: AXUIElementRef) -> Self {
-        Self(unsafe { Ax::retain(popup) }.map(|popup| {
-            std::thread::spawn(move || {
-                popup.set_timeout(POPUP_PRESS_TIMEOUT_SECONDS);
-                let _ = unsafe { perform_action(*popup, "AXPress") };
-                popup.set_timeout(0.0);
-            })
-        }))
+        let request = Dispatch::current();
+        let popup = unsafe { Ax::retain(popup) };
+        let admitted = popup.is_some();
+        Self::run(
+            move || admitted && request.check_abort().is_ok(),
+            move || {
+                if let Some(popup) = popup {
+                    popup.set_timeout(POPUP_PRESS_TIMEOUT_SECONDS);
+                    // Admitted just now, and counted as sent from then on.
+                    let _ = outside_stop(|| unsafe { perform_action(*popup, "AXPress") });
+                    popup.set_timeout(0.0);
+                }
+            },
+        )
+    }
+
+    fn run(
+        admit: impl FnOnce() -> bool + Send + 'static,
+        press: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        let (answer, admission) = mpsc::channel();
+        let press = std::thread::spawn(move || {
+            let admitted = admit();
+            let _ = answer.send(admitted);
+            if admitted {
+                press();
+            }
+        });
+        Self {
+            press: Some(press),
+            admission,
+            sent: OnceCell::new(),
+        }
+    }
+
+    /// Whether the press went out, once the thread has decided. If it did not,
+    /// a menu that is open is the person's, not this call's to close.
+    fn sent(&self) -> bool {
+        *self
+            .sent
+            .get_or_init(|| self.admission.recv().unwrap_or(false))
     }
 }
 
 impl Drop for OpeningPress {
     fn drop(&mut self) {
-        if let Some(press) = self.0.take() {
+        if let Some(press) = self.press.take() {
             let _ = press.join();
         }
     }
@@ -710,15 +753,23 @@ pub(super) fn select_popup_option(
     } else {
         menu_window_ids(pid).unwrap_or_default()
     };
-    let opening = (!listed && !already_open).then(|| OpeningPress::start(element));
+    let opening = if listed || already_open {
+        None
+    } else {
+        check_abort()?;
+        Some(OpeningPress::start(element))
+    };
     let opened_menu = opening.is_some();
     let dismiss = || {
-        if opened_menu {
-            dismiss_popup_menu(element, pid);
+        if opening.as_ref().is_some_and(OpeningPress::sent) {
+            outside_stop(|| dismiss_popup_menu(element, pid));
         }
     };
     if !listed {
         await_popup_options(element, value, already_open, &mut options);
+        if opening.as_ref().is_some_and(|press| !press.sent()) {
+            check_abort()?;
+        }
         if options.is_empty() {
             dismiss();
             anyhow::bail!(
@@ -1081,6 +1132,24 @@ mod tests {
         }
         for role in ["AXStaticText", "AXImage", "AXGroup", "AXUnknown"] {
             assert!(!counts_as_menu(Some(role)), "{role}");
+        }
+    }
+
+    #[test]
+    fn a_menu_is_this_calls_to_close_only_once_its_press_was_sent() {
+        for admitted in [true, false] {
+            let (decide, held) = std::sync::mpsc::channel::<()>();
+            let (pressing, pressed) = std::sync::mpsc::channel::<()>();
+            let press = super::OpeningPress::run(
+                move || held.recv().is_ok() && admitted,
+                move || pressing.send(()).unwrap(),
+            );
+            // While the press is undecided, so is whose menu is open.
+            assert!(press.admission.try_recv().is_err());
+            decide.send(()).unwrap();
+            assert_eq!(press.sent(), admitted);
+            drop(press);
+            assert_eq!(pressed.try_recv().is_ok(), admitted);
         }
     }
 

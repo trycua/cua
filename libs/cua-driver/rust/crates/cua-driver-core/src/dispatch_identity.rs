@@ -14,6 +14,8 @@
 
 use serde_json::Value;
 
+use crate::preemption::CALLER_SEPARATOR;
+
 /// The anonymous label every runtime shares. It is never namespaced, so an
 /// anonymous call keeps its legacy process-wide scope.
 const SHARED_LABEL: &str = "default";
@@ -41,6 +43,11 @@ impl RuntimeScope {
     /// before they leave the registry.
     pub fn prefix(&self) -> &str {
         &self.prefix
+    }
+
+    /// The session of a direct call that names none.
+    fn implicit_direct(&self) -> String {
+        format!("{}implicit-direct", self.prefix)
     }
 
     /// The runtime-private form of a public id. An id already in this
@@ -109,7 +116,7 @@ impl DispatchIdentity {
         if session_selecting && lifecycle.is_none() {
             let implicit = transport
                 .clone()
-                .unwrap_or_else(|| SessionId(format!("{}implicit-direct", runtime.prefix)));
+                .unwrap_or_else(|| SessionId(runtime.implicit_direct()));
             lifecycle = Some(implicit.clone());
             transport = Some(implicit);
         }
@@ -144,6 +151,22 @@ impl DispatchIdentity {
     /// else the session itself.
     pub fn owner(&self) -> Option<&str> {
         self.transport().or(self.lifecycle())
+    }
+
+    /// Who human preemption tells about a stop. Never the shared label, which
+    /// other runtimes use too: an anonymous call counts as its transport, else
+    /// as this runtime's implicit direct session. Two connections that name one
+    /// session are two callers: what one was told, the other was not.
+    pub(crate) fn preemption_caller(&self) -> String {
+        let named = |id: &&str| !id.is_empty() && *id != SHARED_LABEL;
+        let transport = self.transport().filter(named);
+        match (self.lifecycle().filter(named), transport) {
+            (Some(session), Some(transport)) if session != transport => {
+                format!("{session}{CALLER_SEPARATOR}{transport}")
+            }
+            (Some(id), _) | (None, Some(id)) => id.to_owned(),
+            (None, None) => self.runtime.implicit_direct(),
+        }
     }
 
     /// Project the identity into the arguments a platform tool receives:
@@ -297,6 +320,32 @@ mod tests {
         let implicit = DispatchIdentity::resolve(runtime(), None, Some(""), &json!({}), true);
         assert_eq!(implicit.lifecycle(), Some(""));
         assert_eq!(implicit.transport(), Some(""));
+    }
+
+    #[test]
+    fn a_stop_is_told_to_one_runtimes_caller_with_or_without_a_label() {
+        let caller = |args: Value, transport, selecting| {
+            DispatchIdentity::resolve(runtime(), None, transport, &args, selecting)
+                .preemption_caller()
+        };
+        let direct = "__cua_runtime_r1:implicit-direct";
+        for args in [json!({}), json!({"session": "default"})] {
+            for selecting in [true, false] {
+                assert_eq!(caller(args.clone(), None, selecting), direct);
+                assert_eq!(caller(args.clone(), Some(""), selecting), direct);
+                assert_eq!(
+                    caller(args.clone(), Some("http-1"), selecting),
+                    "__cua_runtime_r1:http-1"
+                );
+            }
+        }
+        let mine = |transport| caller(json!({"session": "mine"}), transport, true);
+        assert_eq!(mine(None), "__cua_runtime_r1:mine");
+        assert_eq!(
+            mine(Some("http-1")),
+            "__cua_runtime_r1:mine\n__cua_runtime_r1:http-1"
+        );
+        assert_ne!(mine(Some("http-1")), mine(Some("http-2")));
     }
 
     #[test]

@@ -338,7 +338,9 @@ where
     if !needs_main_queue(pid, on_main_thread) {
         return Ok(work());
     }
-    run_on_main_queue(timeout, main_queue_pumped(), work)
+    // The main thread does not know which request it works for.
+    let request = cua_driver_core::desktop_state::Dispatch::current();
+    run_on_main_queue(timeout, main_queue_pumped(), move || request.run(work))
 }
 
 /// Run `work` on AppKit's main queue under the rules of [`run_ax_mutation`].

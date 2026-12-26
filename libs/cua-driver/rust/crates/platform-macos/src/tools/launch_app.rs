@@ -453,6 +453,7 @@ fn structured_launch_failure(error: &anyhow::Error) -> ToolResult {
             // The clean launch process did not start or did not answer, so
             // no launch is known to have been requested.
             LaunchError::Helper(_) => ("LAUNCH_HELPER_FAILED", false),
+            LaunchError::Stopped(_) => ("LAUNCH_STOPPED", false),
         }
     } else {
         ("LAUNCH_FAILED", false)

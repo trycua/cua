@@ -843,7 +843,7 @@ pub(crate) async fn acquire_key_scope_with_focused(
     let Some(wid) = window_id.filter(|_| !foreground) else {
         return Ok(None);
     };
-    match tokio::task::spawn_blocking(move || {
+    match cua_driver_core::desktop_state::spawn_blocking(move || {
         key_scope_or_refusal_with_focused(pid, wid, known_focused)
     })
     .await
@@ -1987,6 +1987,9 @@ pub(crate) fn register_all_with_overlay_reason(
     // hold a tool for the system's longer default.
     crate::ax::responsiveness::install_default_messaging_timeout();
     crate::session::install_screen_lock_observer();
+    // Off unless the operator asked for it and Input Monitoring is already
+    // granted; never prompts. Unarmed, dispatch is exactly as before.
+    let _ = crate::input::preemption::arm_if_requested();
     cua_driver_core::desktop_state::desktop().install(crate::events::watch);
     let state = Arc::new(ToolState::new_with_runtime_services(
         registry.capture_service(),

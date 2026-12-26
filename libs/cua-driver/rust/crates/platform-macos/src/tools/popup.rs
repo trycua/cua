@@ -12,7 +12,7 @@
 
 use std::time::{Duration, Instant};
 
-use cua_driver_core::desktop_state::{check_abort, desktop, outside_stop};
+use cua_driver_core::desktop_state::{check_abort, desktop, outside_stop, Dispatch};
 use cua_driver_core::pacing::poll_until;
 use cua_driver_core::protocol::ToolResult;
 
@@ -637,17 +637,17 @@ fn select_chromium_popup_by_typeahead(
 }
 
 /// The `AXPress` that opens a popup's menu, on its own thread. Dropping it
-/// waits for the press, so no AX call outlives the tool call. The caller has
-/// checked that the person did not stop the agent: from here on the menu
-/// counts as opened, and is closed again.
+/// waits for the press, so no AX call outlives the tool call. The press belongs
+/// to the request that asked for it, and is not sent once that is stopped.
 struct OpeningPress(Option<std::thread::JoinHandle<()>>);
 
 impl OpeningPress {
     fn start(popup: AXUIElementRef) -> Self {
+        let request = Dispatch::current();
         Self(unsafe { Ax::retain(popup) }.map(|popup| {
             std::thread::spawn(move || {
                 popup.set_timeout(POPUP_PRESS_TIMEOUT_SECONDS);
-                let _ = outside_stop(|| unsafe { perform_action(*popup, "AXPress") });
+                let _ = request.run(|| unsafe { perform_action(*popup, "AXPress") });
                 popup.set_timeout(0.0);
             })
         }))

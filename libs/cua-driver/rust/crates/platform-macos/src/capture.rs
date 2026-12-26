@@ -1187,15 +1187,32 @@ where
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShareableContentQuery {
-    /// Visible normal-or-higher layer window: skip off-screen and desktop windows.
+    /// Visible normal-or-higher layer window wholly inside one display when
+    /// display cropping is allowed, which the plan captures through a display
+    /// filter cropped to its frame: skip off-screen and desktop windows.
     VisibleNonDesktop,
-    /// Off-screen or desktop-layer window, or fallback after a filtered miss.
+    /// Every window the plan captures through a desktop-independent window
+    /// filter (off-screen, desktop-layer, live stream, hanging past a display
+    /// edge, spanning displays, or with display cropping disabled), and the
+    /// fallback after a filtered miss.
     All,
 }
 
 impl ShareableContentQuery {
-    const fn for_identity(identity: WindowCaptureIdentity) -> Self {
-        if identity.is_on_screen && identity.layer >= 0 {
+    /// An `SCWindow` taken from an `on_screen_windows_only` enumeration gives
+    /// a desktop-independent filter whose content rect covers only the part of
+    /// the window that is on a display. A window that hangs past a display edge
+    /// was then captured as a crop of its visible part (a 700x892 pt window 31 pt
+    /// from the top of a 768 pt display came back 700x737), which no 1x/2x
+    /// scale maps onto its bounds, so every pixel action on it was refused.
+    /// Only the display-cropped plan, whose source rect is the window frame
+    /// itself, may use the filtered enumeration.
+    const fn for_identity(identity: WindowCaptureIdentity, allow_display_crop: bool) -> Self {
+        if allow_display_crop
+            && identity.is_on_screen
+            && identity.layer >= 0
+            && identity.display_id.is_some()
+        {
             Self::VisibleNonDesktop
         } else {
             Self::All
@@ -1771,6 +1788,7 @@ enum ShareableWindowMatch<P> {
 
 fn resolve_shareable_window_with<C, P, G, A, I, F, B>(
     identity: WindowCaptureIdentity,
+    allow_display_crop: bool,
     mut has_remaining_budget: B,
     mut get_visible: G,
     mut fetch_all: A,
@@ -1784,7 +1802,9 @@ where
     F: Fn(&C, bool) -> anyhow::Result<ShareableWindowMatch<P>>,
     B: FnMut() -> bool,
 {
-    if ShareableContentQuery::for_identity(identity) == ShareableContentQuery::All {
+    if ShareableContentQuery::for_identity(identity, allow_display_crop)
+        == ShareableContentQuery::All
+    {
         let content = fetch_all()?;
         return extract(&content, false);
     }
@@ -1866,6 +1886,7 @@ fn build_window_capture_plan_inner(
 
     let matched = resolve_shareable_window_with(
         expected_identity,
+        allow_display_crop,
         || {
             !cancelled.load(Ordering::Acquire)
                 && deadline.is_none_or(|limit| remaining_budget(limit).is_some())
@@ -2014,13 +2035,10 @@ fn build_window_capture_plan_inner(
             // whole display rather than the cropped window, so use the window's frame.
             // https://docs.rs/screencapturekit/6.0.1/screencapturekit/
             let scale = f64::from(filter.point_pixel_scale());
-            let (width_pts, height_pts) = {
-                let rect = filter.content_rect();
-                if source_rect.is_none() && content_rect_usable(rect) {
-                    (rect.size.width, rect.size.height)
-                } else {
-                    (frame.size.width, frame.size.height)
-                }
+            let (width_pts, height_pts) = if source_rect.is_none() {
+                desktop_independent_content_size(window_id, frame, filter.content_rect())?
+            } else {
+                (frame.size.width, frame.size.height)
             };
 
             let out_w = rounded_pixel_dim(width_pts * scale, "width")?;
@@ -2050,6 +2068,52 @@ fn build_window_capture_plan_inner(
             "ScreenCaptureKit: window id {window_id} changed identity while capture was prepared"
         ),
     }
+}
+
+/// Largest difference, in points, between a desktop-independent filter's
+/// content rect and the window frame that still counts as the same surface
+/// (sub-point rounding of fractional window geometry).
+const CONTENT_RECT_FRAME_TOLERANCE_PTS: f64 = 1.0;
+
+/// The point size a desktop-independent window capture is configured to.
+///
+/// `frame` is the window frame already matched against WindowServer through
+/// the capture identity. ScreenCaptureKit captures the filter's content rect,
+/// so a content rect of another size would produce a crop or a composite of a
+/// different surface, never the window: refuse the plan, and the
+/// `screencapture` and SkyLight fallbacks capture the whole window instead.
+fn desktop_independent_content_size(
+    window_id: u32,
+    frame: screencapturekit::cg::CGRect,
+    content_rect: screencapturekit::cg::CGRect,
+) -> anyhow::Result<(f64, f64)> {
+    if !content_rect_usable(frame) {
+        anyhow::bail!(
+            "ScreenCaptureKit: window id {window_id} has invalid window frame size {}x{} pt",
+            frame.size.width,
+            frame.size.height
+        );
+    }
+    if !content_rect_usable(content_rect) {
+        return Ok((frame.size.width, frame.size.height));
+    }
+    let width_delta = (content_rect.size.width - frame.size.width).abs();
+    let height_delta = (content_rect.size.height - frame.size.height).abs();
+    // Positive <= check so NaN and non-finite deltas fail closed.
+    let within_tolerance = width_delta <= CONTENT_RECT_FRAME_TOLERANCE_PTS
+        && height_delta <= CONTENT_RECT_FRAME_TOLERANCE_PTS;
+    if !within_tolerance {
+        anyhow::bail!(
+            "ScreenCaptureKit: window id {window_id} filter content rect is {:.2}x{:.2} pt \
+             but the window frame is {:.2}x{:.2} pt; capturing it would return a different \
+             surface, not the window",
+            content_rect.size.width,
+            content_rect.size.height,
+            frame.size.width,
+            frame.size.height
+        );
+    }
+    Ok((content_rect.size.width, content_rect.size.height))
 }
 
 fn finite_rect_edges(rect: screencapturekit::cg::CGRect) -> Option<(f64, f64, f64, f64)> {
@@ -7813,6 +7877,195 @@ mod tests {
         assert_eq!(plan_cache.lock().unwrap().len(), 0);
     }
 
+    /// The hosted macOS release-gate geometry: the AppKit harness window is
+    /// 700x892 pt at y=31 on a 1024x768 pt display, so 155 pt hang past the
+    /// bottom edge. It has no display-cropped binding, so its plan must come
+    /// from the unfiltered enumeration, whose window filter covers the whole
+    /// window rather than its on-display 700x737 pt part.
+    #[test]
+    fn window_hanging_past_display_edge_uses_unfiltered_shareable_content() {
+        let display = DisplayCandidate {
+            display_id: 1,
+            frame: screencapturekit::cg::CGRect::new(0.0, 0.0, 1024.0, 768.0),
+            scale_bits: scale_to_bits(1.0),
+            known_scale: Some(1.0),
+            is_mirrored: false,
+        };
+        let identity_at = |frame: screencapturekit::cg::CGRect| {
+            WindowCaptureIdentity::new(
+                WindowCaptureMode::Snapshot,
+                42,
+                0,
+                true,
+                frame,
+                window_display_binding(WindowCaptureMode::Snapshot, true, frame, &[display], 1),
+            )
+        };
+
+        let hanging = identity_at(screencapturekit::cg::CGRect::new(162.0, 31.0, 700.0, 892.0));
+        assert_eq!(hanging.display_id, None);
+        assert_eq!(
+            ShareableContentQuery::for_identity(hanging, true),
+            ShareableContentQuery::All
+        );
+
+        let contained = identity_at(screencapturekit::cg::CGRect::new(162.0, 31.0, 700.0, 600.0));
+        assert_eq!(contained.display_id, Some(1));
+        assert_eq!(
+            ShareableContentQuery::for_identity(contained, true),
+            ShareableContentQuery::VisibleNonDesktop
+        );
+        // When display cropping is disabled (e.g. transparent display-crop
+        // fallback), even a contained window uses the unfiltered enumeration.
+        assert_eq!(
+            ShareableContentQuery::for_identity(contained, false),
+            ShareableContentQuery::All
+        );
+
+        // A window spanning two displays has no single-display binding and
+        // must use the unfiltered enumeration.
+        let second_display = DisplayCandidate {
+            display_id: 2,
+            frame: screencapturekit::cg::CGRect::new(1024.0, 0.0, 1024.0, 768.0),
+            scale_bits: scale_to_bits(1.0),
+            known_scale: Some(1.0),
+            is_mirrored: false,
+        };
+        let spanning_frame = screencapturekit::cg::CGRect::new(800.0, 31.0, 600.0, 600.0);
+        let spanning = WindowCaptureIdentity::new(
+            WindowCaptureMode::Snapshot,
+            42,
+            0,
+            true,
+            spanning_frame,
+            window_display_binding(
+                WindowCaptureMode::Snapshot,
+                true,
+                spanning_frame,
+                &[display, second_display],
+                1,
+            ),
+        );
+        assert_eq!(spanning.display_id, None);
+        assert_eq!(
+            ShareableContentQuery::for_identity(spanning, true),
+            ShareableContentQuery::All
+        );
+
+        // A live stream never crops to a display, so it never filters either.
+        let stream_frame = screencapturekit::cg::CGRect::new(162.0, 31.0, 700.0, 600.0);
+        let stream = WindowCaptureIdentity::new(
+            WindowCaptureMode::LiveStream,
+            42,
+            0,
+            true,
+            stream_frame,
+            window_display_binding(
+                WindowCaptureMode::LiveStream,
+                true,
+                stream_frame,
+                &[display],
+                1,
+            ),
+        );
+        assert_eq!(
+            ShareableContentQuery::for_identity(stream, true),
+            ShareableContentQuery::All
+        );
+        assert_eq!(
+            ShareableContentQuery::for_identity(stream, false),
+            ShareableContentQuery::All
+        );
+    }
+
+    #[test]
+    fn desktop_independent_plan_refuses_a_content_rect_that_is_not_the_window() {
+        let frame = screencapturekit::cg::CGRect::new(162.0, 31.0, 700.0, 892.0);
+
+        // The observed failure: content rect clipped to the on-display part.
+        let clipped = screencapturekit::cg::CGRect::new(162.0, 31.0, 700.0, 737.0);
+        let error = desktop_independent_content_size(753, frame, clipped).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("window id 753"), "{message}");
+        assert!(message.contains("700.00x737.00"), "{message}");
+        assert!(message.contains("700.00x892.00"), "{message}");
+        assert!(message.contains("different surface"), "{message}");
+
+        // Another surface, such as a parent window around a sheet, is refused too.
+        let wider = screencapturekit::cg::CGRect::new(0.0, 0.0, 880.0, 892.0);
+        let wider_message = format!(
+            "{:#}",
+            desktop_independent_content_size(753, frame, wider).unwrap_err()
+        );
+        assert!(
+            wider_message.contains("different surface"),
+            "{wider_message}"
+        );
+
+        // The whole window, allowing sub-point rounding up to the exact 1.0 pt
+        // tolerance boundary, is accepted.
+        assert_eq!(
+            desktop_independent_content_size(753, frame, frame).unwrap(),
+            (700.0, 892.0)
+        );
+        let rounded = screencapturekit::cg::CGRect::new(162.0, 31.0, 700.5, 891.5);
+        assert_eq!(
+            desktop_independent_content_size(753, frame, rounded).unwrap(),
+            (700.5, 891.5)
+        );
+        let at_upper_tol = screencapturekit::cg::CGRect::new(162.0, 31.0, 701.0, 893.0);
+        assert_eq!(
+            desktop_independent_content_size(753, frame, at_upper_tol).unwrap(),
+            (701.0, 893.0)
+        );
+        let at_lower_tol = screencapturekit::cg::CGRect::new(162.0, 31.0, 699.0, 891.0);
+        assert_eq!(
+            desktop_independent_content_size(753, frame, at_lower_tol).unwrap(),
+            (699.0, 891.0)
+        );
+
+        // Anything strictly beyond the 1.0 pt tolerance boundary is refused.
+        for over_tol in [
+            screencapturekit::cg::CGRect::new(162.0, 31.0, 701.001, 892.0),
+            screencapturekit::cg::CGRect::new(162.0, 31.0, 698.999, 892.0),
+            screencapturekit::cg::CGRect::new(162.0, 31.0, 700.0, 893.001),
+            screencapturekit::cg::CGRect::new(162.0, 31.0, 700.0, 890.999),
+        ] {
+            assert!(
+                desktop_independent_content_size(753, frame, over_tol).is_err(),
+                "expected refusal for {}x{}",
+                over_tol.size.width,
+                over_tol.size.height
+            );
+        }
+
+        // An unusable content rect (empty, negative, or NaN) falls back to the
+        // verified frame.
+        let empty = screencapturekit::cg::CGRect::new(0.0, 0.0, 0.0, 0.0);
+        let neg_rect = screencapturekit::cg::CGRect::new(0.0, 0.0, -700.0, 892.0);
+        let nan_rect = screencapturekit::cg::CGRect::new(0.0, 0.0, f64::NAN, 892.0);
+        for unusable in [empty, neg_rect, nan_rect] {
+            assert_eq!(
+                desktop_independent_content_size(753, frame, unusable).unwrap(),
+                (700.0, 892.0)
+            );
+        }
+
+        // An unusable frame (NaN, 0x0, negative, or non-finite) fails closed
+        // even when content_rect is empty or looks valid.
+        for bad_frame in [
+            screencapturekit::cg::CGRect::new(0.0, 0.0, f64::NAN, 892.0),
+            screencapturekit::cg::CGRect::new(0.0, 0.0, 700.0, f64::NAN),
+            screencapturekit::cg::CGRect::new(0.0, 0.0, 0.0, 0.0),
+            screencapturekit::cg::CGRect::new(0.0, 0.0, -700.0, 892.0),
+            screencapturekit::cg::CGRect::new(0.0, 0.0, 700.0, -1.0),
+            screencapturekit::cg::CGRect::new(0.0, 0.0, f64::INFINITY, 892.0),
+        ] {
+            assert!(desktop_independent_content_size(753, bad_frame, empty).is_err());
+            assert!(desktop_independent_content_size(753, bad_frame, frame).is_err());
+        }
+    }
+
     #[test]
     fn visible_normal_window_uses_filtered_shareable_content_options() {
         let visible_normal = test_window_identity(true, 0, 800.0);
@@ -7820,15 +8073,19 @@ mod tests {
         let desktop_layer = test_window_identity(true, -1, 800.0);
 
         assert_eq!(
-            ShareableContentQuery::for_identity(visible_normal),
+            ShareableContentQuery::for_identity(visible_normal, true),
             ShareableContentQuery::VisibleNonDesktop
         );
         assert_eq!(
-            ShareableContentQuery::for_identity(off_screen),
+            ShareableContentQuery::for_identity(visible_normal, false),
             ShareableContentQuery::All
         );
         assert_eq!(
-            ShareableContentQuery::for_identity(desktop_layer),
+            ShareableContentQuery::for_identity(off_screen, true),
+            ShareableContentQuery::All
+        );
+        assert_eq!(
+            ShareableContentQuery::for_identity(desktop_layer, true),
             ShareableContentQuery::All
         );
 
@@ -7836,6 +8093,7 @@ mod tests {
         let calls = std::cell::RefCell::new(Vec::new());
         let found = resolve_shareable_window_with(
             visible_normal,
+            true,
             || true,
             || {
                 calls
@@ -7870,6 +8128,7 @@ mod tests {
         calls.borrow_mut().clear();
         let found = resolve_shareable_window_with(
             visible_normal,
+            true,
             || true,
             || {
                 calls
@@ -7907,6 +8166,7 @@ mod tests {
         calls.borrow_mut().clear();
         let found = resolve_shareable_window_with(
             visible_normal,
+            true,
             || false,
             || {
                 calls
@@ -7941,6 +8201,7 @@ mod tests {
         calls.borrow_mut().clear();
         let found = resolve_shareable_window_with(
             off_screen,
+            true,
             || true,
             || {
                 calls
@@ -7966,6 +8227,38 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(found, ShareableWindowMatch::Missing));
+        assert_eq!(*calls.borrow(), vec![ShareableContentQuery::All]);
+
+        // Visible window with display cropping disabled skips filtered query.
+        calls.borrow_mut().clear();
+        let found = resolve_shareable_window_with(
+            visible_normal,
+            false,
+            || true,
+            || {
+                calls
+                    .borrow_mut()
+                    .push(ShareableContentQuery::VisibleNonDesktop);
+                Ok(ShareableContentLookup {
+                    content: Arc::new(vec![]),
+                    reused: false,
+                })
+            },
+            || {
+                calls.borrow_mut().push(ShareableContentQuery::All);
+                Ok(vec![10u32])
+            },
+            |_, _| panic!("unfiltered query must not invalidate filtered cache"),
+            |list, _| {
+                Ok(if list.contains(&10) {
+                    ShareableWindowMatch::Ready(10)
+                } else {
+                    ShareableWindowMatch::Missing
+                })
+            },
+        )
+        .unwrap();
+        assert!(matches!(found, ShareableWindowMatch::Ready(10)));
         assert_eq!(*calls.borrow(), vec![ShareableContentQuery::All]);
     }
 
@@ -8775,6 +9068,7 @@ mod tests {
         let all_calls = Cell::new(0u32);
         let outcome = resolve_shareable_window_with(
             visible,
+            true,
             || true,
             || {
                 let n = visible_calls.get();
@@ -8820,6 +9114,7 @@ mod tests {
         let all_calls = Cell::new(0u32);
         let outcome = resolve_shareable_window_with(
             visible,
+            true,
             || true,
             || {
                 let n = visible_calls.get();
@@ -8858,6 +9153,7 @@ mod tests {
         let visible_calls = Cell::new(0u32);
         let outcome = resolve_shareable_window_with(
             visible,
+            true,
             || false,
             || {
                 visible_calls.set(visible_calls.get() + 1);
@@ -8887,6 +9183,7 @@ mod tests {
         let visible_calls = Cell::new(0u32);
         let outcome = resolve_shareable_window_with(
             visible,
+            true,
             || true,
             || {
                 let n = visible_calls.get();

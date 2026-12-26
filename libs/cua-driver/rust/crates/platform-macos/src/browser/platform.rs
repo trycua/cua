@@ -11,8 +11,9 @@ use cua_driver_core::browser::{
     ProcessFingerprint, Rect,
 };
 use cua_driver_core::process::ManagedChild;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 /// Chromium activates itself late in its startup.
@@ -46,18 +47,6 @@ fn arguments(pid: i32) -> Option<Vec<String>> {
             .map(|arg| String::from_utf8_lossy(arg).into_owned())
             .collect(),
     )
-}
-
-fn parse_ports(lsof: &str) -> Vec<u16> {
-    let mut ports: Vec<u16> = lsof
-        .lines()
-        .filter_map(|line| line.strip_prefix('n')?.rsplit_once(':'))
-        .filter(|(host, _)| matches!(*host, "127.0.0.1" | "[::1]"))
-        .filter_map(|(_, port)| port.parse().ok())
-        .collect();
-    ports.sort_unstable();
-    ports.dedup();
-    ports
 }
 
 #[async_trait]
@@ -139,17 +128,23 @@ impl BrowserPlatform for MacOsBrowserPlatform {
     }
 
     async fn listening_ports(&self, pid: i64) -> Vec<u16> {
-        let output = tokio::process::Command::new("/usr/sbin/lsof")
-            .args(["-a", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fn", "-p"])
-            .arg(pid.to_string())
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .await;
-        output.map_or_else(
-            |_| Vec::new(),
-            |output| parse_ports(&String::from_utf8_lossy(&output.stdout)),
-        )
+        // Fail closed: a listener that cannot be read is not a DevTools port.
+        let listeners = tokio::task::spawn_blocking(move || super::listeners::tcp_listeners(pid))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        let mut ports: Vec<u16> = listeners
+            .into_iter()
+            .filter(|addr| {
+                addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST)
+                    || addr.ip() == IpAddr::V6(Ipv6Addr::LOCALHOST)
+            })
+            .map(|addr| addr.port())
+            .collect();
+        ports.sort_unstable();
+        ports.dedup();
+        ports
     }
 
     fn launch(&self, mut command: Command) -> std::io::Result<Box<dyn BrowserChild>> {
@@ -194,13 +189,6 @@ mod tests {
     }
 
     #[test]
-    fn only_loopback_listeners_count() {
-        let lsof =
-            "p42\nf10\nn127.0.0.1:9222\nn[::1]:9223\nn*:80\nn192.0.2.1:81\nn127.0.0.1:9222\n";
-        assert_eq!(parse_ports(lsof), [9222, 9223]);
-    }
-
-    #[test]
     fn chromium_apps_are_known_by_name_and_bundle_id() {
         assert!(is_chromium("Google Chrome", "com.google.Chrome"));
         assert!(is_chromium("Dia", "company.thebrowser.dia"));
@@ -209,14 +197,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_process_owns_only_the_ports_it_listens_on() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+    async fn a_process_owns_only_its_loopback_listeners() {
+        use std::net::{TcpListener, TcpStream};
+        let v4 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let v6 = TcpListener::bind("[::1]:0").unwrap();
+        let any4 = TcpListener::bind("0.0.0.0:0").unwrap();
+        let any6 = TcpListener::bind("[::]:0").unwrap();
+        let _connected = TcpStream::connect(v4.local_addr().unwrap()).unwrap();
+        let port = |listener: &TcpListener| listener.local_addr().unwrap().port();
         let pid = i64::from(std::process::id());
-        assert!(MacOsBrowserPlatform
-            .listening_ports(pid)
-            .await
-            .contains(&port));
+        let ports = MacOsBrowserPlatform.listening_ports(pid).await;
+        assert!(ports.contains(&port(&v4)), "{ports:?}");
+        assert!(ports.contains(&port(&v6)), "{ports:?}");
+        assert!(!ports.contains(&port(&any4)), "{ports:?}");
+        assert!(!ports.contains(&port(&any6)), "{ports:?}");
+        let connected = _connected.local_addr().unwrap().port();
+        assert!(!ports.contains(&connected), "{ports:?}");
+        assert!(ports.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(MacOsBrowserPlatform.listening_ports(0).await.is_empty());
     }
 
     #[tokio::test]

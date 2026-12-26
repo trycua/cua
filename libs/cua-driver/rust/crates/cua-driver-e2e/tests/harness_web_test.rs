@@ -27,8 +27,9 @@ use cua_driver_testkit::{
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetForegroundWindow, GetWindowRect, IsIconic, SetWindowPos, ShowWindow,
-    WindowFromPoint, GA_ROOT, SWP_NOACTIVATE, SWP_NOZORDER, SW_MINIMIZE, SW_SHOWNOACTIVATE,
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowPlacement, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, SetWindowPlacement, ShowWindow,
+    WindowFromPoint, GA_ROOT, SW_MINIMIZE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
 };
 
 // ── workspace paths ──────────────────────────────────────────────────────────
@@ -732,21 +733,45 @@ fn window_rect(hwnd: HWND) -> RECT {
     rect
 }
 
-fn place_window(hwnd: HWND, rect: RECT) {
-    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
-    let flags = SWP_NOACTIVATE | SWP_NOZORDER;
-    unsafe { SetWindowPos(hwnd, None, rect.left, rect.top, width, height, flags) }
-        .expect("place the sentinel");
+fn describe_window(hwnd: HWND) -> String {
+    let (mut class, mut title, mut pid) = ([0u16; 128], [0u16; 128], 0);
+    let (class_len, title_len) = unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        (
+            GetClassNameW(hwnd, &mut class),
+            GetWindowTextW(hwnd, &mut title),
+        )
+    };
+    format!(
+        "{hwnd:?} class={:?} pid={pid} title={:?} rect={:?}",
+        String::from_utf16_lossy(&class[..class_len as usize]),
+        String::from_utf16_lossy(&title[..title_len as usize]),
+        window_rect(hwnd),
+    )
 }
 
-fn root_at(x: i32, y: i32) -> HWND {
-    unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) }
+/// Wait until `expected` is the top window at a screen point.
+fn wait_for_top_window((x, y): (i32, i32), expected: HWND, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let top = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+        if top == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: found {} at ({x},{y}), expected {}",
+            describe_window(top),
+            describe_window(expected)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// A pixel scroll reaches a visible page behind another foreground window. The
-/// foreground sentinel uncovers most of the page for the scroll, then covers it
-/// again, so the usual oracles judge the whole action: a target raised by the
-/// scroll would stay above the sentinel and fail the z-order check.
+/// foreground sentinel keeps covering one corner of the page during the scroll,
+/// which shows that the page was not raised, then covers all of it again for the
+/// usual oracles.
 #[test]
 #[ignore]
 fn harness_electron_scroll_px_background_visible() {
@@ -782,27 +807,31 @@ fn harness_electron_scroll_px_background_visible() {
             let page = HWND(wid as *mut _);
             let sentinel = unsafe { GetForegroundWindow() };
             assert_ne!(sentinel, page);
-            let covering = window_rect(sentinel);
             let target = window_rect(page);
-            // Keep covering only the page's top right corner.
-            place_window(
-                sentinel,
-                RECT {
-                    left: target.right - 200,
-                    top: target.top,
-                    right: target.right + 60,
-                    bottom: target.top + 200,
-                },
-            );
-            // Chromium resumes a page shortly after it becomes visible.
-            std::thread::sleep(Duration::from_secs(1));
+            let mut maximized = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            unsafe { GetWindowPlacement(sentinel, &mut maximized) }.expect("read the sentinel");
+            // Unmaximize the sentinel onto the page's top right corner.
+            let mut cornered = maximized;
+            cornered.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+            cornered.rcNormalPosition = RECT {
+                left: target.right - 200,
+                top: target.top,
+                right: target.right + 60,
+                bottom: target.top + 200,
+            };
+            unsafe { SetWindowPlacement(sentinel, &cornered) }.expect("uncover the page");
             let middle = (
                 target.left.midpoint(target.right),
                 target.top.midpoint(target.bottom),
             );
             let corner = (target.right - 20, target.top + 100);
-            assert_eq!(root_at(middle.0, middle.1), page, "page is still covered");
-            assert_eq!(root_at(corner.0, corner.1), sentinel);
+            wait_for_top_window(middle, page, "the page is still covered");
+            wait_for_top_window(corner, sentinel, "the sentinel left the page");
+            // Chromium resumes a page shortly after it becomes visible.
+            std::thread::sleep(Duration::from_secs(1));
 
             let (x, y) = point.get();
             let scrolled = driver.call(
@@ -828,8 +857,16 @@ fn harness_electron_scroll_px_background_visible() {
                 );
                 std::thread::sleep(Duration::from_millis(50));
             }
-            assert_eq!(root_at(corner.0, corner.1), sentinel, "the page was raised");
-            place_window(sentinel, covering);
+            let top = unsafe {
+                let point = POINT {
+                    x: corner.0,
+                    y: corner.1,
+                };
+                GetAncestor(WindowFromPoint(point), GA_ROOT)
+            };
+            assert_eq!(top, sentinel, "the page was raised");
+            unsafe { SetWindowPlacement(sentinel, &maximized) }.expect("cover the page again");
+            wait_for_top_window(middle, sentinel, "the sentinel does not cover the page");
         },
         |(), passed| Observation::delivered_with_fixture_state(passed),
     );

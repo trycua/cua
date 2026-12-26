@@ -48,7 +48,7 @@ pub enum Command {
         json_args: Option<serde_json::Value>,
         screenshot_out_file: Option<String>,
         /// Print the result's text content blocks (`--text`) instead of its
-        /// structured JSON. For tools whose real output is text, e.g. `get_guide`.
+        /// structured JSON.
         text: bool,
         /// Override the required daemon socket/pipe path (matches `--socket`
         /// semantics for `serve` / `status` / `stop`). Defaults to
@@ -772,7 +772,7 @@ pub fn parse_command() -> Command {
         println!(
             "  action snaps the cursor with a brief pulse on its first action instead of a long"
         );
-        println!("  glide, so it can be easy to miss — do a pixel click or hover with click --button none first");
+        println!("  glide, so it can be easy to miss — do a pixel click or hover first");
         println!("  for a visibly gliding demo. These flags tune the overlay on `serve`/`mcp`:");
         println!("  --no-overlay            Disable the cursor overlay entirely for this daemon.");
         println!("  --cursor-theme <id>     Select an installed theme (default: cua.default).");
@@ -2394,7 +2394,7 @@ pub fn build_manifest() -> serde_json::Value {
                   { "name": "tool", "type": "positional-string", "description": "Tool name." },
                   { "name": "json-args", "type": "positional-json", "description": "Tool input JSON (or read from stdin)." },
                   { "name": "--screenshot-out-file", "type": "string", "description": "Write image content to this path instead of emitting base64." },
-                  { "name": "--text", "type": "flag", "description": "Print the result's text content instead of its structured JSON (for tools whose output is text, such as get_guide)." },
+                  { "name": "--text", "type": "flag", "description": "Print the result's text content instead of its structured JSON." },
                   { "name": "--socket", "type": "string", "description": "Override the required daemon socket path." }
               ] },
             { "name": "connect",
@@ -3173,10 +3173,9 @@ pub fn run_call(
 ///
 /// By default a tool's `structuredContent` is printed as JSON (with any image
 /// payload merged in) and its text blocks are left out, because for most tools
-/// the text only restates the structured data. Tools whose output is prose,
-/// such as `get_guide` (which also carries the guide as structured `text`),
-/// read better as plain text. `text_only` (`--text`) prints the text blocks instead; a result
-/// with no text blocks falls back to the default output.
+/// the text only restates the structured data. `text_only` (`--text`) prints the
+/// text blocks instead; a result with no text blocks falls back to the default
+/// output.
 fn render_call_stdout(
     result: &serde_json::Value,
     image: Option<(String, String)>,
@@ -4982,7 +4981,7 @@ fn cli_docs_literal() -> serde_json::Value {
                     {"name":"screenshot-out-file","short_name":null,"help":"Write the first image content block from the response to this path.","type":"Path","default_value":null,"is_optional":true},
                     {"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}
                 ],
-                "flags": [{"name":"text","short_name":null,"help":"Print the result's text content instead of its structured JSON, for tools whose output is text (for example get_guide).","default_value":false}],
+                "flags": [{"name":"text","short_name":null,"help":"Print the result's text content instead of its structured JSON.","default_value":false}],
                 "subcommands": no_subcommands
             },
             {
@@ -5422,7 +5421,7 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ("cua-driver call list_apps", "Call a tool with no arguments"),
         ("cua-driver call click '{\"pid\":844,\"x\":100,\"y\":200}'", "Click at window coordinates"),
         ("cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725}' --screenshot-out-file state.png", "Save the screenshot from a tool response"),
-        ("cua-driver call --text get_guide '{\"topic\":\"overview\"}'", "Print a tool's text output (guides, summaries) instead of its structured JSON"),
+        ("cua-driver call --text list_windows", "Print a tool's text output instead of its structured JSON"),
         ("cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725,\"since\":\"s0000002a\"}'", "Read only what changed since an earlier snapshot_id"),
         ("cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725,\"tree_format\":\"elements\"}'", "Return the structured elements instead of the markdown tree"),
     ]),
@@ -5956,9 +5955,8 @@ mod tests {
         ));
     }
 
-    /// The shape `get_guide` returns: the guide as a text block, only its
-    /// metadata as structured content.
-    fn guide_shaped_result() -> serde_json::Value {
+    /// A result whose text says more than its structured content.
+    fn prose_result() -> serde_json::Value {
         serde_json::json!({
             "content": [{"type": "text", "text": "# Drag\nPress, move, release."}],
             "structuredContent": {"topic": "drag", "platform": "macOS"}
@@ -5967,7 +5965,7 @@ mod tests {
 
     #[test]
     fn call_output_defaults_to_structured_json_and_leaves_text_out() {
-        let out = super::render_call_stdout(&guide_shaped_result(), None, false).unwrap();
+        let out = super::render_call_stdout(&prose_result(), None, false).unwrap();
         let printed: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(printed["topic"], "drag");
         assert!(!out.contains("Press, move, release."));
@@ -5975,7 +5973,7 @@ mod tests {
 
     #[test]
     fn call_text_flag_prints_the_text_blocks_instead_of_structured_json() {
-        let out = super::render_call_stdout(&guide_shaped_result(), None, true).unwrap();
+        let out = super::render_call_stdout(&prose_result(), None, true).unwrap();
         assert_eq!(out, "# Drag\nPress, move, release.");
     }
 

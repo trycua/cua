@@ -20,12 +20,12 @@ These parameters have the same shape on macOS, Windows and Linux (composed from 
 | Parameter | Tools | Meaning |
 | --- | --- | --- |
 | `session` | every action and cursor tool | Cursor configuration needs a named session. For actions, this label is optional. Repeat it on every call of multi-call work; it is not sticky. Without it, the call uses the connection's private implicit session. A label is never caller identity or authorization. |
-| `target` | `click`, `drag`, `scroll`, `type_text`, `press_key` | The preferred per-call target: `{kind:"window", pid, window_id}` or `{kind:"desktop", display_id:"primary"}`. Cannot be combined with the legacy `scope`, `pid` or `window_id`. |
-| `delivery_mode` | `click`, `drag`, `scroll`, `type_text`, `press_key` | `"background"` (the default) acts without fronting or raising the target. `"foreground"` briefly fronts it, acts, and restores the previous front window: use it only after a background attempt reports it did not land. Omitted or unknown values fall back to `"background"`. |
+| `target` | `click`, `hover`, `drag`, `scroll`, `type_text`, `press_key` | The preferred per-call target: `{kind:"window", pid, window_id}` or `{kind:"desktop", display_id:"primary"}`. Cannot be combined with the legacy `scope`, `pid` or `window_id`. |
+| `delivery_mode` | `click`, `hover`, `drag`, `scroll`, `type_text`, `press_key` | `"background"` (the default) acts without fronting or raising the target. `"foreground"` briefly fronts it, acts, and restores the previous front window: use it only after a background attempt reports it did not land. Omitted or unknown values fall back to `"background"`. |
 | `include_screenshot` | `get_window_state` | Default `true` (tree and screenshot). `false` returns the tree only, for re-indexing before an element action. |
 | `modifier`, `button`, `element_token` | pointer and element tools | Held modifier keys, the mouse button, and the element handle from the latest `get_window_state` row. Action tools refuse `element_index` and `snapshot_id`. |
 
-Use `click` with `count: 2` to double-click, `button: "right"` to open a context menu, or `button: "none"` and a point to hover. Use `press_key` with `modifiers` for a shortcut. A `drag` includes both the press and release. Use `get_desktop_state` with `metadata_only: "display"` or `"pointer"` to read geometry or pointer position without capturing pixels.
+Use `click` with `count: 2` to double-click or `button: "right"` to open a context menu. Use `hover` with a point to move over it without clicking. Use `press_key` with `modifiers` for a shortcut. A `drag` includes both the press and release. Use `get_desktop_state` with `metadata_only: "display"` or `"pointer"` to read geometry or pointer position without capturing pixels.
 
 The first stateful call on a connection creates its implicit lifecycle session; later unnamed calls on that connection share it. The session's idle TTL is five minutes. Closing the connection, `end_session` or the idle timeout run the same cleanup. After an idle end, that connection's next session-requiring call starts the session again, with the same `session` label or none (`get_session` only reads state and does not); snapshots and element tokens from before the idle end stay retired. A label ended with `end_session` is refused with `session_ended` until `start_session` starts it again.
 
@@ -35,7 +35,7 @@ A window action may omit `window_id` only when its `pid` owns exactly one eligib
 
 ## Action results
 
-`click`, `drag`, `scroll`, `type_text`, `press_key` and `set_value` return these structured fields:
+`click`, `hover`, `drag`, `scroll`, `type_text`, `press_key` and `set_value` return these structured fields:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -81,7 +81,7 @@ Desktop screenshots, display geometry, pointer position and agent displays. [Ref
 
 ## Click tool
 
-Click by element or pixel, choose a button and count, or hover. [Reference](/cua-driver/reference/mcp-tools/click-and-type#click-tool).
+Click by element or pixel and choose a button and count. [Reference](/cua-driver/reference/mcp-tools/click-and-type#click-tool).
 
 | Tool | Description | Platforms |
 | --- | --- | --- |
@@ -89,10 +89,11 @@ Click by element or pixel, choose a button and count, or hover. [Reference](/cua
 
 ## Pointer tools
 
-Drag and scroll. [Reference](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#pointer-tools).
+Hover, drag and scroll. [Reference](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#pointer-tools).
 
 | Tool | Description | Platforms |
 | --- | --- | --- |
+| <span id="hover"></span>[`hover`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#hover) | Move the pointer to x,y without pressing a button. | macOS, Linux, Windows |
 | <span id="drag"></span>[`drag`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#drag) | Drag between window screenshot points. | macOS, Linux, Windows |
 | <span id="scroll"></span>[`scroll`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#scroll) | Scroll the target pid. | macOS, Linux, Windows |
 | <span id="parallel_mouse_drag"></span>[`parallel_mouse_drag`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#parallel_mouse_drag) | Run multiple mouse drag gestures concurrently via Linux MPX/XI2 virtual master pointers. | Linux |
@@ -173,7 +174,7 @@ Record trajectories. [Reference](/cua-driver/reference/mcp-tools/batch-recording
 
 ## Configuration and maintenance tools
 
-Configuration, permissions, health, updates and on-demand guides. [Reference](/cua-driver/reference/mcp-tools/batch-recording-and-settings#configuration-and-maintenance-tools).
+Configuration, permissions, health and updates. [Reference](/cua-driver/reference/mcp-tools/batch-recording-and-settings#configuration-and-maintenance-tools).
 
 | Tool | Description | Platforms |
 | --- | --- | --- |
@@ -182,4 +183,3 @@ Configuration, permissions, health, updates and on-demand guides. [Reference](/c
 | <span id="check_permissions"></span>[`check_permissions`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#check_permissions) | Report TCC permission status and Secure Event Input state. | macOS, Linux, Windows |
 | <span id="health_report"></span>[`health_report`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#health_report) | Single-call end-to-end driver diagnostics. | macOS, Linux, Windows |
 | <span id="check_for_update"></span>[`check_for_update`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#check_for_update) | Check the saved stable/nightly Cua Driver channel for a release on GitHub. | macOS, Linux, Windows |
-| <span id="get_guide"></span>[`get_guide`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#get_guide) | Read Cua Driver guidance on demand, taken from the guide bundled with this driver (no skill install needed). | macOS, Linux, Windows |

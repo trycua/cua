@@ -123,7 +123,7 @@ Brace-delimited values are finite variants, not literal asset names.
 | `set_value`      | `native.set_value.ax.background`                                                           |
 | `scroll`         | `native.scroll.{ax\|px}.{background\|foreground}.{up\|down\|left\|right}.{line\|page}`     |
 | `scroll`         | `native.scroll.desktop.{up\|down\|left\|right}.{line\|page}`                               |
-| `click` (hover)  | `agent_cursor.move.window`, `native.pointer.move.desktop`                                  |
+| `hover`          | `agent_cursor.move.window`, `native.pointer.move.desktop`                                  |
 | `bring_to_front` | `native.window.persistent_foreground`                                                      |
 
 Do not generate every Cartesian product as a fully independent illustration.

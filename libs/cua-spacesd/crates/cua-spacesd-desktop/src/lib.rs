@@ -127,7 +127,8 @@ pub(crate) fn human_input_arguments(
 /// target's action capabilities so cua-spacesd accepts these tools over the action
 /// channel; each is a background-safe guarantee (see `action_guarantee`).
 #[cfg(target_os = "linux")]
-const LINUX_INPUT_ACTIONS: &[&str] = &["click", "scroll", "drag", "press_key", "type_text"];
+const LINUX_INPUT_ACTIONS: &[&str] =
+    &["click", "hover", "scroll", "drag", "press_key", "type_text"];
 #[cfg(target_os = "macos")]
 const MAX_NATIVE_APP_ICON_BYTES: u64 = 8 * 1024 * 1024;
 type NativeGeometryCallback = Arc<dyn Fn(u32, u32) + Send + Sync>;
@@ -2098,7 +2099,7 @@ impl AccessibilityProvider for CuaAccessibilityProvider {
 
 fn action_guarantee(action: &str) -> ActionDeliveryGuarantee {
     match action {
-        "click" | "scroll" | "type_text" | "press_key" | "set_value" => {
+        "click" | "hover" | "scroll" | "type_text" | "press_key" | "set_value" => {
             ActionDeliveryGuarantee::Background
         }
         "drag" if cfg!(target_os = "macos") => ActionDeliveryGuarantee::MayActivate,
@@ -2163,7 +2164,7 @@ fn apply_interactive_action_hints(
 fn action_supports_delivery_mode(action: &str) -> bool {
     matches!(
         action,
-        "click" | "scroll" | "type_text" | "press_key" | "drag"
+        "click" | "hover" | "scroll" | "type_text" | "press_key" | "drag"
     )
 }
 
@@ -2213,7 +2214,7 @@ fn requires_persistent_foreground(action: &str, policy: SessionPolicy) -> bool {
 
 fn pixel_coordinate_pairs(action: &str) -> &'static [(&'static str, &'static str)] {
     match action {
-        "click" | "scroll" | "type_text" | "press_key" => &[("x", "y")],
+        "click" | "hover" | "scroll" | "type_text" | "press_key" => &[("x", "y")],
         "drag" => &[("from_x", "from_y"), ("to_x", "to_y")],
         _ => &[],
     }

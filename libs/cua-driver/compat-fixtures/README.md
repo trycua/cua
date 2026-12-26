@@ -35,8 +35,8 @@ freeze that method. Current language tests cover the new signatures and typed
 native-window discovery and observation.
 
 Contract 0.10 replaces the screen-size and pointer reads with
-`get_desktop_state(metadata_only="display" | "pointer")`, pointer motion with
-`click(button="none")`, and shortcut chords with `press_key` and `modifiers`.
+`get_desktop_state(metadata_only="display" | "pointer")` and shortcut chords
+with `press_key` and `modifiers`. Contract 0.12 moves the pointer with `hover`.
 Use `set_agent_cursor` to patch settings on a named session and
 `get_agent_cursor_state` to read them. The package fixtures track the
 replacement methods and types. The baseline applications are unchanged.

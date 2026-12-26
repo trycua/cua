@@ -721,6 +721,7 @@ mod yaml {
     /// Tools that reach the browser without its origin checks.
     const ORIGIN_BYPASS_TOOLS: &[&str] = &[
         "click",
+        "hover",
         "drag",
         "scroll",
         "type_text",

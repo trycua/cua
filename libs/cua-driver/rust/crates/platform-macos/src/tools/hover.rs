@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! The buttonless branch of `click`. An overlay move never presses a button.
+//! `hover`: a pointer move without a button press. An overlay move never presses a button.
 
 use super::backend::Native;
 use crate::windows::Cover;
@@ -739,7 +739,6 @@ mod tests {
         let state = Arc::new(super::super::ToolState::new(false, true, None));
         for delivery_mode in [None, Some("foreground")] {
             let mut args = serde_json::json!({
-                "button": "none",
                 "pid": 1,
                 "window_id": 2,
                 "x": 10,
@@ -749,7 +748,7 @@ mod tests {
             if let Some(mode) = delivery_mode {
                 args["delivery_mode"] = serde_json::json!(mode);
             }
-            let result = state.tool(Operation::Click).invoke(args).await;
+            let result = state.tool(Operation::Hover).invoke(args).await;
             let code = result
                 .structured_content
                 .as_ref()

@@ -37,7 +37,8 @@ use crate::protocol::ToolResult;
 pub const COORDINATE_SPACE_ARG: &str = "coordinate_space";
 
 /// Tools that accept [`COORDINATE_SPACE_ARG`].
-pub const COORDINATE_SPACE_TOOLS: &[&str] = &["click", "drag", "scroll", "type_text", "press_key"];
+pub const COORDINATE_SPACE_TOOLS: &[&str] =
+    &["click", "hover", "drag", "scroll", "type_text", "press_key"];
 
 /// Most window frames retained per session; the oldest entry is evicted past this.
 const MAX_WINDOWS_PER_SESSION: usize = 128;

@@ -58,7 +58,7 @@ impl Tool for Probe {
             ToolResult::text("set_value done").with_structured(json!({
                 "effect":"unverifiable", "committed":"unproven", "value":"private text"
             }))
-        } else if self.def.name == "click" && args["button"] == "none" {
+        } else if self.def.name == "hover" {
             // Its producers attach their own record; nothing guesses one.
             ToolResult::text("hover done").with_action_record(
                 crate::action_record::ActionExecutionRecord::cursor_move(
@@ -120,7 +120,7 @@ impl Harness {
                             "amount": {"type": "integer", "minimum": 1, "maximum": 50},
                             "x": {"type": "number"},
                             "y": {"type": "number"},
-                            "button": crate::tool_schema::click_button_schema(),
+                            "button": crate::tool_schema::button_schema(),
                             "target": {"type": "object"},
                             "full_output": {"type": "boolean"},
                             "max_elements": {"type": "integer", "minimum": 1}

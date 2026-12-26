@@ -2518,7 +2518,7 @@ pub(crate) fn register_all_with_overlay_reason(
         ),
         |tool| match tool.operation {
             TypeText | PressKey => pid_keyboard_guarded(tool, &pid_window_candidates),
-            Activate | Click | Drag | SetValue | Scroll => {
+            Activate | Click | Hover | Drag | SetValue | Scroll => {
                 pid_window_guarded(tool, &pid_window_candidates)
             }
             _ => Box::new(tool),
@@ -2665,6 +2665,11 @@ mod security_prompt_target_tests {
             (
                 "click",
                 Box::new(state.tool(cua_driver_core::os_backend::Operation::Click)),
+                serde_json::json!({"pid": pid, "window_id": 1, "x": 5, "y": 5}),
+            ),
+            (
+                "hover",
+                Box::new(state.tool(cua_driver_core::os_backend::Operation::Hover)),
                 serde_json::json!({"pid": pid, "window_id": 1, "x": 5, "y": 5}),
             ),
             (
@@ -2816,8 +2821,8 @@ mod cursor_overlay_facility_tests {
     async fn window_cursor_move_refuses_without_main_thread_host_facility() {
         let state = Arc::new(ToolState::new(false, true, None));
         let result = state
-            .tool(cua_driver_core::os_backend::Operation::Click)
-            .invoke(serde_json::json!({"x": 10, "y": 20, "button":"none", "session": "test"}))
+            .tool(cua_driver_core::os_backend::Operation::Hover)
+            .invoke(serde_json::json!({"x": 10, "y": 20, "session": "test"}))
             .await;
         assert_facility_unavailable(result);
     }

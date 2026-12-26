@@ -288,8 +288,8 @@ fn native_overlay_never_maps_an_active_hyprland_client() {
     );
     daemon_call(
         &socket,
-        "click",
-        json!({"button":"none", "session": SESSION, "x": 500.0, "y": 500.0}),
+        "hover",
+        json!({"session": SESSION, "x": 500.0, "y": 500.0}),
     );
     thread::sleep(Duration::from_secs(1));
 

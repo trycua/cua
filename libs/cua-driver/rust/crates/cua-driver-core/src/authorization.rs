@@ -830,6 +830,7 @@ const PRIVATE_OBSERVATION_OPERATIONS: &[&str] = &[
 ];
 const DESKTOP_INPUT_OPERATIONS: &[&str] = &[
     "click",
+    "hover",
     "drag",
     "scroll",
     "parallel_mouse_drag",
@@ -846,9 +847,11 @@ pub(crate) const FILE_TRANSFER_OPERATIONS: &[&str] = &[
     "stop_recording",
 ];
 /// Input tools whose events could answer an operating-system security or
-/// consent prompt. Pointer moves and window placement answer nothing.
+/// consent prompt, or aim the pointer at one. Window placement answers
+/// nothing.
 const OS_SECURITY_PROMPT_OPERATIONS: &[&str] = &[
     "click",
+    "hover",
     "drag",
     "scroll",
     "parallel_mouse_drag",
@@ -1200,12 +1203,12 @@ pub fn advertised_risk_for(tool: &str) -> RiskClass {
         | "get_agent_cursor_state"
         | "get_recording_state"
         | "check_for_update"
-        | "get_guide"
         | "health_report"
         | "probe" => RiskClass::R0,
 
         // Local reversible control and lifecycle operations.
         "click"
+        | "hover"
         | "drag"
         | "scroll"
         | "parallel_mouse_drag"
@@ -1380,6 +1383,7 @@ fn enforce_hard_invariants(tool: &str, args: &Value) -> Result<(), Authorization
     let process_targeting_tool = matches!(
         tool,
         "click"
+            | "hover"
             | "drag"
             | "scroll"
             | "type_text"

@@ -1156,7 +1156,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
             ),
         ),
         |tool| match tool.operation {
-            Activate | Click | Drag | TypeText | PressKey | SetValue | Scroll => {
+            Activate | Click | Hover | Drag | TypeText | PressKey | SetValue | Scroll => {
                 pid_window_guarded(tool, &pid_window_candidates)
             }
             _ => Box::new(tool),
@@ -1471,10 +1471,10 @@ mod modal_glide_tests {
         let expected = super::bitmap_to_screen(hwnd, 12, 15);
         let state = super::ToolState::new(None);
         let result = state
-            .tool(cua_driver_core::os_backend::Operation::Click)
+            .tool(cua_driver_core::os_backend::Operation::Hover)
             .invoke(serde_json::json!({
                 "pid":std::process::id(), "window_id":hwnd, "session":"hover-test",
-                "button":"none", "x":12, "y":15, "_native_window_pixels":true
+                "x":12, "y":15, "_native_window_pixels":true
             }))
             .await;
         unsafe { DestroyWindow(window).unwrap() };

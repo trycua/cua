@@ -396,9 +396,8 @@ def a_set_value(c: Ctx):
 def a_hover(c: Ctx):
     x, y = c.px("Notify me")
     return c.call(
-        "click",
+        "hover",
         {
-            "button": "none",
             "target": {"kind": "window", "pid": c.win["pid"], "window_id": c.win["window_id"]},
             "x": x,
             "y": y,

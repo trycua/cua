@@ -222,8 +222,8 @@ fn background_element_click_reveals_cursor_at_element_output_coordinates() {
     let neutral = (wx + ww / 2.0, wy + wh / 2.0);
     call_ok(
         &mut driver,
-        "click",
-        serde_json::json!({"button":"none", "session": SESSION, "x": neutral.0, "y": neutral.1}),
+        "hover",
+        serde_json::json!({"session": SESSION, "x": neutral.0, "y": neutral.1}),
     );
     std::thread::sleep(Duration::from_millis(400));
 

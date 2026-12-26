@@ -578,7 +578,7 @@ pub(crate) fn agent_cursor_event(event: &cua_driver_core::cursor_hook::CursorHoo
 /// Whether a driver tool injects input (so it must not overlap a probe).
 pub(crate) fn injects_input(tool: &str) -> bool {
     const INPUT: &[&str] = &[
-        "click", "type", "press", "key", "scroll", "drag", "move", "mouse", "hotkey",
+        "click", "hover", "type", "press", "key", "scroll", "drag", "move", "mouse", "hotkey",
     ];
     let tool = tool.to_ascii_lowercase();
     INPUT.iter().any(|word| tool.contains(word))

@@ -11,11 +11,11 @@
 use cua_driver_contract::{
     ActionResult, ClickInput, ClipboardReadInput, ClipboardWriteInput, DragInput, EndSessionInput,
     EndSessionOutput, GetAgentCursorStateInput, GetDesktopStateInput, GetSessionInput,
-    GetWindowStateInput, InvokeMenuInput, ListAppsInput, ListAppsOutput, ListSessionsInput,
-    ListSessionsOutput, ListWindowsInput, ListWindowsOutput, ParseVisualRegionsInput,
-    PressKeyInput, ScrollInput, SessionOutput, SetAgentCursorInput, SetWindowFrameInput,
-    SnapshotImage, StartSessionInput, StartSessionOutput, ToolInput, ToolOutput, TypeTextInput,
-    WindowStateOutput,
+    GetWindowStateInput, HoverInput, InvokeMenuInput, ListAppsInput, ListAppsOutput,
+    ListSessionsInput, ListSessionsOutput, ListWindowsInput, ListWindowsOutput,
+    ParseVisualRegionsInput, PressKeyInput, ScrollInput, SessionOutput, SetAgentCursorInput,
+    SetWindowFrameInput, SnapshotImage, StartSessionInput, StartSessionOutput, ToolInput,
+    ToolOutput, TypeTextInput, WindowStateOutput,
 };
 use cua_driver_core::daemon::{
     is_daemon_listening, request_daemon_metadata, send_request, DaemonClientKind, DaemonMetadata,
@@ -680,6 +680,7 @@ macro_rules! desktop_tool_methods {
             parse_visual_regions: ParseVisualRegionsInput,
             set_window_frame: SetWindowFrameInput,
             invoke_menu: InvokeMenuInput,
+            hover: HoverInput,
             drag: DragInput,
             scroll: ScrollInput,
             clipboard_read: ClipboardReadInput,
@@ -3555,9 +3556,8 @@ mod tests {
             ),
             #[cfg(target_os = "macos")]
             (
-                "click",
+                "hover",
                 serde_json::json!({
-                    "button": "none",
                     "x": 10,
                     "y": 20,
                     "scope": "window",

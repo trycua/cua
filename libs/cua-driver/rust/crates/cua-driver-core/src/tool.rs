@@ -2155,22 +2155,23 @@ impl ToolRegistry {
 
         // The person at the machine comes first. Armed only where an adapter
         // can tell their input from the driver's own; otherwise this is `None`
-        // and dispatch is unchanged. Checked before a lane or a recording turn
-        // is taken, so a refusal holds nothing.
+        // and dispatch is unchanged. Checked here so a refusal prompts for no
+        // consent and holds no lane, and again just before the tool runs.
         let preemption = crate::preemption::armed();
         let preemption_session = public_args
             .get("session")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        if let Some(preemption) = preemption
-            .as_ref()
-            .filter(|_| is_physical_desktop_action(name))
-        {
-            let action = preemption.check_action(&public_args, preemption_session.as_deref());
+        let yield_to_person = |args: &Value| {
+            let preemption = preemption
+                .as_ref()
+                .filter(|_| is_physical_desktop_action(name))?;
+            let action = preemption.check_action(args, preemption_session.as_deref());
             let request = crate::desktop_state::Dispatch::current().check_request(preemption);
-            if let Err(nack) = request.and(action) {
-                return nack.to_tool_result();
-            }
+            Some(request.and(action).err()?.to_tool_result())
+        };
+        if let Some(refusal) = yield_to_person(&public_args) {
+            return refusal;
         }
         // Read before the observation runs: input that arrives while it is
         // being taken must not count as seen.
@@ -2598,6 +2599,9 @@ impl ToolRegistry {
         if name != "end_session" && !passive_permissions_check {
             crate::tool_activity::note_tool_activity();
         }
+        // Asking for consent, waiting for a lane and capturing the turn all
+        // take time in which the person may have used the machine.
+        let lane_refusal = lane_refusal.or_else(|| yield_to_person(&public_args));
         let click = pending_turn
             .as_ref()
             .and_then(crate::recording::PendingTurn::dispatch_click);

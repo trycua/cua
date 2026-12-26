@@ -528,7 +528,7 @@
     "additionalProperties": false,
     "properties": {
      "action": {
-      "description": "Accessibility action for an element_token target. \"expand\" opens the element through UIA ExpandCollapsePattern, or clicks the dropdown half of an MSAA split button. Omit for the default invoke.",
+      "description": "Accessibility action for an element_token target. \"select\" invokes UIA SelectionItemPattern for a single left click without modifiers, \"expand\" or \"collapse\" invokes UIA ExpandCollapsePattern. For MSAA split buttons, \"expand\" clicks the dropdown half. Omit for the default invoke.",
       "type": "string"
      },
      "button": {

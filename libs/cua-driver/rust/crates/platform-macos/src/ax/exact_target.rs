@@ -15,9 +15,10 @@ use cua_driver_core::background_input::{
 };
 
 use super::bindings::{
-    ancestry, attr_is_absent, ax_get_window_id, copy_ax_window_union, copy_bool_attr,
-    copy_children, copy_children_checked, copy_children_limited, copy_element_attr,
-    copy_string_attr, focused_element_of_pid, AXUIElementRef, Ax,
+    ancestry, attr_is_absent, ax_get_window_id, copy_ax_window_union,
+    copy_ax_window_union_from_listed, copy_ax_windows_or_error, copy_bool_attr, copy_children,
+    copy_children_checked, copy_children_limited, copy_element_attr, copy_string_attr,
+    focused_element_of_pid, AXError, AXUIElementRef, Ax,
 };
 use crate::windows::{describe_window, WindowOwner};
 
@@ -539,32 +540,112 @@ struct AxWindowRecord {
     minimized: Option<bool>,
 }
 
-/// Map every window of the application — `AXWindows` ∪ `AXChildren` ∪
-/// `AXFocusedWindow` ∪ `AXMainWindow` ∪ the focused element's window, plus
-/// the requested window when only the off-Space remote-token probe finds it —
-/// through `_AXUIElementGetWindow` (see [`copy_ax_window_union`]). The
-/// snapshot walks the same top-level set, so a window `get_window_state`
-/// shows is the window input can address, and every sibling the app exposes
-/// outside `AXWindows` still counts as a competing keyboard destination.
-/// Windows whose id the SPI cannot resolve are omitted: an unmappable window
-/// can never satisfy an exact-target requirement. The flag is false when the
-/// set may be missing a window (see [`copy_ax_window_union`]).
-unsafe fn ax_window_records(
-    app: AXUIElementRef,
-    pid: i32,
+/// Outcome of resolving AX window records for [`gather_ax_background_facts`].
+struct AxWindowRecordsRead<F> {
+    records: Vec<AxWindowRecord>,
+    complete: bool,
+    /// `AXFocusedWindow` returned by `full_union`, when the union ran and read
+    /// it, so the caller can reuse it instead of issuing a second IPC.
+    focused_window: Option<F>,
+}
+
+/// Pure core of target-only vs full-union AX window record collection.
+///
+/// When `!count_competing_keyboard` (`WindowPointer`, `AxSemantic`,
+/// `ExactWindowKeys`), scans `AXWindows` in order and stops as soon as
+/// `window_id` is matched, skipping `full_union` (`AXChildren`,
+/// `AXMainWindow`, `AXFocusedUIElement`, remote-token probe) and reading
+/// `AXMinimized` only for the target window without invoking
+/// `_AXUIElementGetWindow` a second time. Falls back to `full_union` only when
+/// `count_competing_keyboard` is true, `AXWindows` errored, or `window_id` is
+/// absent from `AXWindows`, forwarding any already-resolved window ids so
+/// `_AXUIElementGetWindow` is still called at most once per listed element.
+fn resolve_ax_window_records_with<W, F>(
+    listed: Result<Vec<W>, AXError>,
     window_id: u32,
-) -> (Vec<AxWindowRecord>, bool) {
-    let (windows, complete) = copy_ax_window_union(app, pid, Some(window_id));
-    let records = windows
+    count_competing_keyboard: bool,
+    mut read_window_id: impl FnMut(&W) -> Option<u32>,
+    mut read_minimized: impl FnMut(&W) -> Option<bool>,
+    full_union: impl FnOnce(
+        Result<Vec<(W, Option<Option<u32>>)>, AXError>,
+    ) -> (Vec<(W, Option<u32>)>, bool, Option<F>),
+) -> AxWindowRecordsRead<F> {
+    let forwarded = if !count_competing_keyboard {
+        match listed {
+            Ok(windows) => {
+                let mut mapped = Vec::with_capacity(windows.len());
+                for window in windows {
+                    let id = read_window_id(&window);
+                    if id == Some(window_id) {
+                        let minimized = read_minimized(&window);
+                        return AxWindowRecordsRead {
+                            records: vec![AxWindowRecord {
+                                window_id,
+                                minimized,
+                            }],
+                            complete: false,
+                            focused_window: None,
+                        };
+                    }
+                    mapped.push((window, Some(id)));
+                }
+                Ok(mapped)
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        listed.map(|windows| windows.into_iter().map(|w| (w, None)).collect())
+    };
+
+    let (union_windows, complete, focused_window) = full_union(forwarded);
+    let target_in_union = union_windows.iter().any(|(_, id)| *id == Some(window_id));
+    let records = union_windows
         .into_iter()
-        .filter_map(|window| {
+        .filter_map(|(window, id)| {
+            let id = id?;
+            // Skip sibling `AXMinimized` reads when `!count_competing_keyboard`
+            // and `window_id` itself is in the union (so `ax_target_window`
+            // will not remap it onto an owning sheet parent).
+            let minimized = if count_competing_keyboard || !target_in_union || id == window_id {
+                read_minimized(&window)
+            } else {
+                None
+            };
             Some(AxWindowRecord {
-                window_id: window_id_of(&window)?,
-                minimized: copy_bool_attr(*window, "AXMinimized"),
+                window_id: id,
+                minimized,
             })
         })
         .collect();
-    (records, complete)
+    AxWindowRecordsRead {
+        records,
+        complete,
+        focused_window,
+    }
+}
+
+/// Map the application's AX windows from an already-fetched `AXWindows` read.
+/// Uses the target-only fast path when `!count_competing_keyboard` and
+/// `window_id` is present in `listed`; otherwise runs
+/// [`copy_ax_window_union_from_listed`] without repeating
+/// `_AXUIElementGetWindow`.
+unsafe fn ax_window_records_from_listed(
+    pid: i32,
+    listed: Result<Vec<Ax>, AXError>,
+    window_id: u32,
+    count_competing_keyboard: bool,
+) -> AxWindowRecordsRead<Ax> {
+    resolve_ax_window_records_with(
+        listed,
+        window_id,
+        count_competing_keyboard,
+        window_id_of,
+        |window| copy_bool_attr(**window, "AXMinimized"),
+        |forwarded| {
+            let union = copy_ax_window_union_from_listed(pid, forwarded, Some(window_id));
+            (union.windows, union.complete, union.focused_window)
+        },
+    )
 }
 
 /// The AX window the requested CGWindowID is judged as: itself when AX lists
@@ -713,41 +794,63 @@ pub(crate) fn gather_background_facts_for(
     .0
 }
 
-/// Like [`gather_background_facts_for`], reusing `initial_window` when its
-/// `window_id` matches `window_id` (skipping a redundant `describe_window` IPC)
-/// and returning the observed `WindowDescription` so callers can reuse its
-/// bounds downstream in the same request.
-pub(crate) fn gather_background_facts_with_window(
+/// AX-side portion of [`BackgroundTargetFacts`], gathered without querying
+/// `describe_window` so `aim_at_pixel` can overlap it with WindowServer's
+/// `px_frame` resolution via `tokio::join!`.
+#[derive(Debug, Clone)]
+pub(crate) struct AxBackgroundFacts {
+    pub(crate) ax_window_present: bool,
+    pub(crate) target_minimized: Option<bool>,
+    pub(crate) app_hidden: Option<bool>,
+    pub(crate) competing_keyboard_destinations: usize,
+    pub(crate) element: ElementAncestry,
+    pub(crate) screen_locked: bool,
+    pub(crate) locked_on_screen_siblings: Option<usize>,
+    pub(crate) app_unresponsive: bool,
+}
+
+/// Combine a WindowServer description (for `pid` ownership) with AX facts from
+/// [`gather_ax_background_facts`].
+pub(crate) fn assemble_background_facts(
     pid: i32,
-    window_id: u32,
-    element_ptr: Option<usize>,
-    count_competing_keyboard: bool,
-    count_locked_siblings: bool,
-    initial_window: Option<crate::windows::WindowDescription>,
-) -> (
-    BackgroundTargetFacts,
-    Option<crate::windows::WindowDescription>,
-    Option<AxWindowId>,
-) {
-    super::responsiveness::install_default_messaging_timeout();
-    let described = match initial_window.filter(|w| w.window_id == window_id) {
-        Some(window) => Some(window),
-        None => describe_window(window_id),
-    };
-    let window_server = match crate::windows::window_owner(described.clone(), pid) {
+    described: Option<&crate::windows::WindowDescription>,
+    ax: AxBackgroundFacts,
+) -> BackgroundTargetFacts {
+    let window_server = match crate::windows::window_owner(described.cloned(), pid) {
         WindowOwner::SamePid => WindowServerOwnership::SamePid,
         WindowOwner::Unknown => WindowServerOwnership::NotFound,
         WindowOwner::ForeignPid { owner_pid, .. } => {
             WindowServerOwnership::ForeignPid { owner_pid }
         }
     };
+    BackgroundTargetFacts {
+        window_server,
+        ax_window_present: ax.ax_window_present,
+        target_minimized: ax.target_minimized,
+        app_hidden: ax.app_hidden,
+        competing_keyboard_destinations: ax.competing_keyboard_destinations,
+        element: ax.element,
+        screen_locked: ax.screen_locked,
+        locked_on_screen_siblings: ax.locked_on_screen_siblings,
+        app_unresponsive: ax.app_unresponsive,
+    }
+}
 
+/// Gather the AX and screen-lock facts for `(pid, window_id)` without issuing
+/// `describe_window`. Times `copy_ax_windows_or_error` directly instead of
+/// running a separate `AXUIElementGetAttributeValueCount("AXWindows")`
+/// pre-probe, and takes the target-only fast path when
+/// `!count_competing_keyboard` and `window_id` is in `AXWindows`.
+pub(crate) fn gather_ax_background_facts(
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    count_competing_keyboard: bool,
+    count_locked_siblings: bool,
+) -> (AxBackgroundFacts, Option<AxWindowId>) {
+    super::responsiveness::install_default_messaging_timeout();
     let app = Ax::app(pid);
-    // A blocked app would wait out the messaging timeout on each read below,
-    // and every fact would come back missing. Say so instead.
-    let app_unresponsive = app
-        .as_ref()
-        .is_some_and(|app| unsafe { super::responsiveness::app_unresponsive(**app) });
+    let mut app_unresponsive = false;
     let mut records = Vec::new();
     let mut all_windows_read = false;
     let mut ax_target = window_id;
@@ -755,32 +858,66 @@ pub(crate) fn gather_background_facts_with_window(
     let mut element = element_ptr.map(|_| ElementAncestry::Unproven);
     let mut focused_window_id = None;
     // SAFETY: the caller guarantees element_ptr stays retained.
-    if let Some(app) = app.filter(|_| !app_unresponsive) {
+    if let Some(app_ax) = app {
         unsafe {
-            let app = *app;
+            let app = *app_ax;
             // Electron/Chromium apps may need per-process-lifetime enablement
             // before their AX windows and subtrees are materialized.
-            super::enablement::ensure_chromium_ax_enabled(pid, app);
-            (records, all_windows_read) = ax_window_records(app, pid, window_id);
-            // A sheet's own id stands for the window it is attached to: AX
-            // lists only that window, and the sheet's elements resolve to it.
-            ax_target = ax_target_window(window_id, &records, || windows_with_sheets(app, pid));
-            app_hidden = copy_bool_attr(app, "AXHidden");
-            element = element_ptr.map(|ptr| {
-                let element = ptr as AXUIElementRef;
-                let window = element_window_id(element);
-                // A menu-bar item has no window ancestor: the menu bar hangs
-                // off the application. It still belongs to this app.
-                let in_menu_bar = window.is_none() && element_in_app_menu_bar(app, element);
-                // A Catalyst pop-up's menu draws in a window of its own and
-                // names none; the target window still lists it.
-                let in_listed_menu = window.is_none()
-                    && !in_menu_bar
-                    && in_menu_listed_by_window(app, pid, window_id, element);
-                element_ancestry(window, in_menu_bar, in_listed_menu, window_id)
-            });
-            focused_window_id = copy_element_attr(app, "AXFocusedWindow")
-                .and_then(|window| owning_window_id(*window));
+            if matches!(
+                super::enablement::ensure_chromium_ax_enabled_within(pid, app, None),
+                super::enablement::ChromiumEnablement::Stopped(
+                    super::responsiveness::AxIpcStop::AppUnresponsive
+                )
+            ) {
+                app_unresponsive = true;
+            }
+            if !app_unresponsive {
+                // Time the real `AXWindows` read directly instead of issuing a
+                // separate `AXUIElementGetAttributeValueCount("AXWindows")`
+                // pre-probe: saves one AX IPC on every healthy call and avoids
+                // a duplicate timeout when the application is blocked.
+                app_ax.set_timeout(super::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS);
+                let started = std::time::Instant::now();
+                let listed = copy_ax_windows_or_error(app);
+                let elapsed = started.elapsed();
+                if let Err(err) = listed.as_ref() {
+                    app_unresponsive = super::responsiveness::waited_out_timeout(*err, elapsed);
+                }
+                if !app_unresponsive {
+                    let read = ax_window_records_from_listed(
+                        pid,
+                        listed,
+                        window_id,
+                        count_competing_keyboard,
+                    );
+                    records = read.records;
+                    all_windows_read = read.complete;
+                    let reused_focused = read.focused_window;
+                    // A sheet's own id stands for the window it is attached to:
+                    // AX lists only that window, and the sheet's elements
+                    // resolve to it.
+                    ax_target =
+                        ax_target_window(window_id, &records, || windows_with_sheets(app, pid));
+                    app_hidden = copy_bool_attr(app, "AXHidden");
+                    element = element_ptr.map(|ptr| {
+                        let element = ptr as AXUIElementRef;
+                        let window = element_window_id(element);
+                        // A menu-bar item has no window ancestor: the menu bar
+                        // hangs off the application. It still belongs to this
+                        // app.
+                        let in_menu_bar = window.is_none() && element_in_app_menu_bar(app, element);
+                        // A Catalyst pop-up's menu draws in a window of its own
+                        // and names none; the target window still lists it.
+                        let in_listed_menu = window.is_none()
+                            && !in_menu_bar
+                            && in_menu_listed_by_window(app, pid, window_id, element);
+                        element_ancestry(window, in_menu_bar, in_listed_menu, window_id)
+                    });
+                    focused_window_id = reused_focused
+                        .or_else(|| copy_element_attr(app, "AXFocusedWindow"))
+                        .and_then(|window| owning_window_id(*window));
+                }
+            }
         }
     }
 
@@ -823,8 +960,7 @@ pub(crate) fn gather_background_facts_with_window(
     };
 
     (
-        BackgroundTargetFacts {
-            window_server,
+        AxBackgroundFacts {
             ax_window_present: target.is_some(),
             target_minimized: target.and_then(|record| record.minimized),
             app_hidden,
@@ -834,6 +970,39 @@ pub(crate) fn gather_background_facts_with_window(
             locked_on_screen_siblings,
             app_unresponsive,
         },
+        focused_window_id,
+    )
+}
+
+/// Like [`gather_background_facts_for`], reusing `initial_window` when its
+/// `window_id` matches `window_id` (skipping a redundant `describe_window` IPC)
+/// and returning the observed `WindowDescription` so callers can reuse its
+/// bounds downstream in the same request.
+pub(crate) fn gather_background_facts_with_window(
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    count_competing_keyboard: bool,
+    count_locked_siblings: bool,
+    initial_window: Option<crate::windows::WindowDescription>,
+) -> (
+    BackgroundTargetFacts,
+    Option<crate::windows::WindowDescription>,
+    Option<AxWindowId>,
+) {
+    let described = match initial_window.filter(|w| w.window_id == window_id) {
+        Some(window) => Some(window),
+        None => describe_window(window_id),
+    };
+    let (ax, focused_window_id) = gather_ax_background_facts(
+        pid,
+        window_id,
+        element_ptr,
+        count_competing_keyboard,
+        count_locked_siblings,
+    );
+    (
+        assemble_background_facts(pid, described.as_ref(), ax),
         described,
         focused_window_id,
     )
@@ -865,8 +1034,95 @@ mod tests {
     use super::{
         ax_target_window, competing_destinations_or_unproven,
         count_competing_keyboard_destinations, detached_menu, parentless_menu,
-        resolve_owning_window, subtree_contains, AxWindowId, AxWindowRecord, WindowServerRow,
+        resolve_ax_window_records_with, resolve_owning_window, subtree_contains, AxWindowId,
+        AxWindowRecord, WindowServerRow,
     };
+
+    #[test]
+    fn target_only_ax_fast_path_skips_union_and_sibling_minimized_reads() {
+        use std::cell::RefCell;
+
+        let id_reads = RefCell::new(Vec::new());
+        let minimized_reads = RefCell::new(Vec::new());
+        let read = resolve_ax_window_records_with::<u32, &'static str>(
+            Ok(vec![10, 20, 30]),
+            20,
+            false,
+            |&w| {
+                id_reads.borrow_mut().push(w);
+                Some(w)
+            },
+            |&w| {
+                minimized_reads.borrow_mut().push(w);
+                Some(false)
+            },
+            |_| panic!("full union (AXChildren/etc.) must not run when target is in AXWindows"),
+        );
+        assert_eq!(read.records.len(), 1);
+        assert_eq!(read.records[0].window_id, 20);
+        assert_eq!(read.records[0].minimized, Some(false));
+        assert!(read.focused_window.is_none());
+        // Stops as soon as target 20 is matched (never inspects trailing sibling 30)
+        // and reads AXMinimized only for target 20.
+        assert_eq!(*id_reads.borrow(), vec![10, 20]);
+        assert_eq!(*minimized_reads.borrow(), vec![20]);
+
+        // When target is absent from AXWindows, falls back to full union with
+        // already-resolved ids forwarded and reuses `AXFocusedWindow`.
+        let fallback_minimized = RefCell::new(Vec::new());
+        let mut union_called = false;
+        let fallback = resolve_ax_window_records_with::<u32, &'static str>(
+            Ok(vec![10, 30]),
+            99,
+            false,
+            |&w| Some(w),
+            |&w| {
+                fallback_minimized.borrow_mut().push(w);
+                Some(false)
+            },
+            |forwarded| {
+                union_called = true;
+                assert_eq!(
+                    forwarded,
+                    Ok(vec![(10, Some(Some(10))), (30, Some(Some(30)))])
+                );
+                (vec![(10, Some(10)), (99, Some(99))], true, Some("focused"))
+            },
+        );
+        assert!(union_called);
+        assert_eq!(fallback.focused_window, Some("focused"));
+        assert!(fallback.complete);
+        assert_eq!(*fallback_minimized.borrow(), vec![99]);
+
+        // When `count_competing_keyboard` is true, always runs full union and
+        // reads `AXMinimized` for every mapped window without re-calling
+        // `_AXUIElementGetWindow`.
+        let mut comp_union_called = false;
+        let comp_minimized = RefCell::new(Vec::new());
+        let comp = resolve_ax_window_records_with::<u32, &'static str>(
+            Ok(vec![10, 20]),
+            20,
+            true,
+            |_| panic!("must not pre-scan window ids when count_competing_keyboard is true"),
+            |&w| {
+                comp_minimized.borrow_mut().push(w);
+                Some(w == 10)
+            },
+            |forwarded| {
+                comp_union_called = true;
+                assert_eq!(forwarded, Ok(vec![(10, None), (20, None)]));
+                (
+                    vec![(10, Some(10)), (20, Some(20))],
+                    true,
+                    Some("focused-20"),
+                )
+            },
+        );
+        assert!(comp_union_called);
+        assert_eq!(comp.records.len(), 2);
+        assert_eq!(*comp_minimized.borrow(), vec![10, 20]);
+        assert_eq!(comp.focused_window, Some("focused-20"));
+    }
     use crate::ax::bindings::union_ax_windows;
     use cua_driver_core::background_input::{
         decide_background_input, refusal_codes, BackgroundAction, BackgroundInputDecision,

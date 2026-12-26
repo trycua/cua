@@ -365,15 +365,25 @@ fn invalidate_cache_for_ax_notification(name: &str, window_id: u64, is_non_windo
             if is_non_window_role {
                 return;
             }
+            let invalidates_parent = matches!(name, "AXUIElementDestroyed" | "AXWindowCreated");
             if let Ok(wid) = u32::try_from(window_id) {
                 if wid != 0 {
                     crate::windows::invalidate_window_description(wid);
+                    if invalidates_parent {
+                        crate::capture::invalidate_window_parent(wid);
+                    }
                 } else {
                     crate::windows::invalidate_window_description_cache();
+                    if invalidates_parent {
+                        crate::capture::invalidate_window_parent_cache();
+                    }
                 }
             }
         }
-        "AXSheetCreated" => crate::windows::invalidate_window_description_cache(),
+        "AXSheetCreated" => {
+            crate::windows::invalidate_window_description_cache();
+            crate::capture::invalidate_window_parent_cache();
+        }
         _ => {}
     }
 }
@@ -478,13 +488,20 @@ fn handle_raw_event(raw: RawAxEvent) {
             } else {
                 id
             };
+            if should_ignore_overlay_ax_event(pid, id, crate::cursor::overlay::is_overlay_window) {
+                return;
+            }
+            crate::cursor::overlay::request_repin();
             Event::Focus(Window { pid, id })
         }
         "AXApplicationActivated" | "AXApplicationDeactivated" => {
             crate::apps::invalidate_frontmost_pid_cache();
             Event::Configure(Window { pid, id: 0 })
         }
-        "AXFocusedWindowChanged" => Event::Configure(Window { pid, id: 0 }),
+        "AXFocusedWindowChanged" => {
+            crate::cursor::overlay::request_repin();
+            Event::Configure(Window { pid, id: 0 })
+        }
         // `_AXUIElementGetWindow` maps child controls (e.g. DOM text nodes
         // reflowing while typing in Electron) to their enclosing window id,
         // and Chromium can emit spurious AXMoved/AXResized notifications on

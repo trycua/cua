@@ -298,12 +298,21 @@ fn set_app_focused_window(pid: pid_t, wid: u32) -> bool {
     })
 }
 
-/// The app's focus as Accessibility reports it.
-fn key_focus_of_pid(pid: pid_t) -> KeyFocus {
+/// The app's focus as Accessibility reports it, reusing `cached_window` for
+/// `AXFocusedWindow` on the initial check when supplied by the caller.
+fn key_focus_of_pid_with_cached(
+    pid: pid_t,
+    cached_window: Option<crate::ax::exact_target::AxWindowId>,
+) -> KeyFocus {
     KeyFocus {
-        window: crate::ax::bindings::focused_window_id_of_pid(pid),
+        window: cached_window.or_else(|| crate::ax::bindings::focused_window_id_of_pid(pid)),
         element_window: crate::ax::bindings::focused_element_window_id_of_pid(pid),
     }
+}
+
+/// The app's focus as Accessibility reports it.
+fn key_focus_of_pid(pid: pid_t) -> KeyFocus {
+    key_focus_of_pid_with_cached(pid, None)
 }
 
 /// Settle time between the key-window records. Without it the app can drop
@@ -426,12 +435,25 @@ fn dismiss_first_run_blocker(pid: pid_t, blocker: u32) -> bool {
 /// is closed first and the confirmation retried once, rather than refusing:
 /// the app has nothing waiting on it and every later key would be refused.
 pub fn enter_exact_window_key(pid: pid_t, target_wid: u32) -> Result<WindowKeyScope, String> {
-    match enter_exact_window_key_once(pid, target_wid) {
+    enter_exact_window_key_with_focused(pid, target_wid, None)
+}
+
+/// Like [`enter_exact_window_key`], reusing `cached_focused_window` on the
+/// initial `AXFocusedWindow` read when the caller just read it under the same
+/// connected `DesktopState` epoch. Every subsequent read (after posting key
+/// records, writing `AXFocusedWindow`, or dismissing a first-run blocker) reads
+/// live.
+pub(crate) fn enter_exact_window_key_with_focused(
+    pid: pid_t,
+    target_wid: u32,
+    cached_focused_window: Option<crate::ax::exact_target::AxWindowId>,
+) -> Result<WindowKeyScope, String> {
+    match enter_exact_window_key_once(pid, target_wid, cached_focused_window) {
         Err(_)
             if first_run_blocker(pid, target_wid)
                 .is_some_and(|b| dismiss_first_run_blocker(pid, b)) =>
         {
-            enter_exact_window_key_once(pid, target_wid)
+            enter_exact_window_key_once(pid, target_wid, None)
         }
         other => other,
     }
@@ -488,11 +510,15 @@ fn enter_exact_window_key_with(
     })
 }
 
-fn enter_exact_window_key_once(pid: pid_t, target_wid: u32) -> Result<WindowKeyScope, String> {
+fn enter_exact_window_key_once(
+    pid: pid_t,
+    target_wid: u32,
+    mut initial_focused_window: Option<crate::ax::exact_target::AxWindowId>,
+) -> Result<WindowKeyScope, String> {
     enter_exact_window_key_with(
         pid,
         target_wid,
-        || key_focus_of_pid(pid),
+        || key_focus_of_pid_with_cached(pid, initial_focused_window.take()),
         || app_window_order(pid),
         |previous| {
             let ok = post_window_key_records(pid, previous, target_wid);

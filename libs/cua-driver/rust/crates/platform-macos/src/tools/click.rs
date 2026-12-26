@@ -55,9 +55,16 @@ const SLOW_CLICK_LOG_MS: u64 = 1_000;
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 struct ClickTimings {
     aim: u64,
+    aim_px_frame: u64,
+    aim_gate: u64,
+    aim_gate_gathers: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aim_px_source: Option<&'static str>,
+    overlay: u64,
     menu_check: u64,
     hit_test: u64,
     popup_and_route: u64,
+    prefocus: u64,
     focus_enter: u64,
     deliver: u64,
     focus_restore: u64,
@@ -90,9 +97,15 @@ fn log_click_timings(
             foreground,
             ok,
             aim_ms = timings.aim,
+            aim_px_frame_ms = timings.aim_px_frame,
+            aim_gate_ms = timings.aim_gate,
+            aim_gate_gathers = timings.aim_gate_gathers,
+            aim_px_source = timings.aim_px_source,
+            overlay_ms = timings.overlay,
             menu_check_ms = timings.menu_check,
             hit_test_ms = timings.hit_test,
             popup_and_route_ms = timings.popup_and_route,
+            prefocus_ms = timings.prefocus,
             focus_enter_ms = timings.focus_enter,
             deliver_ms = timings.deliver,
             focus_restore_ms = timings.focus_restore,
@@ -110,9 +123,15 @@ fn log_click_timings(
             foreground,
             ok,
             aim_ms = timings.aim,
+            aim_px_frame_ms = timings.aim_px_frame,
+            aim_gate_ms = timings.aim_gate,
+            aim_gate_gathers = timings.aim_gate_gathers,
+            aim_px_source = timings.aim_px_source,
+            overlay_ms = timings.overlay,
             menu_check_ms = timings.menu_check,
             hit_test_ms = timings.hit_test,
             popup_and_route_ms = timings.popup_and_route,
+            prefocus_ms = timings.prefocus,
             focus_enter_ms = timings.focus_enter,
             deliver_ms = timings.deliver,
             focus_restore_ms = timings.focus_restore,
@@ -907,15 +926,13 @@ impl super::backend::Native {
 
         let point = point.expect("a click has an element or a point");
         let aim_started = std::time::Instant::now();
-        let aimed = self.aim_at_pixel(&call, pid, window_id, point, debug_image_out);
+        let mut timings = ClickTimings::default();
+        let aimed = self.aim_at_pixel(&call, pid, window_id, point, debug_image_out, &mut timings);
         let (aim, snapshot) = match aimed.await {
             Ok(aimed) => aimed,
             Err(refusal) => {
-                let timings = ClickTimings {
-                    aim: elapsed_ms(aim_started),
-                    total: elapsed_ms(call_started),
-                    ..ClickTimings::default()
-                };
+                timings.aim = elapsed_ms(aim_started);
+                timings.total = elapsed_ms(call_started);
                 log_click_timings(
                     pid,
                     window_id,
@@ -927,10 +944,7 @@ impl super::backend::Native {
                 return refusal;
             }
         };
-        let timings = ClickTimings {
-            aim: elapsed_ms(aim_started),
-            ..ClickTimings::default()
-        };
+        timings.aim = elapsed_ms(aim_started);
         let click = PixelClickRequest {
             pid,
             aim,
@@ -973,8 +987,10 @@ impl super::backend::Native {
             super::desktop_pointer_guard::check_keeping_windows("click", call, vec![(x, y)])
                 .await?;
         if Dispatch::draw_cursor() {
+            let overlay_started = std::time::Instant::now();
             let cursor_key = super::cursor_tools::resolve_cursor_key(call);
             show_press(&self.state, &cursor_key, (x, y), None);
+            timings.overlay = timings.overlay.saturating_add(elapsed_ms(overlay_started));
         }
         let deliver_started = std::time::Instant::now();
         let pointer = button_named(button).unwrap_or(PointerButton::Left);
@@ -1025,6 +1041,7 @@ impl super::backend::Native {
         window_id: Option<u32>,
         (mut x, mut y): (f64, f64),
         debug_image_out: Option<String>,
+        timings: &mut ClickTimings,
     ) -> Result<(Aim, ActionWindowSnapshot), ToolResult> {
         let invalid = |message: &str| {
             ToolResult::error(message)
@@ -1069,15 +1086,62 @@ impl super::backend::Native {
             }
             return Ok((Aim::desktop(x, y), snapshot));
         };
+        if wid == 0 {
+            return Err(super::px_frame::refusal(
+                &super::px_frame::PxFrameError::WindowNotFound { window_id: wid },
+            ));
+        }
         let foreground = call.delivery.is_foreground();
-        let (frame, description) = if foreground {
-            super::px_frame::resolve_or_refuse_with_info(pid, wid).await?
+        let (frame, px_source, description, pregathered_ax) = if foreground {
+            let px_started = std::time::Instant::now();
+            let resolved = super::px_frame::resolve_or_refuse_with_info_and_source(pid, wid).await;
+            timings.aim_px_frame = elapsed_ms(px_started);
+            let (frame, source, description) = resolved?;
+            (frame, source, description, None)
         } else {
-            let (frame, description, on_screen) =
-                super::px_frame::resolve_or_refuse_with_on_screen(pid, wid).await?;
+            // Overlap WindowServer `px_frame` resolution with the target-app
+            // AX fact gather so the two IPC chains execute concurrently. All
+            // ownership, `capture_bindings`, and `refuse_outside` checks keep
+            // their exact precedence after `tokio::join!`.
+            let px_fut = async {
+                let started = std::time::Instant::now();
+                let res = super::px_frame::resolve_or_refuse_with_on_screen(pid, wid).await;
+                (res, elapsed_ms(started))
+            };
+            let ax_fut = async {
+                let started = std::time::Instant::now();
+                let res = spawn_blocking(move || {
+                    let snap = desktop().snapshot();
+                    let (ax, focused_window) = crate::ax::exact_target::gather_ax_background_facts(
+                        pid, wid, None, false, false,
+                    );
+                    super::PreGatheredAx {
+                        ax,
+                        focused_window,
+                        connected: snap.connected,
+                        epoch: snap.epoch,
+                        windows_epoch: snap.windows_epoch,
+                        started,
+                    }
+                })
+                .await;
+                (res, elapsed_ms(started))
+            };
+            let ((px_res, px_ms), (ax_res, ax_ms)) = tokio::join!(px_fut, ax_fut);
+            timings.aim_px_frame = px_ms;
+            timings.aim_gate = ax_ms;
+            let (frame, source, description, on_screen) = px_res?;
             snapshot.seed_on_screen(on_screen);
-            (frame, description)
+            let usable_ax = ax_res.ok().filter(|pre| {
+                let snap = desktop().snapshot();
+                source != super::px_frame::PxFrameSource::Captured
+                    && snap.connected == pre.connected
+                    && snap.epoch == pre.epoch
+                    && snap.windows_epoch == pre.windows_epoch
+            });
+            (frame, source, description, usable_ax)
         };
+        timings.aim_px_source = Some(px_source.as_str());
         snapshot.seed_window_description(description);
         if let Some(id) = capture_id {
             let bindings = &self.state.capture_bindings;
@@ -1090,8 +1154,27 @@ impl super::backend::Native {
             // and not minimized or hidden: a stale target would let the
             // pid-scoped hit-test or routed events land on a same-process
             // sibling. delivery_mode:"foreground" stays the explicit last resort.
+            let had_pregathered = pregathered_ax.is_some();
+            let gate_started = std::time::Instant::now();
             let action = BackgroundAction::WindowPointer;
-            super::gate_from_snapshot(&mut snapshot, pid, wid, None, action, false).await?;
+            let gate_res = super::gate_from_snapshot_with_ax(
+                &mut snapshot,
+                pid,
+                wid,
+                None,
+                action,
+                false,
+                pregathered_ax,
+                &mut timings.aim_gate_gathers,
+            )
+            .await;
+            let extra_gate_ms = elapsed_ms(gate_started);
+            if had_pregathered {
+                timings.aim_gate = timings.aim_gate.saturating_add(extra_gate_ms);
+            } else {
+                timings.aim_gate = extra_gate_ms;
+            }
+            gate_res?;
         }
         Ok((Aim::in_window(wid, screen, local), snapshot))
     }
@@ -1158,12 +1241,14 @@ impl super::backend::Native {
         // the cursor is already sandwiched correctly while it glides in.
         // Both PX deliveries below (AX hit-test and routed events) share
         // this glide, so the cursor shows whichever one lands the click.
+        let overlay_started = std::time::Instant::now();
         let pinned_window = if let Some(wid) = window_id.filter(|_| Dispatch::draw_cursor()) {
             overlay(cursor_overlay::OverlayCommand::PinAbove(wid.into()));
             Some(wid)
         } else {
             None
         };
+        timings.overlay = timings.overlay.saturating_add(elapsed_ms(overlay_started));
 
         let mut under_point = None;
         if let Some(wid) = background_wid {
@@ -1174,7 +1259,9 @@ impl super::backend::Native {
             under_point = checked?;
         }
         if Dispatch::draw_cursor() {
+            let overlay_started = std::time::Instant::now();
             show_press(&self.state, &cursor_key, (x, y), None);
+            timings.overlay = timings.overlay.saturating_add(elapsed_ms(overlay_started));
         }
 
         // A background PX action can still use an accessibility delivery
@@ -1243,29 +1330,40 @@ impl super::backend::Native {
 
         // A pixel click can land on a "Sign In" button that opens a sheet or a
         // Safari link that activates a new tab, so it is watched as an AX press is.
-        let current_front = snapshot.prior_front();
-        let known_front = snapshot.cached_front_process_pid();
-        let prior_front = effective_prior_front(before_press.flatten(), current_front, pid);
+        // Run `prior_front()` and `WindowChangeDetector::snapshot_*` off the
+        // Tokio async worker because both can issue synchronous WindowServer IPCs.
+        let prefocus_started = std::time::Instant::now();
         let undo = cua_driver_core::desktop_state::UndoWatch::arm();
-        let on_screen = snapshot.on_screen_mut();
-        let watch = match activation_policy {
-            PixelActivationPolicy::SuppressTarget => {
-                WindowChangeDetector::snapshot_with_windows(prior_front, on_screen)
-            }
-            PixelActivationPolicy::AllowTargetWithoutRaise => {
-                WindowChangeDetector::snapshot_allowing_activation_with_windows(
-                    prior_front,
-                    pid,
-                    on_screen,
-                )
-            }
-            PixelActivationPolicy::ForegroundAssist => {
-                WindowChangeDetector::snapshot_without_suppression_with_windows(
-                    prior_front,
-                    on_screen,
-                )
-            }
-        };
+        let before_press_front = before_press.flatten();
+        let prefocus_result = spawn_blocking(move || {
+            let current_front = snapshot.prior_front();
+            let known_front = snapshot.cached_front_process_pid();
+            let prior_front = effective_prior_front(before_press_front, current_front, pid);
+            let on_screen = snapshot.on_screen_mut();
+            let watch = match activation_policy {
+                PixelActivationPolicy::SuppressTarget => {
+                    WindowChangeDetector::snapshot_with_windows(prior_front, on_screen)
+                }
+                PixelActivationPolicy::AllowTargetWithoutRaise => {
+                    WindowChangeDetector::snapshot_allowing_activation_with_windows(
+                        prior_front,
+                        pid,
+                        on_screen,
+                    )
+                }
+                PixelActivationPolicy::ForegroundAssist => {
+                    WindowChangeDetector::snapshot_without_suppression_with_windows(
+                        prior_front,
+                        on_screen,
+                    )
+                }
+            };
+            (snapshot, current_front, known_front, prior_front, watch)
+        })
+        .await;
+        timings.prefocus = elapsed_ms(prefocus_started);
+        let (mut snapshot, current_front, known_front, prior_front, watch) =
+            prefocus_result.map_err(|e| ToolResult::error(format!("Task error: {e}")))?;
 
         // A raw click can open a menu (a popup drawn without AX, a canvas
         // context menu); keep the user's key focus if it does.
@@ -3586,6 +3684,7 @@ mod tests {
         let gate = |retried, app_hidden| super::super::BackgroundGateOutcome {
             under_lock: false,
             retried,
+            gathers: if retried { 2 } else { 1 },
             window: None,
             focused_window: None,
             gate_epoch: 12,
@@ -4351,9 +4450,15 @@ mod tests {
     fn click_timings_serialize_and_gate_slow_warning() {
         let fast = ClickTimings {
             aim: 4,
+            aim_px_frame: 3,
+            aim_gate: 2,
+            aim_gate_gathers: 1,
+            aim_px_source: Some("cached"),
+            overlay: 1,
             menu_check: 2,
             hit_test: 8,
             popup_and_route: 3,
+            prefocus: 2,
             focus_enter: 5,
             deliver: 6,
             focus_restore: 51,
@@ -4363,12 +4468,35 @@ mod tests {
         assert!(!should_log_slow_click_timings(&fast));
         let rendered = serde_json::to_value(fast).expect("serialize click timings");
         assert_eq!(rendered["aim"], 4);
+        assert_eq!(rendered["aim_px_frame"], 3);
+        assert_eq!(rendered["aim_gate"], 2);
+        assert_eq!(rendered["aim_gate_gathers"], 1);
+        assert_eq!(rendered["aim_px_source"], "cached");
+        assert_eq!(rendered["overlay"], 1);
         assert_eq!(rendered["popup_and_route"], 3);
+        assert_eq!(rendered["prefocus"], 2);
         assert_eq!(rendered["focus_enter"], 5);
         assert_eq!(rendered["deliver"], 6);
         assert_eq!(rendered["focus_restore"], 51);
         assert_eq!(rendered["watch_detect"], 1);
         assert_eq!(rendered["total"], SLOW_CLICK_LOG_MS);
+
+        for (source, expected) in [
+            (super::super::px_frame::PxFrameSource::Cached, "cached"),
+            (super::super::px_frame::PxFrameSource::Computed, "computed"),
+            (super::super::px_frame::PxFrameSource::Captured, "captured"),
+        ] {
+            let v = serde_json::to_value(ClickTimings {
+                aim_px_source: Some(source.as_str()),
+                ..fast
+            })
+            .expect("serialize click timings source");
+            assert_eq!(v["aim_px_source"], expected);
+        }
+
+        let no_source =
+            serde_json::to_value(ClickTimings::default()).expect("serialize default click timings");
+        assert!(no_source.get("aim_px_source").is_none());
 
         let slow = ClickTimings {
             total: SLOW_CLICK_LOG_MS + 1,

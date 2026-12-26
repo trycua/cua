@@ -532,7 +532,14 @@ impl super::backend::Native {
         // Under a lock it cannot be confirmed, and the caller accepted that.
         let _key_scope = match key_scope {
             Some(scope) => Some(scope),
-            None => match super::acquire_key_scope(pid, window_id, fg || under_lock).await {
+            None => match super::acquire_key_scope_with_focused(
+                pid,
+                window_id,
+                fg || under_lock,
+                action_snapshot.cached_focused_window_with_epoch(),
+            )
+            .await
+            {
                 Ok(scope) => scope,
                 Err(refusal) => return refusal,
             },
@@ -1096,6 +1103,7 @@ mod tests {
         let policy = RetryPolicy {
             unproven_regathers: 3,
             unproven_pause: Duration::from_millis(100),
+            unproven_budget: Duration::from_millis(5_000),
             unresponsive_budget: Duration::from_millis(5_000),
             unresponsive_pause: Duration::from_millis(250),
         };

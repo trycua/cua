@@ -315,21 +315,29 @@ middle clicks and the wheel, and one set with `CUA_DRIVER_CLICK_GAP_MS` to
 right and middle clicks. A wheel event for a window with
 `delivery_mode:"foreground"` takes the same route and follows the same rule.
 
-After a click without those waits, only an action that needs a wait pays for
-it:
+After a click without the fixed waits, only an action that needs a wait pays
+for it:
 
-- `type_text` and `press_key` wait up to 500 ms for the clicked text field to
-  report the keyboard focus. This applies when the click had a `window_id`.
-- A wheel event, a display screenshot, and keys that go to the clicked app but
-  not to a text field start no sooner than 165 ms after a left click, or 40 ms
-  after a right or middle click. Gaps the host set
-  are part of the click and replace these 40 ms everywhere.
+- `type_text` and `press_key` in the window of a left click wait for
+  the clicked text field to report the keyboard focus, for at most 500 ms, once
+  per click and only within 2 seconds of it.
+- A wheel event, a display screenshot, and keys for the clicked app that have no
+  such field to wait for start no sooner than 165 ms after a left click, or
+  40 ms after a right or middle click.
 - `get_window_state` keeps the same distance from a click in the same app.
   A click in another app does not delay it.
 - Any other action that sends input starts no sooner than 50 ms after a left
-  click, or the same 40 ms after a right or middle click.
-- A left click or a drag starts no sooner than 165 ms after the last key or wheel
-  event, a right or middle click no sooner than 50 ms.
+  click, or 40 ms after a right or middle click.
+
+Gaps that the host set are waited inside a right or middle click and shorten its
+distance. When a gesture hands the focus back to the user's app and the target had
+confirmed its activation, the actions above also start no sooner than 50 ms
+after that.
+
+A left click or a drag without the fixed waits starts no sooner than 165 ms
+after the last key or wheel event, and a right or middle click without them no
+sooner than 50 ms. With the fixed waits, they wait for no earlier key or wheel
+event, because their own waits keep the distance.
 
 Set `CUA_DRIVER_INPUT_PACING=fixed` at trusted launch to always use the fixed
 waits. `EmbeddedCuaDriverHost` admits this variable too. Linux and Windows

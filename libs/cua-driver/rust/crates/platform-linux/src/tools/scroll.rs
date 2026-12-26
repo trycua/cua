@@ -216,9 +216,13 @@ impl super::backend::Native {
             let (x, y) = point.expect("desktop scroll requires a point");
             let x = x.round() as i32;
             let y = y.round() as i32;
-
-            let ticks = wheel_ticks(amount, by, crate::wayland::compositor::page_detents());
             let wayland = crate::wayland::is_wayland();
+            if !wayland && by == cua_driver_contract::ScrollBy::Page {
+                return ToolResult::error(
+                    "Page scrolling at desktop coordinates is unsupported on X11. Use by=\"line\" for wheel scrolling.",
+                );
+            }
+            let ticks = wheel_ticks(amount, by, crate::wayland::compositor::page_detents());
             let path = if wayland { "wayland_desktop" } else { "xtest" };
             let space = match desktop_input_space().await {
                 Ok(space) => space,

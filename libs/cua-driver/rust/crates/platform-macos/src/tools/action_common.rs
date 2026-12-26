@@ -92,6 +92,8 @@ pub(super) struct BackgroundPixelFocus {
     target_psn: Option<skylight::WindowPsn>,
     /// Whether the focus-without-raise recipe succeeded.
     pub(super) without_raise: bool,
+    /// Whether the target then reported itself active.
+    confirmed: bool,
 }
 
 impl BackgroundPixelFocus {
@@ -112,22 +114,22 @@ impl BackgroundPixelFocus {
             let prior_key_wid = prior_front.filter(|prior| *prior != pid).and_then(|prior| {
                 skylight::key_window_of_pid_with_windows(prior, on_screen.as_deref())
             });
-            let (without_raise, target_psn) =
-                crate::input::mouse::prepare_background_pixel_click_with_focus(
-                    pid,
-                    wid,
-                    known.front,
-                    known.owner_verified,
-                    known.focused_window,
-                );
+            let activation = crate::input::mouse::prepare_background_pixel_click_with_focus(
+                pid,
+                wid,
+                known.front,
+                known.owner_verified,
+                known.focused_window,
+            );
             Self {
                 undo,
                 pid,
                 wid,
                 prior_front,
                 prior_key_wid,
-                target_psn,
-                without_raise,
+                target_psn: activation.target_psn,
+                without_raise: activation.posted,
+                confirmed: activation.confirmed,
             }
         })
         .await
@@ -172,7 +174,14 @@ impl BackgroundPixelFocus {
     /// finish can skip repeating `_SLPSGetFrontProcess`.
     pub(super) fn restore_blocking(self) -> Option<i32> {
         let user = self.prior_front.filter(|user| *user != self.pid)?;
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // A target that confirmed its activation has made whatever change the
+        // focus record causes, so the frontmost app can be read right away.
+        // The next action keeps the distance this wait gave it.
+        if self.confirmed {
+            crate::input::order::FAST_CLICK.note();
+        } else {
+            std::thread::sleep(crate::input::order::SETTLE);
+        }
         apps::invalidate_frontmost_pid_cache();
         let observed_front = apps::frontmost_pid_fresh();
         let reactivated = observed_front == Some(self.pid)

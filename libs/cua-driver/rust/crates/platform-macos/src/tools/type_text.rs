@@ -1162,7 +1162,10 @@ fn type_text_blocking(insert: &Insert, route: KeyboardRoute) -> anyhow::Result<T
                 }))
             }
         },
-        BackgroundKeyboardPolicy::SemanticOnly(_) => None,
+        BackgroundKeyboardPolicy::SemanticOnly(_) => {
+            crate::input::order::await_field(pid, window_id);
+            None
+        }
     };
     let delivery = type_in_background(
         insert,

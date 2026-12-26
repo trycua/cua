@@ -1123,6 +1123,7 @@ pub(super) async fn run_in_background(
         MenuRequest::Path => None,
     };
     let worker = run_admitted(move |admission| {
+        crate::input::order::FAST_CLICK.settle();
         let mut menu_left_open = false;
         let result = press_in_background(
             pid,

@@ -394,6 +394,7 @@ fn post_hid_key(event: &CGEvent) {
         return;
     }
     event.post(core_graphics::event::CGEventTapLocation::HID);
+    super::order::KEY_OR_WHEEL.note();
     crate::apps::invalidate_frontmost_pid_cache();
 }
 
@@ -746,6 +747,7 @@ pub(super) fn post_keyboard_event(pid: i32, event: &CGEvent) {
     if !crate::input::skylight::post_to_pid(pid, event.as_ptr().cast()) {
         event.post_to_pid(pid);
     }
+    super::order::KEY_OR_WHEEL.note();
     crate::apps::invalidate_frontmost_pid_cache();
 }
 

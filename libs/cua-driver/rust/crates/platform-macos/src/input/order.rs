@@ -23,8 +23,7 @@ use std::time::{Duration, Instant};
 
 use cua_driver_core::pacing::{fixed_waits, poll_until};
 
-use crate::ax::bindings::{copy_bool_attr, copy_string_attr, Ax};
-use crate::ax::responsiveness::MIN_AX_MESSAGING_TIMEOUT_SECONDS;
+use crate::ax::bindings::{copy_bool_attr, copy_string_attr, element_at_screen_position};
 
 /// A click older than this has been handled or never will be.
 const RECENT: Duration = Duration::from_secs(2);
@@ -77,29 +76,33 @@ pub(crate) fn await_field(pid: i32, window_id: Option<u32>) {
         return;
     };
     // Ends on the focus, or when no text field is there to wait for.
-    let deadline = Instant::now() + FOCUS_WAIT;
-    let field = poll_until(FOCUS_WAIT, FOCUS_POLL, || {
-        let focused = field_has_focus(pid, press, deadline);
-        (focused != Some(false)).then_some(focused)
+    let field = answer_within(FOCUS_WAIT, move || {
+        poll_until(FOCUS_WAIT, FOCUS_POLL, || {
+            let focused = field_has_focus(pid, press);
+            (focused != Some(false)).then_some(focused)
+        })
     });
-    if field == Some(None) {
+    if field == Some(Some(None)) {
         FAST_CLICK.keep_distance();
     }
 }
 
-/// The longest one read may take, in seconds: a hung app must not hold the
-/// keys past `deadline`.
-fn read_timeout(deadline: Instant, now: Instant) -> f32 {
-    let left = deadline.saturating_duration_since(now).as_secs_f32();
-    left.max(MIN_AX_MESSAGING_TIMEOUT_SECONDS)
+/// What `read` answers, or `None` when it takes longer than `cap`. It asks the
+/// app several questions, and each could wait out the messaging timeout of a
+/// hung app; such a read ends on its own thread and holds nobody up.
+fn answer_within<T: Send + 'static>(
+    cap: Duration,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (answer, answered) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || answer.send(read()));
+    answered.recv_timeout(cap).ok()
 }
 
 /// Whether the enabled text field under the click has the focus; `None` when
 /// none is there. The hit-test also makes a web page bring its tree up to date.
-fn field_has_focus(pid: i32, press: Press, deadline: Instant) -> Option<bool> {
-    let app = Ax::app_within(pid, read_timeout(deadline, Instant::now()))?;
-    let element = app.at(press.point.0, press.point.1)?;
-    element.set_timeout(read_timeout(deadline, Instant::now()));
+fn field_has_focus(pid: i32, press: Press) -> Option<bool> {
+    let element = element_at_screen_position(pid, press.point.0, press.point.1)?;
     // SAFETY: the element is live until this function returns.
     unsafe {
         let is_field = copy_string_attr(*element, "AXRole")
@@ -117,8 +120,23 @@ pub(crate) const DISTANCE: Duration = Duration::from_millis(165);
 /// How long a background click used to wait after its last event.
 pub(crate) const SETTLE: Duration = Duration::from_millis(50);
 
+/// An event, and the distance that reads, wheel events and keys keep from it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Post {
+    at: Instant,
+    distance: Duration,
+}
+
+impl Post {
+    /// What is left of `distance`, or of the event's own if that is shorter.
+    fn left(self, distance: Duration, now: Instant) -> Duration {
+        let distance = distance.min(self.distance);
+        distance.saturating_sub(now.duration_since(self.at))
+    }
+}
+
 /// When the driver last posted an event of one kind, to any app.
-pub(crate) struct LastPost(Mutex<Option<Instant>>);
+pub(crate) struct LastPost(Mutex<Option<Post>>);
 
 /// Key and wheel events.
 pub(crate) static KEY_OR_WHEEL: LastPost = LastPost(Mutex::new(None));
@@ -126,19 +144,22 @@ pub(crate) static KEY_OR_WHEEL: LastPost = LastPost(Mutex::new(None));
 pub(crate) static FAST_CLICK: LastPost = LastPost(Mutex::new(None));
 /// The same clicks per app, for reads: they run beside actions on other apps,
 /// and must not wait for those.
-static FAST_CLICKS: Mutex<Vec<(i32, Instant)>> = Mutex::new(Vec::new());
+static FAST_CLICKS: Mutex<Vec<(i32, Post)>> = Mutex::new(Vec::new());
 
-/// Remember a click just posted to `pid` without its fixed waits.
-pub(crate) fn note_fast_click(pid: i32) {
-    FAST_CLICK.note();
+/// Remember a click just posted to `pid` without its fixed waits. `distance`
+/// is what those waits gave the next action: [`DISTANCE`] for a left click or a
+/// drag, [`SETTLE`] for a right or middle click.
+pub(crate) fn note_fast_click(pid: i32, distance: Duration) {
     let now = Instant::now();
+    let post = Post { at: now, distance };
+    *FAST_CLICK.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(post);
     let mut clicks = FAST_CLICKS.lock().unwrap_or_else(|e| e.into_inner());
-    clicks.retain(|(app, at)| *app != pid && now.duration_since(*at) < DISTANCE);
-    clicks.push((pid, now));
+    clicks.retain(|(app, old)| *app != pid && !old.left(DISTANCE, now).is_zero());
+    clicks.push((pid, post));
 }
 
-/// Wait, without blocking a thread, until a click just posted to `pid` is
-/// [`DISTANCE`] old, before that app is read.
+/// Wait, without blocking a thread, until a click just posted to `pid` is as
+/// old as its distance, before that app is read.
 pub(crate) async fn before_read(pid: i32) {
     let left = read_wait(pid, Instant::now());
     if !left.is_zero() {
@@ -148,14 +169,17 @@ pub(crate) async fn before_read(pid: i32) {
 
 fn read_wait(pid: i32, now: Instant) -> Duration {
     let clicks = FAST_CLICKS.lock().unwrap_or_else(|e| e.into_inner());
-    let last = clicks.iter().find(|(app, _)| *app == pid);
-    time_left(last.map(|(_, at)| *at), DISTANCE, now)
+    let click = clicks.iter().find(|(app, _)| *app == pid);
+    click.map_or(Duration::ZERO, |(_, post)| post.left(DISTANCE, now))
 }
 
 impl LastPost {
     /// Remember that such an event was just posted.
     pub(crate) fn note(&self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Post {
+            at: Instant::now(),
+            distance: DISTANCE,
+        });
     }
 
     /// Sleep for what is left of [`DISTANCE`] since the last such event.
@@ -170,17 +194,11 @@ impl LastPost {
 
     fn sleep_until(&self, distance: Duration) {
         let last = *self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let left = time_left(last, distance, Instant::now());
+        let left = last.map_or(Duration::ZERO, |post| post.left(distance, Instant::now()));
         if !left.is_zero() {
             std::thread::sleep(left);
         }
     }
-}
-
-fn time_left(last: Option<Instant>, distance: Duration, now: Instant) -> Duration {
-    last.map_or(Duration::ZERO, |last| {
-        distance.saturating_sub(now.duration_since(last))
-    })
 }
 
 #[cfg(test)]
@@ -205,30 +223,45 @@ mod tests {
 
     #[test]
     fn a_read_waits_only_for_a_click_in_its_own_app() {
-        note_fast_click(-73);
+        note_fast_click(-73, DISTANCE);
         let now = Instant::now();
         assert!(!read_wait(-73, now).is_zero());
         assert!(read_wait(-74, now).is_zero(), "another app is read at once");
         assert!(read_wait(-73, now + DISTANCE).is_zero());
-        note_fast_click(-74);
+        note_fast_click(-74, DISTANCE);
         assert!(!read_wait(-73, now).is_zero(), "a later click elsewhere");
     }
 
     #[test]
-    fn a_read_of_the_clicked_field_ends_with_the_focus_wait() {
-        let now = Instant::now();
-        assert_eq!(read_timeout(now + FOCUS_WAIT, now), 0.5);
-        assert_eq!(read_timeout(now, now), MIN_AX_MESSAGING_TIMEOUT_SECONDS);
+    fn a_hung_read_ends_with_the_focus_wait() {
+        let started = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(answer_within(ms(5000), || 7), Some(7));
+        let hung = || std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(answer_within(ms(20), hung), None);
+        assert!(started.elapsed() < ms(4000));
     }
 
     #[test]
     fn the_distance_counts_from_the_last_event() {
-        let last = Instant::now();
+        let at = Instant::now();
         let ms = Duration::from_millis;
-        let left = |last, now| time_left(last, DISTANCE, now);
-        assert_eq!(left(None, last), ms(0));
-        assert_eq!(left(Some(last), last), ms(165));
-        assert_eq!(left(Some(last), last + ms(100)), ms(65));
-        assert_eq!(left(Some(last), last + ms(500)), ms(0));
+        let left = Post {
+            at,
+            distance: DISTANCE,
+        };
+        assert_eq!(left.left(DISTANCE, at), ms(165));
+        assert_eq!(left.left(DISTANCE, at + ms(100)), ms(65));
+        assert_eq!(left.left(DISTANCE, at + ms(500)), ms(0));
+        assert_eq!(left.left(SETTLE, at), ms(50));
+        let right = Post {
+            at,
+            distance: SETTLE,
+        };
+        assert_eq!(
+            right.left(DISTANCE, at),
+            ms(50),
+            "a right click settles sooner"
+        );
     }
 }

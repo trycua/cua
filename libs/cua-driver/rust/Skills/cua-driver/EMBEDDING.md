@@ -293,8 +293,8 @@ change the gap. An explicit `type_text` `delay_ms` still applies on top of it.
 Before a background mouse gesture, the driver asks the target app for its
 state. If the app confirms the state that the gesture needs, the driver sends
 the events without the fixed waits between them. If not, the driver waits as
-before. The question is asked before the first event, so no event is ever sent
-twice.
+before. The question is asked before the first button or wheel event (a wheel
+gesture has moved the pointer by then), so no event is ever sent twice.
 
 | Gesture | State that the app must confirm | Waits that remain |
 | --- | --- | --- |
@@ -317,11 +317,13 @@ it:
 - `type_text` and `press_key` wait up to 500 ms for the clicked text field to
   report the keyboard focus. This applies when the click had a `window_id`.
 - A wheel event, a display screenshot, and keys for anything but a text field
-  start no sooner than 165 ms after the click.
-- `get_window_state` starts no sooner than 165 ms after a click in the same app.
+  start no sooner than 165 ms after a left click, or 50 ms after a right or
+  middle click.
+- `get_window_state` keeps the same distance from a click in the same app.
   A click in another app does not delay it.
 - Any other background action starts no sooner than 50 ms after the click.
-- A click starts no sooner than 165 ms after the last key or wheel event.
+- A left click or a drag starts no sooner than 165 ms after the last key or wheel
+  event, a right or middle click no sooner than 50 ms.
 
 Set `CUA_DRIVER_INPUT_PACING=fixed` at trusted launch to always use the fixed
 waits. `EmbeddedCuaDriverHost` admits this variable too. Linux and Windows

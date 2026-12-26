@@ -552,8 +552,8 @@ fn app_reports_active(pid: i32) -> Option<bool> {
 
 /// The gaps between the events of one background gesture. An app takes its
 /// events in the order they were posted, so the gaps protect only a target
-/// whose state could not be read. The choice is made before the first event,
-/// never by sending an event again.
+/// whose state could not be read. The choice is made before the first button or
+/// wheel event, never by sending an event again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BackgroundPacing {
     /// The target reported the state the gesture needs: no gaps.
@@ -926,7 +926,8 @@ pub fn click_pid(
     if button != PointerButton::Left {
         order::FAST_CLICK.settle();
     }
-    let mut unpaced = false;
+    // The distance the next action keeps from a click without its waits.
+    let mut unpaced = None;
     let (route, recipe, count) = match (button, aim.window, delivery) {
         (PointerButton::Left, None, _) => (
             PostRoute::SkyLightAndPublic,
@@ -941,7 +942,7 @@ pub fn click_pid(
         }
         (PointerButton::Left, _, PidClick::Background) => {
             let pace = BackgroundPacing::for_active(pid);
-            unpaced = pace == BackgroundPacing::Confirmed;
+            unpaced = (pace == BackgroundPacing::Confirmed).then_some(order::DISTANCE);
             (background_route(), ClickRecipe::chromium(pace), count)
         }
         (PointerButton::Right, _, PidClick::JavaAwt) => {
@@ -951,6 +952,10 @@ pub fn click_pid(
         // AppKit view twice: down, down, up, up (#4679).
         _ => {
             let pace = BackgroundPacing::for_responsive(pid);
+            if pace == BackgroundPacing::Confirmed {
+                order::KEY_OR_WHEEL.settle();
+                unpaced = Some(order::SETTLE);
+            }
             (
                 background_route(),
                 ClickRecipe::paced_mouse(false, 3, pace),
@@ -981,8 +986,8 @@ pub fn click_pid(
         gesture.post(step)?;
         strict_timer::wait(Duration::from_millis(step.delay_after_ms));
     }
-    if unpaced {
-        order::note_fast_click(pid);
+    if let Some(distance) = unpaced {
+        order::note_fast_click(pid, distance);
     }
     Ok(true)
 }

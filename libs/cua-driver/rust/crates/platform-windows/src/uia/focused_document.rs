@@ -201,6 +201,12 @@ fn try_type_focused_document_append_unbounded(
                 let (Some(value), Some(selection)) = (window_text(edit), selection(edit)) else {
                     return not_applicable("text_or_selection_unavailable_before_write");
                 };
+                // Those reads wait on the target, so focus may have moved since.
+                if !exact_foreground_target(target, Some(target_pid))
+                    || !focused_document_matches_target(&focused, target, target_pid)
+                {
+                    return not_applicable("target_or_focus_changed_before_write");
+                }
                 Some((edit, plan_insertion(&value, selection, text)))
             }
             None => None,

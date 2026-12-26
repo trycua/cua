@@ -110,11 +110,11 @@ impl Operation {
                     controls. Use a token for XAML targets that drop it. Native ConsoleHost on Windows ARM64 refuses \
                     synthesized text.\n\nForeground input can replace the exact focused, writable, empty UIA \
                     Document when supported. This checks value and caret, but may lose formatting or undo history. \
-                    Packaged Notepad instead gets the text at the caret or over the selection, with formatting and \
-                    undo kept. A browser echo cannot prove renderer acceptance. After the write starts, inspect an \
-                    unverifiable outcome before retrying. No automatic native replay.\n\ndelay_ms=0 batches up to 16 UTF-16 \
-                    units. A positive delay paces keys for autocomplete. Remaining text after partial acceptance is \
-                    paced. UIA writes are atomic.",
+                    Packaged Notepad instead gets the text in one write at the caret or over the selection, whatever \
+                    delay_ms is, with formatting and undo kept. A browser echo cannot prove renderer acceptance. \
+                    After the write starts, inspect an unverifiable outcome before retrying. No automatic native \
+                    replay.\n\ndelay_ms=0 batches up to 16 UTF-16 units. A positive delay paces keys for \
+                    autocomplete. Remaining text after partial acceptance is paced. UIA writes are atomic.",
                 Macos => "Insert at the token or focused element with AXSelectedText. For special keys and shortcuts use \
                     press_key. If AX is unsupported or unsafe, use key events within the transport budget. Longer \
                     inputs return a safe chunk size. target_focus_unconfirmed means no key was sent.\n\nAX echoes \

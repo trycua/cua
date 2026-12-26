@@ -372,10 +372,9 @@ fn start() -> Result<&'static str, NotArmed> {
     let controller = Arc::new(PreemptionController::new(
         PreemptionConfig::default(),
         Some(Arc::new(|| {
-            let released = super::held_inputs::release_all_held_inputs();
+            let released = super::held_inputs::release_all();
             tracing::warn!(
-                buttons = released.buttons.len(),
-                modifiers = released.modifiers.len(),
+                ?released,
                 "double Escape: stopped the agent's input and released what it held"
             );
         })),

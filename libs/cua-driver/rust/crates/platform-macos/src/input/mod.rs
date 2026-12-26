@@ -15,7 +15,7 @@ pub mod appkit_activation;
 pub mod ax_actions;
 pub mod diagnostics;
 pub mod electron_drag;
-pub mod held_inputs;
+mod held_inputs;
 pub mod hover;
 pub mod input_source;
 pub mod interactive;

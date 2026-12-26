@@ -406,7 +406,11 @@ impl SdkAdapter {
                 .rev()
                 .collect::<String>();
             json!({
-                "session": session.public_label.as_deref().and_then(cursor_overlay::sanitize_session_label),
+                "session": session.public_label.as_deref(),
+                "display_session": session
+                    .public_label
+                    .as_deref()
+                    .and_then(cursor_overlay::sanitize_session_label),
                 "implicit": session.implicit,
                 "state": if session.ending { "ending" } else { "active" },
                 "client_kind": session.client_kind.as_str(),

@@ -313,7 +313,7 @@ mod tests {
         let clicked = Instant::now();
         note_fast_click(-76, RIGHT);
         await_field(-76, None);
-        assert!(clicked.elapsed() >= RIGHT);
+        assert!(fixed_waits() || clicked.elapsed() >= RIGHT);
     }
 
     #[test]

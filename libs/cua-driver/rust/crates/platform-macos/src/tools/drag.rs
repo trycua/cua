@@ -319,24 +319,24 @@ impl super::backend::Native {
             cursor_overlay::OverlayCommand::SetPressed(false),
         );
         apps::invalidate_frontmost_pid_cache();
+        // Watch for a late session while the focus is handed back, which can
+        // take longer than the session shows.
+        let (mut result, released) = match result {
+            Ok(Ok((outcome, released))) => (Ok(Ok(outcome)), released),
+            Ok(Err(error)) => (Ok(Err(error)), None),
+            Err(error) => (Err(error), None),
+        };
+        let late = released.map(|released| spawn_blocking(move || released.session_showed(pid)));
         if let Some(focus) = focus {
             focus.restore().await;
         }
-        // The time the late session gets to show runs along with the restore.
-        let result = match result {
-            Ok(Ok((BackgroundDrag::Gesture, Some(released)))) => {
-                spawn_blocking(move || released.session_showed(pid))
-                    .await
-                    .map(|showed| {
-                        Ok(if showed {
-                            BackgroundDrag::SessionOpen
-                        } else {
-                            BackgroundDrag::Gesture
-                        })
-                    })
+        if let Some(late) = late {
+            match late.await {
+                Ok(true) => result = Ok(Ok(BackgroundDrag::SessionOpen)),
+                Ok(false) => {}
+                Err(error) => result = Err(error),
             }
-            other => other.map(|result| result.map(|(outcome, _)| outcome)),
-        };
+        }
         if matches!(
             &result,
             Ok(Ok(BackgroundDrag::Gesture | BackgroundDrag::SessionDropped))

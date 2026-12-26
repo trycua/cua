@@ -2367,7 +2367,12 @@ mod tests {
     #[test]
     fn pacing_is_fixed_unless_the_target_was_confirmed() {
         assert_eq!(BackgroundPacing::when(|| false), BackgroundPacing::Fixed);
-        assert_eq!(BackgroundPacing::when(|| true), BackgroundPacing::Confirmed);
+        let confirmed = if pacing::fixed_waits() {
+            BackgroundPacing::Fixed
+        } else {
+            BackgroundPacing::Confirmed
+        };
+        assert_eq!(BackgroundPacing::when(|| true), confirmed);
         // No process has this pid, so nothing can answer for it.
         assert_eq!(BackgroundPacing::for_active(-1), BackgroundPacing::Fixed);
         assert_eq!(

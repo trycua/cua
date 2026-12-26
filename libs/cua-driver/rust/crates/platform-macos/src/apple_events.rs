@@ -24,7 +24,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use cua_driver_core::{pacing::poll_until, process::wait_or_kill};
+use cua_driver_core::{
+    desktop_state::check_abort, pacing::poll_until, preemption::PreemptionReason,
+    process::wait_or_kill,
+};
 
 use crate::permissions::panel::host_app_name;
 
@@ -118,7 +121,13 @@ pub struct ScriptRefusal {
 /// Run `script` with `osascript`, passing `args` to its `on run argv`
 /// handler. Arguments never become script source, so a file name cannot
 /// inject AppleScript. Returns the script's result text.
+///
+/// A script that started is not interrupted when the person stops the agent.
 pub fn run_script(script: &str, args: &[&str], timeout: Duration) -> Result<String, ScriptRefusal> {
+    check_abort().map_err(|stopped| ScriptRefusal {
+        code: PreemptionReason::DoubleEscapeAbort.as_str(),
+        reason: stopped.to_string(),
+    })?;
     // A script that tells an app which is not running makes LaunchServices
     // start it with osascript's environment; never hand it the driver's.
     let mut child =

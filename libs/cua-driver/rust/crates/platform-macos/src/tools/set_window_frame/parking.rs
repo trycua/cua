@@ -336,13 +336,12 @@ impl Journal {
                 height: frame.height,
                 session: None,
             };
-            if let Err(error) = super::apply_frame(
-                &input,
-                super::Operation::Restore(
-                    e,
-                    removing.and_then(|id| agents.iter().find(|a| a.display_id == id)),
-                ),
-            ) {
+            let display = removing.and_then(|id| agents.iter().find(|a| a.display_id == id));
+            // The person needs these windows back, also after a stop.
+            let restored = cua_driver_core::desktop_state::outside_stop(|| {
+                super::apply_frame(&input, super::Operation::Restore(e, display))
+            });
+            if let Err(error) = restored {
                 tracing::warn!(%error, "could not restore parked window");
             }
             true

@@ -631,8 +631,9 @@ pub(crate) fn aborts_seen() -> u64 {
 pub(crate) fn admit_send_since(aborts_seen: Option<u64>) -> anyhow::Result<()> {
     match armed() {
         Some(controller)
-            if controller.kill_switch_engaged()
-                || aborts_seen.is_some_and(|seen| controller.stopped_since(seen)) =>
+            if (controller.kill_switch_engaged()
+                || aborts_seen.is_some_and(|seen| controller.stopped_since(seen)))
+                && !crate::desktop_state::is_outside_stop() =>
         {
             anyhow::bail!("input interrupted: the person pressed Escape twice to stop the agent")
         }

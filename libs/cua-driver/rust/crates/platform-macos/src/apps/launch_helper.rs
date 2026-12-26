@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use cua_driver_core::desktop_state::check_abort;
 use serde::{Deserialize, Serialize};
 
 use super::nsworkspace::{LaunchError, COMPLETION_TIMEOUT};
@@ -94,7 +95,9 @@ impl From<&LaunchError> for LaunchReply {
             LaunchError::NoApp => (FailureKind::NoApp, String::new()),
             LaunchError::Timeout => (FailureKind::Timeout, String::new()),
             LaunchError::BadUrl(message) => (FailureKind::BadUrl, message.clone()),
-            LaunchError::Helper(message) => (FailureKind::Request, message.clone()),
+            LaunchError::Helper(message) | LaunchError::Stopped(message) => {
+                (FailureKind::Request, message.clone())
+            }
         };
         LaunchReply::Failed { kind, message }
     }
@@ -190,7 +193,11 @@ pub(crate) fn launch_plan(current_exe: Option<&Path>) -> LaunchPlan {
 /// Run the launch and return the launched app's pid: from the dedicated
 /// `cua-launch-helper` executable when present alongside this executable,
 /// otherwise in-process (never re-executing `current_exe`).
+///
+/// A launch handed to LaunchServices is not interrupted when the person stops
+/// the agent.
 pub(crate) fn launch(request: &LaunchRequest) -> Result<i32, LaunchError> {
+    check_abort().map_err(LaunchError::stopped)?;
     let current_exe = std::env::current_exe().ok();
     match launch_plan(current_exe.as_deref()) {
         LaunchPlan::CleanHelper(helper) => launch_with_helper(&helper, &[], request),

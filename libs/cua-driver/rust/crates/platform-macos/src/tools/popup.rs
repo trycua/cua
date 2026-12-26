@@ -12,7 +12,7 @@
 
 use std::time::{Duration, Instant};
 
-use cua_driver_core::desktop_state::desktop;
+use cua_driver_core::desktop_state::{check_abort, desktop, outside_stop};
 use cua_driver_core::pacing::poll_until;
 use cua_driver_core::protocol::ToolResult;
 
@@ -528,7 +528,7 @@ fn select_appkit_popup_by_type_select(
     let previous_focus = crate::ax::exact_target::focused_element_in_window(pid, window_id);
     let miss = |miss| {
         if let Some(previous) = &previous_focus {
-            let _ = crate::input::ax_actions::focus_element(**previous as usize);
+            outside_stop(|| crate::input::ax_actions::focus_element(**previous as usize)).ok();
         }
         miss
     };
@@ -637,7 +637,9 @@ fn select_chromium_popup_by_typeahead(
 }
 
 /// The `AXPress` that opens a popup's menu, on its own thread. Dropping it
-/// waits for the press, so no AX call outlives the tool call.
+/// waits for the press, so no AX call outlives the tool call. The caller has
+/// checked that the person did not stop the agent: from here on the menu
+/// counts as opened, and is closed again.
 struct OpeningPress(Option<std::thread::JoinHandle<()>>);
 
 impl OpeningPress {
@@ -645,7 +647,7 @@ impl OpeningPress {
         Self(unsafe { Ax::retain(popup) }.map(|popup| {
             std::thread::spawn(move || {
                 popup.set_timeout(POPUP_PRESS_TIMEOUT_SECONDS);
-                let _ = unsafe { perform_action(*popup, "AXPress") };
+                let _ = outside_stop(|| unsafe { perform_action(*popup, "AXPress") });
                 popup.set_timeout(0.0);
             })
         }))
@@ -710,11 +712,16 @@ pub(super) fn select_popup_option(
     } else {
         menu_window_ids(pid).unwrap_or_default()
     };
-    let opening = (!listed && !already_open).then(|| OpeningPress::start(element));
+    let opening = if listed || already_open {
+        None
+    } else {
+        check_abort()?;
+        Some(OpeningPress::start(element))
+    };
     let opened_menu = opening.is_some();
     let dismiss = || {
         if opened_menu {
-            dismiss_popup_menu(element, pid);
+            outside_stop(|| dismiss_popup_menu(element, pid));
         }
     };
     if !listed {

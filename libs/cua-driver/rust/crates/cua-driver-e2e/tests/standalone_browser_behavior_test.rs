@@ -754,6 +754,43 @@ fn harness_page_visibility(port: u16, url: &str) -> String {
         .to_owned()
 }
 
+/// Each page's `document.visibilityState`, read twice 100 ms apart until both
+/// reads agree, so a window that is still being covered is not sampled.
+fn settled_page_visibility(port: u16, urls: &[&str]) -> Vec<String> {
+    let read = || {
+        urls.iter()
+            .map(|url| harness_page_visibility(port, url))
+            .collect::<Vec<_>>()
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut last = read();
+    loop {
+        thread::sleep(Duration::from_millis(100));
+        let next = read();
+        if next == last {
+            return next;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "page visibility did not settle: {last:?} then {next:?}"
+        );
+        last = next;
+    }
+}
+
+/// The URL of the one page that says it is visible, if exactly one does. The
+/// driver tells covered pages from shown ones only by that answer, and takes
+/// anything but `visible` as not visible.
+fn sole_visible_url<'a>(urls: &[&'a str], states: &[String]) -> Option<&'a str> {
+    let mut visible = urls
+        .iter()
+        .zip(states)
+        .filter(|(_, state)| state.as_str() == "visible")
+        .map(|(url, _)| *url);
+    let only = visible.next()?;
+    visible.next().is_none().then_some(only)
+}
+
 fn driver_profile_root() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
@@ -3149,70 +3186,102 @@ fn run_same_title_tabs(spec: &BrowserSpec) {
         std::env::consts::OS,
         spec.name
     );
-    execute_case(
-        case(&spec.name, "same_title_tab_selection_unknown"),
-        |evidence| {
-            let mut fixture = launch_browser(spec, &scenario);
-            *evidence = recording_evidence(fixture.driver.recording_dir());
-            let session = format!("standalone-same-title-{}", fixture.pid);
-            let _ = bind(&mut fixture, &session);
-            let second_server = BrowserFixtureServer::start(&standalone_fixture_html());
-            let created = harness_cdp_call(
-                fixture.cdp_port,
-                "Target.createTarget",
-                serde_json::json!({
-                    "url": second_server.page_url(),
-                    "newWindow": false,
-                    "background": true,
-                }),
-            );
-            assert!(created["targetId"].is_string(), "{created}");
-            wait_for_observed(&second_server, "WEB_HARNESS_MARKER_v1");
-            bring_harness_page_to_front(fixture.cdp_port, fixture.server.page_url());
+    execute_case(case(&spec.name, "same_title_tab_selection"), |evidence| {
+        let mut fixture = launch_browser(spec, &scenario);
+        *evidence = recording_evidence(fixture.driver.recording_dir());
+        let session = format!("standalone-same-title-{}", fixture.pid);
+        let _ = bind(&mut fixture, &session);
+        let second_server = BrowserFixtureServer::start(&standalone_fixture_html());
+        let created = harness_cdp_call(
+            fixture.cdp_port,
+            "Target.createTarget",
+            serde_json::json!({
+                "url": second_server.page_url(),
+                "newWindow": false,
+                "background": true,
+            }),
+        );
+        assert!(created["targetId"].is_string(), "{created}");
+        wait_for_observed(&second_server, "WEB_HARNESS_MARKER_v1");
+        bring_harness_page_to_front(fixture.cdp_port, fixture.server.page_url());
 
-            run_with_background_oracles(&mut fixture, |fixture| {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                let rebound = loop {
-                    let state = fixture.driver.call(
-                        "get_browser_state",
-                        serde_json::json!({
-                            "pid": fixture.pid as i64,
-                            "window_id": fixture.window_id,
-                            "session": session,
-                        }),
-                    );
-                    if state.structured()["tabs"]
-                        .as_array()
-                        .is_some_and(|tabs| tabs.len() >= 2)
-                    {
-                        break state;
-                    }
-                    assert!(
-                        Instant::now() < deadline,
-                        "same-title bind failed: {}",
-                        state.raw
-                    );
-                    thread::sleep(Duration::from_millis(100));
-                };
-                assert_eq!(rebound.structured()["binding_quality"], "exact");
-                let tabs = rebound.structured()["tabs"]
+        run_with_background_oracles(&mut fixture, |fixture| {
+            let urls = [fixture.server.page_url(), second_server.page_url()];
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // The driver asks each tab for its `document.visibilityState`
+            // while it binds, so read the same answer on both sides of the
+            // call and use it only if it did not change in between.
+            let (rebound, states) = loop {
+                let before = settled_page_visibility(fixture.cdp_port, &urls);
+                let state = fixture.driver.call(
+                    "get_browser_state",
+                    serde_json::json!({
+                        "pid": fixture.pid as i64,
+                        "window_id": fixture.window_id,
+                        "session": session,
+                    }),
+                );
+                let after: Vec<_> = urls
+                    .iter()
+                    .map(|url| harness_page_visibility(fixture.cdp_port, url))
+                    .collect();
+                let listed = state.structured()["tabs"]
                     .as_array()
-                    .expect("same-title tab list");
-                assert!(tabs
-                    .iter()
-                    .any(|tab| tab["url"] == fixture.server.page_url()));
-                assert!(tabs
-                    .iter()
-                    .any(|tab| tab["url"] == second_server.page_url()));
+                    .is_some_and(|tabs| tabs.len() >= 2);
+                if listed && before == after {
+                    break (state, before);
+                }
                 assert!(
-                    tabs.iter().all(|tab| tab["active"].is_null()),
-                    "same-title selection must be unknown instead of guessed: {}",
+                    Instant::now() < deadline,
+                    "same-title bind failed: {} (visibility {before:?} then {after:?})",
+                    state.raw
+                );
+                thread::sleep(Duration::from_millis(100));
+            };
+            assert_eq!(rebound.structured()["binding_quality"], "exact");
+            let tabs = rebound.structured()["tabs"]
+                .as_array()
+                .expect("same-title tab list");
+            for url in urls {
+                assert!(
+                    tabs.iter().any(|tab| tab["url"] == url),
+                    "tab {url} missing: {}",
                     rebound.raw
                 );
-                Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
-            })
-        },
-    );
+            }
+            match sole_visible_url(&urls, &states) {
+                // Both tabs have the same title, so only the one page that
+                // says it is visible can tell which tab the window shows.
+                Some(shown) => {
+                    assert_eq!(
+                        shown,
+                        fixture.server.page_url(),
+                        "expected the foreground fixture tab to be the sole visible tab \
+                             (visibility {states:?}): {}",
+                        rebound.raw
+                    );
+                    for tab in tabs {
+                        assert_eq!(
+                            tab["active"],
+                            serde_json::json!(tab["url"] == shown),
+                            "the tab that reports visible must be active and the other false \
+                                 (visibility {states:?}): {}",
+                            rebound.raw
+                        );
+                    }
+                }
+                // No page or several pages say they are visible, e.g. a
+                // covered or headless window: the selection stays unknown.
+                None => assert!(
+                    tabs.iter().all(|tab| tab["active"].is_null()),
+                    "same-title selection must be unknown instead of guessed \
+                         (visibility {states:?}): {}",
+                    rebound.raw
+                ),
+            }
+            Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
+        })
+    });
 }
 
 fn browser_owned_permission_evidence_dir(spec: &BrowserSpec) -> (PathBuf, PathBuf) {
@@ -4175,7 +4244,7 @@ fn run_two_window_collision(spec: &BrowserSpec) {
     execute_case(
         refusal_case(
             &spec.name,
-            "same_bounds_binding_ambiguous",
+            "same_bounds_window_binding",
             RefusalCode::BrowserBindingAmbiguous,
         ),
         |evidence| {
@@ -4201,26 +4270,33 @@ fn run_two_window_collision(spec: &BrowserSpec) {
                     }),
                 );
                 assert_eq!(prepared.structured()["status"], "ok", "{}", prepared.raw);
-                let refused = fixture.driver.call(
-                    "get_browser_state",
-                    serde_json::json!({
-                        "pid": fixture.pid as i64,
-                        "window_id": fixture.window_id,
-                        "session": session,
-                    }),
-                );
-                assert_eq!(
-                    refused.structured()["refusal"]["code"],
-                    "browser_binding_ambiguous",
-                    "{}",
-                    refused.raw
-                );
+                // Both windows share one title, matching bounds, and a single
+                // tab with no visible non-matching tab to prove a different
+                // active tab, so both the covered and front windows must refuse.
+                let mut last_refused = None;
+                for window_id in [fixture.window_id, second_window_id] {
+                    let refused = fixture.driver.call(
+                        "get_browser_state",
+                        serde_json::json!({
+                            "pid": fixture.pid as i64,
+                            "window_id": window_id,
+                            "session": session,
+                        }),
+                    );
+                    assert_eq!(
+                        refused.structured()["refusal"]["code"],
+                        "browser_binding_ambiguous",
+                        "window {window_id} must be refused as ambiguous: {}",
+                        refused.raw
+                    );
+                    last_refused = Some(refused);
+                }
                 wait_for_text(&fixture.server, "lbl-counter", "counter=0");
                 wait_for_text(&second_server, "lbl-counter", "counter=0");
                 Observation::refused(
                     RefusalCode::BrowserBindingAmbiguous,
                     vec![OracleKind::FixtureState],
-                    refused.text(),
+                    last_refused.expect("checked both windows").text(),
                     Evidence::default(),
                 )
             })

@@ -46,7 +46,7 @@ dependencies = [
     "datasets>=3.0.0",
     # CUA SDK. No direct cua-core pin: cua-bench's telemetry uses it when
     # present, and harnesses pinned to cua-core 0.1 must co-install.
-    "cua-sandbox>=0.9.1,<0.12.0",
+    "cua-sandbox>=0.9.1,<0.13.0",
 ]
 
 [project.optional-dependencies]

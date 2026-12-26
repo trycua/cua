@@ -28,8 +28,8 @@ use super::menu_equivalent::{
 };
 use crate::ax::bindings::{
     ax_get_window_id, copy_action_names, copy_bool_attr, copy_children, copy_element_attr,
-    copy_string_attr, kAXErrorSuccess, listed_window, perform_action, set_bool_attr_true,
-    window_of_app, AXUIElementRef, Ax,
+    copy_string_attr, kAXErrorAPIDisabled, kAXErrorSuccess, listed_window, perform_action,
+    set_bool_attr_true, window_of_app, AXUIElementRef, Ax,
 };
 use crate::ax::exact_target::{owning_window_id_with_timeout, AxWindowId};
 use crate::ax::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS;
@@ -247,8 +247,8 @@ fn choose_action(actions: &[String], final_segment: bool) -> Option<&'static str
 
 unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
     let app = app_element(pid)?;
-    // Whether this call pressed a menu item (a press that reports an error
-    // can still open its menu), so a failure must close what it opened.
+    // Whether a press reached the app (one that reports another error can still
+    // open its menu), so a failure must close what it opened.
     let mut pressed = false;
     // Unreadable now counts every menu window later as this call's, which can
     // only make the closed claim more cautious.
@@ -264,8 +264,8 @@ unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
                     format!("invoke_menu: path segment {depth} has no usable native menu action")
                 })?;
             check_abort().map_err(|stopped| format!("invoke_menu: {stopped}"))?;
-            pressed = true;
             let error = perform_action(*target, action);
+            pressed |= error != kAXErrorAPIDisabled;
             if error != kAXErrorSuccess {
                 return Err(format!(
                     "invoke_menu: native action for path segment {depth} failed with AX error {error}"
@@ -832,6 +832,7 @@ impl BackgroundMenu<'_> {
         let mut primed = None;
         // Menu windows on screen before this call opened any, once it does.
         let mut menus_before: Option<Vec<u32>> = None;
+        let mut pressed = false;
         let result = (|| {
             let disabled = || copy_bool_attr(*target, "AXEnabled") == Some(false);
             if disabled() && !self.admission.is_cancelled() {
@@ -858,7 +859,7 @@ impl BackgroundMenu<'_> {
                 // Never fix a mismatch by silently switching documents.
                 self.require_context()?;
                 menus_before = Some(crate::windows::menu_window_ids(pid).unwrap_or_default());
-                if !self.press_in_opened_menus()? {
+                if !self.press_in_opened_menus(&mut pressed)? {
                     return Err(self.disabled(is_save));
                 }
             }
@@ -867,7 +868,7 @@ impl BackgroundMenu<'_> {
                 opened_menus,
             })
         })();
-        if let Some(before) = menus_before {
+        if let Some(before) = menus_before.filter(|_| pressed) {
             // The press closes the menu; a disabled item or a failure leaves it
             // open on the user's screen.
             *menu_left_open =
@@ -945,8 +946,12 @@ impl BackgroundMenu<'_> {
     /// and press it. `Ok(false)` when it, or a level above it, stays disabled;
     /// the caller closes whatever menu is left open. Each opening and the press
     /// are admitted separately, and the window context is re-read right before
-    /// the press.
-    unsafe fn press_in_opened_menus(&mut self) -> Result<bool, BackgroundPressError> {
+    /// the press. `pressed` is set once an opening reached the app: a menu that is
+    /// open without one is the person's.
+    unsafe fn press_in_opened_menus(
+        &mut self,
+        pressed: &mut bool,
+    ) -> Result<bool, BackgroundPressError> {
         for depth in 0..self.path.len().saturating_sub(1) {
             let level = resolve_prefix(&self.app, &self.path[..=depth], None)?;
             let is_menu = opens_menu(*level);
@@ -968,7 +973,11 @@ impl BackgroundMenu<'_> {
                 let action = choose_action(&copy_action_names(*level), false);
                 self.require_context()?;
                 opened = self.admission.admit(|| {
-                    action.is_some_and(|action| perform_action(*level, action) == kAXErrorSuccess)
+                    action.is_some_and(|action| {
+                        let error = perform_action(*level, action);
+                        *pressed |= error != kAXErrorAPIDisabled;
+                        error == kAXErrorSuccess
+                    })
                 })?;
             }
             if !opened {

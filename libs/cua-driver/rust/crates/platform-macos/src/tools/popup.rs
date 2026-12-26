@@ -10,6 +10,8 @@
 //! would raise the window, so the item is chosen in the closed popup by typing
 //! its title.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cua_driver_core::desktop_state::{check_abort, desktop, outside_stop, Dispatch};
@@ -17,8 +19,8 @@ use cua_driver_core::pacing::poll_until;
 use cua_driver_core::protocol::ToolResult;
 
 use crate::ax::bindings::{
-    copy_bool_attr, copy_children, copy_children_checked, copy_string_attr, kAXErrorSuccess,
-    perform_action, AXUIElementRef, Ax,
+    copy_bool_attr, copy_children, copy_children_checked, copy_string_attr, kAXErrorAPIDisabled,
+    kAXErrorSuccess, perform_action, AXError, AXUIElementRef, Ax,
 };
 use crate::key_focus_guard::menu_would_raise;
 use crate::windows::{menu_window_ids, new_menu_windows};
@@ -639,24 +641,48 @@ fn select_chromium_popup_by_typeahead(
 /// The `AXPress` that opens a popup's menu, on its own thread. Dropping it
 /// waits for the press, so no AX call outlives the tool call. The press belongs
 /// to the request that asked for it, and is not sent once that is stopped.
-struct OpeningPress(Option<std::thread::JoinHandle<()>>);
+struct OpeningPress {
+    press: Option<std::thread::JoinHandle<()>>,
+    /// Set when the press never reached the app. A menu that is open then is
+    /// the person's, not this call's to close.
+    withheld: Arc<AtomicBool>,
+}
 
 impl OpeningPress {
     fn start(popup: AXUIElementRef) -> Self {
         let request = Dispatch::current();
-        Self(unsafe { Ax::retain(popup) }.map(|popup| {
-            std::thread::spawn(move || {
-                popup.set_timeout(POPUP_PRESS_TIMEOUT_SECONDS);
-                let _ = request.run(|| unsafe { perform_action(*popup, "AXPress") });
-                popup.set_timeout(0.0);
-            })
-        }))
+        let popup = unsafe { Ax::retain(popup) };
+        Self::run(move || {
+            let Some(popup) = popup else {
+                return kAXErrorAPIDisabled;
+            };
+            popup.set_timeout(POPUP_PRESS_TIMEOUT_SECONDS);
+            let error = request.run(|| unsafe { perform_action(*popup, "AXPress") });
+            popup.set_timeout(0.0);
+            error
+        })
+    }
+
+    fn run(press: impl FnOnce() -> AXError + Send + 'static) -> Self {
+        let withheld = Arc::new(AtomicBool::new(false));
+        let result = withheld.clone();
+        let press = std::thread::spawn(move || {
+            result.store(press() == kAXErrorAPIDisabled, Ordering::Release);
+        });
+        Self {
+            press: Some(press),
+            withheld,
+        }
+    }
+
+    fn withheld(&self) -> bool {
+        self.withheld.load(Ordering::Acquire)
     }
 }
 
 impl Drop for OpeningPress {
     fn drop(&mut self) {
-        if let Some(press) = self.0.take() {
+        if let Some(press) = self.press.take() {
             let _ = press.join();
         }
     }
@@ -720,12 +746,15 @@ pub(super) fn select_popup_option(
     };
     let opened_menu = opening.is_some();
     let dismiss = || {
-        if opened_menu {
+        if opening.as_ref().is_some_and(|press| !press.withheld()) {
             outside_stop(|| dismiss_popup_menu(element, pid));
         }
     };
     if !listed {
         await_popup_options(element, value, already_open, &mut options);
+        if opening.as_ref().is_some_and(OpeningPress::withheld) {
+            check_abort()?;
+        }
         if options.is_empty() {
             dismiss();
             anyhow::bail!(
@@ -1088,6 +1117,22 @@ mod tests {
         }
         for role in ["AXStaticText", "AXImage", "AXGroup", "AXUnknown"] {
             assert!(!counts_as_menu(Some(role)), "{role}");
+        }
+    }
+
+    #[test]
+    fn a_menu_is_this_calls_to_close_only_if_its_press_was_sent() {
+        use crate::ax::bindings::{kAXErrorAPIDisabled, kAXErrorCannotComplete, kAXErrorSuccess};
+        // A press that times out has opened the menu all the same.
+        for (error, withheld) in [
+            (kAXErrorSuccess, false),
+            (kAXErrorCannotComplete, false),
+            (kAXErrorAPIDisabled, true),
+        ] {
+            let press = super::OpeningPress::run(move || error);
+            let result = press.withheld.clone();
+            drop(press);
+            assert_eq!(result.load(std::sync::atomic::Ordering::Acquire), withheld);
         }
     }
 

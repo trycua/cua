@@ -83,6 +83,7 @@ impl Owner {
     fn go(&self) -> Result<()> {
         match self.stopped.get() {
             Some(why) => bail!("input interrupted: {why}"),
+            None if !crate::preemption::ever_armed() => Ok(()),
             None => crate::preemption::admit_send_since(Some(self.aborts_seen)),
         }
     }
@@ -489,6 +490,9 @@ impl Dispatch {
     /// Whether the person stopped the agent since this request began. This is
     /// the whole check for a send that must not touch the request's loan.
     pub fn check_abort(&self) -> Result<()> {
+        if !crate::preemption::ever_armed() {
+            return Ok(());
+        }
         crate::preemption::admit_send_since(self.began_at())
     }
 

@@ -650,9 +650,15 @@ pub fn disarm() {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
+/// Whether an adapter ever armed a controller: all that a send pays for where
+/// none did.
+pub(crate) fn ever_armed() -> bool {
+    EVER_ARMED.load(Ordering::Acquire)
+}
+
 /// The controller, when an adapter armed one.
 pub fn armed() -> Option<Arc<PreemptionController>> {
-    if !EVER_ARMED.load(Ordering::Acquire) {
+    if !ever_armed() {
         return None;
     }
     ARMED

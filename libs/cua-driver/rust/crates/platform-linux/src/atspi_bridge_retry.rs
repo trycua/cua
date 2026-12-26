@@ -1,45 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Pure budget and retry decisions for Linux AT-SPI cold-bridge discovery and
-//! woken Chromium `DocumentWeb` settling.
-//!
-//! Kept un-gated so unit tests verify the budget arithmetic and process-scoped
-//! retry transitions on every host.
+//! Retry decisions for Linux AT-SPI cold-bridge discovery, un-gated so the
+//! unit tests run on every host.
 
 use std::time::Duration;
 
-/// Longest wait for a woken Chromium tree to publish its page. A tab without
-/// content (`about:blank` or chrome-only dialog) never does, and costs this
-/// once per window. Sized so a default 1 000 ms walk still fits the full
-/// settle window inside `within_half_budget` after initial D-Bus app/frame
-/// resolution (~20-200 ms) without racing the outer half-budget timeout.
-pub(crate) const CHROMIUM_TREE_SETTLE: Duration = Duration::from_millis(350);
-pub(crate) const CHROMIUM_TREE_POLL: Duration = Duration::from_millis(25);
-
 pub(crate) const COLD_BRIDGE_MAX_ATTEMPTS: usize = 4;
 pub(crate) const COLD_BRIDGE_RETRY_BACKOFF: Duration = Duration::from_millis(150);
-
-/// Compute `(window, full_window)` for `settle_woken_chromium_tree` given the
-/// walk's remaining budget and per-call D-Bus cap.
-///
-/// The caller awaits `OnceCell::get_or_try_init` inside `within_half_budget`,
-/// which applies an outer `tokio::time::timeout` of
-/// `remaining.min(call_timeout) / 2`. Leaving one poll interval of headroom
-/// lets the owner task finish its final probe and store `Ok(())` in the
-/// `OnceCell` instead of being cancelled at the same instant by the outer
-/// timeout. When `full_window` is false (a short caller budget), an unpopulated
-/// document returns `Err` so a later full-budget walk still retries the settle.
-pub(crate) fn chromium_settle_window(
-    remaining: Duration,
-    call_timeout: Duration,
-) -> (Duration, bool) {
-    let outer_half = remaining.min(call_timeout) / 2;
-    let available = outer_half.saturating_sub(CHROMIUM_TREE_POLL);
-    let window = CHROMIUM_TREE_SETTLE.min(available);
-    let full_window = window >= CHROMIUM_TREE_SETTLE;
-    (window, full_window)
-}
 
 /// Number of `walk_tree_bounded_within` attempts for a target `(pid, xid)`.
 ///
@@ -74,38 +42,6 @@ pub(crate) fn should_mark_bridge_warm(
 mod tests {
     use super::*;
     use cua_driver_core::walk_budget::cold_start::ColdStartTracker;
-
-    const CALL_TIMEOUT: Duration = Duration::from_secs(3);
-
-    #[test]
-    fn default_1000ms_walk_after_dbus_setup_still_latches_full_chromium_settle() {
-        // After 10-200 ms of app lookup, frame resolution, and wake_once on a
-        // default 1 000 ms walk, remaining budget is 800-990 ms. The settle
-        // window must reach CHROMIUM_TREE_SETTLE while finishing strictly inside
-        // within_half_budget (remaining / 2) so OnceCell latches Ok(()).
-        for setup_ms in [0_u64, 15, 50, 120, 200] {
-            let remaining = Duration::from_millis(1_000 - setup_ms);
-            let outer_half = remaining.min(CALL_TIMEOUT) / 2;
-            let (window, full_window) = chromium_settle_window(remaining, CALL_TIMEOUT);
-            assert!(
-                full_window,
-                "setup_ms={setup_ms} must still grant a full settle window"
-            );
-            assert_eq!(window, CHROMIUM_TREE_SETTLE);
-            assert!(
-                window + CHROMIUM_TREE_POLL <= outer_half,
-                "settle window {window:?} must leave headroom inside outer timeout {outer_half:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn short_walk_budget_cuts_settle_short_and_preserves_retry() {
-        let remaining = Duration::from_millis(300);
-        let (window, full_window) = chromium_settle_window(remaining, CALL_TIMEOUT);
-        assert!(!full_window);
-        assert_eq!(window, Duration::from_millis(125));
-    }
 
     #[test]
     fn cold_bridge_retry_runs_once_per_process_window_and_resets_on_pid_reuse() {
@@ -147,6 +83,7 @@ mod tests {
         // Truncated, D-Bus-failed, or KWin-unmatched walks never mark warm.
         assert!(!should_mark_bridge_warm(3, true, true, false, false));
         assert!(!should_mark_bridge_warm(3, true, false, true, false));
+        assert!(!should_mark_bridge_warm(3, false, false, true, false));
         assert!(!should_mark_bridge_warm(3, false, false, false, true));
 
         // Early non-root settlement marks warm immediately without needing 4 attempts.

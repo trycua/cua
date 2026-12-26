@@ -367,7 +367,7 @@ pub fn walk_tree_bounded_within(
     // pass instead of sleeping 450 ms on every call for root-only or
     // non-AT-SPI X11 windows. Every retry runs against what is LEFT of the
     // caller's budget.
-    use crate::atspi_settle_retry::{
+    use crate::atspi_bridge_retry::{
         cold_bridge_max_attempts, should_mark_bridge_warm, COLD_BRIDGE_RETRY_BACKOFF,
     };
     let started = std::time::Instant::now();
@@ -410,7 +410,7 @@ pub fn walk_tree_bounded_within(
                             attempt,
                             !root_only(&walked),
                             walked.truncation.is_some(),
-                            false,
+                            native_failure.is_some(),
                             false,
                         )
                     {
